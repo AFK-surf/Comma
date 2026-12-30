@@ -312,6 +312,68 @@ defmodule BillingCore.GrantMultiplierSchemeBTest do
     assert grants(event) == %{"monthly" => 600}
   end
 
+  test "an external call that the queue refuses is charged at once, and only once", %{
+    event: event
+  } do
+    SystemsRuntime.put_env(:billing_core, :multiplier_test_pid, self())
+    on_exit(fn -> SystemsRuntime.delete_env(:billing_core, :multiplier_test_pid) end)
+    usage_grant!(event, "monthly", 1_000, %{"external_api" => true})
+
+    fact = fn source_key, channel ->
+      %{
+        billing_account_id: event.billing_account_id,
+        surface: "comma",
+        product_owner_type: "workspace",
+        product_owner_id: event.billing_account_id,
+        provider: "multiplier-test",
+        model: @model,
+        source_key: source_key,
+        channel: channel,
+        metered_at: @now,
+        usage: %{"prompt_tokens" => 100}
+      }
+    end
+
+    # No queue runs.
+    assert {:ok, _} = LLMMetering.after_llm_call(fact.("no-queue", "external_api"))
+    assert {:error, :unavailable} = LLMMetering.after_llm_call(fact.("inside", nil))
+    assert balance(event) == 900
+
+    worker =
+      start_supervised!(
+        {TypedSinkWorker,
+         name: BillingCore.Metering.LLMUsageWorker,
+         sink: CaptureSink,
+         sink_name: "llm_usage",
+         max_buffer: 1,
+         flush_ms: 60_000}
+      )
+
+    assert :ok = LLMMetering.after_llm_call(fact.("first", nil))
+    assert {:ok, _} = LLMMetering.after_llm_call(fact.("full-queue", "external_api"))
+    assert {:error, :queue_full} = LLMMetering.after_llm_call(fact.("inside", nil))
+    assert balance(event) == 800
+
+    # The queue takes the same call later: the ledger already has it.
+    for source_key <- ["no-queue", "full-queue"] do
+      assert {:ok, 1} = TypedSinkWorker.flush(worker)
+      assert_received {:queued, [_entry]}
+      assert :ok = LLMMetering.after_llm_call(fact.(source_key, "external_api"))
+      assert {:ok, 1} = TypedSinkWorker.flush(worker)
+      assert_received {:queued, [entry]}
+      assert {:ok, 1} = LLMUsageSink.insert([entry])
+      assert :ok = LLMMetering.after_llm_call(fact.("next", nil))
+    end
+
+    assert balance(event) == 800
+
+    assert [["full-queue"], ["no-queue"]] =
+             rows(
+               "SELECT source_key FROM credit_ledger WHERE billing_account_id = $1 ORDER BY 1",
+               [event.billing_account_id]
+             )
+  end
+
   test "fee control compares an estimate with what the grants can pay for", %{event: event} do
     grant!(event, "monthly", 500_000, @discount)
 

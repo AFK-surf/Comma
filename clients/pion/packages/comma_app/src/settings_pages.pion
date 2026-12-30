@@ -646,7 +646,7 @@ fn modifiers_held(mods : Int) -> comma_app_state::KeyPress {
   comma_app_state::KeyPress::{ code: "", meta: has(ui::mod_cmd), control: has(ui::mod_ctrl), alt: has(ui::mod_alt), shift: has(ui::mod_shift_key) }
 }
 
-// (`words`: its keys as a screen reader says them, "" where it has none (`emptyLabel`, the component's own "Not set"))
+// (`words`: its keys as a screen reader says them, "" where it has none (`emptyLabel`, the component's own msg("settings_shortcut_empty")))
 fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, target : String, caps : Array[String], label : String, words : String) -> Unit {
   let _ = x.row(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_sm))
   // (none kept: SettingsShortcut.tsx `emptyShortcutKeycaps`, AppKeybindingShortcut.tsx `emptyKeycaps`, idle and recorded)
@@ -682,7 +682,7 @@ fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, tar
     ([], false)
   }
   let _ = x.box(fn(b : view::View) -> Unit {
-    let _ = comma_ui::shows_shortcut_keys(b).focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Button, label=label + ": " + (if state == 1 { msg("settings_press_shortcut") } else if words == "" { "Not set" } else { words })))))
+    let _ = comma_ui::shows_shortcut_keys(b).focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Button, label=label + ": " + (if state == 1 { msg("settings_press_shortcut") } else if words == "" { msg("settings_shortcut_empty") } else { words })))))
     // (its keyboard focus: `.settings-shortcut` radius-md, shadow-focus-gray, shadow-focus-brand while recorded)
     let _ = b.radius(view::Live::Is(comma_tokens::radius_md))
     let _ = b.ring(view::Live::By(fn() { if b.focus_shown() { (comma_ui::focus_ring_width(), 0.0, if state == 1 { comma_ui::focus_ink_brand() } else { comma_ui::focus_ink_gray() }) } else { (0.0, 0.0, 0L) } }))
@@ -1142,8 +1142,8 @@ pub fn subscription_price(p : comma_app_state::BillingPlanRow) -> String {
 }
 
 ///|
-pub fn is_personal_v2_plan(p : comma_app_state::BillingPlanRow) -> Bool {
-  p.package_code == "comma_personal" && p.credits == 10_000_000L
+pub fn advertises_personal_flash_discount(p : comma_app_state::BillingPlanRow) -> Bool {
+  p.package_code == "comma_personal" && p.credits == 10_000_000L && p.sale_multiplier.unwrap_or("0.125") == "0.125"
 }
 
 ///|
@@ -1151,10 +1151,11 @@ pub fn is_personal_v2_plan(p : comma_app_state::BillingPlanRow) -> Bool {
 /// sale is priced before tax (Stripe adds it at checkout), its credits as display credits with their worth in dollars.
 pub fn subscription_detail(p : comma_app_state::BillingPlanRow) -> String {
   let price = subscription_price(p)
-  if is_personal_v2_plan(p) {
+  let multiplier = billing_flagship_multiplier(p)
+  if advertises_personal_flash_discount(p) {
     msg("settings_billing_personal_v2_detail_tax", args=[("price", price)])
-  } else if billing_flagship_multiplier(p) != "" {
-    msg("settings_billing_commercial_plan_detail", args=[("price", price), ("credits", format_display_credits(p.credits)), ("multiplier", billing_flagship_multiplier(p))])
+  } else if multiplier != "" {
+    msg("settings_billing_commercial_plan_detail", args=[("price", price), ("credits", format_display_credits(p.credits)), ("multiplier", multiplier)])
   } else {
     msg("settings_billing_plan_detail_tax", args=[("price", price), ("credits", format_display_credits(p.credits)), ("worth", credits_worth(p.credits))])
   }
@@ -1163,10 +1164,13 @@ pub fn subscription_detail(p : comma_app_state::BillingPlanRow) -> String {
 ///|
 pub fn billing_flagship_multiplier(p : comma_app_state::BillingPlanRow) -> String {
   if p.package_version != "2027-01-monthly" { return "" }
-  match p.package_code {
-    "comma_pro" => "0.8"
-    "comma_ultra" => "0.64"
-    _ => ""
+  match p.sale_multiplier {
+    Some(multiplier) => multiplier
+    None => match p.package_code {
+      "comma_pro" => "0.8"
+      "comma_ultra" => "0.64"
+      _ => ""
+    }
   }
 }
 

@@ -19,6 +19,7 @@ defmodule Comma.Plugins do
   """
   def list(user, session, workspace_id, opts \\ []) do
     client = Keyword.get(opts, :client)
+    locale = opts[:locale] || Comma.Locale.resolve(user, nil)
 
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
          {:ok, definitions} <- list_definitions(workspace),
@@ -30,7 +31,10 @@ defmodule Comma.Plugins do
       plugins =
         definitions
         |> Enum.filter(&(product_plugin?(&1) and offered_to_client?(workspace, client, &1)))
-        |> Enum.map(&public_plugin(&1, enablement_by_id, installed_plugin_ids))
+        |> Enum.map(fn definition ->
+          public_plugin(definition, enablement_by_id, installed_plugin_ids)
+          |> Comma.Plugins.Localization.project(definition, locale)
+        end)
 
       {:ok, plugins}
     end
@@ -103,10 +107,10 @@ defmodule Comma.Plugins do
   (`plugin.request_install`, a card in the Router chat) then returns installed,
   however the person installed it.
   """
-  def install(user, session, workspace_id, plugin_id) do
+  def install(user, session, workspace_id, plugin_id, opts \\ []) do
     with :ok <- ensure_legacy_install_preconditions(user, session, workspace_id, plugin_id),
-         {:ok, plugin} <- install_record_only(user, session, workspace_id, plugin_id) do
-      settle_install_requests(workspace_id, plugin_id)
+         {:ok, plugin} <- install_record_only(user, session, workspace_id, plugin_id, opts) do
+      settle_install_requests(workspace_id, plugin_id, user)
       {:ok, plugin}
     end
   end
@@ -135,9 +139,9 @@ defmodule Comma.Plugins do
         if match?({:ok, _}, result) do
           deferred
           |> Enum.reverse()
-          |> Enum.uniq()
-          |> Enum.each(fn {workspace_id, plugin_id} ->
-            end_install_requests(workspace_id, plugin_id)
+          |> Enum.uniq_by(fn {ws_id, pid, _} -> {ws_id, pid} end)
+          |> Enum.each(fn {workspace_id, plugin_id, locale} ->
+            end_install_requests(workspace_id, plugin_id, locale)
           end)
         end
 
@@ -152,13 +156,15 @@ defmodule Comma.Plugins do
   Ends every Router call waiting for the plugin as installed. An install ends
   them itself; an installed Feishu or Lark ends them when its owner signs in.
   """
-  def settle_install_requests(workspace_id, plugin_id) do
+  def settle_install_requests(workspace_id, plugin_id, user \\ nil) do
+    locale = Comma.Locale.resolve(user, nil)
+
     case Process.get(@deferred_settlements) do
       deferred when is_list(deferred) ->
-        Process.put(@deferred_settlements, [{workspace_id, plugin_id} | deferred])
+        Process.put(@deferred_settlements, [{workspace_id, plugin_id, locale} | deferred])
 
       nil ->
-        end_install_requests(workspace_id, plugin_id)
+        end_install_requests(workspace_id, plugin_id, locale)
     end
   end
 
@@ -168,8 +174,8 @@ defmodule Comma.Plugins do
   reconcilers (`CommaWeb.PluginConnections`) that settle cards strictly after
   the `Comma.Repo` transaction commits.
   """
-  def install_record_only(user, session, workspace_id, plugin_id) do
-    with {:ok, plugin} <- mutate(user, session, workspace_id, plugin_id, :enable_group),
+  def install_record_only(user, session, workspace_id, plugin_id, opts \\ []) do
+    with {:ok, plugin} <- mutate(user, session, workspace_id, plugin_id, :enable_group, opts),
          :ok <- PluginInstallations.mark_installed(workspace_id, plugin_id) do
       {:ok, Map.put(plugin, "installed", true)}
     end
@@ -192,9 +198,9 @@ defmodule Comma.Plugins do
 
   # Never changes the install's result. Runs strictly after any Comma.Repo
   # transaction commits via `settling_installs_after_commit/1`.
-  defp end_install_requests(workspace_id, plugin_id) do
+  defp end_install_requests(workspace_id, plugin_id, locale) do
     with {:ok, workspace} <- Workspaces.get(workspace_id) do
-      _ = Comma.HomeOnboarding.seed_for_plugin(workspace, plugin_id, nil)
+      _ = Comma.HomeOnboarding.seed_for_plugin(workspace, plugin_id, nil, locale: locale)
 
       CapabilityRequests.complete_plugin_install(
         workspace["default_group_id"],
@@ -208,8 +214,8 @@ defmodule Comma.Plugins do
       :ok
   end
 
-  def uninstall(user, session, workspace_id, plugin_id) do
-    with {:ok, plugin} <- uninstall_record_only(user, session, workspace_id, plugin_id) do
+  def uninstall(user, session, workspace_id, plugin_id, opts \\ []) do
+    with {:ok, plugin} <- uninstall_record_only(user, session, workspace_id, plugin_id, opts) do
       _ = maybe_cleanup_home_widget_for_plugin(user, workspace_id, plugin_id)
       {:ok, plugin}
     end
@@ -230,14 +236,14 @@ defmodule Comma.Plugins do
   @doc """
   Disables the plugin in Salix and marks it uninstalled in `Comma.Repo`.
   """
-  def uninstall_record_only(user, session, workspace_id, plugin_id) do
-    with {:ok, plugin} <- mutate(user, session, workspace_id, plugin_id, :disable_group),
+  def uninstall_record_only(user, session, workspace_id, plugin_id, opts \\ []) do
+    with {:ok, plugin} <- mutate(user, session, workspace_id, plugin_id, :disable_group, opts),
          :ok <- PluginInstallations.mark_uninstalled(workspace_id, plugin_id) do
       {:ok, Map.put(plugin, "installed", false)}
     end
   end
 
-  defp mutate(user, session, workspace_id, plugin_id, operation) do
+  defp mutate(user, session, workspace_id, plugin_id, operation, opts) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
          :ok <- validate_plugin_id(plugin_id),
          {:ok, _definition} <- get_product_definition(workspace, plugin_id),
@@ -247,7 +253,7 @@ defmodule Comma.Plugins do
              workspace["default_group_id"],
              plugin_id
            ]),
-         {:ok, plugins} <- list(user, session, workspace_id),
+         {:ok, plugins} <- list(user, session, workspace_id, Keyword.take(opts, [:locale])),
          plugin when not is_nil(plugin) <- Enum.find(plugins, &(&1["id"] == plugin_id)) do
       {:ok, plugin}
     else
@@ -310,20 +316,21 @@ defmodule Comma.Plugins do
   # Lark and Feishu install by a scan that makes the member's own bot app
   # (`CommaWeb.PluginConnections`). App Store Connect installs in one click with
   # no manual credential form and connects in-task via Comma Browser when needed.
-  defp product_plugin?(%{"plugin_id" => id})
-       when id in ["lark", "feishu", "app-store-connect"],
-       do: true
+  @doc false
+  def product_plugin?(%{"plugin_id" => id})
+      when id in ["lark", "feishu", "app-store-connect"],
+      do: true
 
-  defp product_plugin?(%{"owner_scope" => "system"} = definition) do
+  def product_plugin?(%{"owner_scope" => "system"} = definition) do
     get_in(definition, ["setup", "type"]) == "integration" or
       get_in(definition, ["setup_status", "type"]) == "integration"
   end
 
-  defp product_plugin?(_definition), do: true
+  def product_plugin?(_definition), do: true
 
   defp public_plugin(definition, enablement_by_id, installed_plugin_ids) do
     description =
-      if definition["plugin_id"] == "x-twitter",
+      if definition["owner_scope"] == "system" and definition["plugin_id"] == "x-twitter",
         do: "Read public X posts, users, news, and trends with an App-only Bearer Token.",
         else: clean_description(definition["description"])
 

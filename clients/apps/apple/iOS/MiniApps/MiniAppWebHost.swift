@@ -21,7 +21,7 @@ final class MiniAppWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, MiniAp
         self.session = session
         self.dark = dark
         guard let url = Bundle.main.url(forResource: "mini-app-host", withExtension: "js") else {
-            throw CoreError(code: "unavailable", message: "The app runtime is missing.")
+            throw CoreError(code: "unavailable", message: String(localized: "The app runtime is missing."))
         }
         let source = try String(contentsOf: url, encoding: .utf8)
         let configuration = WKWebViewConfiguration()
@@ -61,7 +61,7 @@ final class MiniAppWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, MiniAp
                     try Task.checkCancellation()
                     guard let path = file.string("path"), let mime = file.string("mime"),
                           let encoded = file.object("data")?.string("$bytes"), let bytes = Data(base64Encoded: encoded) else {
-                        throw CoreError(code: "invalid", message: "The app bundle is invalid.")
+                        throw CoreError(code: "invalid", message: String(localized: "The app bundle is invalid."))
                     }
                     _ = try await javascript("commaMiniAppHost.begin(path, mime);", ["path": path, "mime": mime])
                     for offset in stride(from: 0, to: bytes.count, by: 48 * 1024) {
@@ -138,7 +138,7 @@ final class MiniAppWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, MiniAp
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        session?.failed(CoreError(code: "unavailable", message: "The app stopped. Close it and open it again."))
+        session?.failed(CoreError(code: "unavailable", message: String(localized: "The app stopped. Close it and open it again.")))
         stop()
     }
 

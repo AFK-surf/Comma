@@ -20,7 +20,7 @@ defmodule Comma.EmailDelivery.Postmark do
 
   @impl true
   def send_login_code(email, code, opts) do
-    message = Comma.EmailDelivery.render(opts[:purpose], code, opts)
+    message = Comma.EmailDelivery.render(opts[:purpose] || opts["purpose"], code, opts)
 
     from_email()
     |> SalixStore.Postmark.send_email(

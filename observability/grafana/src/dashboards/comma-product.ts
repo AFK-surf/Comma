@@ -9,7 +9,7 @@ export const commaProductSlug = "comma-product";
 const selector = 'namespace="comma",workload="comma"';
 
 export const clientRelay24hQueries = {
-  "428/24h-outcome": `sum by (outcome) (increase(comma_product_client_relay_sessions_total{${selector}}[24h]))`,
+  "428/24h-outcome": `sum by (variant, platform, outcome) (increase(comma_product_client_relay_sessions_total{${selector}}[24h])) > 0`,
   "429/24h-drops": `sum by (reason) (increase(comma_product_client_relay_drops_total{${selector}}[24h]))`,
 };
 

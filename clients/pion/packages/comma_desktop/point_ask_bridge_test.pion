@@ -2,6 +2,7 @@ import "comma_app_state"
 import "comma_bridge"
 import "comma_protocol"
 import "comma_tls"
+import "hostapi"
 import "json"
 import "signals"
 import "ui"
@@ -38,6 +39,7 @@ fn pta_server(label : String) -> (String,PointServer,String) {
   debug_assert(fs_mkdir_private(root),"runtime directory")
   let server = match point_listen(root,"/tmp") { Some(s) => s; None => panic("listen") }
   let config = json::parse(ls_fs_read_text(server.pairing).unwrap_or("")).unwrap_or(json::Json::Null)
+  debug_assert(config.get("physicalCoords").is_none(),"only Windows advertises physical pixels")
   let path = config.get_str("socketPath").unwrap_or("")
   debug_assert(config.get_i64("pid") == Some(unsafe { comma_proc_pid() }.to_int64()) && config.get_str("token") == Some(server.token) && server.token.length() == 64,"Swift pairing")
   debug_assert(unsafe { comma_point_mode(path.as_cstr(),1) } == 384 && unsafe { comma_point_mode(server.pairing.as_cstr(),0) } == 384,"owned socket and file 0600")
@@ -50,6 +52,18 @@ fn pta_close(root : String, server : PointServer, path : String) -> Unit {
   debug_assert(ls_fs_rmdir_empty(root + "/computer-use") && ls_fs_rmdir_empty(root),"no temporary files")
 }
 
+fn pta_is_lower_hex(s : String) -> Bool {
+  let bytes = s.to_bytes()
+  if bytes.length() == 0 { return false }
+  let mut i = 0
+  while i < bytes.length() {
+    let b = bytes[i].to_int()
+    if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    i = i + 1
+  }
+  true
+}
+
 test "point bridge: Swift pairing, authentication, framing, FIFO, expiry and disposal" {
   if desktop_os() == DesktopOs::Windows { return }
   let (root,s,path) = pta_server("fifo")
@@ -57,6 +71,16 @@ test "point bridge: Swift pairing, authentication, framing, FIFO, expiry and dis
   let seen : Array[PointJob] = []
   let step = fn() { debug_assert(s.step(fn() { now.v },fn(j) { seen.push(j) }),"listener") }
   let ask = fn(op : String) { pta_connect(path,"{\"token\":\"" + s.token + "\",\"op\":\"" + op + "\"}") }
+  // Empty EOF probe (half-closed with 0 bytes): server must close with 0 reply bytes and zero dispatch.
+  let probe = match comma_tls::local_ipc_connect(path,1000) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(comma_tls::test_local_ipc_finish_write(probe),"half-close empty probe")
+  step()
+  match probe.read(64,1000) {
+    Ok(b) => debug_assert(b.length() == 0,"empty EOF probe receives clean EOF without error reply")
+    Err(e) => debug_assert(e != "timeout","empty EOF probe closed promptly")
+  }
+  probe.close()
+  debug_assert(seen.length() == 0,"empty EOF probe does not dispatch")
   let invalid = pta_connect(path,"{\"token\":\"" + s.token.slice(0,63) + "!\",\"op\":\"open\"}")
   step()
   debug_assert(pta_read(invalid).get_str("error") == Some("unauthorized") && seen.length() == 0,"wrong last byte")
@@ -120,6 +144,122 @@ test "point bridge: a caller that only finished sending is answered; one that ha
   pta_close(root,s,path)
 }
 
+test "point bridge: transient accept_failed survives and serves next valid state request" {
+  if desktop_os() == DesktopOs::Windows { return }
+  let (root,s,path) = pta_server("accept-recover")
+  let pairing_before = ls_fs_read_text(s.pairing).unwrap_or("")
+  let seen : Array[PointJob] = []
+  // Simulate Windows ERROR_NO_DATA (client disconnected before ConnectNamedPipe completed) on first step.
+  let survived = s.step_with(fn() { 10L }, fn(j) { seen.push(j) }, fn() { false }, fn(_) { Err("accept_failed") })
+  debug_assert(survived && s.accept_errors == 1, "transient accept_failed must not kill listener")
+  debug_assert(ls_fs_read_text(s.pairing).unwrap_or("") == pairing_before, "pairing file preserved after transient accept_failed")
+
+  // Next valid client with the published token succeeds and resets accept_errors.
+  let c = pta_connect(path, "{\"token\":\"" + s.token + "\",\"op\":\"state\"}")
+  debug_assert(s.step(fn() { 20L }, fn(j) { seen.push(j) }), "real accept after transient error")
+  debug_assert(s.accept_errors == 0 && seen.length() == 1 && seen[0].command.op == "state", "valid state request dispatched")
+  seen[0].finish("{\"ok\":true,\"state\":{\"active\":false}}")
+  debug_assert(s.step(fn() { 30L }, fn(j) { seen.push(j) }), "reply step")
+  let resp = pta_read(c)
+  debug_assert(resp.get_bool("ok") == Some(true), "client received state reply after transient accept_failed")
+  debug_assert(resp.get("state").unwrap_or(json::Json::Null).get_bool("active") == Some(false), "state payload intact")
+
+  // Active shutdown exits immediately on the first accept_failed without backoff.
+  debug_assert(!s.step_with(fn() { 40L }, fn(_) { () }, fn() { true }, fn(_) { Err("accept_failed") }), "stopped listener exits at once")
+
+  // Consecutive permanent accept_failed hits bounded cap instead of looping forever.
+  for i in 0..<15 {
+    debug_assert(s.step_with(fn() { 50L }, fn(_) { () }, fn() { false }, fn(_) { Err("accept_failed") }), "below cap step " + i.to_string())
+  }
+  debug_assert(!s.step_with(fn() { 60L }, fn(_) { () }, fn() { false }, fn(_) { Err("accept_failed") }), "permanent accept_failed exits at cap")
+  pta_close(root,s,path)
+}
+
+test "point bridge: exclusive bind preserves active pairing and idempotent close never deletes replacement" {
+  if desktop_os() == DesktopOs::Windows { return }
+  let (root,a,path) = pta_server("exclusive")
+  let a_raw = ls_fs_read_text(a.pairing).unwrap_or("")
+  debug_assert(a_raw != "", "A pairing published")
+
+  // B fails to bind while A holds the exclusive listener: A's pairing must remain byte-for-byte intact.
+  debug_assert(point_listen(root, "/tmp").is_none(), "second concurrent listener fails closed")
+  debug_assert(ls_fs_read_text(a.pairing).unwrap_or("") == a_raw, "failed bind B leaves A pairing byte-for-byte intact")
+
+  // Close A, publish B, then call A.close() again: B's pairing and listener must be untouched.
+  a.close()
+  debug_assert(!ls_fs_exists(a.pairing), "A closed removes A pairing")
+  let b = match point_listen(root, "/tmp") { Some(s) => s; None => panic("B listen after A close") }
+  let b_raw = ls_fs_read_text(b.pairing).unwrap_or("")
+  debug_assert(b_raw != "" && b.token != a.token, "B published fresh pairing")
+
+  a.close()
+  debug_assert(ls_fs_read_text(b.pairing).unwrap_or("") == b_raw, "repeat A.close() never removes B pairing")
+
+  let seen : Array[PointJob] = []
+  let c = pta_connect(path, "{\"token\":\"" + b.token + "\",\"op\":\"state\"}")
+  debug_assert(b.step(fn() { 10L }, fn(j) { seen.push(j) }), "B still accepts after repeat A.close()")
+  debug_assert(seen.length() == 1, "B dispatched request")
+  seen[0].finish("{\"ok\":true}")
+  debug_assert(b.step(fn() { 20L }, fn(j) { seen.push(j) }), "B reply")
+  debug_assert(pta_read(c).get_bool("ok") == Some(true), "B serves client cleanly")
+  pta_close(root,b,path)
+}
+
+test "point bridge: first close preserves pairing file overwritten with another token" (w : World) {
+  let is_win = desktop_os() == DesktopOs::Windows
+  let base_tmp = if is_win {
+    let t = env_get(w, "TEMP").unwrap_or("")
+    if t != "" { point_path(t) } else { point_path(env_get(w, "TMP").unwrap_or("")) }
+  } else {
+    "/tmp"
+  }
+  if base_tmp == "" { return }
+  let root = point_join(base_tmp, "pta-" + unsafe { comma_proc_pid() }.to_string() + "-token-guard", is_win)
+  debug_assert(unsafe { comma_point_private_dir(root.as_cstr()) } == 1, "private runtime root")
+  let a = match point_listen(root, base_tmp) { Some(s) => s; None => panic("listen") }
+  let path = point_socket(root, base_tmp)
+  let dir = point_join(root, "computer-use", is_win)
+  let other_token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  debug_assert(other_token != a.token, "distinct replacement token")
+  let replacement = comma_protocol::encode(comma_protocol::jobj([
+    ("socketPath", comma_protocol::jstr(path)),
+    ("token", comma_protocol::jstr(other_token)),
+    ("pid", json::Json::Int(99999L)),
+  ])) + "\n"
+  debug_assert(fs_write_atomic(a.pairing, replacement), "overwrite pairing with replacement token")
+  // First call to a.close() must check the pairing token and leave the overwritten file untouched.
+  a.close()
+  debug_assert(ls_fs_exists(a.pairing), "first a.close() must not delete pairing with foreign token")
+  debug_assert(ls_fs_read_text(a.pairing).unwrap_or("") == replacement, "overwritten pairing content preserved verbatim")
+  debug_assert(comma_tls::local_ipc_connect(path, 50).is_err(), "listener endpoint still closed")
+  debug_assert(ls_fs_remove(a.pairing), "clean up test replacement pairing")
+  debug_assert(ls_fs_rmdir_empty(dir) && ls_fs_rmdir_empty(root), "temp dirs cleaned")
+}
+
+test "point bridge: coordinate space defaults to logical and only Windows accepts physical pixels" {
+  let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let parse = fn(field : String, win : Bool) {
+    point_parse("{\"token\":\"" + token + "\",\"op\":\"hover\",\"x\":1950,\"y\":75" + field + "}", token, win)
+  }
+  for win in [true, false] {
+    for field in ["", ",\"coordinateSpace\":\"logical\""] {
+      match parse(field, win) { Ok(cmd) => debug_assert(!cmd.physical,"logical"); Err(e) => panic(e) }
+    }
+    for bad in ["null", "1", "true", "\"\"", "\"screen\""] {
+      match parse(",\"coordinateSpace\":" + bad, win) {
+        Err(e) => debug_assert(json::parse(e).unwrap_or(json::Json::Null).get_str("error") == Some("invalid_argument"),"invalid space")
+        Ok(_) => panic("invalid coordinateSpace accepted")
+      }
+    }
+  }
+  let field = ",\"coordinateSpace\":\"physical\""
+  match parse(field, true) {
+    Ok(cmd) => debug_assert(cmd.physical && cmd.x == Some(1950.0) && cmd.y == 75.0,"preserve physical pixels")
+    Err(e) => panic(e)
+  }
+  debug_assert(parse(field, false).is_err(),"logical only off Windows")
+}
+
 test "point bridge: drive the installed PointAskHost through the socket" {
   if desktop_os() == DesktopOs::Windows { return }
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
@@ -141,7 +281,15 @@ test "point bridge: drive the installed PointAskHost through the socket" {
   b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
   debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
   app.settle(); h.sync_from_core()
-  let (root,server,path) = pta_server("drive")
+  let (root,local,path) = pta_server("drive")
+  // Exercise both Windows coordinate spaces on a local socket with a 150% display.
+  let server = PointServer::{ ..local, win: true }
+  let monitor = (1280.0,0.0,1280.0,720.0)
+  h.display_at = fn(x,y,physical) {
+    if !physical { point_display_at(x,y,false) }
+    else if x >= 1920.0 && x < 3840.0 { Some(PointDisplay::{full:monitor,work:monitor,scale:1.5}) } else { None }
+  }
+  h.physical_to_dip = fn(x,y) { Some((x/1.5,y/1.5,1.5)) }
   let now = signals::ref_new(100L)
   h.now_ms = fn() { now.v }
   let step = fn() { debug_assert(server.step(h.now_ms,fn(job) { h.drive(job) }),"step") }
@@ -179,8 +327,39 @@ test "point bridge: drive the installed PointAskHost through the socket" {
   let failed = finish(send)
   debug_assert(failed.get_str("error") == Some("send_failed") && failed.get("state").unwrap_or(json::Json::Null).get_str("status") == Some("error"),"send failure reflected")
   debug_assert(state(start("\"cancel\"")).get_bool("active") == Some(false),"cancel")
+  let outside = start("\"hover\",\"coordinateSpace\":\"physical\",\"x\":4000,\"y\":40")
+  debug_assert(finish(outside).get_str("error") == Some("invalid_argument"),"no fallback monitor")
+  let frames : Array[(Int,Double,Double,Double,Double)] = []
+  let native = hostapi::host_ext()
+  let previous = native.window_set_frame
+  native.window_set_frame = fn(wid,x,y,w,height) { frames.push((wid,x,y,w,height)); previous(wid,x,y,w,height) }
+  h.window_scale = fn(_) { 1.0 }
+  let pixels = start("\"hover\",\"coordinateSpace\":\"physical\",\"x\":1950,\"y\":105,\"expectedWindowId\":34")
+  debug_assert(queue[queue.length()-1].physical && h.state.untracked().ox == 1280.0,"physical display origin in DIP")
+  debug_assert(frames == [(h.overlay,1920.0,0.0,1280.0,720.0),(h.overlay,1280.0,0.0,1280.0,720.0)],"move from 100% to 150% before applying the DIP frame")
+  frames.clear()
+  emit(hit)
+  debug_assert(state(pixels).get_str("summary") == Some("Sales"),"physical hover")
+  let repeat = start("\"select\",\"expectedWindowId\":34")
+  let pick = queue[queue.length()-1]
+  debug_assert(pick.physical && pick.x == 1950.0 && pick.y == 105.0 && pick.mode == 1,"select keeps the hover space")
+  emit(snap)
+  debug_assert(state(repeat).get_str("mode") == Some("panel"),"physical capture")
+  h.window_scale = fn(_) { 2.0 }
+  h.set_selection_frame(h.panel,monitor)
+  debug_assert(frames[frames.length()-2] == (h.panel,960.0,0.0,960.0,540.0) && frames[frames.length()-1] == (h.panel,1280.0,0.0,1280.0,720.0),"panel moves from 200% to the selected 150% display")
+  native.window_set_frame = previous
+  let area = start("\"select_region\",\"coordinateSpace\":\"physical\",\"x\":1920,\"y\":90,\"w\":60,\"h\":30,\"expectedWindowId\":34")
+  let center = queue[queue.length()-1]
+  debug_assert(center.physical && center.x == 1950.0 && center.y == 105.0,"physical center preflight")
+  emit(hit)
+  let capture = queue[queue.length()-1]
+  debug_assert(capture.physical && capture.rect == (1920.0,90.0,60.0,30.0) && capture.wid == 34,"physical capture rect")
+  debug_assert(h.state.untracked().drag_preview == Some((1280.0,60.0,40.0,20.0)),"DIP preview")
+  emit("{\"aborted\":true,\"abortReason\":\"target_changed\"}")
+  debug_assert(finish(area).get_str("error") == Some("target_changed"),"physical target guard")
   let region = start("\"select_region\",\"x\":60,\"y\":60,\"w\":160,\"h\":40,\"expectedWindowId\":34")
-  debug_assert(queue[queue.length()-1].x == 140.0,"center preflight")
+  debug_assert(!queue[queue.length()-1].physical && queue[queue.length()-1].x == 140.0,"logical center preflight")
   emit(hit)
   debug_assert(queue[queue.length()-1].mode == 3 && queue[queue.length()-1].wid == 34,"native guard")
   emit("{\"aborted\":true,\"abortReason\":\"target_changed\"}")
@@ -248,4 +427,276 @@ test "point bridge: worker rotates credentials, interrupts accept and removes bo
   })
   debug_assert(!ls_fs_exists(pairing) && unsafe { comma_point_mode(path.as_cstr(),1) } < 0,"worker unpublished")
   debug_assert(ls_fs_rmdir_empty(root + "/computer-use") && ls_fs_rmdir_empty(root),"clean shutdown")
+}
+
+test "point bridge: PointBridge::sync rotates endpoint on real account switch and serves new token" (w : World) {
+  let is_win = desktop_os() == DesktopOs::Windows
+  let base_tmp = if is_win {
+    let t = env_get(w, "TEMP").unwrap_or("")
+    if t != "" { point_path(t) } else { point_path(env_get(w, "TMP").unwrap_or("")) }
+  } else {
+    "/tmp"
+  }
+  if base_tmp == "" { return }
+  let root = point_join(base_tmp, "pta-" + unsafe { comma_proc_pid() }.to_string() + "-acct-sync", is_win)
+  debug_assert(unsafe { comma_point_private_dir(root.as_cstr()) } == 1, "private runtime root")
+  let path = point_socket(root, base_tmp)
+  let dir = point_join(root, "computer-use", is_win)
+  let pairing = point_join(dir, "point-to-ask-bridge.json", is_win)
+
+  let platform = if is_win { comma_app_state::Platform::Windows } else { comma_app_state::Platform::MacOS }
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, platform, false))
+  app.on_step(fn() { b.sync() }); app.start()
+
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(_, _) { () })
+  let hosts : Array[PointAskHost] = []
+  let t = ui::Tester::tree(fn(r) {
+    let _ = r.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }; h.revoked = h.locked
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+
+  let (supervisor, ctx) : (ui::Worker[PointLease, Unit], ui::WorkerCtx[PointLease, Unit]) = ui::Worker::pair()
+  h.endpoint = Some(PointBridge::{supervisor, root, temp: base_tmp, owner: "", current: None})
+  let ready : Channel[Bool] = Channel::new(4)
+
+  let sign_in_and_enable = fn(email : String) -> String {
+    b.act(.TypeEmail(email)); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+    b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+    debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in " + email)
+    app.settle()
+    h.sync_from_core()
+    debug_assert(ready.recv_timeout(3000L) == Ok(Some(true)), "bridge published for " + email)
+    let doc = json::parse(ls_fs_read_text(pairing).unwrap_or("")).unwrap_or(json::Json::Null)
+    debug_assert(doc.get_str("socketPath") == Some(path), "socketPath matches for " + email)
+    debug_assert(unsafe { comma_point_mode(pairing.as_cstr(), 0) } == 384, "pairing mode 0600 for " + email)
+    doc.get_str("token").unwrap_or("")
+  }
+
+  let ask_state = fn(token : String) -> json::Json {
+    let c = pta_connect(path, "{\"token\":\"" + token + "\",\"op\":\"state\"}")
+    let mut got = ""
+    for _ in 0..<200 {
+      h.sync_from_core()
+      match c.read(65536, 15) {
+        Ok(bytes) => { got = bytes.to_string(); break }
+        Err("timeout") => ()
+        Err(e) => panic(e)
+      }
+    }
+    c.close()
+    debug_assert(got.ends_with("\n"), "received JSONL response")
+    json::parse(got).unwrap_or(json::Json::Null)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { run_point_bridge(ctx, fn(ok) { let _ = ready.send(ok) }) })
+
+    // Account 1 activates via PointBridge::sync and serves state.
+    let tok1 = sign_in_and_enable("lin@example.com")
+    let acct1 = app.host.core.account_key()
+    debug_assert(tok1.length() == 64 && acct1 != "", "account 1 active")
+    let r1 = ask_state(tok1)
+    debug_assert(r1.get_bool("ok") == Some(true) && r1.get("state").unwrap_or(json::Json::Null).get_bool("active") == Some(false), "account 1 state served")
+
+    // Sign out tears down endpoint via PointBridge::sync and removes pairing file.
+    b.act(.SignOut)
+    app.settle()
+    h.sync_from_core()
+    debug_assert(app.host.core.account_key() == "", "signed out clears account key")
+    for _ in 0..<600 {
+      if !ls_fs_exists(pairing) { break }
+      unsafe { comma_sleep_ms(5) }
+    }
+    debug_assert(!ls_fs_exists(pairing), "sign out unpublishes pairing file")
+
+    // Re-signing in activates a fresh lease via PointBridge::sync with a rotated token.
+    let tok2 = sign_in_and_enable("mei@example.com")
+    let acct2 = app.host.core.account_key()
+    debug_assert(tok2.length() == 64 && tok2 != tok1 && acct2 != "", "new sign-in rotated token")
+
+    // Old token from account 1 is rejected; new token from account 2 succeeds end-to-end.
+    let stale = ask_state(tok1)
+    debug_assert(stale.get_str("error") == Some("unauthorized"), "account 1 token rejected after switch")
+    let r2 = ask_state(tok2)
+    debug_assert(r2.get_bool("ok") == Some(true) && r2.get("state").unwrap_or(json::Json::Null).get_bool("active") == Some(false), "account 2 state served with new token")
+
+    h.shutdown()
+  })
+
+  t.dispose()
+  debug_assert(!ls_fs_exists(pairing), "pairing removed on shutdown")
+  debug_assert(comma_tls::local_ipc_connect(path, 50).is_err(), "endpoint closed on shutdown")
+  debug_assert(ls_fs_rmdir_empty(dir) && ls_fs_rmdir_empty(root), "temp dirs cleaned")
+}
+
+test "point bridge: Windows path normalization and named pipe derivation" {
+  debug_assert(point_path_for("C:\\Users\\Lin\\AppData\\..\\Local\\Comma\\", true) == "C:\\Users\\Lin\\Local\\Comma","drive path with .. and trailing backslash")
+  debug_assert(point_path_for("C:/Users/Lin/./a/../b/", true) == "C:\\Users\\Lin\\b","drive path with forward slashes")
+  debug_assert(point_path_for("C:\\", true) == "C:\\","drive root preserved")
+  debug_assert(point_path_for("C:/", true) == "C:\\","drive root forward slash")
+  debug_assert(point_path_for("C:\\..\\..\\foo", true) == "C:\\foo","cannot escape drive root")
+  debug_assert(point_path_for("C:\\用户\\a\\..\\b\\\\.\\", true) == "C:\\用户\\b","Unicode Windows path")
+  debug_assert(point_path_for("\\\\fileserver\\share\\a\\..\\b\\", true) == "\\\\fileserver\\share\\b","UNC path normalized")
+  debug_assert(point_path_for("\\\\fileserver\\share\\", true) == "\\\\fileserver\\share","UNC root preserved")
+  debug_assert(point_path_for("a/b\\..\\c", true) == "a\\c","relative Windows path")
+  debug_assert(point_join("C:\\Users\\Lin\\Comma", "computer-use", true) == "C:\\Users\\Lin\\Comma\\computer-use","Windows join")
+  debug_assert(point_join("C:\\", "computer-use", true) == "C:\\computer-use","Windows drive root join")
+
+  let p1 = point_socket_for("C:\\Users\\Lin\\AppData\\Roaming\\Comma", "C:\\Temp", true)
+  let p2 = point_socket_for("c:/users/lin/appdata/roaming/comma/", "D:\\OtherTemp", true)
+  let p3 = point_socket_for("C:\\Users\\Lin\\skip\\..\\AppData\\Roaming\\Comma", "", true)
+  let p4 = point_socket_for("C:\\Users\\Lin\\AppData\\Roaming\\Comma2", "C:\\Temp", true)
+  debug_assert(p1.starts_with("\\\\.\\pipe\\comma-pta-"),"Windows named pipe prefix")
+  debug_assert(p1.to_bytes().length() == 43,"fixed 43-byte pipe name")
+  debug_assert(pta_is_lower_hex(p1.slice(19, 43)),"24 lowercase hex chars")
+  debug_assert(p1 == p2 && p1 == p3,"case, separator, and relative-segment invariant pipe derivation")
+  debug_assert(p1 != p4,"distinct roots map to distinct pipes")
+
+  let long_buf = StringBuilder::new()
+  long_buf.write_string("C:\\Users\\Lin\\")
+  for _ in 0..<24 { long_buf.write_string("nested_dir\\") }
+  let p_long = point_socket_for(long_buf.to_string(), "", true)
+  debug_assert(p_long.starts_with("\\\\.\\pipe\\comma-pta-") && p_long.to_bytes().length() == 43,"long root still fits pipe limits")
+}
+
+test "point bridge: Windows point_listen state machine skips pipe chmod/mode and cleans up on failure" {
+  let root = "C:\\Users\\Lin\\AppData\\Roaming\\Comma"
+  let expected_dir = "C:\\Users\\Lin\\AppData\\Roaming\\Comma\\computer-use"
+  let expected_pairing = "C:\\Users\\Lin\\AppData\\Roaming\\Comma\\computer-use\\point-to-ask-bridge.json"
+  let expected_pipe = point_socket_for(root, "C:\\Temp", true)
+  let backing_base = "/tmp/pta-" + unsafe { comma_proc_pid() }.to_string() + "-win-sm"
+  if desktop_os() != DesktopOs::Windows {
+    debug_assert(fs_mkdir_private(backing_base), "backing temp dir")
+  }
+  let run_case = fn(
+    label : String,
+    fail_dir : Bool,
+    fail_listen : Bool,
+    fail_write : Bool,
+    fail_harden : Bool,
+    pairing_mode : Int,
+  ) -> (Option[PointServer], Array[String], Array[String], Array[String], Int, Array[(String, Int)], Array[(String, String)], Array[String]) {
+    let dirs : Array[String] = []
+    let listened : Array[String] = []
+    let removed : Array[String] = []
+    let chmod_calls = signals::ref_new(0)
+    let mode_calls : Array[(String, Int)] = []
+    let written : Array[(String, String)] = []
+    let hardened : Array[String] = []
+    let backing_sock = if desktop_os() == DesktopOs::Windows {
+      "\\\\.\\pipe\\comma-pta-sm-" + unsafe { comma_proc_pid() }.to_string() + "-" + label
+    } else {
+      backing_base + "/" + label + ".sock"
+    }
+    let ops = PointListenOps::{
+      private_dir: fn(d) { dirs.push(d); !fail_dir },
+      remove_file: fn(p) { removed.push(p); true },
+      random_token: fn() { "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+      listen: fn(sock) {
+        listened.push(sock)
+        if fail_listen { Err("listen_failed") } else { comma_tls::local_ipc_listen_private(backing_sock) }
+      },
+      pid: fn() { 4242L },
+      chmod_socket: fn(_) { chmod_calls.v = chmod_calls.v + 1; true },
+      write_atomic: fn(p, payload) { written.push((p, payload)); !fail_write },
+      harden_file: fn(p) { hardened.push(p); !fail_harden },
+      check_mode: fn(p, sock) { mode_calls.push((p, sock)); if sock == 0 { pairing_mode } else { 384 } },
+    }
+    let res = point_listen_with(root, "C:\\Temp", true, ops)
+    (res, dirs, listened, removed, chmod_calls.v, mode_calls, written, hardened)
+  }
+
+  // 1. Happy path: only computer-use dir checked, no pre-remove before listen, no chmod/mode on pipe, pairing written + hardened + mode-verified.
+  let (ok_srv, dirs, listened, removed, chmod_calls, mode_calls, written, hardened) =
+    run_case("ok", false, false, false, false, 384)
+  let srv = match ok_srv { Some(s) => s; None => panic("expected Windows point_listen success") }
+  debug_assert(dirs.length() == 1 && dirs[0] == expected_dir, "only computer-use dir checked, never pipe parent")
+  debug_assert(listened.length() == 1 && listened[0] == expected_pipe, "listener bound to Windows named pipe")
+  debug_assert(chmod_calls == 0, "never chmod Windows named pipe")
+  debug_assert(mode_calls.length() == 1 && mode_calls[0].0 == expected_pairing && mode_calls[0].1 == 0, "only pairing file mode checked")
+  debug_assert(hardened.length() == 1 && hardened[0] == expected_pairing, "pairing file hardened")
+  debug_assert(removed.length() == 0, "never remove pairing before acquiring exclusive listener")
+  debug_assert(written.length() == 1, "pairing written once")
+  debug_assert(written[0].0 == expected_pairing, "pairing path matches")
+  let doc = json::parse(written[0].1).unwrap_or(json::Json::Null)
+  debug_assert(doc.get_str("socketPath") == Some(expected_pipe), "pairing socketPath is Windows pipe")
+  debug_assert(doc.get_bool("physicalCoords") == Some(true), "advertise physical screen coordinates")
+  debug_assert(doc.get_str("token") == Some(srv.token) && srv.token.length() == 64, "pairing token matches")
+  debug_assert(doc.get_i64("pid") == Some(4242L), "pairing pid matches")
+  srv.listener.close()
+
+  // 2. Private dir failure stops before listen without removing pairing.
+  let (d_srv, _, d_listened, d_removed, _, _, _, _) = run_case("dir", true, false, false, false, 384)
+  debug_assert(d_srv.is_none() && d_listened.length() == 0 && d_removed.length() == 0, "dir failure stops before listen")
+
+  // 3. Listen failure stops before write and never removes existing pairing.
+  let (l_srv, _, _, l_removed, _, _, l_written, _) = run_case("listen", false, true, false, false, 384)
+  debug_assert(l_srv.is_none() && l_written.length() == 0 && l_removed.length() == 0, "listen failure preserves active pairing")
+
+  // 4. Write failure cleans up pairing and closes listener.
+  let (w_srv, _, _, w_removed, _, _, _, w_hardened) = run_case("write", false, false, true, false, 384)
+  debug_assert(w_srv.is_none() && w_removed.length() == 1 && w_hardened.length() == 0, "write failure cleans up")
+
+  // 5. Harden failure cleans up pairing and closes listener.
+  let (h_srv, _, _, h_removed, _, h_modes, _, _) = run_case("harden", false, false, false, true, 384)
+  debug_assert(h_srv.is_none() && h_removed.length() == 1 && h_modes.length() == 0, "harden failure cleans up")
+
+  // 6. Loose pairing mode (-1) cleans up pairing and closes listener.
+  let (m_srv, _, _, m_removed, _, m_modes, _, _) = run_case("mode", false, false, false, false, -1)
+  debug_assert(m_srv.is_none() && m_removed.length() == 1 && m_modes.length() == 1, "bad mode cleans up")
+
+  if desktop_os() != DesktopOs::Windows {
+    debug_assert(ls_fs_rmdir_empty(backing_base), "backing temp dir cleaned")
+  }
+}
+
+test "point bridge: cross-platform worker lifecycle and account switch rotation" (w : World) {
+  let is_win = desktop_os() == DesktopOs::Windows
+  let base_tmp = if is_win {
+    let t = env_get(w, "TEMP").unwrap_or("")
+    if t != "" { point_path(t) } else { point_path(env_get(w, "TMP").unwrap_or("")) }
+  } else {
+    "/tmp"
+  }
+  if base_tmp == "" { return }
+  let root = point_join(base_tmp, "pta-" + unsafe { comma_proc_pid() }.to_string() + "-xplat", is_win)
+  debug_assert(unsafe { comma_point_private_dir(root.as_cstr()) } == 1, "private runtime root")
+  let path = point_socket(root, base_tmp)
+  let dir = point_join(root, "computer-use", is_win)
+  let pairing = point_join(dir, "point-to-ask-bridge.json", is_win)
+  let (supervisor, ctx) : (ui::Worker[PointLease, Unit], ui::WorkerCtx[PointLease, Unit]) = ui::Worker::pair()
+  let ep = PointBridge::{supervisor, root, temp: base_tmp, owner: "", current: None}
+  let ready : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { run_point_bridge(ctx, fn(ok) { debug_assert(ready.send(ok), "ready") }) })
+    let begin = fn() {
+      let (worker, events) : (ui::Worker[Unit, PointJob], ui::WorkerCtx[Unit, PointJob]) = ui::Worker::pair()
+      let stop = comma_tls::Interrupt::new()
+      ep.current = Some((worker, stop))
+      debug_assert(supervisor.send(PointLease::{root, temp: base_tmp, stop, ctx: events}), "activate")
+      debug_assert(ready.recv() == Some(true), "published")
+      let doc = json::parse(ls_fs_read_text(pairing).unwrap_or("")).unwrap_or(json::Json::Null)
+      debug_assert(doc.get_str("socketPath") == Some(path), "pairing socketPath matches")
+      debug_assert(unsafe { comma_point_mode(pairing.as_cstr(), 0) } == 384, "pairing mode 0600")
+      doc.get_str("token").unwrap_or("")
+    }
+    let tok1 = begin()
+    let bad1 = pta_connect(path, "{\"token\":\"" + tok1.slice(0, 63) + "!\",\"op\":\"state\"}")
+    debug_assert(pta_read(bad1).get_str("error") == Some("unauthorized"), "bad token rejected on first lease")
+    ep.stop()
+    let tok2 = begin()
+    debug_assert(tok2 != tok1 && tok1.length() == 64 && tok2.length() == 64, "rotated token")
+    let stale = pta_connect(path, "{\"token\":\"" + tok1 + "\",\"op\":\"open\"}")
+    debug_assert(pta_read(stale).get_str("error") == Some("unauthorized"), "old token rejected after rotation")
+    ep.stop()
+    supervisor.close()
+  })
+  debug_assert(!ls_fs_exists(pairing), "pairing removed on shutdown")
+  debug_assert(comma_tls::local_ipc_connect(path, 50).is_err(), "endpoint closed on shutdown")
+  debug_assert(ls_fs_rmdir_empty(dir) && ls_fs_rmdir_empty(root), "temp dirs cleaned")
 }

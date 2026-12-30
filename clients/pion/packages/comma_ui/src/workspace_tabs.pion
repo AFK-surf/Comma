@@ -1,0 +1,154 @@
+// Design-system primitives and geometry tokens for Comma Desktop's 36pt Workspace Multi-Tab WindowBar.
+// Pure DS layer (`comma_ui`): depends only on `comma_tokens`, `paint`, and `view` (zero business/state coupling).
+
+import "comma_tokens"
+import "paint"
+import "view"
+
+///|
+/// Desktop WindowBar height (`36pt` = `h-9`: `4pt` top + `28pt` tabs + `4pt` bottom).
+pub let desktop_window_bar_height : Double = tw(9.0)
+
+///|
+/// Vertical titlebar shift (`-4.0pt`) passed to `ui::window_buttons_down_for(0, by, 0.0)` so Invar's macOS `MBWindow`
+/// (`_titlebarHeight = 44 + 2 * down`) shrinks from `44pt` (`h-11`) to `36pt` (`h-9`), centering real AppKit traffic
+/// lights vertically at `y = 18.0pt` (`x = 16.0pt` -> red close center `(22.0pt, 18.0pt)`).
+pub let desktop_traffic_lights_buttons_down : Double = (desktop_window_bar_height - tw(11.0)) * 0.5
+
+///|
+/// Workspace tab pill height (`28pt` = `h-7`, `radius_md` = `8pt`).
+pub let workspace_tab_height : Double = tw(7.0)
+
+///|
+/// Pinned icon-only workspace tab width (`28pt × 28pt` = `size-7`).
+pub let workspace_tab_pin_width : Double = tw(7.0)
+
+///|
+/// Minimum normal workspace tab width before horizontal overflow activates (`112pt` = `min-w-28`).
+pub let workspace_tab_min_width : Double = tw(28.0)
+
+///|
+/// Maximum uniform flex normal workspace tab width (`200pt` = `max-w-50`).
+pub let workspace_tab_max_width : Double = tw(50.0)
+
+///|
+/// Gap between adjacent workspace tab pills (`4pt`, `space_xs`).
+pub let workspace_tab_gap : Double = comma_tokens::space_xs
+
+///|
+/// Resting inactive workspace tab content opacity (`52%`).
+pub let workspace_tab_inactive_alpha : Double = 0.52
+
+///|
+/// Hovered inactive workspace tab content opacity (`78%`).
+pub let workspace_tab_hover_alpha : Double = 0.78
+
+///|
+/// Coaxial macOS traffic-light leading inset (`16pt`, `space_xl`) and slot width (`62pt`, `w-[62px]`), matching
+/// `window_bar_node`'s `78pt` leading budget (`space_sm + tw(18.0)`) so `[◧]` starts at `x = 86pt` with `22pt`
+/// clearance after the green zoom button while centering the `12pt` red close button at `(22.0pt, 18.0pt)`.
+pub let desktop_traffic_lights_inset : Double = comma_tokens::space_xl
+
+///|
+/// `w-[62px]` traffic-light reserve (`16pt` inset + `62pt` reserve + `8pt` gap = `86pt` leading button start).
+pub let desktop_traffic_lights_width : Double = tw(15.5)
+
+let pure_white : Int64 = comma_tokens::light.text_white
+
+///|
+/// Forces full `0xFF` alpha on an RGBA64 color (`0xRRGGBBAA`), guaranteeing a `100.0%` opaque solid color.
+pub fn force_opaque_rgba(c : Int64) -> Int64 {
+  (c & 0xFFFFFF00L) | 0xFFL
+}
+
+///|
+/// Returns the `100.0%` opaque solid fill (`alpha == 0xFF`) for a workspace tab pill while actively being dragged:
+/// - Active tab dragged: pure opaque card surface (`#FFFFFF` in Light, solid lifted dark card in Dark).
+/// - Inactive tab dragged: `100%` opaque chrome-harmonized soft surface (`78%` white over opaque window ground in Light,
+///   `7.5%` white lift over opaque panel ground in Dark), completely preventing neighbor text/icons from bleeding through.
+pub fn workspace_tab_solid_drag_ground(on : Bool, card_ground : Int64) -> Int64 {
+  let solid_card = force_opaque_rgba(card_ground)
+  let solid_win = force_opaque_rgba(window_ground())
+  let solid_panel = force_opaque_rgba(colors().main_panel_bg)
+  if is_dark() {
+    let base = if (card_ground & 0xFFL) > 0xE0L { solid_card } else { solid_panel }
+    force_opaque_rgba(mix(pure_white, if on { 0.11 } else { 0.075 }, base))
+  } else if on {
+    if (card_ground & 0xFFL) == 0xFFL { solid_card } else { pure_white }
+  } else {
+    force_opaque_rgba(mix(pure_white, 0.78, solid_win))
+  }
+}
+
+///|
+/// Paints a resting, hovered, or active workspace tab pill surface on `v`:
+/// - Active (`on() == true`): `100%` elevated `card_ground` + `0.5px` `border_primary` + `shadow_xs` (+ `0.5px` top
+///   specular inset in Dark).
+/// - Inactive (`on() == false`): `20%` frosted pale pill at rest (`2.5%` white lift in Dark), easing to `38%` (`5.0%` in
+///   Dark) on hover with zero inter-tab vertical dividers.
+pub fn workspace_tab_pill_face(
+  v : view::View,
+  on : () -> Bool,
+  hover_share : () -> Double,
+  card_ground : () -> Int64,
+) -> Unit {
+  face(
+    v,
+    fn() { comma_tokens::radius_md },
+    fn() {
+      let h = hover_share()
+      if on() {
+        card_ground()
+      } else if is_dark() {
+        alpha(pure_white, 0.025 + 0.025 * h)
+      } else {
+        alpha(card_ground(), 0.20 + 0.18 * h)
+      }
+    },
+    edge=fn() {
+      if on() {
+        (comma_tokens::border_width_0_5, colors().border_primary)
+      } else {
+        (0.0, 0L)
+      }
+    },
+    shadow=fn() {
+      if on() {
+        elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+      } else {
+        []
+      }
+    },
+    insets=fn() {
+      if on() && is_dark() {
+        [paint::inset_shadow(color=alpha(pure_white, 0.08), dy=comma_tokens::border_width_0_5)]
+      } else {
+        []
+      }
+    },
+  )
+}
+
+///|
+/// Paints the top-Z dragged workspace tab pill surface on `v` with a `100.0%` opaque solid color (`alpha == 0xFF`),
+/// crisp `0.5px` `border_primary` rim, and `shadow_sm` elevation lift so overlapping neighbor tabs never bleed through.
+pub fn workspace_tab_solid_drag_face(
+  v : view::View,
+  on : () -> Bool,
+  card_ground : () -> Int64,
+) -> Unit {
+  face(
+    v,
+    fn() { comma_tokens::radius_md },
+    fn() { workspace_tab_solid_drag_ground(on(), card_ground()) },
+    edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) },
+    shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) },
+    insets=fn() {
+      if is_dark() {
+        [paint::inset_shadow(color=alpha(pure_white, 0.10), dy=comma_tokens::border_width_0_5)]
+      } else {
+        []
+      }
+    },
+  )
+}

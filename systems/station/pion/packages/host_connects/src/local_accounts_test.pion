@@ -1,0 +1,144 @@
+test "Local account choices, borrowed hosts, model servers and machine login" (w : World) {
+  let data = match fs::create_temp_dir(w,fs::temp_dir(w),"local-accounts-") {
+    Ok(d) => d
+    Err(e) => panic(e.to_string())
+  }
+  let hub = acquire_station_data_hub(data)
+  let dir = fs::join(data,"connector/instances")
+  let home = fs::join(data,".codex")
+  let _ = fs::create_dir_all(w,dir)
+  let _ = fs::create_dir_all(w,home)
+  let _ = fs::write_file(w,fs::join(dir,"cloud.json"),"{\"comma\":{\"workspace_id\":\"ws\",\"workspace_name\":\"Example\"}}".to_bytes())
+  let path = fs::join(data,"config.json")
+  let _ = fs::write_file(w,path,"{\"accountSources\":{\"offline\":{}},\"profiles\":[{\"id\":\"lent\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"home\":\"homes/lent\",\"name\":\"Team\",\"share\":{\"borrowed\":true,\"host\":\"salix:cloud\"}}]}".to_bytes())
+  let cfg = make_s11_desktop_cfg(data,"cloud","ws",[("HOME",data),("USERPROFILE",data),("CODEX_HOME",home),("PATH",data)])
+  let accounts = new_local_accounts(w,hub,cfg)
+  let handle = local_accounts_handler(accounts)
+  let call = fn(method : String,ws : String,rt : String,body : String) -> station_tasks_core::LocalAdminResponse {
+    handle(station_tasks_core::LocalAdminRequest::{method,target:"",headers:[],body},ws,rt)
+  }
+  let get = call("GET","","","")
+  assert(get.body.contains("offline") && get.body.contains("Example") && get.body.contains("Team"),"live and configured workspaces")
+  let none = "{\"source\":\"none\"}"
+  let workspace = "{\"source\":\"workspace\"}"
+  let endpoint = "{\"source\":\"endpoint\"}"
+  assert(call("PUT","missing","codex",none).status == 404,"unknown workspace")
+  assert(call("PUT","ws","bad",none).status == 400,"unknown runtime")
+  assert(call("PUT","ws","codex","{").status == 400,"bad JSON")
+  assert(call("PUT","ws","codex","{}").body.contains("unknown_source"),"missing source")
+  assert(call("PUT","ws","agy",workspace).body.contains("unsupported_source"),"local only")
+  assert(call("PUT","offline","claude",workspace).status == 409,"wrong host")
+  assert(call("PUT","ws","codex",workspace).status == 409,"wrong runtime")
+  assert(call("PUT","ws","claude",workspace).status == 200,"borrowed account")
+  assert(call("PUT","ws","codex",endpoint).body.contains("endpoint_missing"),"missing endpoint")
+  assert(call("PUT","ws","codex","{\"source\":\"endpoint\",\"endpoint\":\"file:///x\"}").status == 400,"invalid address")
+  let seen : Channel[String] = Channel::new(1)
+  let catalog = "{\"data\":[{\"id\":\"test-model\"},{\"id\":\"fixture-key\"}]}"
+  let (port,th) = spawn_single_http_server(w,"HTTP/1.1 200 OK\r\nContent-Length: "+catalog.length().to_string()+"\r\nConnection: close\r\n\r\n"+catalog,seen)
+  let live = call("PUT","ws","codex","{\"source\":\"endpoint\",\"endpoint\":\"http://127.0.0.1:"+port.to_string()+"/\",\"key\":\"fixture-key\"}")
+  let request = match seen.recv_timeout(1000L) { Ok(Some(s)) => s _ => "" }
+  assert(request.contains("GET /v1/models ") && ascii_lower(request).contains("authorization: bearer fixture-key"),"request the authenticated model list")
+  th.join()
+  assert(live.status == 200 && live.body.contains("test-model") && !live.body.contains("fixture-key"),"do not expose a reflected key")
+  let next_seen : Channel[String] = Channel::new(1)
+  let (next_port,next_th) = spawn_single_http_server(w,"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",next_seen)
+  let next = call("PUT","ws","codex","{\"source\":\"endpoint\",\"endpoint\":\"http://127.0.0.1:"+next_port.to_string()+"/other\"}")
+  let sent = match next_seen.recv_timeout(1000L) { Ok(Some(s)) => s _ => "" }
+  assert(sent.contains("GET /other/models ") && !ascii_lower(sent).contains("authorization:") && !sent.contains("fixture-key"),"never forward the previous key")
+  next_th.join()
+  assert(next.status == 200 && !next.body.contains("\"keyed\":true") && !fs::read_to_string(w,path).unwrap_or("").contains("fixture-key"),"drop the key on URL change")
+  let listener = tcp_listen(w,"127.0.0.1",0)
+  assert(listener >= 0,"reserve an ephemeral port")
+  let offline = "http://127.0.0.1:"+tcp_local_port(w,listener).to_string()
+  tcp_close(w,listener)
+  let server = call("PUT","ws","codex","{\"source\":\"endpoint\",\"endpoint\":\""+offline+"/\",\"key\":\"fixture-key\"}")
+  assert(server.status == 200 && server.body.contains(offline+"/v1") && server.body.contains("\"keyed\":true") && !server.body.contains("fixture-key"),"retain offline endpoint without exposing its key")
+  let strip_seen : Channel[String] = Channel::new(1)
+  let (strip_port,strip_th) = spawn_single_http_server(w,"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",strip_seen)
+  let strip_base = "http://127.0.0.1:"+strip_port.to_string()
+  let claude = call("PUT","ws","claude","{\"source\":\"endpoint\",\"endpoint\":\""+strip_base+"/v1\"}")
+  strip_th.join()
+  assert(claude.status == 200 && claude.body.contains("\"address\":\""+strip_base+"\""),"strip only a path suffix")
+  let invalid = call("PUT","ws","claude","{\"source\":\"endpoint\",\"endpoint\":\"http://v1\"}")
+  assert(invalid.status == 400 && invalid.body.contains("invalid_endpoint"),"host is not the v1 path")
+  assert(call("PUT","ws","codex",endpoint).status == 200,"reuse endpoint")
+  assert(call("POST","ws","codex","{}").status == 409,"not local")
+  let choose = "{\"source\":\"local\"}"
+  assert(call("PUT","ws","codex",choose).status == 200,"select an uninstalled CLI")
+  let missing = call("POST","ws","codex","{}")
+  assert(missing.status == 200 && missing.body.contains("\"state\":\"failed\"") && missing.body.contains("not installed"),"missing CLI is an account error")
+  let no_home = new_local_accounts(w,hub,make_s11_desktop_cfg(data,"cloud","ws",[("HOME",""),("USERPROFILE",""),("PATH",data)]))
+  let rejected = local_accounts_handler(no_home)(station_tasks_core::LocalAdminRequest::{method:"POST",target:"",headers:[],body:"{}"},"ws","codex")
+  assert(rejected.status == 400 && rejected.body.contains("home_unavailable"),"missing home")
+  let kiro = fs::join(data,if fs::is_windows() { "kiro-cli.cmd" } else { "kiro-cli" })
+  let kiro_body = if fs::is_windows() { "@echo off\r\necho {}\r\n" } else { "#!/bin/sh\necho '{}'\n" }
+  let _ = fs::write_file(w,kiro,kiro_body.to_bytes())
+  if !fs::is_windows() { let _ = fs::set_permissions(w,kiro,448) }
+  assert(call("PUT","ws","kiro",choose).body.contains("\"installed\":true"),"detect kiro-cli")
+  assert(call("PUT","ws","kiro",none).status == 200,"stop using kiro")
+  let exe = fs::join(data,if fs::is_windows() { "codex.cmd" } else { "codex" })
+  let exe_body = if fs::is_windows() {
+    "@echo off\r\nif \"%~2\"==\"status\" goto do_status\r\nif exist \"%HOME%\\finish\" goto do_finish\r\nset /p answer=\r\nexit /b 0\r\n:do_status\r\necho x>>\"%HOME%\\probes\"\r\necho Logged in\r\nexit /b 0\r\n:do_finish\r\n>\"%HOME%\\.codex\\models_cache.json\" echo {\"models\":[{\"slug\":\"new-model\"}]}\r\nexit /b 0\r\n"
+  } else {
+    "#!/bin/sh\nif [ \"$2\" = status ]; then echo x >> \"$HOME/probes\"; echo 'Logged in'; exit 0; fi\nif [ -f \"$HOME/finish\" ]; then echo '{\"models\":[{\"slug\":\"new-model\"}]}' > \"$HOME/.codex/models_cache.json\"; exit 0; fi\nread answer\n"
+  }
+  let _ = fs::write_file(w,exe,exe_body.to_bytes())
+  if !fs::is_windows() { let _ = fs::set_permissions(w,exe,448) }
+  let _ = fs::write_file(w,fs::join(home,"auth.json"),"{\"token\":\"fixture-token\"}".to_bytes())
+  let _ = fs::write_file(w,fs::join(home,"models_cache.json"),"{\"models\":[{\"slug\":\"fixture-model\"}]}".to_bytes())
+  let epoch = hub.config_epoch.load()
+  let local = call("PUT","ws","codex","{\"source\":\"local\"}")
+  assert(local.status == 200 && !local.body.contains("fixture-token") && hub.config_epoch.load() > epoch,"machine choice and notification")
+  assert(fs::try_exists(w,fs::join(data,"homes/machine-codex/auth.json")) is Ok(true),"machine auth link")
+  let doc = read_config_doc(w,path).unwrap_or(json::JsonValue::JNull)
+  assert(json::stringify(compute_task_models_from_doc(doc,false,true,"salix:cloud","ws")).contains("fixture-model"),"advertise cached model")
+  let probes = fs::join(data,"probes")
+  let read_probes = fn() -> String {
+    fs::read_to_string(w,probes).unwrap_or("").replace("\r\n","\n")
+  }
+  for i in 0..<3 {
+    assert(call("GET","","","").body.contains("\"loggedIn\":true"),"read a fresh local account")
+  }
+  assert(read_probes() == "x\n","GET must reuse the initial login probe")
+  accounts.cache.with_lock(fn(m) {
+    let old = m.get("codex").unwrap_or(empty_local_probe())
+    m.set("codex",CachedLocalProbe::{..old,checked_at_ms:old.checked_at_ms-120001L})
+  })
+  for i in 0..<3 {
+    assert(call("GET","","","").body.contains("\"loggedIn\":true"),"serve a stale or refreshed account")
+  }
+  accounts.join_workers()
+  assert(read_probes() == "x\nx\n","one background refresh per stale runtime")
+  assert(call("POST","ws","codex","{}").body.contains("running"),"start machine login")
+  let previous = match hub.logins.entries.with_lock(fn(m) { m.get("machine-login-codex") }) {
+    Some(entry) => entry
+    None => panic("missing active login")
+  }
+  assert(!call("DELETE","ws","codex","").body.contains("running"),"cancel machine login")
+  assert(hub.logins.active_count() == 0,"cancel removes the entry immediately")
+  let before = hub.config_epoch.load()
+  assert(call("DELETE","ws","codex","").status == 200 && before == hub.config_epoch.load(),"duplicate cancel is silent")
+  assert(read_probes() == "x\nx\n","login start and cancel do not probe")
+  let _ = fs::write_file(w,fs::join(data,"finish"),"yes".to_bytes())
+  assert(call("POST","ws","codex","{}").status == 200,"restart login")
+  hub.logins.reap_finished_threads(join_all=true)
+  assert(!hub.logins.record_finished(previous,previous.snapshot()),"reject a delayed cancellation after the replacement exited")
+  assert(hub.logins.active_count() == 0 && call("GET","","","").body.contains("\"state\":\"done\""),"fast replacement owns the final snapshot")
+  let refreshed = read_config_doc(w,path).unwrap_or(json::JsonValue::JNull)
+  assert(json::stringify(compute_task_models_from_doc(refreshed,false,true,"salix:cloud","ws")).contains("new-model"),"refresh models after successful login without another GET")
+  assert(call("PUT","ws","codex",none).status == 200,"explicit none")
+  let _ = fs::remove_all(w,data)
+}
+
+test "Local endpoint discards oversized and duplicate model names and limits the list" (w : World) {
+  let long = StringBuilder::new()
+  for i in 0..<257 { long.write_string("a") }
+  let items : Array[String] = ["{\"id\":\""+long.to_string()+"\"}","{\"id\":\"m0\"}"]
+  for i in 0..<201 { items.push("{\"id\":\"m"+i.to_string()+"\"}") }
+  let catalog = "{\"data\":["+items.join(",")+"]}"
+  let seen : Channel[String] = Channel::new(1)
+  let (port,worker) = spawn_single_http_server(w,"HTTP/1.1 200 OK\r\nContent-Length: "+catalog.length().to_string()+"\r\nConnection: close\r\n\r\n"+catalog,seen)
+  let models = account_list_models(w,"http://127.0.0.1:"+port.to_string()+"/v1","").unwrap_or([])
+  worker.join()
+  assert(models.length() == 200 && models[0] == "m0" && models[199] == "m199","bounded model list")
+}

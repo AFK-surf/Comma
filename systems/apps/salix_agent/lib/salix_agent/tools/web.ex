@@ -26,8 +26,11 @@ defmodule SalixAgent.Tools.Web do
       Go `formatExaContentsResults` JSON shape: `requestId` (omitted when
       empty), `count`, `results` (each with trimmed
       title/url/author/publishedDate/text plus highlights, empty fields
-      omitted), and `costDollars` (omitted when absent). Non-2xx responses
-      raise `web.read_pages failed: http <status>: <body[..2048]>`.
+      omitted), and `costDollars` (omitted when absent). For missing pages,
+      empty text, or a JavaScript placeholder, the reader tries a direct GET
+      for each affected public URL. On HTTP 402 it tries all public URLs.
+      Direct reads share a 20-second budget with a 5-second limit per URL.
+      If no direct read succeeds after HTTP 402, the reader reports the error.
 
     * `script.run_file` — the C source is read from the agent-visible file
       backend (128 KiB cap, the compiler's own source bound). `env` entries
@@ -53,7 +56,7 @@ defmodule SalixAgent.Tools.Web do
 
   alias SalixAgent.Egress.Destination
   alias SalixAgent.FileBackend
-  alias SalixAgent.Tools.HttpRequest
+  alias SalixAgent.Tools.{HttpRequest, WebPage}
 
   @exa_default_base_url "https://api.exa.ai"
   @exa_max_urls_per_request 10
@@ -65,14 +68,8 @@ defmodule SalixAgent.Tools.Web do
   @exa_contents_hard_max_chars 4_000
   @direct_fetch_per_url_timeout_ms 5_000
   @direct_fetch_total_budget_ms 20_000
-  @direct_fetch_max_bytes 131_072
-  @html_title_re ~r/<title\b[^>]*>(.*?)<\/title>/isu
-  @html_drop_blocks_re ~r/<!--.*?-->|<(script|style|noscript)\b[^>]*>.*?<\/\1\s*>/isu
-  @html_drop_unclosed_re ~r/<(?:script|style|noscript)\b.*|<!--.*/isu
-  @html_tag_re ~r/<[^>]+>/u
-  @html_entity_re ~r/&(?:nbsp|amp|lt|gt|quot|apos|#39);/
-  @html_sniff_re ~r/<html\b/i
-  @whitespace_re ~r/\s+/u
+  @return_buffer_ms 250
+  @max_contents_records 4 * @exa_max_urls_per_request
   @max_script_file_size SalixAgent.Spinfoam.Build.max_source_bytes()
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
   @host_gateway_opts [safety: "write"]
@@ -162,14 +159,14 @@ defmodule SalixAgent.Tools.Web do
         receive_timeout: 8_000,
         retry: false
       ]
-      |> Keyword.merge(opts)
+      |> Keyword.merge(Keyword.delete(opts, :deadline_ms))
 
     case Req.post(exa_base_url() <> "/contents", options) do
       {:ok, %{status: status, body: %{"results" => results}}}
       when status in 200..299 and is_list(results) ->
         items =
           results
-          |> Enum.take(length(urls))
+          |> complete_results(urls, max_chars, opts)
           |> Enum.flat_map(fn
             %{"url" => url} = result when is_binary(url) ->
               if String.length(url) <= 4096 do
@@ -228,6 +225,97 @@ defmodule SalixAgent.Tools.Web do
 
   defp allowed_contents_url?(_url), do: false
 
+  # Only caller-supplied URLs can become GET targets, never URLs from a provider response.
+  defp complete_results(results, urls, max_chars, opts) do
+    groups = Enum.group_by(Enum.uniq(urls), &page_key/1)
+
+    # Reserve ID and exact matches before assigning canonical URLs to remaining slots.
+    {indexed, extras} =
+      results
+      |> Enum.take(@max_contents_records)
+      |> Enum.flat_map(fn
+        %{"url" => raw} = result when is_binary(raw) and byte_size(raw) <= 4096 ->
+          url = String.trim(raw)
+
+          cond do
+            url == "" -> []
+            result["id"] in urls -> [{0, [result["id"]], result}]
+            url in urls -> [{1, [url], result}]
+            true -> [{2, Map.get(groups, page_key(url), []), result}]
+          end
+
+        _ ->
+          []
+      end)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.reduce({%{}, []}, fn
+        {_, [], result}, {index, extras} ->
+          if empty_page?(result), do: {index, extras}, else: {index, [result | extras]}
+
+        {_, targets, result}, {index, extras} ->
+          target = Enum.find(targets, hd(targets), &(not Map.has_key?(index, &1)))
+          {Map.update(index, target, result, &merge_page(&1, result)), extras}
+      end)
+
+    fetched =
+      urls
+      |> Enum.uniq()
+      |> Enum.filter(&empty_page?(indexed[&1]))
+      |> Enum.filter(&allowed_contents_url?/1)
+      |> direct_fetch_contents(max_chars, opts)
+      |> Map.new(&{&1["url"], &1})
+
+    ordered =
+      for url <- urls, item = indexed[url] || fetched[url] do
+        merge_page(item, fetched[url] || %{})
+      end
+
+    # Keep unmatched provider text ahead of title-only reads without assigning it to another URL.
+    (ordered ++ Enum.reverse(extras))
+    |> Enum.with_index()
+    |> Enum.sort_by(fn {item, index} -> {empty_page?(item), index} end)
+    |> Enum.take(length(urls))
+    |> Enum.sort_by(&elem(&1, 1))
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  defp page_key(url) do
+    case URI.new(url) do
+      {:ok, %URI{scheme: scheme, host: host} = uri}
+      when is_binary(host) and is_binary(scheme) ->
+        scheme = String.downcase(scheme)
+        path = if scheme in ~w(http https) and uri.path in [nil, ""], do: "/", else: uri.path
+
+        {scheme, String.downcase(host), uri.port || URI.default_port(scheme), uri.userinfo, path,
+         uri.query}
+
+      _ ->
+        url
+    end
+  end
+
+  defp merge_page(first, second) do
+    Map.merge(first, second, fn
+      "text", current, replacement ->
+        if empty_page?(first) and not empty_page?(second), do: replacement, else: current
+
+      _, current, replacement ->
+        if current in [nil, []] or (is_binary(current) and String.trim(current) == ""),
+          do: replacement,
+          else: current
+    end)
+  end
+
+  defp empty_page?(item) do
+    text = trim(item["text"])
+
+    text in [
+      "",
+      "Please enable JavaScript to view this page.",
+      "You need to enable JavaScript to run this app."
+    ] or Regex.match?(~r/\A(?:YouTube\s*)?©\s*\d{4}\s+Google LLC\z/u, text)
+  end
+
   defp direct_fetch_contents([], _max_chars, _opts), do: []
 
   defp direct_fetch_contents(urls, max_chars, opts) do
@@ -237,7 +325,13 @@ defmodule SalixAgent.Tools.Web do
         _ -> @direct_fetch_per_url_timeout_ms
       end
 
-    total_deadline = SystemsClock.monotonic_time(:millisecond) + @direct_fetch_total_budget_ms
+    limit = SystemsClock.monotonic_time(:millisecond) + @direct_fetch_total_budget_ms
+
+    total_deadline =
+      case opts[:deadline_ms] do
+        deadline when is_integer(deadline) -> min(limit, deadline - @return_buffer_ms)
+        _ -> limit
+      end
 
     urls
     |> Enum.reduce_while([], fn url, acc ->
@@ -261,26 +355,15 @@ defmodule SalixAgent.Tools.Web do
   defp direct_fetch_one(url, max_chars, deadline_ms) do
     case HttpRequest.public_get(url,
            deadline_ms: deadline_ms,
-           max_bytes: @direct_fetch_max_bytes
+           body_limit: &WebPage.body_limit/1
          ) do
-      {:ok, %{status: status, headers: headers, body: body, truncated: truncated}}
-      when status in 200..299 and is_binary(body) ->
-        with true <- SystemsClock.monotonic_time(:millisecond) < deadline_ms,
-             true <- identity_encoding?(headers),
-             true <- text_response?(headers),
-             {:ok, valid_body} <- valid_utf8_body(body, truncated) do
-          {title, text} = extract_title_and_text(valid_body, headers, max_chars)
+      {:ok, %{status: status} = response} when status in 200..299 ->
+        remaining = deadline_ms - SystemsClock.monotonic_time(:millisecond)
 
-          if (title == "" and text == "") or
-               SystemsClock.monotonic_time(:millisecond) >= deadline_ms do
-            :skip
-          else
-            item =
-              %{"url" => url, "title" => title, "text" => text}
-              |> Map.reject(fn {_k, v} -> v == "" end)
-
-            {:ok, item}
-          end
+        with true <- remaining > 0,
+             {:ok, item} when is_map(item) <- WebPage.extract(response, max_chars, remaining),
+             true <- SystemsClock.monotonic_time(:millisecond) < deadline_ms do
+          {:ok, Map.put(item, "url", url)}
         else
           _ -> :skip
         end
@@ -290,134 +373,73 @@ defmodule SalixAgent.Tools.Web do
     end
   end
 
-  defp identity_encoding?(headers) do
-    case header_value(headers, "content-encoding") do
-      nil -> true
-      "" -> true
-      "identity" -> true
-      _ -> false
-    end
-  end
-
-  defp valid_utf8_body(body, truncated) when is_binary(body) do
-    case :unicode.characters_to_binary(body, :utf8, :utf8) do
-      valid when is_binary(valid) ->
-        {:ok, valid}
-
-      {:incomplete, valid_prefix, _rest} when truncated == true ->
-        {:ok, valid_prefix}
-
-      _ ->
-        :error
-    end
-  end
-
-  defp text_response?(headers) do
-    case content_type(headers) do
-      nil ->
-        true
-
-      ct ->
-        String.starts_with?(ct, "text/") or
-          ct in ~w(application/xhtml+xml application/xml application/json)
-    end
-  end
-
-  defp content_type(headers) do
-    case header_value(headers, "content-type") do
-      nil -> nil
-      value -> value |> String.split(";", parts: 2) |> hd() |> String.trim()
-    end
-  end
-
-  defp header_value(headers, target) do
-    Enum.find_value(headers, fn {k, v} ->
-      if String.downcase(to_string(k)) == target do
-        v |> to_string() |> String.trim() |> String.downcase()
-      end
-    end)
-  end
-
-  defp extract_title_and_text(body, headers, max_chars) do
-    ct = content_type(headers)
-
-    html? =
-      ct in ["text/html", "application/xhtml+xml"] or
-        (ct == nil and Regex.match?(@html_sniff_re, String.slice(body, 0, 2048)))
-
-    if html? do
-      cleaned =
-        body
-        |> String.replace(@html_drop_blocks_re, " ")
-        |> String.replace(@html_drop_unclosed_re, " ")
-
-      title =
-        case Regex.run(@html_title_re, cleaned, capture: :all_but_first) do
-          [raw] -> raw |> decode_html_entities() |> normalize_ws() |> String.slice(0, 256)
-          _ -> ""
-        end
-
-      text =
-        cleaned
-        |> String.replace(@html_tag_re, " ")
-        |> decode_html_entities()
-        |> normalize_ws()
-        |> String.slice(0, max_chars)
-
-      {title, text}
-    else
-      {"", body |> normalize_ws() |> String.slice(0, max_chars)}
-    end
-  end
-
-  defp decode_html_entities(text) do
-    Regex.replace(@html_entity_re, text, fn
-      "&nbsp;" -> " "
-      "&amp;" -> "&"
-      "&lt;" -> "<"
-      "&gt;" -> ">"
-      "&quot;" -> "\""
-      "&apos;" -> "'"
-      "&#39;" -> "'"
-    end)
-  end
-
-  defp normalize_ws(text) do
-    text
-    |> String.replace(@whitespace_re, " ")
-    |> String.trim()
-  end
-
   @doc "The shared Exa search used by agent tools and Mini Apps."
   def search(query, opts \\ [])
 
-  def search(query, opts) when is_binary(query) do
-    if String.trim(query) == "" do
-      {:error, :invalid}
-    else
-      case SystemsRuntime.get_env(:salix_agent, :exa_api_key) do
-        key when is_binary(key) and key != "" -> search_request(query, key, opts)
-        _ -> {:error, :not_configured}
-      end
+  def search(query, opts) when is_binary(query) and is_list(opts) do
+    limit = Keyword.get(opts, :limit, 5)
+    domains = Keyword.get(opts, :include_domains, [])
+    date = Keyword.get(opts, :start_published_date)
+
+    cond do
+      String.trim(query) == "" ->
+        {:error, :invalid}
+
+      limit not in 1..10 ->
+        {:error, :invalid_limit}
+
+      Keyword.has_key?(opts, :include_domains) and not valid_domains?(domains) ->
+        {:error, :invalid_include_domains}
+
+      Keyword.has_key?(opts, :exclude_domains) and not valid_domains?(opts[:exclude_domains]) ->
+        {:error, :invalid_exclude_domains}
+
+      Keyword.has_key?(opts, :include_domains) and Keyword.has_key?(opts, :exclude_domains) ->
+        {:error, :conflicting_domain_filters}
+
+      Keyword.has_key?(opts, :start_published_date) and not valid_search_date?(date) ->
+        {:error, :invalid_start_published_date}
+
+      true ->
+        case SystemsRuntime.get_env(:salix_agent, :exa_api_key) do
+          key when is_binary(key) and key != "" -> search_request(query, key, limit, opts)
+          _ -> {:error, :not_configured}
+        end
     end
   end
 
   def search(_query, _opts), do: {:error, :invalid}
 
-  defp search_request(query, key, opts) do
-    {start_published_date, req_opts} = Keyword.pop(opts, :start_published_date)
+  @domain ~r/\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\z/i
+
+  defp valid_domains?(hosts) when is_list(hosts) and length(hosts) in 1..10 do
+    Enum.all?(hosts, &(is_binary(&1) and byte_size(&1) <= 253 and Regex.match?(@domain, &1)))
+  end
+
+  defp valid_domains?(_), do: false
+
+  defp valid_search_date?(date) when is_binary(date) and byte_size(date) == 10,
+    do: match?({:ok, _}, Date.from_iso8601(date))
+
+  defp valid_search_date?(date) when is_binary(date) and byte_size(date) <= 35 do
+    Regex.match?(~r/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)\z/, date) and
+      match?({:ok, _, _}, DateTime.from_iso8601(date))
+  end
+
+  defp valid_search_date?(_), do: false
+
+  defp search_request(query, key, limit, opts) do
+    req_opts = Keyword.take(opts, [:receive_timeout, :retry, :redirect, :plug])
 
     body =
       %{
         query: String.trim(query),
-        numResults: 5,
+        numResults: limit,
         contents: %{text: %{maxCharacters: 1500}}
       }
-      |> then(fn payload ->
-        if is_binary(start_published_date) and start_published_date != "",
-          do: Map.put(payload, :startPublishedDate, start_published_date),
-          else: payload
-      end)
+      |> maybe_put(:startPublishedDate, opts[:start_published_date])
+      |> maybe_put(:includeDomains, opts[:include_domains])
+      |> maybe_put(:excludeDomains, opts[:exclude_domains])
 
     options =
       [
@@ -431,7 +453,7 @@ defmodule SalixAgent.Tools.Web do
     case Req.post(exa_base_url() <> "/search", options) do
       {:ok, %{status: 200, body: %{"results" => results}}} when is_list(results) ->
         results
-        |> Enum.take(5)
+        |> Enum.take(limit)
         |> Enum.reduce_while({:ok, []}, fn
           %{"url" => url} = result, {:ok, acc} when is_binary(url) ->
             title = result["title"] || ""
@@ -443,6 +465,15 @@ defmodule SalixAgent.Tools.Web do
                 "url" => url,
                 "text" => String.slice(text, 0, 1200)
               }
+
+              item =
+                case result["publishedDate"] do
+                  date when is_binary(date) ->
+                    maybe_put(item, "publishedDate", String.slice(String.trim(date), 0, 64))
+
+                  _ ->
+                    item
+                end
 
               {:cont, {:ok, [item | acc]}}
             else
@@ -514,6 +545,7 @@ defmodule SalixAgent.Tools.Web do
       SystemsRuntime.get_env(:salix_agent, :exa_api_key) ||
         raise "web.read_pages is not configured: set :salix_agent, :exa_api_key"
 
+    opts = [deadline_ms: ctx[:tool_deadline_ms]]
     body = %{urls: urls, text: %{maxCharacters: @exa_text_max_characters}}
 
     case Req.post(exa_base_url() <> "/contents",
@@ -522,6 +554,11 @@ defmodule SalixAgent.Tools.Web do
            receive_timeout: 30_000,
            retry: if(ctx[:triage_read_once] == true, do: false, else: :transient)
          ) do
+      {:ok, %{status: status, body: %{"results" => results} = resp}}
+      when status in 200..299 and is_list(results) ->
+        items = complete_results(results, urls, @exa_text_max_characters, opts)
+        format_contents(%{resp | "results" => items})
+
       {:ok, %{status: status, body: resp}} when status in 200..299 ->
         format_contents(resp)
 
@@ -530,7 +567,7 @@ defmodule SalixAgent.Tools.Web do
 
         safe_urls = urls |> Enum.filter(&allowed_contents_url?/1) |> Enum.uniq()
 
-        case direct_fetch_contents(safe_urls, @exa_text_max_characters, []) do
+        case direct_fetch_contents(safe_urls, @exa_text_max_characters, opts) do
           [_ | _] = items -> format_contents(%{"results" => items})
           [] -> raise "web.read_pages: failed: http 402: #{error_body(resp)}"
         end
@@ -619,7 +656,8 @@ defmodule SalixAgent.Tools.Web do
 
   defp trim(nil), do: ""
   defp trim(s) when is_binary(s), do: String.trim(s)
-  defp trim(other), do: other |> to_string() |> String.trim()
+  defp trim(other) when is_number(other), do: to_string(other)
+  defp trim(_), do: ""
 
   defp error_body(resp) do
     text =

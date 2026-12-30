@@ -1,35 +1,28 @@
-import { Fragment, useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { InputField } from "@comma/ui/components/input";
 import { SettingsControlView } from "@comma/ui/components/settings-panel";
-import { CodeIcon, CubeIcon, ReloadIcon } from "@comma/ui/components/icons";
+import {
+  CodeIcon,
+  CubeIcon,
+  ExclamationTriangleIcon,
+  ReloadIcon,
+} from "@comma/ui/components/icons";
 import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
 import {
   DeviceSettingsSection as Section,
   DeviceSettingsRow as Row,
   DeviceSettingsFacts as Facts,
-  DeviceSettingsStatus as Status,
   DeviceSettingsDetail,
-  DeviceSettingsRows,
   SettingsBanner,
-  SettingsDisclosure,
   deviceSettingsButtonClassName,
   type DeviceSettingsWorkload,
 } from "@comma/ui/components/settings";
-import {
-  ComputeDiskUsage,
-  formatComputeBytes,
-} from "@comma/ui/components/compute-disk/ComputeDiskUsage";
 import type { useComputeSettingsController } from "./useComputeSettingsController";
 import type { ComputeWorkload as CommaComputeWorkload } from "@comma/core/contract";
-import { needsDesktopApp, requestDesktopApp } from "./DesktopAppPrompt";
-import {
-  forceRecoveryReason,
-  maintenanceFailureReason,
-  maintenanceNeedsReset,
-  reinstallLabel,
-} from "./computeNodeCard";
+import { needsDesktopApp } from "./DesktopAppPrompt";
+import { formatSandboxBytes } from "./computeNodeCard";
 
 type Controller = ReturnType<typeof useComputeSettingsController>;
 
@@ -37,22 +30,11 @@ const act = (
   label: string,
   onPress: () => void,
   disabled = false,
-  hierarchy:
-    | "primary"
-    | "secondary-gray"
-    | "tertiary-gray"
-    | "link-gray"
-    | "destructive" = "secondary-gray",
-  filledDanger = false
+  hierarchy: "primary" | "secondary-gray" | "destructive" = "secondary-gray"
 ) => (
   <Button
-    hierarchy={
-      hierarchy === "destructive" && !filledDanger ? "secondary-gray" : hierarchy
-    }
-    className={[
-      hierarchy === "link-gray" ? "text-xs" : deviceSettingsButtonClassName,
-      hierarchy === "destructive" && !filledDanger ? "compute-danger" : "",
-    ].join(" ")}
+    hierarchy={hierarchy}
+    className={deviceSettingsButtonClassName}
     isDisabled={disabled}
     onPress={onPress}
     size="medium"
@@ -60,6 +42,7 @@ const act = (
     {label}
   </Button>
 );
+
 const workTone = (item: CommaComputeWorkload) =>
   item.phase === "ready" && !item.deletion && item.desired_state !== "draining"
     ? "good"
@@ -72,13 +55,14 @@ const workTone = (item: CommaComputeWorkload) =>
         : "neutral";
 
 export interface ComputeHomeContent {
-  /** This Mac's sandbox as a part of its device page: its state, storage, its actions and a new Shell. */
+  /** This Mac's managed local sandbox card under Settings › Devices › This Mac. */
   host: ReactNode;
   /** The workspace's Shells, a row each in the devices list. */
   workloads: DeviceSettingsWorkload[];
   /** Under the list: a Shell being created, a failed read, more pages, a paused check. */
   workloadsFooter: ReactNode;
 }
+
 export function ComputeSettingsView({
   controller: c,
   renderHome,
@@ -87,20 +71,14 @@ export function ComputeSettingsView({
   renderHome?: (content: ComputeHomeContent) => ReactNode;
 }) {
   const m = useCommaMessages();
-  const { workloads: w, local: l, state: s } = c;
-  const h = l.maintenance;
+  const { workloads: w } = c;
   const heading = useRef<HTMLHeadingElement>(null);
-  const screen = w.mode ?? c.detail ?? "home";
+  const screen = w.mode ?? "home";
   useEffect(() => {
     heading.current?.focus();
   }, [screen]);
-  const go = (detail: Controller["detail"]) => {
-    w.close();
-    c.setDetail(detail);
-  };
-  const home = () => go(c.localOnly ? "settings" : undefined);
-  const back = home;
-  // What it is, in words; a kind this app does not know yet says nothing rather than its internal name.
+  const home = () => w.close();
+
   const kindLabel = (kind: string) =>
     kind === "shell"
       ? "Shell"
@@ -109,19 +87,7 @@ export function ComputeSettingsView({
         : kind === "service"
           ? m.compute_use_service()
           : undefined;
-  const card = c.card;
-  const cardActions = (actions = card.actions) =>
-    actions.map((action, index) => (
-      <Fragment key={action.id}>
-        {act(
-          action.label,
-          () => c.run(action.id),
-          !c.canRun(action.id),
-          index === 0 ? "primary" : "secondary-gray"
-        )}
-      </Fragment>
-    ));
-  const available = card.kind === "available";
+
   const workloadStatus = (item: CommaComputeWorkload) =>
     w.deleteUncertainId === item.id
       ? m.compute_delete_result_unknown()
@@ -134,7 +100,7 @@ export function ComputeSettingsView({
             : item.deletion
               ? m.compute_deleting()
               : w.stateLabel(item);
-  // A Shell's network as a person reads it; a mode this app does not know yet shows as the Shell reports it.
+
   const networkLabel = (item?: CommaComputeWorkload) => {
     const mode = item?.runtime_policy?.egress_mode;
     if (!item || ["none", "deny_all"].includes(mode ?? ""))
@@ -143,6 +109,7 @@ export function ComputeSettingsView({
     if (mode === "allow_all") return m.compute_network_allowed();
     return mode ?? "—";
   };
+
   const policy = (item?: CommaComputeWorkload) => (
     <Section title={m.compute_shell_policy()}>
       <div className="compute-panel compute-inset">
@@ -153,12 +120,12 @@ export function ComputeSettingsView({
               item?.runtime_policy
                 ? item.runtime_policy.resources.writable_quota_bytes === undefined
                   ? "—"
-                  : formatComputeBytes(
-                      String(item.runtime_policy.resources.writable_quota_bytes)
+                  : formatSandboxBytes(
+                      Number(item.runtime_policy.resources.writable_quota_bytes)
                     )
                 : item
                   ? "—"
-                  : "2 GiB",
+                  : "2 GB",
             ],
             [
               m.compute_ui_pid_limit(),
@@ -174,205 +141,137 @@ export function ComputeSettingsView({
       </div>
     </Section>
   );
-  const maintenance = c.startMaintenance;
-  const title =
-    screen === "home"
-      ? m.settings_compute_node()
-      : screen === "settings"
-        ? m.compute_sandbox_settings_title()
-        : screen === "authorization"
-          ? m.compute_recovery_title()
-          : screen === "create"
-            ? m.compute_new_shell()
-            : w.current
-              ? w.workloadLabel(w.current)
-              : m.compute_details();
-  const disk = l.data?.disk;
-  const diskSummary = disk
-    ? m.compute_disk_summary({
-        used: formatComputeBytes(disk.usedBytes),
-        capacity: formatComputeBytes(disk.capacityBytes),
-      })
-    : m.compute_disk_unavailable();
-  const time = l.data?.collectedAt
-    ? new Date(l.data.collectedAt).toLocaleString()
-    : undefined;
-  const storageTime = time
-    ? l.fresh
-      ? m.compute_disk_read_at({ time })
-      : m.compute_disk_old_at({ time })
-    : m.compute_disk_unavailable();
-  const needsRecovery =
-    h.unfinished ||
-    h.failed ||
-    Boolean(h.state?.recordUnreadable) ||
-    Boolean(h.state?.forceRecoveryRecommended) ||
-    s?.status === "action_required";
-  const showMaintenanceEntry = !h.needsInstall || needsRecovery;
-  const showDisconnect = Boolean(
-    c.binding && c.canManage && !card.actions.some((action) => action.id === "remove")
-  );
-  // What support asks for, shown only while something needs recovery or reports a problem.
-  const showDiagnostics =
-    needsRecovery ||
-    Boolean(s?.problemDetail || s?.preparation?.error || h.state?.operation?.problem);
-  const diagnostics = showDiagnostics ? (
-    <div className="compute-section">
-      <SettingsDisclosure title={m.compute_diagnostics()}>
-        <Row
-          title={m.compute_last_check()}
-          description={
-            s?.observedAt
-              ? new Date(s.observedAt).toLocaleString()
-              : m.compute_activity_unknown()
-          }
-          action={act(m.compute_check_status(), c.checkWorkspace)}
-        />
-        <div className="compute-inset compute-advanced-facts">
-          <Facts
-            rows={[
-              [m.compute_bound_workspace(), c.binding ?? m.compute_no_workspace()],
-              [
-                m.compute_maintenance_version(),
-                h.state?.installedReleaseId ?? m.compute_maintenance_unknown(),
-              ],
-              [
-                m.compute_maintenance_target_version(),
-                h.state?.selectedReleaseId ?? m.compute_maintenance_version_unknown(),
-              ],
-              [
-                m.settings_compute_node_status(),
-                s
-                  ? `${s.facets.connection}, ${s.facets.admission}, ${s.facets.runtimeReadiness}, work: ${s.facets.workActivity}`
-                  : m.compute_activity_unknown(),
-              ],
-            ]}
-          />
-          {s?.problemDetail && (
-            <p className="compute-muted compute-note">{s.problemDetail}</p>
-          )}
-          {s?.preparation?.error && (
-            <p className="compute-muted compute-note">{s.preparation.error}</p>
-          )}
-          {h.state?.operation?.problem && (
-            <p className="compute-muted compute-note">{h.state.operation.problem}</p>
-          )}
-        </div>
-      </SettingsDisclosure>
-    </div>
-  ) : null;
-  // In the desktop app on a computer that cannot host one (Windows, an Intel Mac) there is nothing to show of it:
-  // a person who never heard of compute environments is not told about one they cannot have.
-  // On the computer's card the sandbox is one row like an agent's: its name, the card's reason while it is not
-  // available (its progress while preparing), and the card's actions. Stopping, disconnecting and its settings are
-  // in the computer's menu.
+
+  const card = c.card;
   const unavailable = !c.node.available || !c.eligible;
-  const localNode =
-    !needsDesktopApp() && unavailable ? null : (
-      <section
-        className="compute-node-summary"
-        aria-label={m.compute_capability_title()}
-        data-ready={!unavailable && available}
-      >
-        <div className="comma-device__agent">
-          <span className="comma-device__agent-mark" aria-hidden="true">
-            <CubeIcon className="size-4" />
+  const isWeb = needsDesktopApp();
+
+  const renderSandboxDescription = () => {
+    if (unavailable) {
+      return <span>{m.compute_sandbox_desktop_only()}</span>;
+    }
+    if (card.status === "disabled") {
+      return <span>{m.compute_sandbox_desc()}</span>;
+    }
+    if (card.status === "preparing") {
+      const pct = card.downloadPercent ?? 0;
+      return (
+        <span className="inline-flex items-center gap-md">
+          <LoadingIndicator
+            label={m.compute_sandbox_downloading({ percent: String(pct) })}
+          />
+          <span>{m.compute_sandbox_downloading({ percent: String(pct) })}</span>
+          <progress
+            className="inline-block h-1 w-28 overflow-hidden rounded-full bg-quaternary align-middle accent-fg-primary"
+            value={pct}
+            max={100}
+            aria-label={m.compute_sandbox_downloading({ percent: String(pct) })}
+          />
+        </span>
+      );
+    }
+    if (card.status === "migrating") {
+      return (
+        <span className="inline-flex items-center gap-sm">
+          <LoadingIndicator label={m.compute_sandbox_migrating()} />
+          <span>{m.compute_sandbox_migrating()}</span>
+        </span>
+      );
+    }
+    if (card.status === "ready") {
+      return (
+        <span className="inline-flex items-center gap-md">
+          <span className="inline-flex items-center gap-sm text-secondary">
+            <span
+              className="inline-block size-2 rounded-full bg-fg-success-primary"
+              aria-hidden="true"
+            />
+            <span>{m.compute_sandbox_running()}</span>
           </span>
-          <span className="comma-device__agent-identity">
-            <span className="comma-device__agent-name">
-              {m.compute_capability_title()}
-            </span>
-            {unavailable ? (
-              <span className="comma-device__agent-status">
-                {m.compute_ui_desktop_help()}
-              </span>
-            ) : card.kind === "available" ? (
-              <span className="comma-device__agent-status" data-ready="true">
-                {disk
-                  ? m.compute_sandbox_ready_used({
-                      used: formatComputeBytes(disk.usedBytes),
-                    })
-                  : m.compute_sandbox_ready()}
-              </span>
-            ) : card.kind === "preparing" ? (
-              <Status pending>{card.reason}</Status>
-            ) : card.kind === "attention" ||
-              (card.kind === "not_enabled" && card.actions.length === 0) ? (
-              <span className="comma-device__agent-status" data-attention="true">
-                {card.reason}
-              </span>
-            ) : card.showReason ? (
-              <span className="comma-device__agent-status">{card.reason}</span>
-            ) : null}
-            {!unavailable && card.notice && (
-              <span className="comma-device__agent-status">{card.notice}</span>
-            )}
+          <span className="text-tertiary">
+            {m.compute_sandbox_used({ size: formatSandboxBytes(card.usedBytes) })}
           </span>
-          <div className="compute-actions">
-            {unavailable ? (
-              act(m.compute_ui_desktop(), () => requestDesktopApp("compute-node"))
-            ) : (
-              <>{cardActions()}</>
-            )}
-          </div>
-        </div>
-        {/* On a computer's card these are in its footer; on the page alone they follow the row. */}
-        {!unavailable && !renderHome && (showDisconnect || showMaintenanceEntry) && (
-          <div className="compute-summary-actions">
-            {showDisconnect &&
-              act(
-                m.compute_ui_disconnect(),
-                () => c.openConfirm("remove"),
-                false,
-                "link-gray"
-              )}
-            {showMaintenanceEntry &&
-              act(
-                m.compute_sandbox_settings_title(),
-                () => go("settings"),
-                false,
-                "link-gray"
-              )}
-          </div>
-        )}
-      </section>
-    );
-  const deletionAction = (
-    item: CommaComputeWorkload,
-    hierarchy: "link-gray" | "tertiary-gray" | "secondary-gray"
-  ) => {
-    const reconfirm =
-      w.legacyDeleteTargetId === item.id &&
-      item.generation !== undefined &&
-      item.actions?.delete;
-    return act(
-      w.canContinueDeletion
-        ? m.compute_continue_deletion()
-        : reconfirm
-          ? m.compute_reconfirm_deletion()
-          : m.compute_check_status(),
-      w.canContinueDeletion
-        ? w.resumeDeletion
-        : reconfirm
-          ? () => w.openDialog("delete", item)
-          : w.checkDeletion,
-      w.pending,
-      hierarchy
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-sm text-error-primary" role="alert">
+        <ExclamationTriangleIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        <span>{card.errorReason ?? m.compute_sandbox_start_failed()}</span>
+      </span>
     );
   };
-  // Keep normal system-managed and default workloads (Shells, Services) out of the
-  // Devices list; surface only retired external workers or workloads that require
-  // user recovery/attention (action_required, retryable, or active/uncertain deletion).
+
+  // Single-row Sandbox card isomorphic to Coding Agents -> Codex.
+  // Hidden on ineligible desktop hosts (Windows, Intel Mac).
+  const host =
+    !isWeb && unavailable ? null : (
+      <Section title={m.compute_sandbox_title()} labelled>
+        <div className="compute-panel" data-sandbox-status={card.status}>
+          <Row
+            settingId="devices.local-sandbox"
+            title={m.compute_sandbox_title()}
+            icon={<CubeIcon className="size-4" />}
+            action={
+              !unavailable && card.action ? (
+                <div className="inline-flex items-center gap-sm">
+                  {act(
+                    card.action.label,
+                    () => c.run(card.action!.id),
+                    !c.canRun(),
+                    card.action.hierarchy
+                  )}
+                  {card.secondaryAction
+                    ? act(
+                        card.secondaryAction.label,
+                        () => c.run(card.secondaryAction!.id),
+                        !c.canRun(),
+                        card.secondaryAction.hierarchy
+                      )
+                    : null}
+                </div>
+              ) : undefined
+            }
+          >
+            <div className="compute-row-description">{renderSandboxDescription()}</div>
+          </Row>
+        </div>
+      </Section>
+    );
+
+  const deletionAction = (
+    item: CommaComputeWorkload,
+    hierarchy: "secondary-gray" | "destructive" = "destructive"
+  ) =>
+    w.deleteUncertainId === item.id
+      ? act(m.compute_check_status(), w.refresh, w.pending, "secondary-gray")
+      : item.actions?.delete
+        ? act(
+            w.deleteLabel(item),
+            () => w.openDialog("delete", item),
+            w.pending,
+            hierarchy
+          )
+        : undefined;
+
   const showWorkloadInList = (item: CommaComputeWorkload) =>
     item.kind === "external_worker" ||
     item.phase === "action_required" ||
     w.needsRetry(item) ||
     Boolean(item.deletion) ||
     w.deleteUncertainId === item.id;
+
   const workloadRows: DeviceSettingsWorkload[] = w.rows
     .filter(showWorkloadInList)
     .map((item) => {
       const uncertain = w.deleteUncertainId === item.id;
+      const attention = uncertain
+        ? undefined
+        : w.rowActionError?.id === item.id
+          ? w.rowActionError.message
+          : item.phase === "action_required"
+            ? (w.problemReason(item) ?? workloadStatus(item))
+            : undefined;
       return {
         id: item.id,
         name: w.workloadLabel(item),
@@ -383,16 +282,11 @@ export function ComputeSettingsView({
           !w.observationPaused &&
           !uncertain &&
           ["allocating", "starting"].includes(item.phase ?? ""),
-        attention: uncertain
-          ? undefined
-          : w.rowActionError?.id === item.id
-            ? w.rowActionError.message
-            : item.phase === "action_required"
-              ? (w.problemReason(item) ?? workloadStatus(item))
-              : undefined,
+        attention,
         onOpen: () => w.openWorkload(item),
       };
     });
+
   const workloadsFooter = (
     <>
       {(w.creation || w.createError) && (
@@ -415,263 +309,32 @@ export function ComputeSettingsView({
           {w.error}
         </p>
       )}
-      {(w.observationPaused ||
-        w.hasPreviousPage ||
-        w.projection?.next_workload_cursor) && (
+      {w.observationPaused && (
+        <div className="compute-notice">
+          <p>{m.compute_continue_checking()}</p>
+          {act(m.compute_check_status(), w.refresh, w.pending)}
+        </div>
+      )}
+      {(w.hasPreviousPage || w.projection?.next_workload_cursor) && (
         <div className="compute-actions">
-          {w.observationPaused && act(m.compute_continue_checking(), w.refresh)}
-          {w.hasPreviousPage && act(m.compute_first_page(), w.firstPage)}
-          {w.projection?.next_workload_cursor && act(m.compute_next_page(), w.nextPage)}
+          {w.hasPreviousPage && act(m.compute_first_page(), w.firstPage, w.pending)}
+          {w.projection?.next_workload_cursor &&
+            act(m.compute_next_page(), w.nextPage, w.pending)}
         </div>
       )}
     </>
   );
-  // On this Mac's device page: its sandbox's row, its storage, and essential lifecycle controls only.
-  const host = unavailable ? null : (
-    <Section title={m.compute_capability_title()}>
-      <div className="compute-panel">
-        {localNode}
-        {!h.needsInstall && (
-          <Row
-            title={m.compute_sandbox_storage_title()}
-            description={time || disk ? `${diskSummary} · ${storageTime}` : diskSummary}
-          />
-        )}
-        {(showMaintenanceEntry || showDisconnect) && (
-          <div className="compute-foot">
-            <div className="compute-actions">
-              {showMaintenanceEntry &&
-                act(m.compute_sandbox_settings_title(), () => go("settings"))}
-              {showDisconnect &&
-                act(
-                  m.compute_ui_disconnect(),
-                  () => c.openConfirm("remove"),
-                  false,
-                  "destructive"
-                )}
-            </div>
-          </div>
-        )}
+
+  if (screen === "home" && renderHome) {
+    return (
+      <div className="compute-home" data-compute-screen="home">
+        {renderHome({ host, workloads: workloadRows, workloadsFooter })}
       </div>
-    </Section>
-  );
-  const uninstallRow = (
-    <Row
-      title={m.compute_sandbox_uninstall_title()}
-      description={m.compute_sandbox_uninstall_description()}
-      action={act(
-        m.compute_sandbox_uninstall_action(),
-        () => maintenance("uninstall_reset"),
-        h.uninstallBlocked,
-        "destructive"
-      )}
-    />
-  );
-  const resetAndUninstall = (
-    <>
-      <Row
-        title={m.compute_sandbox_reset_title()}
-        description={m.compute_sandbox_reset_description()}
-        action={act(
-          m.compute_sandbox_reset_action(),
-          () => maintenance("reinstall_reset"),
-          h.clearBlocked,
-          "destructive"
-        )}
-      />
-      {uninstallRow}
-    </>
-  );
-  const forceRecommended = h.state?.forceRecoveryRecommended && h.state.operation;
-  const forceRecovery = h.forceAvailable && (
-    <Row
-      title={m.compute_maintenance_force_title()}
-      description={
-        forceRecommended
-          ? forceRecoveryReason(forceRecommended, m)
-          : h.state?.recordUnreadable
-            ? m.compute_maintenance_force_unreadable()
-            : m.compute_maintenance_force_description()
-      }
-      action={act(
-        m.compute_maintenance_force_action(),
-        () => maintenance("force_recovery"),
-        h.pending,
-        forceRecommended ? "destructive" : "secondary-gray"
-      )}
-    />
-  );
-  let body: ReactNode;
-  if (screen === "home")
-    body = (
-      <>
-        <div className="compute-panel">{localNode}</div>
-        <div className="comma-devices__list">
-          {workloadRows.length > 0 && (
-            <DeviceSettingsRows
-              workloads={workloadRows}
-              openLabel={(name) => m.settings_devices_open({ name })}
-              attentionLabel={m.settings_devices_needs_attention()}
-            />
-          )}
-          {workloadsFooter}
-        </div>
-      </>
     );
-  else if (screen === "settings")
-    body = (
-      <>
-        <Section title={m.compute_sandbox_storage_title()}>
-          <div className="compute-panel compute-inset">
-            {h.needsInstall ? (
-              <p>{m.compute_disk_needs_install()}</p>
-            ) : disk && l.data?.collectedAt ? (
-              <ComputeDiskUsage
-                usedBytes={disk.usedBytes}
-                capacityBytes={disk.capacityBytes}
-                collectedAt={l.data.collectedAt}
-                breakdown={l.fresh ? disk : undefined}
-                labels={{
-                  used: m.compute_disk_used(),
-                  imageRuntime: m.compute_disk_image_runtime(),
-                  buildCache: m.compute_disk_build_cache(),
-                  privateData: m.compute_disk_private_data(),
-                  otherUsed: m.compute_disk_other(),
-                  remaining: m.compute_disk_remaining(),
-                  detailUnavailable: m.compute_disk_detail_unavailable(),
-                  summary: (used, capacity) =>
-                    m.compute_disk_summary({ used, capacity }),
-                }}
-              />
-            ) : (
-              <p>{diskSummary}</p>
-            )}
-            {!h.needsInstall && (time || disk) && (
-              <p className="compute-muted compute-note">{storageTime}</p>
-            )}
-          </div>
-        </Section>
-        <Section title={m.compute_sandbox_maintenance_title()}>
-          <div className="compute-panel">
-            {h.unfinished ? (
-              <>
-                <Row
-                  title={h.title}
-                  description={
-                    h.failed && h.state?.operation
-                      ? maintenanceFailureReason(h.state.operation, m)
-                      : m.compute_maintenance_shared_scope()
-                  }
-                  action={
-                    h.state?.operation?.canResume !== false &&
-                    !(h.state?.operation && maintenanceNeedsReset(h.state.operation))
-                      ? act(m.compute_maintenance_continue(), h.resume, h.pending)
-                      : undefined
-                  }
-                />
-                {!h.running && resetAndUninstall}
-              </>
-            ) : h.needsInstall ? (
-              <Row
-                title={h.title}
-                description={m.compute_maintenance_shared_scope()}
-                action={act(
-                  reinstallLabel(h.state?.operation, m),
-                  () => maintenance("reinstall"),
-                  h.blocked,
-                  "primary"
-                )}
-              />
-            ) : needsRecovery ? (
-              <>
-                <Row
-                  title={m.compute_sandbox_repair_title()}
-                  description={m.compute_sandbox_repair_description()}
-                  action={act(
-                    m.compute_sandbox_repair_action(),
-                    c.confirmRepair,
-                    h.blocked
-                  )}
-                />
-                {resetAndUninstall}
-              </>
-            ) : (
-              uninstallRow
-            )}
-            {needsRecovery && forceRecovery}
-          </div>
-          {h.error && !h.state?.operation?.problem && (
-            <p role="alert" className="compute-error">
-              {h.error}
-            </p>
-          )}
-        </Section>
-        {l.error && (
-          <p role="alert" className="compute-error">
-            {l.error}
-          </p>
-        )}
-        {diagnostics}
-      </>
-    );
-  else if (screen === "authorization") {
-    const r = c.recovery;
-    const candidates = r.page?.candidates ?? [];
-    body = (
-      <>
-        <p className="compute-muted">{m.compute_recovery_explanation()}</p>
-        {r.pending && <output>{m.compute_loading()}</output>}
-        {r.error && <p role="alert">{r.error}</p>}
-        {r.selected ? (
-          <Section title="">
-            <div className="compute-panel compute-inset">
-              <Facts
-                rows={[
-                  [m.compute_ui_account(), r.account ?? m.compute_ui_account_unknown()],
-                  [m.compute_ui_device(), r.selected.machine ?? r.selected.label],
-                  [m.compute_ui_workspace(), c.workspaceLabel(r.selected.workspaceId)],
-                  [
-                    m.compute_ui_service(),
-                    r.selected.endpoint ?? m.compute_activity_unknown(),
-                  ],
-                ]}
-              />
-            </div>
-            <div className="compute-actions compute-note">
-              {candidates.length > 1 && act(m.settings_profile_cancel(), r.cancel)}
-              {act(m.compute_recovery_title(), r.confirm, r.pending, "primary")}
-            </div>
-          </Section>
-        ) : (
-          candidates.map((row) => (
-            <div className="compute-panel" key={row.key}>
-              <Row
-                title={row.machine ?? m.compute_recovery_candidate({ id: row.label })}
-                description={[c.workspaceLabel(row.workspaceId), row.endpoint]
-                  .filter(Boolean)
-                  .join(", ")}
-                action={act(
-                  m.compute_recovery_select(),
-                  () => r.select(row.key),
-                  r.pending
-                )}
-              />
-            </div>
-          ))
-        )}
-        {!r.pending && r.page && !candidates.length && (
-          <output>{m.compute_recovery_none()}</output>
-        )}
-        <div className="compute-actions compute-recovery-actions">
-          {!r.pending &&
-            !candidates.length &&
-            act(m.compute_retry(), () => void r.discover())}
-          {r.page?.nextCursor &&
-            act(m.compute_recovery_next(), () => void r.discover(r.page?.nextCursor))}
-        </div>
-      </>
-    );
-  } else if (screen === "create")
+  }
+
+  let body: ReactNode = null;
+  if (screen === "create") {
     body = w.canPrepare ? (
       <form
         onSubmit={(event) => {
@@ -749,7 +412,7 @@ export function ComputeSettingsView({
         </div>
       </Section>
     );
-  else if (screen === "workload" && w.current) {
+  } else if (screen === "workload" && w.current) {
     const item = w.current;
     const uncertain = w.deleteUncertainId === item.id;
     const actionError =
@@ -795,7 +458,6 @@ export function ComputeSettingsView({
             {item.uses_truncated && <p>{m.compute_more_uses()}</p>}
           </Section>
         ) : null}
-        {/* Its name and its removal, as a device's page has them. */}
         {canRename || canDelete ? (
           <Section title={m.settings_devices_manage()} labelled>
             <div className="compute-panel">
@@ -839,14 +501,14 @@ export function ComputeSettingsView({
         ) : null}
       </>
     );
-  } else body = null;
-  if (screen === "home" && renderHome)
-    return (
-      <div className="compute-home" data-compute-screen="home">
-        {renderHome({ host, workloads: workloadRows, workloadsFooter })}
-      </div>
-    );
-  // A Shell's page heads like a device's: its mark, its name and how it stands, and what it is and where it runs.
+  }
+
+  const title =
+    screen === "create"
+      ? m.compute_new_shell()
+      : w.current
+        ? w.workloadLabel(w.current)
+        : m.compute_sandbox_title();
   const shown = screen === "workload" ? w.current : undefined;
   const shownUncertain = shown !== undefined && w.deleteUncertainId === shown.id;
   const shownProblem =
@@ -854,29 +516,24 @@ export function ComputeSettingsView({
       ? w.problemReason(shown)
       : undefined;
   const shownRetry = shown && !shownUncertain && w.needsRetry(shown);
+
   return (
     <DeviceSettingsDetail
       title={title}
       headingRef={heading}
       screen={screen}
-      // A Shell opened from the devices list goes back to it, and says so.
       backLabel={
         renderHome && screen === "workload" ? m.settings_devices() : m.compute_back()
       }
-      onBack={
-        screen !== "home" && !(c.localOnly && screen === "settings") ? back : undefined
-      }
+      onBack={screen !== "home" ? home : undefined}
       subtitle={
         shown
           ? [kindLabel(shown.kind), w.location(shown)].filter(Boolean).join(" · ")
-          : screen === "settings"
-            ? m.compute_this_mac()
-            : (w.workspaceName ?? c.workspaceLabel(c.workspaceId))
+          : (w.workspaceName ?? m.compute_no_workspace())
       }
       {...(shown
         ? {
             icon: shown.kind === "shell" ? <CodeIcon /> : <CubeIcon />,
-            // Only surface a header action when recovery is needed (uncertain deletion or a failed detail read).
             titleAction: shownUncertain ? (
               deletionAction(shown, "secondary-gray")
             ) : w.detailError ? (
@@ -897,7 +554,6 @@ export function ComputeSettingsView({
                 {m.compute_check_status()}
               </Button>
             ) : undefined,
-            // How it stands beside its name; what needs the person is the banner instead, said once.
             ...(shownProblem || shownRetry
               ? {}
               : {

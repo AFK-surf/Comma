@@ -200,3 +200,89 @@ test "station runsOn: decode_station_runs_on counts UTF-16 code units matching s
     Err(_) => debug_assert(false, "valid JSON")
   }
 }
+
+test "turn failure: parse_salix_turn_failure parses structured and legacy worker_task_failure reports" {
+  let w_429 = tf_msg("{\"message_id\":\"w1\",\"conversation_id\":\"t1\",\"seq\":1,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"rate_limit\",\"http_status\":429,\"cause\":\"LLM provider returned HTTP 429\"}},\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: the model service could not continue this request (LLM provider returned HTTP 429). Nothing more will happen on this Task until it receives a new message.\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_429) == Some(TurnFailure::{ reason: "rate_limit", error: "HTTP 429", code: "worker_rate_limit" }),
+    "structured 429 worker_task_failure",
+  )
+
+  let w_503 = tf_msg("{\"message_id\":\"w2\",\"conversation_id\":\"t1\",\"seq\":2,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"model_failed\",\"cause\":\"LLM provider returned HTTP 503\"}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_503) == Some(TurnFailure::{ reason: "failed", error: "HTTP 503", code: "worker_model_failed" }),
+    "structured model_failed normalizes LLM provider HTTP cause",
+  )
+
+  let w_guard = tf_msg("{\"message_id\":\"w3\",\"conversation_id\":\"t1\",\"seq\":3,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"guard_parked\",\"guard\":\"runaway_guard_parked\"}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_guard) == Some(TurnFailure::{ reason: "no_result", error: "", code: "worker_guard_parked" }),
+    "structured guard_parked",
+  )
+
+  let w_credits = tf_msg("{\"message_id\":\"w4\",\"conversation_id\":\"t1\",\"seq\":4,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"insufficient_credits\"}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_credits) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_insufficient_credits" }),
+    "structured insufficient_credits",
+  )
+
+  let legacy_429 = tf_msg("{\"message_id\":\"w5\",\"conversation_id\":\"t1\",\"seq\":5,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true},\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: the model service could not continue this request (LLM provider returned HTTP 429). Nothing more will happen on this Task until it receives a new message.\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_429) == Some(TurnFailure::{ reason: "rate_limit", error: "HTTP 429", code: "worker_rate_limit" }),
+    "legacy 429 worker_task_failure",
+  )
+
+  let legacy_billing = tf_msg("{\"message_id\":\"w6\",\"conversation_id\":\"t1\",\"seq\":6,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true},\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: this Task cannot run (model_unavailable: no enabled profile). This is not a temporary provider failure.\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_billing) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_model_unavailable" }),
+    "legacy billing worker_task_failure",
+  )
+
+  let legacy_guard = tf_msg("{\"message_id\":\"w7\",\"conversation_id\":\"t1\",\"seq\":7,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true},\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: the runtime ended this execution because my responses stopped making progress. Nothing more will happen on this Task until it receives a new message.\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_guard) == Some(TurnFailure::{ reason: "no_result", error: "", code: "worker_guard_parked" }),
+    "legacy guard worker_task_failure",
+  )
+
+  let legacy_nested = tf_msg("{\"message_id\":\"w8\",\"conversation_id\":\"t1\",\"seq\":8,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true},\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: the model service could not continue this request (the model was still producing output (its answer or reasoning) when the time limit for one request ended it). Nothing more will happen on this Task until it receives a new message.\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_nested) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_timeout_producing" }),
+    "legacy timeout_producing mapped without raw english leak",
+  )
+
+  let legacy_timeout = tf_msg("{\"message_id\":\"w9\",\"conversation_id\":\"t1\",\"seq\":9,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true},\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: the model service could not continue this request (the model did not answer in time). Nothing more will happen on this Task until it receives a new message.\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_timeout) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_timeout" }),
+    "legacy timeout mapped without raw english leak",
+  )
+
+  let legacy_unknown = tf_msg("{\"message_id\":\"w10\",\"conversation_id\":\"t1\",\"seq\":10,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true},\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: the model service could not continue this request (upstream socket closed unexpectedly). Nothing more will happen on this Task until it receives a new message.\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_unknown) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_model_failed" }),
+    "legacy unknown english cause does not leak",
+  )
+
+  let w_timeout = tf_msg("{\"message_id\":\"w11\",\"conversation_id\":\"t1\",\"seq\":11,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"timeout\",\"cause\":\"the model did not answer in time\"}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_timeout) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_timeout" }),
+    "structured timeout",
+  )
+
+  let w_timeout_prod = tf_msg("{\"message_id\":\"w12\",\"conversation_id\":\"t1\",\"seq\":12,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"timeout_producing\"}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_timeout_prod) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_timeout_producing" }),
+    "structured timeout_producing",
+  )
+
+  let w_503_14290 = tf_msg("{\"message_id\":\"w13\",\"conversation_id\":\"t1\",\"seq\":13,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"model_failed\",\"http_status\":503,\"cause\":\"request 14290 failed\"}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_503_14290) == Some(TurnFailure::{ reason: "failed", error: "HTTP 503", code: "worker_model_failed" }),
+    "structured 503 with 14290 stays model_failed + HTTP 503",
+  )
+
+  let w_raw_eng = tf_msg("{\"message_id\":\"w14\",\"conversation_id\":\"t1\",\"seq\":14,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"model_failed\",\"cause\":\"arbitrary english cause\"}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(w_raw_eng) == Some(TurnFailure::{ reason: "failed", error: "", code: "worker_model_failed" }),
+    "structured non-HTTP english cause does not leak",
+  )
+}

@@ -2939,31 +2939,31 @@ test "tray_seam D1-4: WidgetReply thumbnail card in panel calls to_main once on 
   let loop_wid = "hwg-loop-d1"
   let making_wid = "hwg-making-d1"
   widgets.push(comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new(loop_wid, "trip", comma_app_state::HomeWidgetKind::HomeLoop("t-loop-d1", true), comma_app_state::WidgetSize::Regular, title="Old Loop"),
+    ..comma_app_state::HomeWidget::new(loop_wid, "trip", comma_app_state::HomeWidgetKind::HomeLoop("t-loop-d1", true), comma_app_state::WidgetSize::Small, title="Old Loop"),
     loop_id: "t-loop-d1",
     kept: true,
   })
   widgets.push(comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new(making_wid, "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Building Widget"),
+    ..comma_app_state::HomeWidget::new(making_wid, "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Building Widget"),
     phase: "working",
     kept: true,
   })
   let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..base_layout, widgets }, true, 1, "rev-d1-4")))
   let msgs = [
     comma_app_state::Message::{ id: "m-wr-1", from: "", at_ms: now - 4000L, parts: [
-      comma_app_state::Part::WidgetReply("stand", "Old Standup", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::WidgetReply("stand", "Old Standup", "custom_ui", "Home", comma_app_state::WidgetSize::Small),
       comma_app_state::Part::Said("Check standup"),
     ] },
     comma_app_state::Message::{ id: "m-wr-2", from: "", at_ms: now - 3000L, parts: [
-      comma_app_state::Part::WidgetReply(loop_wid, "Old Loop", "loop", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::WidgetReply(loop_wid, "Old Loop", "loop", "Home", comma_app_state::WidgetSize::Small),
       comma_app_state::Part::Said("Check loop"),
     ] },
     comma_app_state::Message::{ id: "m-wr-3", from: "", at_ms: now - 2000L, parts: [
-      comma_app_state::Part::WidgetReply(making_wid, "Building Widget", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::WidgetReply(making_wid, "Building Widget", "custom_ui", "Home", comma_app_state::WidgetSize::Small),
       comma_app_state::Part::Said("Still making"),
     ] },
     comma_app_state::Message::{ id: "m-wr-4", from: "", at_ms: now - 1000L, parts: [
-      comma_app_state::Part::WidgetReply("hwg-deleted-d1", "Deleted Widget", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::WidgetReply("hwg-deleted-d1", "Deleted Widget", "custom_ui", "Home", comma_app_state::WidgetSize::Small),
       comma_app_state::Part::Said("Already gone"),
     ] },
   ]

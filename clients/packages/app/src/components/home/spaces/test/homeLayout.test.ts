@@ -29,7 +29,7 @@ const space = (id: string, name = id): HomeLayoutAction => ({
 });
 const large = (id: string): WidgetPlace => ({ id, size: "large" });
 const small = (id: string, beside = false): WidgetPlace =>
-  beside ? { id, size: "regular", beside } : { id, size: "regular" };
+  beside ? { id, size: "small", beside } : { id, size: "small" };
 const page = (id: string, spaceId = homeDefaultSpaceId): HomeWidgetRecord => ({
   id,
   spaceId,
@@ -244,8 +244,8 @@ describe("Home layout", () => {
   });
 
   it("sizes a widget without losing the one beside it", () => {
-    const start = run(emptyHomeLayout, add({ ...page("b"), size: "regular" }), {
-      ...add({ ...page("a"), size: "regular" }),
+    const start = run(emptyHomeLayout, add({ ...page("b"), size: "small" }), {
+      ...add({ ...page("a"), size: "small" }),
     });
     const shown = shownIn(start).slice(0, 2);
     expect(shown).toMatchObject([{ id: "a" }, { id: "b", beside: true }]);
@@ -256,7 +256,7 @@ describe("Home layout", () => {
     });
     expect(shownIn(grown).slice(0, 2)).toMatchObject([
       { id: "a", size: "large" },
-      { id: "b", size: "regular" },
+      { id: "b", size: "small" },
     ]);
   });
 });

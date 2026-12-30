@@ -211,7 +211,7 @@ fn home_widgets_shot_page(root : view::View, w : Double, h : Double, cir : Bool)
   widgets_shot_root(root, gap, fn(page : view::View) {
     let _ = page.wraps(view::Live::Is(Some(gap)))
     for e in shared_widgets("home-widgets.json", cir) {
-      for tile in [(comma_app::ViewSize::Regular, small, small), (comma_app::ViewSize::Large, wide, wide)] {
+      for tile in [(comma_app::ViewSize::Small, small, small), (comma_app::ViewSize::Large, wide, wide)] {
         page.box(fn(at : view::View) -> Unit {
           let _ = at.width(view::Live::Is(Some(tile.1))).min_height(view::Live::Is(Some(small))).max_height(view::Live::Is(Some(tile.2)))
           shared_widget_node(at, m, e.0, e.1, tile.0)

@@ -4,6 +4,8 @@ import "base64"
 import "crypto"
 
 test "loopback pages: received and denied link back and close themselves; invalid and not found do neither" {
+  let zh = authorization_response("received", "subscription", "comma", locale="zh-CN")
+  debug_assert(zh.contains("lang=\"zh-CN\"") && zh.contains("已收到授权") && zh.contains("返回 Comma"), "localized sign-in and return link")
   let received = authorization_response("received", "subscription", "comma")
   debug_assert(received.starts_with("HTTP/1.1 200 OK") && received.contains("<title>Authorization received</title>"), "received")
   debug_assert(received.contains("Comma is saving the account to Model & API.") || received.contains("Comma is saving the account to "), "a plan's words")

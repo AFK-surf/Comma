@@ -4220,7 +4220,10 @@ defmodule SalixMeet.SlackProviderTest do
         assert complete.params["channel_id"] == "C1"
         assert complete.params["thread_ts"] == "111.222"
         assert MockSlack.requests("canvases.create") == []
-        assert MockSlack.last_request("chat.postMessage").params["text"] =~ "处理失败"
+
+        assert MockSlack.last_request("chat.postMessage").params["text"] =~
+                 "Meeting processing failed; the notes below may be incomplete."
+
         assert get_in(published, ["delivery", "artifacts", "transcript", "file_id"])
       else
         assert [file] =

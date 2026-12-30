@@ -3131,3 +3131,27 @@ msgstr ""
 
 msgid "Slack channel join is temporarily unavailable. Retry shortly."
 msgstr ""
+
+msgid "That built-in schedule does not exist."
+msgstr ""
+
+msgid "This built-in schedule is already present."
+msgstr ""
+
+msgid "This built-in schedule is currently being created. Try again in a moment."
+msgstr ""
+
+msgid "Built-in reflection schedules are currently disabled."
+msgstr ""
+
+msgid "This Agent Swarm is not eligible for this built-in schedule."
+msgstr ""
+
+msgid "Could not verify billing status. Try again in a moment."
+msgstr ""
+
+msgid "An active plan is required to restore this built-in schedule."
+msgstr ""
+
+msgid "Could not restore the built-in schedule."
+msgstr ""

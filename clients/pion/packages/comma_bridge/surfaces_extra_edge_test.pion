@@ -9,9 +9,9 @@ import "comma_protocol"
 import "json"
 
 test "new task refusal mapping: billing reasons, machine_offline, rate limit, custom detail, and retry key" {
-  // Custom detail honored for refused and machine_offline.
+  // Use the localized recovery instructions for offline machines.
   debug_assert(start_refusal_words("refused", "Workspace suspended") == "Workspace suspended", "custom refused detail")
-  debug_assert(start_refusal_words("machine_offline", "Host sleeping") == "Host sleeping", "custom offline detail")
+  debug_assert(start_refusal_words("machine_offline", "Host sleeping") == comma_app::msg("station_task_machine_offline"), "localized offline detail")
   debug_assert(start_refusal_words("machine_offline", "") == comma_app::msg("station_task_machine_offline"), "default offline msg")
   // Billing error codes and details.
   debug_assert(start_refusal_words("budget_exhausted", "") == comma_app::msg("station_task_create_insufficient_credits"), "budget exhausted")

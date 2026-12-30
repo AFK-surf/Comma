@@ -1669,7 +1669,12 @@ test "S5c P1-3: no tcp data or ack emitted after EOF on scope downgrade or inval
               metadata_scope: None,
               metadata_access: None,
               metadata_version: None,
+              metadata_revoke_epoch: None,
               task_lease: 0,
+              index_token: 0L,
+              index_revoke_epoch: 0L,
+              index_req_id: "",
+              index_deadline_us: 0L,
               metadata_task_models: None,
             },
           )

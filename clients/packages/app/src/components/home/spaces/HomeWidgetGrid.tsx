@@ -121,6 +121,7 @@ export function HomeWidgetGrid({
   const slot = useRef<HTMLLIElement>(null);
   const trailing = useRef<HTMLLIElement>(null);
   const [grid] = useState(() => new WidgetGridMotion());
+  const initialized = useRef(false);
   const rows = useMemo(() => widgetRows(widgets), [widgets]);
   const byId = new Map(widgets.map((widget) => [widget.id, widget]));
   const hasNewWidget = onNewWidget !== undefined;
@@ -144,7 +145,12 @@ export function HomeWidgetGrid({
   useLayoutEffect(() => grid.setWidth(width), [grid, width]);
   useLayoutEffect(() => {
     grid.setTrailingVisible(hasNewWidget && !hideTrailing);
-    if (!host.carrying()) grid.place(rows);
+    if (!initialized.current) {
+      initialized.current = true;
+      grid.place(rows, true);
+    } else if (!host.carrying()) {
+      grid.place(rows);
+    }
   }, [grid, hasNewWidget, hideTrailing, host, rows]);
 
   return (
@@ -398,9 +404,11 @@ const HomeWidgetCard = memo(function HomeWidgetCard({
                     onClick={() => host.resize(widget, option)}
                     type="button"
                   >
-                    {option === "regular"
+                    {option === "small"
                       ? messages.home_widget_size_small()
-                      : messages.home_widget_size_large()}
+                      : option === "medium"
+                        ? messages.home_widget_size_medium()
+                        : messages.home_widget_size_large()}
                   </button>
                 ))}
               </div>

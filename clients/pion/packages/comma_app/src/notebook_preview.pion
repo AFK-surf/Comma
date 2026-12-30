@@ -565,7 +565,7 @@ fn notebook_cell_node(parent : view::View, m : comma_app_state::AppModel, cell :
         // (beside the first line of its source; "In" is read, not drawn)
         let words = "[" + count.unwrap_or("\u{a0}") + "]"
         let _ = g.box(fn(n : view::View) -> Unit {
-          let _ = n.margin(view::Live::Is((0.0, sm, 0.0, 0.0))).height(view::Live::Is(Some(comma_tokens::type_small.line))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::Is(Some(view::said(view::Role::Text, label="In " + words))))
+          let _ = n.margin(view::Live::Is((0.0, sm, 0.0, 0.0))).height(view::Live::Is(Some(comma_tokens::type_small.line))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::By(fn() { Some(view::said(view::Role::Text, label=msg("file_preview_notebook_input", args=[("count", words)]))) }))
           let _ = n.box(fn(w : view::View) -> Unit {
             let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(words), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, tabular=true)).ink(view::Live::By(fn() { let c = comma_ui::colors(); if count is Some(_) { c.text_tertiary } else { c.text_quaternary } }))
           })

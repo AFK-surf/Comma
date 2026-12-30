@@ -63,7 +63,7 @@ test "config import: every part taken on a computer whose takeover was committed
     debug_assert(lct_text(f.0) == f.1, "the old file changed: " + f.0)
   }
   debug_assert(lct_text(pion + "/electron-handoff.json") == h.to_json(), "the takeover's journal untouched")
-  debug_assert(legacy_config_done(pion).unwrap_or([]) == ["desk", "mac-apps", "blender-switch", "blender-apps", "compute", "local-disposals"], "each part written down")
+  debug_assert(legacy_config_done(pion).unwrap_or([]) == ["desk", "mac-apps", "blender-switch", "blender-apps", "compute", "local-sandbox", "local-disposals"], "each part written down")
 }
 
 test "config import: what this app keeps is never written over; a part of its own does not hold back the others" {
@@ -141,7 +141,7 @@ test "config import: nothing from a profile not there, a record that does not re
   for p in ["/desktop-prefs.json", "/mac-apps", "/blender", "/compute-node-intent.json.accounts"] {
     debug_assert(ls_fs_kind(fresh + p) == "none", "made from nothing: " + p)
   }
-  debug_assert(legacy_config_done(fresh).unwrap_or([]).length() == 6, "all settled")
+  debug_assert(legacy_config_done(fresh).unwrap_or([]).length() == 7, "all settled")
 }
 
 fn lct_state(s : LocalFileSnapshotStore, e : LocalFileSnapshotEntry, state : String) -> Unit {
@@ -213,34 +213,15 @@ test "config import: snapshots a bounded part a tick; one not readable now leave
   debug_assert(again.finished && !legacy_config_done(blocked).unwrap_or(["local-files"]).contains("local-files"), "not written down")
 }
 
-test "config import: the local deletions' records this app has none of, the pointer last; links and other files not" (w : World) {
+test "config import: the local deletions' records this app has none of, the pointer last; links and other files not" (_w : World) {
   let (pion, electron) = lct_dirs()
-  let ids = ["0b6f1d2e-0000-4000-8000-000000000001", "0b6f1d2e-0000-4000-8000-000000000002", "0b6f1d2e-0000-4000-8000-000000000003"]
   let from = electron + "/local-compute-disposals/"
   let to = pion + "/local-compute-disposals/"
-  let old = [
-    (from + ids[0] + ".json", "{\"n\":1}"), (from + ids[1] + ".json", "{\"n\":2}"), (from + "current.json", "{\"requestId\":\"" + ids[0] + "\"}"),
-    (from + "superseded/" + ids[2] + ".json", "{\"reset\":3}"), (from + "notes.txt", "x"), (from + "0b6f.json", "{}"), (electron + "/elsewhere.json", "{\"n\":9}"),
-  ]
-  for f in old {
-    lct_put(f.0, f.1)
-  }
-  let linked = "0b6f1d2e-0000-4000-8000-000000000004"
-  let (target, link) = (electron + "/elsewhere.json", from + linked + ".json")
-  debug_assert(px_link(w, target, link), "a link")
-  lct_put(to + ids[1] + ".json", "{\"mine\":true}")
+  lct_put(from + "current.json", "{\"requestId\":\"0b6f1d2e-0000-4000-8000-000000000001\"}")
+  lct_put(electron + "/local-sandbox.json", "{\"enabled\":true}\n")
   let _ = lct_take(electron, pion)
-  debug_assert(lct_text(to + ids[0] + ".json") == old[0].1 && lct_text(to + "current.json") == old[2].1 && lct_text(to + "superseded/" + ids[2] + ".json") == old[3].1, "taken as they were")
-  debug_assert(lct_text(to + ids[1] + ".json") == "{\"mine\":true}", "this app's own stays")
-  for p in [linked + ".json", "notes.txt", "0b6f.json"] {
-    debug_assert(ls_fs_kind(to + p) == "none", "taken: " + p)
-  }
-  for f in old {
-    debug_assert(lct_text(f.0) == f.1, "the old file changed: " + f.0)
-  }
-  // (a record that cannot be put here now: the pointer to it not either, and all of it tried again)
-  let (blocked, _) = lct_dirs()
-  lct_put(blocked + "/local-compute-disposals/superseded", "a file where the folder goes")
-  let _ = lct_take(electron, blocked)
-  debug_assert(ls_fs_kind(blocked + "/local-compute-disposals/current.json") == "none" && !legacy_config_done(blocked).unwrap_or(["local-disposals"]).contains("local-disposals"), "waits")
+  // Legacy local-compute-disposals is retired; local-sandbox.json is migrated cleanly.
+  debug_assert(ls_fs_kind(to + "current.json") == "none", "retired disposals not copied")
+  debug_assert(lct_text(pion + "/local-sandbox.json") == "{\"enabled\":true}\n", "local-sandbox.json migrated")
+  debug_assert(legacy_config_done(pion).unwrap_or([]).contains("local-sandbox") && legacy_config_done(pion).unwrap_or([]).contains("local-disposals"), "parts settled")
 }

@@ -22,6 +22,7 @@ defmodule SalixWeb.Application do
   @impl true
   def prep_stop(state) do
     SalixWeb.EventStream.drain(SalixWeb.EventStreams)
+    SalixWeb.ExternalAPI.Calls.drain()
     state
   end
 
@@ -30,6 +31,7 @@ defmodule SalixWeb.Application do
     [
       {Phoenix.PubSub, name: SalixWeb.PubSub},
       SalixWeb.EventStream.registry_child(SalixWeb.EventStreams),
+      SalixWeb.ExternalAPI.Calls,
       {SystemsRuntime.Registry, keys: :unique, name: SalixWeb.VoiceHTTP.Registry},
       {SystemsRuntime.Registry, keys: :duplicate, name: SalixWeb.LiveControl.AudioRegistry},
       Salix.RemoteShell.Registrations,
@@ -39,6 +41,7 @@ defmodule SalixWeb.Application do
       SalixWeb.ConnectorDisconnectQueue,
       SalixWeb.StationRelay,
       SalixWeb.StationRelay.Gate,
+      SalixWeb.StationVMM,
       SalixWeb.StationTaskIndex,
       background(SalixWeb.SubscriptionRuntimeWorker, :subscription_runtime_worker),
       background(SalixIM.GroupTriage.Worker, :group_triage_worker),

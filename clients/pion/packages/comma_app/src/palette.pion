@@ -50,7 +50,46 @@ fn action_icon(s : comma_app_state::Shortcut) -> String {
 }
 
 // (an entry chosen; Check for Updates says what holds already, as Settings › About's button does)
-fn palette_choose(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry) -> Unit {
+fn palette_choose(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, by_pointer~ : Bool = false) -> Unit {
+  if by_pointer && wants_background_tab(m) {
+    let tv = signals::untracked(fn() { m.tasks_view.get() })
+    let cur_group = signals::untracked(fn() { m.more.current_group.get() })
+    let task_groups = signals::untracked(fn() { m.more.task_groups.get() })
+    let in_cur_group = fn(id : String, group : String) -> Bool {
+      cur_group == "" ||
+        ((group == "" || group == cur_group) &&
+          comma_app_state::task_group_of(task_groups, id, cur_group) == cur_group)
+    }
+    let bg_target : Option[comma_app_state::WorkspaceTabTarget] = match e {
+      comma_app_state::PaletteEntry::PaletteTask(id, group) if in_cur_group(id, group) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(tv, None, Some(id))))
+      comma_app_state::PaletteEntry::PaletteHit(id, group, _) if in_cur_group(id, group) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(tv, None, Some(id))))
+      comma_app_state::PaletteEntry::PaletteTaskFile(id, group, _, _) if in_cur_group(id, group) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(tv, None, Some(id))))
+      comma_app_state::PaletteEntry::PaletteFile(id) if comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id) is Some(_) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabDriveFile(id))
+      comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::GoCommaAssistant) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home))
+      comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::GoInbox) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+      comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::GoDrive) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+      comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::GoTasks) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::route_of_nav(comma_app_state::Nav::Tasks, view=tv)))
+      comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::GoPlugins) =>
+        Some(comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+      _ => None
+    }
+    match bg_target {
+      Some(target) => {
+        m.act(comma_app_state::AppAction::ClosePalette)
+        m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(target, true)))
+        return
+      }
+      None => ()
+    }
+  }
   m.act(comma_app_state::AppAction::PaletteChoose(e))
   match e {
     comma_app_state::PaletteEntry::PaletteMenu(comma_app_state::MenuCommand::CheckUpdates) => updates_asked(m)
@@ -311,7 +350,7 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
 // (`bg-sidebar-bg-item`) as the model's lit row is, by the keys or the pointer, over `duration-[50ms]`)
 fn palette_row(parent : view::View, m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, look : RowLook, lit : () -> Bool, pointed : () -> Unit, left : () -> Unit) -> view::View {
   // (its own ground is the lit one: no hover ground of the plain button's under it)
-  plain_button(parent, fn() { look.title }, fn() { palette_choose(m, e) }, hover_ground=false, fn(r : view::View) {
+  plain_button(parent, fn() { look.title }, fn() { palette_choose(m, e, by_pointer=true) }, hover_ground=false, fn(r : view::View) {
     let shown = comma_ui::eased_by(r, lit, 50.0, comma_tokens::ease_smooth_out)
     let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_md))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, shown.shown(r)) }))
@@ -347,7 +386,7 @@ pub fn comma_logo_animation_node(parent : view::View, side : Double, ink : () ->
   let _ = aperture
   parent.box(fn(mark : view::View) -> Unit {
     let _ = mark.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
-    .says(view::Live::Is(Some(view::said(view::Role::Image, label="Animated Comma logo"))))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=msg("ui_animated_comma_logo"))) }))
     let cycle = mark.cycle_step(3400.0, active_ms=2000.0)
     // StepCycle holds the displayed phase and the remaining part of the 1.4 s rest.
     mark.reacts(paused, fn(stop) {
@@ -491,6 +530,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
             submitted=fn(_s : String) { if !field.composing() { choose_lit() } },
             edited=fn(s : String) { m.act(comma_app_state::AppAction::PaletteType(s)) },
             size_by=fn() { comma_tokens::type_small.size },
+            weight=comma_tokens::weight_regular,
             line=comma_tokens::type_small.line,
             colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) },
             label=msg("search_palette_label"),

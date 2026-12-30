@@ -1,5 +1,5 @@
 import { useCall } from "@comma/core-client";
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   getNativeBridge,
   macAppIds,
@@ -361,10 +361,18 @@ function AccessNotice({
   );
 }
 
-const timeFormat = new Intl.DateTimeFormat(undefined, {
-  hour: "2-digit",
-  minute: "2-digit",
-});
+const timeFormatFormatters = new Map<string, Intl.DateTimeFormat>();
+function timeFormat(locale: string) {
+  let formatter = timeFormatFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    timeFormatFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
 
 function outcomeLabel(messages: Messages, outcome: string) {
   if (outcome === "ok") return messages.plugins_mac_outcome_ok();
@@ -394,6 +402,7 @@ export function MacAppsDetail({
   onTryInChat: () => void;
   uninstallPending: boolean;
 }) {
+  const locale = useCommaLocale();
   const messages = useCommaMessages();
   const snapshot = macApps.snapshot;
   const apps: readonly MacAppState[] = snapshot?.apps.length
@@ -477,7 +486,7 @@ export function MacAppsDetail({
                   trailingContent: (
                     <span className="shrink-0 text-sm text-quaternary tabular-nums">
                       <time dateTime={entry.at}>
-                        {timeFormat.format(new Date(entry.at))}
+                        {timeFormat(locale).format(new Date(entry.at))}
                       </time>
                       {` · ${outcomeLabel(messages, entry.outcome)}`}
                     </span>

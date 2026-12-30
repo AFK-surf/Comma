@@ -96,7 +96,7 @@ pub struct FakeHost {
   pub idle_asks : Array[Int]
   // Loopback listeners asked for (id, port, path, source), the pages their returns were shown (id, visit, page), those
   // closed, and the pages opened in the system browser.
-  pub loop_listens : Array[(Int, Int, String, String)]
+  pub loop_listens : Array[(Int, Int, String, String, String)]
   pub loop_replies : Array[(Int, Int, String)]
   pub loop_closes : Array[Int]
   pub browsers : Array[String]
@@ -408,7 +408,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::MeshCarry(id, url, ticket) => self.mesh_carries.push((id, url, ticket))
     Effect::MeshUncarry(id) => self.mesh_uncarries.push(id)
     Effect::ReadIdle(id) => self.idle_asks.push(id)
-    Effect::LoopbackListen(id, port, path, source, _) => self.loop_listens.push((id, port, path, source))
+    Effect::LoopbackListen(id, port, path, source, _, locale) => self.loop_listens.push((id, port, path, source, locale))
     Effect::LoopbackReply(id, visit, page) => self.loop_replies.push((id, visit, page))
     Effect::LoopbackClose(id) => self.loop_closes.push(id)
     Effect::OpenBrowser(url) => self.browsers.push(url)

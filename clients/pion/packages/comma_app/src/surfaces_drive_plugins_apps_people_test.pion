@@ -240,7 +240,7 @@ test "People & Chat Sidebar journey: personal vs team Add button, Block/Unblock 
   m.act(comma_app_state::AppAction::ResizeSidebar(120.0))
   debug_assert(m.sidebar_width.get() >= comma_app_state::chat_sidebar_min_width, "sidebar width clamped to min")
   m.act(comma_app_state::AppAction::ResizeSidebar(2000.0))
-  debug_assert(m.sidebar_width.get() <= comma_app_state::chat_sidebar_max_width, "sidebar width clamped to max")
+  debug_assert(m.sidebar_width.get() <= m.max_sidebar_width(), "sidebar width clamped to max")
   t.dispose()
 }
 

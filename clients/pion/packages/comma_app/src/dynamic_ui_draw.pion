@@ -61,12 +61,15 @@ pub fn duv_text_ems(s : String) -> Double {
 // (a figure's types, the largest first: `text-title-1`, `text-display-sm`, `text-title-2`, `text-title-3`, `text-md`)
 fn duv_figure_roles() -> Array[comma_tokens::TypeRole] {
   let tight = comma_tokens::type_title2.tracking
+  // (on a line close to it, `leading-10`, `leading-8.5`, `leading-7`, `leading-6`, `leading-5`: digits hang nothing under
+  // their baseline, and a title's leading would part them from their label)
+  let close = fn(role : comma_tokens::TypeRole, line : Double) -> comma_tokens::TypeRole { comma_tokens::TypeRole::{ ..role, tracking: tight, line: comma_ui::tw(line) } }
   [
-    comma_tokens::type_title1,
-    comma_tokens::TypeRole::{ ..comma_tokens::type_scale_display_sm, tracking: tight },
-    comma_tokens::type_title2,
-    comma_tokens::TypeRole::{ ..comma_tokens::type_title3, tracking: tight },
-    comma_tokens::TypeRole::{ ..comma_tokens::type_regular, tracking: tight },
+    close(comma_tokens::type_title1, 10.0),
+    close(comma_tokens::type_scale_display_sm, 8.5),
+    close(comma_tokens::type_title2, 7.0),
+    close(comma_tokens::type_title3, 6.0),
+    close(comma_tokens::type_regular, 5.0),
   ]
 }
 
@@ -91,7 +94,8 @@ pub fn duv_figure_size(value : String, unit : String, room : Double, most : Doub
 // (the width a view's body is laid out for: viewTree.ts `VIEW_ROOM`)
 fn duv_view_room(size : ViewSize) -> Double {
   match size {
-    ViewSize::Regular => comma_ui::tw(30.5)
+    ViewSize::Small => comma_ui::tw(30.5)
+    ViewSize::Medium => comma_ui::tw(72.0)
     ViewSize::Large => comma_ui::tw(72.0)
     ViewSize::Expanded => comma_ui::tw(100.0)
     ViewSize::Chat => comma_ui::tw(90.0)
@@ -210,17 +214,220 @@ fn duv_label_node(parent : view::View, words : () -> String, max_lines~ : Int = 
   words_node(parent, fn() { utf16::to_upper(words()) }, role, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, wrap=true, max_lines~)
 }
 
-// (a drawing `w` by `h` over the top left corner of `r`, with room round it for a halo or a ring past its edge)
-fn duv_sketch(r : view::View, w : Double, h : Double, shapes : () -> String) -> Unit {
-  let bleed = comma_tokens::space_xs
-  let (fw, fh) = (w + bleed * 2.0, h + bleed * 2.0)
-  r.box(fn(pv : view::View) -> Unit {
-    let _ = pv.over(view::Live::Is(true), edges=(Some(-bleed), Some(-bleed), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(fw))).height(view::Live::Is(Some(fh)))
-    let doc = fn() {
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"\{duv_format_double(-bleed)} \{duv_format_double(-bleed)} \{duv_format_double(fw)} \{duv_format_double(fh)}\" fill=\"none\">" + shapes() + "</svg>"
+// --- GPU-native vector geometry helpers ----------------------------------------------------------------------------
+// Charts and gauges draw directly through Invar's GPU primitives (`View::shapes`, `View::lines`, `View::rects`) so
+// resizing a widget panel never destroys/rebuilds nodes or triggers CPU SVG re-parse/rasterization.
+
+fn duv_circle_rect(cx : Double, cy : Double, r : Double, color : Int64) -> paint::Rect {
+  paint::rect(cx - r, cy - r, r * 2.0, r * 2.0, color~, corners=(r, r, r, r))
+}
+
+fn duv_pill_rect(x : Double, y : Double, w : Double, h : Double, color : Int64) -> paint::Rect {
+  let r = (if w < h { w } else { h }) / 2.0
+  paint::rect(x, y, w, h, color~, corners=(r, r, r, r))
+}
+
+///|
+/// Fritsch-Carlson monotone cubic Hermite slopes for `pts` (matching `duv_monotone_path`).
+fn duv_monotone_slopes(pts : Array[(Double, Double)]) -> Array[Double] {
+  let n = pts.length()
+  if n < 2 {
+    return []
+  }
+  let d : Array[Double] = []
+  for i in 0..<(n - 1) {
+    let dx = pts[i + 1].0 - pts[i].0
+    d.push(if dx == 0.0 { 0.0 } else { (pts[i + 1].1 - pts[i].1) / dx })
+  }
+  let m : Array[Double] = []
+  m.push(d[0])
+  for i in 1..<(n - 1) {
+    m.push(if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) / 2.0 })
+  }
+  m.push(d[n - 2])
+  for i in 0..<(n - 1) {
+    if d[i] == 0.0 {
+      m[i] = 0.0
+      m[i + 1] = 0.0
+    } else {
+      let a = m[i] / d[i]
+      let c = m[i + 1] / d[i]
+      let s = a * a + c * c
+      if s > 9.0 {
+        let t = 3.0 / s.sqrt()
+        m[i] = t * a * d[i]
+        m[i + 1] = t * c * d[i]
+      }
     }
-    let _ = ui_svg::svg_node(pv, view::Live::By(doc), width=fw, height=fh, fit=ui_svg::SvgFit::Fill)
-  })
+  }
+  m
+}
+
+///|
+/// Evaluates monotone cubic Hermite segments `from_idx ..< to_idx` using precomputed full-series slopes `m`,
+/// guaranteeing C1 continuity across a split at `mark`.
+fn duv_monotone_sample_range(pts : Array[(Double, Double)], m : Array[Double], from_idx : Int, to_idx : Int) -> Array[(Double, Double)] {
+  let n = pts.length()
+  if n == 0 || from_idx < 0 || to_idx < from_idx || to_idx >= n {
+    return []
+  }
+  if from_idx == to_idx {
+    return [pts[from_idx]]
+  }
+  let out : Array[(Double, Double)] = [pts[from_idx]]
+  if n == 2 {
+    out.push(pts[1])
+    return out
+  }
+  for i in from_idx..<to_idx {
+    let p0 = pts[i]
+    let p1 = pts[i + 1]
+    let dx = p1.0 - p0.0
+    let dy = p1.1 - p0.1
+    let dist = (dx * dx + dy * dy).sqrt()
+    if dist < 0.001 {
+      continue
+    }
+    let raw_steps = (dist / 3.0).ceil().to_int()
+    let steps = if raw_steps < 4 { 4 } else if raw_steps > 24 { 24 } else { raw_steps }
+    let h = dx / 3.0
+    let c1x = p0.0 + h
+    let c1y = p0.1 + m[i] * h
+    let c2x = p1.0 - h
+    let c2y = p1.1 - m[i + 1] * h
+    for k in 1..=steps {
+      let t = k.to_double() / steps.to_double()
+      let u = 1.0 - t
+      let u2 = u * u
+      let t2 = t * t
+      let x = u2 * u * p0.0 + 3.0 * u2 * t * c1x + 3.0 * u * t2 * c2x + t2 * t * p1.0
+      let y = u2 * u * p0.1 + 3.0 * u2 * t * c1y + 3.0 * u * t2 * c2y + t2 * t * p1.1
+      out.push((x, y))
+    }
+  }
+  out
+}
+
+///|
+/// Samples a monotone cubic curve through `pts` into smooth screen-space points for GPU rendering.
+pub fn duv_monotone_points(pts : Array[(Double, Double)]) -> Array[(Double, Double)] {
+  let n = pts.length()
+  if n <= 2 {
+    return pts.copy()
+  }
+  let m = duv_monotone_slopes(pts)
+  duv_monotone_sample_range(pts, m, 0, n - 1)
+}
+
+///|
+/// Builds GPU `kind 0` mask rectangles covering the area *above* monotone-X `curve` (plus left/right margins outside
+/// `curve`) in `mask_color` over a `View::gradient` wash box. Using pure `kind 0` rects + `View::gradient` produces
+/// exact full-height vertical gradient anchoring with **zero `paint::Shape`s, zero CPU Skia rasterization, and zero
+/// shared glyph-atlas uploads** at any size or DPR; the `2.25–2.5pt` GPU `paint::Line` stroke sits directly on `curve`
+/// and cleanly covers the sub-pixel column boundary.
+fn duv_wash_mask_rects(curve : Array[(Double, Double)], w : Double, h : Double, mask_color : Int64) -> Array[paint::Rect] {
+  let n = curve.length()
+  let out : Array[paint::Rect] = []
+  if n < 2 || w <= 0.0 || h <= 0.0 {
+    if w > 0.0 && h > 0.0 {
+      out.push(paint::rect(0.0, 0.0, w, h, color=mask_color))
+    }
+    return out
+  }
+  let x_start = curve[0].0
+  let x_end = curve[n - 1].0
+  if x_start > 0.0 {
+    out.push(paint::rect(0.0, 0.0, x_start, h, color=mask_color))
+  }
+  if x_end < w {
+    out.push(paint::rect(x_end, 0.0, w - x_end, h, color=mask_color))
+  }
+  let span = x_end - x_start
+  if span <= 0.0 {
+    return out
+  }
+  let raw_cols = (span / 1.5).ceil().to_int()
+  let cols = if raw_cols < 1 { 1 } else if raw_cols > 400 { 400 } else { raw_cols }
+  let step = span / cols.to_double()
+  let mut seg = 0
+  for ci in 0..<cols {
+    let x0 = x_start + ci.to_double() * step
+    let x1 = if ci == cols - 1 { x_end } else { x0 + step }
+    let xm = (x0 + x1) * 0.5
+    while seg + 1 < n - 1 && curve[seg + 1].0 < xm {
+      seg += 1
+    }
+    let (ax, ay) = curve[seg]
+    let (bx, by) = curve[seg + 1]
+    let dx = bx - ax
+    let ym = if dx.abs() > 1.0e-6 { ay + (by - ay) * duv_clamp((xm - ax) / dx, 0.0, 1.0) } else { ay }
+    let mh = duv_clamp(ym, 0.0, h)
+    if mh > 0.0 {
+      // Slight 0.25pt horizontal overlap prevents subpixel hairlines between adjacent columns on fractional DPRs.
+      out.push(paint::rect(x0, 0.0, (x1 - x0) + 0.25, mh, color=mask_color))
+    }
+  }
+  out
+}
+
+///|
+/// Builds GPU `kind 10` round-capped line segments along `curve` with horizontal fade-in from `0.3` at `x_start` to
+/// `1.0` at `x_end`, premixed into opaque `0xFF` color over `ground` so adjacent round caps blend seamlessly with zero
+/// alpha-overlap seams, zero corner pinch, and zero CPU Skia rasterization.
+fn duv_gradient_line_segments(curve : Array[(Double, Double)], x_start : Double, x_end : Double, width : Double, ink : Int64, ground : Int64) -> Array[paint::Line] {
+  let n = curve.length()
+  let out : Array[paint::Line] = []
+  if n < 2 || width <= 0.0 {
+    return out
+  }
+  let span = x_end - x_start
+  let solid = (ink & 0xFFL).to_double() / 255.0
+  let opaque_ink = (ink & 0xFFFFFF00L) | 0xFFL
+  for i in 0..<(n - 1) {
+    let p0 = curve[i]
+    let p1 = curve[i + 1]
+    let dx = p1.0 - p0.0
+    let dy = p1.1 - p0.1
+    if dx * dx + dy * dy < 1.0e-8 {
+      continue
+    }
+    let xm = (p0.0 + p1.0) * 0.5
+    let t = if span > 1.0e-6 { duv_clamp((xm - x_start) / span, 0.0, 1.0) } else { 1.0 }
+    let share = (0.3 + 0.7 * t) * solid
+    let col = comma_ui::mix(opaque_ink, share, ground)
+    out.push(paint::line([p0, p1], width~, color=col))
+  }
+  out
+}
+
+fn duv_dashed_vline_rects(x : Double, y0 : Double, y1 : Double, width : Double, dash : Double, gap : Double, color : Int64) -> Array[paint::Rect] {
+  let out : Array[paint::Rect] = []
+  if y1 <= y0 || width <= 0.0 || dash <= 0.0 {
+    return out
+  }
+  let step = dash + gap
+  let mut y = y0
+  while y < y1 {
+    let seg = if y + dash < y1 { dash } else { y1 - y }
+    out.push(paint::rect(x - width / 2.0, y, width, seg, color~))
+    y += step
+  }
+  out
+}
+
+fn duv_dashed_hline_rects(x0 : Double, x1 : Double, y : Double, height : Double, dash : Double, gap : Double, color : Int64) -> Array[paint::Rect] {
+  let out : Array[paint::Rect] = []
+  if x1 <= x0 || height <= 0.0 || dash <= 0.0 {
+    return out
+  }
+  let step = dash + gap
+  let mut x = x0
+  while x < x1 {
+    let seg = if x + dash < x1 { dash } else { x1 - x }
+    out.push(paint::rect(x, y - height / 2.0, seg, height, color~))
+    x += step
+  }
+  out
 }
 
 fn duv_f(d : Double) -> String {
@@ -269,9 +476,11 @@ fn duv_gauge_node(parent : view::View, node : json::Json, state : signals::Signa
     _ => ()
   }
   let has_ends = ends.length() == 2
-  // (a tile's ring with its ends is as tall as one without: 92 and their line)
-  let ring = if tile { if has_ends { 23.0 } else { 24.0 } } else { 32.0 }
-  let d = comma_ui::tw(if dense { if arc { 20.0 } else { 16.0 } } else if arc { if tile { 30.0 } else { 40.0 } } else { ring })
+  // (a tile's ring with its ends, 88 and their line, is as tall as one without: what one cell has under its head)
+  let ring = if cx.medium_side { 19.0 } else if tile { if has_ends { 22.0 } else { 23.0 } } else { 32.0 }
+  let asked = comma_ui::tw(if dense { if arc { 20.0 } else { 16.0 } } else if arc { if cx.medium_side { 28.0 } else if tile { 30.0 } else { 40.0 } } else { ring })
+  // (no wider than its column, down to what still holds its figure)
+  let d = duv_max(comma_ui::tw(10.0), if asked < cx.room { asked } else { cx.room.floor() })
   let w = if d >= comma_ui::tw(32.0) { comma_ui::tw(3.0) } else if d > comma_ui::tw(20.0) { comma_ui::tw(2.5) } else { comma_ui::tw(1.75) }
   let hue = duv_hue(node.get_str("tone"), cx)
   let lo = duv_num_field(node, "min", 0.0)
@@ -286,21 +495,45 @@ fn duv_gauge_node(parent : view::View, node : json::Json, state : signals::Signa
     }
   }
   let label = node.get_str("label")
-  let (track, _) = duv_gauge_path(arc, d, w, 1.0)
   let tall = duv_gauge_tall(arc, d, w, has_ends)
+  let cx_g = d / 2.0
+  let cy_g = d / 2.0
+  let rad = (d - w) / 2.0
+  let pi = 3.141592653589793
+  let start_rad = (if arc { 180.0 } else { 135.0 }) * pi / 180.0
+  let sweep_rad = (if arc { 180.0 } else { 270.0 }) * pi / 180.0
   let quiet = fn() { comma_ui::colors().text_tertiary }
   let end_words = fn(v : view::View, i : Int) { let _ = duv_figure_node(v, fn() { duv_interpolate(ends[i], state.get()) }, comma_tokens::type_micro, quiet) }
   parent.box(fn(g : view::View) -> Unit {
     let _ = g.min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
     g.box(fn(r : view::View) -> Unit {
       let _ = r.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(d))).height(view::Live::Is(Some(tall)))
-      duv_sketch(r, d, tall, fn() {
-        let at = share()
-        let (filled, end) = duv_gauge_path(arc, d, w, at)
-        let round = " stroke-width=\"" + duv_f(w) + "\" stroke-linecap=\"round\"/>"
-        "<path d=\"" + track + "\"" + duv_svg_paint("stroke", duv_hue_track(hue)) + round +
-        (if at > 0.0 { "<path d=\"" + filled + "\"" + duv_svg_paint("stroke", duv_hue_ink(hue)) + round } else { "" }) +
-        "<circle cx=\"" + duv_f(end.0) + "\" cy=\"" + duv_f(end.1) + "\" r=\"" + duv_f(w * 0.28) + "\"" + duv_svg_paint("fill", if at > 0.0 { duv_card_ground() } else { duv_hue_ink(hue) }) + "/>"
+      r.box(fn(pv : view::View) -> Unit {
+        let _ = pv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+          .lines(view::Live::By(fn() -> Array[paint::Line] {
+            if rad <= 0.0 || w <= 0.0 {
+              return []
+            }
+            let at = share()
+            let out = [paint::arc_line(cx_g, cy_g, rad, from=start_rad, sweep=sweep_rad, width=w, color=duv_hue_track(hue))]
+            if at > 0.0 {
+              out.push(paint::arc_line(cx_g, cy_g, rad, from=start_rad, sweep=sweep_rad * at, width=w, color=duv_hue_ink(hue)))
+            }
+            out
+          }))
+        pv.box(fn(dot : view::View) -> Unit {
+          let _ = dot.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+            .rects(view::Live::By(fn() -> Array[paint::Rect] {
+              if rad <= 0.0 || w <= 0.0 {
+                return []
+              }
+              let at = share()
+              let a = start_rad + sweep_rad * at
+              let ex = cx_g + rad * dmath::cos(a)
+              let ey = cy_g + rad * dmath::sin(a)
+              [duv_circle_rect(ex, ey, w * 0.28, if at > 0.0 { (cx.ground)() } else { duv_hue_ink(hue) })]
+            }))
+        })
       })
       r.box(fn(mid : view::View) -> Unit {
         let _ = mid.over(view::Live::Is(true), edges=(Some(0.0), if arc { None } else { Some(0.0) }, Some(0.0), if arc { Some(0.0) } else { None })).lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -392,18 +625,18 @@ fn duv_progress_node(parent : view::View, node : json::Json, state : signals::Si
       let _ = b.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(high))).radius(view::Live::Is(corner)).ground(view::Live::By(ink))
     })
   }
-  // (a share of `at`'s width filled, the rest of it empty)
+  // (a share of `at`'s width filled, the rest of it empty — two persistent boxes, zero node churn on value change)
   let filled = fn(at : view::View, high : Double, part : () -> Double) {
-    at.switch_by(part, fn(inner : view::View, p : Double) -> Unit {
+    at.box(fn(inner : view::View) -> Unit {
       let _ = inner.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).height(view::Live::Is(Some(high)))
-      if p > 0.0 {
-        inner.box(fn(b : view::View) -> Unit {
-          let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(p)).height(view::Live::Is(Some(high))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_hue_ink(hue) }))
-        })
-      }
-      if p < 1.0 {
-        inner.box(fn(b : view::View) -> Unit { let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0 - p)) })
-      }
+      inner.box(fn(b : view::View) -> Unit {
+        let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::By(part)).height(view::Live::Is(Some(high))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_hue_ink(hue) }))
+          .laid_nowhere(view::Live::By(fn() { part() <= 0.0 }))
+      })
+      inner.box(fn(b : view::View) -> Unit {
+        let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::By(fn() { 1.0 - part() }))
+          .laid_nowhere(view::Live::By(fn() { part() >= 1.0 }))
+      })
     })
   }
   parent.box(fn(p : view::View) -> Unit {
@@ -411,7 +644,9 @@ fn duv_progress_node(parent : view::View, node : json::Json, state : signals::Si
     if label is Some(_) || value_text is Some(_) || plain && !tile {
       p.box(fn(head : view::View) -> Unit {
         let _ = head.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
-        let _ = words_node(head, fn() { match label { Some(l) => duv_interpolate(l, state.get()); None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=1)
+        // (in a tile a label over its bar is as a figure's or a plot's is)
+        let said = if tile { comma_tokens::type_mini } else { comma_tokens::type_small }
+        let _ = words_node(head, fn() { match label { Some(l) => duv_interpolate(l, state.get()); None => "" } }, said, fn() { if tile { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_secondary } }, wrap=true, max_lines=1)
         if value_text is Some(_) || segments.length() == 0 {
           let _ = duv_figure_node(
             head,
@@ -421,7 +656,7 @@ fn duv_progress_node(parent : view::View, node : json::Json, state : signals::Si
                 None => (share() * 100.0).round().to_int().to_string() + "%"
               }
             },
-            comma_tokens::type_small,
+            said,
             fn() { comma_ui::colors().text_primary },
             weight=comma_tokens::weight_medium,
           )
@@ -607,7 +842,8 @@ pub fn duv_micro_chart(node : json::Json, size : ViewSize, within : Double) -> D
   if mark >= first.length() { mark = -1 }
   // (the room its labels have at each size, in points: viewTree.ts `MICRO_ROOM`)
   let most_room = match size {
-    ViewSize::Regular => comma_ui::tw(29.0)
+    ViewSize::Small => comma_ui::tw(29.0)
+    ViewSize::Medium => comma_ui::tw(60.0)
     ViewSize::Large => comma_ui::tw(60.0)
     _ => comma_ui::tw(80.0)
   }
@@ -658,119 +894,249 @@ fn duv_micro_chart_node(parent : view::View, node : json::Json, state : signals:
   let micro = duv_micro_chart(node, cx.size, cx.room)
   let mark = micro.mark
   let hue = duv_hue(node.get_str("tone"), cx)
-  let regular = cx.size is ViewSize::Regular
+  let regular = cx.size is ViewSize::Small
   let ink_of = fn(i : Int) -> Int64 {
     if hue is Some(_) { duv_hue_depth(hue, i) } else if i == 0 { duv_hue_ink(None) } else { duv_series_ink(i, cx) }
   }
   let rows = duv_dot_rows(n)
   let cols = (n + rows - 1) / rows
   let gap = comma_tokens::space_xs
-  let fills = regular && kind != "dots"
+  let fills = (regular || cx.medium_side) && kind != "dots"
+  // (a `Large` tile's plot is `min-h-13` and takes the height that is left)
+  let grows = cx.size is ViewSize::Large && kind != "dots"
   // (a dot's column, and the dot in it, `max-w-3`, `max-w-5` for one row, `max-w-3.5` else)
   let across = fn(w : Double) -> Double { (w - gap * (cols - 1).to_double()) / cols.to_double() }
   let dot = fn(w : Double) -> Double {
     let most = comma_ui::tw(if regular { 3.0 } else if rows == 1 { 5.0 } else { 3.5 })
     if across(w) < most { across(w) } else { most }
   }
-  let draw = fn(r : view::View, w : Double, h : Double) {
+  // Stable GPU-native plot layer: reads `size` reactively inside `.shapes`/`.lines`/`.rects` so resizing the panel
+  // updates geometry in-place on the same frame with zero `switch_by` teardown and zero SVG rasterization.
+  let draw_live = fn(r : view::View, size : () -> (Double, Double)) {
     let nd = n.to_double()
-    if kind == "dots" {
-      let (cell, d) = (across(w), dot(w))
-      duv_sketch(r, w, h, fn() {
-        let b = StringBuilder::new()
-        for i, v in micro.series[0] {
-          let x = (i % cols).to_double() * (cell + gap) + cell / 2.0
-          let y = (i / cols).to_double() * (d + gap) + d / 2.0
+    r.box(fn(pv : view::View) -> Unit {
+      let _ = pv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+      if kind == "dots" {
+        let tau = 6.283185307179586
+        let _ = pv.rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let (w, h) = size()
+          if w <= 0.0 || h <= 0.0 {
+            return []
+          }
+          let (cell, d) = (across(w), dot(w))
+          if d <= 0.0 {
+            return []
+          }
           let full = duv_hue_ink(hue)
-          let ink = if v > 0.0 { comma_ui::alpha(full, 0.35 + 0.65 * v) } else if hue is Some(_) { comma_ui::alpha(full, 0.16) } else { duv_ink(0.08) }
-          let at = "<circle cx=\"" + duv_f(x) + "\" cy=\"" + duv_f(y) + "\" r=\""
-          b.write_string(at + duv_f(d / 2.0) + "\"" + duv_svg_paint("fill", ink) + "/>")
-          if i == mark {
+          let out : Array[paint::Rect] = []
+          for i, v in micro.series[0] {
+            let x = (i % cols).to_double() * (cell + gap) + cell / 2.0
+            let y = (i / cols).to_double() * (d + gap) + d / 2.0
+            let ink = if v > 0.0 { comma_ui::alpha(full, 0.35 + 0.65 * v) } else if hue is Some(_) { comma_ui::alpha(full, 0.16) } else { duv_ink(0.08) }
+            out.push(duv_circle_rect(x, y, d / 2.0, ink))
+          }
+          out
+        }))
+        if mark >= 0 && mark < micro.series[0].length() {
+          let _ = pv.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let (w, h) = size()
+            if w <= 0.0 || h <= 0.0 {
+              return []
+            }
+            let (cell, d) = (across(w), dot(w))
+            if d <= 0.0 {
+              return []
+            }
+            let x = (mark % cols).to_double() * (cell + gap) + cell / 2.0
+            let y = (mark / cols).to_double() * (d + gap) + d / 2.0
             // (`outline-[1.5px] outline-offset-2`)
-            b.write_string(at + duv_f(d / 2.0 + 2.75) + "\"" + duv_svg_paint("stroke", duv_hue_point(hue, cx)) + " stroke-width=\"1.5\"/>")
-          }
+            [paint::arc_line(x, y, d / 2.0 + 2.75, from=0.0, sweep=tau, width=1.5, color=duv_hue_point(hue, cx))]
+          }))
         }
-        b.to_string()
-      })
-    } else if kind == "line" {
-      // (`inset-x-1.5 inset-y-2.25`)
-      let (px, py) = (comma_ui::tw(1.5), comma_ui::tw(2.25))
-      let at_x = fn(i : Int) -> Double { if n == 1 { w / 2.0 } else { px + i.to_double() / (nd - 1.0) * (w - px * 2.0) } }
-      let at_y = fn(v : Double) -> Double { py + (1.0 - v) * (h - py * 2.0) }
-      duv_sketch(r, w, h, fn() {
-        let b = StringBuilder::new()
-        let ink = duv_hue_ink(hue)
-        let hex = duv_svg_hex(ink)
-        let solid = (ink & 0xFFL).to_double() / 255.0
-        let stop = fn(at : Double, share : Double) { "<stop offset=\"" + duv_f(at) + "\" stop-color=\"" + hex + "\" stop-opacity=\"" + duv_f(share * solid) + "\"/>" }
-        let here = if n == 1 { 1.0 } else { mark.to_double() / (nd - 1.0) }
-        b.write_string("<defs><linearGradient id=\"line\" gradientUnits=\"userSpaceOnUse\" x1=\"" + duv_f(px) + "\" y1=\"0\" x2=\"" + duv_f(w - px) + "\" y2=\"0\">" + stop(0.0, 0.3) + stop(here, 1.0) + (if mark < n - 1 { stop(here, 0.3) } else { "" }) + "</linearGradient>")
-        b.write_string("<linearGradient id=\"wash\" gradientUnits=\"userSpaceOnUse\" x1=\"0\" y1=\"" + duv_f(py) + "\" x2=\"0\" y2=\"" + duv_f(h) + "\">" + stop(0.0, 0.16) + stop(1.0, 0.0) + "</linearGradient></defs>")
-        for k in 0..<micro.series.length() {
-          let si = micro.series.length() - 1 - k
+      } else if kind == "line" {
+        // (`inset-y-1.75` on Small so the r=7px marker ring never clips against surface body top, `2.25` on larger tiles)
+        let py_raw = comma_ui::tw(if regular { 1.75 } else { 2.25 })
+        let pl = comma_ui::tw(if mark == 0 { 2.25 } else { 0.5 })
+        let pr = comma_ui::tw(if mark == n - 1 { 2.25 } else { 0.5 })
+        let geom = fn(w : Double, h : Double) -> (Double, (Int) -> Double, (Double) -> Double) {
+          let py = if h * 0.22 < py_raw { h * 0.22 } else { py_raw }
+          let span_x = duv_max(0.0, w - pl - pr)
+          let span_y = duv_max(0.0, h - py * 2.0)
+          let at_x = fn(i : Int) -> Double { if n == 1 { w / 2.0 } else { pl + i.to_double() / (nd - 1.0) * span_x } }
+          let at_y = fn(v : Double) -> Double { py + (1.0 - v) * span_y }
+          (py, at_x, at_y)
+        }
+        let series_pts = fn(si : Int, at_x : (Int) -> Double, at_y : (Double) -> Double) -> Array[(Double, Double)] {
           let pts : Array[(Double, Double)] = []
-          for i, v in micro.series[si] { pts.push((at_x(i), at_y(v))) }
-          let path = duv_monotone_path(pts)
-          if si == 0 && pts.length() > 1 {
-            b.write_string("<path d=\"" + path + " L" + duv_f(pts[pts.length() - 1].0) + " " + duv_f(h) + " L" + duv_f(pts[0].0) + " " + duv_f(h) + " Z\" fill=\"url(#wash)\"/>")
+          for i, v in micro.series[si] {
+            pts.push((at_x(i), at_y(v)))
           }
-          b.write_string("<path d=\"" + path + "\"" + (if si == 0 { " stroke=\"url(#line)\" stroke-width=\"2.25\"" } else { duv_svg_paint("stroke", ink_of(si)) + " stroke-width=\"1.5\"" }) + " stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+          pts
         }
-        if mark >= 0 {
-          let (x, y) = (at_x(mark), at_y(micro.series[0][mark]))
-          if mark < n - 1 {
-            b.write_string("<line x1=\"" + duv_f(x) + "\" y1=\"" + duv_f(y) + "\" x2=\"" + duv_f(x) + "\" y2=\"" + duv_f(h) + "\"" + duv_svg_paint("stroke", duv_ink(0.2)) + " stroke-width=\"1\" stroke-dasharray=\"2 2\"/>")
+        // Memoize primary series points + slopes once per (w, h) resize step (shared by wash, primary stroke, and tail).
+        let primary_geo = pv.memo_by(fn() -> (Double, Double, Double, Array[(Double, Double)], Array[Double]) {
+          let (w, h) = size()
+          if w <= 0.0 || h <= 0.0 {
+            return (0.0, 0.0, 0.0, [], [])
           }
-          let point = duv_hue_point(hue, cx)
-          let at = "<circle cx=\"" + duv_f(x) + "\" cy=\"" + duv_f(y) + "\" r=\""
-          b.write_string(at + duv_f(duv_halo_r) + "\"" + duv_svg_paint("fill", comma_ui::alpha(point, 0.18)) + "/>")
-          // (`inset-[0.25rem] ring-2`)
-          b.write_string(at + "7\"" + duv_svg_paint("fill", duv_card_ground()) + "/>" + at + "5\"" + duv_svg_paint("fill", point) + "/>")
+          let (py, at_x, at_y) = geom(w, h)
+          let pts = series_pts(0, at_x, at_y)
+          let slopes = if pts.length() > 1 { duv_monotone_slopes(pts) } else { [] }
+          (w, h, py, pts, slopes)
+        }, fn(a, b) { a.0 == b.0 && a.1 == b.1 && a.3.length() == b.3.length() })
+        // Layer 1 (bottom): GPU linear-gradient wash + GPU kind-0 mask rects above curve (0 Shapes, 0 Skia, 0 atlas).
+        pv.box(fn(wash : view::View) -> Unit {
+          let _ = wash.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+            .gradient(view::Live::By(fn() -> Option[paint::LinearGradient] {
+              let (w, h, _, pts, _) = primary_geo()
+              if w <= 0.0 || h <= 0.0 || pts.length() <= 1 {
+                return None
+              }
+              let ink = duv_hue_ink(hue)
+              Some(paint::linear_gradient(from=comma_ui::alpha(ink, 0.16), to=comma_ui::alpha(ink, 0.0), angle=180.0))
+            }))
+            .rects(view::Live::By(fn() -> Array[paint::Rect] {
+              let (w, h, _, pts, slopes) = primary_geo()
+              if w <= 0.0 || h <= 0.0 || pts.length() <= 1 {
+                return []
+              }
+              let full_curve = duv_monotone_sample_range(pts, slopes, 0, pts.length() - 1)
+              duv_wash_mask_rects(full_curve, w, h, (cx.ground)())
+            }))
+        })
+        // Layer 2 (middle): secondary series strokes drawn strictly underneath primary series.
+        if micro.series.length() > 1 {
+          pv.box(fn(sec : view::View) -> Unit {
+            let _ = sec.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+              .lines(view::Live::By(fn() -> Array[paint::Line] {
+                let (w, h) = size()
+                if w <= 0.0 || h <= 0.0 {
+                  return []
+                }
+                let (_, at_x, at_y) = geom(w, h)
+                let out : Array[paint::Line] = []
+                for k in 0..<micro.series.length() {
+                  let si = micro.series.length() - 1 - k
+                  if si == 0 {
+                    continue
+                  }
+                  let pts = series_pts(si, at_x, at_y)
+                  if pts.length() > 1 {
+                    out.push(paint::line(duv_monotone_points(pts), width=1.5, color=ink_of(si)))
+                  }
+                }
+                out
+              }))
+          })
         }
-        b.to_string()
-      })
-    } else {
-      let slot = w / nd
-      let count = micro.series.length().to_double()
-      let most = comma_ui::tw(if n <= 4 { 6.0 } else { 2.5 })
-      let bw = duv_clamp(slot * 0.64 / count, 0.0, most)
-      let whole = bw * count + comma_tokens::space_xxs * (count - 1.0)
-      let track = node.get("max") is Some(_)
-      duv_sketch(r, w, h, fn() {
-        let b = StringBuilder::new()
-        let pill = fn(x : Double, y : Double, high : Double, ink : Int64) {
-          let rx = (if bw < high { bw } else { high }) / 2.0
-          b.write_string("<rect x=\"" + duv_f(x) + "\" y=\"" + duv_f(y) + "\" width=\"" + duv_f(bw) + "\" height=\"" + duv_f(high) + "\" rx=\"" + duv_f(rx) + "\"" + duv_svg_paint("fill", ink) + "/>")
+        // Layer 3 (above secondary): primary series stroke (GPU kind 10 round-capped segments, zero Skia/atlas).
+        pv.box(fn(pri : view::View) -> Unit {
+          let _ = pri.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+            .lines(view::Live::By(fn() -> Array[paint::Line] {
+              let (w, h, _, pts0, slopes) = primary_geo()
+              if w <= 0.0 || h <= 0.0 || pts0.length() <= 1 {
+                return []
+              }
+              let ink = duv_hue_ink(hue)
+              let out : Array[paint::Line] = []
+              if mark < 0 {
+                out.push(paint::line(duv_monotone_sample_range(pts0, slopes, 0, pts0.length() - 1), width=2.25, color=ink))
+              } else {
+                if mark > 0 && mark < pts0.length() {
+                  let pre_curve = duv_monotone_sample_range(pts0, slopes, 0, mark)
+                  for seg in duv_gradient_line_segments(pre_curve, pts0[0].0, pts0[mark].0, 2.25, ink, (cx.ground)()) {
+                    out.push(seg)
+                  }
+                }
+                if mark < pts0.length() - 1 {
+                  let tail = duv_monotone_sample_range(pts0, slopes, mark, pts0.length() - 1)
+                  if tail.length() > 1 {
+                    out.push(paint::line(tail, width=2.25, color=comma_ui::alpha(ink, 0.3)))
+                  }
+                }
+              }
+              out
+            }))
+        })
+        // Layer 4 (topmost): dashed vertical guide + marked point halo/ring/dot always painted strictly above strokes.
+        if mark >= 0 && mark < micro.series[0].length() {
+          pv.box(fn(marker : view::View) -> Unit {
+            let _ = marker.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+              .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                let (w, h) = size()
+                if w <= 0.0 || h <= 0.0 {
+                  return []
+                }
+                let (_, at_x, at_y) = geom(w, h)
+                let x = at_x(mark)
+                let y = at_y(micro.series[0][mark])
+                let out : Array[paint::Rect] = []
+                if mark < n - 1 {
+                  for r_dash in duv_dashed_vline_rects(x, y, h, 1.0, 2.0, 2.0, duv_ink(0.2)) {
+                    out.push(r_dash)
+                  }
+                }
+                let point = duv_hue_point(hue, cx)
+                out.push(duv_circle_rect(x, y, duv_halo_r, comma_ui::alpha(point, 0.18)))
+                // (`inset-[0.25rem] ring-2`)
+                out.push(duv_circle_rect(x, y, 7.0, (cx.ground)()))
+                out.push(duv_circle_rect(x, y, 5.0, point))
+                out
+              }))
+          })
         }
-        for i in 0..<n {
-          for si, values in micro.series {
-            let x = slot * (i.to_double() + 0.5) - whole / 2.0 + si.to_double() * (bw + comma_tokens::space_xxs)
-            let a = match micro.starts { Some(s) if i < s.length() => s[i]; _ => 0.0 }
-            let v = if i < values.length() { values[i] } else { 0.0 }
-            if track { pill(x, 0.0, h, if hue is Some(_) { comma_ui::alpha(duv_hue_ink(hue), 0.14) } else { duv_ink(0.06) }) }
-            let high = duv_max((v - a).abs() * h, comma_tokens::space_xs)
-            let foot = (if a < v { a } else { v }) * h
-            pill(x, h - foot - high, high, if mark >= 0 && i != mark { if hue is Some(_) { comma_ui::alpha(duv_hue_ink(hue), 0.3) } else { duv_ink(0.16) } } else { ink_of(si) })
+      } else {
+        let count = micro.series.length().to_double()
+        let most = comma_ui::tw(if n <= 4 { 6.0 } else { 2.5 })
+        let track = node.get("max") is Some(_)
+        let _ = pv.rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let (w, h) = size()
+          if w <= 0.0 || h <= 0.0 {
+            return []
           }
-        }
-        b.to_string()
-      })
-    }
-  }
-  // (drawn again at each size its room comes to; over the room, so it never sets it)
-  let placed = fn(r : view::View, size : () -> (Double, Double)) {
-    r.box(fn(held : view::View) -> Unit {
-      let _ = held.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
-      held.switch_by(size, fn(slot : view::View, at : (Double, Double)) -> Unit { draw(slot, at.0, at.1) })
+          let slot = w / nd
+          let bw = duv_clamp(slot * 0.64 / count, 0.0, most)
+          if bw <= 0.0 {
+            return []
+          }
+          let whole = bw * count + comma_tokens::space_xxs * (count - 1.0)
+          let out : Array[paint::Rect] = []
+          for i in 0..<n {
+            for si, values in micro.series {
+              let x = slot * (i.to_double() + 0.5) - whole / 2.0 + si.to_double() * (bw + comma_tokens::space_xxs)
+              let a = match micro.starts { Some(s) if i < s.length() => s[i]; _ => 0.0 }
+              let v = if i < values.length() { values[i] } else { 0.0 }
+              if track {
+                out.push(duv_pill_rect(x, 0.0, bw, h, if hue is Some(_) { comma_ui::alpha(duv_hue_ink(hue), 0.14) } else { duv_ink(0.06) }))
+              }
+              let high = duv_max((v - a).abs() * h, comma_tokens::space_xs)
+              let foot = (if a < v { a } else { v }) * h
+              let bar_ink = if mark >= 0 && i != mark { if hue is Some(_) { comma_ui::alpha(duv_hue_ink(hue), 0.3) } else { duv_ink(0.16) } } else { ink_of(si) }
+              out.push(duv_pill_rect(x, h - foot - high, bw, high, bar_ink))
+            }
+          }
+          out
+        }))
+      }
     })
   }
-  let title = node.get_str("title")
+  let init_state = signals::untracked(fn() { state.get() })
+  let title = match node.get_str("title") {
+    Some(t) if duv_interpolate(t, init_state) != "" => Some(t)
+    _ => None
+  }
   let unit = node.get_str("unit")
+  let untitled_small = regular && title is None && data.length() <= 1 && kind != "dots"
+  let small_fig_min = duv_small_chart_min_h(node, state_vals=init_state)
   parent.box(fn(fig : view::View) -> Unit {
-    let _ = fig.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(gap))
+    let _ = fig.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(if untitled_small { comma_tokens::space_xxs } else { gap }))
     if fills {
-      // (`min-h-9 flex-1`)
-      let _ = fig.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(comma_ui::tw(9.0))))
+      // (elastic height down to true drawable floor: 24px untitled single-series, 54px titled)
+      let min_h = if regular { small_fig_min } else { comma_ui::tw(9.0) }
+      let _ = fig.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(min_h)))
+    }
+    if grows {
+      let _ = fig.grow(view::Live::Is(1.0))
     }
     // (no value is written here, so a unit alone would say nothing)
     if title is Some(_) {
@@ -786,11 +1152,11 @@ fn duv_micro_chart_node(parent : view::View, node : json::Json, state : signals:
     }
     fig.box(fn(holder : view::View) -> Unit {
       let _ = holder.min_width(view::Live::Is(Some(0.0)))
-      if fills {
-        let _ = holder.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(comma_ui::tw(4.0))))
+      if fills || grows {
+        let least = comma_ui::tw(if grows { 13.0 } else if cx.medium_side { 6.0 } else if untitled_small { 2.5 } else { 4.0 })
+        let _ = holder.basis(view::Live::Is(Some(if grows { least } else { 0.0 }))).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(least)))
         let _ = holder.by_room(fn(r : view::View, room : view::Room) {
-          let least = comma_ui::tw(4.0)
-          placed(r, fn() { (room.width(), duv_max(room.height().unwrap_or(least), least)) })
+          draw_live(r, fn() { (room.width(), duv_max(room.height().unwrap_or(least), least)) })
         }).grow(view::Live::Is(1.0))
       } else {
         let _ = holder.by_room(fn(r : view::View, room : view::Room) {
@@ -798,17 +1164,18 @@ fn duv_micro_chart_node(parent : view::View, node : json::Json, state : signals:
             if kind == "dots" {
               dot(room.width()) * rows.to_double() + gap * (rows - 1).to_double()
             } else {
-              comma_ui::tw(if cx.size.is_tile() { 14.0 } else { 20.0 })
+              comma_ui::tw(20.0)
             }
           }
           let _ = r.height(view::Live::By(fn() { Some(high()) }))
-          placed(r, fn() { (room.width(), high()) })
+          draw_live(r, fn() { (room.width(), high()) })
         })
       }
     })
+    let lab_role = if regular { comma_tokens::TypeRole::{ ..comma_tokens::type_micro, line: 12.0 } } else { comma_tokens::type_micro }
     let named = fn(at : view::View, i : Int) {
       let hot = i == mark
-      let _ = duv_figure_node(at, fn() { labels[i] }, comma_tokens::type_micro, fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
+      let _ = duv_figure_node(at, fn() { labels[i] }, lab_role, fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
     }
     fig.box(fn(foot : view::View) -> Unit {
       let _ = foot.row(view::Live::Is(true))

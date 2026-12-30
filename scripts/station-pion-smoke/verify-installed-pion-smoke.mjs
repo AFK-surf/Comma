@@ -4,14 +4,14 @@
  *
  * Reads the latest Windows Staging package from a public feed (or verifies a
  * pre-downloaded local package), validates SHA-256, unpacks the real package
- * directory structure, reads build.json commit metadata, and runs two-phase
+ * directory structure, reads build.json commit metadata, and runs three-phase
  * strict pure-Pion verification through the package's own bundled
  * `comma-station.exe` launcher with:
  *   COMMA_STATION_ENGINE=pion
  *   COMMA_STATION_ENGINE_STRICT=1
  *   COMMA_STATION_PION / COMMA_STATION_NODE unset
  *
- * Two-phase hard assertions (fail-closed):
+ * Three-phase hard assertions (fail-closed):
  *   Phase A (Pure startup & steady idle, no `process_start` invoked):
  *     1. Bundled `comma-station-pion` `--version` advertises `run`.
  *     2. Bundled `comma-station` launcher writes live `run/station.json` matching
@@ -31,18 +31,19 @@
  *     3. Cross-frame cumulative PID attribution (exited launcher/intermediate PIDs
  *        remain tracked for the full window so surviving child `node.exe` processes
  *        cannot escape).
- *     4. Only the black-box `process_start` scenario's own host `node.exe -e ...`
- *        echo child (matched strictly by host `process.execPath` + exact echo
- *        script fingerprint, never packaged Node / `station/main.js`) is exempted
- *        and explicitly counted in `expected_blackbox_process_start_node_count`;
- *        any other system `node.exe` fails closed (`unauthorized_system_node_count === 0`).
+ *     4. The echo child uses Python or PowerShell. All Node children fail.
  *     5. Every spawned launcher in `scoreboard.spawned_stations` has positive
  *        observed `run` command-line evidence (not `--version`), observed
  *        `comma-station-pion` child evidence, and clean post-exit termination.
  *
+ *   Phase C: six CLI commands and direct QuickJS execution with zero Node children.
+ *
  * Read-only: never writes to remote feeds, R2, or release state.
  */
-import { createHash } from "node:crypto";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { createHash, createPublicKey, verify } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
   createWriteStream,
@@ -56,7 +57,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -67,8 +69,24 @@ export const DEFAULT_STAGING_FEED_URL =
   "https://cue-release.afk.surf/comma/pion/staging-inherit/win-x64/releases.staging.json";
 const USER_AGENT = "comma-station-installed-smoke/2.0";
 const HEX40 = /^[0-9a-f]{40}$/;
+const HEX_COMMIT_PREFIX = /^[0-9a-fA-F]{7,40}$/;
 const HEX64 = /^[0-9a-fA-F]{64}$/;
 const PION_VERSION_BANNER_RE = /^comma-station-pion\s+\S+\s+roles:\S+\s+commands:\S*\brun\b/;
+export const VALID_SMOKE_MODES = Object.freeze(["strict", "default", "pure"]);
+export const LEGACY_NODE_ARTIFACT_PATHS_WIN32 = Object.freeze([
+  "node/node.exe",
+  "station/mesh.node",
+  "station/main.js",
+  "station/read/worker.js",
+  "station/package.json",
+]);
+export const LEGACY_NODE_ARTIFACT_PATHS_POSIX = Object.freeze([
+  "node/bin/node",
+  "station/mesh.node",
+  "station/main.js",
+  "station/read/worker.js",
+  "station/package.json",
+]);
 
 /**
  * Parses CLI arguments for verify-installed-pion-smoke.mjs.
@@ -78,6 +96,8 @@ export function parseCliArgs(argv) {
     feedUrl: DEFAULT_STAGING_FEED_URL,
     packagePath: "",
     expectedSha256: "",
+    expectedCommit: "",
+    mode: "strict",
     outDir: "",
     repoRoot: DEFAULT_REPO_ROOT,
     minPassed: undefined,
@@ -88,7 +108,7 @@ export function parseCliArgs(argv) {
   };
   const take = (flag, i) => {
     const val = argv[i + 1];
-    if (val === undefined || val === "" || val.startsWith("--")) {
+    if (val === undefined || val.trim() === "" || val.startsWith("--")) {
       throw new Error(`${flag} requires a value`);
     }
     return val;
@@ -107,6 +127,18 @@ export function parseCliArgs(argv) {
       out.expectedSha256 = take(arg, i++);
     } else if (arg.startsWith("--expected-sha256=")) {
       out.expectedSha256 = arg.slice("--expected-sha256=".length);
+    } else if (arg === "--expected-commit") {
+      const val = take(arg, i++).trim().toLowerCase();
+      if (!val) throw new Error("--expected-commit requires a non-empty value");
+      out.expectedCommit = val;
+    } else if (arg.startsWith("--expected-commit=")) {
+      const val = arg.slice("--expected-commit=".length).trim().toLowerCase();
+      if (!val) throw new Error("--expected-commit requires a non-empty value");
+      out.expectedCommit = val;
+    } else if (arg === "--mode") {
+      out.mode = take(arg, i++).trim().toLowerCase();
+    } else if (arg.startsWith("--mode=")) {
+      out.mode = arg.slice("--mode=".length).trim().toLowerCase();
     } else if (arg === "--out-dir") {
       out.outDir = take(arg, i++);
     } else if (arg.startsWith("--out-dir=")) {
@@ -135,7 +167,7 @@ export function parseCliArgs(argv) {
       out.keepTmp = true;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/station-pion-smoke/verify-installed-pion-smoke.mjs [--feed-url <url>] [--package <archive>] [--expected-sha256 <64hex>] [--out-dir <dir>] [--min-passed <N>] [--poll-ms <ms>] [--keep-tmp]",
+        "Usage: node scripts/station-pion-smoke/verify-installed-pion-smoke.mjs [--feed-url <url>] [--package <archive>] [--expected-sha256 <64hex>] [--expected-commit <sha>] [--mode <strict|default|pure>] [--out-dir <dir>] [--min-passed <N>] [--poll-ms <ms>] [--keep-tmp]",
       );
       process.exit(0);
     } else {
@@ -144,6 +176,12 @@ export function parseCliArgs(argv) {
   }
   if (out.expectedSha256 && !HEX64.test(out.expectedSha256)) {
     throw new Error(`--expected-sha256 must be 64 hex digits (got ${out.expectedSha256})`);
+  }
+  if (out.expectedCommit && !HEX_COMMIT_PREFIX.test(out.expectedCommit)) {
+    throw new Error(`--expected-commit must be 7..40 hex digits (got ${out.expectedCommit})`);
+  }
+  if (!VALID_SMOKE_MODES.includes(out.mode)) {
+    throw new Error(`--mode must be one of ${VALID_SMOKE_MODES.join("|")} (got ${out.mode})`);
   }
   return out;
 }
@@ -535,6 +573,338 @@ export function locateInstalledPackageLayout(unpackedDir, { platform = process.p
     packaged_main_js_path: packagedMainJsPath,
     packaged_runner_path: packagedRunnerPath,
   };
+}
+
+/**
+ * Verifies that `build.json` commit matches `--expected-commit` (full 40-char SHA or 7+ char prefix).
+ */
+export function assertExpectedCommit(actualCommit, expectedCommit) {
+  const actual = typeof actualCommit === "string" ? actualCommit.trim().toLowerCase() : "";
+  const expected = typeof expectedCommit === "string" ? expectedCommit.trim().toLowerCase() : "";
+  if (!expected) {
+    return { ok: true, expected: "", actual, verified: false };
+  }
+  if (!HEX_COMMIT_PREFIX.test(expected)) {
+    throw new Error(`expected commit must be 7..40 hex digits (got ${JSON.stringify(expectedCommit)})`);
+  }
+  if (!HEX40.test(actual)) {
+    throw new Error(`package build.json commit is not a valid 40-char hex SHA (got ${JSON.stringify(actualCommit)})`);
+  }
+  if (!actual.startsWith(expected)) {
+    throw new Error(`package build.json commit mismatch: got ${actual}, expected ${expected}`);
+  }
+  return { ok: true, expected, actual, verified: true };
+}
+
+/**
+ * Verifies a downloaded Staging artifact directory's `SHA256SUMS` (supporting
+ * LF/CRLF and optional `*` binary mode markers, rejecting path traversal,
+ * duplicate entries, missing files, or digest mismatches) and resolves the
+ * single `unified/*-x64-win.zip` archive and its exact SHA-256.
+ */
+export function verifyStagingArtifactSha256Sums(artifactDir, { platform = process.platform } = {}) {
+  const root = resolve(artifactDir);
+  const sumsPath = join(root, "SHA256SUMS");
+  if (!existsSync(sumsPath) || !statSync(sumsPath).isFile()) {
+    throw new Error(`SHA256SUMS not found in staging artifact directory: ${root}`);
+  }
+  const raw = readFileSync(sumsPath, "utf8").replace(/^\uFEFF/, "");
+  const lines = raw.split("\n");
+  const entries = [];
+  const seenRels = new Set();
+  const caseInsensitive = platform === "win32";
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx].replace(/\r$/, "");
+    if (!line.trim()) continue;
+    const match = /^([0-9a-fA-F]{64})[ \t]+(\*?)(.+)$/.exec(line);
+    if (!match) {
+      throw new Error(`invalid SHA256SUMS line ${idx + 1}: ${JSON.stringify(line)}`);
+    }
+    const sha256 = match[1].toLowerCase();
+    const rawRel = match[3].replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!rawRel || rawRel.startsWith("/") || rawRel.includes("\0")) {
+      throw new Error(`unsafe path in SHA256SUMS line ${idx + 1}: ${JSON.stringify(match[3])}`);
+    }
+    const parts = rawRel.split("/");
+    if (parts.some((p) => !p || p === "." || p === ".." || p.includes(":"))) {
+      throw new Error(`unsafe path segment in SHA256SUMS line ${idx + 1}: ${JSON.stringify(match[3])}`);
+    }
+    const rel = parts.join("/");
+    const dedupKey = caseInsensitive ? rel.toLowerCase() : rel;
+    if (seenRels.has(dedupKey)) {
+      throw new Error(`duplicate SHA256SUMS entry for ${rel}`);
+    }
+    seenRels.add(dedupKey);
+    const fullPath = resolve(root, ...parts);
+    const relFromRoot = relative(root, fullPath);
+    if (!relFromRoot || relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) {
+      throw new Error(`SHA256SUMS entry escapes artifact directory: ${rel}`);
+    }
+    entries.push({ sha256, rel, fullPath });
+  }
+
+  if (entries.length === 0) {
+    throw new Error("SHA256SUMS contains no checksum entries");
+  }
+
+  const unifiedDir = join(root, "unified");
+  if (!existsSync(unifiedDir) || !statSync(unifiedDir).isDirectory()) {
+    throw new Error(`unified/ directory not found in staging artifact: ${root}`);
+  }
+  const unifiedZips = readdirSync(unifiedDir, { withFileTypes: true })
+    .filter((d) => d.isFile() && /-x64-win\.zip$/i.test(d.name))
+    .map((d) => d.name)
+    .sort();
+  if (unifiedZips.length !== 1) {
+    throw new Error(
+      `expected exactly 1 unified/*-x64-win.zip in staging artifact, found ${unifiedZips.length}: ${unifiedZips.join(", ")}`,
+    );
+  }
+  const zipRel = `unified/${unifiedZips[0]}`;
+  const targetMatches = entries.filter((e) => e.rel === zipRel);
+  if (targetMatches.length !== 1) {
+    throw new Error(
+      `expected exactly 1 SHA256SUMS entry for ${zipRel}, found ${targetMatches.length}`,
+    );
+  }
+
+  for (const entry of entries) {
+    if (!existsSync(entry.fullPath) || !statSync(entry.fullPath).isFile()) {
+      throw new Error(`SHA256SUMS listed file is missing: ${entry.rel}`);
+    }
+    const actual = sha256File(entry.fullPath);
+    if (actual !== entry.sha256) {
+      throw new Error(
+        `SHA256SUMS digest mismatch for ${entry.rel}: got ${actual}, expected ${entry.sha256}`,
+      );
+    }
+  }
+
+  const target = targetMatches[0];
+  return {
+    packagePath: target.fullPath,
+    zipRel,
+    expectedSha256: target.sha256,
+    verifiedCount: entries.length,
+  };
+}
+
+/**
+ * Checks that all 5 legacy Node artifacts are completely absent from `stationAppDir`
+ * for `--mode pure` (`pion_only` bundle verification), including a recursive scan
+ * of `node/` and `station/` to catch path-drifted legacy files.
+ */
+export function assertPurePionPackageLayout(stationAppDir, { platform = process.platform } = {}) {
+  const basePaths =
+    platform === "win32" ? LEGACY_NODE_ARTIFACT_PATHS_WIN32 : LEGACY_NODE_ARTIFACT_PATHS_POSIX;
+  const presentSet = new Set();
+  for (const rel of basePaths) {
+    const full = join(stationAppDir, ...rel.split("/"));
+    if (existsSync(full)) {
+      presentSet.add(rel);
+    }
+  }
+
+  const forbiddenBasenames = new Set(["node.exe", "mesh.node", "main.js", "worker.js", "package.json"]);
+  for (const sub of ["node", "station"]) {
+    const subDir = join(stationAppDir, sub);
+    if (!existsSync(subDir) || !statSync(subDir).isDirectory()) continue;
+    for (const full of walkFiles(subDir)) {
+      const base = basename(full).toLowerCase();
+      const rel = relative(stationAppDir, full).replace(/\\/g, "/");
+      if (forbiddenBasenames.has(base) || (sub === "node" && base === "node")) {
+        presentSet.add(rel);
+      }
+    }
+  }
+
+  const present = [...presentSet].sort();
+  return {
+    ok: present.length === 0,
+    checked_legacy_files: [...basePaths],
+    present_legacy_files: present,
+  };
+}
+
+const MANAGED_SMOKE_ENV_KEYS = new Set([
+  "comma_station_engine",
+  "comma_station_engine_strict",
+  "comma_station_pion",
+  "comma_station_node",
+  "comma_desktop_channel",
+]);
+
+/**
+ * Builds the child environment for the requested smoke mode:
+ * - `strict`: forces COMMA_STATION_ENGINE=pion + COMMA_STATION_ENGINE_STRICT=1 (legacy default)
+ * - `default`: unsets COMMA_STATION_ENGINE & COMMA_STATION_ENGINE_STRICT; forwards build.json channel
+ *   via COMMA_DESKTOP_CHANNEL (matching real desktop launch without engine overrides)
+ * - `pure`: unsets COMMA_STATION_ENGINE, COMMA_STATION_ENGINE_STRICT, and COMMA_DESKTOP_CHANNEL
+ *   so the launcher must run purely via `pion_only` detection with zero overrides
+ * Cleans managed keys case-insensitively to prevent Windows mixed-case env leakage.
+ */
+export function buildSmokeChildEnv({ mode = "strict", baseEnv = process.env, layout = null } = {}) {
+  if (!VALID_SMOKE_MODES.includes(mode)) {
+    throw new Error(`unsupported smoke mode: ${String(mode)}`);
+  }
+  const childEnv = { ...baseEnv };
+  for (const key of Object.keys(childEnv)) {
+    if (MANAGED_SMOKE_ENV_KEYS.has(key.toLowerCase())) {
+      delete childEnv[key];
+    }
+  }
+  if (mode === "strict") {
+    childEnv.COMMA_STATION_ENGINE = "pion";
+    childEnv.COMMA_STATION_ENGINE_STRICT = "1";
+  } else if (mode === "default") {
+    const channel = typeof layout?.build?.channel === "string" ? layout.build.channel.trim() : "";
+    if (channel) {
+      childEnv.COMMA_DESKTOP_CHANNEL = channel;
+    }
+  }
+  const hasRunnerEnv = Object.keys(childEnv).some(
+    (k) => k.toLowerCase() === "comma_station_runner" && Boolean(childEnv[k]),
+  );
+  if (layout?.packaged_runner_path && !hasRunnerEnv) {
+    childEnv.COMMA_STATION_RUNNER = layout.packaged_runner_path;
+  }
+  const envReport = {
+    mode,
+    COMMA_STATION_ENGINE: childEnv.COMMA_STATION_ENGINE ?? null,
+    COMMA_STATION_ENGINE_STRICT: childEnv.COMMA_STATION_ENGINE_STRICT ?? null,
+    COMMA_DESKTOP_CHANNEL: childEnv.COMMA_DESKTOP_CHANNEL ?? null,
+    COMMA_STATION_PION: null,
+    COMMA_STATION_NODE: null,
+  };
+  return { childEnv, envReport };
+}
+
+function packDirectoryToZip(srcDir, destZipPath) {
+  mkdirSync(dirname(destZipPath), { recursive: true });
+  const pyCode = [
+    "import os, sys, zipfile",
+    "from pathlib import Path",
+    "src, dest = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()",
+    "files = sorted(p for p in src.rglob('*') if p.is_file())",
+    "with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:",
+    "    for f in files:",
+    "        rel = f.relative_to(src).as_posix()",
+    "        zf.write(f, rel)",
+  ].join("\n");
+  const pythonCandidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  for (const py of pythonCandidates) {
+    const res = spawnSync(py, ["-I", "-c", pyCode, srcDir, destZipPath], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (!res.error) {
+      if (res.status !== 0) {
+        throw new Error(`archive creation failed (${py} exit ${res.status}): ${(res.stderr || res.stdout).trim()}`);
+      }
+      return;
+    }
+  }
+  throw new Error("cannot create shadow pure-Pion zip: python3/python is not available");
+}
+
+/**
+ * Creates a read-only local shadow pure-Pion archive by unpacking `sourceArchivePath`,
+ * removing the 5 legacy Node artifacts under `station_app_dir`, repacking with deflate level 9,
+ * and returning an exact byte/MB size bill. Never publishes or modifies the source archive.
+ */
+export function createShadowPurePionArchive(
+  sourceArchivePath,
+  destArchivePath,
+  { platform = process.platform, outBillPath = "", expectedSha256 = "" } = {},
+) {
+  const srcPath = resolve(sourceArchivePath);
+  const dstPath = resolve(destArchivePath);
+  if (!existsSync(srcPath)) {
+    throw new Error(`source archive does not exist: ${srcPath}`);
+  }
+  const originalBytes = statSync(srcPath).size;
+  const sourceSha256 = sha256File(srcPath);
+  if (expectedSha256) {
+    const want = String(expectedSha256).trim().toLowerCase();
+    if (!HEX64.test(want)) {
+      throw new Error(`expectedSha256 must be 64 hex digits (got ${JSON.stringify(expectedSha256)})`);
+    }
+    if (sourceSha256 !== want) {
+      throw new Error(`source archive SHA-256 mismatch: got ${sourceSha256}, expected ${want}`);
+    }
+  }
+  const tmpWork = mkdtempSync(join(tmpdir(), "comma-shadow-pure-pion-"));
+  try {
+    const unpackedDir = join(tmpWork, "unpacked");
+    extractArchiveSafely(srcPath, unpackedDir);
+    const layout = locateInstalledPackageLayout(unpackedDir, { platform });
+
+    const targetRels =
+      platform === "win32" ? LEGACY_NODE_ARTIFACT_PATHS_WIN32 : LEGACY_NODE_ARTIFACT_PATHS_POSIX;
+    const removedFiles = [];
+    const missingLegacyFiles = [];
+    let removedUncompressedBytes = 0;
+
+    for (const rel of targetRels) {
+      const full = join(layout.station_app_dir, ...rel.split("/"));
+      if (existsSync(full) && statSync(full).isFile()) {
+        const size = statSync(full).size;
+        rmSync(full, { force: true });
+        removedUncompressedBytes += size;
+        removedFiles.push({
+          path: relative(unpackedDir, full).replace(/\\/g, "/"),
+          station_relative_path: rel,
+          uncompressed_bytes: size,
+        });
+      } else {
+        missingLegacyFiles.push(rel);
+      }
+    }
+
+    const pureCheck = assertPurePionPackageLayout(layout.station_app_dir, { platform });
+    if (!pureCheck.ok) {
+      throw new Error(
+        `shadow pure-Pion repack still has legacy Node artifacts: ${pureCheck.present_legacy_files.join(", ")}`,
+      );
+    }
+
+    packDirectoryToZip(unpackedDir, dstPath);
+    const pureBytes = statSync(dstPath).size;
+    const shadowSha256 = sha256File(dstPath);
+    const savedBytes = originalBytes - pureBytes;
+    const toMb = (b) => Number((b / (1024 * 1024)).toFixed(2));
+    const savedPercent = originalBytes > 0 ? Number(((savedBytes / originalBytes) * 100).toFixed(2)) : 0;
+
+    const bill = {
+      source_archive: basename(srcPath),
+      source_sha256: sourceSha256,
+      shadow_archive: basename(dstPath),
+      shadow_sha256: shadowSha256,
+      build_version: layout.build.version,
+      build_commit: layout.build.commit,
+      original_bytes: originalBytes,
+      original_mb: toMb(originalBytes),
+      pure_bytes: pureBytes,
+      pure_mb: toMb(pureBytes),
+      saved_bytes: savedBytes,
+      saved_mb: toMb(savedBytes),
+      saved_percent: savedPercent,
+      removed_count: removedFiles.length,
+      removed_files: removedFiles,
+      removed_uncompressed_bytes: removedUncompressedBytes,
+      removed_uncompressed_mb: toMb(removedUncompressedBytes),
+      missing_legacy_files: missingLegacyFiles,
+      pure_layout_verified: pureCheck.ok,
+    };
+    if (outBillPath) {
+      mkdirSync(dirname(resolve(outBillPath)), { recursive: true });
+      writeFileSync(resolve(outBillPath), `${JSON.stringify(bill, null, 2)}\n`, "utf8");
+    }
+    return bill;
+  } finally {
+    rmSync(tmpWork, { recursive: true, force: true, maxRetries: 5 });
+  }
 }
 
 /**
@@ -1707,7 +2077,7 @@ export function assertPhaseAPureStartup(phaseA) {
     if (proof.packaged_node_count !== 0) {
       errors.push(`Phase A: packaged_node_count must be 0 (got ${proof.packaged_node_count}): ${JSON.stringify(proof.packaged_node_processes_seen)}`);
     }
-    if (proof.system_node_count !== 0) {
+    if (proof.unauthorized_system_node_count !== 0 || proof.system_node_count !== 0) {
       errors.push(`Phase A: system_node_count must be 0 during pure startup/idle (got ${proof.system_node_count}): ${JSON.stringify(proof.unauthorized_system_node_processes)}`);
     }
     if (proof.post_exit_leftover_count !== 0) {
@@ -1856,6 +2226,9 @@ export function assertInstalledPionSmoke({
         `Phase B: detected ${processProof.packaged_node_count} execution(s) of packaged node/main.js: ${JSON.stringify(processProof.packaged_node_processes_seen)}`,
       );
     }
+    if (processProof.system_node_count !== 0) {
+      errors.push(`Phase B: system_node_count must be 0 (got ${processProof.system_node_count})`);
+    }
     if (processProof.unauthorized_system_node_count !== 0) {
       errors.push(
         `Phase B: detected ${processProof.unauthorized_system_node_count} unauthorized system node.exe child process(es) under packaged launcher: ${JSON.stringify(processProof.unauthorized_system_node_processes)}`,
@@ -1948,11 +2321,13 @@ export async function runPhaseAPureStartup({
   takeSnapshot = takeProcessSnapshotSync,
   monitorFactory = startProcessTreeMonitor,
 }) {
+  const verStartPerf = performance.now();
   const verRun = spawnSync(layout.pion_binary_path, ["--version"], {
     env: childEnv,
     encoding: "utf8",
     timeout: 15_000,
   });
+  const coldStartVersionMs = Math.max(0, Math.round(performance.now() - verStartPerf));
   const versionBanner = String(verRun.stdout ?? "").trim();
   const versionBannerOk = verRun.status === 0 && PION_VERSION_BANNER_RE.test(versionBanner);
 
@@ -1973,6 +2348,7 @@ export async function runPhaseAPureStartup({
   let syncDegradedSnapshotCount = 0;
   let launcherPid = 0;
   let stationJsonReady = false;
+  let phaseAReadyMs = null;
   let stationJsonReason = "";
   let stationJsonData = null;
   let launcherExitedEarly = false;
@@ -1993,6 +2369,7 @@ export async function runPhaseAPureStartup({
     monitorReady = true;
 
     const launchStartMs = Date.now();
+    const launchStartPerf = performance.now();
     child = spawn(
       layout.launcher_path,
       ["run", "--app", layout.station_app_dir, "--port", "0", "--data", phaseADataDir],
@@ -2029,6 +2406,7 @@ export async function runPhaseAPureStartup({
               stationJsonReason = "CIM-degraded snapshot without parent PID attribution";
             } else if (liveNow.launcherAlive && liveNow.children.length > 0) {
               stationJsonReady = true;
+              phaseAReadyMs = Math.max(0, Math.round(performance.now() - launchStartPerf));
               stationJsonData = check;
               readySnapshot = snapNow;
               stationJsonReason = "";
@@ -2127,6 +2505,8 @@ export async function runPhaseAPureStartup({
     ok: false,
     version_banner_ok: versionBannerOk,
     version_banner: versionBanner,
+    cold_start_version_ms: coldStartVersionMs,
+    phase_a_ready_ms: phaseAReadyMs,
     launcher_pid: launcherPid,
     ready_pion_pid: recheckOutcome.ready_pion_pid,
     recheck_pion_pid: recheckOutcome.recheck_pion_pid,
@@ -2148,10 +2528,212 @@ export async function runPhaseAPureStartup({
   return { phaseA: phaseAResult, rawSnapshots, postExitSnapshot, monitorErrors };
 }
 
+export function resolveNonNodeEchoCommand() {
+  for (const name of ["python", "python3", "pwsh", "powershell"]) {
+    const python = name.startsWith("python");
+    const flags = python ? ["-I", "-u", "-c"] : ["-NoProfile", "-NonInteractive", "-Command"];
+    const probe = python ? "import sys; print(sys.executable)" : "[Diagnostics.Process]::GetCurrentProcess().MainModule.FileName";
+    const options = { timeout: 5000, encoding: "utf8", windowsHide: true };
+    const path = spawnSync(name, [...flags, probe], options);
+    const command = path.stdout?.trim();
+    if (path.status !== 0 || !command || !isAbsolute(command) || isNodeExecutableName(command)) continue;
+    const script = python
+      ? "import sys\nprint('ready-line')\nfor line in sys.stdin: print('echo:' + line.rstrip('\\r\\n'))"
+      : "[Console]::Out.WriteLine('ready-line'); while ($null -ne ($l = [Console]::In.ReadLine())) { [Console]::Out.WriteLine('echo:' + $l); [Console]::Out.Flush() }";
+    const args = [...flags, script];
+    const check = spawnSync(command, args, { ...options, input: "ping-stdin\n" });
+    if (check.status === 0 && check.stdout.replaceAll("\r", "").trim() === "ready-line\necho:ping-stdin") {
+      return { command, args };
+    }
+  }
+  throw new Error("No working Python or PowerShell echo command");
+}
+
+export function verifyEnrollment(body, origin, id) {
+  assert.equal(body.token, "smoke");
+  assert.equal(body.station, id);
+  assert.match(body.signature, /^[0-9a-f]{128}$/);
+  const key = createPublicKey({
+    format: "jwk",
+    key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(id, "hex").toString("base64url") },
+  });
+  const message = Buffer.from(`stillfail-station-enroll-v1:${origin}:smoke:${id}`);
+  assert(verify(null, message, key, Buffer.from(body.signature, "hex")), "Invalid enrollment signature");
+}
+
+export function checkCodeAct(stdout, direct = false) {
+  const reply = JSON.parse(stdout);
+  if (direct) assert.equal(reply.type, "done");
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.result, direct ? ["undefined", "undefined", 42] : 42);
+}
+
+async function exerciseInstalledCli(layout, data, env, pids, passed) {
+  const runner = layout.packaged_runner_path;
+  assert(runner, "Missing packaged comma-runner");
+  const flags = ["--app", layout.station_app_dir, "--data", data];
+  const execute = (file, args, extra = {}, input = "") => new Promise((resolveOutput, reject) => {
+    const child = spawn(file, args, {
+      env: { ...env, ...extra }, windowsHide: true,
+      stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+    if (child.pid) pids.push(child.pid);
+    let stdout = "";
+    let stderr = "";
+    let failure;
+    const timer = setTimeout(() => {
+      failure = "timed out after 20s";
+      terminateProcessTree(child);
+    }, 20000);
+    child.on("error", (error) => { failure ??= error.message; });
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      if (stdout.length + chunk.length <= 1024 * 1024) stdout += chunk;
+      else if (!failure) {
+        failure = "stdout exceeded 1 MiB";
+        terminateProcessTree(child);
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-8192);
+    });
+    // Wait for close even if the runner exits before consuming its input.
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (failure || code !== 0) {
+        reject(new Error(`${basename(file)} exited ${code ?? signal}: ${failure ?? ""} ${stderr.trim()}`));
+      } else {
+        resolveOutput(stdout.trim());
+      }
+    });
+    if (input) {
+      child.stdin.on("error", (error) => {
+        if (error.code !== "EPIPE" && error.code !== "EOF") failure ??= error.message;
+      });
+      child.stdin.end(input);
+    }
+  });
+  const cli = (args, extra) => execute(layout.launcher_path, [...flags, ...args], extra);
+  const id = await cli(["id"]);
+  assert.match(id, /^[0-9a-f]{64}$/);
+  assert.equal(await cli(["id"]), id);
+  assert.equal(statSync(join(data, "mesh", "secret.key")).size, 32);
+  passed.push("id");
+
+  const channel = await cli(["channel"]);
+  assert.match(channel, /^(stable|beta)$/);
+  const next = channel === "beta" ? "stable" : "beta";
+  await cli(["channel", next]);
+  assert.equal(await cli(["channel"]), next);
+  await cli(["channel", channel]);
+  assert.equal(await cli(["channel"]), channel);
+  passed.push("channel");
+  assert.equal(JSON.parse(await cli(["status", "--json"])).running, false);
+  passed.push("status");
+
+  let enrolled = false;
+  let stubError;
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.method, "POST");
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/v1/stations/enroll") {
+        verifyEnrollment(body, origin, id);
+        enrolled = true;
+        res.end(JSON.stringify({ workspace: "smoke", workspace_name: "Smoke", name: "station" }));
+      } else {
+        assert.equal(req.url, "/mcp");
+        assert.equal(body.method, "tools/call");
+        assert.equal(body.params.name, "salix_tools");
+        const content = [{ type: "text", text: '[{"name":"smoke"}]' }];
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content } }));
+      }
+    } catch (error) {
+      stubError = error;
+      res.writeHead(400).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await cli(["enroll", origin, "smoke"]);
+    assert(enrolled);
+    const cloud = JSON.parse(readFileSync(join(data, "mesh", "cloud.json"), "utf8"));
+    assert.equal(cloud.station, id);
+    assert.equal(cloud.origin, origin);
+    passed.push("enroll");
+    const tools = await cli(["comma-client", "tools"], {
+      COMMA_STATION_MCP_URL: origin + "/mcp", COMMA_STATION_MCP_TOKEN: "smoke",
+    });
+    assert.deepEqual(JSON.parse(tools), [{ name: "smoke" }]);
+    passed.push("comma-client tools");
+    checkCodeAct(await cli(["comma-client", "run", "--code", "return 6 * 7;"], {
+      COMMA_CLIENT_CONTROL_URL: origin, COMMA_CLIENT_CONTROL_TOKEN: "smoke",
+    }));
+    passed.push("comma-client run");
+  } catch (error) {
+    throw stubError ?? error;
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+  const status = JSON.parse(await cli(["computer-use", "status"]));
+  assert(status && typeof status === "object" && !Array.isArray(status));
+  passed.push("computer-use status");
+  const init = { type: "init", mode: "browser", timeoutMs: 5000,
+    code: "return [typeof process, typeof require, 6 * 7];" };
+  checkCodeAct(await execute(runner, ["--code-act"], {}, JSON.stringify(init) + "\n"), true);
+  passed.push("runner --code-act");
+}
+
+async function runPhaseC(layout, workRoot, unpackedDir, childEnv, pollMs) {
+  const data = mkdtempSync(join(workRoot, "phase-c-"));
+  const env = { ...childEnv, COMMA_STATION_NODE: "", COMMA_STATION_DATA: data,
+    COMMA_RUNNER_BIN: layout.packaged_runner_path, COMMA_STATION_RUNNER: layout.packaged_runner_path };
+  for (const key of Object.keys(env)) {
+    if (/^(COMMA_CLIENT_|COMMA_STATION_MCP_|COMMA_QCC_|SALIX_CONNECTOR_|COMMA_STATION_CONFIG$|EMBER_CONFIG$)/i.test(key)) delete env[key];
+  }
+  const pids = [];
+  const passed = [];
+  const errors = [];
+  const monitor = startProcessTreeMonitor({ pollMs });
+  let stopped;
+  try {
+    await monitor.ready;
+    await exerciseInstalledCli(layout, data, env, pids, passed);
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error));
+  } finally {
+    stopped = await monitor.stop();
+  }
+  const proof = analyzeProcessSnapshots(stopped.snapshots, {
+    ...stopped, launcherPath: layout.launcher_path, pionBinaryPath: layout.pion_binary_path,
+    packagedNodePath: layout.packaged_node_path, packagedMainJsPath: layout.packaged_main_js_path,
+    unpackedDir, spawnedLauncherPids: pids, postExitSnapshot: takeProcessSnapshotSync(),
+  });
+  if (!proof.monitor_ready || proof.monitor_error_count || proof.degraded_snapshot_count ||
+      proof.sampling_gap_count || !proof.running_snapshots_taken || proof.empty_running_snapshots ||
+      !proof.post_exit_snapshot_non_empty || proof.post_exit_leftover_count) {
+    errors.push("Incomplete CLI process evidence or surviving processes");
+  }
+  if (proof.packaged_node_count !== 0 || proof.unauthorized_system_node_count !== 0 || proof.system_node_count !== 0) {
+    errors.push("Detected Node during installed CLI checks");
+  }
+  return { ok: errors.length === 0, passed, errors, process_proof: proof };
+}
+
 /**
- * Full end-to-end installed-package strict Pion smoke runner (Phase A + Phase B).
+ * Full end-to-end installed-package strict Pion smoke runner (Phase A + Phase B + Phase C).
  */
 export async function runInstalledPionSmoke(options) {
+  const mode = options.mode || "strict";
+  if (!VALID_SMOKE_MODES.includes(mode)) {
+    throw new Error(`--mode must be one of ${VALID_SMOKE_MODES.join("|")} (got ${String(mode)})`);
+  }
+  const expectedCommit = typeof options.expectedCommit === "string" ? options.expectedCommit.trim().toLowerCase() : "";
   const repoRoot = resolve(options.repoRoot ?? DEFAULT_REPO_ROOT);
   const workRoot = mkdtempSync(join(tmpdir(), "comma-installed-pion-smoke-"));
   const outDir = resolve(options.outDir || join(workRoot, "out"));
@@ -2165,14 +2747,20 @@ export async function runInstalledPionSmoke(options) {
   const report = {
     schema_version: 2,
     ok: false,
+    mode,
     started_at: new Date().toISOString(),
     finished_at: "",
     platform: process.platform,
     arch: process.arch,
     feed_url: options.packagePath ? "" : options.feedUrl,
+    expected_commit: expectedCommit,
+    commit_verified: false,
+    pure_bundle_check: null,
     strict_env: {
-      COMMA_STATION_ENGINE: "pion",
-      COMMA_STATION_ENGINE_STRICT: "1",
+      mode,
+      COMMA_STATION_ENGINE: mode === "strict" ? "pion" : null,
+      COMMA_STATION_ENGINE_STRICT: mode === "strict" ? "1" : null,
+      COMMA_DESKTOP_CHANNEL: null,
       COMMA_STATION_PION: null,
       COMMA_STATION_NODE: null,
     },
@@ -2180,6 +2768,7 @@ export async function runInstalledPionSmoke(options) {
     station_cmd: "",
     phase_a: null,
     phase_b: null,
+    phase_c: null,
     blackbox: { exit_code: null },
     verify_scoreboard: { exit_code: null, output: "" },
     scoreboard_summary: null,
@@ -2244,6 +2833,19 @@ export async function runInstalledPionSmoke(options) {
       );
     }
 
+    const commitCheck = assertExpectedCommit(layout.build.commit, expectedCommit);
+    report.commit_verified = commitCheck.verified;
+
+    if (mode === "pure") {
+      const pureCheck = assertPurePionPackageLayout(layout.station_app_dir);
+      report.pure_bundle_check = pureCheck;
+      if (!pureCheck.ok) {
+        throw new Error(
+          `pure mode requires all 5 legacy Node artifacts to be absent; still present: ${pureCheck.present_legacy_files.join(", ")}`,
+        );
+      }
+    }
+
     report.package = {
       version: layout.build.version || pkgMeta.version,
       version_code: layout.build.versionCode,
@@ -2262,15 +2864,9 @@ export async function runInstalledPionSmoke(options) {
     const stationCmd = buildInstalledLauncherStationCmd(layout.launcher_path, layout.station_app_dir);
     report.station_cmd = stationCmd;
 
-    // 3. Prepare strict pure-Pion child environment (no COMMA_STATION_PION / COMMA_STATION_NODE overrides)
-    const childEnv = { ...process.env };
-    childEnv.COMMA_STATION_ENGINE = "pion";
-    childEnv.COMMA_STATION_ENGINE_STRICT = "1";
-    delete childEnv.COMMA_STATION_PION;
-    delete childEnv.COMMA_STATION_NODE;
-    if (layout.packaged_runner_path && !childEnv.COMMA_STATION_RUNNER) {
-      childEnv.COMMA_STATION_RUNNER = layout.packaged_runner_path;
-    }
+    // 3. Prepare mode-specific child environment (no COMMA_STATION_PION / COMMA_STATION_NODE overrides)
+    const { childEnv, envReport } = buildSmokeChildEnv({ mode, baseEnv: process.env, layout });
+    report.strict_env = envReport;
 
     // 4. Phase A: Pure startup & steady idle zero-Node verification (packaged=0 AND system=0)
     const phaseARun = await runPhaseAPureStartup({
@@ -2294,6 +2890,7 @@ export async function runInstalledPionSmoke(options) {
       throw new Error(`black-box harness scripts not found under ${repoRoot}`);
     }
 
+    const echo = resolveNonNodeEchoCommand();
     const monitorB = startProcessTreeMonitor({ pollMs: options.pollMs ?? 150 });
     let monitorBReady = false;
     let monitorBStoppedAt = null;
@@ -2309,6 +2906,7 @@ export async function runInstalledPionSmoke(options) {
             runTsPath,
             "--station-cmd",
             stationCmd,
+            "--process-echo-json", JSON.stringify(echo),
             "--allow-unsupported",
             "--out",
             scoreboardPath,
@@ -2373,10 +2971,8 @@ export async function runInstalledPionSmoke(options) {
       report.verify_scoreboard.output = "scoreboard JSON was not produced";
     }
 
-    // 7. Analyze Phase B process tree snapshots (exact process_start PID + desktop_instance ownership only)
+    // 7. Analyze Phase B process tree snapshots
     const spawnedStations = Array.isArray(scoreboard?.spawned_stations) ? scoreboard.spawned_stations : [];
-    const { authorizedPid: authorizedProcessStartPid, desktopLauncherPid } =
-      extractAuthorizedBlackboxProcessStart(scoreboard);
     const processProofB = analyzeProcessSnapshots(rawSnapshotsB, {
       launcherPath: layout.launcher_path,
       pionBinaryPath: layout.pion_binary_path,
@@ -2385,10 +2981,7 @@ export async function runInstalledPionSmoke(options) {
       unpackedDir,
       spawnedStations,
       postExitSnapshot: postExitSnapshotB,
-      allowBlackboxProcessStart: true,
-      hostNodePath: process.execPath,
-      authorizedProcessStartPid,
-      desktopLauncherPid,
+      allowBlackboxProcessStart: false,
       monitorReady: monitorBReady,
       monitorErrors: monitorErrorsB,
       monitorStoppedAt: monitorBStoppedAt,
@@ -2407,8 +3000,10 @@ export async function runInstalledPionSmoke(options) {
       requirePionChildObserved: true,
       requireAllLaunchersObserved: true,
     });
-    report.ok = evaluation.ok;
     report.errors = evaluation.errors;
+    report.phase_c = await runPhaseC(layout, workRoot, unpackedDir, childEnv, options.pollMs ?? 150);
+    report.errors.push(...report.phase_c.errors.map((message) => "Phase C: " + message));
+    report.ok = evaluation.ok && report.phase_c.ok;
   } catch (err) {
     report.ok = false;
     report.errors.push(err instanceof Error ? err.message : String(err));
@@ -2431,8 +3026,11 @@ export async function runInstalledPionSmoke(options) {
         {
           phase_a: report.phase_a?.process_proof ?? null,
           phase_b: report.phase_b ?? null,
+          phase_c: report.phase_c?.process_proof ?? null,
           timeline: compactSnapshots,
-          monitor_errors: [...monitorErrorsA, ...monitorErrorsB].slice(0, 30),
+          monitor_errors: [
+            ...monitorErrorsA, ...monitorErrorsB, ...(report.phase_c?.process_proof?.monitor_errors ?? []),
+          ].slice(0, 30),
         },
         null,
         2,
@@ -2461,7 +3059,7 @@ async function main() {
   const pa = report.phase_a;
   const pb = report.phase_b;
   console.log(
-    `INSTALLED_PION_SMOKE: ok=${String(report.ok)} version=${pkg?.version ?? "unknown"} commit=${pkg?.commit ?? "unknown"} phase_a_ok=${String(pa?.ok)} phase_a_sys_node=${pa?.process_proof?.system_node_count ?? "?"} engine=${sb?.station_engine ?? "unknown"}(verified=${String(sb?.station_engine_verified)}) declared=${sb?.declared_supported_count ?? "?"} passed=${sb?.passed ?? "?"} env_gated=${sb?.env_gated ?? "?"} failed=${sb?.failed ?? "?"} packaged_node=${pb?.packaged_node_count ?? "?"} unauth_sys_node=${pb?.unauthorized_system_node_count ?? "?"} bb_process_start_node=${pb?.expected_blackbox_process_start_node_count ?? 0} pion_children=${pb?.pion_child_pids_seen?.length ?? "?"} report=${reportPath}`,
+    `INSTALLED_PION_SMOKE: ok=${String(report.ok)} mode=${report.mode ?? "strict"} version=${pkg?.version ?? "unknown"} commit=${pkg?.commit ?? "unknown"} commit_verified=${String(report.commit_verified)} cold_start_version_ms=${pa?.cold_start_version_ms ?? "?"} phase_a_ready_ms=${pa?.phase_a_ready_ms ?? "?"} phase_a_ok=${String(pa?.ok)} phase_c_ok=${String(report.phase_c?.ok)} phase_a_sys_node=${pa?.process_proof?.system_node_count ?? "?"} engine=${sb?.station_engine ?? "unknown"}(verified=${String(sb?.station_engine_verified)}) declared=${sb?.declared_supported_count ?? "?"} passed=${sb?.passed ?? "?"} env_gated=${sb?.env_gated ?? "?"} failed=${sb?.failed ?? "?"} packaged_node=${pb?.packaged_node_count ?? "?"} unauth_sys_node=${pb?.unauthorized_system_node_count ?? "?"} bb_process_start_node=${pb?.expected_blackbox_process_start_node_count ?? 0} pion_children=${pb?.pion_child_pids_seen?.length ?? "?"} report=${reportPath}`,
   );
   if (!report.ok) {
     for (const err of report.errors) {

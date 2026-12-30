@@ -230,3 +230,74 @@ test "P-620: the Task Panel's Mini App asks in a dialog over the panel; Escape d
   comma_app::set_apps_host(None)
   t.dispose()
 }
+
+test "task_panel: normalizes Task agent and localizes worker_task_failure in Latest Reply and Progress" {
+  let target = parse_task_panel_query("?group_id=g_1&workspace_id=w_1")
+  let (st, panel) = make_tp_panel(target)
+  panel.bridge.model.route.set(comma_app_state::Route::Home)
+  panel.open_task("t_fail")
+  panel.on_http_response(st.fetches[0].0, 200, "{\"id\":\"t_fail\",\"group_id\":\"g_1\",\"title\":\"Broken Task\",\"status\":\"failed\",\"updated_at\":1700000000,\"bound_worker\":{\"name\":\"Task agent\"},\"worker_sessions\":[]}")
+  panel.on_http_response(st.fetches[1].0, 200, "{\"data\":[{\"id\":\"m1\",\"role\":\"assistant\",\"actor_role\":\"worker\",\"text\":\"I stopped without a result: the model service could not continue this request (LLM provider returned HTTP 429). Nothing more will happen on this Task until it receives a new message.\",\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"rate_limit\",\"http_status\":429}},\"created_at\":1700000000}]}")
+  match panel.detail_state.get() {
+    TaskPanelDetailState::TpDetailReady(_, msgs) =>
+      debug_assert(msgs.length() == 1 && msgs[0].turn_failed == Some(comma_app_state::TurnFailure::{ reason: "rate_limit", error: "HTTP 429", code: "worker_rate_limit" }), "decoded worker_task_failure into turn_failed")
+    _ => debug_assert(false, "expected TpDetailReady")
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { render_task_panel(root, panel) }, w=420.0, h=760.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  let mut has_title = false
+  let mut has_detail = false
+  let mut has_worker_reply = false
+  let mut leaked_english = false
+  let mut leaked_task_agent = false
+  let expected_title = comma_app::msg("task_turn_failed_rate_limit_title")
+  let expected_detail = comma_app::msg("task_turn_failed_model_detail_with_cause", args=[("cause", "HTTP 429")])
+  let expected_eyebrow = comma_app::msg("task_panel_latest_reply", args=[("name", comma_app::msg("chat_actor_worker"))])
+  for d in t.drawn() {
+    if d.words.contains(expected_title) { has_title = true }
+    if d.words.contains(expected_detail) { has_detail = true }
+    if d.words.contains(expected_eyebrow) { has_worker_reply = true }
+    if d.words.contains("I stopped without a result") { leaked_english = true }
+    if d.words.contains("Task agent") { leaked_task_agent = true }
+  }
+  debug_assert(has_title && has_detail, "renders localized failure title and detail")
+  debug_assert(has_worker_reply, "normalizes Task agent to Worker in eyebrow")
+  debug_assert(!leaked_english && !leaked_task_agent, "does not leak raw English failure text or Task agent")
+  t.dispose()
+}
+
+test "task_panel: real Salix role_label distinguishes delegator Router from worker 429" {
+  let target = parse_task_panel_query("?group_id=g_1&workspace_id=w_1")
+  let (st, panel) = make_tp_panel(target)
+  panel.bridge.model.route.set(comma_app_state::Route::Home)
+  panel.open_task("t_salix")
+  panel.on_http_response(st.fetches[0].0, 200, "{\"id\":\"t_salix\",\"group_id\":\"g_1\",\"title\":\"Salix Task\",\"status\":\"failed\",\"updated_at\":1700000000,\"bound_worker\":{\"name\":\"Task agent\"},\"worker_sessions\":[]}")
+  panel.on_http_response(st.fetches[1].0, 200, "{\"data\":[{\"id\":\"m1\",\"actor_type\":\"agent\",\"role_label\":\"worker\",\"content\":[{\"type\":\"text\",\"text\":\"I stopped without a result: the model service could not continue this request (LLM provider returned HTTP 429). Nothing more will happen on this Task until it receives a new message.\"}],\"metadata\":{\"worker_task_failure\":true,\"worker_task_failure_detail\":{\"reason\":\"rate_limit\",\"http_status\":429}},\"created_at\":1700000000},{\"id\":\"m2\",\"actor_type\":\"agent\",\"role_label\":\"delegator\",\"content\":[{\"type\":\"text\",\"text\":\"ROUTER_FOLLOWUP_UNIQUE\"}],\"created_at\":1700000001}]}")
+  match panel.detail_state.get() {
+    TaskPanelDetailState::TpDetailReady(_, msgs) => {
+      debug_assert(msgs.length() == 2, "decoded 2 messages")
+      debug_assert(msgs[0].actor_role == "worker" && msgs[0].turn_failed is Some(_), "worker 429 decoded with actor_role worker")
+      debug_assert(msgs[1].actor_role == "router" && msgs[1].turn_failed is None, "delegator decoded with actor_role router")
+    }
+    _ => debug_assert(false, "expected TpDetailReady")
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { render_task_panel(root, panel) }, w=420.0, h=760.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  let expected_title = comma_app::msg("task_turn_failed_rate_limit_title")
+  let expected_detail = comma_app::msg("task_turn_failed_model_detail_with_cause", args=[("cause", "HTTP 429")])
+  let router_label = comma_app::msg("chat_actor_router")
+  let mut has_title = false
+  let mut has_detail = false
+  let mut has_router_in_progress = false
+  let mut leaked_english = false
+  for d in t.drawn() {
+    if d.words.contains(expected_title) { has_title = true }
+    if d.words.contains(expected_detail) { has_detail = true }
+    if d.words == router_label { has_router_in_progress = true }
+    if d.words.contains("I stopped without a result") { leaked_english = true }
+  }
+  debug_assert(has_title && has_detail, "Latest Reply shows Worker localized 429 title and detail instead of Router text")
+  debug_assert(has_router_in_progress, "Progress labels delegator row as Router")
+  debug_assert(!leaked_english, "no raw English leaked")
+  t.dispose()
+}

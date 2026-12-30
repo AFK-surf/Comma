@@ -193,10 +193,19 @@ defmodule SalixStore.IntelligentUI.Compiler do
                     "sortBy"
                   ])
 
-  @valid_handler_ops MapSet.new(["set", "toggle", "inc", "copy", "request", "openUrl", "expand"])
+  @valid_handler_ops MapSet.new([
+                       "set",
+                       "toggle",
+                       "inc",
+                       "copy",
+                       "request",
+                       "openUrl",
+                       "expand",
+                       "refresh"
+                     ])
   @valid_clocks ["none", "1m", "1s"]
   @valid_slot_types ["string", "number", "boolean", "array", "object"]
-  @valid_match_keys ["regular", "large", "expanded", "chat", "default"]
+  @valid_match_keys ["small", "medium", "large", "regular", "expanded", "chat", "default"]
 
   # Per-component allowed prop whitelist (replaces blacklist)
   @allowed_props %{
@@ -3337,10 +3346,10 @@ defmodule SalixStore.IntelligentUI.Compiler do
             {:ok, [fn_name, ref], st, after_call}
           end
 
-        fn_name == "expand" ->
+        fn_name in ["expand", "refresh"] ->
           with {:ok, after_call} <-
                  expect_char_or_stream(skip_ws_and_comments(inner), ?), st.streaming?) do
-            {:ok, ["expand"], st, after_call}
+            {:ok, [fn_name], st, after_call}
           end
 
         true ->
@@ -4205,7 +4214,7 @@ defmodule SalixStore.IntelligentUI.Compiler do
     root = cir["root"]
 
     # Precompute every expr[0..n-1] in ONE linear topological pass!
-    eval_table = eval_exprs_topological(exprs, "regular")
+    eval_table = eval_exprs_topological(exprs, "small")
     nodes_tuple = List.to_tuple(nodes)
 
     counts =
@@ -4253,15 +4262,21 @@ defmodule SalixStore.IntelligentUI.Compiler do
 
   defp eval_size_expr_fast(["eq", a, b], table, size_val) do
     case {eval_size_expr_fast(a, table, size_val), eval_size_expr_fast(b, table, size_val)} do
-      {{:known, x}, {:known, y}} -> {:known, x === y}
-      _ -> :unknown
+      {{:known, x}, {:known, y}} ->
+        {:known, normalize_cir_size_cmp(x, a, b) === normalize_cir_size_cmp(y, a, b)}
+
+      _ ->
+        :unknown
     end
   end
 
   defp eval_size_expr_fast(["neq", a, b], table, size_val) do
     case {eval_size_expr_fast(a, table, size_val), eval_size_expr_fast(b, table, size_val)} do
-      {{:known, x}, {:known, y}} -> {:known, x !== y}
-      _ -> :unknown
+      {{:known, x}, {:known, y}} ->
+        {:known, normalize_cir_size_cmp(x, a, b) !== normalize_cir_size_cmp(y, a, b)}
+
+      _ ->
+        :unknown
     end
   end
 
@@ -4344,6 +4359,10 @@ defmodule SalixStore.IntelligentUI.Compiler do
 
   defp eval_size_expr_fast(_, _table, _size_val), do: :unknown
 
+  defp normalize_cir_size_cmp("regular", ["env", "size"], _b), do: "small"
+  defp normalize_cir_size_cmp("regular", _a, ["env", "size"]), do: "small"
+  defp normalize_cir_size_cmp(val, _a, _b), do: val
+
   defp cir_truthy?(false), do: false
   defp cir_truthy?(nil), do: false
   defp cir_truthy?(0), do: false
@@ -4367,7 +4386,7 @@ defmodule SalixStore.IntelligentUI.Compiler do
           end
 
         inline_expr ->
-          case eval_size_expr_fast(inline_expr, eval_table, "regular") do
+          case eval_size_expr_fast(inline_expr, eval_table, "small") do
             {:known, v} -> cir_truthy?(v)
             :unknown -> true
           end
@@ -4387,7 +4406,7 @@ defmodule SalixStore.IntelligentUI.Compiler do
       case node["type"] do
         "Match" ->
           cases = node["cases"] || %{}
-          target = Map.get(cases, "regular", Map.get(cases, "default"))
+          target = Map.get(cases, "small", Map.get(cases, "regular", Map.get(cases, "default")))
 
           target
           |> List.wrap()
@@ -4883,8 +4902,14 @@ defmodule SalixStore.IntelligentUI.Compiler do
                 {:halt, {:error, "handlers", "CIR #{op} expects 1 argument", "Fix #{op}"}}
             end
 
-          op == "expand" ->
-            {:cont, :ok}
+          op in ["expand", "refresh"] ->
+            if args == [] do
+              {:cont, :ok}
+            else
+              {:halt,
+               {:error, "handlers", "CIR #{op} expects 0 arguments",
+                "Remove arguments from #{op}"}}
+            end
         end
 
       _, :ok ->

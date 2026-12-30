@@ -10,8 +10,8 @@ defmodule Comma.PersonalIM do
 
   @doc "Attribution suffix text for the given locale."
   @spec attribution_text(String.t() | nil) :: String.t()
-  def attribution_text("en"), do: "Sent via Comma"
-  def attribution_text(_locale), do: "经 Comma 发送"
+  def attribution_text(locale),
+    do: if(Comma.Locale.zh?(locale), do: "经 Comma 发送", else: "Sent via Comma")
 
   @doc """
   Fetches the live organization member IM policy for a Team Workspace, failing

@@ -45,6 +45,7 @@ export { HubSpotProviderLogo } from "./HubSpotProviderLogo";
 export { PostHogProviderLogo } from "./PostHogProviderLogo";
 export { StillfailProviderLogo } from "./StillfailProviderLogo";
 export { FigmaProviderLogo } from "./FigmaProviderLogo";
+export { JiraProviderLogo } from "./JiraProviderLogo";
 export { viewBrandLogos } from "./viewBrandLogos";
 export { StripeProviderLogo } from "./StripeProviderLogo";
 export { WeChatProviderLogo } from "./WeChatProviderLogo";

@@ -526,3 +526,301 @@ test "passkey page: an address with no guard's word (about:blank, another origin
   pages.address(book, 1, next + "/sign-in")
   debug_assert(book.prompt(1) is Some(_) && pages.of(1) == pk_d1, "its own address ends nothing")
 }
+
+fn pk_shows(t : ui::Tester, w : String) -> Bool {
+  for x in t.words() {
+    if x.0.contains(w) {
+      return true
+    }
+  }
+  false
+}
+
+fn pk_popup_windows(t : ui::Tester) -> Array[Int] {
+  let out : Array[Int] = []
+  for w in t.windows_beside() {
+    if comma_host::spec_what(w.1) == PASSKEY_POPUP_WHAT {
+      out.push(w.0)
+    }
+  }
+  out
+}
+
+test "passkey popup: slot isolation, floating/inset/stepDownOnResign spec, concurrent tab+popup settlement, AuxWindows Open->Close(slot,g), workspace and sign-out cleanup" {
+  // (slot encoding strictly disjoint from tabs >= 1 and global scan -1)
+  debug_assert(passkey_popup_slot(1) == -2 && passkey_popup_slot(42) == -43, "popup slots <= -2")
+  let (rig, tab, id) = bp_rig()
+  let (pw, pctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let radio = PkRadio::new(64)
+  let book = install_browser_passkeys(rig.b, pw, scan=radio.port())
+  let p = bp_popup(rig, id, url="https://accounts.google.com/v3/signin")
+  let slot = passkey_popup_slot(p)
+  let google_origin = "https://accounts.google.com"
+  let google_req = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"accounts.google.com\"}}"
+  let shop_origin = "https://shop.example"
+  let shop_req = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"shop.example\"}}"
+  // (concurrent requests in main tab and popup do not collide)
+  rig.t.browser_page_says(id, pk_began(pk_d1), origin=shop_origin, main_frame=true)
+  rig.t.browser_page_says(id, pk_asks(pk_d1, 10, origin=shop_origin, request=shop_req), origin=shop_origin, main_frame=true)
+  rig.t.browser_page_says(p, pk_began(pk_d2), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p, pk_asks(pk_d2, 20, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(book.prompt(tab) is Some(_) && book.prompt(slot) is Some(_), "both tab and popup prompts active concurrently")
+  let wins = pk_popup_windows(rig.t)
+  debug_assert(wins.length() == 1, "standalone passkey window opened: \{wins.length()}")
+  // (standalone passkey window spec sets inset=true, level=floating, stepDownOnResign=true, and omits role so NSUserDefaults does not persist frame)
+  let mut saw_floating_spec = false
+  for j in rig.t.window_open_jsons() {
+    if j.contains(PASSKEY_POPUP_WHAT) && j.contains("\"inset\":true") && j.contains("\"level\":\"floating\"") && j.contains("\"stepDownOnResign\":true") && !j.contains("\"role\":") {
+      saw_floating_spec = true
+    }
+  }
+  debug_assert(saw_floating_spec, "passkey standalone window spec sets inset=true, level=floating, stepDownOnResign=true, and omits role")
+  let wid = wins[0]
+  debug_assert(rig.t.window_title(wid=wid) == comma_app::msg("browser_passkey_sign_in_title"), "window title matches sign-in prompt: " + rig.t.window_title(wid=wid))
+  // (user closing the standalone OS window dismisses popup slot and routes settlement script ONLY to popup view)
+  rig.t.close_window_beside(wid)
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t).is_empty(), "standalone window closed")
+  debug_assert(book.prompt(slot) is None && book.prompt(tab) is Some(_), "only popup dismissed; main tab still active")
+  let popup_scripts = rig.t.view_scripts(p)
+  let tab_scripts = rig.t.view_scripts(id)
+  debug_assert(popup_scripts.length() == 1 && popup_scripts[0].contains("__commaPasskeys?.settle(\"" + pk_d2 + "\", 20,"), "settlement routed to popup view: " + popup_scripts.join(" | "))
+  debug_assert(tab_scripts.is_empty(), "main tab did not receive popup settlement")
+  // (AuxWindows::reset_close on a real Open-phase popup synchronously sends Close(slot, g) and clears gens without advancing a frame)
+  rig.b.model.right_sidebar_open.set(false)
+  rig.t.frame()
+  let p_open = bp_popup(rig, id, url="https://accounts.google.com/open")
+  let slot_open = passkey_popup_slot(p_open)
+  rig.t.browser_page_says(p_open, pk_began(pk_d2), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p_open, pk_asks(pk_d2, 21, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  let qr_open = match book.prompt(slot_open) { Some(pr) => pr.qr; None => panic("no qr_open") }
+  radio.hear(pk_advert(qr_open))
+  rig.t.frame()
+  match pctx.recv() {
+    Some(PasskeyTunnelCmd::LookUp(s, _, _)) => debug_assert(s == slot_open, "lookup for popup slot")
+    _ => panic("expected LookUp cmd")
+  }
+  book.looked_up(slot_open, Some("DIRECT"))
+  rig.t.frame()
+  let g_open = match pctx.recv() {
+    Some(PasskeyTunnelCmd::Open(s, g, _, _, _)) => {
+      debug_assert(s == slot_open && g > 0, "open cmd for popup slot with gen > 0")
+      g
+    }
+    _ => panic("expected Open cmd")
+  }
+  match active_passkey_host.v {
+    Some(h) => debug_assert(h.gens.of(slot_open) == g_open, "gens holds active g_open before reset_close")
+    None => panic("missing host")
+  }
+  let aux = AuxWindows::new()
+  aux.reset_close()
+  // (without advancing a frame: Close(slot_open, g_open) sent synchronously and gens reclaimed immediately)
+  match pctx.recv() {
+    Some(PasskeyTunnelCmd::Close(s, g)) => debug_assert(s == slot_open && g == g_open, "reset_close sent Close(\{s}, \{g}) matching g_open=\{g_open}")
+    _ => panic("expected synchronous Close cmd from reset_close")
+  }
+  match active_passkey_host.v {
+    Some(h) => debug_assert(h.gens.of(slot_open) == 0, "reset_close synchronously reclaimed popup slot from gens")
+    None => panic("missing host")
+  }
+  debug_assert(book.prompt(slot_open) is None, "reset_close cancelled popup prompt")
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t).is_empty(), "reset_close closed popup passkey window")
+  // (single host instance: both main tab AND create popup active before workspace switch, both cleared after)
+  rig.b.model.right_sidebar_open.set(true)
+  rig.t.frame()
+  let p_create = bp_popup(rig, id, url="https://accounts.google.com/create")
+  let slot_create = passkey_popup_slot(p_create)
+  let create_req = "{\"kind\":\"create\",\"options\":{\"challenge\":\"Z2V0\",\"rp\":{\"id\":\"accounts.google.com\",\"name\":\"Google\"},\"user\":{\"id\":\"dXNlcg\",\"name\":\"lin@example.com\",\"displayName\":\"Lin\"},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}]}}"
+  rig.t.browser_page_says(p_create, pk_began(pk_d2), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p_create, pk_asks(pk_d2, 22, origin=google_origin, request=create_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  let wins3 = pk_popup_windows(rig.t)
+  debug_assert(wins3.length() == 1 && rig.t.window_title(wid=wins3[0]) == comma_app::msg("browser_passkey_create_title"), "create passkey window open")
+  debug_assert(book.prompt(tab) is Some(_) && book.prompt(slot_create) is Some(_), "both tab and popup prompts active on same book before workspace switch")
+  rig.b.model.ui.workspace_id.set("w_2")
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t).is_empty() && book.prompt(slot_create) is None && book.prompt(tab) is None, "workspace switch closes window and clears both tab and popup prompts")
+  // (AuxWindows::quit_close synchronously stops scan while popup is scanning)
+  let p_quit = bp_popup(rig, id, url="https://accounts.google.com/quit")
+  let slot_quit = passkey_popup_slot(p_quit)
+  rig.t.browser_page_says(p_quit, pk_began(pk_d1), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p_quit, pk_asks(pk_d1, 24, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(radio.on && pk_popup_windows(rig.t).length() == 1, "active scan before quit_close")
+  aux.quit_close()
+  debug_assert(!radio.on && book.prompt(slot_quit) is None, "AuxWindows::quit_close synchronously stops scan and cancels request")
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t).is_empty(), "AuxWindows::quit_close closes popup passkey window")
+  // (real sign-out closes window and clears requests)
+  let p2 = bp_popup(rig, id, url="https://accounts.google.com/v3/signin")
+  let slot2 = passkey_popup_slot(p2)
+  rig.t.browser_page_says(p2, pk_began(pk_d1), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p2, pk_asks(pk_d1, 23, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t).length() == 1 && book.prompt(slot2) is Some(_), "prompt active before sign-out")
+  rig.b.sign_out()
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t).is_empty() && book.prompt(slot2) is None, "real sign-out closes popup passkey window and clears requests")
+  pw.close()
+  bp_done(rig)
+}
+
+test "passkey popup: window open failure refuses when active main tab occupies chat_layer, falls back once over Failed main tab, and dismisses when chat layer dies" {
+  let dead_layer = comma_ui::Layer::new()
+  let tmp_t = ui::Tester::tree(fn(r : view::View) { comma_ui::layer_node(r, dead_layer) }, w=100.0, h=100.0)
+  tmp_t.dispose()
+  let (rig, tab, id) = bp_rig()
+  let (pw, _pctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let radio = PkRadio::new(64)
+  let open_calls = signals::ref_new(0)
+  let book = install_browser_passkeys(rig.b, pw, scan=radio.port(), open_window=fn(_, _, _, _, _, _) {
+    open_calls.v = open_calls.v + 1
+    0
+  })
+  let p = bp_popup(rig, id, url="https://accounts.google.com/v3/signin")
+  let slot = passkey_popup_slot(p)
+  let google_origin = "https://accounts.google.com"
+  let google_req = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"accounts.google.com\"}}"
+  let shop_origin = "https://shop.example"
+  let shop_req = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"shop.example\"}}"
+  // (when main tab is actively Scanning in chat_layer and standalone window fails to open, popup is dismissed immediately instead of hanging)
+  rig.t.browser_page_says(id, pk_began(pk_d1), origin=shop_origin, main_frame=true)
+  rig.t.browser_page_says(id, pk_asks(pk_d1, 1, origin=shop_origin, request=shop_req), origin=shop_origin, main_frame=true)
+  rig.t.frame()
+  rig.t.browser_page_says(p, pk_began(pk_d2), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p, pk_asks(pk_d2, 2, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(book.prompt(slot) is None && book.prompt(tab) is Some(_), "popup dismissed immediately when active main tab occupies chat_layer")
+  debug_assert(rig.t.view_scripts(p).length() == 1 && rig.t.view_scripts(p)[0].contains("NotAllowedError"), "error settled to popup when chat_layer busy")
+  // (main tab transitions to Failed phase: now popup can fall back once to chat_layer and preempt Failed main tab)
+  let qr_tab = match book.prompt(tab) { Some(pr) => pr.qr; None => panic("no tab qr") }
+  radio.hear(pk_advert(qr_tab))
+  rig.t.frame()
+  book.looked_up(tab, Some("DIRECT"))
+  rig.t.frame()
+  book.open_failed(tab, "tab tunnel failed")
+  rig.t.frame()
+  open_calls.v = 0
+  rig.t.browser_page_says(p, pk_asks(pk_d2, 3, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(open_calls.v == 1, "window_open_spec tried once, no per-frame retry loop: \{open_calls.v}")
+  debug_assert(book.prompt(slot) is Some(_) && book.prompt(tab) is Some(_), "fell back to chat_layer without disturbing main tab")
+  debug_assert(pk_shows(rig.t, "accounts.google.com"), "active fallback popup preempts Failed main tab in chat_layer")
+  // (if chat_layer dies mid-fallback, popup request is dismissed immediately rather than hanging)
+  comma_app::set_chat_layer(dead_layer)
+  rig.t.frame()
+  debug_assert(book.prompt(slot) is None, "dismissed immediately when fallback chat_layer dies")
+  debug_assert(rig.t.view_scripts(p).length() == 2 && rig.t.view_scripts(p)[1].contains("NotAllowedError"), "error settled to popup page on dead layer")
+  pw.close()
+  bp_done(rig)
+}
+
+test "passkey popup: concurrent active popup rejected immediately, active popup preempts Failed popup (updating title and body), gens.forget drops stale events, credential settles to popup alone" {
+  let (rig, _, id) = bp_rig()
+  let (pw, _pctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let radio = PkRadio::new(64)
+  let book = install_browser_passkeys(rig.b, pw, scan=radio.port())
+  let origin_a = "https://a.example"
+  let req_a = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"a.example\"}}"
+  let origin_b = "https://b.example"
+  let req_b = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"b.example\"}}"
+  let p1 = bp_popup(rig, id, url="https://a.example/signin")
+  let slot1 = passkey_popup_slot(p1)
+  // (p1 starts active Scan)
+  rig.t.browser_page_says(p1, pk_began(pk_d1), origin=origin_a, main_frame=true)
+  rig.t.browser_page_says(p1, pk_asks(pk_d1, 1, origin=origin_a, request=req_a), origin=origin_a, main_frame=true)
+  rig.t.frame()
+  // (R4 P2: while p1 is actively Scanning, a second popup asking is immediately refused with NotAllowedError instead of silently timing out)
+  let p_busy = bp_popup(rig, id, url="https://b.example/concurrent")
+  let slot_busy = passkey_popup_slot(p_busy)
+  rig.t.browser_page_says(p_busy, pk_began(pk_d2), origin=origin_b, main_frame=true)
+  rig.t.browser_page_says(p_busy, pk_asks(pk_d2, 99, origin=origin_b, request=req_b), origin=origin_b, main_frame=true)
+  rig.t.frame()
+  debug_assert(book.prompt(slot_busy) is None && book.prompt(slot1) is Some(_), "second concurrent popup refused while p1 is actively scanning")
+  debug_assert(rig.t.view_scripts(p_busy).length() == 1 && rig.t.view_scripts(p_busy)[0].contains("NotAllowedError"), "NotAllowedError settled immediately to second popup")
+  rig.t.browser_window_closes(p_busy)
+  rig.t.frame()
+  // (p1 transitions Scan -> advert -> lookup -> open_failed -> Failed prompt)
+  let qr1 = match book.prompt(slot1) { Some(pr) => pr.qr; None => panic("no qr1") }
+  radio.hear(pk_advert(qr1))
+  rig.t.frame()
+  book.looked_up(slot1, Some("DIRECT"))
+  rig.t.frame()
+  book.open_failed(slot1, "tunnel down")
+  rig.t.frame()
+  let wins = pk_popup_windows(rig.t)
+  debug_assert(wins.length() == 1 && rig.t.window_title(wid=wins[0]) == comma_app::msg("browser_passkey_failed_title"), "window shows Failed title")
+  // (p2 sends request BEFORE `opened`: preempts Failed p1 immediately, updating BOTH title AND rendered body to b.example Scan!)
+  let p2 = match bp_opens(rig, id, "https://b.example/signin", age=0.0) { Some(p) => p; None => panic("no p2") }
+  let slot2 = passkey_popup_slot(p2)
+  rig.t.browser_page_says(p2, pk_began(pk_d2), origin=origin_b, main_frame=true)
+  rig.t.browser_page_says(p2, pk_asks(pk_d2, 2, origin=origin_b, request=req_b), origin=origin_b, main_frame=true)
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t) == wins && rig.t.window_title(wid=wins[0]) == comma_app::msg("browser_passkey_sign_in_title"), "active p2 preempted Failed p1 title")
+  let mut saw_b_body = false
+  rig.t.in_window(wins[0], fn() {
+    saw_b_body = pk_shows(rig.t, "b.example") && !pk_shows(rig.t, comma_app::msg("browser_passkey_failed"))
+  })
+  debug_assert(saw_b_body, "standalone window body updated to b.example Scan (not stale Failed p1)")
+  // (real PasskeyHostState::deliver_settled routes PasskeyOutcome::Credential ONLY to p2, zero to tab or p1)
+  let p2_before = rig.t.view_scripts(p2).length()
+  let p1_before = rig.t.view_scripts(p1).length()
+  let tab_before = rig.t.view_scripts(id).length()
+  match active_passkey_host.v {
+    Some(h) => h.deliver_settled([comma_host::PasskeySettled::{ tab: slot2, document: pk_d2, id: 2, outcome: comma_host::PasskeyOutcome::Credential("{\"id\":\"cred-1\"}") }])
+    None => panic("missing host")
+  }
+  rig.t.frame()
+  debug_assert(rig.t.view_scripts(p2).length() == p2_before + 1 && rig.t.view_scripts(p2)[p2_before].contains("\"credential\":{\"id\":\"cred-1\"}"), "credential settled to p2")
+  debug_assert(rig.t.view_scripts(p1).length() == p1_before && rig.t.view_scripts(id).length() == tab_before, "neither p1 nor main tab received p2's credential")
+  // (p2 ends via page cancel: window falls back to p1's Failed prompt)
+  rig.t.browser_page_says(p2, pk_cancels(pk_d2, 2), origin=origin_b, main_frame=true)
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t) == wins && rig.t.window_title(wid=wins[0]) == comma_app::msg("browser_passkey_failed_title"), "fell back to p1 Failed prompt after p2 finished")
+  // (closing p1 reclaims gens entry and closes window)
+  rig.t.browser_window_closes(p1)
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(pk_popup_windows(rig.t).is_empty(), "window closed after p1 closed")
+  match active_passkey_host.v {
+    Some(h) => debug_assert(h.gens.of(slot1) == 0, "closed popup slot reclaimed from PasskeyGens")
+    None => panic("missing host")
+  }
+  // (stale tunnel event on a NON-EMPTY active book: old gen g1 dropped while active gen g2 survives untouched)
+  let b_live = comma_host::BrowserPasskeys::new(pk_keys)
+  let gens = PasskeyGens::new()
+  let sent : Array[PasskeyTunnelCmd] = []
+  let g1 = gens.start(-10)
+  b_live.ask(-10, "d", 1, pk_origin, pk_origin, pk_signing, false, true)
+  passkey_carry(b_live, gens, cable_scan_none(), fn(c) { sent.push(c) })
+  let qr_live = match b_live.prompt(-10) { Some(pr) => pr.qr; None => panic("no qr") }
+  b_live.advert(pk_advert(qr_live))
+  passkey_carry(b_live, gens, cable_scan_none(), fn(c) { sent.push(c) })
+  let g_look = gens.of(-10)
+  passkey_deliver(b_live, gens, PasskeyTunnelEv::LookedUp(-10, g_look, "DIRECT"))
+  passkey_carry(b_live, gens, cable_scan_none(), fn(c) { sent.push(c) })
+  let g2 = gens.of(-10)
+  debug_assert(g2 > g1, "active tunnel has newer gen")
+  passkey_deliver(b_live, gens, PasskeyTunnelEv::OpenFailed(-10, g1, "stale gen"))
+  debug_assert(b_live.take_settled().is_empty(), "stale g1 dropped without failing active g2")
+  match b_live.prompt(-10) {
+    Some(pr) => debug_assert(pr.phase == comma_app::BrowserPasskeyPhase::Connecting, "active g2 still Connecting")
+    None => panic("active g2 clobbered by stale g1")
+  }
+  // (after forget(-10), of(-10) == 0, next stays monotonic, and late g2 event is also dropped)
+  gens.forget(-10)
+  debug_assert(gens.of(-10) == 0 && gens.start(-11) > g2, "forget reclaims entry and preserves monotonic next")
+  passkey_deliver(b_live, gens, PasskeyTunnelEv::OpenFailed(-10, g2, "late after forget"))
+  debug_assert(b_live.take_settled().is_empty(), "late g2 dropped after forget")
+  pw.close()
+  bp_done(rig)
+}

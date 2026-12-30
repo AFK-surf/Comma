@@ -90,7 +90,7 @@ pub struct RecordingEncoder {
 }
 
 ///|
-/// This system's own: AudioToolbox's on macOS, none elsewhere (Electron's encoder is a macOS helper too).
+/// This system's own: AudioToolbox on macOS, Media Foundation (loaded at run time) on Windows, none elsewhere.
 pub fn system_recording_encoder() -> RecordingEncoder {
   RecordingEncoder::{
     here: (unsafe { comma_recording_encode_here() }) == 1,
@@ -148,19 +148,47 @@ pub fn meeting_save_step(
   }
 }
 
+fn has_wav_ext_ci(path : String) -> Bool {
+  let n = path.length()
+  if n < 4 {
+    return false
+  }
+  let c0 = path.code_unit_at(n - 4)
+  let c1 = path.code_unit_at(n - 3)
+  let c2 = path.code_unit_at(n - 2)
+  let c3 = path.code_unit_at(n - 1)
+  c0 == 0x2E &&
+  (c1 == 0x77 || c1 == 0x57) &&
+  (c2 == 0x61 || c2 == 0x41) &&
+  (c3 == 0x76 || c3 == 0x56)
+}
+
 fn save_recording(w : World, ask : MeetingSaveAsk, encoder : RecordingEncoder, stopped : () -> Bool, now_ms : () -> Int64, link : (String, String) -> Int) -> MeetingSaveEv {
   if stopped() {
     return MeetingSaveEv::Stopped(ask.id)
   }
   // (named after its WAV: one a kill left is this recording's, and is replaced here when it is recovered)
   let scratch = ask.wav + ".partial.m4a"
+  let scratch_tmp = if has_wav_ext_ci(ask.wav) {
+    ask.wav.slice(0, ask.wav.length() - 4) + ".tmp.wav.partial.m4a"
+  } else {
+    ask.wav + ".partial.tmp.m4a"
+  }
   let _ = fs_remove(w, scratch)
+  let _ = fs_remove(w, scratch_tmp)
   let until = now_ms() + RECORDING_ENCODE_MS
   let encoded : Result[Unit, String] = if !encoder.here {
     Err("no encoder on this system")
   } else {
     match (encoder.run)(ask.wav, scratch, fn() { !stopped() && now_ms() < until }) {
-      Ok(_) => if fs_size(w, scratch) > 0L { Ok(()) } else { Err("the encoder wrote nothing") }
+      Ok(_) =>
+        if now_ms() >= until {
+          Err("the encoder took too long")
+        } else if fs_size(w, scratch) > 0L {
+          Ok(())
+        } else {
+          Err("the encoder wrote nothing")
+        }
       Err(why) => Err(if now_ms() >= until { "the encoder took too long" } else { why })
     }
   }
@@ -171,6 +199,7 @@ fn save_recording(w : World, ask : MeetingSaveAsk, encoder : RecordingEncoder, s
   let kept = if stopped() { Err("stopped") } else { keep_named(w, ask, from, ext, stopped, link) }
   let size = fs_size(w, from)
   let _ = fs_remove(w, scratch)
+  let _ = fs_remove(w, scratch_tmp)
   match kept {
     Ok((path, name)) =>
       if stopped() {

@@ -24,6 +24,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
+import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -34,11 +36,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
-import surf.comma.android.ui.theme.NativeWebTokens
+import surf.comma.android.R
 import surf.comma.android.core.CoreBytes
 import surf.comma.android.core.CoreError
-import java.io.ByteArrayInputStream
-import java.util.Base64
+import surf.comma.android.ui.theme.NativeWebTokens
 
 /**
  * The restricted Android container. The trusted host page (`mini-app-host.js`, the shared runtime and SDK) runs in
@@ -130,10 +131,10 @@ class MiniAppWebHost(context: Context, private val session: MiniAppSession, priv
                 if (!stopped) session.started()
             } catch (error: CancellationException) {
                 if (!stopped) {
-                    session.failed(CoreError("unavailable", "The app runtime did not start."))
+                    session.failed(R.string.mini_app_start_failed)
                 }
             } catch (error: Exception) {
-                if (!stopped) session.failed(error)
+                if (!stopped) session.failed(R.string.mini_apps_app_failed)
             }
         }
     }
@@ -258,7 +259,7 @@ class MiniAppWebHost(context: Context, private val session: MiniAppSession, priv
         }
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            if (!stopped) session.failed(CoreError("unavailable", "The app stopped. Close it and open it again."))
+            if (!stopped) session.failed(R.string.mini_app_stopped)
             stop()
             return true
         }

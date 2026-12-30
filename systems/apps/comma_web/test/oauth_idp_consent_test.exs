@@ -222,7 +222,12 @@ defmodule CommaWeb.OauthIdpConsentTest do
       refute error_csp =~ "attacker.example.com"
     end
 
-    test "escapes a hostile client name", %{session_token: token} do
+    test "escapes a hostile client name in the account language", %{
+      session_token: token,
+      user: user
+    } do
+      {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => "zh-CN"})
+
       {:ok, hostile} =
         Admin.create_client(%{
           name: "<script>alert(1)</script>",
@@ -237,6 +242,8 @@ defmodule CommaWeb.OauthIdpConsentTest do
 
       {_verifier, challenge} = pkce_pair()
       response = get_consent(token, hostile, challenge)
+      assert response.resp_body =~ "将获得以下信息"
+      assert response.resp_body =~ ~s(lang="zh-Hans")
 
       assert response.status == 200
       refute response.resp_body =~ "<script>alert(1)</script>"

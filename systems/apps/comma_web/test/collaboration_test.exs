@@ -999,6 +999,25 @@ defmodule CommaWeb.CollaborationTest do
              "Could not start a collaboration with share-upload-member: missing.png could not be passed to it; attach it again."
   end
 
+  test "a registered invitee receives the invitation in their own language" do
+    host = person("sender", workspace: true)
+    member = person("recipient")
+    linked!(host, member)
+    {:ok, _} = Comma.Accounts.update_user(host.user["id"], %{"locale" => "en"})
+    {:ok, _} = Comma.Accounts.update_user(member.user["id"], %{"locale" => "zh-CN"})
+    start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
+    req(host, :post, start, json: started([member.user["id"]], "localized")) |> expect_status(201)
+
+    Process.register(SystemsRuntime.Proc.self(), :comma_email_delivery_test)
+
+    for job <- all_enqueued(worker: Comma.Workers.CollaborationInvite),
+        do: assert(:ok = perform_job(Comma.Workers.CollaborationInvite, job.args))
+
+    assert_received {:comma_notice, "recipient-collaboration@example.com", "sender 邀请你一起协作", text}
+    assert text =~ "收件箱"
+    assert text =~ "Worker"
+  end
+
   test "someone not yet on Comma is invited by email and takes the seat by signing in with it" do
     host = person("host3", workspace: true)
     start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
@@ -1027,6 +1046,17 @@ defmodule CommaWeb.CollaborationTest do
     assert text =~ ~s("Plan the offsite")
     assert text =~ "/c/"
     refute text =~ "Venue, budget and agenda"
+
+    {:ok, _} = Comma.Accounts.update_user(host.user["id"], %{"locale" => "zh-CN"})
+
+    for job <- all_enqueued(worker: Comma.Workers.CollaborationInvite),
+        do: assert(:ok = perform_job(Comma.Workers.CollaborationInvite, job.args))
+
+    assert_received {:comma_notice, "newbie-collaboration@example.com", "host3 邀请你一起协作",
+                     localized}
+
+    assert localized =~ "打开共享任务"
+    assert localized =~ "7 天"
 
     # The host sees the seat by the address it typed until someone takes it.
     assert %{

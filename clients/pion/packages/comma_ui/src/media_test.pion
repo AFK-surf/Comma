@@ -1,6 +1,7 @@
 // P-422 (inline video Cmd/Ctrl+Click full window) and P-423 (media progress hover indicator)
 // behavioral tests against Electron ChatPanelMedia.tsx / ChatPanelMediaPlayer.tsx.
 
+import "comma_i18n"
 import "comma_tokens"
 import "player"
 import "signals"
@@ -54,6 +55,36 @@ fn expected_hover_x(sr : (Double, Double, Double, Double), frac : Double) -> Dou
   let max_left = if track_w > 1.0 { track_w - 1.0 } else { 0.0 }
   let left = if raw < 0.0 { 0.0 } else if raw > max_left { max_left } else { raw }
   sr.0 + thumb_w / 2.0 + left
+}
+
+test "P-422 inline video: the full window shortcut uses the current language on hover" {
+  let previous = ui_locale.v
+  for sample in [
+    (0, comma_i18n::Locale::En, "Click", "Keyboard shortcut: ⌘ Click"),
+    (5, comma_i18n::Locale::En, "Click", "Keyboard shortcut: Ctrl Click"),
+    (0, comma_i18n::Locale::ZhCn, "点击", "快捷键：⌘ 点击"),
+    (5, comma_i18n::Locale::ZhCn, "点击", "快捷键：Ctrl 点击"),
+  ] {
+    let (platform, loc, click, expected) = sample
+    ui::set_platform(Some(platform))
+    let m = player::Media::new(key="p422-shortcut")
+    m.pin(media_status_at(0.0, 60000.0, width=1920.0, height=1080.0))
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let _ = p.box(fn(row : view::View) -> Unit {
+        let _ = row.width(view::Live::Is(Some(820.0)))
+        let _ = media_player_node(row, layer, m, label="clip.mp4", inline=true)
+      })
+    })
+    hover(t, rect_of(t, view::Role::Group, "clip.mp4"))
+    let expand = rect_of(t, view::Role::Button, "Full window")
+    ui_locale.v = fn() { loc }
+    hover(t, expand)
+    t.run_shown(200.0)
+    debug_assert(t.find(click) is Some(_) && t.query(view::Role::Group, label=expected) is Some(_), "localized click and shortcut label")
+    t.dispose()
+    ui_locale.v = previous
+  }
+  ui::set_platform(None)
 }
 
 test "P-422 inline video: plain click and wrong modifier stay inline; platform Cmd/Ctrl+Click opens full window" {

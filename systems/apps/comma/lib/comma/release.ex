@@ -2198,8 +2198,12 @@ defmodule Comma.Release do
         {catalog, catalog_or_opts}
       end
 
-    Module.concat([BillingStripe, Release])
-    |> apply(:sync_catalog, [catalog, opts])
+    summaries = sync_billing_provider_catalog(catalog, opts)
+
+    if is_list(catalog_or_opts) && opts[:dry_run] && opts[:verify_local_mapping],
+      do: warn_empty_personal_catalog(summaries)
+
+    summaries
   end
 
   @spec sync_billing_provider_catalog(map(), keyword()) :: [map()]
@@ -2233,11 +2237,19 @@ defmodule Comma.Release do
             Module.concat([BillingCore, PriceCatalog])
             |> apply(:project!, [started_repo])
 
-            Module.concat([BillingCommerce])
-            |> apply(:sync_local_pricing_catalog, [
-              catalog,
-              Keyword.put(attrs, :repo, started_repo)
-            ])
+            commerce = Module.concat([BillingCommerce])
+            teams_seats = Module.concat([BridgeForTeams, TeamWorkspaceSeats])
+            attrs = Keyword.put(attrs, :repo, started_repo)
+
+            with {:ok, _} = result <-
+                   apply(commerce, :sync_local_pricing_catalog, [catalog, attrs]) do
+              if catalog[:name] == "comma_pricing_v1" && Code.ensure_loaded?(teams_seats) do
+                teams_catalog = apply(teams_seats, :catalog, [])
+                {:ok, _} = apply(commerce, :sync_local_pricing_catalog, [teams_catalog, attrs])
+              end
+
+              result
+            end
           end
         ])
 
@@ -2774,5 +2786,26 @@ defmodule Comma.Release do
       sync_billing_portal(max_attempts: 3)
       sync_billing_portal(dry_run: true, verify: true, max_attempts: 3)
     end
+  end
+
+  defp warn_empty_personal_catalog(summaries) do
+    require Logger
+
+    keys = apply(Module.concat([Comma, Billing, PricingV1]), :purchasable_keys, [])
+    environment = SystemsRuntime.get_env(:comma_core, :environment, "local")
+
+    for %{provider_prices: prices} = summary <- summaries, summary[:provider_sync] != :skipped do
+      current = Enum.filter(prices, &(&1.provider_lookup_key in keys))
+
+      if Enum.all?(current, &(&1.metadata["comma_purchasable"] != true)) do
+        Logger.warning(
+          "Comma personal Stripe catalog has no purchasable prices " <>
+            "(environment=#{environment} synced=#{length(current)} purchasable=0). " <>
+            "Enable prices in Comma Admin Plans."
+        )
+      end
+    end
+
+    :ok
   end
 end

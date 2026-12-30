@@ -8,12 +8,26 @@ import { useComputeNode } from "../useComputeNode";
 const mock = {
   listener: undefined as ((state: ComputeNodeState) => void) | undefined,
   configure: vi.fn(),
+  refresh: vi.fn(),
+  clearCache: vi.fn(),
+  retry: vi.fn(),
   get: vi.fn(),
 };
+
 beforeEach(() => {
+  mock.configure.mockReset();
+  mock.refresh.mockReset();
+  mock.clearCache.mockReset();
+  mock.retry.mockReset();
+  mock.get.mockReset();
   const bridge = installNativeBridgeMock({
     platform: "electron",
-    computeNode: { configure: mock.configure },
+    computeNode: {
+      configure: mock.configure,
+      refresh: mock.refresh,
+      clearCache: mock.clearCache,
+      retry: mock.retry,
+    },
   });
   bridge.computeNode.state.get = mock.get;
   bridge.computeNode.state.subscribe = (listener) => {
@@ -24,97 +38,113 @@ beforeEach(() => {
   };
 });
 
-const state = (confirmationId: string, revision: number, bindingWorkspaceId?: string) =>
-  ({
-    confirmationId,
-    revision,
-    bindingWorkspaceId,
-    desiredEnabled: !!bindingWorkspaceId,
-  }) as ComputeNodeState;
-it("accepts a new account's lower revision and rejects late old command results and errors", async () => {
-  const { result } = renderHook(() => useComputeNode());
-  act(() => mock.listener?.(state("A:1", 90, "private-A")));
-  let resolve!: (state: ComputeNodeState) => void;
-  mock.configure.mockImplementationOnce(
-    () =>
-      new Promise<ComputeNodeState>((done) => {
-        resolve = done;
-      })
-  );
-  let pending!: Promise<ComputeNodeState | undefined>;
-  act(() => {
-    pending = result.current.configure({
+const sandboxState = (overrides: Partial<ComputeNodeState> = {}): ComputeNodeState => ({
+  status: "disabled",
+  desiredEnabled: false,
+  eligible: true,
+  revision: 1,
+  ...overrides,
+});
+
+it("loads initial state and ignores older revisions", async () => {
+  mock.get.mockResolvedValueOnce(
+    sandboxState({
+      status: "ready",
       desiredEnabled: true,
-      workspaceId: "private-A",
-    });
-  });
-  act(() => mock.listener?.(state("B:2", 1)));
-  expect(result.current.state?.bindingWorkspaceId).toBeUndefined();
-  await act(async () => {
-    resolve(state("A:1", 100, "private-A"));
-    expect(await pending).toBeUndefined();
-  });
-  expect(result.current.state?.confirmationId).toBe("B:2");
-  let reject!: (error: Error) => void;
-  mock.configure.mockImplementationOnce(
-    () =>
-      new Promise((_done, fail) => {
-        reject = fail;
-      })
+      usedBytes: 1_400_000_000,
+      revision: 5,
+    })
   );
-  act(() => {
-    pending = result.current.configure({ desiredEnabled: true, workspaceId: "B" });
-  });
-  act(() => mock.listener?.(state("A:3", 2)));
-  await act(async () => {
-    reject(new Error("private B failure"));
-    await pending;
-  });
-  expect(result.current.error).toBeUndefined();
-  expect(mock.get).not.toHaveBeenCalled();
-  expect(result.current.state?.confirmationId).toBe("A:3");
+  const { result } = renderHook(() => useComputeNode());
+  await act(async () => {});
+  expect(result.current.available).toBe(true);
+  expect(result.current.state?.status).toBe("ready");
+  expect(result.current.state?.usedBytes).toBe(1_400_000_000);
+
+  // Older revision is ignored
+  act(() =>
+    mock.listener?.(
+      sandboxState({ status: "disabled", desiredEnabled: false, revision: 4 })
+    )
+  );
+  expect(result.current.state?.status).toBe("ready");
+
+  // Newer revision is applied
+  act(() =>
+    mock.listener?.(
+      sandboxState({ status: "migrating", desiredEnabled: true, revision: 6 })
+    )
+  );
+  expect(result.current.state?.status).toBe("migrating");
 });
 
-it("shows a safe cloud failure and retains the existing connection request", async () => {
-  mock.configure.mockReset();
-  mock.get.mockResolvedValue(state("A:1", 1, "workspace"));
-  const { result } = renderHook(() => useComputeNode());
-  act(() => mock.listener?.(state("A:1", 1, "workspace")));
-  mock.configure.mockRejectedValueOnce(
-    Object.assign(new Error("private transport token"), {
-      bridgeError: { code: "COMPUTE_CLOUD_UNAVAILABLE" },
+it("dispatches configure, clearCache, and retry through the native bridge", async () => {
+  mock.get.mockResolvedValueOnce(sandboxState({ status: "disabled", revision: 1 }));
+  mock.configure.mockResolvedValueOnce(
+    sandboxState({
+      status: "preparing",
+      desiredEnabled: true,
+      downloadPercent: 40,
+      revision: 2,
     })
   );
+  mock.clearCache.mockResolvedValueOnce(
+    sandboxState({
+      status: "ready",
+      desiredEnabled: true,
+      usedBytes: 0,
+      revision: 3,
+    })
+  );
+  mock.retry.mockResolvedValueOnce(
+    sandboxState({
+      status: "preparing",
+      desiredEnabled: true,
+      downloadPercent: 0,
+      revision: 4,
+    })
+  );
+
+  const { result } = renderHook(() => useComputeNode());
+  await act(async () => {});
+
   await act(async () => {
-    await result.current.configure({ desiredEnabled: true, workspaceId: "workspace" });
+    await result.current.configure({ desiredEnabled: true });
   });
-  expect(result.current.error).toMatch(/workspace service|工作区服务/);
-  expect(result.current.error).not.toContain("private transport token");
-  expect(result.current.state?.bindingWorkspaceId).toBe("workspace");
+  expect(mock.configure).toHaveBeenCalledWith({ desiredEnabled: true });
+  expect(result.current.state?.status).toBe("preparing");
+  expect(result.current.state?.downloadPercent).toBe(40);
+
+  await act(async () => {
+    await result.current.clearCache();
+  });
+  expect(mock.clearCache).toHaveBeenCalledTimes(1);
+  expect(result.current.state?.usedBytes).toBe(0);
+
+  await act(async () => {
+    await result.current.retry();
+  });
+  expect(mock.retry).toHaveBeenCalledTimes(1);
+  expect(result.current.state?.revision).toBe(4);
 });
 
-it("shows a bounded localized sentence for a generic native failure and a refused close", async () => {
-  mock.configure.mockReset();
-  mock.get.mockResolvedValue(state("A:1", 1, "workspace"));
+it("surfaces a localized error when a bridge action fails", async () => {
+  mock.get.mockResolvedValueOnce(sandboxState({ status: "disabled", revision: 1 }));
+  mock.configure.mockRejectedValueOnce(new Error("carrier failed"));
   const { result } = renderHook(() => useComputeNode());
-  act(() => mock.listener?.(state("A:1", 1, "workspace")));
-  mock.configure.mockRejectedValueOnce(
-    Object.assign(new Error("Native command failed."), {
-      bridgeError: { code: "INTERNAL_ERROR", message: "Native command failed." },
-    })
-  );
+  await act(async () => {});
+
   await act(async () => {
-    await result.current.configure({ desiredEnabled: true, workspaceId: "workspace" });
+    await result.current.configure({ desiredEnabled: true });
   });
-  expect(result.current.error).toMatch(/did not finish|没有完成/);
-  expect(result.current.error).not.toContain("Native command failed");
-  mock.configure.mockRejectedValueOnce(
-    Object.assign(new Error("private refusal"), {
-      bridgeError: { code: "COMPUTE_REQUEST_HANDED_OFF" },
-    })
-  );
-  await act(async () => {
-    await result.current.configure({ desiredEnabled: true, workspaceId: "workspace" });
-  });
-  expect(result.current.error).toMatch(/cannot be closed|不能关闭/);
+  expect(result.current.error).toBeTruthy();
+  expect(result.current.error).not.toContain("carrier failed");
+});
+
+it("reports unavailable in the web runtime", async () => {
+  installNativeBridgeMock({ platform: "web" });
+  const { result } = renderHook(() => useComputeNode());
+  await act(async () => {});
+  expect(result.current.available).toBe(false);
+  expect(result.current.loading).toBe(false);
 });

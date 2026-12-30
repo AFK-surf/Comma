@@ -23,8 +23,8 @@ fn meeting_resume_dialog(f : Frame) -> Unit {
   })
   let shown = comma_ui::latched(fn() { m.more.meeting_resume_ask.get() is Some(_) }, fn() { m.more.meeting_resume_ask.get() })
   let name = fn() { match shown() { Some((_, app)) => app; None => "" } }
-  comma_ui::dialog_node(f.layer, open, fn() { "Resume meeting" }, description=fn() { "Continue the previous " + name() + " meeting?" }, description_more=fn() { "Comma restarted. Resume its existing Task, or create a Task for a new meeting." }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { "New meeting" }, fn() { answer(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray)
-    let _ = comma_ui::dialog_action_node(a, fn() { "Resume this meeting" }, fn() { answer(true) }, hierarchy=comma_ui::Hierarchy::Primary)
+  comma_ui::dialog_node(f.layer, open, fn() { msg("meeting_recovery_title") }, description=fn() { msg("meeting_recovery_question", args=[("name", name())]) }, description_more=fn() { msg("meeting_recovery_detail") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("meeting_recovery_new") }, fn() { answer(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("meeting_recovery_resume") }, fn() { answer(true) }, hierarchy=comma_ui::Hierarchy::Primary)
   }, dismissable=false, escape_by=fn() { Some(fn() { answer(false) }) })
 }

@@ -42,7 +42,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   - "how or why does it work", "what is it made of": a diagram (svg or chart), with controls where a variable matters;
   - converters, calculators, simulators, checklists: working controls.
   Do not offer a card or ask first.
-  Text only: small talk, a single fact or yes/no, opening, progress and proactive messages, open questions, code, prose to copy (drafts, translations), missing data, and users who ask for text.
+  Text only: small talk, a single fact or yes/no, brief opening, progress, or routine proactive notices, open questions, code, prose to copy (drafts, translations), missing data, and users who ask for text.
   """
 
   # The first paragraph is the summary every Worker prompt shows, so it names
@@ -179,7 +179,7 @@ defmodule SalixAgent.Tools.DynamicUI do
           "data" => %{
             "type" => "object",
             "description" =>
-              "Optional JSON data object (<= 64 KiB) bound to `useData(...)` when authoring restricted JSX `code`. Enables zero-LLM data-only refreshes via `home.widget.refresh`."
+              "Optional JSON data object (<= 64 KiB) bound to `useData(...)` when authoring restricted JSX `code`. Enables bound Loops to do zero-LLM data-only refreshes via Loop capability `home.widget.refresh`."
           }
         })
       else
@@ -201,17 +201,17 @@ defmodule SalixAgent.Tools.DynamicUI do
       "type" => "object",
       "additionalProperties" => false,
       "description" =>
-        "Optional Home Widget pin configuration. Atomically registers the view and pins/fills the Home Widget in this same call (skipping a second home.widget.pin round-trip).",
+        "Optional Home Widget pin configuration. Atomically registers the view and pins, fills, or replaces the Home Widget in this same call (skipping a second home.widget.pin round-trip).",
       "properties" => %{
         "widget_id" => %{
           "type" => "string",
           "description" =>
-            "Existing working placeholder HomeWidget ID to fill in place (preserves locked space_id, size, col, and sort_order)."
+            "Existing working placeholder or pinned non-builtin HomeWidget ID to fill or replace in place (preserves locked space_id, size, col, and sort_order)."
         },
         "target_widget_id" => %{
           "type" => "string",
           "description" =>
-            "Alias for widget_id: existing working placeholder HomeWidget ID to fill in place."
+            "Alias for widget_id: existing working placeholder or pinned non-builtin HomeWidget ID to fill or replace in place."
         },
         "space_id" => %{
           "type" => "string",
@@ -229,8 +229,9 @@ defmodule SalixAgent.Tools.DynamicUI do
         "icon" => %{"type" => "string", "description" => "Optional Comma icon key."},
         "size" => %{
           "type" => "string",
-          "enum" => ["regular", "large"],
-          "description" => "Initial card size: \"regular\" or \"large\". Default \"regular\"."
+          "enum" => ["small", "medium", "large"],
+          "description" =>
+            "Initial card size: \"small\" (1x1), \"medium\" (2x1), or \"large\" (2x2). Default \"small\"."
         },
         "loop_id" => %{
           "type" => "string",
@@ -239,6 +240,16 @@ defmodule SalixAgent.Tools.DynamicUI do
         "schedule_id" => %{
           "type" => "string",
           "description" => "Optional Schedule ID for automatic in-place refresh."
+        },
+        "owns_source" => %{
+          "type" => "boolean",
+          "description" =>
+            "Assert true when the bound Loop/Schedule was created with target_widget_id exclusively for this widget."
+        },
+        "base_view_rev" => %{
+          "type" => "integer",
+          "description" =>
+            "Expected view_rev when replacing an existing widget in place (prevents overwriting concurrent edits)."
         }
       }
     }
@@ -312,11 +323,11 @@ defmodule SalixAgent.Tools.DynamicUI do
     [{id, label, body: [node]}] (1..8)} where `bind` and `active` hold an item's id, collapse {title, subtitle?, open?,
     bind?, body: [node]}.
   - button {label, variant? primary|secondary|ghost, action: single object
-    {set|toggle|inc {by, min, max}|request|openUrl|expand}}: one primary button at most.
+    {set|toggle|inc {by, min, max}|request|openUrl|expand|refresh}}: one primary button at most.
     link {label, href, detail?}. A list item takes the same action.
     `request` drafts its text into the chat for the person to send; `{key}` puts one value in it and `{$state}` every
     state key as a `key: value` line, so an answered form reaches you in full. `expand: true` opens a Home widget as a
-    full workspace; it shows only in regular and large.
+    full workspace; it shows only in regular and large. `refresh: true` triggers a silent in-place refresh on a Home widget.
 
   ### Draw it
 
@@ -383,7 +394,7 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   Author restricted JSX (`useData`, `useState`, `useClock`) with native L1 components (`Surface`, `Stack`, `Row`, `Grid`, `Inset`, `Metric`, `List`, `Item`, `Chart`, `Gauge`, `Progress`, `Table`, `Tabs`, `Match`, `Media`, `LinkCard`, `Diff`, `Svg`, controls).
   Follow Apple HIG widget craft: one glanceable focus, quiet metadata, restrained semantic `tone` (`neutral`/`brand`/`info`/`success`/`warning`/`error`) only when color conveys meaning.
-  Reuse `<Surface>`/`<List>`/`<Item>` with `people` (`string` or `{name, src?}`), `status`, and `icon` (omit repeated row icons); adapt Home tiles via `<Match>`/`$size` and refresh data in place with `home.widget.refresh(data: {...})`.
+  Reuse `<Surface>`/`<List>`/`<Item>` with `people` (`string` or `{name, src?}`), `status`, and `icon` (omit repeated row icons); adapt Home tiles via `<Match>`/`$size` (bound Loops can refresh `data` in place via Loop capability `home.widget.refresh`).
   Trust single-row `<Tabs>` elastic layout and automatic overflow pagination—never hand-paginate or hardcode app-specific styling.
   """
 
@@ -397,11 +408,11 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   defp view_description("router", true),
     do:
-      "Native declarative view tree. Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation over state keys, actions (set, toggle, inc, request, openUrl, expand), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size."
+      "Native declarative view tree. Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation over state keys, actions (set, toggle, inc, request, openUrl, expand, refresh), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size."
 
   defp view_description(_role, true),
     do:
-      "The default for every new widget: a native declarative view tree (mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), actions (set, toggle, inc, request, openUrl, expand), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size. Help lists each node's fields and the widget sizes."
+      "The default for every new widget: a native declarative view tree (mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), actions (set, toggle, inc, request, openUrl, expand, refresh), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size. Help lists each node's fields and the widget sizes."
 
   defp data_description(_home?),
     do:
@@ -410,7 +421,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   def router_manual(home? \\ false, intelligent_ui? \\ IntelligentUI.enabled?()) do
     pin_note =
       if home? do
-        "\nPass `pin: {widget_id?, space_id?, space_name?, title?, icon?, size?, loop_id?, schedule_id?}` to create or fill a Home Widget in this single call (returns `widget_id`, `space_id`, `pinned: true` alongside `ui_ref` and `content`)."
+        "\nPass `pin: {widget_id?, space_id?, space_name?, title?, icon?, size?, loop_id?, schedule_id?, owns_source?, base_view_rev?}` to create, fill, or replace a Home Widget in this single call (returns `widget_id`, `space_id`, `pinned: true` alongside `ui_ref` and `content`)."
       else
         ""
       end
@@ -1295,7 +1306,7 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   defp https_resource?(_), do: false
 
-  @pin_allowed_keys ~w(widget_id target_widget_id space_id space_name title icon size loop_id schedule_id owns_source)
+  @pin_allowed_keys ~w(widget_id target_widget_id space_id space_name title icon size loop_id schedule_id owns_source base_view_rev expected_revision)
 
   defp persist(payload, ctx, home?, pin_spec) do
     origin =
@@ -1365,7 +1376,8 @@ defmodule SalixAgent.Tools.DynamicUI do
 
     cond do
       not (SalixAgent.GuestPolicy.allowed_tool?(ctx, "home.widget.pin") and
-               SalixAgent.HomeSpaces.allowed_tool?(ctx, "home.widget.pin")) ->
+             SalixAgent.HomeSpaces.allowed_tool?(ctx, "home.widget.pin") and
+               SalixAgent.CollaborationPolicy.allowed_tool?(ctx, "home.widget.pin")) ->
         with :ok <- maybe_register_home_ui_view(ctx, ui_ref, payload, true),
              do: {:ok, {:pin_error, "forbidden"}}
 
@@ -1383,35 +1395,108 @@ defmodule SalixAgent.Tools.DynamicUI do
         resolved_widget_id =
           SalixAgent.Tools.HomeWidgets.resolve_pin_target_widget_id(group_id, pin_spec, ctx)
 
-        pin_attrs =
-          pin_spec
-          |> Map.take(@pin_allowed_keys)
-          |> Map.delete("target_widget_id")
-          |> then(fn map ->
-            if is_binary(resolved_widget_id),
-              do: Map.put(map, "widget_id", resolved_widget_id),
-              else: map
-          end)
-          |> Map.merge(%{
-            "source_conversation_id" => origin["conversation_id"],
-            "source_message_id" => SalixStore.ActingPerson.source_message_id(ctx)
-          })
+        auth_result =
+          with :ok <- SalixAgent.Tools.HomeWidgets.authorize_worker_source_refs(pin_spec, ctx) do
+            if is_binary(resolved_widget_id) do
+              SalixAgent.Tools.HomeWidgets.authorize_widget_write_with_mode(
+                group_id,
+                resolved_widget_id,
+                ctx,
+                allow_sealed_content_only?:
+                  SalixAgent.Tools.HomeWidgets.content_only_widget_mutation?(pin_spec)
+              )
+            else
+              {:ok, nil, :full}
+            end
+          end
 
-        case SalixStore.HomeWidgets.register_and_pin_view(
-               group_id,
-               ui_ref,
-               payload,
-               pin_attrs,
-               prevalidated: true
-             ) do
-          {:ok, widget, created_space} ->
-            {:ok, {:pinned, widget, created_space}}
-
+        case auth_result do
           {:error, reason} ->
-            # Single transaction rolled back: still register ui_ref so the caller
-            # keeps a valid ui_ref + content and never loses the generated card.
             _ = maybe_register_home_ui_view(ctx, ui_ref, payload, true)
             {:ok, {:pin_error, format_pin_error(reason)}}
+
+          {:ok, authorized_widget, :content_only} ->
+            raw_patch =
+              SalixAgent.Tools.HomeWidgets.build_content_only_update_patch(
+                pin_spec,
+                authorized_widget,
+                workspace_id: group_id,
+                ui_ref: ui_ref,
+                ui_payload: payload,
+                require_known_ui_ref: true
+              )
+
+            with {:ok, patch} <-
+                   SalixAgent.Tools.HomeWidgets.fence_authorized_revision(
+                     raw_patch,
+                     authorized_widget
+                   ),
+                 :ok <- maybe_register_home_ui_view(ctx, ui_ref, payload, true),
+                 {:ok, widget} <-
+                   SalixStore.HomeWidgets.update(group_id, resolved_widget_id, patch) do
+              {:ok, {:pinned, widget, nil}}
+            else
+              {:error, {:conflict, latest}} when is_map(latest) ->
+                _ = maybe_register_home_ui_view(ctx, ui_ref, payload, true)
+                {:ok, {:pin_conflict, latest}}
+
+              {:error, reason} ->
+                _ = maybe_register_home_ui_view(ctx, ui_ref, payload, true)
+                {:ok, {:pin_error, format_pin_error(reason)}}
+            end
+
+          {:ok, authorized_widget, :full} ->
+            raw_pin_attrs =
+              pin_spec
+              |> Map.take(@pin_allowed_keys)
+              |> Map.delete("target_widget_id")
+              |> then(fn map ->
+                if is_binary(resolved_widget_id),
+                  do: Map.put(map, "widget_id", resolved_widget_id),
+                  else: map
+              end)
+              |> Map.merge(%{
+                "source_conversation_id" => origin["conversation_id"],
+                "source_message_id" => SalixStore.ActingPerson.source_message_id(ctx)
+              })
+
+            fenced_result =
+              if is_binary(resolved_widget_id) do
+                SalixAgent.Tools.HomeWidgets.fence_authorized_revision(
+                  raw_pin_attrs,
+                  authorized_widget
+                )
+              else
+                {:ok, raw_pin_attrs}
+              end
+
+            case fenced_result do
+              {:error, {:conflict, latest}} when is_map(latest) ->
+                _ = maybe_register_home_ui_view(ctx, ui_ref, payload, true)
+                {:ok, {:pin_conflict, latest}}
+
+              {:ok, pin_attrs} ->
+                case SalixStore.HomeWidgets.register_and_pin_view(
+                       group_id,
+                       ui_ref,
+                       payload,
+                       pin_attrs,
+                       prevalidated: true
+                     ) do
+                  {:ok, widget, created_space} ->
+                    {:ok, {:pinned, widget, created_space}}
+
+                  {:error, {:conflict, latest}} when is_map(latest) ->
+                    _ = maybe_register_home_ui_view(ctx, ui_ref, payload, true)
+                    {:ok, {:pin_conflict, latest}}
+
+                  {:error, reason} ->
+                    # Single transaction rolled back: still register ui_ref so the caller
+                    # keeps a valid ui_ref + content and never loses the generated card.
+                    _ = maybe_register_home_ui_view(ctx, ui_ref, payload, true)
+                    {:ok, {:pin_error, format_pin_error(reason)}}
+                end
+            end
         end
     end
   end
@@ -1431,13 +1516,22 @@ defmodule SalixAgent.Tools.DynamicUI do
     end)
   end
 
+  defp merge_pin_outcome(response, {:pin_conflict, latest}) do
+    Map.merge(response, %{
+      "pinned" => false,
+      "pin_error" => "conflict",
+      "latest" => Map.delete(latest, "ui_payload")
+    })
+  end
+
   defp merge_pin_outcome(response, {:pin_error, reason}) do
     Map.merge(response, %{"pinned" => false, "pin_error" => reason})
   end
 
   defp format_pin_error({:invalid_field, field, message}), do: "#{field}: #{message}"
   defp format_pin_error(reason) when is_binary(reason), do: reason
-  defp format_pin_error(reason), do: to_string(reason)
+  defp format_pin_error(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_pin_error(reason), do: inspect(reason)
 
   defp maybe_register_home_ui_view(_ctx, _ui_ref, _payload, false), do: :ok
 
@@ -1468,40 +1562,40 @@ defmodule SalixAgent.Tools.DynamicUI do
   defp maybe_refresh_bound_home_widgets(ctx, origin, ui_ref, payload, title) do
     group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
 
-    explicit_loop_id =
-      present_source_id(origin["loop_id"] || Map.get(ctx, :loop_id) || Map.get(ctx, "loop_id")) ||
-        unique_trusted_origin_source_id(ctx, "loop_id")
-
-    schedule_id =
-      present_source_id(
-        origin["schedule_id"] || Map.get(ctx, :schedule_id) || Map.get(ctx, "schedule_id")
-      ) ||
-        unique_trusted_origin_source_id(ctx, "schedule_id")
+    loop_entries = extract_explicit_loop_provenance(origin, ctx)
+    schedule_state = extract_explicit_schedule_provenance(origin, ctx)
 
     if is_binary(group_id) and group_id != "" do
-      loop_ids =
-        cond do
-          is_binary(explicit_loop_id) and explicit_loop_id != "" ->
-            [explicit_loop_id]
-
-          true ->
-            resolve_active_task_loop_ids(group_id, ctx, origin)
-        end
+      has_loop? = loop_entries != []
 
       cond do
-        loop_ids != [] ->
-          Enum.each(loop_ids, fn loop_id ->
-            _ =
-              SalixStore.HomeWidgets.refresh_by_source(
-                group_id,
-                %{loop_id: loop_id, schedule_id: schedule_id},
-                ui_ref,
-                payload,
-                title
-              )
-          end)
+        has_loop? and schedule_state != :none ->
+          :ok
 
-        is_binary(schedule_id) and schedule_id != "" ->
+        schedule_state == :conflict ->
+          :ok
+
+        has_loop? ->
+          case resolve_explicit_loop_refresh(loop_entries) do
+            {:ok, loop_id, inc, expected_sources} ->
+              _ =
+                SalixStore.HomeWidgets.refresh_by_source(
+                  group_id,
+                  %{loop_id: loop_id, schedule_id: nil},
+                  ui_ref,
+                  payload,
+                  title,
+                  expected_loop_incarnation: inc,
+                  expected_loop_sources: expected_sources
+                )
+
+            :skip ->
+              :ok
+          end
+
+        match?({:ok, _}, schedule_state) ->
+          {:ok, schedule_id} = schedule_state
+
           _ =
             SalixStore.HomeWidgets.refresh_by_source(
               group_id,
@@ -1512,7 +1606,17 @@ defmodule SalixAgent.Tools.DynamicUI do
             )
 
         true ->
-          :ok
+          Enum.each(resolve_active_task_loop_ids(group_id, ctx), fn loop_id ->
+            _ =
+              SalixStore.HomeWidgets.refresh_by_source(
+                group_id,
+                %{loop_id: loop_id, schedule_id: nil},
+                ui_ref,
+                payload,
+                title,
+                []
+              )
+          end)
       end
     end
 
@@ -1521,62 +1625,147 @@ defmodule SalixAgent.Tools.DynamicUI do
     _ -> :ok
   end
 
-  defp resolve_active_task_loop_ids(group_id, ctx, origin) do
-    case resolve_trusted_task_conversation_id(ctx, origin) do
-      task_conv_id when is_binary(task_conv_id) ->
-        case SalixStore.Loops.list_active_ids_by_task_conversation(group_id, task_conv_id) do
-          {:ok, ids} when is_list(ids) -> ids
-          _ -> []
-        end
+  defp extract_explicit_loop_provenance(origin, ctx) do
+    origin_loop? =
+      is_map(origin) and
+        (origin["provider"] == "loop" or not is_nil(present_source_id(origin["loop_id"])))
 
-      nil ->
+    origin_entry =
+      if origin_loop? do
+        [
+          {
+            present_source_id(origin["loop_id"]),
+            extract_int(origin["incarnation"] || origin["loop_incarnation"]),
+            present_source_id(origin["source_message_id"]) ||
+              present_source_id(SalixStore.ActingPerson.source_message_id(ctx))
+          }
+        ]
+      else
         []
-    end
+      end
+
+    ctx_loop_id = present_source_id(Map.get(ctx, :loop_id) || Map.get(ctx, "loop_id"))
+
+    ctx_entry =
+      if is_binary(ctx_loop_id) do
+        ctx_loop_source =
+          if is_nil(origin) or origin_loop? do
+            present_source_id(SalixStore.ActingPerson.source_message_id(ctx))
+          else
+            nil
+          end
+
+        [
+          {
+            ctx_loop_id,
+            extract_int(
+              Map.get(ctx, :loop_incarnation) || Map.get(ctx, "loop_incarnation") ||
+                Map.get(ctx, :incarnation) || Map.get(ctx, "incarnation")
+            ),
+            ctx_loop_source
+          }
+        ]
+      else
+        []
+      end
+
+    raw_trusted = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+
+    trusted_origins =
+      if is_map(raw_trusted), do: Map.values(raw_trusted), else: List.wrap(raw_trusted)
+
+    trusted_entries =
+      trusted_origins
+      |> Enum.filter(fn o ->
+        is_map(o) and (o["provider"] == "loop" or not is_nil(present_source_id(o["loop_id"])))
+      end)
+      |> Enum.map(fn o ->
+        {
+          present_source_id(o["loop_id"]),
+          extract_int(o["incarnation"] || o["loop_incarnation"]),
+          present_source_id(o["source_message_id"])
+        }
+      end)
+
+    origin_entry ++ ctx_entry ++ trusted_entries
   end
 
-  defp resolve_trusted_task_conversation_id(ctx, origin) do
-    cond do
-      is_map(origin) and origin["conversation_kind"] == "agent_task" and
-          is_binary(present_source_id(origin["conversation_id"])) ->
-        present_source_id(origin["conversation_id"])
+  defp resolve_explicit_loop_refresh(entries) when is_list(entries) and entries != [] do
+    all_loop_ids_present? = Enum.all?(entries, fn {lid, _inc, _src} -> is_binary(lid) end)
+    unique_loop_ids = entries |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+    all_incs_int? = Enum.all?(entries, fn {_lid, inc, _src} -> is_integer(inc) end)
+    unique_incs = entries |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
 
-      true ->
-        raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
-        origins = if is_map(raw), do: Map.values(raw), else: List.wrap(raw)
-
-        ids =
-          origins
-          |> Enum.filter(fn o -> is_map(o) and o["conversation_kind"] == "agent_task" end)
-          |> Enum.map(fn o -> present_source_id(o["conversation_id"]) end)
+    case {all_loop_ids_present?, unique_loop_ids, all_incs_int?, unique_incs} do
+      {true, [loop_id], true, [inc]} ->
+        sources =
+          entries
+          |> Enum.map(&elem(&1, 2))
           |> Enum.reject(&is_nil/1)
           |> Enum.uniq()
 
-        case ids do
-          [single] -> single
-          _ -> nil
-        end
+        {:ok, loop_id, inc, sources}
+
+      _ ->
+        :skip
     end
   end
 
-  defp unique_trusted_origin_source_id(ctx, key) when is_map(ctx) and is_binary(key) do
-    atom_key = String.to_existing_atom(key)
-    raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
-    origins = if is_map(raw), do: Map.values(raw), else: List.wrap(raw)
+  defp resolve_explicit_loop_refresh(_entries), do: :skip
+
+  defp extract_int(val) when is_integer(val), do: val
+  defp extract_int(_), do: nil
+
+  defp resolve_active_task_loop_ids(group_id, ctx) when is_map(ctx) do
+    task_conv_id =
+      case ctx do
+        %{agent_id: _} ->
+          case SalixAgent.Loops.round_task(ctx) do
+            {:ok, id} when is_binary(id) and id != "" -> id
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
+
+    if is_binary(task_conv_id) do
+      case SalixStore.Loops.list_active_ids_by_task_conversation(group_id, task_conv_id) do
+        {:ok, ids} when is_list(ids) -> ids
+        _ -> []
+      end
+    else
+      []
+    end
+  end
+
+  defp extract_explicit_schedule_provenance(origin, ctx) do
+    origin_id = if is_map(origin), do: present_source_id(origin["schedule_id"]), else: nil
+
+    ctx_id =
+      present_source_id(Map.get(ctx, :schedule_id) || Map.get(ctx, "schedule_id"))
+
+    raw_trusted = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+
+    trusted_origins =
+      if is_map(raw_trusted), do: Map.values(raw_trusted), else: List.wrap(raw_trusted)
+
+    trusted_ids =
+      trusted_origins
+      |> Enum.filter(&is_map/1)
+      |> Enum.map(fn o -> present_source_id(o["schedule_id"] || o[:schedule_id]) end)
 
     ids =
-      origins
-      |> Enum.filter(&is_map/1)
-      |> Enum.map(fn o -> present_source_id(Map.get(o, key) || Map.get(o, atom_key)) end)
+      ([origin_id, ctx_id] ++ trusted_ids)
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
     case ids do
-      [single] -> single
-      _ -> nil
+      [] -> :none
+      [single] -> {:ok, single}
+      [_ | _] -> :conflict
     end
   end
-
-  defp unique_trusted_origin_source_id(_ctx, _key), do: nil
 
   defp present_source_id(val) when is_binary(val) do
     trimmed = String.trim(val)

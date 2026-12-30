@@ -1,0 +1,1244 @@
+// Pure-Pion URL/query parsers and JSON view formatters for device-mesh read routes (KR3 Batch 1a).
+// Split from `station_mesh_reads.pion` to keep every module under 800 lines.
+
+import "base_codec"
+import "fs"
+import "json"
+import "station_mesh"
+import "station_store"
+
+let MESH_JS_MAX_SAFE_INT : Int64 = 9007199254740991L
+let MESH_JS_MIN_SAFE_INT : Int64 = -9007199254740991L
+let MESH_INTERNAL_CONNECT : String = "ember"
+let MESH_LAST_CHARS : Int = 200
+
+fn mesh_base_json_reply(status : Int, body : base_codec::Json) -> station_mesh::TransportReply {
+  station_mesh::TransportReply::Buffered(
+    status,
+    mesh_http_json_headers(),
+    base_codec::json_stringify(body).to_bytes().to_imm(),
+  )
+}
+
+fn mesh_opt_str_json(v : Option[String]) -> base_codec::Json {
+  match v {
+    Some(s) => base_codec::json_str(s)
+    None => base_codec::json_null()
+  }
+}
+
+fn mesh_opt_i64_json(v : Option[Int64]) -> base_codec::Json {
+  match v {
+    Some(n) => base_codec::json_int64(n)
+    None => base_codec::json_null()
+  }
+}
+
+fn mesh_hex_nibble(b : Int) -> Int {
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 65 && b <= 70 {
+    b - 55
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+}
+
+fn mesh_utf8_write_fffd(sb : StringBuilder) -> Unit {
+  sb.write_byte((0xEF).to_byte())
+  sb.write_byte((0xBF).to_byte())
+  sb.write_byte((0xBD).to_byte())
+}
+
+fn mesh_is_utf8_cont(b : Int) -> Bool {
+  (b & 0xC0) == 0x80
+}
+
+/// Pure-Pion WHATWG lossy UTF-8 decoder (maximal subpart of ill-formed subsequence -> U+FFFD),
+/// avoiding any cross-package `host_shim` dependency in `host_connects/pion.toml`.
+fn mesh_decode_utf8_lossy_bytes(b : Bytes) -> String {
+  let end = b.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < end {
+    let b0 = b[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      sb.write_byte(b0.to_byte())
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if mesh_is_utf8_cont(b1) {
+          sb.write_byte(b0.to_byte())
+          sb.write_byte(b1.to_byte())
+          i = i + 2
+          continue
+        }
+      }
+      mesh_utf8_write_fffd(sb)
+      i = i + 1
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      let lo1 = if b0 == 0xE0 { 0xA0 } else { 0x80 }
+      let hi1 = if b0 == 0xED { 0x9F } else { 0xBF }
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if b1 >= lo1 && b1 <= hi1 {
+          if i + 2 < end {
+            let b2 = b[i + 2].to_int() & 0xFF
+            if mesh_is_utf8_cont(b2) {
+              sb.write_byte(b0.to_byte())
+              sb.write_byte(b1.to_byte())
+              sb.write_byte(b2.to_byte())
+              i = i + 3
+              continue
+            }
+          }
+          mesh_utf8_write_fffd(sb)
+          i = i + 2
+          continue
+        }
+      }
+      mesh_utf8_write_fffd(sb)
+      i = i + 1
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      let lo1 = if b0 == 0xF0 { 0x90 } else { 0x80 }
+      let hi1 = if b0 == 0xF4 { 0x8F } else { 0xBF }
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if b1 >= lo1 && b1 <= hi1 {
+          if i + 2 < end {
+            let b2 = b[i + 2].to_int() & 0xFF
+            if mesh_is_utf8_cont(b2) {
+              if i + 3 < end {
+                let b3 = b[i + 3].to_int() & 0xFF
+                if mesh_is_utf8_cont(b3) {
+                  sb.write_byte(b0.to_byte())
+                  sb.write_byte(b1.to_byte())
+                  sb.write_byte(b2.to_byte())
+                  sb.write_byte(b3.to_byte())
+                  i = i + 4
+                  continue
+                }
+              }
+              mesh_utf8_write_fffd(sb)
+              i = i + 3
+              continue
+            }
+          }
+          mesh_utf8_write_fffd(sb)
+          i = i + 2
+          continue
+        }
+      }
+      mesh_utf8_write_fffd(sb)
+      i = i + 1
+    } else {
+      mesh_utf8_write_fffd(sb)
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+/// Percent-decode a URL component matching `systems/station/src/api/request.ts:percentDecode`.
+/// Path segments pass `plus_as_space = false` (preserving literal `+`); query pairs pass `true`.
+/// Decodes invalid UTF-8 lossily and strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`),
+/// matching WHATWG `new TextDecoder("utf-8")`.
+fn mesh_percent_decode(s : String, plus_as_space : Bool) -> String {
+  let b = s.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c == 37 && i + 2 < b.length() {
+      let hi = mesh_hex_nibble(b[i + 1].to_int() & 0xFF)
+      let lo = mesh_hex_nibble(b[i + 2].to_int() & 0xFF)
+      if hi >= 0 && lo >= 0 {
+        out.push(((hi << 4) | lo).to_byte())
+        i = i + 3
+        continue
+      }
+    }
+    if plus_as_space && c == 43 {
+      out.push((32).to_byte())
+    } else {
+      out.push(b[i])
+    }
+    i = i + 1
+  }
+  let start = if out.length() >= 3 &&
+  (out[0].to_int() & 0xFF) == 0xEF &&
+  (out[1].to_int() & 0xFF) == 0xBB &&
+  (out[2].to_int() & 0xFF) == 0xBF {
+    3
+  } else {
+    0
+  }
+  let raw = Bytes::new(out.length() - start)
+  for j in start..<out.length() {
+    raw[j - start] = out[j]
+  }
+  mesh_decode_utf8_lossy_bytes(raw)
+}
+
+/// Split `clean_path` on `/` into non-empty raw segments.
+fn mesh_path_segments(clean_path : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = clean_path.length()
+  let mut start = 0
+  for i in 0..<n {
+    if clean_path.code_unit_at(i) == 47 {
+      if i > start {
+        out.push(clean_path.slice(start, i))
+      }
+      start = i + 1
+    }
+  }
+  if n > start {
+    out.push(clean_path.slice(start, n))
+  }
+  out
+}
+
+/// Parse URL query string (`?a=1&b` or `a=1&b`) preserving order and treating missing `=` as `""`.
+fn mesh_parse_query_pairs(search : String) -> Array[(String, String)] {
+  let q = if search.starts_with("?") { search.slice(1, search.length()) } else { search }
+  let out : Array[(String, String)] = []
+  if q.length() == 0 {
+    return out
+  }
+  let n = q.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || q.code_unit_at(i) == 38 {
+      if i > start {
+        let part = q.slice(start, i)
+        let mut eq = -1
+        for j in 0..<part.length() {
+          if part.code_unit_at(j) == 61 {
+            eq = j
+            break
+          }
+        }
+        if eq >= 0 {
+          let k = mesh_percent_decode(part.slice(0, eq), true)
+          let v = mesh_percent_decode(part.slice(eq + 1, part.length()), true)
+          out.push((k, v))
+        } else {
+          out.push((mesh_percent_decode(part, true), ""))
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// First value for `name` in parsed query pairs (`request.ts:param`).
+fn mesh_query_first(pairs : Array[(String, String)], name : String) -> Option[String] {
+  for p in pairs {
+    if p.0 == name {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+/// Parse a signed decimal integer within JavaScript's safe integer range (`[-2^53+1, 2^53-1]`).
+fn mesh_parse_js_safe_i64(s : String) -> Option[Int64] {
+  let n = s.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  let first = s.code_unit_at(0)
+  if first == 45 {
+    neg = true
+    i = 1
+  } else if first == 43 {
+    i = 1
+  }
+  if i >= n {
+    return None
+  }
+  let mut acc = 0L
+  while i < n {
+    let ch = s.code_unit_at(i)
+    if ch < 48 || ch > 57 {
+      return None
+    }
+    let d = (ch - 48).to_int64()
+    if acc > (MESH_JS_MAX_SAFE_INT - d) / 10L {
+      return None
+    }
+    acc = acc * 10L + d
+    i = i + 1
+  }
+  let signed_v = if neg { -acc } else { acc }
+  if signed_v < MESH_JS_MIN_SAFE_INT || signed_v > MESH_JS_MAX_SAFE_INT {
+    None
+  } else {
+    Some(signed_v)
+  }
+}
+
+/// Parse Rust `str::parse::<f64>` syntax (`read/views.ts:parseF64`): no spaces, no hex, non-empty.
+/// Validates syntax and special values (`inf`/`infinity`/`nan`), then delegates finite decimal
+/// conversion to `String::to_double()` (standard IEEE-754 decimal-to-double, matching JS `Number(...)`
+/// so e.g. `0.3e1` parses to exact `3.0`).
+fn mesh_parse_rust_f64(text : String) -> Option[Double] {
+  let n = text.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  let c0 = text.code_unit_at(0)
+  if c0 == 45 {
+    neg = true
+    i = 1
+  } else if c0 == 43 {
+    i = 1
+  }
+  if i >= n {
+    return None
+  }
+  let body = ascii_lower(text.slice(i, n))
+  if body == "inf" || body == "infinity" {
+    return Some(if neg { -1.0 / 0.0 } else { 1.0 / 0.0 })
+  }
+  if body == "nan" {
+    return Some(0.0 / 0.0)
+  }
+  let bn = body.length()
+  let mut j = 0
+  let mut int_digits = 0
+  let mut frac_digits = 0
+  while j < bn {
+    let ch = body.code_unit_at(j)
+    if ch >= 48 && ch <= 57 {
+      int_digits = int_digits + 1
+      j = j + 1
+    } else {
+      break
+    }
+  }
+  let int_end = j
+  let mut has_dot = false
+  if j < bn && body.code_unit_at(j) == 46 {
+    has_dot = true
+    j = j + 1
+    while j < bn {
+      let ch = body.code_unit_at(j)
+      if ch >= 48 && ch <= 57 {
+        frac_digits = frac_digits + 1
+        j = j + 1
+      } else {
+        break
+      }
+    }
+  }
+  if int_digits == 0 && frac_digits == 0 {
+    return None
+  }
+  let mant_end = j
+  if j < bn && body.code_unit_at(j) == 101 {
+    j = j + 1
+    if j >= bn {
+      return None
+    }
+    let ec = body.code_unit_at(j)
+    if ec == 45 || ec == 43 {
+      j = j + 1
+    }
+    if j >= bn {
+      return None
+    }
+    let mut exp_digits = 0
+    while j < bn {
+      let ch = body.code_unit_at(j)
+      if ch >= 48 && ch <= 57 {
+        exp_digits = exp_digits + 1
+        j = j + 1
+      } else {
+        return None
+      }
+    }
+    if exp_digits == 0 {
+      return None
+    }
+  }
+  if j != bn {
+    return None
+  }
+  // Normalize Rust f64 forms like `.5` or `5.` to canonical decimal for `to_double()`.
+  let mut norm = if neg { "-" } else { "" }
+  if int_digits == 0 {
+    norm = norm + "0"
+  } else {
+    norm = norm + body.slice(0, int_end)
+  }
+  if has_dot {
+    norm = norm + "."
+    if frac_digits == 0 {
+      norm = norm + "0"
+    } else {
+      norm = norm + body.slice(int_end + 1, mant_end)
+    }
+  }
+  if mant_end < bn {
+    norm = norm + body.slice(mant_end, bn)
+  }
+  norm.to_double()
+}
+
+fn mesh_req_is_en(req : station_mesh::TransportRequest) -> Bool {
+  for h in req.headers {
+    let k = ascii_lower(h.0)
+    if k == "comma-station-lang" || k == "stillfail-lang" {
+      return ascii_lower(h.1).starts_with("en")
+    }
+  }
+  false
+}
+
+fn mesh_take_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let mut count = 0
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    if (b & 0xC0) != 0x80 {
+      if count >= max_chars {
+        return s.slice(0, i)
+      }
+      count = count + 1
+    }
+    i = i + 1
+  }
+  s
+}
+
+fn mesh_without_mentions(text : String) -> String {
+  let sb = StringBuilder::new()
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    if i + 2 < n && text.code_unit_at(i) == 60 && text.code_unit_at(i + 1) == 64 {
+      let mut j = i + 2
+      let mut valid = true
+      while j < n && text.code_unit_at(j) != 62 {
+        let ch = text.code_unit_at(j)
+        let ok = (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57)
+        if !ok {
+          valid = false
+          break
+        }
+        j = j + 1
+      }
+      if valid && j > i + 2 && j < n && text.code_unit_at(j) == 62 {
+        i = j + 1
+        continue
+      }
+    }
+    sb.write_byte((text.code_unit_at(i) & 0xFF).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn mesh_collapse_ws_line(line : String) -> String {
+  let sb = StringBuilder::new()
+  let mut in_word = false
+  let mut need_space = false
+  for i in 0..<line.length() {
+    let ch = line.code_unit_at(i)
+    let ws = ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 11 || ch == 12
+    if ws {
+      if in_word {
+        in_word = false
+        need_space = true
+      }
+    } else {
+      if need_space {
+        sb.write_byte((32).to_byte())
+        need_space = false
+      }
+      sb.write_byte((ch & 0xFF).to_byte())
+      in_word = true
+    }
+  }
+  sb.to_string()
+}
+
+fn mesh_given_title(t : station_store::ThreadRow) -> Option[String] {
+  match t.title {
+    Some(s) if s.trim().length() > 0 => return Some(s.trim())
+    _ => ()
+  }
+  match t.auto_title {
+    Some(s) if s.trim().length() > 0 => Some(s.trim())
+    _ => None
+  }
+}
+
+fn mesh_has_words(t : station_store::ThreadRow, first_text : Option[String]) -> Bool {
+  if mesh_given_title(t) is Some(_) {
+    return true
+  }
+  match first_text {
+    Some(s) => s.trim().length() > 0
+    None => false
+  }
+}
+
+fn mesh_title_of(
+  t : station_store::ThreadRow,
+  first_text : Option[String],
+  channel_name : Option[String],
+  is_en : Bool,
+) -> String {
+  match mesh_given_title(t) {
+    Some(g) => return g
+    None => ()
+  }
+  let cleaned = mesh_without_mentions(first_text.unwrap_or(""))
+  for raw_line in cleaned.split("\n") {
+    let line = mesh_collapse_ws_line(raw_line)
+    if line.length() > 0 {
+      return line
+    }
+  }
+  match channel_name {
+    Some(cn) if cn.trim().length() > 0 => return "#" + cn.trim()
+    _ => ()
+  }
+  if t.surface != station_store::COMMA_STATION_SURFACE && t.channel.starts_with("D") {
+    return if is_en { "Direct message" } else { "私信" }
+  }
+  if is_en { "New chat" } else { "新对话" }
+}
+
+fn mesh_creator_json(
+  cfg : MeshReadConfig,
+  reference : Option[String],
+  viewer : station_mesh::Viewer,
+  is_en : Bool,
+) -> base_codec::Json {
+  let r = match reference {
+    Some(s) => s
+    None => return base_codec::json_null()
+  }
+  if r == "local" {
+    return base_codec::json_obj([
+      ("id", base_codec::json_str("local")),
+      ("name", base_codec::json_str(if is_en { "Local page" } else { "本地页面" })),
+      ("email", base_codec::json_null()),
+      ("via", base_codec::json_str("local")),
+    ])
+  }
+  if r.starts_with("slack:") {
+    let rest = r.slice(6, r.length())
+    let colon = rest.index_of(":")
+    if colon > 0 && colon < rest.length() - 1 {
+      let connect = rest.slice(0, colon)
+      let user = rest.slice(colon + 1, rest.length())
+      let person = mesh_known_person(cfg, connect, user)
+      let (pname, pemail) = match person {
+        Some((n, em)) => (
+          if n.length() > 0 { n } else { user },
+          if em.length() > 0 { Some(em) } else { None },
+        )
+        None => (user, None)
+      }
+      return base_codec::json_obj([
+        ("id", base_codec::json_str(r)),
+        ("name", base_codec::json_str(pname)),
+        ("email", mesh_opt_str_json(pemail)),
+        ("via", base_codec::json_str("slack")),
+      ])
+    }
+    return base_codec::json_obj([
+      ("id", base_codec::json_str(r)),
+      ("name", base_codec::json_str(r)),
+      ("email", base_codec::json_null()),
+      ("via", base_codec::json_str("slack")),
+    ])
+  }
+  let display = if r == viewer.email && viewer.name.length() > 0 { viewer.name } else { r }
+  base_codec::json_obj([
+    ("id", base_codec::json_str(r)),
+    ("name", base_codec::json_str(display)),
+    ("email", base_codec::json_str(r)),
+    ("via", base_codec::json_str("cloud")),
+  ])
+}
+
+fn mesh_people_json(
+  cfg : MeshReadConfig,
+  refs : Array[String],
+  viewer : station_mesh::Viewer,
+  is_en : Bool,
+) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  for r in refs {
+    let p = mesh_creator_json(cfg, Some(r), viewer, is_en)
+    let dedup_key = match base_codec::json_get(p, "email") {
+      Some(base_codec::Json::Str(e)) => e
+      _ =>
+      match base_codec::json_get(p, "id") {
+        Some(base_codec::Json::Str(id)) => id
+        _ => ""
+      }
+    }
+    if seen.get(dedup_key) is None {
+      seen.set(dedup_key, true)
+      out.push(p)
+    }
+  }
+  out
+}
+
+fn mesh_person_is_mine(
+  person : base_codec::Json,
+  viewer_email : String,
+  viewer_lower : String,
+  slack_ids : Array[String],
+) -> Bool {
+  match person {
+    base_codec::Json::Obj(_) => ()
+    _ => return false
+  }
+  let pid = match base_codec::json_get(person, "id") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  if pid == viewer_email {
+    return true
+  }
+  match base_codec::json_get(person, "email") {
+    Some(base_codec::Json::Str(em)) if ascii_lower(em) == viewer_lower => return true
+    _ => ()
+  }
+  match base_codec::json_get(person, "via") {
+    Some(base_codec::Json::Str(v)) if v == "slack" => {
+      let mut last_colon = -1
+      for i in 0..<pid.length() {
+        if pid.code_unit_at(i) == 58 {
+          last_colon = i
+        }
+      }
+      let su = if last_colon >= 0 { pid.slice(last_colon + 1, pid.length()) } else { pid }
+      for sid in slack_ids {
+        if sid == su {
+          return true
+        }
+      }
+    }
+    _ => ()
+  }
+  false
+}
+
+/// Per-request batch-loaded session cache eliminating N+1 `get_session` queries inside `read_tx`.
+/// Every prefetched key (including missing/deleted sessions) is explicitly cached as `None` so
+/// subsequent lookups never fall back to per-row SQLite queries.
+struct MeshSessionScopeCache {
+  sessions : Map[String, Option[station_store::SessionRow]]
+  mut db_fetches : Int
+}
+
+fn MeshSessionScopeCache::new() -> MeshSessionScopeCache {
+  MeshSessionScopeCache::{ sessions: Map::new(), db_fetches: 0 }
+}
+
+fn MeshSessionScopeCache::seed(
+  self : MeshSessionScopeCache,
+  keys : Array[String],
+  rows : Map[String, station_store::SessionRow],
+) -> Unit {
+  for k in keys {
+    if k.length() == 0 {
+      continue
+    }
+    match rows.get(k) {
+      Some(s) => self.sessions.set(k, Some(s))
+      None => self.sessions.set(k, None)
+    }
+  }
+}
+
+fn MeshSessionScopeCache::prefetch(
+  self : MeshSessionScopeCache,
+  store : station_store::Store,
+  keys : Array[String],
+) -> Result[Unit, station_store::StoreError] {
+  let missing : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for k in keys {
+    if k.length() == 0 {
+      continue
+    }
+    if self.sessions.get(k) is None && seen.get(k) is None {
+      seen.set(k, true)
+      missing.push(k)
+    }
+  }
+  if missing.length() == 0 {
+    return Ok(())
+  }
+  let rows = store.sessions_by_keys(missing)?
+  self.db_fetches = self.db_fetches + 1
+  self.seed(missing, rows)
+  Ok(())
+}
+
+fn MeshSessionScopeCache::get(
+  self : MeshSessionScopeCache,
+  store : station_store::Store,
+  key : String,
+) -> Result[Option[station_store::SessionRow], station_store::StoreError] {
+  if key.length() == 0 {
+    return Ok(None)
+  }
+  match self.sessions.get(key) {
+    Some(v) => Ok(v)
+    None => {
+      self.prefetch(store, [key])?
+      match self.sessions.get(key) {
+        Some(v) => Ok(v)
+        None => Ok(None)
+      }
+    }
+  }
+}
+
+/// Single canonical host-ownership predicate for agent sessions.
+/// Returns `true` ONLY when `session_key` exists in `sessions` AND `s.host == Some(scope_host)`.
+/// Foreign host, empty/NULL host, or deleted session (`None`) all return `false`.
+fn MeshSessionScopeCache::belongs_to_host(
+  self : MeshSessionScopeCache,
+  store : station_store::Store,
+  session_key : String,
+  scope_host : String,
+) -> Result[Bool, station_store::StoreError] {
+  if session_key.length() == 0 {
+    return Ok(false)
+  }
+  match self.get(store, session_key)? {
+    Some(s) => Ok(s.host == Some(scope_host))
+    None => Ok(false)
+  }
+}
+
+/// Collect unique non-empty `q.ts` values from `quotes` into `out` (deduplicated via `seen`).
+fn mesh_collect_quote_ts(
+  quotes : Array[station_store::Quote],
+  seen : Map[String, Bool],
+  out : Array[String],
+) -> Unit {
+  for q in quotes {
+    match q.ts {
+      Some(ts) if ts.length() > 0 =>
+      if seen.get(ts) is None {
+        seen.set(ts, true)
+        out.push(ts)
+      }
+      _ => ()
+    }
+  }
+}
+
+/// Collect unique `(thread_id, q.ts)` pairs from `quotes` into `out` (deduplicated via `seen`).
+fn mesh_collect_quote_thread_ts(
+  thread_id : Int64,
+  quotes : Array[station_store::Quote],
+  seen : Map[String, Bool],
+  out : Array[(Int64, String)],
+) -> Unit {
+  for q in quotes {
+    match q.ts {
+      Some(ts) if ts.length() > 0 => {
+        let pk = thread_id.to_string() + "\n" + ts
+        if seen.get(pk) is None {
+          seen.set(pk, true)
+          out.push((thread_id, ts))
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// Collect session keys needed to redact `quotes` AFTER `ts_authors` has been resolved:
+/// - If `q.ts` resolved in `ts_authors`: collect ONLY `orig_author` when `orig_kind == "agent"`
+///   (never treat the display-name `q.author` as a session key to query `sessions`).
+/// - If `q.ts` is absent or unresolved: collect `q.author` only when `q.role` is `Some("agent")` or `None`.
+fn mesh_collect_quote_session_keys(
+  quotes : Array[station_store::Quote],
+  ts_authors : Map[String, (String, String)],
+  seen : Map[String, Bool],
+  out : Array[String],
+) -> Unit {
+  for q in quotes {
+    let mut resolved = false
+    match q.ts {
+      Some(ts) if ts.length() > 0 =>
+      match ts_authors.get(ts) {
+        Some((orig_kind, orig_author)) => {
+          resolved = true
+          if orig_kind == "agent" && orig_author.length() > 0 && seen.get(orig_author) is None {
+            seen.set(orig_author, true)
+            out.push(orig_author)
+          }
+        }
+        None => ()
+      }
+      _ => ()
+    }
+    if !resolved && q.author.length() > 0 {
+      let may_lookup = match q.role {
+        Some(r) => r == "agent"
+        None => true
+      }
+      if may_lookup && seen.get(q.author) is None {
+        seen.set(q.author, true)
+        out.push(q.author)
+      }
+    }
+  }
+}
+
+/// Build the set of resolved display names for same-host `members` (used to preserve real-client
+/// agent quotes without `ts` whose `author` carries the same-host display name rather than `session_key`).
+fn mesh_allowed_agent_display_names(
+  store : station_store::Store,
+  sess_cache : MeshSessionScopeCache,
+  thread : station_store::ThreadRow,
+  members : Array[station_store::Membership],
+  cfg : MeshReadConfig,
+  viewer : station_mesh::Viewer,
+  is_en : Bool,
+  name_cache : Map[String, Option[String]],
+  scope_host : String,
+) -> Result[Map[String, Bool], station_store::StoreError] {
+  let out : Map[String, Bool] = Map::new()
+  for m in members {
+    match mesh_resolve_author_name(
+      store,
+      sess_cache,
+      thread,
+      members,
+      cfg,
+      viewer,
+      is_en,
+      name_cache,
+      "agent",
+      m.session,
+      scope_host=Some(scope_host),
+    )? {
+      Some(dn) if dn.length() > 0 => out.set(dn, true)
+      _ => ()
+    }
+  }
+  Ok(out)
+}
+
+/// Redact foreign-host or deleted agent `Quote.author` values while preserving normal human names
+/// and real-client same-host agent display names (`chat.ts:375-385,981-986`):
+/// 1. When `q.ts` resolves to an original message in `ts_authors`:
+///    - original `author_kind == "agent"`: keep `q.author` ONLY if original `author` belongs to `scope_host`; else `""`.
+///    - non-agent original message: keep `q.author`.
+/// 2. When `q.ts` is absent or unresolved:
+///    - `q.role == Some("agent")`: keep ONLY if `q.author` is a same-host session key OR a same-host member display name; else `""`.
+///    - `q.role is None`: legacy unroled quote without `ts` — redact ONLY if `q.author` matches a known foreign-host session key,
+///      preserving normal human names.
+fn mesh_redact_quotes_for_host(
+  store : station_store::Store,
+  sess_cache : MeshSessionScopeCache,
+  ts_authors : Map[String, (String, String)],
+  allowed_display_names : Map[String, Bool],
+  quotes : Array[station_store::Quote],
+  scope_host : String,
+) -> Result[Array[station_store::Quote], station_store::StoreError] {
+  let out : Array[station_store::Quote] = []
+  for q in quotes {
+    let mut resolved_by_ts = false
+    let mut redact = false
+    match q.ts {
+      Some(qts) if qts.length() > 0 =>
+      match ts_authors.get(qts) {
+        Some((orig_kind, orig_author)) => {
+          resolved_by_ts = true
+          if orig_kind == "agent" {
+            redact = !sess_cache.belongs_to_host(store, orig_author, scope_host)?
+          }
+        }
+        None => ()
+      }
+      _ => ()
+    }
+    if !resolved_by_ts {
+      redact = match q.role {
+        Some(r) if r == "agent" =>
+        if sess_cache.belongs_to_host(store, q.author, scope_host)? {
+          false
+        } else {
+          allowed_display_names.get(q.author) is None
+        }
+        None =>
+        if q.author.length() == 0 {
+          false
+        } else {
+          match sess_cache.get(store, q.author)? {
+            Some(s) => s.host != Some(scope_host)
+            None => false
+          }
+        }
+        _ => false
+      }
+    }
+    if redact {
+      out.push(station_store::Quote::{ ..q, author: "" })
+    } else {
+      out.push(q)
+    }
+  }
+  Ok(out)
+}
+
+fn mesh_resolve_author_name(
+  store : station_store::Store,
+  sess_cache : MeshSessionScopeCache,
+  thread : station_store::ThreadRow,
+  members : Array[station_store::Membership],
+  cfg : MeshReadConfig,
+  viewer : station_mesh::Viewer,
+  is_en : Bool,
+  cache : Map[String, Option[String]],
+  kind : String,
+  author : String,
+  scope_host : Option[String] = None,
+) -> Result[Option[String], station_store::StoreError] {
+  let ckey = match scope_host {
+    Some(sh) => kind + ":" + sh + ":" + author
+    None => kind + ":" + author
+  }
+  match cache.get(ckey) {
+    Some(v) => return Ok(v)
+    None => ()
+  }
+  let name : Option[String] = if kind == "ember" {
+    Some("Comma")
+  } else if kind == "agent" {
+    // Propagate SQL/DB errors so corrupt/missing columns fail with 500 instead of silent 200 fallback.
+    let sess = sess_cache.get(store, author)?
+    let allowed_sess = match (scope_host, sess) {
+      (Some(sh), Some(s)) => if s.host == Some(sh) { Some(s) } else { None }
+      (None, Some(s)) => Some(s)
+      _ => None
+    }
+    if scope_host is Some(_) && allowed_sess is None {
+      None
+    } else {
+      let mut via_connect : Option[String] = None
+      for m in members {
+        if m.session == author && m.connect != MESH_INTERNAL_CONNECT {
+          via_connect = Some(m.connect)
+          break
+        }
+      }
+      let target_connect = match via_connect {
+        Some(c) => Some(c)
+        None =>
+        match allowed_sess {
+          Some(s) => Some(s.connect)
+          None => None
+        }
+      }
+      let mut found_connect : Option[String] = None
+      match target_connect {
+        Some(tc) => {
+          for pair in cfg.connects {
+            if pair.0 == tc {
+              found_connect = Some(pair.1)
+              break
+            }
+          }
+        }
+        None => ()
+      }
+      match found_connect {
+        Some(cn) => Some(cn)
+        None =>
+        match allowed_sess {
+          Some(s) => s.title
+          None => None
+        }
+      }
+    }
+  } else if thread.surface == station_store::COMMA_STATION_SURFACE {
+    if author == "local" {
+      Some(if is_en { "Admin" } else { "管理员" })
+    } else if author == viewer.email && viewer.name.length() > 0 {
+      Some(viewer.name)
+    } else {
+      Some(author)
+    }
+  } else {
+    match mesh_slack_connect_of(members) {
+      Some(conn) =>
+      match mesh_known_person(cfg, conn, author) {
+        Some((pname, _)) if pname.length() > 0 => Some(pname)
+        _ => None
+      }
+      None => None
+    }
+  }
+  cache.set(ckey, name)
+  Ok(name)
+}
+
+/// Resolve `(safe_author, author_name, keep_agent_identity)` strictly scoped to `scope_host`.
+/// When `kind == "agent"` and `!sess_cache.belongs_to_host(store, author, scope_host)`:
+/// returns `("", None, false)` so foreign-host, empty/NULL-host, or deleted session metadata
+/// (`author`, `authorName`, `agentIdentity`) never leaks into any read route.
+fn mesh_scoped_author_fields(
+  store : station_store::Store,
+  sess_cache : MeshSessionScopeCache,
+  thread : station_store::ThreadRow,
+  members : Array[station_store::Membership],
+  cfg : MeshReadConfig,
+  viewer : station_mesh::Viewer,
+  is_en : Bool,
+  cache : Map[String, Option[String]],
+  scope_host : String,
+  kind : String,
+  author : String,
+) -> Result[(String, Option[String], Bool), station_store::StoreError] {
+  if kind == "agent" {
+    if !sess_cache.belongs_to_host(store, author, scope_host)? {
+      return Ok(("", None, false))
+    }
+  }
+  let an = mesh_resolve_author_name(
+    store,
+    sess_cache,
+    thread,
+    members,
+    cfg,
+    viewer,
+    is_en,
+    cache,
+    kind,
+    author,
+    scope_host=Some(scope_host),
+  )?
+  Ok((author, an, true))
+}
+
+/// Unified `MessageRow` redaction for `GET /chats` (`card`/`decision`/`need` + `before`)
+/// and `GET /threads/:id` (`lastMessage`).
+fn mesh_redact_message_for_host(
+  store : station_store::Store,
+  sess_cache : MeshSessionScopeCache,
+  ts_authors : Map[String, (String, String)],
+  allowed_display_names : Map[String, Bool],
+  thread : station_store::ThreadRow,
+  members : Array[station_store::Membership],
+  cfg : MeshReadConfig,
+  viewer : station_mesh::Viewer,
+  is_en : Bool,
+  cache : Map[String, Option[String]],
+  scope_host : String,
+  m : station_store::MessageRow,
+) -> Result[(station_store::MessageRow, Option[String]), station_store::StoreError] {
+  let (safe_author, an, keep_identity) = mesh_scoped_author_fields(
+    store, sess_cache, thread, members, cfg, viewer, is_en, cache, scope_host, m.author_kind, m.author,
+  )?
+  let safe_quotes = mesh_redact_quotes_for_host(
+    store, sess_cache, ts_authors, allowed_display_names, m.quotes, scope_host,
+  )?
+  let safe_identity = if keep_identity { m.agent_identity } else { None }
+  Ok((
+    station_store::MessageRow::{
+      ..m,
+      author: safe_author,
+      agent_identity: safe_identity,
+      quotes: safe_quotes,
+    },
+    an,
+  ))
+}
+
+/// Unified `EntryRow` redaction for `GET /threads/:id/entries`.
+fn mesh_redact_entry_for_host(
+  store : station_store::Store,
+  sess_cache : MeshSessionScopeCache,
+  ts_authors : Map[String, (String, String)],
+  allowed_display_names : Map[String, Bool],
+  thread : station_store::ThreadRow,
+  members : Array[station_store::Membership],
+  cfg : MeshReadConfig,
+  viewer : station_mesh::Viewer,
+  is_en : Bool,
+  cache : Map[String, Option[String]],
+  scope_host : String,
+  e : station_store::EntryRow,
+) -> Result[(station_store::EntryRow, Option[String]), station_store::StoreError] {
+  let (safe_author, an, keep_identity) = mesh_scoped_author_fields(
+    store, sess_cache, thread, members, cfg, viewer, is_en, cache, scope_host, e.author_kind, e.author,
+  )?
+  let safe_quotes = mesh_redact_quotes_for_host(
+    store, sess_cache, ts_authors, allowed_display_names, e.quotes, scope_host,
+  )?
+  let safe_identity = if keep_identity { e.agent_identity } else { None }
+  let safe_profile = if keep_identity { e.profile } else { None }
+  Ok((
+    station_store::EntryRow::{
+      ..e,
+      author: safe_author,
+      agent_identity: safe_identity,
+      profile: safe_profile,
+      quotes: safe_quotes,
+    },
+    an,
+  ))
+}
+
+fn mesh_message_view_json(
+  m : station_store::MessageRow,
+  author_name : Option[String],
+) -> base_codec::Json {
+  let atts : Array[base_codec::Json] = []
+  for a in m.attachments {
+    atts.push(station_store::attachment_to_json(a))
+  }
+  let qts : Array[base_codec::Json] = []
+  for q in m.quotes {
+    qts.push(station_store::quote_to_json(q))
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("agentIdentity", match m.agent_identity { Some(v) => v; None => base_codec::json_null() }),
+    ("seq", base_codec::json_int64(m.n)),
+    ("thread", base_codec::json_int64(m.thread)),
+    ("ts", base_codec::json_str(m.ts)),
+    ("authorKind", base_codec::json_str(m.author_kind)),
+    ("author", base_codec::json_str(m.author)),
+    ("authorName", mesh_opt_str_json(author_name)),
+    ("text", base_codec::json_str(m.text)),
+    ("attachments", base_codec::json_arr(atts)),
+    ("quotes", base_codec::json_arr(qts)),
+    (
+      "declared",
+      match m.declared {
+        Some(d) => base_codec::json_str(station_store::said_before(d))
+        None => base_codec::json_null()
+      },
+    ),
+    ("createdAt", base_codec::json_int64(m.created_at)),
+    ("editedAt", mesh_opt_i64_json(m.edited_at)),
+  ]
+  match m.declared {
+    Some(d) => fields.push(("ending", base_codec::json_str(station_store::ending_of(d))))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn mesh_runs_elsewhere_json(r : station_store::RunsElsewhere) -> base_codec::Json {
+  base_codec::json_obj([
+    ("station", base_codec::json_str(r.station)),
+    ("session", mesh_opt_str_json(r.session)),
+    ("runtime", mesh_opt_str_json(r.runtime)),
+    ("model", mesh_opt_str_json(r.model)),
+  ])
+}
+
+/// Shared 3-field `about` predicate (`about_thread`, `about_n`, `about_ts`) used by both
+/// `mesh_turn_summary_json` and `need` lookup.
+fn mesh_turn_about(t : station_store::TurnSummaryRow) -> Option[(Int64, Int64, String)] {
+  match (t.about_thread, t.about_n, t.about_ts) {
+    (Some(at_th), Some(at_n), Some(at_ts)) => Some((at_th, at_n, at_ts))
+    _ => None
+  }
+}
+
+fn mesh_turn_summary_json(t : station_store::TurnSummaryRow) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("kind", base_codec::json_str(t.kind)),
+    ("outcome", mesh_opt_str_json(t.outcome)),
+    (
+      "declared",
+      match t.declared {
+        Some(d) => base_codec::json_str(station_store::said_before(d))
+        None => base_codec::json_null()
+      },
+    ),
+  ]
+  match t.declared {
+    Some(d) => fields.push(("ending", base_codec::json_str(station_store::ending_of(d))))
+    None => ()
+  }
+  match t.need {
+    Some(s) => fields.push(("need", base_codec::json_str(s)))
+    None => ()
+  }
+  match mesh_turn_about(t) {
+    Some((at_th, at_n, at_ts)) =>
+    fields.push(
+      (
+        "about",
+        base_codec::json_obj([
+          ("thread", base_codec::json_int64(at_th)),
+          ("seq", base_codec::json_int64(at_n)),
+          ("ts", base_codec::json_str(at_ts)),
+        ]),
+      ),
+    )
+    None => ()
+  }
+  match t.wait_seconds {
+    Some(ws) => fields.push(("waitSeconds", base_codec::json_int64(ws)))
+    None => ()
+  }
+  match t.wait_for {
+    Some(wf) => fields.push(("waitFor", base_codec::json_str(wf)))
+    None => ()
+  }
+  fields.push(("detail", mesh_opt_str_json(t.detail)))
+  fields.push(("startedAt", base_codec::json_int64(t.started_at)))
+  fields.push(("endedAt", mesh_opt_i64_json(t.ended_at)))
+  base_codec::json_obj(fields)
+}
+
+fn mesh_add_obj_field(obj : base_codec::Json, key : String, field_v : base_codec::Json) -> base_codec::Json {
+  match obj {
+    base_codec::Json::Obj(fields) => {
+      let out : Array[(String, base_codec::Json)] = []
+      let mut replaced = false
+      for f in fields {
+        if f.0 == key {
+          out.push((key, field_v))
+          replaced = true
+        } else {
+          out.push(f)
+        }
+      }
+      if !replaced {
+        out.push((key, field_v))
+      }
+      base_codec::json_obj(out)
+    }
+    _ => obj
+  }
+}

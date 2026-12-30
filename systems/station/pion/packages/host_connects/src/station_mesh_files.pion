@@ -1,0 +1,853 @@
+// Pure-Pion device-mesh file & ranged part read handlers (KR3 Batch 1b):
+// - `GET /sessions/:key/files` (`?name=&thumb=1`)
+// - `GET /sessions/:key/parts` (`?name=&offset=&length=`)
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/api/routes/sessions.ts (`fromDisk`, `file`, `onDisk`, `part`)
+// - AFK-surf/Cue: systems/station/src/read/sessions.ts (`mime`, `roomOf`, `thumbnail`, `sessionFile`)
+// - AFK-surf/Cue: systems/station/src/sessions/thumbs.ts (`SMALL`, `wanted`, `idOf`, `kept`)
+// - AFK-surf/Cue: clients/pion/packages/comma_core/src/station_files.pion
+
+import "crypto"
+import "fs"
+import "ioerr"
+import "station_mesh"
+import "station_store"
+import "station_sys"
+
+/// Threshold above which `GET /sessions/:key/files` streams via `TransportReply::Streaming` (8 MiB).
+let MESH_FILE_STREAMED_THRESHOLD : Int64 = 8388608L
+/// Maximum bytes returned by a single `GET /sessions/:key/parts` request (8 MiB).
+let MESH_FILE_MAX_PART : Int64 = 8388608L
+/// Images at or below 24 KiB are served directly without thumbnail lookup (`thumbs.ts:SMALL`).
+let MESH_THUMB_SMALL_BYTES : Int64 = 24576L
+/// Streaming chunk size (128 KiB).
+let MESH_STREAM_CHUNK_BYTES : Int = 131072
+/// Bounded sliding window of in-flight acknowledged chunks (4 * 128 KiB = 512 KiB < 1 MiB).
+let MESH_STREAM_MAX_INFLIGHT : Int = 4
+/// Bounded retry budget when global `data_queue_cap` is transiently saturated by other streams.
+let MESH_STREAM_QUEUE_FULL_MAX_RETRIES : Int = 200
+
+struct MeshStreamFileJob {
+  headers : ImmArray[(String, String)]
+  file : fs::File
+  expected_size : Int64
+}
+
+enum MeshHttpDispatch {
+  Immediate(station_mesh::TransportReply)
+  StreamFile(MeshStreamFileJob)
+  StreamEvents(station_mesh::TransportRequest, String, MeshEventsHub)
+}
+
+enum MeshFileLookupErr {
+  NotFound(String)
+  ArchivedWorkspace(String)
+  Internal(String)
+}
+
+/// Optional deterministic synchronization hooks for streaming tests (`None` in production).
+struct MeshFileStreamHooks {
+  on_first_chunk_sent : Option[Channel[Unit]]
+  before_second_read : Option[Channel[Unit]]
+  on_handle_closed : Option[Channel[Bool]]
+  queue_full_retries : Option[AtomicInt]
+  force_queue_full_once : Option[AtomicInt]
+}
+
+fn signal_stream_handle_closed(hooks : Option[MeshFileStreamHooks], close_ok : Bool) -> Unit {
+  match hooks {
+    Some(hk) =>
+    match hk.on_handle_closed {
+      Some(ch) => {
+        let _ = ch.try_send(close_ok)
+        ch.close()
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+struct OpenedMeshFile {
+  file : fs::File
+  size : Int64
+  canonical_path : String
+  mime : String
+}
+
+/// Strictly validate a single path segment leaf name (fail-closed):
+/// rejects empty, `.`, `..`, `/`, `\`, NUL, and `:` (Windows drive letters & NTFS ADS).
+pub fn mesh_is_valid_file_leaf(name : String) -> Bool {
+  let n = name.length()
+  if n == 0 || name == "." || name == ".." {
+    return false
+  }
+  for i in 0..<n {
+    let c = name.code_unit_at(i)
+    if c == 0 || c == 47 || c == 92 || c == 58 {
+      return false
+    }
+  }
+  true
+}
+
+/// Parse an unsigned base-10 integer matching `/^[0-9]+$/` within JavaScript's safe integer range.
+pub fn mesh_parse_uint_safe(s : String) -> Option[Int64] {
+  let n = s.length()
+  if n == 0 {
+    return None
+  }
+  let mut acc = 0L
+  for i in 0..<n {
+    let ch = s.code_unit_at(i)
+    if ch < 48 || ch > 57 {
+      return None
+    }
+    let d = (ch - 48).to_int64()
+    if acc > (MESH_JS_MAX_SAFE_INT - d) / 10L {
+      return None
+    }
+    acc = acc * 10L + d
+  }
+  Some(acc)
+}
+
+/// Split a normalized absolute path into `(root_prefix, segments)` for component-level containment checks.
+/// Rejects relative paths, Windows device paths (`\\.\`), and empty/`.`/`..` components.
+fn mesh_split_abs_path(path : String, is_win : Bool) -> Option[(String, Array[String])] {
+  let n = path.length()
+  if n == 0 {
+    return None
+  }
+  if !is_win {
+    if !path.starts_with("/") {
+      return None
+    }
+    let segs : Array[String] = []
+    let mut start = 1
+    for i in 1..<n {
+      if path.code_unit_at(i) == 47 {
+        if i > start {
+          let seg = path.slice(start, i)
+          if seg == "." || seg == ".." {
+            return None
+          }
+          segs.push(seg)
+        }
+        start = i + 1
+      }
+    }
+    if n > start {
+      let seg = path.slice(start, n)
+      if seg == "." || seg == ".." {
+        return None
+      }
+      segs.push(seg)
+    }
+    return Some(("/", segs))
+  }
+  if path.starts_with("\\\\.\\") || path.starts_with("\\\\?\\") {
+    return None
+  }
+  let norm = path.replace("\\", "/")
+  let m = norm.length()
+  let mut prefix = ""
+  let mut rest_start = 0
+  if norm.starts_with("//") {
+    // UNC path: //server/share/...
+    let mut slash1 = -1
+    for i in 2..<m {
+      if norm.code_unit_at(i) == 47 {
+        slash1 = i
+        break
+      }
+    }
+    if slash1 <= 2 {
+      return None
+    }
+    let mut slash2 = m
+    for i in (slash1 + 1)..<m {
+      if norm.code_unit_at(i) == 47 {
+        slash2 = i
+        break
+      }
+    }
+    if slash2 <= slash1 + 1 {
+      return None
+    }
+    prefix = ascii_lower(norm.slice(0, slash2))
+    rest_start = slash2
+  } else if m >= 2 && norm.code_unit_at(1) == 58 {
+    let c0 = norm.code_unit_at(0)
+    let is_letter = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    if !is_letter {
+      return None
+    }
+    if m > 2 && norm.code_unit_at(2) != 47 {
+      return None
+    }
+    prefix = ascii_lower(norm.slice(0, 2))
+    rest_start = if m > 2 { 3 } else { 2 }
+  } else {
+    return None
+  }
+  let segs : Array[String] = []
+  let mut start = rest_start
+  for i in rest_start..<m {
+    if norm.code_unit_at(i) == 47 {
+      if i > start {
+        let seg = norm.slice(start, i)
+        if seg == "." || seg == ".." {
+          return None
+        }
+        segs.push(ascii_lower(seg))
+      }
+      start = i + 1
+    }
+  }
+  if m > start {
+    let seg = norm.slice(start, m)
+    if seg == "." || seg == ".." {
+      return None
+    }
+    segs.push(ascii_lower(seg))
+  }
+  Some((prefix, segs))
+}
+
+/// Component- and volume-aware strict containment check: `true` iff `child` is strictly inside `root`
+/// (never equal to `root`, never fooled by sibling prefixes like `/ws/uploads-evil`).
+pub fn mesh_path_strictly_within(child : String, root : String, is_win : Bool) -> Bool {
+  let (c_pre, c_segs) = match mesh_split_abs_path(child, is_win) {
+    Some(v) => v
+    None => return false
+  }
+  let (r_pre, r_segs) = match mesh_split_abs_path(root, is_win) {
+    Some(v) => v
+    None => return false
+  }
+  if c_pre != r_pre || c_segs.length() <= r_segs.length() {
+    return false
+  }
+  for i in 0..<r_segs.length() {
+    if c_segs[i] != r_segs[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Extract lowercase file extension matching Rust `Path::extension` / Node `read/sessions.ts:mime`:
+/// returns `None` when there is no dot or only a leading dot (e.g. `.env`).
+fn mesh_file_extension(name : String) -> Option[String] {
+  let n = name.length()
+  let mut dot = -1
+  for i in 0..<n {
+    if name.code_unit_at(i) == 46 {
+      dot = i
+    }
+  }
+  if dot <= 0 || dot + 1 >= n {
+    return None
+  }
+  Some(ascii_lower(name.slice(dot + 1, n)))
+}
+
+/// MIME type mapping matching `systems/station/src/read/sessions.ts:293-304`.
+pub fn mesh_file_mime(name : String) -> String {
+  match mesh_file_extension(name) {
+    Some("png") => "image/png"
+    Some("jpg") | Some("jpeg") => "image/jpeg"
+    Some("gif") => "image/gif"
+    Some("webp") => "image/webp"
+    Some("svg") => "image/svg+xml"
+    Some("pdf") => "application/pdf"
+    Some("txt") => "text/plain; charset=utf-8"
+    Some("md") => "text/markdown; charset=utf-8"
+    Some("json") => "application/json"
+    _ => "application/octet-stream"
+  }
+}
+
+/// Whether `name` is an image eligible for thumbnail lookup (`thumbs.ts:24`: `endsWith` match).
+pub fn mesh_thumb_wanted(name : String) -> Bool {
+  let lower = ascii_lower(name)
+  lower.ends_with(".png") ||
+  lower.ends_with(".jpg") ||
+  lower.ends_with(".jpeg") ||
+  lower.ends_with(".webp")
+}
+
+/// Thumbnail cache ID: first 16 bytes (32 lowercase hex chars) of SHA-256 of canonical image path.
+pub fn mesh_thumb_id_of(canonical_image_path : String) -> String {
+  crypto::sha256_hex(canonical_image_path.to_bytes()).slice(0, 32)
+}
+
+/// Ordered thumbnail cache IDs for the current OS.
+/// On Windows, Node `read/sessions.ts` + `thumbs.ts:idOf` hashes the backslash `win32.resolve` path
+/// while `station_sys::normalize_realpath_for_os` uses forward slashes for containment checks:
+/// check the Node-compatible backslash hash first, then fall back to the forward-slash hash.
+pub fn mesh_thumb_candidate_ids_for_os(is_win : Bool, canonical_image_path : String) -> Array[String] {
+  if !is_win {
+    return [mesh_thumb_id_of(canonical_image_path)]
+  }
+  let win_path = canonical_image_path.replace("/", "\\")
+  let primary = mesh_thumb_id_of(win_path)
+  if win_path == canonical_image_path {
+    [primary]
+  } else {
+    let secondary = mesh_thumb_id_of(canonical_image_path)
+    if secondary == primary {
+      [primary]
+    } else {
+      [primary, secondary]
+    }
+  }
+}
+
+fn mesh_file_headers(content_type : String, total : Option[Int64]) -> ImmArray[(String, String)] {
+  let out : Array[(String, String)] = [
+    ("content-type", content_type),
+    ("cache-control", "private, max-age=3600"),
+    ("comma-station-idempotent", "1"),
+    ("stillfail-idempotent", "1"),
+  ]
+  match total {
+    Some(n) => {
+      let s = n.to_string()
+      out.push(("comma-station-total", s))
+      out.push(("stillfail-total", s))
+    }
+    None => ()
+  }
+  out.to_imm()
+}
+
+fn mesh_canonicalize(w : World, path : String) -> Option[String] {
+  match fs::canonicalize_existing(w, path) {
+    Ok(p) => Some(station_sys::normalize_realpath_for_os(fs::is_windows(), p))
+    Err(_) => None
+  }
+}
+
+/// Open `canonical_path` once (without following a TOCTOU-swapped symlink) and verify it is a regular file.
+fn mesh_open_regular_file(w : World, canonical_path : String) -> Option[(fs::File, Int64)] {
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: true, nonblock: true, nofollow: true }
+  let f = match fs::open(w, canonical_path, opts) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let meta = match fs::file_metadata(w, f) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::close(w, f)
+      return None
+    }
+  }
+  if fs::is_name_surrogate(meta) || meta.kind != fs::FileKind::File || meta.size < 0L {
+    let _ = fs::close(w, f)
+    return None
+  }
+  Some((f, meta.size))
+}
+
+/// Short read-only transaction to verify `Store::session_host_of(key) == Some(host)` and fetch `workspace`.
+/// Always closes the readonly SQLite handle immediately before returning.
+fn resolve_mesh_session_workspace(
+  w : World,
+  ctx : StationMeshHttpContext,
+  host : String,
+  key : String,
+) -> Result[String, MeshFileLookupErr] {
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return Err(MeshFileLookupErr::NotFound("unknown session " + key))
+    MeshStoreOpenResult::Failed(msg) => return Err(MeshFileLookupErr::Internal(msg))
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let res = store.read_tx(fn() -> Result[Option[String], station_store::StoreError] {
+    if store.session_host_of(key)? != Some(host) {
+      return Ok(None)
+    }
+    match store.get_session(key)? {
+      Some(row) if row.workspace != "" => Ok(Some(row.workspace))
+      _ => Ok(None)
+    }
+  })
+  store.close(w)
+  match res {
+    Ok(Some(ws)) => Ok(ws)
+    Ok(None) => Err(MeshFileLookupErr::NotFound("unknown session " + key))
+    Err(e) => Err(MeshFileLookupErr::Internal(e.message))
+  }
+}
+
+/// Validate `roomOf(data_dir, workspace)` boundary (`<data_dir>/sessions/<connect>/<session>/workspace`)
+/// for archived `workspace.tar.zst` detection. Returns `Some(room_dir)` only when strictly bounded.
+fn mesh_session_room_of(w : World, data_dir : String, workspace : String) -> Option[String] {
+  if data_dir == "" || workspace == "" {
+    return None
+  }
+  let is_win = fs::is_windows()
+  let sessions_real = match mesh_canonicalize(w, fs::join(data_dir, "sessions")) {
+    Some(p) => p
+    None => return None
+  }
+  let ws_path = match mesh_canonicalize(w, workspace) {
+    Some(p) => p
+    None => {
+      let norm_ws = station_sys::normalize_realpath_for_os(is_win, workspace)
+      let (pre, segs) = match mesh_split_abs_path(norm_ws, is_win) {
+        Some(v) => v
+        None => return None
+      }
+      if segs.length() == 0 || segs[segs.length() - 1] != "workspace" {
+        return None
+      }
+      // Reconstruct parent path to canonicalize it.
+      let sb = StringBuilder::new()
+      sb.write_string(pre)
+      for i in 0..<(segs.length() - 1) {
+        if i > 0 || pre != "/" {
+          sb.write_string("/")
+        }
+        sb.write_string(segs[i])
+      }
+      let parent_real = match mesh_canonicalize(w, sb.to_string()) {
+        Some(p) => p
+        None => return None
+      }
+      fs::join(parent_real, "workspace")
+    }
+  }
+  if !mesh_path_strictly_within(ws_path, sessions_real, is_win) {
+    return None
+  }
+  let (_, s_segs) = match mesh_split_abs_path(sessions_real, is_win) {
+    Some(v) => v
+    None => return None
+  }
+  let (w_pre, w_segs) = match mesh_split_abs_path(ws_path, is_win) {
+    Some(v) => v
+    None => return None
+  }
+  if w_segs.length() != s_segs.length() + 3 || w_segs[w_segs.length() - 1] != "workspace" {
+    return None
+  }
+  let room_sb = StringBuilder::new()
+  room_sb.write_string(w_pre)
+  for i in 0..<(w_segs.length() - 1) {
+    if i > 0 || w_pre != "/" {
+      room_sb.write_string("/")
+    }
+    room_sb.write_string(w_segs[i])
+  }
+  Some(room_sb.to_string())
+}
+
+fn mesh_has_archived_workspace(w : World, data_dir : String, workspace : String) -> Bool {
+  match mesh_session_room_of(w, data_dir, workspace) {
+    Some(room) =>
+    match fs::try_stat(w, fs::join(room, "workspace.tar.zst")) {
+      Ok(Some(m)) => m.kind == fs::FileKind::File && !fs::is_name_surrogate(m)
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn mesh_missing_or_archived_err(w : World, data_dir : String, workspace : String) -> MeshFileLookupErr {
+  // Pure-Pion single-member tar.zst streaming extraction is deferred; return an explicit
+  // `ArchivedWorkspace` classification (mapped to controlled 404 externally) without reading the archive.
+  if mesh_has_archived_workspace(w, data_dir, workspace) {
+    MeshFileLookupErr::ArchivedWorkspace("file not found")
+  } else {
+    MeshFileLookupErr::NotFound("file not found")
+  }
+}
+
+/// Resolve and open a single validated regular file handle under `<workspace>/uploads/<name>`.
+/// Enforces single-segment leaf validation, component-level containment inside `workspace` and `uploads`,
+/// and `O_NOFOLLOW` regular-file verification.
+fn open_mesh_session_upload(
+  w : World,
+  ctx : StationMeshHttpContext,
+  host : String,
+  key : String,
+  name : String,
+) -> Result[OpenedMeshFile, MeshFileLookupErr] {
+  let workspace = resolve_mesh_session_workspace(w, ctx, host, key)?
+  if !mesh_is_valid_file_leaf(name) {
+    return Err(MeshFileLookupErr::NotFound("file not found"))
+  }
+  let is_win = fs::is_windows()
+  let ws_real = match mesh_canonicalize(w, workspace) {
+    Some(p) => p
+    None => return Err(mesh_missing_or_archived_err(w, ctx.data_dir, workspace))
+  }
+  let uploads_real = match mesh_canonicalize(w, fs::join(ws_real, "uploads")) {
+    Some(p) if mesh_path_strictly_within(p, ws_real, is_win) => p
+    _ => return Err(mesh_missing_or_archived_err(w, ctx.data_dir, workspace))
+  }
+  let target_real = match mesh_canonicalize(w, fs::join(uploads_real, name)) {
+    Some(p) if mesh_path_strictly_within(p, uploads_real, is_win) => p
+    _ => return Err(mesh_missing_or_archived_err(w, ctx.data_dir, workspace))
+  }
+  let (file, size) = match mesh_open_regular_file(w, target_real) {
+    Some(v) => v
+    None => return Err(MeshFileLookupErr::NotFound("file not found"))
+  }
+  Ok(OpenedMeshFile::{ file, size, canonical_path: target_real, mime: mesh_file_mime(name) })
+}
+
+/// If `?thumb=1` is requested for an eligible image > 24 KiB, try `<data_dir>/thumbs/<id>.jpg`
+/// then `<id>.png` (with strict root containment + regular-file checks). On hit, closes the
+/// original handle and returns the thumbnail handle; on miss, returns the original handle untouched.
+fn maybe_swap_mesh_thumbnail(
+  w : World,
+  ctx : StationMeshHttpContext,
+  name : String,
+  orig : OpenedMeshFile,
+) -> OpenedMeshFile {
+  if ctx.data_dir == "" || !mesh_thumb_wanted(name) || orig.size <= MESH_THUMB_SMALL_BYTES {
+    return orig
+  }
+  let is_win = fs::is_windows()
+  let thumbs_real = match mesh_canonicalize(w, fs::join(ctx.data_dir, "thumbs")) {
+    Some(p) => p
+    None => return orig
+  }
+  for id in mesh_thumb_candidate_ids_for_os(is_win, orig.canonical_path) {
+    for pair in [(id + ".jpg", "image/jpeg"), (id + ".png", "image/png")] {
+      let cand_real = match mesh_canonicalize(w, fs::join(thumbs_real, pair.0)) {
+        Some(p) if mesh_path_strictly_within(p, thumbs_real, is_win) => p
+        _ => continue
+      }
+      match mesh_open_regular_file(w, cand_real) {
+        Some((tf, tsize)) => {
+          let _ = fs::close(w, orig.file)
+          return OpenedMeshFile::{ file: tf, size: tsize, canonical_path: cand_real, mime: pair.1 }
+        }
+        None => ()
+      }
+    }
+  }
+  orig
+}
+
+/// Read up to `want` bytes from open handle `f` starting at `offset` via `fs::read_at`.
+/// Returns `(bytes, eof_reached)`. Never reopens the path.
+fn mesh_read_exact_at(w : World, f : fs::File, offset : Int64, want : Int) -> Result[(Bytes, Bool), ioerr::IoError] {
+  if want <= 0 {
+    return Ok((Bytes::new(0), false))
+  }
+  let buf = Bytes::new(want)
+  let mut got = 0
+  while got < want {
+    let rem = want - got
+    let chunk = if got == 0 { buf } else { Bytes::new(rem) }
+    let n = fs::read_at(w, f, offset + got.to_int64(), chunk)?
+    if n == 0 {
+      return Ok((buf.slice(0, got), true))
+    }
+    if got > 0 {
+      chunk.blit_to(buf, 0, got, n)
+    }
+    got = got + n
+  }
+  Ok((buf, false))
+}
+
+/// `GET /sessions/:key/files` (`?name=&thumb=1`): buffered when `<= 8 MiB`, async streaming when `> 8 MiB`.
+fn handle_mesh_session_file(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+  raw_key : String,
+) -> MeshHttpDispatch {
+  let key = mesh_percent_decode(raw_key, false)
+  let pairs = mesh_parse_query_pairs(req.search)
+  let name = mesh_query_first(pairs, "name").unwrap_or("")
+  let want_thumb = mesh_query_first(pairs, "thumb") == Some("1")
+  let opened0 = match open_mesh_session_upload(w, ctx, host, key, name) {
+    Ok(v) => v
+    Err(MeshFileLookupErr::NotFound(msg)) | Err(MeshFileLookupErr::ArchivedWorkspace(msg)) =>
+    return MeshHttpDispatch::Immediate(mesh_http_error_reply(404, msg))
+    Err(MeshFileLookupErr::Internal(msg)) => return MeshHttpDispatch::Immediate(mesh_http_error_reply(500, msg))
+  }
+  let opened = if want_thumb {
+    maybe_swap_mesh_thumbnail(w, ctx, name, opened0)
+  } else {
+    opened0
+  }
+  let headers = mesh_file_headers(opened.mime, None)
+  if opened.size <= MESH_FILE_STREAMED_THRESHOLD {
+    let read_res = mesh_read_exact_at(w, opened.file, 0L, opened.size.to_int())
+    let _ = fs::close(w, opened.file)
+    match read_res {
+      Ok((bytes, early_eof)) =>
+      if early_eof && bytes.length().to_int64() < opened.size {
+        MeshHttpDispatch::Immediate(mesh_http_error_reply(500, "file truncated during read"))
+      } else {
+        MeshHttpDispatch::Immediate(station_mesh::TransportReply::Buffered(200, headers, bytes.to_imm()))
+      }
+      Err(e) => MeshHttpDispatch::Immediate(mesh_http_error_reply(500, e.message))
+    }
+  } else {
+    MeshHttpDispatch::StreamFile(MeshStreamFileJob::{
+      headers,
+      file: opened.file,
+      expected_size: opened.size,
+    })
+  }
+}
+
+/// `GET /sessions/:key/parts` (`?name=&offset=&length=`): ranged read from a single open handle.
+fn handle_mesh_session_part(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+  raw_key : String,
+) -> station_mesh::TransportReply {
+  let key = mesh_percent_decode(raw_key, false)
+  let pairs = mesh_parse_query_pairs(req.search)
+  let offset = match mesh_query_first(pairs, "offset") {
+    None => 0L
+    Some(s) =>
+    match mesh_parse_uint_safe(s) {
+      Some(v) => v
+      None => return mesh_http_error_reply(400, "invalid offset or length")
+    }
+  }
+  let length = match mesh_query_first(pairs, "length") {
+    None => MESH_FILE_MAX_PART
+    Some(s) =>
+    match mesh_parse_uint_safe(s) {
+      Some(v) if v <= MESH_FILE_MAX_PART => v
+      _ => return mesh_http_error_reply(400, "invalid offset or length")
+    }
+  }
+  let name = mesh_query_first(pairs, "name").unwrap_or("")
+  let opened = match open_mesh_session_upload(w, ctx, host, key, name) {
+    Ok(v) => v
+    Err(MeshFileLookupErr::NotFound(msg)) | Err(MeshFileLookupErr::ArchivedWorkspace(msg)) =>
+    return mesh_http_error_reply(404, msg)
+    Err(MeshFileLookupErr::Internal(msg)) => return mesh_http_error_reply(500, msg)
+  }
+  let total = opened.size
+  let want : Int = if offset >= total || length == 0L {
+    0
+  } else {
+    let rem = total - offset
+    if rem < length {
+      rem.to_int()
+    } else {
+      length.to_int()
+    }
+  }
+  let read_res = mesh_read_exact_at(w, opened.file, offset, want)
+  let _ = fs::close(w, opened.file)
+  match read_res {
+    Ok((bytes, early_eof)) =>
+    if early_eof && bytes.length() < want {
+      mesh_http_error_reply(500, "file truncated during read")
+    } else {
+      let headers = mesh_file_headers(opened.mime, Some(total))
+      station_mesh::TransportReply::Buffered(200, headers, bytes.to_imm())
+    }
+    Err(e) => mesh_http_error_reply(500, e.message)
+  }
+}
+
+fn mesh_stream_cancelled(tr : station_mesh::StationMeshTransport, cancel_ch : Channel[Bool]) -> Bool {
+  if tr.is_stopped() {
+    return true
+  }
+  match cancel_ch.try_recv() {
+    Err(()) => false
+    Ok(_) => true
+  }
+}
+
+fn pump_mesh_file_stream_with_hooks(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  stream_id : Int64,
+  file : fs::File,
+  expected_size : Int64,
+  cancel_ch : Channel[Bool],
+  hooks : Option[MeshFileStreamHooks],
+) -> Unit {
+  let receipts : Array[Channel[Bool]] = []
+  let mut offset = 0L
+  let mut chunk_index = 0
+  let mut ok = true
+  let mut need_reset = false
+
+  while ok && offset < expected_size {
+    if chunk_index == 1 {
+      match hooks {
+        Some(hk) =>
+        match hk.before_second_read {
+          Some(gate) => {
+            // Pure bounded synchronization barrier only: never consumes `cancel_ch` or checks `tr.is_stopped()`,
+            // so the production cancellation/shutdown check immediately below always runs unmodified.
+            let _ = gate.recv_timeout(10000L)
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+    if mesh_stream_cancelled(tr, cancel_ch) {
+      ok = false
+      break
+    }
+    let rem = expected_size - offset
+    let want = if rem < MESH_STREAM_CHUNK_BYTES.to_int64() {
+      rem.to_int()
+    } else {
+      MESH_STREAM_CHUNK_BYTES
+    }
+    let chunk = match mesh_read_exact_at(w, file, offset, want) {
+      Ok((bytes, early_eof)) =>
+      if early_eof || bytes.length() < want {
+        need_reset = true
+        ok = false
+        break
+      } else {
+        bytes
+      }
+      Err(_) => {
+        need_reset = true
+        ok = false
+        break
+      }
+    }
+    let mut pushed = false
+    let mut retries = 0
+    while !pushed {
+      if mesh_stream_cancelled(tr, cancel_ch) {
+        ok = false
+        break
+      }
+      let forced_full = match hooks {
+        Some(hk) =>
+        match hk.force_queue_full_once {
+          Some(flag) => flag.fetch_add(-1) > 0
+          None => false
+        }
+        None => false
+      }
+      let push_res = if forced_full { None } else { tr.push_stream_chunk_ack(stream_id, chunk) }
+      match push_res {
+        Some(rc) => {
+          receipts.push(rc)
+          offset = offset + chunk.length().to_int64()
+          chunk_index = chunk_index + 1
+          pushed = true
+          if chunk_index == 1 {
+            match hooks {
+              Some(hk) =>
+              match hk.on_first_chunk_sent {
+                Some(ch) => {
+                  let _ = ch.try_send(())
+                }
+                None => ()
+              }
+              None => ()
+            }
+          }
+        }
+        None => {
+          match hooks {
+            Some(hk) =>
+            match hk.queue_full_retries {
+              Some(cnt) => {
+                let _ = cnt.fetch_add(1)
+              }
+              None => ()
+            }
+            None => ()
+          }
+          if mesh_stream_cancelled(tr, cancel_ch) {
+            ok = false
+            break
+          }
+          if receipts.length() > 0 {
+            let oldest = receipts.remove(0)
+            if oldest.recv() != Some(true) {
+              ok = false
+              break
+            }
+          } else {
+            retries = retries + 1
+            if retries > MESH_STREAM_QUEUE_FULL_MAX_RETRIES {
+              need_reset = true
+              ok = false
+              break
+            }
+            let wait_ms = if retries <= 4 {
+              5L
+            } else if retries <= 16 {
+              15L
+            } else {
+              50L
+            }
+            match cancel_ch.recv_timeout(wait_ms) {
+              Err(()) => ()
+              Ok(_) => {
+                ok = false
+                break
+              }
+            }
+          }
+        }
+      }
+    }
+    if !ok {
+      break
+    }
+    while receipts.length() >= MESH_STREAM_MAX_INFLIGHT {
+      let oldest = receipts.remove(0)
+      if oldest.recv() != Some(true) {
+        ok = false
+        break
+      }
+    }
+  }
+
+  let close_ok = fs::close(w, file) is Ok(_)
+  signal_stream_handle_closed(hooks, close_ok)
+
+  if ok {
+    while receipts.length() > 0 {
+      let oldest = receipts.remove(0)
+      if oldest.recv() != Some(true) {
+        ok = false
+        break
+      }
+    }
+  }
+  if ok && offset == expected_size {
+    let _ = tr.finish_stream(stream_id)
+  } else if need_reset {
+    let _ = tr.reset_stream(stream_id)
+  }
+}
+
+/// Asynchronous file-stream producer using `push_stream_chunk_ack` bounded sliding-window backpressure.
+/// - Always closes `file` on every exit path (EOF, cancel, shutdown, read error, or truncation).
+/// - Calls `finish_stream` ONLY after reading all `expected_size` bytes AND confirming `Some(true)` on every receipt.
+/// - Calls `reset_stream` on any I/O error or unexpected short read/truncation (never sends fake EOF).
+pub fn pump_mesh_file_stream(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  stream_id : Int64,
+  file : fs::File,
+  expected_size : Int64,
+  cancel_ch : Channel[Bool],
+) -> Unit {
+  pump_mesh_file_stream_with_hooks(w, tr, stream_id, file, expected_size, cancel_ch, None)
+}

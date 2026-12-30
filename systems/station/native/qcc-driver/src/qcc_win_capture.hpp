@@ -17,8 +17,16 @@
 #include <string>
 #include <vector>
 
+#include "qcc_input_plan.hpp"
 #include "qcc_protocol.hpp"
 #include "qcc_win_security.hpp"
+
+#ifndef WS_EX_NOACTIVATE
+#define WS_EX_NOACTIVATE 0x08000000L
+#endif
+#ifndef GA_ROOT
+#define GA_ROOT 2
+#endif
 
 namespace comma::qcc::win {
 
@@ -209,6 +217,38 @@ class WinCaptureEngine {
     return build_active_window_info(fg, rc, pid);
   }
 
+  static std::vector<WindowIdentity> enumerate_visible_windows() {
+    std::vector<WindowIdentity> out;
+    auto proc = [](HWND hwnd, LPARAM lparam) -> BOOL {
+      auto* list = reinterpret_cast<std::vector<WindowIdentity>*>(lparam);
+      if (list->size() >= 128) return FALSE;
+      if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+      RECT rc{};
+      if (!GetWindowRect(hwnd, &rc)) return TRUE;
+      const LONG w = rc.right - rc.left;
+      const LONG h = rc.bottom - rc.top;
+      if (w <= 0 || h <= 0) return TRUE;
+      DWORD pid = 0;
+      GetWindowThreadProcessId(hwnd, &pid);
+      if (pid == 0) return TRUE;
+      const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+      WindowIdentity id{};
+      id.window_id = static_cast<int64_t>(reinterpret_cast<uintptr_t>(hwnd));
+      id.pid = static_cast<int64_t>(pid);
+      id.bounds_pt = Rect{
+          static_cast<double>(rc.left),
+          static_cast<double>(rc.top),
+          static_cast<double>(w),
+          static_cast<double>(h),
+      };
+      id.no_activate = (ex & WS_EX_NOACTIVATE) != 0;
+      list->push_back(id);
+      return TRUE;
+    };
+    EnumWindows(proc, reinterpret_cast<LPARAM>(&out));
+    return out;
+  }
+
   int64_t current_geom_gen() {
     std::string crop;
     int max_width = kDefaultMaxWidth;
@@ -232,6 +272,7 @@ class WinCaptureEngine {
 
     const int clamped_max_w = std::clamp(req.max_width, kMinMaxWidth, kMaxMaxWidth);
     CapturePlan plan_before = sample_capture_plan(req.crop, clamped_max_w);
+    auto visible_before = enumerate_visible_windows();
     if (plan_before.src_w <= 0 || plan_before.src_h <= 0 ||
         plan_before.dst_w <= 0 || plan_before.dst_h <= 0) {
       error_code = "capture_failed";
@@ -295,9 +336,18 @@ class WinCaptureEngine {
       return std::nullopt;
     }
 
-    // Verify full snapshot signature (window, PID, crop, output scale, display, monitor DPI) after BitBlt.
+    const Rect crop_rect{
+        static_cast<double>(plan_before.src_x),
+        static_cast<double>(plan_before.src_y),
+        static_cast<double>(plan_before.src_w),
+        static_cast<double>(plan_before.src_h),
+    };
+
+    // Verify full snapshot signature & overlapping crop visible windows (Z-order + bounds) after BitBlt.
     CapturePlan plan_after_blt = sample_capture_plan(req.crop, clamped_max_w);
-    if (plan_after_blt.sig != plan_before.sig) {
+    auto visible_after_blt = enumerate_visible_windows();
+    if (plan_after_blt.sig != plan_before.sig ||
+        !visible_windows_match_in_crop(visible_before, visible_after_blt, crop_rect)) {
       update_geom_gen_for_sig(plan_after_blt.sig);
       error_code = "capture_failed";
       return std::nullopt;
@@ -324,9 +374,11 @@ class WinCaptureEngine {
       return std::nullopt;
     }
 
-    // Re-verify full snapshot signature after encoding before committing the frame.
+    // Re-verify full snapshot signature & overlapping crop visible windows after encoding before committing.
     CapturePlan plan_after_enc = sample_capture_plan(req.crop, clamped_max_w);
-    if (plan_after_enc.sig != plan_before.sig) {
+    auto visible_after_enc = enumerate_visible_windows();
+    if (plan_after_enc.sig != plan_before.sig ||
+        !visible_windows_match_in_crop(visible_before, visible_after_enc, crop_rect)) {
       update_geom_gen_for_sig(plan_after_enc.sig);
       error_code = "capture_failed";
       return std::nullopt;
@@ -345,6 +397,7 @@ class WinCaptureEngine {
     snap.image_width = plan_before.dst_w;
     snap.image_height = plan_before.dst_h;
     snap.active_window = plan_before.active_win;
+    snap.visible_windows = std::move(visible_before);
     snap.secure_input = false;
     snap.jpeg_base64 = base64_encode(jpeg_bytes.data(), jpeg_bytes.size());
     return snap;

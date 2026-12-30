@@ -6,13 +6,37 @@ import { testEpoch } from "@comma/test-utils/test-clock";
 import type { ChatMessage, ChatParticipantStatus } from "@comma/core/chat";
 import type { ReactNode } from "react";
 import { describe, expect, it } from "vitest";
-import { useChatCreatedTasks } from "../../../tasks/useChatCreatedTasks";
+import {
+  type ChatCreatedTask,
+  useChatCreatedTasks,
+} from "../../../tasks/useChatCreatedTasks";
 import type { ActivityFocusTask } from "../activityFocus";
+import { useMediaGeneration } from "../chatMediaGeneration";
 import {
   useActivityFocus,
   useDelegatedMediaGeneration,
   useTaskParticipantFeeds,
 } from "../useActivityFocus";
+
+const makeDelegatedTask = (
+  statusBucket: ChatCreatedTask["statusBucket"],
+  overrides: Partial<ChatCreatedTask> = {}
+): ChatCreatedTask => ({
+  archiveVersion: undefined,
+  conversationId: "t-img",
+  groupId: "group",
+  imageGeneration: true,
+  loopStop: undefined,
+  messageId: "a-1",
+  needsAttention: false,
+  needsInput: false,
+  requestTurnKey: "u-1",
+  statusBucket,
+  title: "Generate a cat image",
+  turnKey: "u-1",
+  version: 1,
+  ...overrides,
+});
 
 // How often the core reads each feed, and what it keeps through reconnects, is tested in
 // packages/core/test/task-workers.test.ts.
@@ -227,10 +251,9 @@ describe("useDelegatedMediaGeneration", () => {
             mode: "following",
             tasks: steps.map(taskOf),
           },
+          conversationKey: "home",
           createdTasks: [],
           enabled: true,
-          groupId: "group",
-          messages: [],
           participantStatus: undefined,
         }),
       {
@@ -292,5 +315,182 @@ describe("useDelegatedMediaGeneration", () => {
     chat.tell({ status: "cancelled" });
     expect(chat.handing).toEqual([]);
     chat.end();
+  });
+
+  it("keeps following a running delegated image task and never resurrects an expired handoff on a later Router turn", () => {
+    const clock = createVirtualUiClock({ start: testEpoch });
+    const uninstall = installUiClock(clock);
+    const core = createScriptedCore();
+    const { rerender, result, unmount } = renderHook(
+      ({
+        conversationKey,
+        enabled,
+        participantStatus,
+        status,
+      }: {
+        conversationKey: string;
+        enabled: boolean;
+        participantStatus: ChatParticipantStatus | undefined;
+        status: ChatCreatedTask["statusBucket"];
+      }) =>
+        useDelegatedMediaGeneration({
+          activityFocus: undefined,
+          conversationKey,
+          createdTasks: [makeDelegatedTask(status)],
+          enabled,
+          participantStatus,
+        }),
+      {
+        initialProps: {
+          conversationKey: "home",
+          enabled: true,
+          participantStatus: undefined as ChatParticipantStatus | undefined,
+          status: "in_progress" as ChatCreatedTask["statusBucket"],
+        },
+        wrapper: ({ children }: { children: ReactNode }) => core.wrap(children),
+      }
+    );
+    expect(result.current.generators).toEqual({ image: ["task:t-img"] });
+
+    // Temporarily pausing the surface (e.g. opening Settings) preserves `made`.
+    rerender({
+      conversationKey: "home",
+      enabled: false,
+      participantStatus: undefined,
+      status: "in_progress",
+    });
+    rerender({
+      conversationKey: "home",
+      enabled: true,
+      participantStatus: undefined,
+      status: "needs_review",
+    });
+    expect([...result.current.handingOff]).toEqual(["image"]);
+    expect(result.current.handingOffTasks).toEqual({ image: ["task:t-img"] });
+
+    // After 15s grace expires, Router becoming active on an unrelated Turn 2 must NOT resurrect handoff.
+    act(() => clock.advance(16_000));
+    expect([...result.current.handingOff]).toEqual([]);
+    rerender({
+      conversationKey: "home",
+      enabled: true,
+      participantStatus: {
+        conversationId: "home",
+        participantId: "router",
+        state: "active",
+        status: "Thinking",
+        updatedAt: 2,
+        waiting: true,
+      },
+      status: "needs_review",
+    });
+    expect([...result.current.handingOff]).toEqual([]);
+
+    // Switching conversationKey clears scoped state synchronously.
+    rerender({
+      conversationKey: "other-conv",
+      enabled: true,
+      participantStatus: undefined,
+      status: "needs_review",
+    });
+    expect([...result.current.handingOff]).toEqual([]);
+    unmount();
+    uninstall();
+  });
+
+  it("preserves MediaRun across temporary enabled=false pause and suppresses cold-start zombie image placeholders", () => {
+    const clock = createVirtualUiClock({ start: testEpoch });
+    const uninstall = installUiClock(clock);
+    const core = createScriptedCore();
+    const { rerender, result, unmount } = renderHook(
+      ({
+        enabled,
+        messages,
+        status,
+      }: {
+        enabled: boolean;
+        messages: readonly ChatMessage[];
+        status: ChatCreatedTask["statusBucket"];
+      }) => {
+        const delegated = useDelegatedMediaGeneration({
+          activityFocus: undefined,
+          conversationKey: "home",
+          createdTasks: [makeDelegatedTask(status)],
+          enabled,
+          messages,
+          participantStatus: undefined,
+        });
+        return useMediaGeneration({
+          activity: undefined,
+          conversationKey: "home",
+          delegated,
+          enabled,
+          messages,
+          participantStatus: undefined,
+          participantStatuses: undefined,
+          streaming: false,
+        });
+      },
+      {
+        initialProps: {
+          enabled: true,
+          messages: [] as readonly ChatMessage[],
+          status: "in_progress" as ChatCreatedTask["statusBucket"],
+        },
+        wrapper: ({ children }: { children: ReactNode }) => core.wrap(children),
+      }
+    );
+    expect(result.current.awaited).toEqual(["image"]);
+
+    // Enter needs_review handoff, then pause surface (e.g. open Settings) for 3s and resume.
+    rerender({ enabled: true, messages: [], status: "needs_review" });
+    expect(result.current.awaited).toEqual(["image"]);
+    rerender({ enabled: false, messages: [], status: "needs_review" });
+    act(() => clock.advance(3_000));
+    rerender({ enabled: true, messages: [], status: "needs_review" });
+    expect(result.current.awaited).toEqual(["image"]);
+
+    // Cold-start on a historical in_progress imageGeneration task whose image already landed after its TaskCard.
+    const landedHistory = [
+      {
+        attachments: [],
+        createdAt: testEpoch,
+        messageId: "a-1",
+        refs: [],
+        role: "assistant",
+        text: "started",
+      },
+      {
+        attachments: [
+          {
+            attachmentIndex: 0,
+            blockType: "image",
+            fileName: "cat.png",
+            mimeType: "image/png",
+          },
+        ],
+        createdAt: testEpoch + 1000,
+        messageId: "a-2",
+        refs: [],
+        role: "assistant",
+        text: "",
+      },
+    ] as unknown as ChatMessage[];
+    const cold = renderHook(
+      () =>
+        useDelegatedMediaGeneration({
+          activityFocus: undefined,
+          conversationKey: "home-cold",
+          createdTasks: [makeDelegatedTask("in_progress")],
+          enabled: true,
+          messages: landedHistory,
+          participantStatus: undefined,
+        }),
+      { wrapper: ({ children }: { children: ReactNode }) => core.wrap(children) }
+    );
+    expect(cold.result.current.generators).toEqual({});
+    cold.unmount();
+    unmount();
+    uninstall();
   });
 });

@@ -1,7 +1,7 @@
 import { Button } from "@comma/ui/components/Button";
 import { ExclamationTriangleIcon } from "@comma/ui/components/icons";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { BftOrgSchedules, BftOrgSchedulesPage } from "./api";
 import { messages } from "./messages";
 import { useApi, useResource } from "./resource";
@@ -25,13 +25,24 @@ export function OrgSchedulesPage({ org }: { org: string }) {
   );
   // Pages read after the first, until the list is read again.
   const [later, setLater] = useState<BftOrgSchedules[]>([]);
+  const pageGenRef = useRef(0);
   const more = useWrite();
-  const load = (page: BftOrgSchedulesPage) =>
-    more.run(
+  const load = (page: BftOrgSchedulesPage) => {
+    const gen = pageGenRef.current;
+    return more.run(
       () => api.orgSchedules(org, undefined, page),
-      (data) => setLater((pages) => [...pages, data])
+      (data) => {
+        if (pageGenRef.current === gen) {
+          setLater((pages) => [...pages, data]);
+        }
+      }
     );
-  const data = loaded.state === "ready" ? mergeOrgPages([loaded.data, ...later]) : null;
+  };
+  const readyData = loaded.state === "ready" ? loaded.data : null;
+  const data = useMemo(
+    () => (readyData ? mergeOrgPages([readyData, ...later]) : null),
+    [readyData, later]
+  );
 
   return (
     <div className="bft-page">
@@ -126,7 +137,9 @@ export function OrgSchedulesPage({ org }: { org: string }) {
                   </div>
                 ) : null
               }
+              missingPresets={data.missing_presets}
               onChanged={() => {
+                pageGenRef.current += 1;
                 setLater([]);
                 refresh();
               }}

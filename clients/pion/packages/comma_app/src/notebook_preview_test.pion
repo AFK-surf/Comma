@@ -4,6 +4,7 @@
 
 import "base64"
 import "comma_app_state"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "pixels"
@@ -307,6 +308,10 @@ test "P-624 a code cell: its number in the gutter beside its first line, what it
   debug_assert(dpg_near(nbt_right(next), 40.0) && dpg_near(dpg_at(t, "later").1, dpg_at(t, "plain").1 + 18.0 + 16.0 + 6.0), "one never run; `gap-xl` between cells")
   debug_assert(dpg_near(dpg_at(t, "kept").0, 56.0) && dpg_near(dpg_at(t, "Words.").0, 48.0), "a raw cell in its box, Markdown at the cells' edge")
   debug_assert(t.query(view::Role::Text, label="In [3]") is Some(_), "read as In [3]")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Text, label="输入 [3]") is Some(_), "the input label keeps its execution count")
+  set_locale(comma_i18n::Locale::En)
   t.dispose()
 }
 

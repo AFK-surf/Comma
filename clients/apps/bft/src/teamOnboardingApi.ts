@@ -99,6 +99,7 @@ export const teamOnboardingSchema = z.object({
     installed: z.boolean(),
     connect_id: nullableText,
     workspace_name: nullableText,
+    bot_name: z.string().nullable().optional(),
     install_url: nullableText,
     manifest_create_url: nullableText,
     missing_scopes: z.array(z.string()).catch([]),

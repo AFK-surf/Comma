@@ -285,7 +285,7 @@ fn start_with_same_team(m : comma_app_state::AppModel, id : String) -> Unit {
   for who in signals::untracked(fn() { same_team(m, id) }) {
     if who.contains("@") { emails.push(who) } else { ids.push(who) }
   }
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::People))
   if signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::People) {
     m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen(ids, false)))
     m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(ids, emails)))
@@ -343,7 +343,7 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
       let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
       let h = f.layer.holder(trigger)
       comma_ui::escape_closes(h, fn() { open.get() }, close)
-      h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+      h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, msg("common_close")) })
       h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(pop : view::View) -> Unit {
         let e = comma_ui::opening(pop, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
         let _ = pop.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs).width(view::Live::Is(Some(comma_ui::tw(72.0))))

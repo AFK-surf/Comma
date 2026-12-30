@@ -111,17 +111,137 @@ fn resolve_task_profile_selection(w : World, data : String, peer : String, works
   choose_task_profile(doc,peer,workspace,managed,req,signals,clock_now_ms(w))
 }
 
+fn task_fallback_efforts(runtime : String) -> Array[String] {
+  if runtime == "agy" || runtime == "kiro" || runtime == "copilot" {
+    ["low", "medium", "high"]
+  } else if runtime == "hermes" || runtime == "cursor" {
+    []
+  } else if runtime == "dsh" {
+    ["low", "medium", "high", "max"]
+  } else if runtime == "pi" {
+    ["minimal", "low", "medium", "high", "xhigh", "max"]
+  } else if runtime == "codex" {
+    ["minimal", "low", "medium", "high", "xhigh"]
+  } else {
+    ["low", "medium", "high", "xhigh", "max"]
+  }
+}
+
+fn task_available_efforts(runtime : String, model : String, check_json : String) -> Array[String] {
+  if model != "" && check_json != "" {
+    match json::parse(check_json) {
+      Ok(doc) => {
+        match json_get_field(doc, "modelEfforts") {
+          Some(catalog) => {
+            match json_get_field(catalog, runtime) {
+              Some(json::JsonValue::JObj(entries)) => {
+                let mut matched : Option[json::JsonValue] = None
+                for f in entries {
+                  if f.key == model {
+                    matched = Some(f.value)
+                    break
+                  }
+                }
+                if matched is None {
+                  let want_key = task_model_key(model)
+                  for f in entries {
+                    if task_model_key(f.key) == want_key {
+                      matched = Some(f.value)
+                      break
+                    }
+                  }
+                }
+                match matched {
+                  Some(json::JsonValue::JArr(items)) => {
+                    let out : Array[String] = []
+                    for item in items {
+                      match item {
+                        json::JsonValue::JStr(s) => out.push(s)
+                        _ => ()
+                      }
+                    }
+                    return out
+                  }
+                  _ => ()
+                }
+              }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  task_fallback_efforts(runtime)
+}
+
+fn task_common_efforts(lists : Array[Array[String]], runtime : String) -> Array[String] {
+  if lists.length() == 0 {
+    return task_fallback_efforts(runtime)
+  }
+  let out : Array[String] = []
+  for level in lists[0] {
+    let mut all_have = true
+    for i in 1..<lists.length() {
+      if !arr_contains_str(lists[i], level) {
+        all_have = false
+        break
+      }
+    }
+    if all_have {
+      out.push(level)
+    }
+  }
+  out
+}
+
+/// Reasoning levels every eligible account offers for a model (aligned with
+/// `systems/station/src/sessions/accounts.ts:158-167` and `pool.ts:66-93`).
+fn task_model_efforts(
+  profiles : Array[json::JsonValue],
+  runtime : String,
+  model : String,
+  pinned : String,
+  signals : Map[String, station_tasks_core::ProfileSignals],
+) -> Array[String] {
+  let lists : Array[Array[String]] = []
+  for p in profiles {
+    if !arr_contains_str(profile_runtimes_for_doc(p), runtime) { continue }
+    let id = profile_id_doc(p)
+    if pinned != "" && id != pinned { continue }
+    if model != "" && task_model_spelling(p, model) == "" { continue }
+    let eff_model = if model != "" { model } else { json_get_str(p, "model").unwrap_or("") }
+    let check_json = match signals.get(id) {
+      Some(s) => s.check_json
+      None => ""
+    }
+    lists.push(task_available_efforts(runtime, eff_model, check_json))
+  }
+  task_common_efforts(lists, runtime)
+}
+
 fn choose_task_profile(doc : json::JsonValue, peer : String, workspace : String, managed : Bool, req : station_tasks_core::TaskProfile, signals : Map[String,station_tasks_core::ProfileSignals], now : Int64) -> Result[station_tasks_core::TaskProfile,String] {
   match json_get_field(doc,"profiles") {
     None | Some(json::JsonValue::JArr(_)) => ()
     _ => return Err("invalid station profiles")
   }
+  if req.runtime != "" && !is_supported_task_runtime(req.runtime) {
+    return Err("unsupported runtime")
+  }
   let profiles = task_profiles(doc)
-  if profiles.length()==0 { return Ok(station_tasks_core::compatibility_profile(req)) }
+  if profiles.length()==0 {
+    if req.runtime == "agy" {
+      return Err("no agy profile configured")
+    }
+    return Ok(station_tasks_core::compatibility_profile(req))
+  }
   let candidates = fn(rt : String) { eligible_task_profiles(doc,profiles,managed,peer.starts_with("salix:"),peer,workspace,rt) }
   let mut runtime = req.runtime
   if runtime=="" {
     for rt in task_runtimes(profiles) {
+      if !is_supported_task_runtime(rt) { continue }
       if candidates(rt).length()==0 { continue }
       if runtime=="" || rt=="claude" { runtime=rt }
     }
@@ -152,8 +272,12 @@ fn choose_task_profile(doc : json::JsonValue, peer : String, workspace : String,
     if req.profile!="" { return Err("no "+runtime+" profile "+req.profile) }
     return Err("no profile has "+req.model+" enabled; enable it on a profile first")
   }
-  let allowed = if runtime=="codex" { "minimal, low, medium, high, xhigh" } else { "low, medium, high, xhigh, max" }
-  if req.effort!="" && !arr_contains_str(allowed.split(", "),req.effort) { return Err("effort must be one of "+allowed) }
+  if req.effort != "" {
+    let allowed = task_model_efforts(profiles, runtime, req.model, req.profile, signals)
+    if !arr_contains_str(allowed, req.effort) {
+      return Err("effort must be one of " + allowed.join(", "))
+    }
+  }
   Ok(station_tasks_core::TaskProfile::{..req,runtime,profile,model})
 }
 

@@ -822,6 +822,7 @@ export const billingPlanSchema = lazySchema(() =>
       grant_period: z.string().nullable().optional(),
       billing_period: z.string().nullable().optional(),
       apple_product_id: z.string().nullable().optional(),
+      credit_multipliers: z.record(z.string(), z.string()).optional(),
     })
     .strip()
 );
@@ -867,6 +868,8 @@ export const billingSummarySchema = lazySchema(() =>
     .object({
       billing_account_id: z.string(),
       current_credits: safeCreditsIntSchema(),
+      held_credits: safeCreditsIntSchema().optional(),
+      available_credits: safeCreditsIntSchema().optional(),
       non_llm_credits: safeCreditsIntSchema().optional(),
       non_llm_credits_expires_at: z.string().nullable().optional(),
       workspace_kind: z.enum(["standard", "guest", "team"]).optional().catch(undefined),

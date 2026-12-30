@@ -1,0 +1,430 @@
+// Multi-run device-mesh admission state machine (`DeviceMeshAdmissions`).
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/mesh/device-mesh.ts
+//
+// Manages per-Connector-run `DeviceMeshFacts` across multiple Workspaces/Groups:
+// - Salix disconnect grace period (`GRACE_MS = 60_000`): during grace, new connections for that
+//   run are refused while existing connections continue until grace or credential expiry.
+// - Sandbox `looks` staleness (`STALE_MS = 180_000`): facts expire if not refreshed by Salix.
+// - Explicit revocation / logout (`set(run_id, None)`): immediately drops the run and increments
+//   the revision so active connections close at once.
+// - Replacement run for the same workspace immediately evicts any dropped run for that workspace.
+
+import "base_codec"
+
+/// How long existing connections outlive a dropped Salix run (60 s).
+pub let GRACE_MS : Int64 = 60000L
+/// How long a Task sandbox (`looks`) keeps facts without a Salix refresh (180 s).
+pub let STALE_MS : Int64 = 180000L
+
+#derive(Eq)
+pub struct DeviceMeshFacts {
+  pub workspace : String
+  pub workspace_was : Array[String]
+  pub grant_keys : Array[GrantKey]
+  pub revocations : Array[Revocation]
+  pub owner : String
+  pub relay_urls : Array[String]
+  pub route_policy : Option[String]
+}
+
+fn non_empty_strings(raw : Option[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  match raw {
+    Some(base_codec::Json::Arr(items)) => {
+      for item in items {
+        match item {
+          base_codec::Json::Str(s) if s != "" => out.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Parse Salix-provided device-mesh facts; returns `None` when workspace or owner is missing/empty.
+pub fn parse_device_mesh_facts(raw : base_codec::Json) -> Option[DeviceMeshFacts] {
+  let workspace = match mesh_json_str(raw, "workspace") {
+    Some(s) if s != "" => s
+    _ => return None
+  }
+  let owner = match mesh_json_str(raw, "owner") {
+    Some(s) if s != "" => s
+    _ => return None
+  }
+  let grant_keys = match base_codec::json_get(raw, "grant_keys") {
+    Some(v) => parse_grant_keys(v)
+    None => []
+  }
+  let revocations = match base_codec::json_get(raw, "revocations") {
+    Some(v) => parse_revocations(v)
+    None => []
+  }
+  Some(DeviceMeshFacts::{
+    workspace,
+    workspace_was: non_empty_strings(base_codec::json_get(raw, "workspace_was")),
+    grant_keys,
+    revocations,
+    owner,
+    relay_urls: non_empty_strings(base_codec::json_get(raw, "relay_urls")),
+    route_policy: mesh_json_str(raw, "route_policy"),
+  })
+}
+
+pub struct DeviceMeshAdmissions {
+  pub looks : Bool
+  stale_ms : Int64
+  runs : Map[Int64, DeviceMeshFacts]
+  hosts : Map[Int64, String]
+  /// Dropped runs mapped to their grace deadline (ms).
+  dropped_until : Map[Int64, Int64]
+  /// `looks` sandbox runs mapped to their staleness deadline (ms).
+  stale_until : Map[Int64, Int64]
+  /// Insertion order of run ids for deterministic iteration.
+  mut run_order : Array[Int64]
+  mut rev : Int64
+  listeners : Map[Int64, () -> Unit]
+  mut next_listener_id : Int64
+}
+
+pub fn DeviceMeshAdmissions::new(looks : Bool, stale_ms : Int64) -> DeviceMeshAdmissions {
+  DeviceMeshAdmissions::{
+    looks,
+    stale_ms: if stale_ms > 0L { stale_ms } else { STALE_MS },
+    runs: Map::new(),
+    hosts: Map::new(),
+    dropped_until: Map::new(),
+    stale_until: Map::new(),
+    run_order: [],
+    rev: 0L,
+    listeners: Map::new(),
+    next_listener_id: 1L,
+  }
+}
+
+pub fn DeviceMeshAdmissions::default() -> DeviceMeshAdmissions {
+  DeviceMeshAdmissions::new(false, STALE_MS)
+}
+
+pub fn DeviceMeshAdmissions::revision(self : DeviceMeshAdmissions) -> Int64 {
+  self.rev
+}
+
+pub fn DeviceMeshAdmissions::listen(self : DeviceMeshAdmissions, listener : () -> Unit) -> Int64 {
+  let id = self.next_listener_id
+  self.next_listener_id = id + 1L
+  self.listeners.set(id, listener)
+  id
+}
+
+pub fn DeviceMeshAdmissions::unlisten(self : DeviceMeshAdmissions, listener_id : Int64) -> Unit {
+  let _ = self.listeners.remove(listener_id)
+}
+
+fn DeviceMeshAdmissions::notify(self : DeviceMeshAdmissions) -> Unit {
+  self.rev = self.rev + 1L
+  let keys = self.listeners.keys()
+  for k in keys {
+    match self.listeners.get(k) {
+      Some(cb) => cb()
+      None => ()
+    }
+  }
+}
+
+fn DeviceMeshAdmissions::remove_run_order(self : DeviceMeshAdmissions, run_id : Int64) -> Unit {
+  let kept : Array[Int64] = []
+  for id in self.run_order {
+    if id != run_id {
+      kept.push(id)
+    }
+  }
+  self.run_order = kept
+}
+
+fn workspaces_overlap(a : DeviceMeshFacts, b : DeviceMeshFacts) -> Bool {
+  if workspace_key(a.workspace, a.workspace_was) == workspace_key(b.workspace, b.workspace_was) {
+    return true
+  }
+  let b_ids = workspace_ids(b.workspace, b.workspace_was)
+  for id in workspace_ids(a.workspace, a.workspace_was) {
+    if b_ids.contains(id) {
+      return true
+    }
+  }
+  false
+}
+
+/// Update the facts for `run_id`; `None` ends admission for `run_id` immediately (logout / revocation).
+pub fn DeviceMeshAdmissions::set(
+  self : DeviceMeshAdmissions,
+  run_id : Int64,
+  facts : Option[DeviceMeshFacts],
+  host : Option[String],
+  now_ms : Int64,
+) -> Unit {
+  let _ = self.dropped_until.remove(run_id)
+  let _ = self.stale_until.remove(run_id)
+  match facts {
+    Some(f) => {
+      if self.looks {
+        self.stale_until.set(run_id, now_ms + self.stale_ms)
+      }
+      if !self.runs.contains(run_id) {
+        self.run_order.push(run_id)
+      }
+      self.runs.set(run_id, f)
+      match host {
+        Some(h) if h != "" => self.hosts.set(run_id, h)
+        _ => {
+          let _ = self.hosts.remove(run_id)
+        }
+      }
+      // A replacement run for the same workspace (including renamed workspace ids) immediately
+      // supersedes any dropped run so revocations take effect without waiting for the old grace timer.
+      let dropped_ids = self.dropped_until.keys()
+      for other in dropped_ids {
+        match self.runs.get(other) {
+          Some(other_facts) if workspaces_overlap(other_facts, f) => {
+            let _ = self.dropped_until.remove(other)
+            let _ = self.stale_until.remove(other)
+            let _ = self.runs.remove(other)
+            let _ = self.hosts.remove(other)
+            self.remove_run_order(other)
+          }
+          _ => ()
+        }
+      }
+      self.notify()
+    }
+    None => {
+      let _ = self.hosts.remove(run_id)
+      if !self.runs.contains(run_id) {
+        return
+      }
+      let _ = self.runs.remove(run_id)
+      self.remove_run_order(run_id)
+      self.notify()
+    }
+  }
+}
+
+/// Mark a Salix run as dropped; starts a grace window (`grace_ms`, default `GRACE_MS`).
+/// During grace, no new connections are admitted for this run, while existing connections remain valid.
+pub fn DeviceMeshAdmissions::dropped(
+  self : DeviceMeshAdmissions,
+  run_id : Int64,
+  grace_ms : Int64,
+  now_ms : Int64,
+) -> Unit {
+  if !self.runs.contains(run_id) || self.dropped_until.contains(run_id) {
+    return
+  }
+  let ms = if grace_ms > 0L { grace_ms } else { GRACE_MS }
+  self.dropped_until.set(run_id, now_ms + ms)
+}
+
+/// Advance virtual/wall time to `now_ms`, expiring any elapsed grace or sandbox-stale deadlines.
+/// Returns `true` if any run expired.
+pub fn DeviceMeshAdmissions::step(self : DeviceMeshAdmissions, now_ms : Int64) -> Bool {
+  let expired : Array[Int64] = []
+  for id in self.dropped_until.keys() {
+    match self.dropped_until.get(id) {
+      Some(deadline) if deadline <= now_ms => expired.push(id)
+      _ => ()
+    }
+  }
+  for id in self.stale_until.keys() {
+    match self.stale_until.get(id) {
+      Some(deadline) if deadline <= now_ms => {
+        if !expired.contains(id) {
+          expired.push(id)
+        }
+      }
+      _ => ()
+    }
+  }
+  if expired.length() == 0 {
+    return false
+  }
+  for id in expired {
+    self.set(id, None, None, now_ms)
+  }
+  true
+}
+
+/// Earliest pending grace or stale deadline in milliseconds, or `None` if no timers are armed.
+pub fn DeviceMeshAdmissions::next_deadline_ms(self : DeviceMeshAdmissions) -> Option[Int64] {
+  let mut earliest : Option[Int64] = None
+  for id in self.dropped_until.keys() {
+    match self.dropped_until.get(id) {
+      Some(d) => {
+        earliest = match earliest {
+          Some(cur) if cur <= d => Some(cur)
+          _ => Some(d)
+        }
+      }
+      None => ()
+    }
+  }
+  for id in self.stale_until.keys() {
+    match self.stale_until.get(id) {
+      Some(d) => {
+        earliest = match earliest {
+          Some(cur) if cur <= d => Some(cur)
+          _ => Some(d)
+        }
+      }
+      None => ()
+    }
+  }
+  earliest
+}
+
+pub fn DeviceMeshAdmissions::host_of(self : DeviceMeshAdmissions, workspace : String) -> Option[String] {
+  if workspace == "" {
+    return None
+  }
+  for run_id in self.run_order {
+    match self.runs.get(run_id) {
+      Some(facts) if workspace_ids(facts.workspace, facts.workspace_was).contains(workspace) => {
+        return self.hosts.get(run_id)
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+pub fn DeviceMeshAdmissions::active(self : DeviceMeshAdmissions) -> Bool {
+  self.runs.length() > 0
+}
+
+pub fn DeviceMeshAdmissions::is_dropped(self : DeviceMeshAdmissions, run_id : Int64) -> Bool {
+  self.dropped_until.contains(run_id)
+}
+
+/// Deduplicated union of every run's `relay_urls`.
+pub fn DeviceMeshAdmissions::relays(self : DeviceMeshAdmissions) -> Array[String] {
+  let out : Array[String] = []
+  for run_id in self.run_order {
+    match self.runs.get(run_id) {
+      Some(facts) => {
+        for url in facts.relay_urls {
+          if !out.contains(url) {
+            out.push(url)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+/// `"relay-first"` only when at least one run exists and every run specifies `"relay-first"`.
+pub fn DeviceMeshAdmissions::route_policy(self : DeviceMeshAdmissions) -> Option[String] {
+  if self.run_order.length() == 0 {
+    return None
+  }
+  for run_id in self.run_order {
+    match self.runs.get(run_id) {
+      Some(facts) => {
+        if facts.route_policy != Some("relay-first") {
+          return None
+        }
+      }
+      None => return None
+    }
+  }
+  Some("relay-first")
+}
+
+/// Admit a new client credential for `peer` at `now_ms`.
+/// Dropped runs (in grace) never admit new connections.
+/// Note: calls `step(now_ms)` first and may trigger `notify()` listeners if a grace/stale deadline elapsed.
+pub fn DeviceMeshAdmissions::admit(
+  self : DeviceMeshAdmissions,
+  credential : String,
+  peer : String,
+  now_ms : Int64,
+) -> Result[Admitted, String] {
+  let _ = self.step(now_ms)
+  if self.runs.length() == 0 {
+    return Err("this computer is in no workspace")
+  }
+  let ws = credential_workspace_unverified(credential)
+  let mut matched : Option[DeviceMeshFacts] = None
+  for run_id in self.run_order {
+    if self.dropped_until.contains(run_id) {
+      continue
+    }
+    match self.runs.get(run_id) {
+      Some(facts) if workspace_ids(facts.workspace, facts.workspace_was).contains(ws) => {
+        matched = Some(facts)
+        break
+      }
+      _ => ()
+    }
+  }
+  let facts = match matched {
+    Some(f) => f
+    None => return Err("credential is for another workspace")
+  }
+  let admitted = match verify_member(
+    credential,
+    facts.grant_keys,
+    workspace_ids(facts.workspace, facts.workspace_was),
+    peer,
+    facts.revocations,
+    comma_accepted(),
+    now_ms / 1000L,
+  ) {
+    Ok(a) => a
+    Err(e) => return Err(e)
+  }
+  if admitted.viewer.sub != facts.owner {
+    return Err("only this computer's owner may reach it")
+  }
+  if read_only(admitted.viewer) {
+    return Err("a read-only member may not reach this computer")
+  }
+  Ok(admitted)
+}
+
+/// Whether an already-admitted credential still holds at `now_ms`.
+/// Note: runs in grace still hold existing connections until grace expires or credential expires.
+/// Note: calls `step(now_ms)` first and may trigger `notify()` listeners if a grace/stale deadline elapsed.
+pub fn DeviceMeshAdmissions::holds(self : DeviceMeshAdmissions, admitted : Admitted, now_ms : Int64) -> Bool {
+  let _ = self.step(now_ms)
+  if exp_to_ms(admitted.exp) <= now_ms {
+    return false
+  }
+  for run_id in self.run_order {
+    match self.runs.get(run_id) {
+      Some(facts) => {
+        if workspace_ids(facts.workspace, facts.workspace_was).contains(admitted.viewer.workspace) &&
+        facts.owner == admitted.viewer.sub &&
+        !revoked(admitted, facts.revocations) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+/// Whether the admitted principal may view this device at `now_ms`.
+/// Note: delegates to `holds()`, which calls `step(now_ms)` and may trigger `notify()` listeners.
+pub fn DeviceMeshAdmissions::may_view(self : DeviceMeshAdmissions, admitted : Admitted, now_ms : Int64) -> Bool {
+  self.holds(admitted, now_ms)
+}
+
+/// Whether the admitted principal may control this device at `now_ms`.
+/// Note: delegates to `holds()`, which calls `step(now_ms)` and may trigger `notify()` listeners.
+pub fn DeviceMeshAdmissions::may_control(self : DeviceMeshAdmissions, admitted : Admitted, now_ms : Int64) -> Bool {
+  !self.looks && self.holds(admitted, now_ms) && !read_only(admitted.viewer)
+}

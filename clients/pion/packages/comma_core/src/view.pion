@@ -7,6 +7,10 @@ pub fn Core::session(self : Core) -> comma_protocol::SessionSnapshot {
   self.snapshot
 }
 
+pub fn Core::page_language(self : Core) -> String {
+  self.page_locale
+}
+
 pub fn Core::config(self : Core) -> comma_protocol::CommaConfig {
   self.config
 }

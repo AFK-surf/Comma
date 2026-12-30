@@ -391,6 +391,12 @@ export class CoreHostService {
     this.#voiceCall = voiceCall;
   }
 
+  setLoopbackPages(pages: UtilityDesktopStart["pages"]): void {
+    if (!this.#desktop) return;
+    this.#desktop.start.pages = pages;
+    this.#post({ type: "loopback-pages", pages });
+  }
+
   /** Tells the core what the voice call socket did. */
   voiceCallEvent(event: VoiceCallSocketEvent): void {
     this.#post({ type: "voice-call-event", event });

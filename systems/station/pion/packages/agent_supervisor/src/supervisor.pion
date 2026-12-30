@@ -749,6 +749,11 @@ pub fn AgentSessionHandle::prompt(
               p.owner = Some(req_id)
               p.superseded.clear()
               p.arm_stall(host_shim::now_ms())
+              agy_append_kept_lines(
+                p.profile_home,
+                p.session_id,
+                [agy_kept_user_line(text, agy_iso_ms(host_shim::wall_ms()))],
+              )
             }
             None => ()
           }
@@ -789,6 +794,11 @@ pub fn AgentSessionHandle::steer(
           }
           p.owner = Some(req_id)
           p.arm_stall(host_shim::now_ms())
+          agy_append_kept_lines(
+            p.profile_home,
+            p.session_id,
+            [agy_kept_user_line(text, agy_iso_ms(host_shim::wall_ms()))],
+          )
           Ok(true)
         }
         Err(e) => Err(e)
@@ -897,6 +907,33 @@ fn AgentSessionHandle::fail_agy_open_and_close(
   out.push(RuntimeEvent::Closed(msg))
 }
 
+/// Idempotently flushes any buffered `AgyLive` text and unfinished tool calls (`ok: false`)
+/// to `<profile_home>/agy-sessions/<id>.jsonl` without synthesizing a normal `end` line.
+/// Shared across timeout, process exit, `cancel`, and `close` (aligned with `agy.ts:660-674`).
+fn AgentSessionHandle::flush_agy_live_to_transcript(
+  self : AgentSessionHandle,
+  p : AgyParser,
+  out : Option[Array[RuntimeEvent]],
+) -> Unit {
+  let _ = self
+  agy_append_kept_lines(p.profile_home, p.session_id, p.pending_kept)
+  let ended = p.live.end()
+  match out {
+    Some(evs) => {
+      for k in 0..<ended.length() {
+        evs.push(RuntimeEvent::Live(ended[k]))
+      }
+    }
+    None => ()
+  }
+  agy_append_kept_lines(p.profile_home, p.session_id, p.live.take_kept())
+  p.busy = false
+  p.aborting = false
+  p.owner = None
+  p.superseded.clear()
+  p.stall_deadline_ms = 0L
+}
+
 fn AgentSessionHandle::fail_agy_turn_and_close(
   self : AgentSessionHandle,
   sup : Supervisor,
@@ -905,15 +942,7 @@ fn AgentSessionHandle::fail_agy_turn_and_close(
   msg : String,
   out : Array[RuntimeEvent],
 ) -> Unit {
-  let ended = p.live.end()
-  for k in 0..<ended.length() {
-    out.push(RuntimeEvent::Live(ended[k]))
-  }
-  p.busy = false
-  p.aborting = false
-  p.owner = None
-  p.superseded.clear()
-  p.stall_deadline_ms = 0L
+  self.flush_agy_live_to_transcript(p, Some(out))
   if !self.closed_emitted {
     let _ = sup.cancel(self.event_id, 100L, 100L)
     self.closed_emitted = true
@@ -1089,6 +1118,7 @@ pub fn AgentSessionHandle::step(
                   Some(p) => {
                     let prev_stage_rank = agy_stage_rank(p.stage)
                     let r = p.feed_line(line)
+                    agy_append_kept_lines(p.profile_home, p.session_id, p.pending_kept)
                     let stage_advanced = agy_stage_rank(p.stage) != prev_stage_rank
                     // Re-arm (or disarm while a tool call is open) stall deadline using `recv_ms`.
                     p.arm_stall(recv_ms)
@@ -1218,17 +1248,7 @@ pub fn AgentSessionHandle::step(
             None => ()
           }
           match self.agy {
-            Some(p) => {
-              let ended = p.live.end()
-              for k in 0..<ended.length() {
-                out.push(RuntimeEvent::Live(ended[k]))
-              }
-              p.busy = false
-              p.aborting = false
-              p.owner = None
-              p.superseded.clear()
-              p.stall_deadline_ms = 0L
-            }
+            Some(p) => self.flush_agy_live_to_transcript(p, Some(out))
             None => ()
           }
           out.push(RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::Exited, why)))
@@ -1247,6 +1267,10 @@ pub fn AgentSessionHandle::cancel(
   grace_ms : Int64 = DEFAULT_GRACE_MS,
   kill_wait_ms : Int64 = DEFAULT_KILL_WAIT_MS,
 ) -> Result[CancelOutcome, SupervisorError] {
+  match self.agy {
+    Some(p) => self.flush_agy_live_to_transcript(p, None)
+    None => ()
+  }
   self.closed_emitted = true
   let res = sup.cancel(self.event_id, grace_ms, kill_wait_ms)
   cleanup_temp_files(self.temp_files)
@@ -1254,6 +1278,10 @@ pub fn AgentSessionHandle::cancel(
 }
 
 pub fn AgentSessionHandle::close(self : AgentSessionHandle, sup : Supervisor) -> Unit {
+  match self.agy {
+    Some(p) => self.flush_agy_live_to_transcript(p, None)
+    None => ()
+  }
   self.closed_emitted = true
   sup.close(self.event_id)
   cleanup_temp_files(self.temp_files)

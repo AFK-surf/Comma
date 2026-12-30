@@ -4,6 +4,43 @@ defmodule CommaWeb.ProactiveResearchTest do
   alias CommaWeb.{MemberPortrait, ProactiveCheck, ProactiveEvidence, ProactiveResearch}
   alias SalixAgent.Tools.Web
 
+  test "web reads inherit the caller deadline and one-argument replay readers still work" do
+    url = "https://dexweekly.example/issues/373"
+    queries = [%{"source" => "web_read", "query" => url}]
+    owner = self()
+
+    env = %{
+      web_read: fn ^url, deadline ->
+        send(owner, {:deadline, deadline})
+        [%{"title" => "News"}]
+      end
+    }
+
+    for {opts, limit} <- [{[], 12_000}, {[timeout_ms: 2_000], 2_000}] do
+      start = SystemsClock.monotonic_time(:millisecond)
+      assert [%{"matches" => [%{"title" => "News"}]}] = ProactiveResearch.run(queries, env, opts)
+      assert_received {:deadline, deadline}
+      assert deadline >= start + limit
+      assert deadline <= SystemsClock.monotonic_time(:millisecond) + limit
+    end
+
+    earlier = SystemsClock.monotonic_time(:millisecond) + 1_000
+    ProactiveResearch.run(queries, env, timeout_ms: 2_000, deadline_ms: earlier)
+    assert_received {:deadline, ^earlier}
+
+    start = SystemsClock.monotonic_time(:millisecond)
+
+    assert %{findings: [%{"matches" => [%{"title" => "News"}]}]} =
+             CommaWeb.ProactiveBriefing.run_research(queries, env, timeout_ms: 3_000)
+
+    assert_received {:deadline, outer}
+    assert outer >= start + 3_000
+    assert outer <= SystemsClock.monotonic_time(:millisecond) + 3_000
+
+    replay = %{web_read: fn ^url -> [%{"title" => "Replay"}] end}
+    assert [%{"matches" => [%{"title" => "Replay"}]}] = ProactiveResearch.run(queries, replay)
+  end
+
   test "Web.public_url?/1 rejects private, loopback, internal names and userinfo URLs" do
     assert Web.public_url?("https://developer.apple.com/testflight/in-app-purchases")
     assert Web.public_url?("https://dexweekly.example/issues/373")

@@ -222,8 +222,15 @@ pub fn inbox_thread_row(
   }
   let when = fn() { relative_words(live().bar.last_reply_at_ms, m.clock.get()) }
   let _ = inbox_row(parent, inbox_thread_item(first), selected, unread, when, fn() {
-    m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen(root)))
-    on_open()
+    if wants_background_tab(m) {
+      m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+        comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::InboxOpen(comma_app_state::inbox_thread_id(root))),
+        true,
+      )))
+    } else {
+      m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen(root)))
+      on_open()
+    }
   }, avatar=fn(slot : view::View) { let _ = comma_ui::inbox_origin_avatar(slot, origin) }, subtitle=fn() { "" }, title_by=message, label_by=label, layer=f.layer, unified=true, actions=fn() {
     let t = signals::untracked(live)
     let b = t.bar

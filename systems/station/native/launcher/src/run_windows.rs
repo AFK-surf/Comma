@@ -126,7 +126,15 @@ impl Os for System {
         command.arg("run").arg("--app").arg(app).arg("--data").arg(&self.options.data).arg("--launcher-pipe").arg(&name).arg("--launcher-ports").arg(ports);
         command.args(self.options.passed_on());
         command.stdin(Stdio::null()).creation_flags(CREATE_NEW_PROCESS_GROUP);
-        let mut child = command.spawn()?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(ref s) = stamp {
+                    self.engines.invalidate_probe(s.path());
+                }
+                return Err(error);
+            }
+        };
         let pid = child.id();
         // Its exit, seen from a thread of its own: a handle of its process to wait on.
         // SAFETY: a handle of ours, closed by OwnedHandle.
@@ -162,8 +170,12 @@ impl Os for System {
         self.engines.is_pion(pid)
     }
 
-    fn record_exit(&mut self, pid: u32, unexpected: bool, how: &str) -> bool {
+    fn record_exit(&mut self, pid: u32, unexpected: bool, how: &str) -> crate::lifecycle::ExitAction {
         self.engines.ended(pid, unexpected, how)
+    }
+
+    fn record_stable(&mut self, pid: u32) -> bool {
+        self.engines.stable(pid)
     }
 
     fn parent_gone(&mut self) -> bool {

@@ -1,0 +1,208 @@
+// End-to-end integration tests for widget data refresh rolling numbers across
+// `ui_widget_live_node` v5 and CIR payload rebuilds:
+// - Cold mount is silent (0 timers/frames).
+// - External payload refresh holds old value + old delta ink for 2000ms then rolls
+//   with `tree_laid == 0` on every animation frame.
+// - Non-numeric values snap immediately.
+// - Local interactive state updates (both v5 and CIR `state_rev`) and `size`
+//   changes snap with 0ms lag (`roll_refresh` strictly transient).
+// - `DuvKept::metric_prune` and 256-entry cap prevent unbounded slot growth.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn du_rolling_payload(stars : Int, delta : String, delta_dir : String, meeting : String, servings : Int) -> String {
+  "{\"version\":5,\"state\":{\"servings\":" +
+  servings.to_string() +
+  "},\"summary\":\"Metrics\",\"view\":{\"type\":\"surface\",\"children\":[" +
+  "{\"type\":\"metric\",\"label\":\"Stars\",\"value\":" +
+  stars.to_string() +
+  ",\"unit\":\"star\",\"delta\":{\"value\":\"" +
+  delta +
+  "\",\"direction\":\"" +
+  delta_dir +
+  "\"}}," +
+  "{\"type\":\"metric\",\"label\":\"Meeting\",\"value\":\"" +
+  meeting +
+  "\"}," +
+  "{\"type\":\"metric\",\"label\":\"Flour\",\"value\":\"{servings * 75}\",\"unit\":\"g\"}," +
+  "{\"type\":\"button\",\"label\":\"+1\",\"action\":{\"inc\":\"servings\",\"by\":1,\"max\":10}}" +
+  "]}}"
+}
+
+fn du_cir_rolling_payload(stars : Int, delta : String) -> String {
+  "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"CIR Metrics\",\"clock\":\"none\",\"consts\":[1,100],\"data\":{\"stars\":" +
+  stars.to_string() +
+  ",\"delta\":\"" +
+  delta +
+  "\"},\"state\":{\"n\":{\"type\":\"number\",\"init\":2,\"persist\":true}},\"exprs\":[[\"data\",\"stars\"],[\"data\",\"delta\"],[\"mul\",[\"state\",\"n\"],[\"const\",1]],[\"const\",0]],\"handlers\":[[[\"inc\",\"n\",3]]],\"nodes\":[" +
+  "{\"type\":\"Surface\",\"props\":{\"title\":\"Live\"},\"children\":[1,2,3]}," +
+  "{\"type\":\"Metric\",\"props\":{\"label\":\"Stars\",\"value\":{\"$expr\":0},\"delta\":{\"value\":{\"$expr\":1},\"direction\":\"up\"}}}," +
+  "{\"type\":\"Metric\",\"props\":{\"label\":\"Local\",\"value\":{\"$expr\":2}}}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"Bump\"},\"onPress\":0}" +
+  "],\"root\":0}"
+}
+
+fn du_has_word(t : ui::Tester, w : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == w {
+      return true
+    }
+  }
+  false
+}
+
+fn du_word_ink(t : ui::Tester, w : String) -> Option[Int64] {
+  for d in t.drawn() {
+    if d.words == w {
+      return Some(d.ink)
+    }
+  }
+  None
+}
+
+test "widget live refresh (v5): cold mount is silent, payload refresh rolls after 2s, local interaction & size switch snap at once" {
+  ui::set_reduced_motion(Some(false))
+  let payload = signals::signal(du_rolling_payload(2373, "7", "up", "11:00 AM", 3))
+  let size = signals::signal(ViewSize::Large)
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(box : view::View) -> Unit {
+      let _ = box.width(view::Live::Is(Some(420.0)))
+      ui_widget_live_node(
+        box,
+        m,
+        fn() { comma_app_state::UiWidget::{ ..du_widget, payload_json: payload.get(), state_key: "roll-widget" } },
+        size=fn() { size.get() },
+        expand=fn() { () },
+      )
+    })
+  }, w=480.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "2,373"), "cold mount shows 2,373")
+  debug_assert(du_has_word(t, "↑ 7"), "cold mount shows delta ↑ 7")
+  debug_assert(du_has_word(t, "11:00 AM"), "cold mount shows 11:00 AM")
+  debug_assert(du_has_word(t, "225"), "cold mount shows interactive metric 225")
+  debug_assert(t.wanted_why() == "", "cold mount idle asks for 0 frames/timers: \{t.wanted_why()}")
+
+  // Local user click updates interactive metric immediately (0ms lag).
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label="+1").rect
+  t.tap(bx + bw * 0.5, by + bh * 0.5)
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "300") && !du_has_word(t, "225"), "local button click updates metric immediately")
+  t.run_for(600.0)
+  debug_assert(t.wanted_why() == "", "local button click schedules 0 rolling timers (only save debounce): \{t.wanted_why()}")
+
+  // Switching widget ViewSize without payload change must NOT trigger any roll.
+  size.set(ViewSize::Expanded)
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "2,373") && du_has_word(t, "300"), "size switch keeps values intact")
+  debug_assert(t.wanted_why() == "", "size switch schedules 0 rolling timers")
+
+  // External widget data refresh arrives: non-numeric snaps immediately, numeric holds old value for 2000ms.
+  payload.set(du_rolling_payload(2380, "14", "up", "11:30 AM", 3))
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "11:30 AM"), "meeting time snaps immediately")
+  debug_assert(du_has_word(t, "2,373"), "stars holds old value during 2s wait")
+  debug_assert(du_has_word(t, "↑ 7"), "delta holds old value during 2s wait")
+
+  // Cross 2000ms boundary: rolling starts and animates with laid == 0 && tree_laid == 0.
+  t.advance(2010.0)
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "2,3"), "unchanged prefix stays static while changed digits roll")
+
+  let mut max_tree_laid = 0
+  for _ in 0..<20 {
+    t.frame(ms=16.0)
+    let fp = t.frame_perf()
+    if fp.tree_laid > max_tree_laid {
+      max_tree_laid = fp.tree_laid
+    }
+  }
+  debug_assert(max_tree_laid == 0, "rolling frames trigger 0 tree layout: \{max_tree_laid}")
+
+  // After settle: back to settled plain text nodes with 0 running frames/timers.
+  t.run_shown(350.0)
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "2,380"), "stars settled to 2,380")
+  debug_assert(du_has_word(t, "↑ 14"), "delta settled to ↑ 14")
+  debug_assert(t.wanted_why() == "", "settled widget asks for 0 frames/timers: \{t.wanted_why()}")
+
+  // Verify delta ink sync: during a 2s pending wait on a numeric delta whose direction stays "up" -> "up",
+  // the value holds old ink until roll starts, while a direction flip "↑ 14" -> "↓ 5" snaps immediately.
+  let up_ink = du_word_ink(t, "↑ 14")
+  payload.set(du_rolling_payload(2390, "5", "down", "11:30 AM", 3))
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "↓ 5"), "direction prefix swap snaps delta immediately")
+  let down_ink = du_word_ink(t, "↓ 5")
+  debug_assert(up_ink != down_ink, "delta ink updated on direction change")
+  debug_assert(du_has_word(t, "2,380"), "stars still holds 2,380 for 2s")
+
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "widget live refresh (CIR): local state_rev click snaps at 0ms while external payload refresh rolls after 2s" {
+  ui::set_reduced_motion(Some(false))
+  let payload = signals::signal(du_cir_rolling_payload(1310, "5%"))
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(box : view::View) -> Unit {
+      let _ = box.width(view::Live::Is(Some(420.0)))
+      ui_widget_live_node(
+        box,
+        m,
+        fn() { comma_app_state::UiWidget::{ ..du_widget, payload_json: payload.get(), state_key: "cir-roll-widget" } },
+        size=fn() { ViewSize::Large },
+        expand=fn() { () },
+      )
+    })
+  }, w=480.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "1310"), "CIR cold mount shows 1310; got: \{joined(drawn_words(t))}")
+  debug_assert(du_has_word(t, "200"), "CIR cold mount shows local 200")
+  debug_assert(t.wanted_why() == "", "CIR cold mount asks for 0 frames/timers: \{t.wanted_why()}")
+
+  // External CIR payload refresh arrives: holds 1310 for 2s, then rolls to 1324.
+  payload.set(du_cir_rolling_payload(1324, "9%"))
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "1310"), "CIR refresh holds old 1310 during 2s wait")
+  t.advance(2010.0)
+  t.frame(ms=16.0)
+  t.run_shown(650.0)
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "1324"), "CIR refresh settled to 1324")
+  debug_assert(du_has_word(t, "↑ 9%"), "CIR delta settled to ↑ 9%")
+  debug_assert(t.wanted_why() == "", "CIR settled asks for 0 frames/timers")
+
+  // Local CIR button click triggers `cir_draw_live` via `state_rev`: must snap Local 200 -> 300 at 0ms
+  // because `roll_refresh` was reset to false right after sync `cir_mount` returned.
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label="Bump").rect
+  t.tap(bx + bw * 0.5, by + bh * 0.5)
+  t.frame(ms=16.0)
+  debug_assert(du_has_word(t, "300") && !du_has_word(t, "200"), "CIR local click updates metric immediately at 0ms")
+  t.run_for(600.0)
+  debug_assert(t.wanted_why() == "", "CIR local click schedules 0 rolling timers: \{t.wanted_why()}")
+
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "DuvKept metric slot cache prunes stale keys and enforces 256 cap" {
+  let kept = DuvKept::new()
+  for i in 0..<300 {
+    kept.metric_set("metric:slot_\{i}:0", i.to_string())
+  }
+  debug_assert(kept.metric_vals.length() <= 256, "metric_vals capped at 256: \{kept.metric_vals.length()}")
+  kept.metric_set("metric:keep_a:0", "100")
+  kept.metric_set("metric:keep_b:0", "200")
+  kept.metric_prune(["metric:keep_a:0"])
+  debug_assert(kept.metric_vals.length() == 1, "metric_prune keeps only active slots: \{kept.metric_vals.length()}")
+  debug_assert(kept.metric_get("metric:keep_a:0") == Some("100"), "active slot preserved")
+  debug_assert(kept.metric_get("metric:keep_b:0") is None, "stale slot pruned")
+}

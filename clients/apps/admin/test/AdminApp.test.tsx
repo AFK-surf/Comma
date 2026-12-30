@@ -1,6 +1,7 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import { screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { observabilityLinksForApiBaseUrl } from "../src/AdminApp";
 import { adminTestSession, adminTestSessionId, mountAdminApp } from "./app";
 import { jsonResponse } from "./http";
@@ -816,85 +817,110 @@ describe("AdminApp", () => {
     expect(dashboard).toHaveAttribute("data-sidebar-collapsed", "false");
   });
 
-  it("uses a bounded codes table and scopes redemptions to the selected code", async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input));
+  it.each(["en", "zh-CN"] as const)(
+    "uses a bounded codes table and scopes redemptions to the selected code in %s",
+    async (locale) => {
+      initializeCommaI18n([locale]);
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      const zh = locale === "zh-CN";
 
-      switch (url.pathname) {
-        case "/v1/comma/admin/users":
-          return jsonResponse({
-            data: [],
-            has_more: false,
-            next_cursor: null,
-          });
-        case "/v1/comma/admin/billing/redeem-codes":
-          return jsonResponse({
-            data: [
-              {
-                id: "code_legacy",
-                display_prefix: "COMMA-LEGACY",
-                package_code: "comma_monthly",
-                package_version: "v1",
-                code_type: "credit_grant",
-                status: "active",
-              },
-            ],
-          });
-        case "/v1/comma/admin/billing/package-versions":
-          return jsonResponse({
-            data: [
-              {
-                id: "pkg_v2",
-                package_code: "comma_monthly",
-                package_name: "Comma Monthly",
-                version: "v2",
-                surface: "comma",
-                kind: "subscription",
-                grant_credits: 100,
-                grant_period: "month",
-                status: "active",
-              },
-            ],
-          });
-        case "/v1/comma/admin/billing/redemptions":
-          expect(url.searchParams.get("redeem_code_id")).toBe("code_legacy");
-          expect(url.searchParams.get("limit")).toBe("100");
-          return jsonResponse({
-            data: [
-              {
-                id: "redemption_1",
-                redeem_code_id: "code_legacy",
-                billing_account_id: "billing_1",
-                product_owner_type: "workspace",
-                product_owner_id: "workspace_1",
-                source_type: "redeem_code",
-                status: "applied",
-              },
-            ],
-          });
-        default:
-          return jsonResponse({ error: "not_found" }, 404);
-      }
-    });
-    const user = userEvent.setup({ delay: null });
-    await mountAdminApp(fetchMock);
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
 
-    await user.click(screen.getByRole("button", { name: "Redeem codes" }));
-    expect(await find(() => screen.getByText("COMMA-LEGACY"))).toBeInTheDocument();
-    expect(screen.getByText("comma_monthly@v1")).toBeInTheDocument();
-    expect(screen.getByText(/latest 1 of up to 100 code records/i)).toBeInTheDocument();
+        switch (url.pathname) {
+          case "/v1/comma/admin/users":
+            return jsonResponse({
+              data: [],
+              has_more: false,
+              next_cursor: null,
+            });
+          case "/v1/comma/admin/billing/redeem-codes":
+            return jsonResponse({
+              data: [
+                {
+                  id: "code_legacy",
+                  display_prefix: "COMMA-LEGACY",
+                  package_code: "comma_monthly",
+                  package_version: "v1",
+                  code_type: "credit_grant",
+                  status: "active",
+                },
+              ],
+            });
+          case "/v1/comma/admin/billing/package-versions":
+            return jsonResponse({
+              data: [
+                {
+                  id: "pkg_v2",
+                  package_code: "comma_monthly",
+                  package_name: "Comma Monthly",
+                  version: "v2",
+                  surface: "comma",
+                  kind: "subscription",
+                  grant_credits: 100,
+                  grant_period: "month",
+                  status: "active",
+                },
+              ],
+            });
+          case "/v1/comma/admin/billing/redemptions":
+            expect(url.searchParams.get("redeem_code_id")).toBe("code_legacy");
+            expect(url.searchParams.get("limit")).toBe("100");
+            return jsonResponse({
+              data: [
+                {
+                  id: "redemption_1",
+                  redeem_code_id: "code_legacy",
+                  billing_account_id: "billing_1",
+                  product_owner_type: "workspace",
+                  product_owner_id: "workspace_1",
+                  source_type: "redeem_code",
+                  status: "applied",
+                },
+              ],
+            });
+          default:
+            return jsonResponse({ error: "not_found" }, 404);
+        }
+      });
+      const user = userEvent.setup({ delay: null });
+      await mountAdminApp(fetchMock);
 
-    const manageCodeButton = screen.getByRole("button", { name: "Manage" });
-    await user.click(manageCodeButton);
-    const dialog = await find(() =>
-      screen.getByRole("dialog", { name: "COMMA-LEGACY" })
-    );
-    expect(await find(() => within(dialog).getByText("billing_1"))).toBeInTheDocument();
-    expect(within(dialog).getByText("workspace:workspace_1")).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(/latest 1 of up to 100 scoped records/i)
-    ).toBeInTheDocument();
-  });
+      await user.click(
+        screen.getByRole("button", { name: zh ? "兑换码" : "Redeem codes" })
+      );
+      expect(await find(() => screen.getByText("COMMA-LEGACY"))).toBeInTheDocument();
+      expect(screen.getByText("comma_monthly@v1")).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          zh
+            ? "已显示最新 1 条兑换码记录（最多 100 条）"
+            : /latest 1 of up to 100 code records/i
+        )
+      ).toBeInTheDocument();
+
+      const manageCodeButton = screen.getByRole("button", {
+        name: zh ? "管理" : "Manage",
+      });
+      await user.click(manageCodeButton);
+      const dialog = await find(() =>
+        screen.getByRole("dialog", { name: "COMMA-LEGACY" })
+      );
+      expect(
+        await find(() => within(dialog).getByText("billing_1"))
+      ).toBeInTheDocument();
+      expect(within(dialog).getByText("workspace:workspace_1")).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(
+          zh
+            ? "已显示最新 1 条使用记录（最多 100 条）"
+            : /latest 1 of up to 100 scoped records/i
+        )
+      ).toBeInTheDocument();
+    }
+  );
 
   it("keeps a one-time support token visible when the user refetch fails", async () => {
     let detailReads = 0;
@@ -1062,4 +1088,51 @@ describe("AdminApp", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Load more" })).toBeInTheDocument();
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "shows the registered client count in %s",
+    async (locale) => {
+      initializeCommaI18n([locale]);
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      const zh = locale === "zh-CN";
+      const user = userEvent.setup({ delay: null });
+      await mountAdminApp(
+        vi.fn(async (input: RequestInfo | URL) => {
+          const oauth =
+            new URL(String(input)).pathname === "/v1/comma/admin/oauth-clients";
+          return jsonResponse({
+            data: oauth
+              ? [
+                  {
+                    id: "oauth_sync",
+                    name: "Sync",
+                    confidential: true,
+                    first_party: false,
+                    redirect_uris: ["https://sync.example.com/callback"],
+                    disabled_at: null,
+                    created_at: "2026-09-01T10:00:00Z",
+                  },
+                ]
+              : [],
+            has_more: false,
+            next_cursor: null,
+          });
+        })
+      );
+      await user.click(
+        screen.getByRole("button", { name: zh ? "OAuth 客户端" : "OAuth clients" })
+      );
+      expect(
+        await find(() =>
+          screen.getByText(
+            zh
+              ? "已显示 1 个已登记客户端（最多 200 个）"
+              : "Showing 1 of up to 200 registered clients"
+          )
+        )
+      ).toBeInTheDocument();
+    }
+  );
 });

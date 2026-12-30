@@ -1,0 +1,765 @@
+// Deterministic unit and real-loopback E2E tests for KR3 Batch 0:
+// - `station_mesh_http.pion`: `GET /overview` + strict `eligible_task_profiles` isolation + `workspace_was`
+//   + `/screens/*` 404 + 501 fallback + corrupted config 500 + idempotent headers
+// - `should_advertise_device_mesh`: `COMMA_STATION_MESH_EXPERIMENTAL` default-off gate
+// - Production `SalixMeshBridge` + `StationMeshTransport` + `run_station_mesh_http_loop` UDP loopback E2E
+
+import "base_codec"
+import "fs"
+import "host_runtime"
+import "json"
+import "station_mesh"
+import "station_store"
+
+fn mesh_http_test_req(
+  method : String,
+  path : String,
+  host : Option[String],
+  workspace : String,
+  pre_allowlist : Bool,
+) -> station_mesh::TransportRequest {
+  let (clean_path, search) = station_mesh::split_path_query(path)
+  station_mesh::TransportRequest::{
+    stream_id: 42L,
+    peer: "peer_test_01",
+    admitted: station_mesh::Admitted::{
+      viewer: station_mesh::Viewer::{
+        sub: "u_lin",
+        email: "lin@example.com",
+        name: "Lin",
+        role: "owner",
+        workspace,
+        device: "dev_01",
+      },
+      exp: 1900000000L,
+      iat: 1700000000L,
+      sid: "sid_01",
+    },
+    method,
+    path,
+    clean_path,
+    search,
+    headers: [].to_imm(),
+    body: Bytes::new(0).to_imm(),
+    host,
+    pre_allowlist,
+    budget_lease: station_mesh::InboundBudgetLease::empty(),
+    cancelled: AtomicInt::new(0),
+  }
+}
+
+fn mesh_http_has_required_headers(headers : Array[(String, String)]) -> Bool {
+  let mut has_ct = false
+  let mut has_comma_idem = false
+  let mut has_sf_idem = false
+  for h in headers {
+    if h.0 == "content-type" && h.1 == "application/json" {
+      has_ct = true
+    } else if h.0 == "comma-station-idempotent" && h.1 == "1" {
+      has_comma_idem = true
+    } else if h.0 == "stillfail-idempotent" && h.1 == "1" {
+      has_sf_idem = true
+    }
+  }
+  has_ct && has_comma_idem && has_sf_idem
+}
+
+fn mesh_http_assert_headers(headers : ImmArray[(String, String)]) -> Unit {
+  let arr : Array[(String, String)] = []
+  for h in headers {
+    arr.push(h)
+  }
+  assert(mesh_http_has_required_headers(arr), "missing required JSON + idempotent response headers")
+}
+
+fn mesh_http_expect_buffered(reply : station_mesh::TransportReply) -> (Int, String, json::JsonValue) {
+  match reply {
+    station_mesh::TransportReply::Buffered(status, headers, body) => {
+      mesh_http_assert_headers(headers)
+      let raw = body.to_bytes().to_string()
+      let parsed = match json::parse(raw) {
+        Ok(v) => v
+        Err(e) => panic("invalid JSON reply: " + e + " raw=" + raw)
+      }
+      (status, raw, parsed)
+    }
+    _ => panic("expected TransportReply::Buffered")
+  }
+}
+
+fn mesh_http_profile_ids(body : json::JsonValue) -> Array[String] {
+  let ids : Array[String] = []
+  match json_get_field(body, "profiles") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        let id = json_get_str(item, "id").unwrap_or("")
+        if id != "" {
+          ids.push(id)
+        }
+      }
+    }
+    _ => ()
+  }
+  ids
+}
+
+fn mesh_http_assert_whitelist_profiles(body : json::JsonValue) -> Unit {
+  match json_get_field(body, "profiles") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        match item {
+          json::JsonValue::JObj(fields) => {
+            assert(
+              fields.length() == 7,
+              "profile must have exact 7 whitelist fields, got " + fields.length().to_string(),
+            )
+            for f in fields {
+              assert(
+                f.key == "id" ||
+                f.key == "name" ||
+                f.key == "runtime" ||
+                f.key == "runtimes" ||
+                f.key == "model" ||
+                f.key == "models" ||
+                f.key == "check",
+                "unexpected non-whitelist profile field: " + f.key,
+              )
+            }
+          }
+          _ => panic("profile entry must be object")
+        }
+      }
+    }
+    _ => panic("profiles must be array")
+  }
+}
+
+test "station_mesh_http 1: /screens, /screens?devices=1, and /screens/s1 return 404 (never 403) with idempotent headers" (w : World) {
+  let ctx = station_mesh_http_context_empty()
+  for pair in [("GET", "/screens"), ("GET", "/screens?devices=1"), ("GET", "/screens/s1"), ("POST", "/screens/s1/frame")] {
+    let req = mesh_http_test_req(pair.0, pair.1, Some("salix:ws-a"), "ws-a", true)
+    let (status, _, body) = mesh_http_expect_buffered(dispatch_station_mesh_http(w, ctx, req))
+    assert(status == 404, pair.0 + " " + pair.1 + " must return 404, got " + status.to_string())
+    assert(json_get_str(body, "error") == Some("not found"), "expected error=not found for " + pair.1)
+  }
+}
+
+test "station_mesh_http 2: GET /overview enforces eligible_task_profiles isolation, accountSources, workspaces, workspace_was, empty-host guard, and zero secrets" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-http-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let inst_dir = fs::join(fs::join(tmp, "connector"), "instances")
+  let setup_ok = match fs::create_dir_all(w, inst_dir) {
+    Ok(()) => {
+      let inst_a_ok = fs::write_file(
+        w,
+        fs::join(inst_dir, "inst-a.json"),
+        "{\"comma\":{\"workspace_id\":\"ws-a-new\"}}".to_bytes(),
+      ) is Ok(_)
+      let inst_b_ok = fs::write_file(
+        w,
+        fs::join(inst_dir, "inst-b.json"),
+        "{\"comma\":{\"workspace_id\":\"ws-b\"}}".to_bytes(),
+      ) is Ok(_)
+      let config_json =
+      "{" +
+      "\"accountSources\":{" +
+      "\"ws-a-new\":{\"codex\":{\"source\":\"local\"}}," +
+      "\"ws-b\":{\"codex\":{\"source\":\"none\"}}" +
+      "}," +
+      "\"profiles\":[" +
+      "{\"id\":\"p-ws-a\",\"name\":\"WS A Claude\",\"runtime\":\"claude\",\"credential\":\"api_key\",\"source\":\"anthropic\",\"key\":\"sk-secret-ws-a-key\",\"api_key\":\"sk-secret-ws-a-api\",\"token\":\"tok-ws-a\",\"secret\":\"sec-ws-a\",\"model\":\"claude-sonnet-4-6\",\"models\":[\"claude-sonnet-4-6\",\"claude-opus-4-6\"],\"env\":{\"ANTHROPIC_API_KEY\":\"sk-secret-env-val\"},\"share\":{\"borrowed\":true,\"host\":\"salix:inst-a\"}}," +
+      "{\"id\":\"p-ws-b\",\"name\":\"WS B Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"model\":\"gpt-5.4\",\"models\":[\"gpt-5.4\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-b\"}}," +
+      "{\"id\":\"p-borrowed-empty\",\"name\":\"Empty Host Borrowed\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"models\":[\"claude-sonnet-4-6\"],\"share\":{\"borrowed\":true,\"host\":\"\"}}," +
+      "{\"id\":\"p-machine-borrowed-empty\",\"name\":\"Empty Host Machine Borrowed\",\"runtime\":\"codex\",\"credential\":\"machine\",\"models\":[\"gpt-5.4\"],\"share\":{\"borrowed\":true,\"host\":\"\"}}," +
+      "{\"id\":\"p-shared-codex\",\"name\":\"Ordinary Unborrowed Subscription\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"model\":\"gpt-5.4\",\"models\":[\"gpt-5.4\"]}," +
+      "{\"id\":\"machine-codex\",\"name\":\"Machine Codex\",\"runtime\":\"codex\",\"credential\":\"machine\",\"model\":\"gpt-5.4\",\"models\":[\"gpt-5.4\"]}," +
+      "{\"id\":\"p-codex-ws-b\",\"name\":\"Explicit WS B Codex\",\"runtime\":\"codex\",\"credential\":\"machine\",\"model\":\"gpt-5.4\",\"models\":[\"gpt-5.4\"],\"workspaces\":[\"ws-b\"]}," +
+      "{\"id\":\"p-agy-a\",\"name\":\"Agy WS A\",\"runtime\":\"agy\",\"credential\":\"machine\",\"model\":\"gemini-4-neon\",\"models\":[\"gemini-4-neon\"],\"workspaces\":[\"ws-a-new\"]}," +
+      "{\"id\":\"p-agy-b\",\"name\":\"Agy WS B\",\"runtime\":\"agy\",\"credential\":\"machine\",\"model\":\"gemini-4-neon\",\"models\":[\"gemini-4-neon\"],\"workspaces\":[\"ws-b\"]}," +
+      "{\"id\":\"p-grok\",\"name\":\"Unsupported Grok\",\"runtime\":\"grok\",\"credential\":\"machine\",\"models\":[\"grok-4\"],\"workspaces\":[\"ws-a-new\"]}," +
+      "{\"id\":\"p-cursor\",\"name\":\"Unsupported Cursor\",\"runtime\":\"cursor\",\"credential\":\"machine\",\"models\":[\"cursor-1\"],\"workspaces\":[\"ws-a-new\"]}" +
+      "]" +
+      "}"
+      let cfg_ok = fs::write_file(w, fs::join(tmp, "config.json"), config_json.to_bytes()) is Ok(_)
+      inst_a_ok && inst_b_ok && cfg_ok
+    }
+    Err(_) => false
+  }
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  // Request A carries old renamed workspace ID ("ws-a-old" via workspace_was); instance file maps inst-a -> "ws-a-new".
+  let reply_a = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:inst-a"), "ws-a-old", false),
+  )
+  let reply_b = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:inst-b"), "ws-b", false),
+  )
+  let rm_res = fs::remove_all(w, tmp)
+
+  assert(setup_ok, "fixture setup failed")
+  assert(rm_res is Ok(_), "temp dir cleanup failed")
+
+  let (status_a, raw_a, body_a) = mesh_http_expect_buffered(reply_a)
+  assert(status_a == 200, "GET /overview (ws-a) must return 200, got " + status_a.to_string())
+  for leak in ["sk-secret-ws-a-key", "sk-secret-ws-a-api", "sk-secret-env-val", "tok-ws-a", "sec-ws-a", "ANTHROPIC_API_KEY"] {
+    assert(!raw_a.contains(leak), "overview payload leaked secret: " + leak)
+  }
+  match json_get_field(body_a, "viewer") {
+    Some(v) => {
+      assert(json_get_str(v, "via") == Some("mesh"), "viewer.via must be mesh")
+      assert(json_get_str(v, "email") == Some("lin@example.com"), "viewer.email mismatch")
+      assert(json_get_str(v, "name") == Some("Lin"), "viewer.name mismatch")
+      assert(json_get_str(v, "workspace") == Some("ws-a-old"), "viewer.workspace mismatch")
+    }
+    None => panic("missing viewer")
+  }
+  assert(json_get_bool(body_a, "sharing") == Some(false), "sharing must be false")
+  match json_get_field(body_a, "counts") {
+    Some(c) => {
+      assert(json_get_int(c, "sessions") == Some(0), "counts.sessions must be 0")
+      assert(json_get_int(c, "running") == Some(0), "counts.running must be 0")
+      assert(json_get_int(c, "warm") == Some(0), "counts.warm must be 0")
+    }
+    None => panic("missing counts")
+  }
+  match json_get_field(body_a, "updates") {
+    Some(json::JsonValue::JArr(xs)) => assert(xs.length() == 0, "updates must be []")
+    _ => panic("updates must be array")
+  }
+  match json_get_field(body_a, "connects") {
+    Some(json::JsonValue::JArr(xs)) => assert(xs.length() == 0, "connects must be []")
+    _ => panic("connects must be array")
+  }
+  match json_get_field(body_a, "processes") {
+    Some(json::JsonValue::JArr(xs)) => assert(xs.length() == 0, "processes must be []")
+    _ => panic("processes must be array")
+  }
+
+  mesh_http_assert_whitelist_profiles(body_a)
+  let ids_a = mesh_http_profile_ids(body_a)
+  assert(ids_a.length() == 3, "expected 3 profiles for inst-a (ws-a-new), got " + ids_a.length().to_string())
+  assert(arr_contains_str(ids_a, "p-ws-a"), "missing inst-a borrowed profile")
+  assert(arr_contains_str(ids_a, "machine-codex"), "missing machine-codex enabled via accountSources[ws-a-new].codex=local")
+  assert(arr_contains_str(ids_a, "p-agy-a"), "missing explicit workspaces=[ws-a-new] profile")
+  assert(!arr_contains_str(ids_a, "p-shared-codex"), "ordinary unborrowed subscription must NEVER leak to salix workspace")
+  assert(!arr_contains_str(ids_a, "p-borrowed-empty"), "empty-host borrowed profile must NEVER be exposed")
+  assert(!arr_contains_str(ids_a, "p-machine-borrowed-empty"), "empty-host machine borrowed profile must NEVER be exposed")
+  assert(!arr_contains_str(ids_a, "p-codex-ws-b"), "explicit workspaces=[ws-b] must override accountSources[ws-a-new].codex=local")
+  assert(!arr_contains_str(ids_a, "p-ws-b"), "must NOT leak inst-b borrowed profile")
+  assert(!arr_contains_str(ids_a, "p-agy-b"), "must NOT leak ws-b scoped local profile")
+  assert(!arr_contains_str(ids_a, "p-grok"), "must filter unsupported grok runtime")
+  assert(!arr_contains_str(ids_a, "p-cursor"), "must filter unsupported cursor runtime")
+
+  let (status_b, _, body_b) = mesh_http_expect_buffered(reply_b)
+  assert(status_b == 200, "GET /overview (ws-b) must return 200")
+  let ids_b = mesh_http_profile_ids(body_b)
+  assert(ids_b.length() == 3, "expected 3 profiles for inst-b (ws-b), got " + ids_b.length().to_string())
+  assert(arr_contains_str(ids_b, "p-ws-b"), "missing inst-b borrowed profile")
+  assert(arr_contains_str(ids_b, "p-codex-ws-b"), "explicit workspaces=[ws-b] must override accountSources[ws-b].codex=none")
+  assert(arr_contains_str(ids_b, "p-agy-b"), "missing ws-b agy profile")
+  assert(!arr_contains_str(ids_b, "machine-codex"), "machine-codex must be excluded when accountSources[ws-b].codex=none")
+  assert(!arr_contains_str(ids_b, "p-shared-codex"), "ordinary unborrowed subscription must NEVER leak to ws-b")
+  assert(!arr_contains_str(ids_b, "p-borrowed-empty"), "empty-host borrowed profile must NEVER leak to ws-b")
+  assert(!arr_contains_str(ids_b, "p-machine-borrowed-empty"), "empty-host machine borrowed profile must NEVER leak to ws-b")
+}
+
+test "station_mesh_http 3: GET /overview fails closed with 403 when host is None or empty" (w : World) {
+  let ctx = station_mesh_http_context_empty()
+  for bad_host in [None, Some(""), Some("   ")] {
+    let req = mesh_http_test_req("GET", "/overview", bad_host, "ws-a", false)
+    let (status, _, body) = mesh_http_expect_buffered(dispatch_station_mesh_http(w, ctx, req))
+    assert(status == 403, "missing/empty host must return 403, got " + status.to_string())
+    assert(json_get_str(body, "error") == Some("workspace host missing"), "expected workspace host missing")
+  }
+}
+
+test "station_mesh_http 4: unimplemented served_to_owner routes return 501 with idempotent headers" (w : World) {
+  let ctx = station_mesh_http_context_empty()
+  for pair in [("GET", "/sessions"), ("POST", "/jobs/j1/stop")] {
+    let req = mesh_http_test_req(pair.0, pair.1, Some("salix:ws-a"), "ws-a", false)
+    let (status, _, body) = mesh_http_expect_buffered(dispatch_station_mesh_http(w, ctx, req))
+    assert(status == 501, pair.0 + " " + pair.1 + " must return 501, got " + status.to_string())
+    assert(json_get_str(body, "error") == Some("not implemented"), "expected not implemented")
+  }
+}
+
+fn test_connector_msg_params(msg : host_runtime::ConnectorMessage) -> json::JsonValue {
+  let raw = host_runtime::encode_message_json(msg)
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid connector msg JSON: " + e)
+  }
+  match json_get_field(doc, "params") {
+    Some(v) => v
+    None => json::JsonValue::JNull
+  }
+}
+
+test "station_mesh_http 5: should_advertise_device_mesh defaults false and requires COMMA_STATION_MESH_EXPERIMENTAL=1" {
+  assert(!should_advertise_device_mesh(true, true, None), "default None must be false")
+  assert(!should_advertise_device_mesh(true, true, Some("")), "empty string must be false")
+  assert(!should_advertise_device_mesh(true, true, Some("0")), "0 must be false")
+  assert(!should_advertise_device_mesh(true, true, Some("true")), "non-1 string must be false")
+  assert(!should_advertise_device_mesh(false, true, Some("1")), "device_mode=false must be false")
+  assert(!should_advertise_device_mesh(true, false, Some("1")), "device_mesh=false must be false")
+  assert(should_advertise_device_mesh(true, true, Some("1")), "device_mode && device_mesh && 1 must be true")
+
+  let msg_off = build_relay_register_message("r1", "ep1", "sig1", should_advertise_device_mesh(true, true, None))
+  match json_get_field(test_connector_msg_params(msg_off), "mesh") {
+    None => ()
+    Some(_) => panic("mesh field must be omitted when experimental flag is unset")
+  }
+  let msg_on = build_relay_register_message("r2", "ep1", "sig1", should_advertise_device_mesh(true, true, Some("1")))
+  assert(
+    json_get_bool(test_connector_msg_params(msg_on), "mesh") == Some(true),
+    "mesh:true must be set when experimental flag is 1",
+  )
+}
+
+test "station_mesh_http 6: missing config.json returns 200 empty profiles while corrupted config.json returns 500" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-http-cfg-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let missing_reply = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:inst-a"), "ws-a", false),
+  )
+  let wrote_bad = fs::write_file(w, fs::join(tmp, "config.json"), "{not valid json".to_bytes()) is Ok(_)
+  let bad_reply = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:inst-a"), "ws-a", false),
+  )
+  let rm_res = fs::remove_all(w, tmp)
+
+  assert(wrote_bad, "failed to write corrupted config.json")
+  assert(rm_res is Ok(_), "temp dir cleanup failed")
+
+  let (st_missing, _, body_missing) = mesh_http_expect_buffered(missing_reply)
+  assert(st_missing == 200, "missing config.json must return 200, got " + st_missing.to_string())
+  assert(mesh_http_profile_ids(body_missing).length() == 0, "missing config.json must return empty profiles")
+
+  let (st_bad, _, body_bad) = mesh_http_expect_buffered(bad_reply)
+  assert(st_bad == 500, "corrupted config.json must return 500, got " + st_bad.to_string())
+  assert(
+    json_get_str(body_bad, "error") == Some("failed to read station config"),
+    "expected failed to read station config",
+  )
+}
+
+test "station_mesh_http 7: real UDP loopback E2E through production SalixMeshBridge, StationMeshTransport, and HTTP loop" (w : World) {
+  let skey = bridge_test_key(141)
+  let sign_seed = bridge_test_seed(142)
+  let cli_seed = bridge_test_seed(143)
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli key: " + e)
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k-e2e")) {
+    Ok(k) => k
+    Err(e) => panic("grant_key_from_seed: " + e)
+  }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some("k-e2e"),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str("ws_e2e")),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str("lin@example.com")),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str("owner")),
+      ("sid", base_codec::json_str("sid_e2e")),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(tok) => tok
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws_e2e")),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str("k-e2e")),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-http-e2e-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let inst_dir = fs::join(fs::join(tmp, "connector"), "instances")
+  let config_json =
+  "{" +
+  "\"accountSources\":{\"ws_e2e\":{\"codex\":{\"source\":\"local\"}}}," +
+  "\"profiles\":[" +
+  "{\"id\":\"p-e2e\",\"name\":\"E2E Claude\",\"runtime\":\"claude\",\"credential\":\"api_key\",\"source\":\"anthropic\",\"key\":\"sk-e2e-secret\",\"model\":\"claude-sonnet-4-6\",\"models\":[\"claude-sonnet-4-6\"],\"env\":{\"ANTHROPIC_API_KEY\":\"sk-e2e-env\"},\"share\":{\"borrowed\":true,\"host\":\"salix:inst-e2e\"}}," +
+  "{\"id\":\"p-other\",\"name\":\"Other WS\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"models\":[\"claude-sonnet-4-6\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-other\"}}," +
+  "{\"id\":\"p-ordinary-sub\",\"name\":\"Ordinary Sub\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"models\":[\"gpt-5.4\"]}," +
+  "{\"id\":\"machine-codex\",\"name\":\"Machine Codex\",\"runtime\":\"codex\",\"credential\":\"machine\",\"models\":[\"gpt-5.4\"]}" +
+  "]" +
+  "}"
+  let wrote_cfg = match fs::create_dir_all(w, inst_dir) {
+    Ok(()) => {
+      let inst_ok = fs::write_file(
+        w,
+        fs::join(inst_dir, "inst-e2e.json"),
+        "{\"comma\":{\"workspace_id\":\"ws_e2e\"}}".to_bytes(),
+      ) is Ok(_)
+      let cfg_ok = fs::write_file(w, fs::join(tmp, "config.json"), config_json.to_bytes()) is Ok(_)
+      inst_ok && cfg_ok
+    }
+    Err(_) => false
+  }
+  // Seed station.db with one owned thread (salix:inst-e2e) and one cross-host thread (salix:inst-other).
+  let e2e_store = match station_store::Store::open(w, fs::join(tmp, "station.db"), None, fn() -> Int64 { 1700000400000L }) {
+    Ok(s) => s
+    Err(e) => panic("e2e Store::open: " + e.message)
+  }
+  assert(
+    e2e_store.insert_session(station_store::NewSession::{
+      key: "s-e2e", connect: "ember", session_scope: Some("thread"), title: Some("E2E Agent"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-e2e", profile_pinned: false,
+      model: Some("claude-sonnet-4-6"), effort: Some("high"), fast: None, workspace: "/tmp/ws-e2e",
+      cwd: None, runtime_session_id: None, token: "tok-e2e", created_at: 1700000400000L,
+      last_active_at: 1700000400000L, host: Some("salix:inst-e2e"),
+    }) is Ok(_),
+    "seed s-e2e",
+  )
+  assert(
+    e2e_store.insert_session(station_store::NewSession::{
+      key: "s-other", connect: "ember", session_scope: Some("thread"), title: Some("Other Agent"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-other", profile_pinned: false,
+      model: None, effort: None, fast: None, workspace: "/tmp/ws-other", cwd: None,
+      runtime_session_id: None, token: "tok-other", created_at: 1700000400000L,
+      last_active_at: 1700000400000L, host: Some("salix:inst-other"),
+    }) is Ok(_),
+    "seed s-other",
+  )
+  let th_e2e = match e2e_store.open_thread_of("ember", "c", "e2e-1", Some("E2E Chat"), Some("lin@example.com"), Some("s-e2e")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(e2e_store.join_thread(th_e2e.id, "s-e2e", "ember") is Ok(_), "join th_e2e")
+  let _ = match e2e_store.insert_message(w, station_store::new_message(th_e2e.id, "em1", "person", "lin@example.com", "hello e2e")) {
+    Ok(r) => r; Err(e) => panic(e.message)
+  }
+  let th_other = match e2e_store.open_thread_of("ember", "c", "other-1", Some("Other Chat"), Some("lin@example.com"), Some("s-other")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(e2e_store.join_thread(th_other.id, "s-other", "ember") is Ok(_), "join th_other")
+  e2e_store.close(w)
+
+  let bridge = salix_mesh_bridge_new_with_context(
+    skey.endpoint_id,
+    false,
+    BRIDGE_IDLE_STOP_MS,
+    StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) },
+  )
+  let start_res = bridge.mesh_told(w, skey, 901L, facts, Some("salix:inst-e2e"), true)
+  let ov_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/overview", Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+  let scr_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/screens?devices=1", Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+  let saver_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/screensaver", Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+  let chats_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/chats", Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+  let thread_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/threads/" + th_e2e.id.to_string(), Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+  let entries_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/threads/" + th_e2e.id.to_string() + "/entries", Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+  let cross_host_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/threads/" + th_other.id.to_string(), Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+  let unimpl_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "POST", "/jobs/j1/stop", Bytes::new(0), timeout_ms=5000L)
+    None => Err("no active transport")
+  }
+
+  bridge.stop_transport()
+  let stopped_after_stop = !bridge.is_transport_started()
+  let restart_res = bridge.mesh_told(w, skey, 902L, facts, Some("salix:inst-e2e"), true)
+  bridge.close()
+  bridge.close()
+  let stopped_after_close = !bridge.is_transport_started()
+  let rm_res = fs::remove_all(w, tmp)
+
+  assert(wrote_cfg, "failed to write e2e config.json")
+  assert(rm_res is Ok(_), "e2e temp dir cleanup failed")
+  assert(start_res == Ok(true), "bridge start failed")
+  assert(stopped_after_stop, "stop_transport must stop transport and join HTTP consumer")
+  assert(restart_res == Ok(true), "bridge restart after stop_transport failed")
+  assert(stopped_after_close, "close must stop transport idempotently")
+
+  match ov_res {
+    Ok((st, hdrs, body_bytes)) => {
+      assert(st == 200, "E2E GET /overview must return 200, got " + st.to_string())
+      assert(mesh_http_has_required_headers(hdrs), "E2E GET /overview missing required headers")
+      let raw = body_bytes.to_string()
+      assert(!raw.contains("sk-e2e-secret") && !raw.contains("sk-e2e-env"), "E2E GET /overview leaked secret")
+      let doc = match json::parse(raw) {
+        Ok(v) => v
+        Err(e) => panic("E2E GET /overview invalid JSON: " + e)
+      }
+      mesh_http_assert_whitelist_profiles(doc)
+      let ids = mesh_http_profile_ids(doc)
+      assert(ids.length() == 2, "E2E GET /overview expected 2 profiles, got " + ids.length().to_string())
+      assert(arr_contains_str(ids, "p-e2e"), "E2E missing p-e2e")
+      assert(arr_contains_str(ids, "machine-codex"), "E2E missing machine-codex")
+      assert(!arr_contains_str(ids, "p-other"), "E2E leaked p-other")
+      assert(!arr_contains_str(ids, "p-ordinary-sub"), "E2E leaked ordinary subscription")
+    }
+    Err(e) => panic("E2E GET /overview failed: " + e)
+  }
+
+  match scr_res {
+    Ok((st, hdrs, body_bytes)) => {
+      assert(st == 404, "E2E GET /screens?devices=1 must return 404, got " + st.to_string())
+      assert(mesh_http_has_required_headers(hdrs), "E2E GET /screens?devices=1 missing required headers")
+      let doc = match json::parse(body_bytes.to_string()) {
+        Ok(v) => v
+        Err(e) => panic("E2E /screens invalid JSON: " + e)
+      }
+      assert(json_get_str(doc, "error") == Some("not found"), "E2E /screens error mismatch")
+    }
+    Err(e) => panic("E2E GET /screens?devices=1 failed: " + e)
+  }
+
+  match saver_res {
+    Ok((st, hdrs, _)) => {
+      assert(st == 403, "E2E GET /screensaver must return 403, got " + st.to_string())
+      let mut has_ct = false
+      for h in hdrs {
+        if h.0 == "content-type" && h.1 == "application/json" {
+          has_ct = true
+        }
+      }
+      assert(has_ct, "E2E GET /screensaver 403 missing content-type: application/json")
+    }
+    Err(e) => panic("E2E GET /screensaver failed: " + e)
+  }
+
+  match chats_res {
+    Ok((st, hdrs, body_bytes)) => {
+      assert(st == 200, "E2E GET /chats must return 200, got " + st.to_string())
+      assert(mesh_http_has_required_headers(hdrs), "E2E GET /chats missing required headers")
+      let doc = match json::parse(body_bytes.to_string()) {
+        Ok(v) => v
+        Err(e) => panic("E2E /chats invalid JSON: " + e)
+      }
+      match doc {
+        json::JsonValue::JArr(rows) => {
+          assert(rows.length() == 1, "E2E /chats expected 1 host-scoped row, got " + rows.length().to_string())
+          assert(json_get_int(rows[0], "thread") == Some(th_e2e.id.to_int()), "E2E /chats thread mismatch")
+        }
+        _ => panic("E2E /chats must return array")
+      }
+    }
+    Err(e) => panic("E2E GET /chats failed: " + e)
+  }
+
+  match thread_res {
+    Ok((st, hdrs, body_bytes)) => {
+      assert(st == 200, "E2E GET /threads/:id must return 200, got " + st.to_string())
+      assert(mesh_http_has_required_headers(hdrs), "E2E GET /threads/:id missing required headers")
+      let doc = match json::parse(body_bytes.to_string()) {
+        Ok(v) => v
+        Err(e) => panic("E2E /threads/:id invalid JSON: " + e)
+      }
+      assert(json_get_int(doc, "id") == Some(th_e2e.id.to_int()), "E2E /threads/:id mismatch")
+    }
+    Err(e) => panic("E2E GET /threads/:id failed: " + e)
+  }
+
+  match entries_res {
+    Ok((st, hdrs, body_bytes)) => {
+      assert(st == 200, "E2E GET /threads/:id/entries must return 200, got " + st.to_string())
+      assert(mesh_http_has_required_headers(hdrs), "E2E GET /threads/:id/entries missing required headers")
+      let doc = match json::parse(body_bytes.to_string()) {
+        Ok(v) => v
+        Err(e) => panic("E2E /entries invalid JSON: " + e)
+      }
+      assert(json_get_int(doc, "last") == Some(1), "E2E /entries last must be 1")
+      match json_get_field(doc, "entries") {
+        Some(json::JsonValue::JArr(es)) => assert(es.length() == 1, "E2E /entries expected 1 entry")
+        _ => panic("E2E /entries must return entries array")
+      }
+    }
+    Err(e) => panic("E2E GET /threads/:id/entries failed: " + e)
+  }
+
+  match cross_host_res {
+    Ok((st, hdrs, _)) => {
+      assert(st == 404, "E2E cross-host GET /threads/:other must return 404, got " + st.to_string())
+      assert(mesh_http_has_required_headers(hdrs), "E2E cross-host 404 missing required headers")
+    }
+    Err(e) => panic("E2E cross-host GET /threads/:other failed: " + e)
+  }
+
+  match unimpl_res {
+    Ok((st, hdrs, body_bytes)) => {
+      assert(st == 501, "E2E POST /sessions must return 501, got " + st.to_string())
+      assert(mesh_http_has_required_headers(hdrs), "E2E POST /sessions missing required headers")
+      let doc = match json::parse(body_bytes.to_string()) {
+        Ok(v) => v
+        Err(e) => panic("E2E POST /sessions invalid JSON: " + e)
+      }
+      assert(json_get_str(doc, "error") == Some("not implemented"), "E2E POST /sessions error mismatch")
+    }
+    Err(e) => panic("E2E POST /sessions failed: " + e)
+  }
+}
+
+test "station_mesh_http 8: missing/corrupt instance mapping excludes local profiles; salix:device resolves device.json" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-http-map-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let inst_dir = fs::join(fs::join(tmp, "connector"), "instances")
+  let setup_ok = match fs::create_dir_all(w, inst_dir) {
+    Ok(()) => {
+      let dev_ok = fs::write_file(
+        w,
+        fs::join(inst_dir, "device.json"),
+        "{\"comma\":{\"workspace_id\":\"ws-dev-new\"}}".to_bytes(),
+      ) is Ok(_)
+      let bad_ok = fs::write_file(
+        w,
+        fs::join(inst_dir, "inst-corrupt.json"),
+        "{corrupt json".to_bytes(),
+      ) is Ok(_)
+      let config_json =
+      "{" +
+      "\"accountSources\":{" +
+      "\"ws-missing\":{\"codex\":{\"source\":\"local\"}}," +
+      "\"inst-missing\":{\"codex\":{\"source\":\"local\"}}," +
+      "\"ws-corrupt\":{\"codex\":{\"source\":\"local\"}}," +
+      "\"inst-corrupt\":{\"codex\":{\"source\":\"local\"}}," +
+      "\"ws-dev-new\":{\"codex\":{\"source\":\"local\"}}" +
+      "}," +
+      "\"profiles\":[" +
+      "{\"id\":\"p-borrowed-missing\",\"name\":\"Borrowed Missing\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"models\":[\"claude-sonnet-4-6\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-missing\"}}," +
+      "{\"id\":\"p-borrowed-corrupt\",\"name\":\"Borrowed Corrupt\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"models\":[\"claude-sonnet-4-6\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-corrupt\"}}," +
+      "{\"id\":\"p-borrowed-device\",\"name\":\"Borrowed Device\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"models\":[\"claude-sonnet-4-6\"],\"share\":{\"borrowed\":true,\"host\":\"salix:device\"}}," +
+      "{\"id\":\"machine-codex\",\"name\":\"Machine Codex\",\"runtime\":\"codex\",\"credential\":\"machine\",\"models\":[\"gpt-5.4\"]}," +
+      "{\"id\":\"p-local-dev\",\"name\":\"Local Dev Agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"models\":[\"gemini-4-neon\"],\"workspaces\":[\"ws-dev-new\"]}," +
+      "{\"id\":\"p-local-missing\",\"name\":\"Local Missing Agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"models\":[\"gemini-4-neon\"],\"workspaces\":[\"ws-missing\",\"inst-missing\"]}" +
+      "]" +
+      "}"
+      let cfg_ok = fs::write_file(w, fs::join(tmp, "config.json"), config_json.to_bytes()) is Ok(_)
+      dev_ok && bad_ok && cfg_ok
+    }
+    Err(_) => false
+  }
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let reply_missing = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:inst-missing"), "ws-missing", false),
+  )
+  let reply_corrupt = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:inst-corrupt"), "ws-corrupt", false),
+  )
+  let reply_device = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:device"), "ws-dev-old", false),
+  )
+  let rm_res = fs::remove_all(w, tmp)
+
+  assert(setup_ok, "fixture setup failed")
+  assert(rm_res is Ok(_), "temp dir cleanup failed")
+
+  let (st_m, _, body_m) = mesh_http_expect_buffered(reply_missing)
+  assert(st_m == 200, "missing instance mapping must return 200")
+  let ids_m = mesh_http_profile_ids(body_m)
+  assert(ids_m.length() == 1 && arr_contains_str(ids_m, "p-borrowed-missing"), "missing instance mapping must only return same-host borrowed profile")
+
+  let (st_c, _, body_c) = mesh_http_expect_buffered(reply_corrupt)
+  assert(st_c == 200, "corrupt instance mapping must return 200")
+  let ids_c = mesh_http_profile_ids(body_c)
+  assert(ids_c.length() == 1 && arr_contains_str(ids_c, "p-borrowed-corrupt"), "corrupt instance mapping must only return same-host borrowed profile")
+
+  let (st_d, _, body_d) = mesh_http_expect_buffered(reply_device)
+  assert(st_d == 200, "salix:device must return 200")
+  let ids_d = mesh_http_profile_ids(body_d)
+  assert(ids_d.length() == 3, "salix:device expected 3 profiles, got " + ids_d.length().to_string())
+  assert(arr_contains_str(ids_d, "p-borrowed-device"), "salix:device missing borrowed profile")
+  assert(arr_contains_str(ids_d, "machine-codex"), "salix:device missing machine-codex via device.json")
+  assert(arr_contains_str(ids_d, "p-local-dev"), "salix:device missing renamed ws-dev-new local profile")
+  assert(!arr_contains_str(ids_d, "p-local-missing"), "salix:device must not include other workspace local profile")
+}
+
+test "station_mesh_http 9: duplicate profile id in config.json returns 500" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-http-dup-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let config_json =
+  "{" +
+  "\"profiles\":[" +
+  "{\"id\":\"p-dup\",\"name\":\"First\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"models\":[\"claude-sonnet-4-6\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-other\"}}," +
+  "{\"id\":\"p-dup\",\"name\":\"Second\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"models\":[\"claude-sonnet-4-6\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-a\"}}" +
+  "]" +
+  "}"
+  let wrote_cfg = fs::write_file(w, fs::join(tmp, "config.json"), config_json.to_bytes()) is Ok(_)
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let reply = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:inst-a"), "ws-a", false),
+  )
+  let rm_res = fs::remove_all(w, tmp)
+
+  assert(wrote_cfg, "failed to write duplicate-id config.json")
+  assert(rm_res is Ok(_), "temp dir cleanup failed")
+
+  let (status, _, body) = mesh_http_expect_buffered(reply)
+  assert(status == 500, "duplicate profile id must return 500, got " + status.to_string())
+  assert(
+    json_get_str(body, "error") == Some("duplicate profile id in station config"),
+    "expected duplicate profile id in station config error",
+  )
+}

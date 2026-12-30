@@ -1,4 +1,5 @@
 import "base64"
+import "base_codec"
 import "crypto"
 import "fs"
 import "host_runtime"
@@ -8,6 +9,7 @@ import "os"
 import "proc"
 import "rand"
 import "station_fs_ops"
+import "station_mesh"
 
 pub let CLIENT_MCP_TIMEOUT_MS : Int64 = 30000L
 pub let CLIENT_MCP_MAX_BYTES : Int = 1048576
@@ -46,6 +48,16 @@ pub fn StationKey::sign_base64(self : StationKey, msg : String) -> Result[String
 /// Exact relay challenge payload mirroring `systems/station/src/mesh/salix-relay.ts:16`.
 pub fn relay_challenge_message(run_id : String, challenge : String) -> String {
   "comma-salix-relay-v1:" + run_id + ":" + challenge
+}
+
+/// Gate `relay_register` `mesh: true` advertisement behind the local experimental opt-in
+/// (`COMMA_STATION_MESH_EXPERIMENTAL=1`) so production and staging keep `mesh: false` by default.
+pub fn should_advertise_device_mesh(
+  device_mode : Bool,
+  device_mesh : Bool,
+  experimental_flag : Option[String],
+) -> Bool {
+  device_mode && device_mesh && experimental_flag == Some("1")
 }
 
 /// Outbound `relay_register` request frame mirroring `systems/station/src/connector/connector.ts:1265-1284`.
@@ -127,19 +139,42 @@ fn normalize_data_hub_key(raw : String) -> String {
 pub struct TaskRunnerTestOverrides {
   pub claude_bin : Option[String]
   pub codex_bin : Option[String]
+  pub agy_bin : Option[String]
   pub machine_home : Option[String]
   pub claude_token_url : Option[String]
   pub claude_keychain : Option[ClaudeKeychainRead]
+  pub borrowed_open_gate : Option[(Channel[Unit], Channel[Unit])]
+  pub agy_keyring : Option[Bool]
+  pub agy_catalog_retry_ms : Option[ImmArray[Int64]]
+  pub task_index_delays_ms : Option[(Int64, Int64, Int64)]
+  pub task_index_idle_hook : Option[Channel[Unit]]
+  pub task_index_stop_hook : Option[Channel[Unit]]
+  pub task_index_meta_send_hook : Option[(Channel[Unit], Channel[Unit])]
 }
 
 fn empty_task_runner_test_overrides() -> TaskRunnerTestOverrides {
   TaskRunnerTestOverrides::{
     claude_bin: None,
     codex_bin: None,
+    agy_bin: None,
     machine_home: None,
     claude_token_url: None,
     claude_keychain: None,
+    borrowed_open_gate: None,
+    agy_keyring: None,
+    agy_catalog_retry_ms: None,
+    task_index_delays_ms: None,
+    task_index_idle_hook: None,
+    task_index_stop_hook: None,
+    task_index_meta_send_hook: None,
   }
+}
+
+#derive(Eq)
+pub enum StationDbSharingMode {
+  Unknown
+  SharedWithDesktop
+  ExclusiveOwn
 }
 
 /// Process-wide per-`<data>` state shared across own direct/workload connectors and all
@@ -150,12 +185,29 @@ pub struct StationDataHub {
   pub admissions : DeviceMeshAdmissions
   pub config_epoch : AtomicInt
   config_listeners : Mutex[Map[Int64, InstanceLiveControl]]
+  chats_changed_gen : AtomicInt
+  chats_changed_listeners : Mutex[Map[Int64, Channel[Option[String]]]]
   next_listener_id : AtomicInt
+  next_conn_gen : AtomicInt
   station_key : Mutex[Option[StationKey]]
+  mesh_lifecycle_mu : Mutex[Unit]
+  mesh_bridge : Mutex[Option[SalixMeshBridge]]
+  mesh_instances : Mutex[Int]
+  pub mesh_events : MeshEventsHub
+  pub mesh_idem : MeshIdemBook
+  mesh_write_clock_ms : Mutex[Option[AtomicInt]]
+  mesh_write_barrier : Mutex[Option[MeshBeforeOpBarrier]]
+  mesh_write_gate_closed : Mutex[Option[Channel[Unit]]]
   tasks_runtime : Mutex[StationTasksSlot]
   posts : TaskOutboundBridge
+  pub shares : ShareOutboundBridge
   pub logins : TaskLoginsManager
+  pub jobs : TaskJobsManager
   pub coding : CodingManager
+  next_index_token : AtomicInt
+  next_index_req_seq : AtomicInt
+  db_sharing_mode : Mutex[StationDbSharingMode]
+  pub uploads : UploadPartsBook
   test_overrides : Mutex[TaskRunnerTestOverrides]
 }
 
@@ -166,12 +218,29 @@ fn station_data_hub_new(data_dir : String) -> StationDataHub {
     admissions: device_mesh_admissions_new(),
     config_epoch: AtomicInt::new(0),
     config_listeners: Mutex::new(Map::new()),
+    chats_changed_gen: AtomicInt::new(0),
+    chats_changed_listeners: Mutex::new(Map::new()),
     next_listener_id: AtomicInt::new(0),
+    next_conn_gen: AtomicInt::new(0),
     station_key: Mutex::new(None),
+    mesh_lifecycle_mu: Mutex::new(()),
+    mesh_bridge: Mutex::new(None),
+    mesh_instances: Mutex::new(0),
+    mesh_events: mesh_events_hub_new(),
+    mesh_idem: mesh_idem_book_new(),
+    mesh_write_clock_ms: Mutex::new(None),
+    mesh_write_barrier: Mutex::new(None),
+    mesh_write_gate_closed: Mutex::new(None),
     tasks_runtime: Mutex::new(station_tasks_slot_empty()),
     posts: task_bridge(),
+    shares: share_bridge(),
     logins: task_logins_manager_new(),
+    jobs: task_jobs_manager_new(data_dir),
     coding: coding_manager_new(),
+    next_index_token: AtomicInt::new(0),
+    next_index_req_seq: AtomicInt::new(0),
+    db_sharing_mode: Mutex::new(StationDbSharingMode::Unknown),
+    uploads: UploadPartsBook::new(),
     test_overrides: Mutex::new(empty_task_runner_test_overrides()),
   }
 }
@@ -184,6 +253,10 @@ pub fn StationDataHub::set_test_codex_bin(self : StationDataHub, path : Option[S
   let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, codex_bin: path }, ()) })
 }
 
+pub fn StationDataHub::set_test_agy_bin(self : StationDataHub, path : Option[String]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, agy_bin: path }, ()) })
+}
+
 pub fn StationDataHub::set_test_machine_home(self : StationDataHub, path : Option[String]) -> Unit {
   let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, machine_home: path }, ()) })
 }
@@ -194,6 +267,98 @@ pub fn StationDataHub::set_test_claude_token_url(self : StationDataHub, url : Op
 
 pub fn StationDataHub::set_test_claude_keychain(self : StationDataHub, kc : Option[ClaudeKeychainRead]) -> Unit {
   let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, claude_keychain: kc }, ()) })
+}
+
+pub fn StationDataHub::set_test_borrowed_open_gate(
+  self : StationDataHub,
+  gate : Option[(Channel[Unit], Channel[Unit])],
+) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, borrowed_open_gate: gate }, ()) })
+}
+
+pub fn StationDataHub::set_test_agy_keyring(self : StationDataHub, present : Option[Bool]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, agy_keyring: present }, ()) })
+}
+
+pub fn StationDataHub::set_test_agy_catalog_retry_ms(self : StationDataHub, waits : Option[ImmArray[Int64]]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, agy_catalog_retry_ms: waits }, ()) })
+}
+
+pub fn StationDataHub::set_test_mesh_write_clock(self : StationDataHub, clk : Option[AtomicInt]) -> Unit {
+  let _ = self.mesh_write_clock_ms.replace_with(fn(_) { (clk, ()) })
+}
+
+pub fn StationDataHub::set_test_mesh_write_barrier(self : StationDataHub, b : Option[MeshBeforeOpBarrier]) -> Unit {
+  let _ = self.mesh_write_barrier.replace_with(fn(_) { (b, ()) })
+}
+
+pub fn StationDataHub::set_test_mesh_write_gate_closed(self : StationDataHub, ch : Option[Channel[Unit]]) -> Unit {
+  let _ = self.mesh_write_gate_closed.replace_with(fn(_) { (ch, ()) })
+}
+
+pub fn StationDataHub::set_test_task_index_delays_ms(
+  self : StationDataHub,
+  delays : Option[(Int64, Int64, Int64)],
+) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, task_index_delays_ms: delays }, ()) })
+}
+
+pub fn StationDataHub::set_test_task_index_idle_hook(
+  self : StationDataHub,
+  hook : Option[Channel[Unit]],
+) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, task_index_idle_hook: hook }, ()) })
+}
+
+fn StationDataHub::task_index_idle_hook(self : StationDataHub) -> Option[Channel[Unit]] {
+  self.test_overrides.with_lock(fn(cur) { cur.task_index_idle_hook })
+}
+
+pub fn StationDataHub::set_test_task_index_stop_hook(
+  self : StationDataHub,
+  hook : Option[Channel[Unit]],
+) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, task_index_stop_hook: hook }, ()) })
+}
+
+fn StationDataHub::task_index_stop_hook(self : StationDataHub) -> Option[Channel[Unit]] {
+  self.test_overrides.with_lock(fn(cur) { cur.task_index_stop_hook })
+}
+
+pub fn StationDataHub::set_test_task_index_meta_send_hook(
+  self : StationDataHub,
+  hook : Option[(Channel[Unit], Channel[Unit])],
+) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, task_index_meta_send_hook: hook }, ()) })
+}
+
+fn StationDataHub::task_index_meta_send_hook(self : StationDataHub) -> Option[(Channel[Unit], Channel[Unit])] {
+  self.test_overrides.with_lock(fn(cur) { cur.task_index_meta_send_hook })
+}
+
+pub fn StationDataHub::mark_shared_with_desktop(self : StationDataHub) -> Unit {
+  self.db_sharing_mode.set(StationDbSharingMode::SharedWithDesktop)
+}
+
+pub fn StationDataHub::set_db_sharing_mode(self : StationDataHub, mode : StationDbSharingMode) -> Unit {
+  self.db_sharing_mode.set(mode)
+}
+
+pub fn StationDataHub::db_sharing_mode(self : StationDataHub) -> StationDbSharingMode {
+  self.db_sharing_mode.with_lock(fn(m) { m })
+}
+
+pub fn StationDataHub::next_task_index_req_seq(self : StationDataHub) -> Int64 {
+  (self.next_index_req_seq.fetch_add(1) + 1).to_int64()
+}
+
+fn StationDataHub::task_index_delays_ms(self : StationDataHub) -> (Int64, Int64, Int64) {
+  self.test_overrides.with_lock(fn(cur) {
+    match cur.task_index_delays_ms {
+      Some(d) => d
+      None => (TASK_INDEX_COALESCE_MS, TASK_INDEX_RATE_LIMIT_MS, TASK_INDEX_PAGE_DELAY_MS)
+    }
+  })
 }
 
 let STATION_DATA_HUBS : Mutex[Map[String, StationDataHub]] = Mutex::new(Map::new())
@@ -249,6 +414,148 @@ pub fn StationDataHub::notify_config_changed(self : StationDataHub) -> Unit {
   for ctl in targets {
     let _ = ctl.wake_connected()
   }
+}
+
+pub fn StationDataHub::chats_changed_generation(self : StationDataHub) -> Int {
+  self.chats_changed_gen.load()
+}
+
+pub fn StationDataHub::subscribe_chats_changed(
+  self : StationDataHub,
+  ch : Channel[Option[String]],
+) -> Int64 {
+  let id = (self.next_listener_id.fetch_add(1) + 1).to_int64()
+  self.chats_changed_listeners.with_lock(fn(m) { m.set(id, ch) })
+  id
+}
+
+pub fn StationDataHub::unsubscribe_chats_changed(self : StationDataHub, id : Int64) -> Unit {
+  if id <= 0L {
+    return
+  }
+  self.chats_changed_listeners.with_lock(fn(m) { let _ = m.remove(id) })
+}
+
+/// Notify post-commit chat/task changes to all live subscribers without blocking.
+/// Closed subscriber channels are auto-pruned; full open channels remain subscribed.
+pub fn StationDataHub::notify_chats_changed(self : StationDataHub, host : Option[String]) -> Unit {
+  let _ = self.chats_changed_gen.fetch_add(1)
+  let snapshot : Array[(Int64, Channel[Option[String]])] = []
+  self.chats_changed_listeners.with_lock(fn(m) {
+    for id in m.keys() {
+      match m.get(id) {
+        Some(ch) => snapshot.push((id, ch))
+        None => ()
+      }
+    }
+  })
+  let closed_ids : Array[Int64] = []
+  for pair in snapshot {
+    let (id, ch) = pair
+    match ch.try_send(host) {
+      Ok(false) => closed_ids.push(id)
+      _ => ()
+    }
+  }
+  if closed_ids.length() > 0 {
+    self.chats_changed_listeners.with_lock(fn(m) {
+      for id in closed_ids {
+        let _ = m.remove(id)
+      }
+    })
+  }
+  self.notify_mesh_chats_changed(host)
+}
+
+pub fn StationDataHub::next_connection_gen(self : StationDataHub) -> Int64 {
+  (self.next_conn_gen.fetch_add(1) + 1).to_int64()
+}
+
+pub fn StationDataHub::set_starting(self : StationDataHub, starting : Bool) -> Unit {
+  self.uploads.starting.store(if starting { 1 } else { 0 })
+}
+
+pub fn StationDataHub::acquire_mesh_bridge(self : StationDataHub, endpoint_id : String, looks : Bool) -> SalixMeshBridge {
+  self.mesh_lifecycle_mu.with_lock(fn(_) {
+    self.mesh_bridge.replace_with(fn(slot) {
+      match slot {
+        Some(existing) => (Some(existing), existing)
+        None => {
+          let created = salix_mesh_bridge_new_with_context(
+            endpoint_id,
+            looks,
+            BRIDGE_IDLE_STOP_MS,
+            station_mesh_http_context_for_hub(self),
+          )
+          (Some(created), created)
+        }
+      }
+    })
+  })
+}
+
+/// Look up an already-acquired `StationDataHub` for `data_dir` without creating a stray hub.
+fn lookup_station_data_hub_for_data_dir(data_dir : String) -> Option[StationDataHub] {
+  let key = normalize_data_hub_key(data_dir)
+  if key == "" {
+    return None
+  }
+  STATION_DATA_HUBS.with_lock(fn(m) { m.get(key) })
+}
+
+/// Look up an already-acquired `MeshEventsHub` for `data_dir` without creating a stray hub.
+fn lookup_mesh_events_for_data_dir(data_dir : String) -> Option[MeshEventsHub] {
+  let key = normalize_data_hub_key(data_dir)
+  if key == "" {
+    return None
+  }
+  STATION_DATA_HUBS.with_lock(fn(m) {
+    match m.get(key) {
+      Some(hub) => Some(hub.mesh_events)
+      None => None
+    }
+  })
+}
+
+/// Wake `GET /events` SSE subscribers after chat state changes (optionally scoped to `host`).
+pub fn StationDataHub::notify_mesh_chats_changed(
+  self : StationDataHub,
+  host : Option[String],
+) -> Unit {
+  self.mesh_events.notify_changed_for_host(host)
+}
+
+pub fn StationDataHub::close_mesh_bridge(self : StationDataHub) -> Unit {
+  self.mesh_lifecycle_mu.with_lock(fn(_) {
+    let taken = self.mesh_bridge.replace_with(fn(slot) { (None, slot) })
+    match taken {
+      Some(b) => b.close()
+      None => ()
+    }
+    self.mesh_events.clear_all_state()
+  })
+}
+
+pub fn StationDataHub::acquire_mesh_instance(self : StationDataHub) -> Unit {
+  self.mesh_lifecycle_mu.with_lock(fn(_) {
+    let _ = self.mesh_instances.replace_with(fn(n) { (n + 1, ()) })
+  })
+}
+
+pub fn StationDataHub::release_mesh_instance(self : StationDataHub) -> Unit {
+  self.mesh_lifecycle_mu.with_lock(fn(_) {
+    let should_stop = self.mesh_instances.replace_with(fn(n) {
+      let next = if n > 0 { n - 1 } else { 0 }
+      (next, next == 0)
+    })
+    if should_stop {
+      let existing = self.mesh_bridge.with_lock(fn(slot) { slot })
+      match existing {
+        Some(b) => b.stop_transport()
+        None => ()
+      }
+    }
+  })
 }
 
 pub fn StationDataHub::acquire_station_key(self : StationDataHub, w : World) -> Result[StationKey, String] {
@@ -1104,7 +1411,7 @@ pub fn probe_local_runtime_login(
       Ok(true) => true
       _ => false
     }
-    return LocalLoginProbe::{ signed_in: usable, email: None, models: [] }
+    return LocalLoginProbe::{ signed_in: usable, email: None, models: if usable { codex_cached_models(w,codex_home) } else { [] } }
   }
   if runtime == "claude" {
     let probe_env = machine_env_drop(
@@ -1570,154 +1877,21 @@ pub fn execute_account_source_with_stop(
     return Err("this connection has no Workspace whose account source Salix may set")
   }
 
-  let now_ms = clock_now_ms(w)
-  let choice_val = json::JsonValue::JObj([
-    json::field("source", json::JsonValue::JStr("local")),
-    json::field("by", json::JsonValue::JStr(by)),
-    json::field("at", json::JsonValue::JInt(now_ms)),
-  ])
-
-  let persist_res = scope_state.config_lock.with_lock(fn(_) -> Result[Unit, String] {
+  scope_state.config_lock.with_lock(fn(_) -> Result[Unit,String] {
     let doc = read_config_doc(w, config_path)?
-    let top_fields = match doc {
-      json::JsonValue::JObj(entries) => entries
-      _ => []
-    }
-    let existing_sources = match json_get_field(doc, "accountSources") {
-      Some(json::JsonValue::JObj(entries)) => entries
-      _ => []
-    }
-    let existing_ws = match json_get_field(json::JsonValue::JObj(existing_sources), workspace) {
-      Some(json::JsonValue::JObj(entries)) => entries
-      _ => []
-    }
-    let merged_ws = upsert_json_fields(existing_ws, [json::field(runtime, choice_val)])
-    let merged_sources = upsert_json_fields(
-      existing_sources,
-      [json::field(workspace, json::JsonValue::JObj(merged_ws))],
-    )
-    let merged_top = upsert_json_fields(
-      top_fields,
-      [json::field("accountSources", json::JsonValue::JObj(merged_sources))],
-    )
-    write_station_config_doc_atomic(w, config_path, json::JsonValue::JObj(merged_top))
-  })
-  match persist_res {
-    Ok(()) => ()
-    Err(e) => return Err(e)
-  }
-
+    write_station_config_doc_atomic(w, config_path, account_choice_doc(w,doc,workspace,runtime,"local",by))
+  })?
   let probe = probe_local_runtime_login(w, cfg, runtime, stop)
   if probe.signed_in {
-    let machine_id = "machine-" + runtime
-    let home_rel = "homes/" + machine_id
-    let home_abs = fs::join(data_dir, home_rel)
-    let profile_name = match probe.email {
-      Some(em) if em != "" => em + " (local)"
-      _ => "Local " + runtime_display_name(runtime)
-    }
-    let env = build_merged_cfg_env(w, cfg)
-    let save_res = scope_state.config_lock.with_lock(fn(_) -> Result[Unit, String] {
+    scope_state.config_lock.with_lock(fn(_) -> Result[Unit,String] {
       let doc = read_config_doc(w, config_path)?
-      let top_fields = match doc {
-        json::JsonValue::JObj(entries) => entries
-        _ => []
+      let updated = match with_machine_profile(w,cfg,data_dir,doc,runtime,probe)? {
+        Some(value) => value
+        None => return Ok(())
       }
-      let profiles : Array[json::JsonValue] = []
-      let mut found_idx = -1
-      match json_get_field(doc, "profiles") {
-        Some(json::JsonValue::JArr(arr)) => {
-          let mut idx = 0
-          for p in arr {
-            match json_get_field(p, "id") {
-              Some(json::JsonValue::JStr(id)) if id == machine_id => found_idx = idx
-              _ => ()
-            }
-            profiles.push(p)
-            idx = idx + 1
-          }
-        }
-        _ => ()
-      }
-      let mut changed = false
-      if found_idx < 0 {
-        match fs::create_dir_all(w, home_abs) {
-          Ok(()) => {
-            let _ = fs::set_permissions(w, home_abs, 448)
-          }
-          Err(e) => return Err("create machine profile home: " + e.to_string())
-        }
-        if runtime == "codex" {
-          let _ = link_codex_auth_file(w, env, home_abs)
-        }
-        let made_fields : Array[json::JsonField] = [
-          json::field("id", json::JsonValue::JStr(machine_id)),
-          json::field("name", json::JsonValue::JStr(profile_name)),
-          json::field("runtime", json::JsonValue::JStr(runtime)),
-          json::field("credential", json::JsonValue::JStr("machine")),
-          json::field("source", json::JsonValue::JStr(runtime)),
-          json::field("home", json::JsonValue::JStr(home_rel)),
-          json::field("env", json::JsonValue::JObj([])),
-        ]
-        if probe.models.length() > 0 {
-          let mvals : Array[json::JsonValue] = []
-          for m in probe.models {
-            mvals.push(json::JsonValue::JStr(m))
-          }
-          made_fields.push(json::field("models", json::JsonValue::JArr(mvals)))
-        }
-        profiles.push(json::JsonValue::JObj(made_fields))
-        changed = true
-      } else if probe.models.length() > 0 {
-        // Mirror `accounts/index.ts:enableFound`: merge newly discovered models into existing machine profile.
-        let existing_p = profiles[found_idx]
-        let existing_models : Array[String] = []
-        match json_get_field(existing_p, "models") {
-          Some(json::JsonValue::JArr(arr)) => {
-            for mv in arr {
-              match mv {
-                json::JsonValue::JStr(s) => existing_models.push(s)
-                _ => ()
-              }
-            }
-          }
-          _ => ()
-        }
-        let mut added_any = false
-        for m in probe.models {
-          if !arr_contains_str(existing_models, m) {
-            existing_models.push(m)
-            added_any = true
-          }
-        }
-        if added_any {
-          let mvals : Array[json::JsonValue] = []
-          for m in existing_models {
-            mvals.push(json::JsonValue::JStr(m))
-          }
-          let pfields = match existing_p {
-            json::JsonValue::JObj(es) => es
-            _ => []
-          }
-          profiles[found_idx] = json::JsonValue::JObj(
-            upsert_json_fields(pfields, [json::field("models", json::JsonValue::JArr(mvals))]),
-          )
-          changed = true
-        }
-      }
-      if changed {
-        let merged_doc = json::JsonValue::JObj(
-          upsert_json_fields(top_fields, [json::field("profiles", json::JsonValue::JArr(profiles))]),
-        )
-        check_station_config(merged_doc)?
-        write_station_config_doc_atomic(w, config_path, merged_doc)?
-      }
-      Ok(())
-    })
-    match save_res {
-      Ok(()) => ()
-      Err(e) => return Err(e)
-    }
+      check_station_config(updated)?
+      write_station_config_doc_atomic(w,config_path,updated)
+    })?
   }
 
   let data_hub = acquire_station_data_hub(data_dir)
@@ -1923,7 +2097,7 @@ pub fn execute_station_profiles_with_outcome(
   let ws = if cfg.is_desktop_instance { resolve_workspace_for_account_source(w, cfg) } else { "" }
   let is_workload = cfg.workload_credential != ""
 
-  let res = scope_state.config_lock.with_lock(fn(_) -> Result[Bool, String] {
+  let res = scope_state.config_lock.with_lock(fn(_) -> Result[(Bool, Array[String], Array[(String, String)], Array[(String, String)]), String] {
     let state_doc = read_share_state_doc(w, state_path)?
     let state_top_fields = match state_doc {
       json::JsonValue::JObj(entries) => entries
@@ -1970,6 +2144,8 @@ pub fn execute_station_profiles_with_outcome(
 
     let seen_ids : Map[String, Bool] = Map::new()
     let dirs_to_create : Array[String] = []
+    let cleared_profile_ids : Array[String] = []
+    let refreshed_sub_profiles : Array[(String, String)] = []
 
     for item in items {
       let id = match json_get_field(item, "id") {
@@ -2056,6 +2232,10 @@ pub fn execute_station_profiles_with_outcome(
         } else {
           profiles.push(placed_val)
         }
+        cleared_profile_ids.push(profile_id)
+        if is_borrowed_subscription_doc(placed_val) {
+          refreshed_sub_profiles.push((profile_id, id))
+        }
         dirs_to_create.push(fs::join(data_dir, profile_home))
 
         let share_name = match json_get_field(item, "name") {
@@ -2077,7 +2257,8 @@ pub fn execute_station_profiles_with_outcome(
       }
     }
 
-    // Drop any borrowed shares owned by `host` that are no longer in `items`.
+    // Drop any borrowed shares owned by `host` that are no longer in `items`
+    // (checking both `share/state.json` `borrowed` AND explicit `share.borrowed` entries in `config.json`).
     let dropped_ids : Map[String, Bool] = Map::new()
     let next_borrowed_fields : Array[json::JsonField] = []
     for bid in borrowed_order {
@@ -2096,12 +2277,29 @@ pub fn execute_station_profiles_with_outcome(
         None => ()
       }
     }
-
-    let final_profiles : Array[json::JsonValue] = []
     for p in profiles {
       let sid = profile_entry_share_id(p)
-      if sid != "" && profile_entry_is_borrowed(p) && (dropped_ids.get(sid) is Some(true)) {
+      if sid != "" && profile_entry_is_borrowed(p) && profile_borrowed_host_doc(p) == host && !(seen_ids.get(sid) is Some(true)) {
+        dropped_ids.set(sid, true)
+      }
+    }
+
+    let final_profiles : Array[json::JsonValue] = []
+    let all_host_sub_profiles : Array[(String, String)] = []
+    let dropped_codex_auths : Map[String, String] = Map::new()
+    for p in profiles {
+      let sid = profile_entry_share_id(p)
+      if sid != "" && profile_entry_is_borrowed(p) && profile_borrowed_host_doc(p) == host && (dropped_ids.get(sid) is Some(true)) {
+        let pid = profile_id_doc(p)
+        cleared_profile_ids.push(pid)
+        match borrowed_codex_auth_path(data_dir, p) {
+          Some(auth_path) => dropped_codex_auths.set(pid, auth_path)
+          None => ()
+        }
         continue
+      }
+      if is_borrowed_subscription_doc(p) && profile_borrowed_host_doc(p) == host {
+        all_host_sub_profiles.push((profile_id_doc(p), sid))
       }
       final_profiles.push(p)
     }
@@ -2124,9 +2322,44 @@ pub fn execute_station_profiles_with_outcome(
       }
     }
 
+    // Atomically begin update/revocation for each updated/dropped profile under its
+    // `profile_open_mutex` BEFORE persisting `config.json` / `share/state.json`:
+    // - Increments `updating_count[pid]` so no launch can start or open against stale config.json
+    //   during the disk-write window (without holding `profile_open_mutex` across disk writes).
+    // - Bumps `profile_gen` ONCE and marks all prepared-but-unopened borrowed bindings revoked.
+    // - Removes managed borrowed Codex `auth.json` (resolved via `borrowed_codex_auth_path`,
+    //   ignoring `NotFound` and failing loudly on real I/O errors before dropping from config).
+    let hub_for_cleanup = acquire_station_data_hub(data_dir)
+    let started_updates : Array[String] = []
+    let seen_updates : Map[String, Bool] = Map::new()
+    let finish_started_updates = fn() {
+      for upid in started_updates {
+        hub_for_cleanup.shares.end_profile_update(upid)
+      }
+    }
+    for pid in cleared_profile_ids {
+      if pid == "" || (seen_updates.get(pid) is Some(true)) {
+        continue
+      }
+      seen_updates.set(pid, true)
+      match hub_for_cleanup.shares.begin_profile_update(w, pid, dropped_codex_auths.get(pid)) {
+        Ok(()) => started_updates.push(pid)
+        Err(e) => {
+          finish_started_updates()
+          return Err(e)
+        }
+      }
+    }
+
     // P1-02: Persist `config.json` BEFORE advancing `share/state.json`, so a read-only `<data>`
     // failure leaves `share/state.json` untouched and same-version retries persist cleanly.
-    write_station_config_doc_atomic(w, config_path, merged_cfg_doc)?
+    match write_station_config_doc_atomic(w, config_path, merged_cfg_doc) {
+      Ok(()) => ()
+      Err(e) => {
+        finish_started_updates()
+        return Err(e)
+      }
+    }
 
     // P0-01: Preserve Node's `{hosted, borrowed, moved}` schema and any unrelated top-level keys.
     let next_state_fields = upsert_json_fields(
@@ -2137,16 +2370,28 @@ pub fn execute_station_profiles_with_outcome(
         json::field("moved", moved_val),
       ],
     )
-    write_share_state_doc_atomic(w, state_path, json::JsonValue::JObj(next_state_fields))?
+    match write_share_state_doc_atomic(w, state_path, json::JsonValue::JObj(next_state_fields)) {
+      Ok(()) => ()
+      Err(e) => {
+        finish_started_updates()
+        return Err(e)
+      }
+    }
+    finish_started_updates()
 
     let after_models_json = host_runtime::stringify_ecma_json(
       compute_task_models_from_doc(merged_cfg_doc, is_workload, cfg.is_desktop_instance, host, ws),
     )
-    Ok(after_models_json != before_models_json)
+    Ok((after_models_json != before_models_json, cleared_profile_ids, refreshed_sub_profiles, all_host_sub_profiles))
   })
   match res {
-    Ok(models_changed) => {
+    Ok((models_changed, _cleared_profile_ids, refreshed_sub_profiles, all_host_sub_profiles)) => {
       let data_hub = acquire_station_data_hub(data_dir)
+      let was_unreachable = data_hub.shares.mark_host_reachable(host)
+      let to_sync = if was_unreachable { all_host_sub_profiles } else { refreshed_sub_profiles }
+      if to_sync.length() > 0 && data_hub.shares.is_host_connected(host) && data_hub.has_tasks_runtime() {
+        data_hub.sync_borrowed_profile_statuses_async(w, host, to_sync)
+      }
       data_hub.notify_config_changed()
       let meta_upd = if models_changed {
         Some(scope_state.bump_version())
@@ -2432,19 +2677,55 @@ pub fn DeviceMeshAdmissions::route_policy(self : DeviceMeshAdmissions) -> String
   })
 }
 
+/// Project canonical `station_mesh::DeviceMeshFacts` into legacy `DeviceMeshFacts` without
+/// running a second independent JSON facts parser.
+fn project_station_mesh_facts(sm : station_mesh::DeviceMeshFacts, raw : json::JsonValue) -> DeviceMeshFacts {
+  let (grant_keys_json, grant_keys) = parse_grant_keys(json_get_field(raw, "grant_keys"))
+  let revs : Array[MeshRevocation] = []
+  for r in sm.revocations {
+    revs.push(MeshRevocation::{ kind: r.kind, id: r.id, at: r.at })
+  }
+  let ws_was = if sm.workspace_was.length() > 0 { Some(sm.workspace_was.to_imm()) } else { None }
+  DeviceMeshFacts::{
+    workspace: sm.workspace,
+    workspace_was: ws_was,
+    grant_keys_json: grant_keys_json,
+    grant_keys: grant_keys,
+    revocations: revs.to_imm(),
+    owner: sm.owner,
+    relay_urls: sm.relay_urls.to_imm(),
+    route_policy: sm.route_policy.unwrap_or(""),
+  }
+}
+
+enum MeshTurnBridgeOp {
+  Replace(ImmArray[BridgeFactsOpEntry])
+  DropRun(Int64)
+}
+
 struct MeshTurnInner {
   mut current_gen : Option[Int64]
   mut seq : Double
   mut told_gen : Option[Int64]
   admitted : Map[Int64, DeviceMeshFacts]
+  pending_ops : Array[MeshTurnBridgeOp]
 }
 
 /// Connection-generation-fenced mesh admission state machine mirroring
 /// `systems/station/src/connector/mesh-turn.ts` and `device-mesh.ts`.
+struct MeshTurnBridgeSink {
+  w : World
+  hub : StationDataHub
+  task_screen : Bool
+  allow_start : Bool
+}
+
 pub struct MeshTurnState {
   inner : Mutex[MeshTurnInner]
+  deliver_mu : Mutex[Unit]
   admissions : DeviceMeshAdmissions
   host : String
+  bridge_sink : Mutex[Option[MeshTurnBridgeSink]]
 }
 
 pub fn mesh_turn_state_with_admissions(
@@ -2458,11 +2739,64 @@ pub fn mesh_turn_state_with_admissions(
         seq: -1.0,
         told_gen: None,
         admitted: Map::new(),
+        pending_ops: [],
       },
     ),
+    deliver_mu: Mutex::new(()),
     admissions: admissions,
     host: host,
+    bridge_sink: Mutex::new(None),
   }
+}
+
+pub fn MeshTurnState::set_bridge_sink(
+  self : MeshTurnState,
+  w : World,
+  hub : StationDataHub,
+  task_screen : Bool,
+  allow_start : Bool,
+) -> Unit {
+  self.bridge_sink.set(Some(MeshTurnBridgeSink::{ w, hub, task_screen, allow_start }))
+}
+
+/// Drain queued bridge ops in exact `self.inner` linearization order under `self.deliver_mu`.
+fn MeshTurnState::drain_bridge_ops(self : MeshTurnState) -> Unit {
+  self.deliver_mu.with_lock(fn(_) {
+    while true {
+      let next_op : Option[MeshTurnBridgeOp] = self.inner.with_lock(fn(st) {
+        if st.pending_ops.length() == 0 { None } else { Some(st.pending_ops.remove(0)) }
+      })
+      let op = match next_op { Some(o) => o; None => break }
+      let sink_opt = self.bridge_sink.with_lock(fn(s) { s })
+      match sink_opt {
+        Some(sink) => {
+          match sink.hub.acquire_station_key(sink.w) {
+            Ok(skey) => {
+              let bridge = sink.hub.acquire_mesh_bridge(skey.endpoint_id, sink.task_screen)
+              match op {
+                MeshTurnBridgeOp::Replace(entries) =>
+                match bridge.mesh_replace(sink.w, skey, entries, Some(self.host), sink.allow_start) {
+                  Ok(_) => ()
+                  Err(e) => io_eprintln(sink.w, "comma-station salix_mesh_bridge: " + e)
+                }
+                MeshTurnBridgeOp::DropRun(via_gen) => bridge.drop_run(via_gen)
+              }
+            }
+            Err(e) => io_eprintln(sink.w, "comma-station salix_mesh_bridge key: " + e)
+          }
+        }
+        None => ()
+      }
+    }
+  })
+}
+
+fn MeshTurnState::with_deliver_lock_for_test(self : MeshTurnState, f : () -> Unit) -> Unit {
+  self.deliver_mu.with_lock(fn(_) { f() })
+}
+
+fn MeshTurnState::pending_ops_len_for_test(self : MeshTurnState) -> Int {
+  self.inner.with_lock(fn(st) { st.pending_ops.length() })
 }
 
 pub fn mesh_turn_state_new() -> MeshTurnState {
@@ -2484,33 +2818,52 @@ pub fn MeshTurnState::begin_connection(self : MeshTurnState, conn_gen : Int64) -
 
 /// Connection generation closed: clear `current_gen` if it matches `conn_gen` so late packets
 /// on the closed generation are ignored, while keeping `told_gen` during transient reconnect.
+/// Enqueues `DropRun(conn_gen)` into `pending_ops` under `self.inner` so a late `heard` cannot
+/// reorder after `DropRun` and clear the grace deadline.
 pub fn MeshTurnState::disconnect_generation(self : MeshTurnState, conn_gen : Int64) -> Unit {
+  let mut has_op = false
   self.inner.with_lock(fn(st) {
     match st.current_gen {
       Some(g) if g == conn_gen => st.current_gen = None
       _ => ()
     }
+    match st.told_gen {
+      Some(tg) if tg == conn_gen => {
+        st.pending_ops.push(MeshTurnBridgeOp::DropRun(conn_gen))
+        has_op = true
+      }
+      _ => ()
+    }
   })
+  if has_op {
+    self.drain_bridge_ops()
+  }
 }
 
 /// Deliberate end (`meshEnded`): immediately revoke any admitted facts from `told_gen`
 /// while holding `self.inner` so internal state and shared `admissions` stay strictly ordered (P1-09).
 pub fn MeshTurnState::ended(self : MeshTurnState) -> Unit {
+  let mut has_op = false
   self.inner.with_lock(fn(st) {
     match st.told_gen {
       Some(g) => {
         let _ = st.admitted.remove(g)
         st.told_gen = None
         self.admissions.dropped(self.host)
+        st.pending_ops.push(MeshTurnBridgeOp::Replace([BridgeFactsOpEntry::{ via_gen: g, raw_facts_json: None }].to_imm()))
+        has_op = true
       }
       None => ()
     }
   })
+  if has_op {
+    self.drain_bridge_ops()
+  }
 }
 
 /// Process a `station_mesh` word (`meshHeard`): fenced to `current_gen`, strictly monotonic `seq`.
-/// Updates `self.admissions` under `self.inner` (`MeshTurnState.inner -> DeviceMeshAdmissions.by_host`
-/// leaf lock order) so concurrent calls cannot publish a stale `seq` after a newer one (P1-09).
+/// Parses facts once via `station_mesh::parse_device_mesh_facts` and enqueues an atomic bridge op
+/// under `self.inner` so concurrent `heard`/`ended` calls deliver in strict linearization order.
 pub fn MeshTurnState::heard(
   self : MeshTurnState,
   conn_gen : Int64,
@@ -2518,6 +2871,7 @@ pub fn MeshTurnState::heard(
   mesh_val : json::JsonValue,
   enabled : Bool,
 ) -> Unit {
+  let mut has_op = false
   self.inner.with_lock(fn(st) {
     if !enabled {
       match st.told_gen {
@@ -2525,6 +2879,8 @@ pub fn MeshTurnState::heard(
           let _ = st.admitted.remove(g)
           st.told_gen = None
           self.admissions.dropped(self.host)
+          st.pending_ops.push(MeshTurnBridgeOp::Replace([BridgeFactsOpEntry::{ via_gen: g, raw_facts_json: None }].to_imm()))
+          has_op = true
         }
         None => ()
       }
@@ -2538,31 +2894,51 @@ pub fn MeshTurnState::heard(
       return
     }
     st.seq = seq
-    match parse_device_mesh_facts(mesh_val) {
-      Some(facts) => {
+    let raw_text = host_runtime::stringify_ecma_json(mesh_val)
+    let sm_parsed = match base_codec::json_parse(raw_text) {
+      base_codec::JsonParseResult::Ok(j) => station_mesh::parse_device_mesh_facts(j)
+      base_codec::JsonParseResult::Err(_) => None
+    }
+    match sm_parsed {
+      Some(sm_facts) => {
+        let facts = project_station_mesh_facts(sm_facts, mesh_val)
+        let entries : Array[BridgeFactsOpEntry] = [
+          BridgeFactsOpEntry::{ via_gen: conn_gen, raw_facts_json: Some(raw_text) },
+        ]
         match st.told_gen {
           Some(prev) if prev != conn_gen => {
             let _ = st.admitted.remove(prev)
+            entries.push(BridgeFactsOpEntry::{ via_gen: prev, raw_facts_json: None })
           }
           _ => ()
         }
         st.told_gen = Some(conn_gen)
         st.admitted.set(conn_gen, facts)
         self.admissions.set(self.host, facts)
+        st.pending_ops.push(MeshTurnBridgeOp::Replace(entries.to_imm()))
+        has_op = true
       }
       None => {
+        let entries : Array[BridgeFactsOpEntry] = []
         match st.told_gen {
           Some(prev) if prev != conn_gen => {
             let _ = st.admitted.remove(prev)
+            entries.push(BridgeFactsOpEntry::{ via_gen: prev, raw_facts_json: None })
           }
           _ => ()
         }
         let _ = st.admitted.remove(conn_gen)
         st.told_gen = None
         self.admissions.dropped(self.host)
+        entries.push(BridgeFactsOpEntry::{ via_gen: conn_gen, raw_facts_json: None })
+        st.pending_ops.push(MeshTurnBridgeOp::Replace(entries.to_imm()))
+        has_op = true
       }
     }
   })
+  if has_op {
+    self.drain_bridge_ops()
+  }
 }
 
 pub fn MeshTurnState::told_generation(self : MeshTurnState) -> Option[Int64] {
@@ -2614,4 +2990,164 @@ pub fn execute_station_mesh(
   params : json::JsonValue,
 ) -> json::JsonValue {
   execute_station_mesh_for_flag(mesh_turn, snap.device_mode && snap.device_mesh, conn_gen, params)
+}
+
+fn account_choice_doc(w : World, doc : json::JsonValue, workspace : String, runtime : String, source : String, by : String) -> json::JsonValue {
+  let now_ms = clock_now_ms(w)
+  let choice_val = json::JsonValue::JObj([
+    json::field("source", json::JsonValue::JStr(source)),
+    json::field("by", json::JsonValue::JStr(by)),
+    json::field("at", json::JsonValue::JInt(now_ms)),
+  ])
+
+  let top_fields = match doc {
+    json::JsonValue::JObj(entries) => entries
+    _ => []
+  }
+  let existing_sources = match json_get_field(doc, "accountSources") {
+    Some(json::JsonValue::JObj(entries)) => entries
+    _ => []
+  }
+  let existing_ws = match json_get_field(json::JsonValue::JObj(existing_sources), workspace) {
+    Some(json::JsonValue::JObj(entries)) => entries
+    _ => []
+  }
+  let merged_ws = upsert_json_fields(existing_ws, [json::field(runtime, choice_val)])
+  let merged_sources = upsert_json_fields(
+    existing_sources,
+    [json::field(workspace, json::JsonValue::JObj(merged_ws))],
+  )
+  let merged_top = upsert_json_fields(
+    top_fields,
+    [json::field("accountSources", json::JsonValue::JObj(merged_sources))],
+  )
+  json::JsonValue::JObj(merged_top)
+}
+
+fn with_machine_profile(w : World, cfg : ConnectorConfig, data_dir : String, doc : json::JsonValue, runtime : String, probe : LocalLoginProbe) -> Result[Option[json::JsonValue],String] {
+  let machine_id = "machine-" + runtime
+  let home_rel = "homes/" + machine_id
+  let home_abs = fs::join(data_dir, home_rel)
+  let profile_name = match probe.email {
+    Some(em) if em != "" => em + " (local)"
+    _ => "Local " + runtime_display_name(runtime)
+  }
+  let env = build_merged_cfg_env(w, cfg)
+  let top_fields = match doc {
+    json::JsonValue::JObj(entries) => entries
+    _ => []
+  }
+  let profiles : Array[json::JsonValue] = []
+  let mut found_idx = -1
+  match json_get_field(doc, "profiles") {
+    Some(json::JsonValue::JArr(arr)) => {
+      let mut idx = 0
+      for p in arr {
+        match json_get_field(p, "id") {
+          Some(json::JsonValue::JStr(id)) if id == machine_id => found_idx = idx
+          _ => ()
+        }
+        profiles.push(p)
+        idx = idx + 1
+      }
+    }
+    _ => ()
+  }
+  let mut changed = false
+  if found_idx < 0 {
+    match fs::create_dir_all(w, home_abs) {
+      Ok(()) => {
+        let _ = fs::set_permissions(w, home_abs, 448)
+      }
+      Err(e) => return Err("create machine profile home: " + e.to_string())
+    }
+    if runtime == "codex" {
+      let _ = link_codex_auth_file(w, env, home_abs)
+    }
+    let made_fields : Array[json::JsonField] = [
+      json::field("id", json::JsonValue::JStr(machine_id)),
+      json::field("name", json::JsonValue::JStr(profile_name)),
+      json::field("runtime", json::JsonValue::JStr(runtime)),
+      json::field("credential", json::JsonValue::JStr("machine")),
+      json::field("source", json::JsonValue::JStr(runtime)),
+      json::field("home", json::JsonValue::JStr(home_rel)),
+      json::field("env", json::JsonValue::JObj([])),
+    ]
+    if probe.models.length() > 0 {
+      let mvals : Array[json::JsonValue] = []
+      for m in probe.models {
+        mvals.push(json::JsonValue::JStr(m))
+      }
+      made_fields.push(json::field("models", json::JsonValue::JArr(mvals)))
+    }
+    profiles.push(json::JsonValue::JObj(made_fields))
+    changed = true
+  } else if probe.models.length() > 0 {
+    // Mirror `accounts/index.ts:enableFound`: merge newly discovered models into existing machine profile.
+    let existing_p = profiles[found_idx]
+    let existing_models : Array[String] = []
+    match json_get_field(existing_p, "models") {
+      Some(json::JsonValue::JArr(arr)) => {
+        for mv in arr {
+          match mv {
+            json::JsonValue::JStr(s) => existing_models.push(s)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    let mut added_any = false
+    for m in probe.models {
+      if !arr_contains_str(existing_models, m) {
+        existing_models.push(m)
+        added_any = true
+      }
+    }
+    if added_any {
+      let mvals : Array[json::JsonValue] = []
+      for m in existing_models {
+        mvals.push(json::JsonValue::JStr(m))
+      }
+      let pfields = match existing_p {
+        json::JsonValue::JObj(es) => es
+        _ => []
+      }
+      profiles[found_idx] = json::JsonValue::JObj(
+        upsert_json_fields(pfields, [json::field("models", json::JsonValue::JArr(mvals))]),
+      )
+      changed = true
+    }
+  }
+  if changed {
+    let merged_doc = json::JsonValue::JObj(
+      upsert_json_fields(top_fields, [json::field("profiles", json::JsonValue::JArr(profiles))]),
+    )
+    return Ok(Some(merged_doc))
+  }
+  Ok(None)
+}
+
+fn codex_cached_models(w : World,home : String) -> Array[String] {
+  let models : Array[String] = []
+  let data = match read_limited_bytes(w,fs::join(home,"models_cache.json"),4194304) {
+    Ok(bytes) => bytes
+    Err(_) => return models
+  }
+  let doc = match json::parse(data.to_string()) {
+    Ok(v) => v
+    Err(_) => return models
+  }
+  match json_get_field(doc,"models") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        let slug = json_get_str(item,"slug").unwrap_or("")
+        if slug != "" && json_get_str(item,"visibility").unwrap_or("list") == "list" {
+          models.push(slug)
+        }
+      }
+    }
+    _ => ()
+  }
+  models
 }

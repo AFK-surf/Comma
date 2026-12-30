@@ -26,7 +26,7 @@ fn label_popover(f : Frame, anchor : view::View, open : signals::Signal[Bool], c
 
 fn label_field(parent : view::View, field : ui::Field, label : String, placeholder : String, submit : () -> Unit, mono~ : Bool = false) -> view::View {
   ui::field(parent, field, label~, placeholder~, mono~, max_lines=1, enter_sends=true, trim=false,
-    submitted=fn(_s : String) { submit() }, font_size=comma_tokens::type_small.size, line=comma_tokens::type_small.line,
+    submitted=fn(_s : String) { submit() }, font_size=comma_tokens::type_small.size, weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line,
     colors_by=fn() {
       let c = comma_ui::colors()
       (c.text_primary, c.text_placeholder, c.fg_brand_primary)

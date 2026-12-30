@@ -134,8 +134,6 @@ import {
 import { ascViewEntry } from "../app-store-connect/ascViews";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 
-const nativeBrowserUnavailable =
-  "The embedded browser is unavailable here. Open the link in your browser instead.";
 const chatTabPrefix = "task:";
 const chatTabId = (chat: ChatSidebarConversationTarget) =>
   `${chatTabPrefix}${chatSidebarHostKey(chat)}`;
@@ -424,7 +422,7 @@ export function ChatSidebarSurface({
   const handleBrowserInspection = useCallback(
     (inspection: Extract<BrowserSidebarInspectResult, { status: "selected" }>) => {
       if (!stageSelection || !inspectedConversationId) {
-        toast.error("The chat is not ready to receive browser context yet.");
+        toast.error(messages.browser_not_ready());
         return;
       }
       if (!stageSelection(inspectedConversationId, browserElementSelection(inspection)))
@@ -789,7 +787,7 @@ export function ChatSidebarSurface({
       id: page.id,
       label:
         page.url || page.title?.trim()
-          ? browserPageLabel(page)
+          ? browserPageLabel(page, messages.chat_browser_new_tab())
           : messages.chat_browser_new_tab(),
       panelId: `chat-sidebar-browser-panel-${page.id}`,
     })),
@@ -959,7 +957,7 @@ export function ChatSidebarSurface({
       <WhiteboardFlyPortal />
       <RightSidebar
         activeTab={activeTab}
-        ariaLabel="Chat sidebar"
+        ariaLabel={messages.chat_sidebar_label()}
         data-testid="chat-sidebar"
         onAddTab={
           displayedHost
@@ -1015,11 +1013,7 @@ export function ChatSidebarSurface({
                         consumeDraft: false,
                       });
                     } else {
-                      toast.info(
-                        locale.startsWith("zh")
-                          ? "已释放标签页控制权；请回到对应任务会话通知 Agent 继续。"
-                          : "Released tab control. Reply in the task chat if the agent needs to resume."
-                      );
+                      toast.info(messages.chat_browser_control_released());
                     }
                   }}
                   onInspectElement={
@@ -1076,19 +1070,16 @@ export function ChatSidebarSurface({
                             sendInspection(text, { consumeDraft: false });
                           } else {
                             const bytes = new TextEncoder().encode(text);
-                            sendInspection(
-                              "Please read the attached artifact annotations.",
-                              {
-                                consumeDraft: false,
-                                files: [
-                                  {
-                                    bytes,
-                                    name: "artifact-annotations.txt",
-                                    size: bytes.byteLength,
-                                  },
-                                ],
-                              }
-                            );
+                            sendInspection(messages.artifact_annotations_attached(), {
+                              consumeDraft: false,
+                              files: [
+                                {
+                                  bytes,
+                                  name: "artifact-annotations.txt",
+                                  size: bytes.byteLength,
+                                },
+                              ],
+                            });
                           }
                         },
                       }
@@ -1410,6 +1401,7 @@ export function ChatSidebarSurface({
 
 /** Window bar control for the Chat Sidebar; the bar owns its placement. */
 export function ChatSidebarToggle() {
+  const messages = useCommaMessages();
   const homeSpaces = useHomeSpacesEnabled();
   const isOpen = useChatSidebarOpen();
   const { toggleActive } = useChatSidebarActions();
@@ -1421,7 +1413,7 @@ export function ChatSidebarToggle() {
       expanded={isOpen}
       {...(homeSpaces ? { expandedIcon: "sidebar-right-filled" as const } : {})}
       icon={isOpen && !homeSpaces ? "sidebar-right-filled" : "layout-right"}
-      label="New tab"
+      label={messages.chat_browser_new_tab()}
       onClick={toggleActive}
       {...(rightSidebarShortcut
         ? { shortcut: appKeybindingKeycaps(rightSidebarShortcut) }
@@ -1480,6 +1472,7 @@ function ChatSidebarConversation({
   surfaceActive: boolean;
   target: ChatSidebarConversationTarget;
 }) {
+  const messages = useCommaMessages();
   const call = useCall();
   const conversation = useConversation(
     target.workspaceId,
@@ -1549,7 +1542,11 @@ function ChatSidebarConversation({
 
   return (
     <div
-      aria-label={target.title ? `Chat: ${target.title}` : "Child chat"}
+      aria-label={
+        target.title
+          ? messages.chat_sidebar_conversation({ title: target.title })
+          : messages.chat_sidebar_child()
+      }
       className="comma-chat-sidebar-chat"
       data-testid={`chat-sidebar-conversation-${target.conversationId}`}
       id="chat-sidebar-chat-panel"
@@ -1634,7 +1631,7 @@ function BrowserNewTabPanel({
   const submitAddress = () => {
     const url = normalizeBrowserAddress(address);
     if (!url) {
-      setAddressError("Enter a valid http or https address.");
+      setAddressError(messages.browser_address_invalid());
       return;
     }
     setAddressError(undefined);
@@ -1644,7 +1641,7 @@ function BrowserNewTabPanel({
 
   return (
     <section
-      aria-label="Browser"
+      aria-label={messages.settings_browser()}
       className="comma-chat-sidebar-browser"
       id={`chat-sidebar-browser-panel-${page.id}`}
       role="tabpanel"
@@ -1721,9 +1718,12 @@ function BrowserSidebarPanel({
 }) {
   const bridge = getNativeBridge();
   const messages = useCommaMessages();
-  const [unavailableReason, setUnavailableReason] = useState<string | undefined>(
-    bridge.platform === "electron" ? undefined : nativeBrowserUnavailable
-  );
+  const [browserUnavailable, setBrowserUnavailable] = useState(false);
+  const [unavailableReason, setUnavailableReason] = useState<string | undefined>();
+  const updateAvailability = useCallback((available: boolean, reason?: string) => {
+    setBrowserUnavailable(!available);
+    setUnavailableReason(available ? undefined : reason);
+  }, []);
   const [browserState, setBrowserState] = useState<BrowserSidebarState>({
     ...(nativeState?.sessionId === sessionId
       ? nativeState
@@ -1812,25 +1812,17 @@ function BrowserSidebarPanel({
       }
       setBrowserState(state);
       onNativeStateChanged(state, capacityAttemptEpoch);
-      if (!state.available) {
-        setUnavailableReason(state.reason ?? nativeBrowserUnavailable);
-      } else {
-        setUnavailableReason(undefined);
-      }
+      updateAvailability(state.available, state.reason);
       notifyAgentControlReturnIfNeeded(state);
     },
-    [notifyAgentControlReturnIfNeeded, onNativeStateChanged]
+    [notifyAgentControlReturnIfNeeded, onNativeStateChanged, updateAvailability]
   );
   useEffect(() => {
     if (nativeState?.sessionId !== sessionId) return;
     setBrowserState(nativeState);
-    if (!nativeState.available) {
-      setUnavailableReason(nativeState.reason ?? nativeBrowserUnavailable);
-    } else {
-      setUnavailableReason(undefined);
-    }
+    updateAvailability(nativeState.available, nativeState.reason);
     notifyAgentControlReturnIfNeeded(nativeState);
-  }, [nativeState, notifyAgentControlReturnIfNeeded, sessionId]);
+  }, [nativeState, notifyAgentControlReturnIfNeeded, sessionId, updateAvailability]);
   useEffect(() => {
     if (!editingAddress && browserState.url) {
       setAddress(browserState.url);
@@ -1866,15 +1858,13 @@ function BrowserSidebarPanel({
       ) {
         return;
       }
-      setUnavailableReason(
-        error instanceof Error ? error.message : nativeBrowserUnavailable
-      );
+      updateAvailability(false, error instanceof Error ? error.message : undefined);
     }
   };
   const submitAddress = async () => {
     const url = normalizeBrowserAddress(address);
     if (!url) {
-      setAddressError("Enter a valid http or https address.");
+      setAddressError(messages.browser_address_invalid());
       return;
     }
     if (openMiniAppRunLink(url)) return;
@@ -1901,7 +1891,7 @@ function BrowserSidebarPanel({
         return;
       }
       setAddressError(
-        error instanceof Error ? error.message : "This page could not be loaded."
+        error instanceof Error ? error.message : messages.browser_load_failed()
       );
     }
   };
@@ -1936,9 +1926,7 @@ function BrowserSidebarPanel({
     } catch (error: unknown) {
       if (inspectionGenerationRef.current !== generation) return;
       toast.error(
-        error instanceof Error
-          ? error.message
-          : "Element selection could not be started."
+        error instanceof Error ? error.message : messages.browser_selection_failed()
       );
     } finally {
       if (inspectionGenerationRef.current === generation) setInspecting(false);
@@ -1984,7 +1972,7 @@ function BrowserSidebarPanel({
 
   return (
     <section
-      aria-label="Browser"
+      aria-label={messages.settings_browser()}
       className="comma-chat-sidebar-browser"
       data-visible={visible ? "true" : "false"}
       hidden={!visible}
@@ -2028,7 +2016,9 @@ function BrowserSidebarPanel({
                     .showPermissions({ sessionId, anchor })
                     .then((result) => {
                       if (result.status === "unavailable")
-                        toast.error(result.reason ?? "The page menu is unavailable.");
+                        toast.error(
+                          result.reason ?? messages.browser_menu_unavailable()
+                        );
                       else if (result.picked === "import-sign-ins") setImportOpen(true);
                       else if (result.picked === "open-external") openExternal();
                     })
@@ -2036,7 +2026,7 @@ function BrowserSidebarPanel({
                       toast.error(
                         error instanceof Error
                           ? error.message
-                          : "The page menu is unavailable."
+                          : messages.browser_menu_unavailable()
                       )
                     );
                 }
@@ -2062,7 +2052,7 @@ function BrowserSidebarPanel({
         />
       ) : null}
       {bridge.platform === "electron" &&
-      !unavailableReason &&
+      !browserUnavailable &&
       page.kind !== "terminal" ? (
         <BrowserImportOffer onImport={() => setImportOpen(true)} />
       ) : null}
@@ -2092,7 +2082,7 @@ function BrowserSidebarPanel({
           variant="inline"
         />
       ) : null}
-      {bridge.platform === "electron" && !unavailableReason ? (
+      {bridge.platform === "electron" && !browserUnavailable ? (
         <div className="relative flex min-h-0 flex-1 flex-col">
           <NativeBrowserViewport
             closeBeforeOpenSessionIds={page.closeBeforeOpenSessionIds}
@@ -2101,7 +2091,7 @@ function BrowserSidebarPanel({
             nativeCapacityEpoch={nativeCapacityEpoch}
             onStateChanged={publishBrowserState}
             onStateSettled={onNativeStateChanged}
-            onUnavailable={setUnavailableReason}
+            onAvailabilityChange={updateAvailability}
             sessionId={sessionId}
             tabId={page.id}
             suppressed={suppressed}
@@ -2136,7 +2126,7 @@ function BrowserSidebarPanel({
       ) : (
         <BrowserUnavailable
           canOpenExternal={bridge.platform !== "electron"}
-          reason={unavailableReason ?? nativeBrowserUnavailable}
+          reason={unavailableReason ?? messages.browser_embedded_unavailable()}
           url={page.url}
         />
       )}
@@ -2249,7 +2239,7 @@ function NativeBrowserViewport({
   nativeState,
   onStateChanged,
   onStateSettled,
-  onUnavailable,
+  onAvailabilityChange,
   sessionId,
   tabId,
   suppressed,
@@ -2269,7 +2259,7 @@ function NativeBrowserViewport({
     state: BrowserSidebarState,
     capacityAttemptEpoch?: number | undefined
   ) => void;
-  onUnavailable: (reason: string | undefined) => void;
+  onAvailabilityChange: (available: boolean, reason?: string) => void;
   sessionId: string;
   tabId: string;
   suppressed: boolean;
@@ -2277,6 +2267,7 @@ function NativeBrowserViewport({
   url: string;
   visible: boolean;
 }) {
+  const messages = useCommaMessages();
   const elementRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(false);
   const mountedSessionIdRef = useRef(sessionId);
@@ -2376,9 +2367,9 @@ function NativeBrowserViewport({
         openingRef.current = false;
         capacityBlockedAttemptEpochRef.current = undefined;
         recoveryAttemptedRef.current = false;
-        onUnavailable(undefined);
+        onAvailabilityChange(true);
       } else if (!state.available) {
-        onUnavailable(state.reason ?? nativeBrowserUnavailable);
+        onAvailabilityChange(false, state.reason);
       } else if (state.reasonCode === "capacity") {
         capacityBlockedAttemptEpochRef.current ??=
           nativeCapacityBlockedAtEpochRef.current ?? nativeCapacityEpochRef.current;
@@ -2387,7 +2378,7 @@ function NativeBrowserViewport({
         requestRecovery();
       }
     },
-    [nativeSurfaceId, onUnavailable, requestRecovery]
+    [nativeSurfaceId, onAvailabilityChange, requestRecovery]
   );
   const publishState = useCallback(
     (state: BrowserSidebarState, capacityAttemptEpoch?: number | undefined) => {
@@ -2509,13 +2500,11 @@ function NativeBrowserViewport({
       .then((state) => settleState(state, viewportGeneration, undefined, requestIntent))
       .catch((error: unknown) => {
         if (!isCurrentViewportIntent(viewportGeneration, requestIntent)) return;
-        onUnavailable(
-          error instanceof Error ? error.message : nativeBrowserUnavailable
-        );
+        onAvailabilityChange(false, error instanceof Error ? error.message : undefined);
       });
   }, [
     isCurrentViewportIntent,
-    onUnavailable,
+    onAvailabilityChange,
     readPlacement,
     requestRecovery,
     sessionId,
@@ -2624,8 +2613,9 @@ function NativeBrowserViewport({
                   ) {
                     return;
                   }
-                  onUnavailable(
-                    error instanceof Error ? error.message : nativeBrowserUnavailable
+                  onAvailabilityChange(
+                    false,
+                    error instanceof Error ? error.message : undefined
                   );
                 });
             }
@@ -2679,8 +2669,9 @@ function NativeBrowserViewport({
               ) {
                 return;
               }
-              onUnavailable(
-                error instanceof Error ? error.message : nativeBrowserUnavailable
+              onAvailabilityChange(
+                false,
+                error instanceof Error ? error.message : undefined
               );
             });
         }
@@ -2697,16 +2688,14 @@ function NativeBrowserViewport({
           return;
         }
         openingRef.current = false;
-        onUnavailable(
-          error instanceof Error ? error.message : nativeBrowserUnavailable
-        );
+        onAvailabilityChange(false, error instanceof Error ? error.message : undefined);
       });
     return true;
   }, [
     isCurrentViewportGeneration,
     isCurrentViewportIntent,
     nativeSurfaceId,
-    onUnavailable,
+    onAvailabilityChange,
     readPlacement,
     sessionId,
     tabId,
@@ -2799,8 +2788,9 @@ function NativeBrowserViewport({
               if (!isCurrentViewportIntent(viewportGeneration, requestIntent)) {
                 return;
               }
-              onUnavailable(
-                error instanceof Error ? error.message : nativeBrowserUnavailable
+              onAvailabilityChange(
+                false,
+                error instanceof Error ? error.message : undefined
               );
             })
             .finally(() => {
@@ -2901,8 +2891,9 @@ function NativeBrowserViewport({
         .catch((error: unknown) => {
           if (currentEpoch()) markNativeSurfaceHidden(nativeSurfaceId);
           if (!isCurrentViewportIntent(viewportGeneration, requestIntent)) return;
-          onUnavailable(
-            error instanceof Error ? error.message : nativeBrowserUnavailable
+          onAvailabilityChange(
+            false,
+            error instanceof Error ? error.message : undefined
           );
         });
     } else {
@@ -2913,7 +2904,7 @@ function NativeBrowserViewport({
     isCurrentViewportIntent,
     nativeSurfaceId,
     nativeVisible,
-    onUnavailable,
+    onAvailabilityChange,
     openView,
     replaceSuppressionSnapshot,
     sessionId,
@@ -2966,15 +2957,13 @@ function NativeBrowserViewport({
         ) {
           return;
         }
-        onUnavailable(
-          error instanceof Error ? error.message : nativeBrowserUnavailable
-        );
+        onAvailabilityChange(false, error instanceof Error ? error.message : undefined);
       });
   }, [
     closeBeforeOpenSessionIds,
     isCurrentViewportGeneration,
     navigationRevision,
-    onUnavailable,
+    onAvailabilityChange,
     readPlacement,
     sessionId,
     tabId,
@@ -3066,7 +3055,7 @@ function NativeBrowserViewport({
 
   return (
     <div
-      aria-label="Browser content"
+      aria-label={messages.browser_content()}
       className="comma-chat-sidebar-browser-viewport"
       ref={elementRef}
     >
@@ -3154,7 +3143,7 @@ function BrowserUnavailable({
       ) : null}
       {canOpenExternal ? (
         <a href={url} rel="noopener noreferrer" target="_blank">
-          Open in browser
+          {messages.tasks_open_in_browser()}
         </a>
       ) : (
         <p className="break-all text-xs">{url}</p>

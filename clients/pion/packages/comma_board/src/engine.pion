@@ -2368,6 +2368,168 @@ pub fn BoardEngine::set_video_loop(self : BoardEngine, node_id : String, loop_pl
 }
 
 ///|
+/// Self-heals decoded video metadata (`duration_ms`, `natural_w`, `natural_h`) on `node_id` without polluting Undo:
+/// - Repairs missing (`<= 0`) or wildly skewed `duration_ms` (e.g. historical 1000x unit bug `84:02` -> `00:05`) and
+///   safely clamps `trim_start_ms` / `trim_end_ms`.
+/// - Repairs uninitialized (`<= 1`) or placeholder `1280x720` natural dimensions when real dimensions differ,
+///   adjusting card `(w, h)` around its center when the aspect ratio changes noticeably.
+pub fn BoardEngine::sync_video_media_metadata(
+  self : BoardEngine,
+  node_id : String,
+  real_duration_ms : Int,
+  real_nw : Int,
+  real_nh : Int,
+  now_ms : Int64,
+) -> Bool {
+  if real_duration_ms <= 0 && (real_nw <= 0 || real_nh <= 0) {
+    return false
+  }
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if n.id == node_id && n.is_video() {
+      match n.video {
+        Some(v) => {
+          let mut next_v = v
+          let mut node_changed = false
+          if real_duration_ms > 0 {
+            let diff = if v.duration_ms >= real_duration_ms {
+              v.duration_ms - real_duration_ms
+            } else {
+              real_duration_ms - v.duration_ms
+            }
+            let skewed = v.duration_ms <= 0 ||
+              (diff > 500 && (v.duration_ms > real_duration_ms * 2 || real_duration_ms > v.duration_ms * 2))
+            if skewed && v.duration_ms != real_duration_ms {
+              let (next_ts, next_te) = if v.trim_start_ms is Some(_) || v.trim_end_ms is Some(_) {
+                let raw_s = match v.trim_start_ms { Some(s) => s; None => 0 }
+                let raw_e = match v.trim_end_ms { Some(e) => e; None => real_duration_ms }
+                let cs = if raw_s < 0 { 0 } else if raw_s > real_duration_ms { 0 } else { raw_s }
+                let ce = if raw_e > real_duration_ms { real_duration_ms } else if raw_e < 0 { real_duration_ms } else { raw_e }
+                if ce - cs < board_min_video_trim_ms || (cs == 0 && ce == real_duration_ms) {
+                  (None, None)
+                } else {
+                  (Some(cs), Some(ce))
+                }
+              } else {
+                (None, None)
+              }
+              next_v = BoardVideoMeta::{ ..next_v, duration_ms: real_duration_ms, trim_start_ms: next_ts, trim_end_ms: next_te }
+              node_changed = true
+            }
+          }
+          let mut nx = n.x
+          let mut ny = n.y
+          let mut dw = n.w
+          let mut dh = n.h
+          let mut nnw = n.natural_w
+          let mut nnh = n.natural_h
+          if real_nw >= 1 && real_nh >= 1 {
+            let uninit = n.natural_w <= 1 || n.natural_h <= 1
+            let default_placeholder = n.natural_w == 1280 && n.natural_h == 720 && (real_nw != 1280 || real_nh != 720)
+            if uninit || default_placeholder {
+              nnw = real_nw
+              nnh = real_nh
+              let old_ratio = if n.h > 1.0 { n.w / n.h } else { 1.0 }
+              let new_ratio = real_nw.to_double() / real_nh.to_double()
+              let ratio_diff = abs_d(old_ratio - new_ratio) / max_d(old_ratio, new_ratio)
+              if uninit {
+                let base = max_d(min_d(max_d(n.w, n.h), 420.0), 120.0)
+                if real_nw >= real_nh {
+                  dw = base
+                  dh = max_d(base * real_nh.to_double() / real_nw.to_double(), 48.0)
+                } else {
+                  dh = base
+                  dw = max_d(base * real_nw.to_double() / real_nh.to_double(), 48.0)
+                }
+                nx = n.x + (n.w - dw) * 0.5
+                ny = n.y + (n.h - dh) * 0.5
+              } else if ratio_diff > 0.03 {
+                // Preserve center & visual area when correcting a placeholder 16:9 box to portrait or non-16:9.
+                let area = max_d(n.w * n.h, 120.0 * 120.0)
+                let target_w = (area * new_ratio).sqrt()
+                let target_h = target_w / new_ratio
+                dw = max_d(target_w, 48.0)
+                dh = max_d(target_h, 48.0)
+                nx = n.x + (n.w - dw) * 0.5
+                ny = n.y + (n.h - dh) * 0.5
+              }
+              node_changed = true
+            }
+          }
+          if node_changed {
+            changed = true
+            next_nodes.push(BoardNode::{
+              ..n,
+              x: nx,
+              y: ny,
+              w: dw,
+              h: dh,
+              natural_w: nnw,
+              natural_h: nnh,
+              video: Some(next_v),
+              updated_at_ms: now_ms,
+            })
+          } else {
+            next_nodes.push(n)
+          }
+        }
+        None => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+  self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
+  self.dirty = true
+  self.rebuild_grid()
+  true
+}
+
+///|
+/// Backfills a persisted `/uploads/...` poster image path onto a video node without polluting Undo.
+pub fn BoardEngine::set_video_poster_path(
+  self : BoardEngine,
+  node_id : String,
+  poster_path : String,
+  now_ms : Int64,
+) -> Bool {
+  if !is_valid_upload_path(poster_path) {
+    return false
+  }
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if n.id == node_id && n.is_video() {
+      match n.video {
+        Some(v) if v.poster_path != Some(poster_path) => {
+          changed = true
+          next_nodes.push(BoardNode::{
+            ..n,
+            video: Some(BoardVideoMeta::{ ..v, poster_path: Some(poster_path) }),
+            updated_at_ms: now_ms,
+          })
+        }
+        _ => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+  self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
+  self.dirty = true
+  true
+}
+
+///|
 /// Non-destructively splits a video node at `split_at_ms` into two clips sharing `asset.file_path`:
 /// - Left clip (`node_id`) keeps `[trim_start, split_at_ms]`
 /// - Right clip (new node) gets `[split_at_ms, trim_end]`, placed via `place_derived_node` + `ensure_pair_in_view` + 280ms birth slide-out.

@@ -837,6 +837,11 @@ defmodule SalixAgent.SessionToolExecution do
       visible_reply_phase: visible_reply_phase(runtime_kind, context),
       visible_reply_guard: visible_reply_guard(runtime_kind, context)
     }
+    |> SalixAgent.RoundConfig.put_activation_target_widget_ids(
+      context,
+      source_message_ids,
+      role: config.role
+    )
   end
 
   defp stamp_direct_poll_ownership(result, pending, :internal) do

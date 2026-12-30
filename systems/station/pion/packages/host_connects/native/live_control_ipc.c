@@ -34,6 +34,9 @@ static int lc_is_valid_win_pipe(const char *path) {
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <aclapi.h>
+#include <math.h>
+#include "live_control_point_win.h"
 
 typedef struct LcIpcHandle {
   HANDLE h;
@@ -44,6 +47,109 @@ typedef struct LcIpcHandle {
 static LcIpcHandle *lc_from_handle(int64_t handle) {
   if (handle <= 0) return NULL;
   return (LcIpcHandle *)(uintptr_t)handle;
+}
+
+// The desktop publishes an owner-only, protected DACL. Elevated Windows
+// processes can create files owned by Administrators with the same user ACE.
+static int lc_point_private_file(HANDLE file) {
+  HANDLE token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+  union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } buf;
+  DWORD len;
+  BOOL got = GetTokenInformation(token, TokenUser, &buf, sizeof(buf), &len);
+  CloseHandle(token);
+  if (!got) return 0;
+  PSID owner = NULL, user = buf.user.User.Sid;
+  PACL acl = NULL;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                      &owner, NULL, &acl, NULL, &sd) != ERROR_SUCCESS) return 0;
+  SECURITY_DESCRIPTOR_CONTROL control;
+  DWORD revision;
+  int ok = owner && (EqualSid(owner, user) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid)) &&
+           GetSecurityDescriptorControl(sd, &control, &revision) &&
+           (control & SE_DACL_PRESENT) && (control & SE_DACL_PROTECTED) && !(control & SE_DACL_DEFAULTED) &&
+           lc_point_user_only(acl, user);
+  LocalFree(sd);
+  return ok;
+}
+
+// Validate and read through the same handle. -1 missing, -2 unsafe, -3 malformed.
+int32_t lc_point_read_pairing(const char *path, uint8_t *out, int32_t cap) {
+  if (!path || !out || cap <= 0) return -2;
+  int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+  if (need <= 1 || need > 32768) return -2;
+  WCHAR *wide = (WCHAR *)malloc(((size_t)need + 6) * sizeof(WCHAR));
+  if (!wide) return -2;
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, need) != need) {
+    free(wide);
+    return -2;
+  }
+  lc_point_extend_path(wide, (size_t)need - 1);
+  HANDLE file = CreateFileW(wide, GENERIC_READ | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  DWORD err = GetLastError();
+  free(wide);
+  if (file == INVALID_HANDLE_VALUE) {
+    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? -1 : -2;
+  }
+  BY_HANDLE_FILE_INFORMATION info;
+  int32_t n = -2;
+  if (GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) &&
+      !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+      lc_point_private_file(file)) {
+    DWORD got;
+    n = -3;
+    if (!info.nFileSizeHigh && info.nFileSizeLow > 0 && info.nFileSizeLow <= (DWORD)cap &&
+        ReadFile(file, out, info.nFileSizeLow, &got, NULL) && got == info.nFileSizeLow) n = (int32_t)got;
+  }
+  CloseHandle(file);
+  return n;
+}
+
+int32_t lc_point_pid_alive(int32_t pid) {
+  return lc_point_process_running(pid);
+}
+
+// Legacy Point to Ask only accepts DIP. Scope DPI awareness to the lookup
+// so a DPI-unaware Station does not get virtualized monitor coordinates.
+double lc_point_monitor_scale(double x, double y) {
+  if (!isfinite(x) || !isfinite(y) || x < INT32_MIN || x > INT32_MAX ||
+      y < INT32_MIN || y > INT32_MAX) return 0;
+  POINT pt = { (LONG)llround(x), (LONG)llround(y) };
+  HANDLE (WINAPI *set_awareness)(HANDLE) = NULL;
+  FARPROC sym = GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext");
+  memcpy(&set_awareness, &sym, sizeof(set_awareness));
+  HANDLE prior = set_awareness ? set_awareness((HANDLE)(intptr_t)-4 /* PER_MONITOR_AWARE_V2 */) : NULL;
+  HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+  UINT dpi = 0;
+  if (mon) {
+    HMODULE mod = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (mod) {
+      HRESULT (WINAPI *get_dpi)(HMONITOR, int, UINT *, UINT *) = NULL;
+      sym = GetProcAddress(mod, "GetDpiForMonitor");
+      memcpy(&get_dpi, &sym, sizeof(get_dpi));
+      UINT dy;
+      if (get_dpi && FAILED(get_dpi(mon, 0 /* MDT_EFFECTIVE_DPI */, &dpi, &dy))) dpi = 0;
+      FreeLibrary(mod);
+    }
+    if (!dpi) {
+      HDC dc = GetDC(NULL);
+      if (dc) {
+        int value = GetDeviceCaps(dc, LOGPIXELSX);
+        if (value > 0) dpi = (UINT)value;
+        ReleaseDC(NULL, dc);
+      }
+    }
+  }
+  if (prior) set_awareness(prior);
+  return (double)dpi / 96.0;
+}
+
+int32_t lc_point_peer_matches(int64_t handle, int32_t pid) {
+  LcIpcHandle *ctx = lc_from_handle(handle);
+  ULONG server_pid;
+  return ctx && pid > 0 && GetNamedPipeServerProcessId(ctx->h, &server_pid) && server_pid == (ULONG)pid;
 }
 
 static int64_t lc_alloc_handle(HANDLE h) {
@@ -291,6 +397,7 @@ int32_t lc_ipc_set_sndbuf(int64_t handle, int32_t bytes) { (void)handle; (void)b
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -310,6 +417,35 @@ typedef struct LcIpcHandle {
 static LcIpcHandle *lc_from_handle(int64_t handle) {
   if (handle <= 0) return NULL;
   return (LcIpcHandle *)(uintptr_t)handle;
+}
+
+// POSIX tests use the same pairing checks with a local Unix socket transport.
+int32_t lc_point_read_pairing(const char *path, uint8_t *out, int32_t cap) {
+  if (!path || !out || cap <= 0) return -2;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return errno == ENOENT ? -1 : -2;
+  struct stat st;
+  int32_t n = -2;
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid()) {
+    n = -3;
+    if (st.st_size > 0 && st.st_size <= cap && read(fd, out, (size_t)st.st_size) == st.st_size)
+      n = (int32_t)st.st_size;
+  }
+  close(fd);
+  return n;
+}
+
+int32_t lc_point_pid_alive(int32_t pid) {
+  return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
+}
+
+double lc_point_monitor_scale(double x, double y) {
+  (void)x; (void)y;
+  return 0;
+}
+
+int32_t lc_point_peer_matches(int64_t handle, int32_t pid) {
+  return lc_from_handle(handle) && pid == getpid();
 }
 
 static int64_t lc_alloc_handle(int fd) {

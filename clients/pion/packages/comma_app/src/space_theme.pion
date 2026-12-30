@@ -53,6 +53,136 @@ pub fn space_ground_node(parent : view::View, theme : () -> comma_app_state::Spa
   space_ground_of(parent, space_tokens(theme), room, comma_ui::window_ground)
 }
 
+// (resolved paint parameters for one Space ground or a blend of two: zero FBO for all opaque themes)
+#derive(Eq)
+struct GroundPaint {
+  base : Int64
+  wash90 : Option[Int64]
+  wash180 : Option[Int64]
+  grain : Double
+  // Only < 1.0 when crossfading Plain <-> Colored over a translucent vibrancy backdrop.
+  group : Double
+}
+
+fn lerp_rgba(a : Int64, b : Int64, t : Double) -> Int64 {
+  let k = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+  let ch = fn(shift : Int) -> Int64 {
+    let ca = ((a >> shift) & 0xFFL).to_double()
+    let cb = ((b >> shift) & 0xFFL).to_double()
+    (ca + (cb - ca) * k + 0.5).to_int64() & 0xFFL
+  }
+  (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+fn ground_paint_of(tokens : comma_app_state::SpaceChromeTokens, plain : Int64) -> GroundPaint {
+  let stops = tokens.stops
+  let n = stops.length()
+  GroundPaint::{
+    base: if n == 0 { plain } else { stops[0] },
+    wash90: if n > 1 { Some(stops[n - 1]) } else { None },
+    wash180: if n > 2 { Some(stops[1]) } else { None },
+    grain: tokens.grain,
+    group: 1.0,
+  }
+}
+
+// Solves for the exact `(rgb, alpha)` of `wash180` in a 3-stop <-> 2-stop blend so src-over against `underlay`
+// produces `target = lerp(wash, other_mid, t)` with zero RGB clamping error and zero `t*(1-t)*base` residual,
+// while smoothly vanishing to alpha = 0 as `base_alpha -> 0`.
+fn wash180_exact(underlay : Int64, target : Int64, base_alpha : Double) -> Int64 {
+  let mut a_eff = if base_alpha < 0.0 { 0.0 } else if base_alpha > 1.0 { 1.0 } else { base_alpha }
+  for shift in [24, 16, 8] {
+    let u = ((underlay >> shift) & 0xFFL).to_double()
+    let tgt = ((target >> shift) & 0xFFL).to_double()
+    let diff = tgt - u
+    let need = if diff > 0.0 && 255.0 - u > 0.5 {
+      diff / (255.0 - u)
+    } else if diff < 0.0 && u > 0.5 {
+      -diff / u
+    } else {
+      0.0
+    }
+    if need > a_eff {
+      a_eff = need
+    }
+  }
+  if a_eff > 1.0 {
+    a_eff = 1.0
+  }
+  if a_eff <= 0.0001 {
+    return 0L
+  }
+  let ch = fn(shift : Int) -> Int64 {
+    let u = ((underlay >> shift) & 0xFFL).to_double()
+    let tgt = ((target >> shift) & 0xFFL).to_double()
+    let w = u + (tgt - u) / a_eff
+    let clamped = if w < 0.0 { 0.0 } else if w > 255.0 { 255.0 } else { w }
+    (clamped + 0.5).to_int64() & 0xFFL
+  }
+  let a = (a_eff * 255.0 + 0.5).to_int64() & 0xFFL
+  (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | a
+}
+
+fn ground_paint_blend(a : GroundPaint, b : GroundPaint, t : Double, wg : Int64) -> GroundPaint {
+  if t <= 0.001 {
+    return a
+  }
+  if t >= 0.999 {
+    return b
+  }
+  let grain = a.grain + (b.grain - a.grain) * t
+  let a_colored = a.base != 0L
+  let b_colored = b.base != 0L
+  if !a_colored && !b_colored {
+    return GroundPaint::{ base: 0L, wash90: None, wash180: None, grain, group: 1.0 }
+  }
+  let opaque_wg = (wg & 0xFFL) == 0xFFL
+  if !a_colored || !b_colored {
+    if !opaque_wg {
+      // Translucent vibrancy backdrop: fade the single colored layer directly over the native material.
+      let colored = if a_colored { a } else { b }
+      let share = if a_colored { 1.0 - t } else { t }
+      return GroundPaint::{ ..colored, grain, group: colored.group * share }
+    }
+    // Opaque window ground: treat Plain as a solid 1-stop theme matching `wg` (exact, zero FBO).
+    let pa = if a_colored { a } else { GroundPaint::{ base: wg, wash90: None, wash180: None, grain: a.grain, group: 1.0 } }
+    let pb = if b_colored { b } else { GroundPaint::{ base: wg, wash90: None, wash180: None, grain: b.grain, group: 1.0 } }
+    return ground_paint_blend(pa, pb, t, wg)
+  }
+  // Preserve continuous coverage under translucent vibrancy double-blends (`pages` partially Plain + `draft` colored):
+  // when both are opaque (`group == 1.0`), `group == 1.0` and `ct == t` (zero FBO).
+  let group = a.group + (b.group - a.group) * t
+  if group <= 0.001 {
+    return GroundPaint::{ base: 0L, wash90: None, wash180: None, grain, group: 1.0 }
+  }
+  let ct = if a.group == b.group { t } else { (b.group * t) / group }
+  let base = lerp_rgba(a.base, b.base, ct)
+  // 1-stop's colour at u=1 is `base`, so interpolating wash90 against the other's `base` is mathematically exact.
+  let wash90 = match (a.wash90, b.wash90) {
+    (Some(c1), Some(c2)) => Some(lerp_rgba(c1, c2, ct))
+    (Some(c1), None) => Some(lerp_rgba(c1, b.base, ct))
+    (None, Some(c2)) => Some(lerp_rgba(a.base, c2, ct))
+    (None, None) => None
+  }
+  // For 3-stop <-> 2-stop blends, solve `wash180_exact` against the interpolated underlay so bottom-center colour
+  // matches `lerp(wash180, other_mid, ct)` with zero `ct*(1-ct)*A_base` residual and zero channel clamping error.
+  let wash180 = match (a.wash180, b.wash180) {
+    (Some(c1), Some(c2)) => Some(lerp_rgba(c1, c2, ct))
+    (Some(c1), None) => {
+      let underlay = match wash90 { Some(w) => lerp_rgba(base, w, 0.5); None => base }
+      let mid_b = match b.wash90 { Some(w) => lerp_rgba(b.base, w, 0.5); None => b.base }
+      Some(wash180_exact(underlay, lerp_rgba(c1, mid_b, ct), 1.0 - ct))
+    }
+    (None, Some(c2)) => {
+      let underlay = match wash90 { Some(w) => lerp_rgba(base, w, 0.5); None => base }
+      let mid_a = match a.wash90 { Some(w) => lerp_rgba(a.base, w, 0.5); None => a.base }
+      Some(wash180_exact(underlay, lerp_rgba(mid_a, c2, ct), ct))
+    }
+    (None, None) => None
+  }
+  GroundPaint::{ base, wash90, wash180, grain, group }
+}
+
 // (`space_ground_node` of tokens worked out already, Plain on `plain`)
 fn space_ground_of(parent : view::View, tokens : () -> comma_app_state::SpaceChromeTokens, room : () -> (Double, Double), plain : () -> Int64) -> view::View {
   parent.box(fn(g : view::View) -> Unit {
@@ -74,6 +204,27 @@ fn space_ground_of(parent : view::View, tokens : () -> comma_app_state::SpaceChr
       if stops.length() > 2 { Some(stops[1]) } else { None }
     })
     space_grain_node(g, room, fn() { tokens().grain })
+  })
+}
+
+// Single unified live Space ground for `HomePager`: interpolates base + 2 washes + 1 grain layer directly,
+// eliminating full-window offscreen FBOs and duplicate grain tiles during Space switches.
+fn space_ground_live_of(parent : view::View, paint : (view::View) -> GroundPaint, room : () -> (Double, Double), keep_grain : () -> Bool) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .clips(view::Live::Is(true))
+    let _ = g.box(fn(colors : view::View) -> Unit {
+      let _ = colors
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { paint(colors).base }))
+      .group_alpha(view::Live::By(fn() { paint(colors).group }))
+      ground_wash(colors, 90.0, fn() { paint(colors).wash90 })
+      ground_wash(colors, 180.0, fn() { paint(colors).wash180 })
+    })
+    space_grain_node(g, room, fn() { paint(g).grain }, keep=keep_grain)
   })
 }
 
@@ -136,8 +287,8 @@ let grain_in_hand : signals::Signal[Bool] = signals::signal(false)
 /// The grain over all of `parent`, at `strength` (its opacity), covering `room` at least: whole tiles, clipped by
 /// `parent`. While there is none there is no tile either, and nothing is asked for a frame. The picture is made the
 /// first time any grain is asked for.
-fn space_grain_node(parent : view::View, room : () -> (Double, Double), strength : () -> Double) -> Unit {
-  let wanted = fn() -> Bool { strength() > 0.0 || grain_in_hand.get() }
+fn space_grain_node(parent : view::View, room : () -> (Double, Double), strength : () -> Double, keep~ : () -> Bool = fn() { false }) -> Unit {
+  let wanted = fn() -> Bool { strength() > 0.0 || grain_in_hand.get() || keep() }
   parent.show(wanted, at_once=true, fn(g : view::View) -> Unit {
     if !ui::has_image(grain_key) {
       ui::add_image(grain_key, grain_bytes())

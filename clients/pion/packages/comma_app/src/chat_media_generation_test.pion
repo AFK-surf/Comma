@@ -538,3 +538,198 @@ test "chat media: a sound playing in its message stops as its page is left with 
   t.dispose()
   chat_layer_ref.v = previous
 }
+
+test "chat media: Home delegated image placeholder stays across a new user message and coexists with a new video task" {
+  let img_task = fn(state : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ id: "t-img", title: "Generate a cat image", state, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  }
+  let vid_task = fn(state : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ id: "t-vid", title: "Generate a cat video", state, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  }
+  let chat = cis_chat_base()
+  chat.push(comma_app_state::Message::{
+    id: "a-1",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms - 58000L,
+    parts: [comma_app_state::Part::TaskCard("t-img")],
+  })
+  let m = comma_app_state::AppModel::new(tasks=[img_task(comma_app_state::TaskState::InProgress)], chat~)
+  let msgs = signals::signal(chat)
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-img")]))
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image"), "delegated image placeholder shown before new user message")
+
+  // User sends a follow-up request while t-img is still InProgress and Router thinks on the new message.
+  let after_send = msgs.untracked().copy()
+  after_send.push(comma_app_state::Message::{
+    id: "u-2",
+    from: "",
+    at_ms: comma_app_state::fixture_now_ms - 10000L,
+    parts: [comma_app_state::Part::Said("Generate a cat video")],
+  })
+  msgs.set(after_send)
+  cis_set_live(m, "home", Some(cas_status("home", "active")), None)
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image"), "delegated image placeholder stays when user sends a new message")
+
+  // Router delegates a video task while t-img is still running: both placeholders show together.
+  m.tasks.set([img_task(comma_app_state::TaskState::InProgress), vid_task(comma_app_state::TaskState::InProgress)])
+  let with_vid = msgs.untracked().copy()
+  with_vid.push(comma_app_state::Message::{
+    id: "a-2",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms - 8000L,
+    parts: [comma_app_state::Part::TaskCard("t-vid")],
+  })
+  msgs.set(with_vid)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-img"), (comma_app_state::ChatMediaKind::Video, "t-vid")]))
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image") && cmg_card(t, "video"), "both image and video placeholders show together")
+
+  // t-img delivers its image: image placeholder settles, video placeholder remains.
+  m.tasks.set([img_task(comma_app_state::TaskState::NeedsReview), vid_task(comma_app_state::TaskState::InProgress)])
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Video, "t-vid")]))
+  let _ = cmg_file(m, "a-3", "cat.png", "image/png")
+  let with_img = msgs.untracked().copy()
+  with_img.push(cmg_message("a-3", "Comma"))
+  msgs.set(with_img)
+  t.run_for(120.0)
+  debug_assert(!cmg_card(t, "image") && cmg_card(t, "video"), "image settles on delivery while video stays")
+  t.dispose()
+}
+
+test "chat media: Home delegated task in handoff stays across a new user message until delivery or grace expiry" {
+  let task = fn(state : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ id: "t-ho", title: "Generate a cat image", state, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  }
+  let chat = cis_chat_base()
+  chat.push(comma_app_state::Message::{
+    id: "a-1",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms - 58000L,
+    parts: [comma_app_state::Part::TaskCard("t-ho")],
+  })
+  let m = comma_app_state::AppModel::new(tasks=[task(comma_app_state::TaskState::InProgress)], chat~)
+  let msgs = signals::signal(chat)
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-ho")]))
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image"), "shown while generating")
+
+  // Task moves to NeedsReview (handoff), then user sends a new message during the 15s delivery grace.
+  m.tasks.set([task(comma_app_state::TaskState::NeedsReview)])
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([]))
+  t.run_for(5000.0)
+  debug_assert(cmg_card(t, "image"), "held during handoff")
+
+  let after_send = msgs.untracked().copy()
+  after_send.push(comma_app_state::Message::{
+    id: "u-2",
+    from: "",
+    at_ms: comma_app_state::fixture_now_ms - 10000L,
+    parts: [comma_app_state::Part::Said("Generate a cat video")],
+  })
+  msgs.set(after_send)
+  cis_set_live(m, "home", Some(cas_status("home", "active")), None)
+  t.run_for(5000.0)
+  debug_assert(cmg_card(t, "image"), "handoff survives a new user message without resetting grace")
+
+  // Original 15s grace expires without resetting on u-2.
+  t.run_for(6000.0)
+  debug_assert(!cmg_card(t, "image"), "handoff expires on its original grace window")
+  t.dispose()
+}
+
+test "chat media: cancelled delegated task drops placeholder immediately even while Router waits on a new turn" {
+  let task = fn(state : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ id: "t-cancel", title: "Generate a cat image", state, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  }
+  let chat = cis_chat_base()
+  chat.push(comma_app_state::Message::{
+    id: "a-1",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms - 58000L,
+    parts: [comma_app_state::Part::TaskCard("t-cancel")],
+  })
+  let m = comma_app_state::AppModel::new(tasks=[task(comma_app_state::TaskState::InProgress)], chat~)
+  let msgs = signals::signal(chat)
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-cancel")]))
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image"), "shown while generating")
+
+  // User sends u-2 while t-cancel is still InProgress; Router becomes active waiting on a long non-media task.
+  let after_send = msgs.untracked().copy()
+  after_send.push(comma_app_state::Message::{
+    id: "u-2",
+    from: "",
+    at_ms: comma_app_state::fixture_now_ms - 10000L,
+    parts: [comma_app_state::Part::Said("Run a long research task")],
+  })
+  msgs.set(after_send)
+  let waiting = comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "active"), waiting: true }
+  cis_set_live(m, "home", Some(waiting), None)
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image"), "stays while t-cancel is still running")
+
+  // t-cancel is cancelled while Router is still active/waiting on u-2 -> placeholder must vanish immediately.
+  m.tasks.set([task(comma_app_state::TaskState::Cancelled)])
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([]))
+  t.run_for(120.0)
+  debug_assert(!cmg_card(t, "image"), "cancelled delegated task clears placeholder despite active Turn 2 Router")
+  t.dispose()
+}
+
+test "chat media: user TaskMention and workspace switch never leak placeholders" {
+  let task = comma_app_state::TaskItem::{ id: "t-ext", title: "External image task", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let user_mention = comma_app_state::Message::{
+    id: "u-mention",
+    from: "",
+    at_ms: comma_app_state::fixture_now_ms - 5000L,
+    parts: [comma_app_state::Part::TaskMention("External image task", "t-ext", "")],
+  }
+  let m = comma_app_state::AppModel::new(tasks=[task], chat=[user_mention])
+  let msgs = signals::signal([user_mention])
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-ext")]))
+  t.run_for(120.0)
+  debug_assert(!cmg_card(t, "image"), "ordinary user @Task mention never triggers a Home placeholder")
+
+  // Agent TaskCard triggers it, then workspace switch clears it immediately.
+  let with_card = [
+    user_mention,
+    comma_app_state::Message::{ id: "a-card", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 4000L, parts: [comma_app_state::Part::TaskCard("t-ext")] },
+  ]
+  msgs.set(with_card)
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image"), "agent TaskCard shows placeholder")
+
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([]))
+  m.ui.workspace_gen.set(m.ui.workspace_gen.untracked() + 1)
+  t.run_for(120.0)
+  debug_assert(!cmg_card(t, "image"), "workspace switch clears media tracker state")
+  t.dispose()
+}
+
+test "chat media: historical image in Home never suppresses a new ps.working delegated image task" {
+  let new_task = comma_app_state::TaskItem::{ id: "t-new", title: "Generate another cat", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let old_img = cmg_message("a-old-img", "Comma")
+  let chat = cis_chat_base()
+  chat.push(old_img)
+  let m = comma_app_state::AppModel::new(tasks=[new_task], chat~)
+  let _ = cmg_file(m, "a-old-img", "old.png", "image/png")
+  let msgs = signals::signal(chat)
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-new")]))
+  let working = comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "active"), working: ["t-new"] }
+  cis_set_live(m, "home", Some(working), None)
+  t.run_for(120.0)
+  debug_assert(cmg_card(t, "image"), "new ps.working image task shows placeholder despite historical image in transcript")
+  t.dispose()
+}

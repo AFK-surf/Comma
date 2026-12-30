@@ -287,6 +287,10 @@ fn hex_val(b : Int) -> Int {
 }
 
 pub fn url_decode(s : String) -> Option[String] {
+  decode_component(s,true)
+}
+
+fn decode_component(s : String, form : Bool) -> Option[String] {
   let b = s.to_bytes()
   let sb = StringBuilder::new()
   let mut i = 0
@@ -303,7 +307,7 @@ pub fn url_decode(s : String) -> Option[String] {
       }
       sb.write_byte(((hi << 4) | lo).to_byte())
       i = i + 3
-    } else if c == 43 {
+    } else if form && c == 43 {
       sb.write_byte((32).to_byte())
       i = i + 1
     } else {
@@ -594,6 +598,7 @@ pub struct LocalAdmin {
   workspaces : Array[LocalWorkspaceState]
   db : TaskDb
   owns_db : Bool
+  accounts_handler : Option[(LocalAdminRequest, String, String) -> LocalAdminResponse]
 }
 
 pub fn LocalAdmin::new(
@@ -601,12 +606,13 @@ pub fn LocalAdmin::new(
   clock : () -> Int64,
   workspaces : Array[LocalWorkspaceState],
   db : Option[TaskDb] = None,
+  accounts_handler : Option[(LocalAdminRequest, String, String) -> LocalAdminResponse] = None,
 ) -> Result[LocalAdmin, String] {
   let (task_db, owns_db) = match db {
     Some(d) => (d, false)
     None => (TaskDb::open_memory()?, true)
   }
-  Ok(LocalAdmin::{ token, clock, workspaces, db: task_db, owns_db })
+  Ok(LocalAdmin::{ token, clock, workspaces, db: task_db, owns_db, accounts_handler })
 }
 
 /// Releases the owned in-memory SQLite database when `LocalAdmin` was created without an external `TaskDb`.
@@ -643,6 +649,10 @@ pub fn LocalAdmin::handle(self : LocalAdmin, req : LocalAdminRequest) -> LocalAd
   }
   if path == "/local/accounts" {
     if req.method == "GET" {
+      match self.accounts_handler {
+        Some(handle) => return handle(req, "", "")
+        None => ()
+      }
       return json_resp(200, accounts_view_json(self.workspaces))
     }
     return error_resp(405, "method_not_allowed", None)
@@ -653,10 +663,16 @@ pub fn LocalAdmin::handle(self : LocalAdmin, req : LocalAdminRequest) -> LocalAd
     if is_signin && segs[4] != "sign-in" {
       return error_resp(404, "not_found", None)
     }
-    if url_decode(segs[2]).unwrap_or("") == "" || url_decode(segs[3]).unwrap_or("") == "" {
+    let workspace = decode_component(segs[2],false).unwrap_or("")
+    let runtime = decode_component(segs[3],false).unwrap_or("")
+    if workspace == "" || runtime == "" {
       return error_resp(400,"bad_request",Some("invalid workspace or runtime"))
     }
     if (!is_signin && req.method == "PUT") || (is_signin && (req.method == "POST" || req.method == "DELETE")) {
+      match self.accounts_handler {
+        Some(handle) => return handle(req, workspace, runtime)
+        None => ()
+      }
       return error_resp(501,"not_implemented",Some("account changes are not available on this host"))
     }
     return error_resp(405, "method_not_allowed", None)

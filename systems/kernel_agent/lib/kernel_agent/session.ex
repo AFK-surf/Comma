@@ -267,11 +267,15 @@ defmodule KernelAgent.Session do
 
   # Loop data: the kernel's queries build it from this runtime's facts.
   defp perform(ctx, {:build_record, spec}) do
+    compaction = ctx.host["compaction"] || %{}
+
     facts = %{
       "role" => ctx.host["role"],
       "canonical_router" => true,
       "source_ids" => ctx.round.source_ids,
-      "trace" => ctx.round.trace
+      "trace" => ctx.round.trace,
+      "model" => compaction["model"],
+      "protocol" => compaction["protocol"]
     }
 
     case Driver.query(ctx.rev, :loop_record, {spec, facts}) do

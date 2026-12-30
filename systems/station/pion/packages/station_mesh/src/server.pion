@@ -1,0 +1,1080 @@
+// `comma/mesh/1` server connection state machine, HTTP routing skeleton, and SSE stream cleanup.
+// Reference sources:
+// - AFK-surf/Cue: clients/packages/mesh/src/server.ts (`serveMeshConnection`)
+// - AFK-surf/Cue: systems/station/src/mesh/comma.ts (`serveComma`, `serveDeviceComma`, `deviceServing`, `answer`)
+//
+// Sans-IO design: feed incoming QUIC stream events (`accept_stream`, `stream_data`, `stream_reset`,
+// `connection_closed`, `check_admission`), and drain emitted `ServerAction`s to drive the transport
+// (e.g. `comma_mesh` server mode or an in-memory loopback harness).
+//
+// Step B-2D extension point: `ServerPolicy.is_pre_allowlist_path` + `ServerPolicy.before_allowlist`
+// match `systems/station/src/mesh/comma.ts:113-118`, allowing screen bidirectional streams to run
+// after `holds` and before `looks || !served_to_owner` 403 rejection.
+// Note: responses support buffered and streaming (`ServerReply::Buffered` / `ServerReply::Streaming`);
+// request-body streaming is deferred to Step B-2D.
+
+import "base_codec"
+
+/// Outbound transport actions emitted by `MeshServerConn`.
+#derive(Eq)
+pub enum ServerAction {
+  /// Write bytes on a bidirectional stream.
+  SendBytes(Int64, Bytes)
+  /// Finish the send half of a bidirectional stream.
+  FinishStream(Int64)
+  /// Reset the send half of a bidirectional stream with an application code.
+  ResetStream(Int64, Int)
+  /// Stop receiving on a bidirectional stream with an application code.
+  StopRecv(Int64, Int)
+  /// Close the underlying QUIC connection with `(code, reason)`.
+  CloseConn(Int, String)
+}
+
+/// Verified principal and expiry (ms since Unix epoch).
+#derive(Eq)
+pub struct ServerAdmission {
+  pub admitted : Admitted
+  pub expires_at_ms : Int64
+}
+
+/// Normalized HTTP request handed to the route callback after auth, path, allowlist, and body checks.
+pub struct HandledRequest {
+  pub stream_id : Int64
+  pub peer : String
+  pub admitted : Admitted
+  pub method : String
+  pub path : String
+  pub clean_path : String
+  pub search : String
+  pub headers : Array[(String, String)]
+  pub body : ImmBytes
+  pub host : Option[String]
+  pub budget_lease : InboundBudgetLease
+  pub cancel_flag : AtomicInt
+}
+
+/// Reply returned by the route callback: buffered bytes, a streaming response (e.g. SSE) with an
+/// explicit cleanup hook, a protocol-level mesh error, or `Pending` when dispatched asynchronously
+/// and completed later via `MeshServerConn::complete_request`.
+pub enum ServerReply {
+  Buffered(Int, Array[(String, String)], Bytes)
+  Streaming(Int, Array[(String, String)], () -> Unit)
+  Error(String, String)
+  Pending
+}
+
+pub fn json_reply(status : Int, error_msg : String) -> ServerReply {
+  let body = base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(error_msg))])).to_bytes()
+  ServerReply::Buffered(status, [("content-type", "application/json")], body)
+}
+
+struct InboundBudgetState {
+  mut used : Int64
+  limit : Int64
+}
+
+/// Shared cross-connection byte budget accounting for inbound request bodies across
+/// accumulation, concatenation, request queueing, and async handler execution.
+pub struct InboundByteBudget {
+  state : Mutex[InboundBudgetState]
+}
+
+pub fn InboundByteBudget::new(limit : Int64) -> InboundByteBudget {
+  let cap = if limit >= 0L { limit } else { MESH_MAX_INBOUND_BYTES }
+  InboundByteBudget::{ state: Mutex::new(InboundBudgetState::{ used: 0L, limit: cap }) }
+}
+
+pub fn InboundByteBudget::try_reserve(self : InboundByteBudget, bytes : Int64) -> Bool {
+  if bytes <= 0L {
+    return true
+  }
+  self.state.with_lock(fn(st : InboundBudgetState) -> Bool {
+    if st.used + bytes > st.limit {
+      false
+    } else {
+      st.used = st.used + bytes
+      true
+    }
+  })
+}
+
+pub fn InboundByteBudget::release(self : InboundByteBudget, bytes : Int64) -> Unit {
+  if bytes <= 0L {
+    return
+  }
+  self.state.with_lock(fn(st : InboundBudgetState) -> Unit {
+    if st.used < bytes {
+      panic("InboundByteBudget underflow: release " + bytes.to_string() + " with used=" + st.used.to_string())
+    }
+    st.used = st.used - bytes
+  })
+}
+
+/// One-shot, Send-safe ownership token for reserved inbound request body bytes.
+/// Once claimed by an async queue/consumer (e.g. `TransportRequest`), disconnect/reset on the
+/// originating stream does not release these bytes early; the consumer releases them strictly once
+/// when dropping a cancelled queued item or after handler execution finishes.
+pub struct InboundBudgetLease {
+  budget : Option[InboundByteBudget]
+  bytes : Int64
+  released : AtomicInt
+  claimed : AtomicInt
+}
+
+pub fn InboundBudgetLease::empty() -> InboundBudgetLease {
+  InboundBudgetLease::{ budget: None, bytes: 0L, released: AtomicInt::new(1), claimed: AtomicInt::new(0) }
+}
+
+fn InboundBudgetLease::new(budget : Option[InboundByteBudget], bytes : Int64) -> InboundBudgetLease {
+  match budget {
+    Some(b) if bytes > 0L =>
+    InboundBudgetLease::{ budget: Some(b), bytes, released: AtomicInt::new(0), claimed: AtomicInt::new(0) }
+    _ => InboundBudgetLease::empty()
+  }
+}
+
+pub fn InboundBudgetLease::bytes(self : InboundBudgetLease) -> Int64 {
+  self.bytes
+}
+
+pub fn InboundBudgetLease::claim(self : InboundBudgetLease) -> InboundBudgetLease {
+  self.claimed.store(1)
+  self
+}
+
+pub fn InboundBudgetLease::is_claimed(self : InboundBudgetLease) -> Bool {
+  self.claimed.load() != 0
+}
+
+pub fn InboundBudgetLease::release(self : InboundBudgetLease) -> Unit {
+  if self.released.fetch_add(1) == 0 && self.bytes > 0L {
+    match self.budget {
+      Some(b) => b.release(self.bytes)
+      None => ()
+    }
+  }
+}
+
+pub fn InboundByteBudget::used(self : InboundByteBudget) -> Int64 {
+  self.state.with_lock(fn(st : InboundBudgetState) -> Int64 { st.used })
+}
+
+pub fn InboundByteBudget::limit(self : InboundByteBudget) -> Int64 {
+  self.state.with_lock(fn(st : InboundBudgetState) -> Int64 { st.limit })
+}
+
+/// Serving mode for `MeshServerConn`:
+/// - `device_mode = true`: desktop/sandbox device-mesh (enforces `DeviceMeshAdmissions`,
+///   `before_allowlist` screen hook, `served_to_owner`, `looks`).
+/// - `device_mode = false`: enrolled station serving workspace members.
+pub struct ServerPolicy {
+  pub device_mode : Bool
+  pub looks : Bool
+  pub station_up : () -> Bool
+  pub station_removed : () -> Bool
+  pub verify : (String, String, Int64) -> Result[ServerAdmission, MeshError]
+  pub holds : (Admitted, Int64) -> Bool
+  pub host_of : (String) -> Option[String]
+  /// Fast frame-header predicate identifying paths handled by `before_allowlist` (e.g. screen routes
+  /// in Step B-2D) so early 403 rejection does not drop them before body/dispatch.
+  pub is_pre_allowlist_path : (String, String) -> Bool
+  /// Pre-allowlist handler invoked after `holds` and before `looks || !served_to_owner` 403
+  /// (mirrors `m.screens?.handle(...)` in `systems/station/src/mesh/comma.ts:113-118`).
+  pub before_allowlist : (HandledRequest) -> Option[ServerReply]
+  pub handle : (HandledRequest) -> ServerReply
+  pub max_body_bytes : Int
+  pub inbound_budget : Option[InboundByteBudget]
+}
+
+/// Build a `ServerPolicy` backed by `DeviceMeshAdmissions` (mirrors `deviceServing` in `comma.ts`).
+pub fn device_server_policy(
+  admissions : DeviceMeshAdmissions,
+  station_up : () -> Bool,
+  handle : (HandledRequest) -> ServerReply,
+) -> ServerPolicy {
+  ServerPolicy::{
+    device_mode: true,
+    looks: admissions.looks,
+    station_up,
+    station_removed: fn() -> Bool { false },
+    verify: fn(credential : String, peer : String, now_ms : Int64) -> Result[ServerAdmission, MeshError] {
+      match admissions.admit(credential, peer, now_ms) {
+        Ok(member) => Ok(ServerAdmission::{ admitted: member, expires_at_ms: exp_to_ms(member.exp) })
+        Err(msg) => Err(MeshError::new("unauthorized", msg))
+      }
+    },
+    holds: fn(admitted : Admitted, now_ms : Int64) -> Bool { admissions.holds(admitted, now_ms) },
+    host_of: fn(workspace : String) -> Option[String] { admissions.host_of(workspace) },
+    is_pre_allowlist_path: fn(_, _) -> Bool { false },
+    before_allowlist: fn(_) -> Option[ServerReply] { None },
+    handle,
+    max_body_bytes: MESH_MAX_BODY_BYTES,
+    inbound_budget: None,
+  }
+}
+
+enum RequestPhase {
+  ReadingFrame
+  ReadingBody(MeshRequest, Array[Bytes], Int)
+  PendingResponse
+  StreamingOut(() -> Unit)
+  Done
+}
+
+struct ReqStreamState {
+  reader : MeshFrameReader
+  mut phase : RequestPhase
+  mut reserved_bytes : Int64
+  mut active_lease : Option[InboundBudgetLease]
+  mut cancel_flag : Option[AtomicInt]
+}
+
+pub struct MeshServerConn {
+  pub peer : String
+  policy : ServerPolicy
+  mut control_stream : Option[Int64]
+  control_reader : MeshFrameReader
+  mut hello_done : Bool
+  mut control_closed : Bool
+  mut admission : Option[ServerAdmission]
+  mut closed : Bool
+  requests : Map[Int64, ReqStreamState]
+  mut open_streams : Int
+  mut actions : Array[ServerAction]
+}
+
+pub fn MeshServerConn::new(peer : String, policy : ServerPolicy) -> MeshServerConn {
+  MeshServerConn::{
+    peer,
+    policy,
+    control_stream: None,
+    control_reader: MeshFrameReader::new(),
+    hello_done: false,
+    control_closed: false,
+    admission: None,
+    closed: false,
+    requests: Map::new(),
+    open_streams: 0,
+    actions: [],
+  }
+}
+
+pub fn MeshServerConn::is_closed(self : MeshServerConn) -> Bool {
+  self.closed
+}
+
+pub fn MeshServerConn::admitted(self : MeshServerConn) -> Option[Admitted] {
+  match self.admission {
+    Some(a) => Some(a.admitted)
+    None => None
+  }
+}
+
+/// Expiry timestamp (ms since Unix epoch) of the currently admitted credential, if any.
+pub fn MeshServerConn::admitted_expires_at_ms(self : MeshServerConn) -> Option[Int64] {
+  match self.admission {
+    Some(a) => Some(a.expires_at_ms)
+    None => None
+  }
+}
+
+/// Whether `stream_id` is currently tracked as an active request/streaming response.
+pub fn MeshServerConn::has_request(self : MeshServerConn, stream_id : Int64) -> Bool {
+  self.requests.get(stream_id) is Some(_)
+}
+
+/// Whether `stream_id` is the connection's control stream.
+pub fn MeshServerConn::is_control_stream(self : MeshServerConn, stream_id : Int64) -> Bool {
+  self.control_stream == Some(stream_id)
+}
+
+/// Number of active streaming responses (e.g. SSE `/events`) currently open on this connection.
+pub fn MeshServerConn::open_stream_count(self : MeshServerConn) -> Int {
+  self.open_streams
+}
+
+/// Drain all pending transport actions emitted since the last drain.
+pub fn MeshServerConn::take_actions(self : MeshServerConn) -> Array[ServerAction] {
+  let out = self.actions
+  self.actions = []
+  out
+}
+
+fn MeshServerConn::emit(self : MeshServerConn, action : ServerAction) -> Unit {
+  self.actions.push(action)
+}
+
+fn MeshServerConn::send_json_frame(self : MeshServerConn, stream_id : Int64, frame : base_codec::Json) -> Bool {
+  match mesh_encode_frame(frame) {
+    Ok(bytes) => {
+      self.emit(ServerAction::SendBytes(stream_id, bytes))
+      true
+    }
+    Err(_) => false
+  }
+}
+
+fn MeshServerConn::send_error_and_finish(self : MeshServerConn, stream_id : Int64, code : String, message : String) -> Unit {
+  if self.send_json_frame(stream_id, mesh_reply_json(MeshReply::Failed(MeshError::new(code, message)))) {
+    self.emit(ServerAction::FinishStream(stream_id))
+  } else {
+    self.emit(ServerAction::ResetStream(stream_id, MESH_STREAM_PROTOCOL))
+    self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_PROTOCOL))
+  }
+}
+
+fn MeshServerConn::reserve_stream_budget(self : MeshServerConn, st : ReqStreamState, bytes : Int64) -> Bool {
+  if bytes <= 0L {
+    return true
+  }
+  match self.policy.inbound_budget {
+    Some(budget) =>
+    if budget.try_reserve(bytes) {
+      st.reserved_bytes = st.reserved_bytes + bytes
+      true
+    } else {
+      false
+    }
+    None => true
+  }
+}
+
+fn MeshServerConn::release_stream_budget(self : MeshServerConn, st : ReqStreamState) -> Unit {
+  if st.reserved_bytes > 0L {
+    let n = st.reserved_bytes
+    st.reserved_bytes = 0L
+    match self.policy.inbound_budget {
+      Some(budget) => budget.release(n)
+      None => ()
+    }
+  }
+  match st.active_lease {
+    Some(lease) => {
+      st.active_lease = None
+      if !lease.is_claimed() {
+        lease.release()
+      }
+    }
+    None => ()
+  }
+}
+
+fn MeshServerConn::cleanup_stream(self : MeshServerConn, stream_id : Int64) -> Unit {
+  match self.requests.get(stream_id) {
+    Some(st) => {
+      match st.cancel_flag {
+        Some(flag) => flag.store(1)
+        None => ()
+      }
+      self.release_stream_budget(st)
+      match st.phase {
+        RequestPhase::StreamingOut(on_cancel) => {
+          st.phase = RequestPhase::Done
+          if self.open_streams > 0 {
+            self.open_streams = self.open_streams - 1
+          }
+          let _ = self.requests.remove(stream_id)
+          on_cancel()
+        }
+        _ => {
+          st.phase = RequestPhase::Done
+          let _ = self.requests.remove(stream_id)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn MeshServerConn::cleanup_all_streams(self : MeshServerConn) -> Unit {
+  let ids = self.requests.keys()
+  for id in ids {
+    self.cleanup_stream(id)
+  }
+}
+
+fn MeshServerConn::reset_and_cleanup_all_streams(self : MeshServerConn, code : Int) -> Unit {
+  let ids = self.requests.keys()
+  for id in ids {
+    match self.requests.get(id) {
+      Some(st) => {
+        match st.phase {
+          RequestPhase::StreamingOut(_) => self.emit(ServerAction::ResetStream(id, code))
+          RequestPhase::ReadingFrame | RequestPhase::ReadingBody(_, _, _) | RequestPhase::PendingResponse => {
+            self.emit(ServerAction::StopRecv(id, code))
+            self.send_error_and_finish(id, "unauthorized", "The credential was refused.")
+          }
+          RequestPhase::Done => ()
+        }
+      }
+      None => ()
+    }
+    self.cleanup_stream(id)
+  }
+}
+
+fn MeshServerConn::close_conn(self : MeshServerConn, code : Int, reason : String) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.control_closed = true
+  self.admission = None
+  self.cleanup_all_streams()
+  self.emit(ServerAction::CloseConn(code, reason))
+}
+
+/// Register a newly accepted client-initiated bidirectional stream.
+/// The very first stream becomes the control stream; all subsequent streams are request streams.
+pub fn MeshServerConn::accept_stream(self : MeshServerConn, stream_id : Int64) -> Unit {
+  if self.closed {
+    self.emit(ServerAction::ResetStream(stream_id, MESH_STREAM_CANCELLED))
+    self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+    return
+  }
+  match self.control_stream {
+    None => self.control_stream = Some(stream_id)
+    Some(ctrl_sid) => {
+      if ctrl_sid == stream_id || self.requests.get(stream_id) is Some(_) {
+        self.close_conn(MESH_CLOSE_PROTOCOL, "duplicate stream")
+        return
+      }
+      self.requests.set(
+        stream_id,
+        ReqStreamState::{
+          reader: MeshFrameReader::new(),
+          phase: RequestPhase::ReadingFrame,
+          reserved_bytes: 0L,
+          active_lease: None,
+          cancel_flag: None,
+        },
+      )
+    }
+  }
+}
+
+/// Feed received bytes and FIN flag for `stream_id`.
+pub fn MeshServerConn::stream_data(
+  self : MeshServerConn,
+  stream_id : Int64,
+  chunk : Bytes,
+  fin : Bool,
+  now_ms : Int64,
+) -> Unit {
+  if self.closed {
+    return
+  }
+  if self.control_stream == Some(stream_id) {
+    self.handle_control_data(stream_id, chunk, fin, now_ms)
+    return
+  }
+  self.handle_request_data(stream_id, chunk, fin, now_ms)
+}
+
+/// Notify that the client reset or cancelled `stream_id`.
+/// Resetting the control stream closes the connection; resetting a request stream runs its SSE cleanup hook.
+pub fn MeshServerConn::stream_reset(self : MeshServerConn, stream_id : Int64) -> Unit {
+  if self.control_stream == Some(stream_id) {
+    if self.control_closed {
+      return
+    }
+    self.close_conn(MESH_CLOSE_PROTOCOL, "protocol")
+    return
+  }
+  self.cleanup_stream(stream_id)
+}
+
+/// Notify that the underlying connection closed (cleans up all active SSE/streaming subscriptions).
+pub fn MeshServerConn::connection_closed(self : MeshServerConn) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.control_closed = true
+  self.admission = None
+  self.cleanup_all_streams()
+}
+
+/// Re-check the current admission against `policy.holds` / expiry / removal.
+/// Immediately closes the connection with `MESH_CLOSE_REVOKED` (3) and runs all stream cleanup hooks
+/// if the principal no longer holds.
+pub fn MeshServerConn::check_admission(self : MeshServerConn, now_ms : Int64) -> Bool {
+  if self.closed {
+    return false
+  }
+  if (self.policy.station_removed)() {
+    self.close_conn(MESH_CLOSE_PROTOCOL, "station_removed")
+    return false
+  }
+  match self.admission {
+    Some(cur) => {
+      let still_holds = if cur.expires_at_ms <= now_ms {
+        false
+      } else {
+        (self.policy.holds)(cur.admitted, now_ms)
+      }
+      if self.closed {
+        return false
+      }
+      if !still_holds {
+        self.close_conn(MESH_CLOSE_REVOKED, "credential_revoked")
+        return false
+      }
+      true
+    }
+    None => true
+  }
+}
+
+/// Complete a previously deferred (`ServerReply::Pending`) request on `stream_id`.
+/// Returns `false` if the connection closed or the stream is no longer pending (running any
+/// `Streaming` cleanup hook immediately so subscriptions never leak).
+pub fn MeshServerConn::complete_request(
+  self : MeshServerConn,
+  stream_id : Int64,
+  reply : ServerReply,
+) -> Bool {
+  if self.closed {
+    match reply {
+      ServerReply::Streaming(_, _, on_cancel) => on_cancel()
+      _ => ()
+    }
+    return false
+  }
+  match self.requests.get(stream_id) {
+    Some(st) => {
+      match st.phase {
+        RequestPhase::PendingResponse => {
+          self.send_reply(stream_id, st, reply)
+          true
+        }
+        _ => {
+          match reply {
+            ServerReply::Streaming(_, _, on_cancel) => on_cancel()
+            _ => ()
+          }
+          false
+        }
+      }
+    }
+    None => {
+      match reply {
+        ServerReply::Streaming(_, _, on_cancel) => on_cancel()
+        _ => ()
+      }
+      false
+    }
+  }
+}
+
+/// Push a body chunk (e.g. an SSE event frame) onto an active streaming response.
+/// Returns `false` if the stream is no longer active.
+pub fn MeshServerConn::push_stream_chunk(self : MeshServerConn, stream_id : Int64, chunk : Bytes) -> Bool {
+  if self.closed {
+    return false
+  }
+  match self.requests.get(stream_id) {
+    Some(st) => {
+      match st.phase {
+        RequestPhase::StreamingOut(_) => {
+          if chunk.length() > 0 {
+            self.emit(ServerAction::SendBytes(stream_id, chunk))
+          }
+          true
+        }
+        _ => false
+      }
+    }
+    None => false
+  }
+}
+
+/// Gracefully finish an active streaming response (runs its cleanup hook and sends FIN).
+pub fn MeshServerConn::finish_stream(self : MeshServerConn, stream_id : Int64) -> Bool {
+  if self.closed {
+    return false
+  }
+  match self.requests.get(stream_id) {
+    Some(st) => {
+      match st.phase {
+        RequestPhase::StreamingOut(_) => {
+          self.emit(ServerAction::FinishStream(stream_id))
+          self.cleanup_stream(stream_id)
+          true
+        }
+        _ => false
+      }
+    }
+    None => false
+  }
+}
+
+fn MeshServerConn::handle_control_data(
+  self : MeshServerConn,
+  stream_id : Int64,
+  chunk : Bytes,
+  fin : Bool,
+  now_ms : Int64,
+) -> Unit {
+  if self.control_closed {
+    return
+  }
+  self.control_reader.feed(chunk)
+  if fin {
+    self.control_reader.end()
+  }
+  while !self.closed && !self.control_closed {
+    match self.control_reader.next_frame() {
+      Ok(MeshRead::NeedMore) => return
+      Ok(MeshRead::Ended) => return
+      Err(_) => {
+        self.close_conn(MESH_CLOSE_PROTOCOL, "protocol")
+        return
+      }
+      Ok(MeshRead::Frame(v)) => {
+        let ctrl = match mesh_control_frame(v) {
+          Ok(c) => c
+          Err(_) => {
+            self.close_conn(MESH_CLOSE_PROTOCOL, "protocol")
+            return
+          }
+        }
+        if !self.hello_done {
+          match ctrl {
+            MeshControl::Hello(cred) => {
+              self.hello_done = true
+              let verified = (self.policy.verify)(cred, self.peer, now_ms)
+              if self.closed {
+                return
+              }
+              match verified {
+                Ok(adm) => {
+                  self.admission = Some(adm)
+                  if !self.send_json_frame(stream_id, mesh_control_json(MeshControl::Welcome)) {
+                    self.close_conn(MESH_CLOSE_PROTOCOL, "protocol")
+                    return
+                  }
+                }
+                Err(e) => {
+                  self.admission = None
+                  self.control_closed = true
+                  let _ = self.send_json_frame(stream_id, mesh_control_json(MeshControl::Refused(e.code, e.message)))
+                  self.emit(ServerAction::FinishStream(stream_id))
+                  self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+                  return
+                }
+              }
+            }
+            _ => {
+              self.close_conn(MESH_CLOSE_PROTOCOL, "protocol")
+              return
+            }
+          }
+        } else {
+          match ctrl {
+            MeshControl::Credential(cred) => {
+              let verified = (self.policy.verify)(cred, self.peer, now_ms)
+              if self.closed {
+                return
+              }
+              match verified {
+                Ok(adm) => {
+                  self.admission = Some(adm)
+                  if !self.send_json_frame(stream_id, mesh_control_json(MeshControl::Renewed)) {
+                    self.close_conn(MESH_CLOSE_PROTOCOL, "protocol")
+                    return
+                  }
+                }
+                Err(e) => {
+                  self.admission = None
+                  self.control_closed = true
+                  let _ = self.send_json_frame(stream_id, mesh_control_json(MeshControl::Refused(e.code, e.message)))
+                  self.emit(ServerAction::FinishStream(stream_id))
+                  self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+                  self.reset_and_cleanup_all_streams(MESH_STREAM_CANCELLED)
+                  return
+                }
+              }
+            }
+            _ => {
+              self.close_conn(MESH_CLOSE_PROTOCOL, "protocol")
+              return
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn concat_chunks(chunks : Array[Bytes], total : Int) -> Bytes {
+  if chunks.length() == 0 || total <= 0 {
+    return Bytes::new(0)
+  }
+  if chunks.length() == 1 {
+    return chunks[0]
+  }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for c in chunks {
+    let n = c.length()
+    for i in 0..<n {
+      out[off + i] = c[i]
+    }
+    off = off + n
+  }
+  out
+}
+
+fn MeshServerConn::handle_request_data(
+  self : MeshServerConn,
+  stream_id : Int64,
+  chunk : Bytes,
+  fin : Bool,
+  now_ms : Int64,
+) -> Unit {
+  let st = match self.requests.get(stream_id) {
+    Some(s) => s
+    None => return
+  }
+  match st.phase {
+    RequestPhase::Done => return
+    RequestPhase::PendingResponse => {
+      // Request already dispatched asynchronously; ignore extra bytes.
+      return
+    }
+    RequestPhase::StreamingOut(_) => {
+      // Request already dispatched and streaming response out; ignore extra bytes.
+      return
+    }
+    RequestPhase::ReadingFrame => {
+      st.reader.feed(chunk)
+      if fin {
+        st.reader.end()
+      }
+      match st.reader.next_frame() {
+        Ok(MeshRead::NeedMore) => return
+        Ok(MeshRead::Ended) => {
+          st.phase = RequestPhase::Done
+          let _ = self.requests.remove(stream_id)
+          return
+        }
+        Err(_) => {
+          st.phase = RequestPhase::Done
+          let _ = self.requests.remove(stream_id)
+          self.emit(ServerAction::ResetStream(stream_id, MESH_STREAM_PROTOCOL))
+          self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_PROTOCOL))
+          return
+        }
+        Ok(MeshRead::Frame(v)) => {
+          let req = match mesh_request_frame(v) {
+            Ok(r) => r
+            Err(_) => {
+              st.phase = RequestPhase::Done
+              let _ = self.requests.remove(stream_id)
+              self.emit(ServerAction::ResetStream(stream_id, MESH_STREAM_PROTOCOL))
+              self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_PROTOCOL))
+              return
+            }
+          }
+          // `/.mesh/ping` is answered immediately with 204 (matches `serveRequest` in `server.ts`).
+          if req.path == MESH_PING_PATH {
+            st.phase = RequestPhase::Done
+            let _ = self.requests.remove(stream_id)
+            self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+            let _ = self.send_json_frame(stream_id, mesh_reply_json(MeshReply::Response(204, [])))
+            self.emit(ServerAction::FinishStream(stream_id))
+            return
+          }
+          let cur = match self.admission {
+            Some(a) => a
+            None => {
+              st.phase = RequestPhase::Done
+              let _ = self.requests.remove(stream_id)
+              self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+              self.send_error_and_finish(stream_id, "unauthorized", "The credential was refused.")
+              return
+            }
+          }
+          if cur.expires_at_ms <= now_ms {
+            st.phase = RequestPhase::Done
+            let _ = self.requests.remove(stream_id)
+            self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+            self.send_error_and_finish(stream_id, "credential_expired", "The credential expired.")
+            return
+          }
+          // Early reject invalid paths and disallowed device-mesh routes before buffering up to 64 MiB.
+          if !is_valid_mesh_path(req.path) {
+            self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+            self.send_reply(stream_id, st, json_reply(404, "no such path"))
+            return
+          }
+          if self.policy.device_mode {
+            let pre_allow = (self.policy.is_pre_allowlist_path)(req.method, req.path)
+            if self.closed || self.requests.get(stream_id) is None {
+              return
+            }
+            if !pre_allow && (self.policy.looks || !served_to_owner(req.method, req.path)) {
+              self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+              self.send_reply(stream_id, st, json_reply(403, "not served to this computer over the mesh"))
+              return
+            }
+          }
+          let rest = st.reader.take_rest()
+          let chunks : Array[Bytes] = []
+          let mut size = 0
+          if rest.length() > 0 {
+            size = rest.length()
+            if size > self.policy.max_body_bytes {
+              self.release_stream_budget(st)
+              self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+              self.send_reply(stream_id, st, json_reply(413, "request body too large"))
+              return
+            }
+            if !self.reserve_stream_budget(st, size.to_int64()) {
+              self.release_stream_budget(st)
+              self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+              self.send_reply(stream_id, st, json_reply(503, "server busy"))
+              return
+            }
+            chunks.push(rest)
+          }
+          st.phase = RequestPhase::ReadingBody(req, chunks, size)
+          if st.reader.ended() {
+            self.concat_and_dispatch(stream_id, st, req, chunks, size, now_ms)
+          }
+        }
+      }
+    }
+    RequestPhase::ReadingBody(req, chunks, prev_size) => {
+      let mut size = prev_size
+      if chunk.length() > 0 {
+        size = size + chunk.length()
+        if size > self.policy.max_body_bytes {
+          self.release_stream_budget(st)
+          self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+          self.send_reply(stream_id, st, json_reply(413, "request body too large"))
+          return
+        }
+        if !self.reserve_stream_budget(st, chunk.length().to_int64()) {
+          self.release_stream_budget(st)
+          self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+          self.send_reply(stream_id, st, json_reply(503, "server busy"))
+          return
+        }
+        chunks.push(chunk)
+        st.phase = RequestPhase::ReadingBody(req, chunks, size)
+      }
+      if fin {
+        st.reader.end()
+        self.concat_and_dispatch(stream_id, st, req, chunks, size, now_ms)
+      }
+    }
+  }
+}
+
+fn MeshServerConn::concat_and_dispatch(
+  self : MeshServerConn,
+  stream_id : Int64,
+  st : ReqStreamState,
+  req : MeshRequest,
+  chunks : Array[Bytes],
+  size : Int,
+  now_ms : Int64,
+) -> Unit {
+  if size <= 0 || chunks.length() == 0 {
+    chunks.clear()
+    self.dispatch_request(stream_id, st, req, Bytes::new(0).to_imm(), now_ms)
+    return
+  }
+  // Account for the transient `size`-byte copy when materializing `ImmBytes` (and concatenating
+  // multi-chunk bodies): reserve `size` up front, drop `chunks` before `flat.to_imm()` so peak
+  // live memory stays strictly <= 2 * size, then release the temporary `size` immediately.
+  let temp_bytes = size.to_int64()
+  match self.policy.inbound_budget {
+    Some(budget) =>
+    if !budget.try_reserve(temp_bytes) {
+      chunks.clear()
+      self.release_stream_budget(st)
+      self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_CANCELLED))
+      self.send_reply(stream_id, st, json_reply(503, "server busy"))
+      return
+    }
+    None => ()
+  }
+  let imm = if chunks.length() == 1 {
+    let only = chunks[0]
+    chunks.clear()
+    only.to_imm()
+  } else {
+    let flat = concat_chunks(chunks, size)
+    chunks.clear()
+    flat.to_imm()
+  }
+  match self.policy.inbound_budget {
+    Some(budget) => budget.release(temp_bytes)
+    None => ()
+  }
+  self.dispatch_request(stream_id, st, req, imm, now_ms)
+}
+
+fn MeshServerConn::dispatch_request(
+  self : MeshServerConn,
+  stream_id : Int64,
+  st : ReqStreamState,
+  req : MeshRequest,
+  body : ImmBytes,
+  now_ms : Int64,
+) -> Unit {
+  let removed = (self.policy.station_removed)()
+  if self.closed || self.requests.get(stream_id) is None {
+    return
+  }
+  if removed {
+    self.send_reply(stream_id, st, json_reply(410, "station removed"))
+    return
+  }
+  let cur = match self.admission {
+    Some(a) => a
+    None => {
+      self.release_stream_budget(st)
+      self.send_error_and_finish(stream_id, "unauthorized", "The credential was refused.")
+      st.phase = RequestPhase::Done
+      let _ = self.requests.remove(stream_id)
+      return
+    }
+  }
+  if cur.expires_at_ms <= now_ms {
+    self.release_stream_budget(st)
+    self.send_error_and_finish(stream_id, "credential_expired", "The credential expired.")
+    st.phase = RequestPhase::Done
+    let _ = self.requests.remove(stream_id)
+    return
+  }
+  let still_holds = (self.policy.holds)(cur.admitted, now_ms)
+  if self.closed || self.requests.get(stream_id) is None {
+    return
+  }
+  if !still_holds {
+    self.send_reply(stream_id, st, json_reply(401, "credential revoked"))
+    return
+  }
+  if !is_valid_mesh_path(req.path) {
+    self.send_reply(stream_id, st, json_reply(404, "no such path"))
+    return
+  }
+  let (clean_path, search) = split_path_query(req.path)
+  let host = (self.policy.host_of)(cur.admitted.viewer.workspace)
+  if self.closed || self.requests.get(stream_id) is None {
+    return
+  }
+  let lease = InboundBudgetLease::new(self.policy.inbound_budget, st.reserved_bytes)
+  st.reserved_bytes = 0L
+  st.active_lease = Some(lease)
+  let cancel_flag = AtomicInt::new(0)
+  st.cancel_flag = Some(cancel_flag)
+  let handled = HandledRequest::{
+    stream_id,
+    peer: self.peer,
+    admitted: cur.admitted,
+    method: ascii_upper(req.method),
+    path: req.path,
+    clean_path,
+    search,
+    headers: sanitize_request_headers(req.headers),
+    body,
+    host,
+    budget_lease: lease,
+    cancel_flag,
+  }
+  // Pre-allowlist hook (e.g. screen views in Step B-2D): runs after `holds` and before
+  // `looks || !served_to_owner` 403, matching `systems/station/src/mesh/comma.ts:113-118`.
+  let pre = (self.policy.before_allowlist)(handled)
+  if self.closed || self.requests.get(stream_id) is None {
+    match pre {
+      Some(ServerReply::Streaming(_, _, on_cancel)) => on_cancel()
+      _ => ()
+    }
+    return
+  }
+  match pre {
+    Some(reply) => {
+      self.send_reply(stream_id, st, reply)
+      return
+    }
+    None => ()
+  }
+  if self.policy.device_mode {
+    if self.policy.looks || !served_to_owner(req.method, req.path) {
+      self.send_reply(stream_id, st, json_reply(403, "not served to this computer over the mesh"))
+      return
+    }
+  }
+  let up = (self.policy.station_up)()
+  if self.closed || self.requests.get(stream_id) is None {
+    return
+  }
+  if !up {
+    self.send_reply(stream_id, st, json_reply(502, "station unreachable: not started"))
+    return
+  }
+  let reply = (self.policy.handle)(handled)
+  if self.closed || self.requests.get(stream_id) is None {
+    match reply {
+      ServerReply::Streaming(_, _, on_cancel) => on_cancel()
+      _ => ()
+    }
+    return
+  }
+  self.send_reply(stream_id, st, reply)
+}
+
+fn MeshServerConn::send_reply(self : MeshServerConn, stream_id : Int64, st : ReqStreamState, reply : ServerReply) -> Unit {
+  if self.closed || self.requests.get(stream_id) is None {
+    match reply {
+      ServerReply::Streaming(_, _, on_cancel) => on_cancel()
+      _ => ()
+    }
+    return
+  }
+  match reply {
+    ServerReply::Buffered(status, headers, body) => {
+      self.release_stream_budget(st)
+      if !self.send_json_frame(stream_id, mesh_reply_json(MeshReply::Response(status, headers))) {
+        self.emit(ServerAction::ResetStream(stream_id, MESH_STREAM_PROTOCOL))
+        self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_PROTOCOL))
+        st.phase = RequestPhase::Done
+        let _ = self.requests.remove(stream_id)
+        return
+      }
+      if body.length() > 0 {
+        self.emit(ServerAction::SendBytes(stream_id, body))
+      }
+      self.emit(ServerAction::FinishStream(stream_id))
+      st.phase = RequestPhase::Done
+      let _ = self.requests.remove(stream_id)
+    }
+    ServerReply::Streaming(status, headers, on_cancel) => {
+      self.release_stream_budget(st)
+      if !self.send_json_frame(stream_id, mesh_reply_json(MeshReply::Response(status, headers))) {
+        self.emit(ServerAction::ResetStream(stream_id, MESH_STREAM_PROTOCOL))
+        self.emit(ServerAction::StopRecv(stream_id, MESH_STREAM_PROTOCOL))
+        st.phase = RequestPhase::Done
+        let _ = self.requests.remove(stream_id)
+        on_cancel()
+        return
+      }
+      st.phase = RequestPhase::StreamingOut(on_cancel)
+      self.open_streams = self.open_streams + 1
+    }
+    ServerReply::Error(code, message) => {
+      self.release_stream_budget(st)
+      self.send_error_and_finish(stream_id, code, message)
+      st.phase = RequestPhase::Done
+      let _ = self.requests.remove(stream_id)
+    }
+    ServerReply::Pending => {
+      st.phase = RequestPhase::PendingResponse
+    }
+  }
+}

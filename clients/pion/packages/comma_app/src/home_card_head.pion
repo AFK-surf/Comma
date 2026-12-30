@@ -101,6 +101,7 @@ fn home_card_ask_node(
       },
       submitted=fn(_s : String) { submit() },
       size_by=fn() { comma_tokens::type_scale_text_sm.size },
+      weight=comma_tokens::weight_regular,
       line=comma_tokens::type_scale_text_sm.line,
       colors_by=fn() {
         let c = comma_ui::colors()

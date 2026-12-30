@@ -159,7 +159,7 @@ test "image group: one picture keeps its ratio within 320, two or three are 3:4 
   let t2 = layered(fn(p : view::View, _layer : Layer) {
     let _ = image_group_node(p, five, expanded=shown, open=fn(i : Int) { opened2.v = i })
   })
-  debug_assert(t2.query(view::Role::Button, label="5 images") is Some(_), "the N images pill")
+  debug_assert(t2.query(view::Role::Button, label="5 Images") is Some(_), "the N images pill")
   // (the chevrons come with the pointer on the deck)
   let (dx, dy, dw, dh) = rect_of(t2, view::Role::Button, "One")
   t2.move_to(dx + dw / 2.0, dy + dh / 2.0)
@@ -169,7 +169,7 @@ test "image group: one picture keeps its ratio within 320, two or three are 3:4 
   let (tx, ty, tw0, th) = rect_of(t2, view::Role::Button, "Two")
   t2.tap(tx + tw0 / 2.0, ty + th / 2.0)
   debug_assert(opened2.v == 1, "Two came to the front and takes the press: \{opened2.v}")
-  t2.click(view::Role::Button, label="5 images")
+  t2.click(view::Role::Button, label="5 Images")
   t2.run_shown(400.0)
   debug_assert(shown.get() && t2.find("Image unavailable") is Some(_), "laid out as a row, a failed picture says so")
   t2.dispose()

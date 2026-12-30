@@ -20,7 +20,12 @@ defmodule CommaWeb.OauthIdpLoginTest do
     @behaviour Comma.EmailDelivery
 
     @impl true
-    def send_login_code(email, code, _opts) do
+    def send_login_code(email, code, opts) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:comma_core, :email_delivery_test_pid),
+        {:mail_language, email, opts.locale}
+      )
+
       SystemsRuntime.Proc.send(
         SystemsRuntime.fetch_env!(:comma_core, :email_delivery_test_pid),
         {:login_code, email, code}
@@ -230,6 +235,7 @@ defmodule CommaWeb.OauthIdpLoginTest do
       conn(:post, "/oauth2/login", URI.encode_query(params))
       |> put_req_header("content-type", "application/x-www-form-urlencoded")
       |> with_cookies(Keyword.get(opts, :cookies, []))
+      |> put_req_header("accept-language", Keyword.get(opts, :language, "en"))
 
     case Keyword.get(opts, :origin, @issuer) do
       nil -> conn
@@ -346,6 +352,36 @@ defmodule CommaWeb.OauthIdpLoginTest do
   ## The page
 
   describe "hosted login page" do
+    test "weighted language selection covers login, code delivery and terminal errors", %{
+      third_party: client
+    } do
+      {_verifier, challenge} = pkce_pair()
+      handle = stash!(client, challenge)
+      language = "en;q=0.2, zh-CN;q=0.9"
+
+      get = fn id ->
+        conn(:get, "/oauth2/login", %{"handle" => id})
+        |> put_req_header("accept-language", language)
+        |> call()
+      end
+
+      page = get.(handle)
+      assert page.resp_body =~ "使用邮箱继续"
+      assert page.resp_body =~ ~s(lang="zh-Hans")
+      assert get_resp_header(page, "referrer-policy") == ["same-origin"]
+      assert [csp] = get_resp_header(page, "content-security-policy")
+      assert csp =~ "default-src 'none'"
+      email = "lin@example.com"
+      code = post_login(form(page, %{"via" => "email", "email" => email}), language: language)
+      assert code.resp_body =~ "请查收邮件"
+      assert_received {:mail_language, ^email, "zh-CN"}
+      error = get.(SystemsRuntime.Proc.uuid())
+      assert error.resp_body =~ "登录请求已失效"
+      assert error.resp_body =~ "authorization_request_expired"
+      refute error.resp_body =~ "<a "
+      refute error.resp_body =~ "<script"
+    end
+
     test "a logged-out request lands on the issuer's own login page with every method",
          %{third_party: client} do
       {_verifier, challenge} = pkce_pair()

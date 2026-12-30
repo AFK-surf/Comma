@@ -87,6 +87,12 @@ defmodule SalixVerifiedKernel.Provider.Response do
   def with_call_extras(metadata, extras),
     do: Map.put(metadata, Messages.call_extra_key(), Map.new(extras))
 
+  def with_chat_extra_model(metadata, model) when is_map(metadata) and map_size(metadata) > 0 do
+    put_optional(metadata, "chat_extra_model", if(nonempty(model), do: model, else: nil))
+  end
+
+  def with_chat_extra_model(metadata, _model), do: metadata
+
   def call_extra(c) do
     extra = get(c, "extra_content")
     if is_map(extra) and extra != %{}, do: extra, else: nil
@@ -103,7 +109,7 @@ defmodule SalixVerifiedKernel.Provider.Response do
     if is_map(decoded), do: {:ok, decoded}, else: :error
   end
 
-  def chat(resp) do
+  def chat(resp, model \\ nil) do
     choice = resp |> get("choices") |> items() |> List.first()
     m = get(choice, "message")
     text = str(coalesce([get(m, "content"), ""]))
@@ -135,7 +141,13 @@ defmodule SalixVerifiedKernel.Provider.Response do
 
       {calls, extras} ->
         finish = get(choice, "finish_reason")
-        meta = with_call_extras(chat_metadata(m), Enum.reverse(extras))
+
+        meta =
+          m
+          |> chat_metadata()
+          |> with_call_extras(Enum.reverse(extras))
+          |> with_chat_extra_model(model)
+
         out = result(text, Enum.reverse(calls), meta, finish == "tool_calls")
         if finish == "length", do: attach_trace(out, %{"finish_reason" => "length"}), else: out
     end

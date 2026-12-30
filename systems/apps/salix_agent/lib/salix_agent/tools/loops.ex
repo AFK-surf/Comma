@@ -355,17 +355,19 @@ defmodule SalixAgent.Tools.Loops do
   @doc false
   def create(args, ctx) do
     SalixAgent.CollaborationPolicy.host_command!(ctx)
+    args = if is_map(args), do: args, else: %{}
     path = arg(args, "path")
 
-    attrs = %{
-      "path" => path,
-      "name" => args["name"] || args[:name],
-      "config" => args["config"] || args[:config],
-      "every_minutes" => args["every_minutes"] || args[:every_minutes],
-      "cron" => args["cron"] || args[:cron],
-      "timezone" => args["timezone"] || args[:timezone],
-      "read_only" => Map.get(args, "read_only", args[:read_only])
-    }
+    attrs =
+      create_schema()["properties"]
+      |> Map.keys()
+      |> Enum.reduce(%{}, fn key, acc ->
+        case fetch_schema_arg(args, key) do
+          {:ok, val} -> Map.put(acc, key, val)
+          :error -> acc
+        end
+      end)
+      |> Map.put("path", path)
 
     case Loops.create(ctx, attrs) do
       {:ok, loop} ->
@@ -393,8 +395,29 @@ defmodule SalixAgent.Tools.Loops do
       {:error, :agent_archived} ->
         raise "this Task's loop is paused by archive; unarchive the agent instead"
 
+      {:error, :widget_archived} ->
+        raise "this loop's target widget is archived; restore the widget before starting its loop"
+
+      {:error, :already_bound} ->
+        raise "target_widget_id is already bound to another active loop"
+
+      {:error, {:conflict, :already_bound}} ->
+        raise "this Task's loop is already bound to a different widget"
+
+      {:error, :forbidden} ->
+        raise "forbidden"
+
+      {:error, :not_found} ->
+        raise "invalid target_widget_id"
+
+      {:error, {:invalid_field, "target_widget_id", message}} ->
+        raise "invalid target_widget_id: #{message}"
+
       {:error, :user_paused} ->
         raise "this Task's loop was paused by a person; do not replace or restart it until explicitly resumed"
+
+      {:error, :stale_widget_ownership} ->
+        raise "this loop's target widget ownership changed concurrently; re-read and retry"
 
       {:error, {:invalid, "trigger"}} ->
         raise "give either every_minutes or cron with timezone, and none inside a Task that has a loop: the loop keeps its trigger"
@@ -413,6 +436,20 @@ defmodule SalixAgent.Tools.Loops do
 
       {:error, reason} ->
         raise "loop.create failed: #{inspect(reason)}"
+    end
+  end
+
+  defp fetch_schema_arg(args, key) when is_map(args) and is_binary(key) do
+    case Map.fetch(args, key) do
+      {:ok, val} ->
+        {:ok, val}
+
+      :error ->
+        try do
+          Map.fetch(args, String.to_existing_atom(key))
+        rescue
+          ArgumentError -> :error
+        end
     end
   end
 
@@ -461,6 +498,9 @@ defmodule SalixAgent.Tools.Loops do
       {:error, :user_paused} ->
         raise "loop was paused by a person and cannot be switched to waiting for a device until explicitly resumed"
 
+      {:error, :widget_archived} ->
+        raise "loop is paused because its widget was archived; restore the widget before changing its pause state"
+
       {:error, reason} ->
         raise "loop.pause failed: #{inspect(reason)}"
     end
@@ -482,6 +522,9 @@ defmodule SalixAgent.Tools.Loops do
 
       {:error, :agent_archived} ->
         raise "loop is paused by archive; unarchive the agent instead"
+
+      {:error, :widget_archived} ->
+        raise "loop is paused because its widget was archived; restore the widget to resume it"
 
       {:error, {:not_active, "ended"}} ->
         raise "loop has ended and does not run again"

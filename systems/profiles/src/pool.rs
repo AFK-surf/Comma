@@ -7,11 +7,12 @@
 //! owner lets it spend the plan's credits and the plan has some. The rest go in this order:
 //! 1. one a provider asked to wait goes after the others, the soonest free first;
 //! 2. then one that would spend credits goes after every one that still has its allowance;
-//! 3. one whose short window (a day or less) is nearly full goes last of those, as a session sent there would soon run
+//! 3. then a free-tier plan goes after paid plans that still have allowance;
+//! 4. one whose short window (a day or less) is nearly full goes last of those, as a session sent there would soon run
 //!    into it;
-//! 4. one whose long window (over a day) refills within a day, with some left, goes first, as what is left then is lost;
-//! 5. then the one that has to spend fastest not to lose any (left × window length ÷ time to refill);
-//! 6. then the one running fewer sessions, then the one picked least recently, then as given.
+//! 5. one whose long window (over a day) refills within a day, with some left, goes first, as what is left then is lost;
+//! 6. then the one that has to spend fastest not to lose any (left × window length ÷ time to refill);
+//! 7. then the one running fewer sessions, then the one picked least recently, then as given.
 //!
 //! A window whose refill is due counts as whole again, however long ago the allowance was read.
 
@@ -130,6 +131,15 @@ fn on_credits(profile: &Profile) -> bool {
 /// Whether serving this model now would spend a Profile's credits rather than its allowance.
 fn spends_credits(profile: &Profile, model: Option<&str>, now: i64) -> bool {
     used_up(profile, model, now).next().is_some() && on_credits(profile)
+}
+
+/// Whether a Profile is on a free-tier plan.
+fn free_plan(profile: &Profile) -> bool {
+    profile
+        .quota
+        .as_ref()
+        .and_then(|q| q.plan_type.as_deref())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("free"))
 }
 
 /// The windows used up for this model that have not refilled.
@@ -265,6 +275,7 @@ pub fn rank(profiles: &[Profile], request: &Request) -> Result<Vec<String>, Stri
         (cooling(a).is_some().cmp(&cooling(b).is_some()))
             .then(cooling(a).cmp(&cooling(b)))
             .then(spends_credits(a, asked, now).cmp(&spends_credits(b, asked, now)))
+            .then(free_plan(a).cmp(&free_plan(b)))
             .then(ua.crowded.cmp(&ub.crowded))
             .then(ub.soon.cmp(&ua.soon))
             .then(ub.pace.partial_cmp(&ua.pace).unwrap_or(std::cmp::Ordering::Equal))
@@ -476,5 +487,33 @@ mod tests {
 
         a.disabled_models = vec!["gpt-5.2-chat-latest".into()];
         assert!(rank(&[a], &req).is_err());
+    }
+
+    #[test]
+    fn paid_plans_with_allowance_rank_before_free_plans() {
+        let mut paid_weekly = profile("paid-weekly");
+        paid_weekly.quota = quota(vec![(91.0, 7 * 24 * 60, NOW + 5 * 24 * HOUR)]);
+        paid_weekly.quota.as_mut().unwrap().plan_type = Some("self_serve_business_prolite".into());
+
+        let mut paid_crowded = profile("paid-crowded");
+        paid_crowded.quota = quota(vec![(85.0, 300, NOW + HOUR), (40.0, 7 * 24 * 60, NOW + 5 * 24 * HOUR)]);
+        paid_crowded.quota.as_mut().unwrap().plan_type = Some("pro".into());
+
+        let mut free = profile("free");
+        free.quota = Some(Quota {
+            plan_type: Some("free".into()),
+            observed_at: Some(NOW),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            rank(&[free.clone(), paid_weekly.clone()], &request(None)).unwrap(),
+            ["paid-weekly", "free"]
+        );
+        assert_eq!(
+            rank(&[free.clone(), paid_crowded], &request(None)).unwrap(),
+            ["paid-crowded", "free"]
+        );
+        assert_eq!(rank(&[free], &request(None)).unwrap(), ["free"]);
     }
 }

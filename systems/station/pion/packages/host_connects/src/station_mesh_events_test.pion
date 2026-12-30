@@ -1,0 +1,2931 @@
+// Deterministic unit and real-loopback E2E tests for KR3 Batch 2b-2 (`GET /events` SSE + `EventLog`):
+// 1. `MeshEventLog` & `MeshEventLogStore`: per-domain cursors, `of`-overwrite `compact_dead` (append &
+//    interleaved merge), 8 MiB cross-bucket byte limit, clear/remove, invalid `since`, clock regression,
+//    and entropy failure / collision-free run IDs.
+// 2. Entry gates (503/403/readOnly + baseline failure 503 recovery), signed member/viewer UDP auth,
+//    fresh `GET /events` (`retry: 3000` + bare `id:`), and resumed reconnect.
+// 3. Polling-disabled (`poll_ms=0`) production notification E2E, behind-by-1 replay -> offline diff ->
+//    live push (special-char escaping + desktop decode), archive/delete `chat-removed`, and offline
+//    overflow downgrade to non-resumed `missed`.
+// 4. Single-dimension isolation matrix (workspace / host / lang), mixed-member thread host filtering,
+//    same-bucket log expiry, pre/post-linger reconnect, per-domain 1h linger while other domain stays
+//    online, and transport restart after 1h.
+// 5. Slow client exact `MESH_STREAM_CANCELLED` reset while pause gate held, healthy client per-frame
+//    `id` + payload verification, concurrent `GET /overview` 200, 25s `: ping\n\n` (incl. clock regression),
+//    and direct `tr.stop()` clean shutdown with zero thread leaks.
+// 6. P1-2 dual-barrier stale-poll concurrency, P1-4 >1 MiB 128 KiB chunked SSE & oversize `missed`
+//    downgrade, and P1-8 zero-query idle probe (`PRAGMA data_version`) + >5000 SQL `LIMIT 5001` bound.
+// Deliberately avoids `clock_monotonic_us`, `clock_now_ms`, `sleep`, and `os_random` (determinism.sh clean).
+
+import "base_codec"
+import "fs"
+import "ioerr"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+fn events_test_remove_if_exists(w : World, path : String, label : String) -> Unit {
+  match fs::remove_file(w, path) {
+    Ok(_) => ()
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => ()
+    Err(e) => panic(label + ": remove_file(" + path + ") failed: " + e.message)
+  }
+}
+
+fn events_test_checkpoint_to_delete_mode(w : World, dir : String) -> Unit {
+  let db_path = fs::join(dir, "station.db")
+  let d = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(x) => x
+    Err(e) => panic("Db::attach for DELETE mode: " + e.message)
+  }
+  assert(d.exec("PRAGMA wal_checkpoint(TRUNCATE)") is Ok(_), "wal_checkpoint(TRUNCATE)")
+  assert(d.exec("PRAGMA journal_mode=DELETE") is Ok(_), "PRAGMA journal_mode=DELETE")
+  let _ = d.close()
+  events_test_remove_if_exists(w, fs::join(dir, "station.db-wal"), "cleanup -wal after DELETE mode")
+  events_test_remove_if_exists(w, fs::join(dir, "station.db-shm"), "cleanup -shm after DELETE mode")
+}
+
+fn events_test_read_sse_bytes_until(
+  tr : station_mesh::StationMeshTransport,
+  sid : Int64,
+  pending_bytes : Array[Byte],
+  want_frames : Int,
+) -> (Array[TestSseFrame], Array[Byte]) {
+  let out : Array[TestSseFrame] = []
+  let buf : Array[Byte] = []
+  for b in pending_bytes {
+    buf.push(b)
+  }
+  let drain = fn() -> Unit {
+    while true {
+      let mut split = -1
+      let n = buf.length()
+      for i in 0..<(n - 1) {
+        if buf[i].to_int() == 10 && buf[i + 1].to_int() == 10 {
+          split = i
+          break
+        }
+      }
+      if split < 0 {
+        break
+      }
+      let frame_bytes = Bytes::new(split + 2)
+      for i in 0..<(split + 2) {
+        frame_bytes[i] = buf[i]
+      }
+      let (parsed, _) = events_test_parse_sse_frames(frame_bytes.to_string())
+      for f in parsed {
+        out.push(f)
+      }
+      let rest : Array[Byte] = []
+      for i in (split + 2)..<n {
+        rest.push(buf[i])
+      }
+      buf.clear()
+      for b in rest {
+        buf.push(b)
+      }
+    }
+  }
+  drain()
+  let mut tries = 0
+  while out.length() < want_frames && tries < 512 {
+    tries = tries + 1
+    let ch = match tr.loopback_read_chunk(sid, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_read_chunk failed while waiting for SSE frame: " + e)
+    }
+    for i in 0..<ch.bytes.length() {
+      buf.push(ch.bytes[i])
+    }
+    drain()
+    if ch.ended {
+      break
+    }
+  }
+  (out, buf)
+}
+
+struct TestSseFrame {
+  id : Option[String]
+  event : Option[String]
+  data : Option[String]
+  raw : String
+}
+
+fn events_test_is_js_space(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+fn events_test_trim_start(s : String) -> String {
+  let mut i = 0
+  while i < s.length() && events_test_is_js_space(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  s.slice(i, s.length())
+}
+
+/// Strict desktop SSE frame decoder mirroring `clients/pion/packages/comma_protocol/src/sse.pion`:
+/// - boundary is `\r?\n\r?\n`
+/// - `data:` lines use JS `trimStart`, joined by `\n`
+/// - `event:` / `id:` take last trimmed value (empty -> `None`)
+/// - every frame with `data:` MUST parse as valid JSON (`SseError::NotJson` parity)
+/// - every `event: chat` frame MUST pass `validate_mesh_chat_rows`
+fn events_test_parse_sse_frames(buf : String) -> (Array[TestSseFrame], String) {
+  let frames : Array[TestSseFrame] = []
+  let mut rest = buf
+  while true {
+    let mut split_at = -1
+    let mut split_len = 0
+    let rlen = rest.length()
+    let mut pos = 0
+    while pos < rlen {
+      let c = rest.code_unit_at(pos)
+      if c == 10 || (c == 13 && pos + 1 < rlen && rest.code_unit_at(pos + 1) == 10) {
+        let first = if c == 10 { 1 } else { 2 }
+        let k = pos + first
+        if k < rlen && rest.code_unit_at(k) == 10 {
+          split_at = pos
+          split_len = first + 1
+          break
+        }
+        if k + 1 < rlen && rest.code_unit_at(k) == 13 && rest.code_unit_at(k + 1) == 10 {
+          split_at = pos
+          split_len = first + 2
+          break
+        }
+        pos = pos + first
+      } else {
+        pos = pos + 1
+      }
+    }
+    if split_at < 0 {
+      break
+    }
+    let block = rest.slice(0, split_at)
+    rest = rest.slice(split_at + split_len, rlen)
+    let mut id : Option[String] = None
+    let mut event : Option[String] = None
+    let data_parts : Array[String] = []
+    let mut start = 0
+    let n = block.length()
+    for i in 0..<(n + 1) {
+      if i == n || block.code_unit_at(i) == 10 {
+        let end = if i > start && block.code_unit_at(i - 1) == 13 { i - 1 } else { i }
+        let line = block.slice(start, end)
+        if line.starts_with("id:") {
+          let v = line.slice(3, line.length()).trim()
+          id = if v == "" { None } else { Some(v) }
+        } else if line.starts_with("event:") {
+          let v = line.slice(6, line.length()).trim()
+          event = if v == "" { None } else { Some(v) }
+        } else if line.starts_with("data:") {
+          data_parts.push(events_test_trim_start(line.slice(5, line.length())))
+        }
+        start = i + 1
+      }
+    }
+    let data = if data_parts.length() == 0 {
+      None
+    } else {
+      let sb = StringBuilder::new()
+      for i, p in data_parts {
+        if i > 0 {
+          sb.write_string("\n")
+        }
+        sb.write_string(p)
+      }
+      let joined = sb.to_string()
+      let parsed = match base_codec::json_parse(joined) {
+        Ok(v) => v
+        Err(e) => panic("desktop SSE parity: frame data is not valid JSON (" + e + "): " + joined)
+      }
+      if event == Some("chat") {
+        assert(
+          validate_mesh_chat_rows([parsed]) is Ok(_),
+          "desktop SSE parity: event: chat payload failed validate_mesh_chat_rows: " + joined,
+        )
+      }
+      Some(joined)
+    }
+    frames.push(TestSseFrame::{ id, event, data, raw: block })
+  }
+  (frames, rest)
+}
+
+fn events_test_read_sse_until(
+  tr : station_mesh::StationMeshTransport,
+  sid : Int64,
+  pending : String,
+  want_frames : Int,
+) -> (Array[TestSseFrame], String) {
+  events_test_read_sse_labeled(tr, sid, pending, want_frames, "sse")
+}
+
+fn events_test_read_sse_labeled(
+  tr : station_mesh::StationMeshTransport,
+  sid : Int64,
+  pending : String,
+  want_frames : Int,
+  label : String,
+) -> (Array[TestSseFrame], String) {
+  let out : Array[TestSseFrame] = []
+  let (init_frames, rem0) = events_test_parse_sse_frames(pending)
+  let mut rem = rem0
+  for f in init_frames {
+    out.push(f)
+  }
+  let mut tries = 0
+  while out.length() < want_frames && tries < 256 {
+    tries = tries + 1
+    let ch = match tr.loopback_read_chunk(sid, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_read_chunk(" + label + ") failed while waiting for SSE frame: " + e)
+    }
+    if ch.bytes.length() > 0 {
+      rem = rem + ch.bytes.to_string()
+      let (more, next_rem) = events_test_parse_sse_frames(rem)
+      rem = next_rem
+      for f in more {
+        out.push(f)
+      }
+    }
+    if ch.ended {
+      break
+    }
+  }
+  (out, rem)
+}
+
+fn events_test_header_val(headers : Array[(String, String)], key : String) -> Option[String] {
+  let want = ascii_lower(key)
+  for h in headers {
+    if ascii_lower(h.0) == want {
+      return Some(h.1)
+    }
+  }
+  None
+}
+
+fn events_test_assert_base_headers(headers : Array[(String, String)], expect_resumed : Bool) -> Unit {
+  assert(
+    events_test_header_val(headers, "content-type") == Some("text/event-stream"),
+    "expected content-type: text/event-stream",
+  )
+  assert(
+    events_test_header_val(headers, "cache-control") == Some("no-store"),
+    "expected cache-control: no-store",
+  )
+  assert(
+    events_test_header_val(headers, "connection") == Some("keep-alive"),
+    "expected connection: keep-alive",
+  )
+  assert(
+    events_test_header_val(headers, "x-accel-buffering") == Some("no"),
+    "expected x-accel-buffering: no",
+  )
+  assert(
+    events_test_header_val(headers, "comma-station-idempotent") == Some("1"),
+    "expected comma-station-idempotent: 1",
+  )
+  assert(
+    events_test_header_val(headers, "stillfail-idempotent") == Some("1"),
+    "expected stillfail-idempotent: 1",
+  )
+  if expect_resumed {
+    assert(
+      events_test_header_val(headers, "comma-station-resumed") == Some("1"),
+      "expected comma-station-resumed: 1",
+    )
+    assert(
+      events_test_header_val(headers, "stillfail-resumed") == Some("1"),
+      "expected stillfail-resumed: 1",
+    )
+  } else {
+    assert(
+      events_test_header_val(headers, "comma-station-resumed") is None,
+      "unexpected comma-station-resumed header on non-resumed stream",
+    )
+    assert(
+      events_test_header_val(headers, "stillfail-resumed") is None,
+      "unexpected stillfail-resumed header on non-resumed stream",
+    )
+  }
+}
+
+fn events_test_make_run_gen() -> () -> String {
+  let seq : Mutex[Int] = Mutex::new(0)
+  fn() -> String {
+    let next_n = seq.replace_with(fn(v) { (v + 1, v + 1) })
+    let digits = "0123456789abcdef"
+    let sb = StringBuilder::new()
+    for shift in [28, 24, 20, 16, 12, 8, 4, 0] {
+      let nib = (next_n >> shift) & 0xF
+      sb.write_byte(digits.code_unit_at(nib).to_byte())
+    }
+    sb.to_string()
+  }
+}
+
+fn events_test_wait_subs(hub : MeshEventsHub, expected : Int) -> Bool {
+  let wait : Channel[Unit] = Channel::new(1)
+  for _ in 0..<200 {
+    if hub.active_subscriber_count() == expected {
+      return true
+    }
+    let _ = wait.recv_timeout(10L)
+  }
+  hub.active_subscriber_count() == expected
+}
+
+fn events_test_make_msg(
+  thread_id : Int64,
+  author : String,
+  text : String,
+  ts : String,
+  at : Int64,
+) -> station_store::NewMessage {
+  station_store::NewMessage::{
+    thread: thread_id,
+    ts,
+    author_kind: "person",
+    author,
+    text,
+    attachments: [],
+    quotes: [],
+    declared: None,
+    client: None,
+    profile: None,
+    card: None,
+    options: None,
+    at: Some(at),
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+}
+
+fn events_test_json_str_field(j : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn events_test_make_auth_with_issuer(
+  issuer_seed_base : Int,
+  cli_seed_base : Int,
+  ws : String,
+  email : String,
+  role : String,
+  kid : String,
+) -> (Bytes, String, base_codec::Json, String) {
+  let sign_seed = bridge_test_seed(issuer_seed_base)
+  let cli_seed = bridge_test_seed(cli_seed_base)
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli key: " + e)
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some(kid)) {
+    Ok(k) => k
+    Err(e) => panic("grant_key_from_seed: " + e)
+  }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some(kid),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str(ws)),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str(email)),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str(role)),
+      ("sid", base_codec::json_str("sid_" + cli_seed_base.to_string())),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(tok) => tok
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts = base_codec::json_obj([
+    ("workspace", base_codec::json_str(ws)),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str(kid)),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+  (cli_seed, cred, facts, cli_key.endpoint_id)
+}
+
+fn events_test_make_auth(
+  seed_base : Int,
+  ws : String,
+  email : String,
+  role : String,
+  kid : String,
+) -> (Bytes, String, base_codec::Json) {
+  let (cli_seed, cred, facts, _) = events_test_make_auth_with_issuer(seed_base, seed_base + 1, ws, email, role, kid)
+  (cli_seed, cred, facts)
+}
+
+fn events_test_open_store(w : World, data_dir : String, now_ms : Int64) -> station_store::Store {
+  match station_store::Store::open(
+    w,
+    fs::join(data_dir, "station.db"),
+    Some(fs::join(data_dir, "archive")),
+    fn() -> Int64 { now_ms },
+  ) {
+    Ok(st) => st
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+}
+
+fn events_test_seed_chat(
+  w : World,
+  st : station_store::Store,
+  key : String,
+  host : String,
+  title : String,
+  msg_text : String,
+  at : Int64,
+) -> Int64 {
+  assert(st.insert_session(reads_make_session(key, "tok-" + key, Some(host), at)) is Ok(_), "insert_session " + key)
+  let t = match st.open_thread_of("ember", "c", "ts-" + key, Some(title), Some("lin@example.com"), Some(key)) {
+    Ok(tr) => tr
+    Err(e) => panic("open_thread_of: " + e.message)
+  }
+  assert(st.join_thread(t.id, key, "ember") is Ok(_), "join_thread " + key)
+  assert(
+    st.insert_message(w, events_test_make_msg(t.id, "lin@example.com", msg_text, "m-" + key, at)) is Ok(_),
+    "insert_message " + key,
+  )
+  t.id
+}
+
+fn events_test_repeat_str(s : String, times : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<times {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "station_mesh_events 1: EventLog cursors, of-overwrite interleaved compact_dead, 8 MiB quota, clear/remove, clock regression, entropy fail" (w : World) {
+  let mk = events_test_make_run_gen()
+  let store = MeshEventLogStore::new_with_keeps(3600000L, 400, 8388608)
+
+  // 1. Per-domain isolated cursors and invalid `since` formats.
+  let e1 = store.append("dom-a", mk, "chat", "{\"id\":\"1\"}", 1000L, Some("chat\u{0000}1"))
+  let e2 = store.append("dom-b", mk, "chat", "{\"id\":\"2\"}", 1001L, Some("chat\u{0000}2"))
+  assert(e1.n == 1L && e2.n == 1L, "independent per-domain seqs")
+  let cur_a = store.at_or_create("dom-a", mk)
+  let cur_b = store.at_or_create("dom-b", mk)
+  assert(cur_a != cur_b, "independent per-domain run IDs")
+  let run_a = cur_a.slice(0, cur_a.index_of("."))
+  assert(store.has("dom-a", run_a + ".0", 1002L), "seq 0 resumable before eviction")
+  assert(store.has("dom-a", cur_a, 1002L), "current cursor resumable")
+  assert(!store.has("dom-a", "", 1002L), "empty since rejected")
+  assert(!store.has("dom-a", "nodot", 1002L), "no-dot since rejected")
+  assert(!store.has("dom-a", run_a + ".-1", 1002L), "negative since rejected")
+  assert(!store.has("dom-a", run_a + ".abc", 1002L), "non-digit since rejected")
+  assert(!store.has("dom-a", run_a + ".1234567890123456789", 1002L), ">18 digit since rejected")
+  assert(!store.has("dom-a", run_a + ".2", 1002L), "future since n > seq rejected")
+  assert(!store.has("dom-a", cur_b, 1002L), "cross-domain since rejected")
+
+  // 2. P2-5: Overwrite compaction (`compact_dead` append path AND interleaved merge path)
+  //    with cap=5000 (>1000) so 256 dead slots trigger real interleaved merge BEFORE quota eviction.
+  let merge_store = MeshEventLogStore::new_with_keeps(3600000L, 5000, 8388608)
+  let mut t = 2000L
+  for i in 0..<260 {
+    let _ = merge_store.append("dom-c", mk, "chat", "{\"v\":" + i.to_string() + "}", t, Some("chat\u{0000}x"))
+    t = t + 1L
+  }
+  let early_ev = merge_store.append("dom-c", mk, "chat", "{\"k\":\"early\"}", t, Some("chat\u{0000}early"))
+  t = t + 1L
+  let _ = merge_store.append("dom-c", mk, "chat", "{\"k\":\"y0\"}", t, Some("chat\u{0000}y"))
+  t = t + 1L
+  for i in 0..<260 {
+    let _ = merge_store.append("dom-c", mk, "chat", "{\"v2\":" + i.to_string() + "}", t, Some("chat\u{0000}y"))
+    t = t + 1L
+  }
+  let early2_ev = merge_store.append("dom-c", mk, "chat", "{\"k\":\"early2\"}", t, Some("chat\u{0000}early"))
+  t = t + 1L
+  for i in 0..<260 {
+    let _ = merge_store.append("dom-c", mk, "chat", "{\"v3\":" + i.to_string() + "}", t, Some("chat\u{0000}y"))
+    t = t + 1L
+  }
+  let dom_c_run = merge_store.at_or_create("dom-c", mk).slice(0, 8)
+  assert(merge_store.has("dom-c", dom_c_run + ".0", t), "interleaved merge: forgotten must stay 0 before eviction")
+  let after_merge = merge_store.after("dom-c", dom_c_run + ".0", t)
+  assert(after_merge.length() == 3, "interleaved merge: exactly 3 live keys, got " + after_merge.length().to_string())
+  assert(
+    after_merge[0].n < early2_ev.n && after_merge[1].n == early2_ev.n && after_merge[2].n > early2_ev.n,
+    "interleaved merge: live events strictly ordered by n",
+  )
+  assert(early_ev.n < early2_ev.n, "early_ev overwritten by early2_ev")
+
+  // 2b. P2-2: Physical `global_fifo` compaction after repeated `clear_bucket` on B while A stays at head.
+  let fifo_store = MeshEventLogStore::new_with_keeps(3600000L, 20000, 8388608)
+  let _ = fifo_store.append("keep-a", mk, "chat", "{\"id\":\"a\"}", 5000L, Some("a"))
+  let mut ft = 5001L
+  for round in 0..<10 {
+    for j in 0..<50 {
+      let _ = fifo_store.append("churn-b", mk, "chat", "{\"r\":" + round.to_string() + ",\"j\":" + j.to_string() + "}", ft, None)
+      ft = ft + 1L
+    }
+    fifo_store.clear_bucket("churn-b")
+  }
+  assert(
+    fifo_store.physical_fifo_len() <= 16,
+    "P2-2: global_fifo must compact tombstones after clear_bucket, got physical_len=" + fifo_store.physical_fifo_len().to_string(),
+  )
+  let (fifo_kept, _, _) = fifo_store.stats()
+  assert(fifo_kept == 1, "P2-2: live bucket A preserved after compacting B tombstones")
+
+  // 3. Cross-bucket exact 8 MiB byte boundary eviction.
+  let big_store = MeshEventLogStore::new_with_keeps(3600000L, 20000, MESH_EVENTS_KEPT_BYTES)
+  let pad_1m = events_test_repeat_str("a", 1048576)
+  let mut bt = 10000L
+  for i in 0..<5 {
+    let _ = big_store.append("b1", mk, "chat", "{\"d\":\"" + pad_1m + "\"}", bt, Some("k" + i.to_string()))
+    bt = bt + 1L
+  }
+  for i in 0..<5 {
+    let _ = big_store.append("b2", mk, "chat", "{\"d\":\"" + pad_1m + "\"}", bt, Some("k" + i.to_string()))
+    bt = bt + 1L
+  }
+  let (_, total_b, b_cnt) = big_store.stats()
+  assert(b_cnt == 2, "both buckets present")
+  assert(total_b <= MESH_EVENTS_KEPT_BYTES, "cross-bucket total_bytes must stay <= 8 MiB, got " + total_b.to_string())
+  let b1_run = big_store.at_or_create("b1", mk).slice(0, 8)
+  assert(!big_store.has("b1", b1_run + ".1", bt), "oldest b1 entry must be evicted by 8 MiB cross-bucket cap")
+
+  // 4. `clear_bucket` and `remove_bucket` advance `forgotten` and update totals accurately.
+  let b2_cur = big_store.at_or_create("b2", mk)
+  big_store.clear_bucket("b2")
+  assert(!big_store.has("b2", b2_cur, bt), "clear_bucket invalidates previous cursor")
+  let (k_after_clr, bytes_after_clr, _) = big_store.stats()
+  big_store.remove_bucket("b1")
+  let (k_after_rm, bytes_after_rm, b_after_rm) = big_store.stats()
+  assert(k_after_rm <= k_after_clr && bytes_after_rm <= bytes_after_clr, "remove_bucket frees totals")
+  assert(b_after_rm == 1, "only b2 remains after remove_bucket(b1)")
+  assert(k_after_rm == 0 && bytes_after_rm == 0, "all entries freed after clear+remove")
+  assert(big_store.debug_fifo_len() == 0, "P2-3: global_fifo must reset to 0 length when total_kept == 0")
+
+  // 4b. P2-3: `after_bounded` exact byte/frame boundary (`max_bytes == exact` succeeds, `exact - 1` returns None).
+  let bnd_store = MeshEventLogStore::new_with_keeps(3600000L, 100, 1048576)
+  let e_b1 = bnd_store.append("bnd", mk, "chat", "{\"id\":\"1\"}", 20000L, None)
+  let e_b2 = bnd_store.append("bnd", mk, "chat", "{\"id\":\"2\"}", 20001L, None)
+  let bnd_cur0 = bnd_store.at_or_create("bnd", mk).slice(0, 8) + ".0"
+  let exact_bytes = e_b1.text.length() + e_b2.text.length()
+  match bnd_store.after_bounded("bnd", bnd_cur0, 20002L, 2, exact_bytes) {
+    Some((frames_ok, total_ok)) =>
+    assert(frames_ok.length() == 2 && total_ok == exact_bytes, "after_bounded exact match")
+    None => panic("P2-3: after_bounded must succeed at exact max_frames & max_bytes")
+  }
+  assert(
+    bnd_store.after_bounded("bnd", bnd_cur0, 20002L, 2, exact_bytes - 1) is None,
+    "P2-3: after_bounded must bail out at max_bytes == exact - 1",
+  )
+  assert(
+    bnd_store.after_bounded("bnd", bnd_cur0, 20002L, 1, exact_bytes) is None,
+    "P2-3: after_bounded must bail out at max_frames == exact - 1",
+  )
+
+  // 5. Monotonic clock regression protection (P2-2): regressing `now` by 60s must not stall expiry.
+  let reg_store = MeshEventLogStore::new_with_keeps(1000L, 100, 1048576)
+  let _ = reg_store.append("r", mk, "chat", "{\"id\":\"1\"}", 10000L, None)
+  let r_cur0 = reg_store.at_or_create("r", mk).slice(0, 8) + ".0"
+  // Advance to 10500L, then regress clock to 5000L, then advance to 11500L -> must still expire!
+  assert(reg_store.has("r", r_cur0, 10500L), "valid before expiry")
+  assert(reg_store.has("r", r_cur0, 5000L), "clock regression does not corrupt state")
+  assert(!reg_store.has("r", r_cur0, 11500L), "expiry still triggers after clock regression")
+  assert(reg_store.debug_fifo_len() == 0, "P2-3: global_fifo must reset to 0 after expiry drains total_kept")
+
+  // 6. Entropy failure disables resume & deterministic `run` ID collision retry (P2-5).
+  let ent_hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    force_entropy_fail: true,
+  })
+  ent_hub.mu.with_lock(fn(st) {
+    assert(mesh_events_try_make_run_id(ent_hub.cfg, w, st) is None, "entropy failure must return None")
+  })
+  let col_hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    deterministic_runs: true,
+  })
+  col_hub.seed_test_bucket_run("existing-bucket", "00000001")
+  col_hub.mu.with_lock(fn(st) {
+    let picked = mesh_events_try_make_run_id(col_hub.cfg, w, st)
+    assert(picked == Some("00000002"), "P2-5: run ID generator must skip colliding 00000001 and pick 00000002")
+  })
+  let _ = w
+}
+
+test "station_mesh_events 2: entry gates (503/403/readOnly + baseline 503 recovery), signed member/viewer UDP, fresh + resumed" (w : World) {
+  let tmp = fs::join(fs::temp_dir(w), "cue-mesh-events-g2")
+  let _ = fs::remove_all(w, tmp)
+  assert(fs::create_dir_all(w, tmp) is Ok(_), "mkdir tmp")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // 1. Entry gates: readiness 503, empty host 403, readOnly HTTP dispatcher gate.
+  let req_ok = mesh_reads_test_req("GET", "/events", Some("salix:inst-a"), "owner")
+  match dispatch_station_mesh_http_with_events(w, ctx, req_ok, None) {
+    MeshHttpDispatch::Immediate(station_mesh::TransportReply::Buffered(st, _, _)) =>
+    assert(st == 503, "unready events must return 503, got " + st.to_string())
+    _ => panic("expected Immediate 503 when events hub is None")
+  }
+  let req_empty_host = mesh_reads_test_req("GET", "/events", Some(""), "owner")
+  match dispatch_station_mesh_http_with_events(w, ctx, req_empty_host, Some(mesh_events_hub_new())) {
+    MeshHttpDispatch::Immediate(station_mesh::TransportReply::Buffered(st, _, _)) =>
+    assert(st == 403, "empty r.host must return 403, got " + st.to_string())
+    _ => panic("expected Immediate 403 for empty r.host")
+  }
+  let now_cell : Mutex[Int64] = Mutex::new(1700001000000L)
+  let hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+  })
+  let req_ro = mesh_reads_test_req("GET", "/events", Some("salix:inst-a"), "viewer")
+  match dispatch_station_mesh_http_with_events(w, ctx, req_ro, Some(hub)) {
+    MeshHttpDispatch::StreamEvents(_, _, _) => ()
+    _ => panic("readOnly viewer must be allowed by HTTP dispatcher on GET /events")
+  }
+  let req_ro_post = mesh_reads_test_req("POST", "/events", Some("salix:inst-a"), "viewer")
+  match dispatch_station_mesh_http_with_events(w, ctx, req_ro_post, Some(hub)) {
+    MeshHttpDispatch::Immediate(station_mesh::TransportReply::Buffered(st, _, _)) =>
+    assert(st == 403, "readOnly viewer must be rejected on POST")
+    _ => panic("expected 403 for readOnly POST")
+  }
+
+  // 2. P1-3: Baseline read failure (corrupt station.db) -> HTTP 503 (0 subs), then recover -> 200 + live events!
+  let db_path = fs::join(tmp, "station.db")
+  assert(fs::write_file(w, db_path, "not-a-valid-sqlite-database".to_bytes()) is Ok(_), "write corrupt db")
+
+  let skey = bridge_test_key(201)
+  // P2-4: `member` and `viewer` share the SAME trusted issuer keypair with distinct device keypairs.
+  let (cli_seed, cred_member, facts, _) = events_test_make_auth_with_issuer(202, 203, "ws-ev-g2", "lin@example.com", "member", "k-ev-g2")
+  let (viewer_seed, cred_viewer, _, viewer_dev_id) = events_test_make_auth_with_issuer(202, 205, "ws-ev-g2", "lin@example.com", "viewer", "k-ev-g2")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts) {
+      Some(f) => f
+      None => panic("parse facts")
+    }
+    // Explicitly verify `viewer` credential passes signature verification and is rejected ONLY for read-only role!
+    let adm_check = station_mesh::DeviceMeshAdmissions::default()
+    adm_check.set(1L, Some(parsed), Some("salix:inst-a"), 1700001000000L)
+    let adm_res = adm_check.admit(cred_viewer, viewer_dev_id, 1700001000000L)
+    assert(
+      adm_res == Err("a read-only member may not reach this computer"),
+      "P2-4: signed viewer with same issuer must pass sig check and fail with exact role reason",
+    )
+
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(hub))
+    })
+
+    // Signed `viewer` over real UDP is rejected at DeviceMeshAdmissions (`read_only` cannot reach device-mesh).
+    match tr.loopback_connect(viewer_seed, cred_viewer, timeout_ms=3000L) {
+      Ok(vc) => {
+        tr.loopback_close(vc, timeout_ms=500L)
+        panic("device-mesh must reject read-only viewer at UDP auth")
+      }
+      Err(_) => ()
+    }
+
+    // Signed `member` connects cleanly over real UDP.
+    let cli = match tr.loopback_connect(cli_seed, cred_member, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect member: " + e)
+    }
+
+    // Corrupt DB -> GET /events MUST return 503, register 0 subscribers, and leave 0 residual domain_locks (P1-5).
+    let sid_fail = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open /events on corrupt db: " + e)
+    }
+    let (st_fail, _, _, _) = match tr.loopback_read_header(sid_fail, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read 503 header: " + e)
+    }
+    assert(st_fail == 503, "baseline read failure must return HTTP 503, got " + st_fail.to_string())
+    assert(hub.active_subscriber_count() == 0, "failed baseline open must register 0 subscribers")
+    let (rt_f, bk_f, lk_f, gn_f, un_f) = hub.debug_internal_counts()
+    assert(
+      rt_f == 0 && bk_f == 0 && lk_f == 0 && gn_f == 0 && un_f == 0,
+      "P1-5: failed initial open_stream must leave 0 residual domain_locks/state",
+    )
+
+    // Recover DB -> GET /events returns 200 with retry + bare id, and subsequent insert/archive arrive!
+    assert(fs::remove_file(w, db_path) is Ok(_), "remove corrupt db")
+    let st_init = events_test_open_store(w, tmp, 1700001000000L)
+    st_init.close(w)
+
+    let sid1 = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open /events after recovery: " + e)
+    }
+    let (st1, hdrs1, rest1, ended1) = match tr.loopback_read_header(sid1, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read /events header: " + e)
+    }
+    assert(st1 == 200 && !ended1, "recovered GET /events must open 200 stream")
+    events_test_assert_base_headers(hdrs1, false)
+    let (frames1, rem1) = events_test_read_sse_until(tr, sid1, rest1.to_string(), 2)
+    assert(frames1.length() >= 2, "must receive retry + bare id frames")
+    assert(frames1[0].raw == "retry: 3000", "first frame must be retry: 3000")
+    assert(frames1[1].event is None && frames1[1].data is None, "second frame must be bare id (no missed)")
+    let cursor1 = match frames1[1].id {
+      Some(c) if c.ends_with(".0") => c
+      _ => panic("expected bare id <run>.0")
+    }
+
+    // Insert + archive after recovery -> both MUST arrive (baseline was not swallowed).
+    let st_w = events_test_open_store(w, tmp, 1700001001000L)
+    let _ = events_test_seed_chat(w, st_w, "s-rec", "salix:inst-a", "Recovered", "hello", 1700001001000L)
+    st_w.close(w)
+    hub.notify_changed()
+    let (ev_add, rem2) = events_test_read_sse_until(tr, sid1, rem1, 1)
+    assert(ev_add[0].event == Some("chat"), "recovered stream must receive chat event")
+
+    let st_w2 = events_test_open_store(w, tmp, 1700001002000L)
+    assert(st_w2.set_archived(w, "s-rec", true, "manual") is Ok(_), "archive s-rec")
+    st_w2.close(w)
+    hub.notify_changed()
+    let (ev_rm, _) = events_test_read_sse_until(tr, sid1, rem2, 1)
+    assert(ev_rm[0].event == Some("chat-removed"), "recovered stream must receive chat-removed")
+    let cur_after_rm = match ev_rm[0].id {
+      Some(c) => c
+      None => panic("missing id on chat-removed")
+    }
+
+    // Disconnect and reconnect with `since=<cur_after_rm>` -> resumed headers, no missed.
+    assert(tr.loopback_stop_stream(sid1, timeout_ms=5000L) is Ok(_), "stop sid1")
+    assert(events_test_wait_subs(hub, 0), "sid1 must unregister promptly")
+
+    let sid2 = match tr.loopback_open_request(cli, "GET", "/events?since=" + cur_after_rm, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open resumed /events: " + e)
+    }
+    let (st2, hdrs2, rest2, ended2) = match tr.loopback_read_header(sid2, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read resumed header: " + e)
+    }
+    assert(st2 == 200 && !ended2, "resumed GET /events must open 200 stream")
+    events_test_assert_base_headers(hdrs2, true)
+    let (frames2, _) = events_test_read_sse_until(tr, sid2, rest2.to_string(), 1)
+    assert(frames2[0].raw == "retry: 3000", "resumed stream must start with retry: 3000")
+
+    assert(tr.loopback_stop_stream(sid2, timeout_ms=5000L) is Ok(_), "stop sid2")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup g2")
+}
+
+test "station_mesh_events 3: polling-disabled notification E2E, behind-by-1 replay->offline->live, archive/delete, offline overflow downgrade" (w : World) {
+  let tmp = fs::join(fs::temp_dir(w), "cue-mesh-events-g3")
+  let _ = fs::remove_all(w, tmp)
+  assert(fs::create_dir_all(w, tmp) is Ok(_), "mkdir tmp")
+  let data_hub = station_data_hub_new(tmp)
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: data_hub.config_lock }
+
+  let now_cell : Mutex[Int64] = Mutex::new(1700002000000L)
+  // P1-1 Step 1: poll_ms = 0L (fallback polling COMPLETELY disabled), driven solely by notifications!
+  let hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+    sub_queue_cap: 8,
+    max_initial_frames: 4,
+  })
+  let skey = bridge_test_key(211)
+  let (cli_seed, cred, facts) = events_test_make_auth(212, "ws-ev-g3", "lin@example.com", "owner", "k-ev-g3")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts) {
+      Some(f) => f
+      None => panic("parse facts")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(hub))
+    })
+
+    let cli = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect: " + e)
+    }
+
+    // 1. Fresh connect -> retry + bare id <run>.0.
+    let sid1 = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid1: " + e)
+    }
+    let (st1, hdrs1, rest1, _) = match tr.loopback_read_header(sid1, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read hdr1: " + e)
+    }
+    assert(st1 == 200, "sid1 200")
+    events_test_assert_base_headers(hdrs1, false)
+    let (init1, rem1) = events_test_read_sse_until(tr, sid1, rest1.to_string(), 2)
+    let run_prefix = match init1[1].id {
+      Some(c) => c.slice(0, c.index_of("."))
+      None => panic("missing bare id")
+    }
+
+    // 2. Push event #1 (with JSON escaping characters) -> save cursor `<run>.1` (we will reconnect behind-by-1!).
+    let st = events_test_open_store(w, tmp, 1700002001000L)
+    let tid1 = events_test_seed_chat(
+      w,
+      st,
+      "s1",
+      "salix:inst-a",
+      "Title \"Q\"\nLine\\Slash",
+      "hi \"there\"",
+      1700002001000L,
+    )
+    st.close(w)
+    hub.notify_changed_for_host(Some("salix:inst-a"))
+
+    let (ev1, rem2) = events_test_read_sse_until(tr, sid1, rem1, 1)
+    assert(ev1[0].event == Some("chat"), "expected chat event #1")
+    assert(ev1[0].id == Some(run_prefix + ".1"), "expected seq .1")
+    let cursor_behind_by_1 = run_prefix + ".1"
+    let d1 = match ev1[0].data {
+      Some(d) =>
+      match base_codec::json_parse(d) {
+        Ok(j) => j
+        Err(e) => panic("event #1 invalid JSON: " + e)
+      }
+      None => panic("missing data #1")
+    }
+    assert(validate_mesh_chat_rows([d1]) is Ok(_), "event #1 must pass desktop /chats decoder")
+    assert(events_test_json_str_field(d1, "title") == Some("Title \"Q\"\nLine\\Slash"), "escaping preserved")
+
+    // 3. Emit event #2 while still connected (so EventLog has .2), then disconnect keeping cursor `.1`.
+    let st2 = events_test_open_store(w, tmp, 1700002002000L)
+    let tid2 = events_test_seed_chat(w, st2, "s2", "salix:inst-a", "Chat Two", "msg 2", 1700002002000L)
+    st2.close(w)
+    hub.notify_changed()
+    let (ev2, _) = events_test_read_sse_until(tr, sid1, rem2, 1)
+    assert(ev2[0].id == Some(run_prefix + ".2"), "expected seq .2")
+
+    assert(tr.loopback_stop_stream(sid1, timeout_ms=5000L) is Ok(_), "stop sid1")
+    assert(events_test_wait_subs(hub, 0), "sid1 unregistered")
+
+    // 4. While offline: add s3 AND archive s1 -> offline diff will produce .3 (chat s3) and .4 (chat-removed s1).
+    let st3 = events_test_open_store(w, tmp, 1700002003000L)
+    let _ = events_test_seed_chat(w, st3, "s3", "salix:inst-a", "Offline Three", "msg 3", 1700002003000L)
+    assert(st3.set_archived(w, "s1", true, "manual") is Ok(_), "archive s1 offline")
+    st3.close(w)
+
+    // 5. Reconnect with `since=<run>.1` (behind by 1 historical event + 2 offline diffs = 3 <= max_initial_frames 4).
+    let sid2 = match tr.loopback_open_request(cli, "GET", "/events?since=" + cursor_behind_by_1, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid2: " + e)
+    }
+    let (st_r2, hdrs_r2, rest_r2, _) = match tr.loopback_read_header(sid2, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read hdr2: " + e)
+    }
+    assert(st_r2 == 200, "sid2 200")
+    events_test_assert_base_headers(hdrs_r2, true)
+    // Expect: retry, replay(.2 s2), offline diff(.3 s3), offline diff(.4 chat-removed s1).
+    let (resumed_frames, rem_r2) = events_test_read_sse_until(tr, sid2, rest_r2.to_string(), 4)
+    assert(resumed_frames[0].raw == "retry: 3000", "retry first")
+    assert(resumed_frames[1].id == Some(run_prefix + ".2") && resumed_frames[1].event == Some("chat"), "replay .2 exact seq")
+    assert(resumed_frames[2].id == Some(run_prefix + ".3") && resumed_frames[2].event == Some("chat"), "offline diff .3 exact seq")
+    assert(resumed_frames[3].id == Some(run_prefix + ".4") && resumed_frames[3].event == Some("chat-removed"), "offline archive .4 exact seq")
+    let rm_json = match resumed_frames[3].data {
+      Some(d) =>
+      match base_codec::json_parse(d) {
+        Ok(j) => j
+        Err(e) => panic("chat-removed invalid JSON: " + e)
+      }
+      None => panic("missing chat-removed data")
+    }
+    assert(
+      match base_codec::json_get(rm_json, "id") {
+        Some(base_codec::Json::Str(id_s)) => id_s == "s1"
+        _ => false
+      },
+      "chat-removed id must be s1",
+    )
+
+    // 6. Live handoff on same stream: SQL-delete s2 -> live event .5 `chat-removed` {"id":"s2"}.
+    let db_del = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => panic("Db::attach: " + e.message)
+    }
+    assert(db_del.exec("DELETE FROM thread_sessions WHERE session = 's2'") is Ok(_), "delete thread_sessions s2")
+    assert(db_del.exec("DELETE FROM sessions WHERE key = 's2'") is Ok(_), "delete sessions s2")
+    let _ = db_del.close()
+    let _ = tid1
+    let _ = tid2
+    hub.notify_changed()
+
+    let (ev_live, _) = events_test_read_sse_until(tr, sid2, rem_r2, 1)
+    assert(ev_live[0].id == Some(run_prefix + ".5"), "live handoff must continue at .5")
+    assert(ev_live[0].event == Some("chat-removed"), "live SQL delete must emit chat-removed")
+    let cur5 = run_prefix + ".5"
+
+    // 7. P1-5: Offline diff exceeding `max_initial_frames` (cap=2, offline 3 rows) -> clean non-resumed `missed`!
+    assert(tr.loopback_stop_stream(sid2, timeout_ms=5000L) is Ok(_), "stop sid2")
+    assert(events_test_wait_subs(hub, 0), "sid2 unregistered")
+
+    let st4 = events_test_open_store(w, tmp, 1700002004000L)
+    for i in 0..<5 {
+      let _ = events_test_seed_chat(w, st4, "so-" + i.to_string(), "salix:inst-a", "Off " + i.to_string(), "m", 1700002004000L + i.to_int64())
+    }
+    st4.close(w)
+
+    // Reconnect with valid `since=cur5`: 5 offline diffs > max_initial_frames(4) -> MUST NOT reset_stream,
+    // MUST downgrade BEFORE headers to non-resumed `missed` + bare `id:`.
+    let sid3 = match tr.loopback_open_request(cli, "GET", "/events?since=" + cur5, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid3 overflow: " + e)
+    }
+    let (st_r3, hdrs_r3, rest_r3, ended_r3) = match tr.loopback_read_header(sid3, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read hdr3: " + e)
+    }
+    assert(st_r3 == 200 && !ended_r3, "overflow downgrade must still return 200 (never reset_stream)")
+    events_test_assert_base_headers(hdrs_r3, false)
+    let (ov_frames, _) = events_test_read_sse_until(tr, sid3, rest_r3.to_string(), 3)
+    assert(ov_frames[0].raw == "retry: 3000", "downgraded stream starts with retry")
+    assert(ov_frames[1].event == Some("missed") && ov_frames[1].data == Some("{}") && ov_frames[1].id is None, "downgraded stream emits missed without id")
+    assert(ov_frames[2].event is None && ov_frames[2].id is Some(_), "downgraded stream emits bare id cursor")
+
+    assert(tr.loopback_stop_stream(sid3, timeout_ms=5000L) is Ok(_), "stop sid3")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup g3")
+}
+
+test "station_mesh_events 4: single-dimension isolation (ws/host/lang), mixed-member host filter, same-bucket expiry, per-domain 1h linger & transport restart" (w : World) {
+  let tmp = fs::join(fs::temp_dir(w), "cue-mesh-events-g4")
+  let _ = fs::remove_all(w, tmp)
+  assert(fs::create_dir_all(w, tmp) is Ok(_), "mkdir tmp")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // Seed host-a chat `sA` AND mixed-member thread (`home = sA` on host-a, second member `sB` on host-b).
+  let st = events_test_open_store(w, tmp, 1700003000000L)
+  let tid_mixed = events_test_seed_chat(w, st, "sA", "salix:inst-a", "Host A Chat", "msg A", 1700003000000L)
+  let ws_b = fs::join(tmp, "ws-b")
+  let _ = fs::create_dir_all(w, ws_b)
+  let sess_b = station_store::NewSession::{
+    ..reads_make_session("sB", "tok-sB", Some("salix:inst-b"), 1700003000000L),
+    title: Some("Secret Foreign Title B"),
+  }
+  assert(st.insert_session(sess_b) is Ok(_), "insert sB")
+  assert(st.join_thread(tid_mixed, "sB", "ember") is Ok(_), "join sB into host-a thread")
+  // P1-3(a): Last message authored by foreign-host agent `sB` (not in config) must leak ZERO of sB key/title!
+  let msg_by_sb = station_store::NewMessage::{
+    ..events_test_make_msg(tid_mixed, "sB", "foreign agent reply", "m-sb-1", 1700003000500L),
+    author_kind: "agent",
+  }
+  assert(st.insert_message(w, msg_by_sb) is Ok(_), "insert foreign agent message")
+  // P1-3(b): Slack origin thread (`home = None`) whose FIRST member is host-B `sB` must NOT be selected as host-A origin!
+  let st_bad_slack = match st.open_thread_of("slack", "C-BAD", "1700003000.000100", Some("Bad Foreign Slack"), Some("lin@example.com"), None) {
+    Ok(r) => r
+    Err(e) => panic("create bad slack thread: " + e.message)
+  }
+  assert(st.join_thread(st_bad_slack.id, "sB", "slack-b") is Ok(_), "join sB first to slack thread")
+  assert(st.join_thread(st_bad_slack.id, "sA", "slack-a") is Ok(_), "join sA second to slack thread")
+  st.close(w)
+
+  // P1-3: `/chats` for host A MUST filter out host B member `sB`, foreign author key/title, and foreign Slack origin!
+  let viewer_a = station_mesh::Viewer::{
+    sub: "u_owner",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "owner",
+    workspace: "ws-iso-1",
+    device: "dev1",
+  }
+  let snap_a = match read_mesh_chats_snapshot(w, ctx, viewer_a, "salix:inst-a", true, false) {
+    Ok(r) => r
+    Err(e) => panic("read_mesh_chats_snapshot host A: " + e)
+  }
+  assert(snap_a.length() == 1, "host A must have 1 chat")
+  let snap_a_str = base_codec::json_stringify(snap_a[0])
+  assert(snap_a_str.index_of("sA") >= 0, "host A row must contain sA")
+  assert(snap_a_str.index_of("sB") < 0, "P1-3: host A row must NEVER leak mixed-member sB key")
+  assert(snap_a_str.index_of("Secret Foreign Title B") < 0, "P1-3: host A row must NEVER leak sB title")
+  assert(snap_a_str.index_of("C-BAD") < 0 && snap_a_str.index_of("slack-b") < 0, "P1-3: foreign-first Slack thread must NOT be host-A origin")
+
+  let now_cell : Mutex[Int64] = Mutex::new(1700003000000L)
+  let hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+    keep_ms: 60000L,
+    linger_ms: 3600000L,
+  })
+  let skey = bridge_test_key(221)
+  let (cli_ws1_seed, cred_ws1, facts_ws1) = events_test_make_auth(222, "ws-iso-1", "lin@example.com", "owner", "k-iso1")
+  let (cli_ws2_seed, cred_ws2, facts_ws2) = events_test_make_auth(224, "ws-iso-2", "lin@example.com", "owner", "k-iso2")
+  let (cli_hb_seed, cred_hb, facts_hb) = events_test_make_auth(226, "ws-iso-1", "lin@example.com", "owner", "k-iso3")
+
+  let mut saved_cursor_a = ""
+
+  scope(w, fn(s : Scope) -> Unit {
+    let p1 = match station_mesh::parse_device_mesh_facts(facts_ws1) { Some(f) => f; None => panic("p1") }
+    let p2 = match station_mesh::parse_device_mesh_facts(facts_ws2) { Some(f) => f; None => panic("p2") }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(p1), host: Some("salix:inst-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(p2), host: Some("salix:inst-a") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start tr: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(hub))
+    })
+
+    // 1. Open baseline domain A over real UDP: (lin@example.com, ws-iso-1, zh, salix:inst-a).
+    let cli1 = match tr.loopback_connect(cli_ws1_seed, cred_ws1, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect cli1: " + e)
+    }
+    let sid_a = match tr.loopback_open_request(cli1, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_a: " + e)
+    }
+    let (st_a, _, rest_a, _) = match tr.loopback_read_header(sid_a, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_a: " + e)
+    }
+    assert(st_a == 200, "sid_a 200")
+    let (fa, rem_a) = events_test_read_sse_until(tr, sid_a, rest_a.to_string(), 2)
+    let cursor_a = match fa[1].id {
+      Some(c) => c
+      None => panic("missing cursor_a")
+    }
+    saved_cursor_a = cursor_a
+
+    // P1-6 SSE check: mutate mixed-member `sB` (`running = 1`) -> host A receives 0 events!
+    let db_mut = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => panic("Db::attach: " + e.message)
+    }
+    assert(db_mut.exec("UPDATE sessions SET running = 1 WHERE key = 'sB'") is Ok(_), "update sB running")
+    let _ = db_mut.close()
+    hub.notify_changed()
+    // Also mutate host A (`sA`) so we have a causal fence: the ONLY event arriving on sid_a must be `sA`, with 0 `sB`!
+    let st_fence = events_test_open_store(w, tmp, 1700003001000L)
+    assert(st_fence.insert_message(w, events_test_make_msg(tid_mixed, "lin@example.com", "fence", "m-fence", 1700003001000L)) is Ok(_), "insert fence")
+    st_fence.close(w)
+    hub.notify_changed()
+    let (ev_a1, _) = events_test_read_sse_until(tr, sid_a, rem_a, 1)
+    assert(ev_a1[0].event == Some("chat"), "fence chat on host A")
+    let ev_a1_data = ev_a1[0].data.unwrap_or("")
+    assert(ev_a1_data.index_of("sA") >= 0 && ev_a1_data.index_of("sB") < 0, "P1-6: SSE must never leak sB")
+    let cursor_a1 = ev_a1[0].id.unwrap_or("")
+
+    // 2. Single-dimension isolation #1: ONLY `lang` differs (`en` via `comma-station-lang` vs default `zh`, same email/ws/host) -> `missed`!
+    let req_en = station_mesh::TransportRequest::{
+      ..mesh_reads_test_req("GET", "/events?since=" + cursor_a1, Some("salix:inst-a"), "owner"),
+      admitted: station_mesh::Admitted::{
+        viewer: viewer_a,
+        exp: 1899999999L,
+        iat: 1700000000L,
+        sid: "sid-en",
+      },
+      headers: [("comma-station-lang", "en")].to_imm(),
+    }
+    let opened_en = match hub.open_stream(w, tr, ctx, req_en, "salix:inst-a") {
+      Ok(o) => o
+      Err(e) => panic("open_stream en: " + e)
+    }
+    let init_en = opened_en.initial_frames.replace_with(fn(v) { (None, v) }).unwrap_or([].to_imm())
+    assert(init_en.length() >= 3 && init_en[1] == "event: missed\ndata: {}\n\n", "diff lang alone -> missed")
+    hub.unregister_subscriber(w, opened_en.sub.id)
+
+    // 3. Single-dimension isolation #2: ONLY `workspace` differs (`ws-iso-2` vs `ws-iso-1`, same email/lang/host) -> `missed`!
+    let cli2 = match tr.loopback_connect(cli_ws2_seed, cred_ws2, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect cli2: " + e)
+    }
+    let sid_ws2 = match tr.loopback_open_request(cli2, "GET", "/events?since=" + cursor_a1, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_ws2: " + e)
+    }
+    let (st_ws2, hdrs_ws2, rest_ws2, _) = match tr.loopback_read_header(sid_ws2, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_ws2: " + e)
+    }
+    assert(st_ws2 == 200, "sid_ws2 200")
+    events_test_assert_base_headers(hdrs_ws2, false)
+    let (fws2, _) = events_test_read_sse_until(tr, sid_ws2, rest_ws2.to_string(), 3)
+    assert(fws2[1].event == Some("missed"), "diff workspace alone -> missed")
+    let cursor_ws2 = fws2[2].id.unwrap_or("")
+    assert(tr.loopback_stop_stream(sid_ws2, timeout_ms=5000L) is Ok(_), "stop sid_ws2")
+
+    // (Single-dimension host isolation runs in its own real-UDP transport scope below right after tr.stop(),
+    // while domain A's bucket is still live and resumable, since StationMeshTransport is process-singleton.)
+
+    // 5. P2-5: Same-bucket log expiry (`keep_ms = 60000L`) while domain A is still alive -> old `since` gets `missed`.
+    let _ = now_cell.replace_with(fn(_) { (1700003000000L + 61000L, ()) })
+    let sid_exp = match tr.loopback_open_request(cli1, "GET", "/events?since=" + cursor_a, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_exp: " + e)
+    }
+    let (_, hdrs_exp, rest_exp, _) = match tr.loopback_read_header(sid_exp, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_exp: " + e)
+    }
+    events_test_assert_base_headers(hdrs_exp, false)
+    let (fexp, _) = events_test_read_sse_until(tr, sid_exp, rest_exp.to_string(), 3)
+    assert(fexp[1].event == Some("missed"), "same-bucket expired since -> missed")
+    assert(tr.loopback_stop_stream(sid_exp, timeout_ms=5000L) is Ok(_), "stop sid_exp")
+
+    // 6. P1-7(a): Domain A (`ws-iso-1`) STAYS ONLINE while Domain B (`ws-iso-2`) is offline >= 1h ->
+    //    B's bucket & rows_told are evicted, while A stays completely intact!
+    assert(events_test_wait_subs(hub, 1), "only sid_a active")
+    // Pre-linger (linger_ms - 1000L): ws-iso-2 still resumable!
+    let _ = now_cell.replace_with(fn(_) { (1700003000000L + 3599000L, ()) })
+    let _ = hub.tick_once(w, ctx)
+    let sid_b_pre = match tr.loopback_open_request(cli2, "GET", "/events?since=" + cursor_ws2, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_b_pre: " + e)
+    }
+    let (_, hdrs_pre, _, _) = match tr.loopback_read_header(sid_b_pre, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_pre: " + e)
+    }
+    events_test_assert_base_headers(hdrs_pre, true)
+    assert(tr.loopback_stop_stream(sid_b_pre, timeout_ms=5000L) is Ok(_), "stop sid_b_pre")
+    assert(events_test_wait_subs(hub, 1), "back to only sid_a active")
+
+    // Post-linger (+3600001ms after ws-iso-2 unsubscribed): ws-iso-2 evicted while ws-iso-1 stays online!
+    let _ = now_cell.replace_with(fn(_) { (1700003000000L + 3599000L + 3600001L, ()) })
+    let _ = hub.tick_once(w, ctx)
+    let sid_b_post = match tr.loopback_open_request(cli2, "GET", "/events?since=" + cursor_ws2, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_b_post: " + e)
+    }
+    let (_, hdrs_post, rest_post, _) = match tr.loopback_read_header(sid_b_post, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_post: " + e)
+    }
+    events_test_assert_base_headers(hdrs_post, false)
+    let (fpost, _) = events_test_read_sse_until(tr, sid_b_post, rest_post.to_string(), 3)
+    assert(fpost[1].event == Some("missed"), "P1-7(a): offline domain B must be evicted after 1h while A stays online")
+    assert(tr.loopback_stop_stream(sid_b_post, timeout_ms=5000L) is Ok(_), "stop sid_b_post")
+
+    // Domain A is STILL intact and resumable at cursor_a1!
+    let sid_a_still = match tr.loopback_open_request(cli1, "GET", "/events?since=" + cursor_a1, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_a_still: " + e)
+    }
+    let (_, hdrs_a_still, _, _) = match tr.loopback_read_header(sid_a_still, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_a_still: " + e)
+    }
+    events_test_assert_base_headers(hdrs_a_still, true)
+    saved_cursor_a = cursor_a1
+    assert(tr.loopback_stop_stream(sid_a_still, timeout_ms=5000L) is Ok(_), "stop sid_a_still")
+    assert(tr.loopback_stop_stream(sid_a, timeout_ms=5000L) is Ok(_), "stop sid_a")
+    tr.loopback_close(cli1, timeout_ms=1000L)
+    tr.loopback_close(cli2, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  // 4. Single-dimension isolation #3 (real UDP): ONLY `host` differs (`salix:inst-b` vs `salix:inst-a`,
+  //    same email/ws/lang, while domain A's bucket at `saved_cursor_a` is still live in `hub`) -> `missed`!
+  scope(w, fn(s : Scope) -> Unit {
+    let p3 = match station_mesh::parse_device_mesh_facts(facts_hb) { Some(f) => f; None => panic("p3") }
+    let skey_hb = bridge_test_key(228)
+    let cfg_hb = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey_hb.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 3L, facts: Some(p3), host: Some("salix:inst-b") },
+      ],
+    }
+    let tr_hb = match station_mesh::StationMeshTransport::start(w, s, cfg_hb) {
+      Ok(t) => t
+      Err(e) => panic("start tr_hb: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr_hb, ctx, Some(hub))
+    })
+    let cli_hb = match tr_hb.loopback_connect(cli_hb_seed, cred_hb, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect cli_hb: " + e)
+    }
+    let sid_hb = match tr_hb.loopback_open_request(cli_hb, "GET", "/events?since=" + saved_cursor_a, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_hb: " + e)
+    }
+    let (st_hb, hdrs_hb, rest_hb, _) = match tr_hb.loopback_read_header(sid_hb, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_hb: " + e)
+    }
+    assert(st_hb == 200, "sid_hb 200")
+    events_test_assert_base_headers(hdrs_hb, false)
+    let (fhb, _) = events_test_read_sse_until(tr_hb, sid_hb, rest_hb.to_string(), 3)
+    assert(fhb[1].event == Some("missed"), "diff host alone (real UDP) -> missed")
+    assert(tr_hb.loopback_stop_stream(sid_hb, timeout_ms=5000L) is Ok(_), "stop sid_hb")
+    tr_hb.loopback_close(cli_hb, timeout_ms=1000L)
+    tr_hb.stop()
+  })
+
+  // 7. Lazy 1h linger eviction: advance injected monotonic clock > 1h and invoke lazy sweep
+  //    (zero background reaper thread) -> clears ALL internal maps to 0!
+  let _ = now_cell.replace_with(fn(v) { (v + 3600005L, ()) })
+  hub.sweep_expired_domains()
+  let (rt_end, bk_end, lk_end, gn_end, un_end) = hub.debug_internal_counts()
+  assert(
+    rt_end == 0 && bk_end == 0 && lk_end == 0 && gn_end == 0 && un_end == 0,
+    "lazy 1h linger sweep must clear all internal state to 0, got (" +
+    rt_end.to_string() + "," + bk_end.to_string() + "," + lk_end.to_string() + "," + gn_end.to_string() + "," + un_end.to_string() + ")",
+  )
+
+  // Also verify Transport 2 sharing same `hub` cannot resume old cursor (`missed`),
+  // and test R3 P1-4: overlapping stream replacement MUST NOT clobber `domain_last_unsub_ms`.
+  let skey2 = bridge_test_key(229)
+  let bk_a = mesh_events_viewer_key(
+    station_mesh::Viewer::{
+      sub: "u_ws1",
+      email: "lin@example.com",
+      name: "Lin",
+      role: "owner",
+      workspace: "ws-iso-1",
+      device: "dev",
+    },
+    "zh",
+    "salix:inst-a",
+  )
+  scope(w, fn(s : Scope) -> Unit {
+    let p1 = match station_mesh::parse_device_mesh_facts(facts_ws1) { Some(f) => f; None => panic("p1") }
+    let cfg2 = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey2.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(p1), host: Some("salix:inst-a") }],
+    }
+    let tr2 = match station_mesh::StationMeshTransport::start(w, s, cfg2) {
+      Ok(t) => t
+      Err(e) => panic("start tr2: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr2, ctx, Some(hub))
+    })
+    let cli_new = match tr2.loopback_connect(cli_ws1_seed, cred_ws1, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect cli_new: " + e)
+    }
+    let sid_after_restart = match tr2.loopback_open_request(cli_new, "GET", "/events?since=" + saved_cursor_a, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_after_restart: " + e)
+    }
+    let (_, hdrs_nr, rest_nr, _) = match tr2.loopback_read_header(sid_after_restart, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_nr: " + e)
+    }
+    events_test_assert_base_headers(hdrs_nr, false)
+    let (fnr, _) = events_test_read_sse_until(tr2, sid_after_restart, rest_nr.to_string(), 3)
+    assert(fnr[1].event == Some("missed"), "P1-7(b): transport restart after 1h must not resume old cursor")
+
+    // R3 P1-4: Open second stream `sid_rep2` in the same domain, close `sid_after_restart` (older sub1):
+    // `domain_last_unsub_ms[bk_a]` MUST remain None and advancing clock > 1h + sweep MUST NOT evict!
+    let sid_rep2 = match tr2.loopback_open_request(cli_new, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_rep2: " + e)
+    }
+    let (_, _, rest_rep2, _) = match tr2.loopback_read_header(sid_rep2, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_rep2: " + e)
+    }
+    let _ = events_test_read_sse_until(tr2, sid_rep2, rest_rep2.to_string(), 2)
+    assert(events_test_wait_subs(hub, 2), "expected 2 overlapping subscribers in domain A")
+    assert(tr2.loopback_stop_stream(sid_after_restart, timeout_ms=5000L) is Ok(_), "stop older sid_after_restart")
+    assert(events_test_wait_subs(hub, 1), "expected 1 remaining subscriber after closing sub1")
+    assert(hub.debug_domain_unsub_ms(bk_a) is None, "R3 P1-4: closing older sub1 while sub2 is active must NOT set domain_last_unsub_ms")
+    let _ = now_cell.replace_with(fn(v) { (v + 3600005L, ()) })
+    hub.sweep_expired_domains()
+    let (rt_keep, _, _, _, _) = hub.debug_internal_counts()
+    assert(rt_keep == 1, "R3 P1-4: domain with active sub2 must survive >1h clock advance + sweep")
+
+    // Close sub2 -> domain_last_unsub_ms is now recorded; opening sub3 clears it back to None.
+    assert(tr2.loopback_stop_stream(sid_rep2, timeout_ms=5000L) is Ok(_), "stop sid_rep2")
+    assert(events_test_wait_subs(hub, 0), "expected 0 subscribers after closing sub2")
+    assert(hub.debug_domain_unsub_ms(bk_a) is Some(_), "R3 P1-4: closing last sub2 must record domain_last_unsub_ms")
+
+    // R2 P1-1: Reverse-order close (open subA, open subB, close newer subB first -> None,
+    //          then close older subA -> Some(t1)), then late duplicate unregister must NOT overwrite t1,
+    //          then +1h sweep clears all internal maps to 0 and old cursor gets `missed`!
+    let sid_rev_a = match tr2.loopback_open_request(cli_new, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_rev_a: " + e)
+    }
+    let (_, _, rest_rev_a, _) = match tr2.loopback_read_header(sid_rev_a, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_rev_a: " + e)
+    }
+    let (f_rev_a, _) = events_test_read_sse_until(tr2, sid_rev_a, rest_rev_a.to_string(), 2)
+    let rev_cursor = f_rev_a[1].id.unwrap_or("")
+    assert(hub.debug_domain_unsub_ms(bk_a) is None, "R2 P1-1: opening subA must clear domain_last_unsub_ms")
+
+    let sid_rev_b = match tr2.loopback_open_request(cli_new, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_rev_b: " + e)
+    }
+    let (_, _, rest_rev_b, _) = match tr2.loopback_read_header(sid_rev_b, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_rev_b: " + e)
+    }
+    let _ = events_test_read_sse_until(tr2, sid_rev_b, rest_rev_b.to_string(), 2)
+    assert(events_test_wait_subs(hub, 2), "R2 P1-1: expected 2 overlapping subscribers (subA, subB)")
+
+    // Close NEWER subB first -> subA still active -> domain_last_unsub_ms MUST stay None!
+    assert(tr2.loopback_stop_stream(sid_rev_b, timeout_ms=5000L) is Ok(_), "stop newer sid_rev_b")
+    assert(events_test_wait_subs(hub, 1), "R2 P1-1: expected 1 subscriber (subA) after closing subB")
+    assert(hub.debug_domain_unsub_ms(bk_a) is None, "R2 P1-1: closing newer subB while subA active must keep domain_last_unsub_ms == None")
+
+    // Close OLDER subA second -> domain now has 0 active subs -> MUST record domain_last_unsub_ms = Some(t1)!
+    assert(tr2.loopback_stop_stream(sid_rev_a, timeout_ms=5000L) is Ok(_), "stop older sid_rev_a")
+    assert(events_test_wait_subs(hub, 0), "R2 P1-1: expected 0 subscribers after closing subA")
+    let t1_unsub = match hub.debug_domain_unsub_ms(bk_a) {
+      Some(t) => t
+      None => panic("R2 P1-1: closing older subA after newer subB MUST record domain_last_unsub_ms")
+    }
+
+    // Advance virtual clock +500ms and replay duplicate unregister -> timestamp MUST remain t1_unsub!
+    let _ = now_cell.replace_with(fn(v) { (v + 500L, ()) })
+    hub.unregister_subscriber(w, 1L)
+    hub.unregister_subscriber(w, 999999L)
+    assert(
+      hub.debug_domain_unsub_ms(bk_a) == Some(t1_unsub),
+      "R2 P1-1: duplicate/late unregister must NOT overwrite domain_last_unsub_ms",
+    )
+
+    // Advance +3600001ms past t1_unsub -> sweep clears ALL internal counts to (0,0,0,0,0)!
+    let _ = now_cell.replace_with(fn(_) { (t1_unsub + 3600001L, ()) })
+    hub.sweep_expired_domains()
+    let (rt_rev, bk_rev, lk_rev, gn_rev, un_rev) = hub.debug_internal_counts()
+    assert(
+      rt_rev == 0 && bk_rev == 0 && lk_rev == 0 && gn_rev == 0 && un_rev == 0,
+      "R2 P1-1: +1h sweep after reverse-order close must clear all internal state to 0, got (" +
+      rt_rev.to_string() + "," + bk_rev.to_string() + "," + lk_rev.to_string() + "," + gn_rev.to_string() + "," + un_rev.to_string() + ")",
+    )
+
+    // Reconnect with old `rev_cursor` -> non-resumed `missed`!
+    let sid_rev_after = match tr2.loopback_open_request(cli_new, "GET", "/events?since=" + rev_cursor, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_rev_after: " + e)
+    }
+    let (_, hdrs_ra, rest_ra, _) = match tr2.loopback_read_header(sid_rev_after, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_ra: " + e)
+    }
+    events_test_assert_base_headers(hdrs_ra, false)
+    let (f_ra, _) = events_test_read_sse_until(tr2, sid_rev_after, rest_ra.to_string(), 3)
+    assert(f_ra[1].event == Some("missed"), "R2 P1-1: reconnect after reverse-close +1h sweep must get missed")
+    assert(tr2.loopback_stop_stream(sid_rev_after, timeout_ms=5000L) is Ok(_), "stop sid_rev_after")
+    tr2.loopback_close(cli_new, timeout_ms=1000L)
+    tr2.stop()
+  })
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup g4")
+}
+
+test "station_mesh_events 5: slow client exact MESH_STREAM_CANCELLED reset while gate held, healthy per-frame check, concurrent /overview 200, 25s ping, direct tr.stop()" (w : World) {
+  let tmp = fs::join(fs::temp_dir(w), "cue-mesh-events-g5")
+  let _ = fs::remove_all(w, tmp)
+  assert(fs::create_dir_all(w, tmp) is Ok(_), "mkdir tmp")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  let now_cell : Mutex[Int64] = Mutex::new(1700004000000L)
+  // Single background coordinator only (no manual tick_once race).
+  let hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+    ping_ms: 25000L,
+    linger_ms: 3600000L,
+    sub_queue_cap: 2,
+  })
+  let skey = bridge_test_key(231)
+  let (cli_seed, cred, facts) = events_test_make_auth(232, "ws-ev-g5", "lin@example.com", "owner", "k-ev-g5")
+  let expected_reset = "stream reset by peer: error " + station_mesh::MESH_STREAM_CANCELLED.to_string()
+
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts) {
+      Some(f) => f
+      None => panic("parse facts")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(hub))
+    })
+
+    let cli = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect: " + e)
+    }
+
+    // 1. Open slow subscriber with pause_gate HELD (never released before reset assertion!).
+    let pause_gate : Channel[Unit] = Channel::new(1)
+    hub.set_next_subscriber_pause_gate(Some(pause_gate))
+    let sid_slow = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open slow: " + e)
+    }
+    let (st_slow, _, rest_slow, _) = match tr.loopback_read_header(sid_slow, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr slow: " + e)
+    }
+    assert(st_slow == 200, "slow 200")
+    let (slow_init, _) = events_test_read_sse_until(tr, sid_slow, rest_slow.to_string(), 2)
+    let run_prefix = slow_init[1].id.unwrap_or("").slice(0, 8)
+
+    // 2. Open healthy subscriber on same domain.
+    let sid_fast = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open fast: " + e)
+    }
+    let (st_fast, _, rest_fast, _) = match tr.loopback_read_header(sid_fast, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr fast: " + e)
+    }
+    assert(st_fast == 200, "fast 200")
+    let (_, rem_fast0) = events_test_read_sse_until(tr, sid_fast, rest_fast.to_string(), 2)
+    assert(events_test_wait_subs(hub, 2), "both subscribers active")
+
+    // 3. Push 3 live events (exceeding sub_queue_cap = 2) while `pause_gate` is STILL HELD!
+    let mut rem_fast = rem_fast0
+    for i in 1..<4 {
+      let st_i = events_test_open_store(w, tmp, 1700004000000L + i.to_int64() * 1000L)
+      let _ = events_test_seed_chat(
+        w,
+        st_i,
+        "sf-" + i.to_string(),
+        "salix:inst-a",
+        "Fast " + i.to_string(),
+        "m" + i.to_string(),
+        1700004000000L + i.to_int64() * 1000L,
+      )
+      st_i.close(w)
+      hub.notify_changed()
+      // Verify healthy client receives exact frame `id` and JSON payload for every single event!
+      let (ev_f, next_rem) = events_test_read_sse_until(tr, sid_fast, rem_fast, 1)
+      rem_fast = next_rem
+      assert(ev_f[0].event == Some("chat"), "healthy stream must receive chat #" + i.to_string())
+      assert(ev_f[0].id == Some(run_prefix + "." + i.to_string()), "exact seq #" + i.to_string())
+      let parsed_row = match base_codec::json_parse(ev_f[0].data.unwrap_or("")) {
+        Ok(j) => j
+        Err(e) => panic("healthy payload invalid JSON: " + e)
+      }
+      assert(
+        events_test_json_str_field(parsed_row, "id") == Some("sf-" + i.to_string()),
+        "healthy payload id must match sf-" + i.to_string(),
+      )
+    }
+
+    // 4. While pause_gate is STILL HELD: concurrent `GET /overview` MUST return 200 OK!
+    let sid_ov_req = match tr.loopback_open_request(cli, "GET", "/overview", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open concurrent GET /overview failed: " + e)
+    }
+    let (ov_st, _, _, _) = match tr.loopback_read_header(sid_ov_req, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read concurrent GET /overview header failed: " + e)
+    }
+    assert(ov_st == 200, "concurrent GET /overview must return 200, got " + ov_st.to_string())
+
+    // 5. Slow subscriber MUST observe exact `MESH_STREAM_CANCELLED` peer reset while gate is STILL HELD!
+    match tr.loopback_read_all(sid_slow, Bytes::new(0), false, timeout_ms=5000L) {
+      Ok(_) => panic("slow subscriber must NOT finish with clean EOF")
+      Err(e) => assert(e == expected_reset, "slow subscriber must get exact peer reset, got: " + e)
+    }
+    assert(events_test_wait_subs(hub, 1), "slow subscriber evicted, healthy remains")
+
+    // 6. Virtual clock regression (-10s) then +35s -> 25s `: ping\n\n` delivered without stalling!
+    let _ = now_cell.replace_with(fn(v) { (v - 10000L, ()) })
+    hub.wake()
+    let _ = now_cell.replace_with(fn(_) { (1700004000000L + 25000L, ()) })
+    hub.wake()
+    let (ping_f, _) = events_test_read_sse_until(tr, sid_fast, rem_fast, 1)
+    assert(ping_f[0].raw == ": ping", "expected : ping after 25s virtual clock advance, got: " + ping_f[0].raw)
+
+    // 7. Direct `tr.stop()` with live stream STILL OPEN -> writer pump & coordinator exit cleanly!
+    tr.stop()
+    tr.loopback_close(cli, timeout_ms=1000L)
+  })
+
+  assert(hub.active_subscriber_count() == 0, "all subscribers cleaned up on direct tr.stop()")
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup g5")
+}
+
+test "station_mesh_events 6: real-coordinator data_version, post-read barrier, >1 MiB UTF-8 chunked, online oversize reset, valid-only 5001 SQL bound" (w : World) {
+  let tmp = fs::join(fs::temp_dir(w), "cue-mesh-events-g6")
+  let _ = fs::remove_all(w, tmp)
+  assert(fs::create_dir_all(w, tmp) is Ok(_), "mkdir tmp")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  let st0 = events_test_open_store(w, tmp, 1700005000000L)
+  let _ = events_test_seed_chat(w, st0, "s1", "salix:inst-a", "Initial", "hello", 1700005000000L)
+  st0.close(w)
+
+  let skey = bridge_test_key(241)
+  let (cli_seed, cred, facts) = events_test_make_auth(242, "ws-ev-g6", "lin@example.com", "owner", "k-ev-g6")
+
+  // 1. P2-5: External DB write detected by REAL running coordinator (`db_file_stamp` + `PRAGMA data_version`),
+  //    NOT by manually calling `notify_changed`!
+  let hub_coord = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    deterministic_runs: true,
+    poll_ms: 40L,
+  })
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts) {
+      Some(f) => f
+      None => panic("parse facts")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start tr: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(hub_coord))
+    })
+    let cli = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect: " + e)
+    }
+    let sid1 = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid1: " + e)
+    }
+    let (_, _, rest1, _) = match tr.loopback_read_header(sid1, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr1: " + e)
+    }
+    let (_, rem1) = events_test_read_sse_until(tr, sid1, rest1.to_string(), 2)
+
+    // External DB write WITHOUT calling `notify_changed` -> real coordinator detects it via file_stamp + data_version!
+    let st_ext = events_test_open_store(w, tmp, 1700005012000L)
+    let _ = events_test_seed_chat(w, st_ext, "s-ext", "salix:inst-a", "External", "ext", 1700005012000L)
+    st_ext.close(w)
+    let (ev_ext, _) = events_test_read_sse_until(tr, sid1, rem1, 1)
+    assert(ev_ext[0].event == Some("chat"), "P2-5: real coordinator must deliver external DB write")
+    assert(ev_ext[0].data.unwrap_or("").index_of("s-ext") >= 0, "external chat id s-ext present")
+
+    assert(tr.loopback_stop_stream(sid1, timeout_ms=5000L) is Ok(_), "stop sid1")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  // 2. P2-5: Post-read dual-barrier concurrency test + >1 MiB multi-byte UTF-8 Chinese chunked SSE test.
+  let now_cell : Mutex[Int64] = Mutex::new(1700005020000L)
+  let hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+  })
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts) {
+      Some(f) => f
+      None => panic("parse facts")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start tr: " + e.message)
+    }
+    let req_ch = tr.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          Some(req) =>
+          match dispatch_station_mesh_http_with_events(w, ctx, req, Some(hub)) {
+            MeshHttpDispatch::Immediate(reply) => {
+              let _ = tr.complete_request(req.stream_id, reply)
+            }
+            MeshHttpDispatch::StreamEvents(ev_req, host, ev_hub) => {
+              match ev_hub.open_stream(w, tr, ctx, ev_req, host) {
+                Ok(opened) => {
+                  let cancel_ch : Channel[Bool] = Channel::new(2)
+                  let reply = station_mesh::TransportReply::Streaming(200, opened.headers, Some(cancel_ch))
+                  if tr.complete_request(ev_req.stream_id, reply) {
+                    let sub = opened.sub
+                    let init_f = opened.initial_frames
+                    spawn(s, fn() -> Unit {
+                      pump_mesh_event_stream(w, tr, ev_hub, sub, init_f, cancel_ch)
+                    })
+                  } else {
+                    ev_hub.unregister_subscriber(w, opened.sub.id)
+                  }
+                }
+                Err(msg) => {
+                  let _ = tr.complete_request(ev_req.stream_id, mesh_http_error_reply(503, msg))
+                }
+              }
+            }
+            _ => ()
+          }
+          None => break
+        }
+      }
+      hub.close_all_subscribers(w)
+    })
+
+    let cli = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect: " + e)
+    }
+    let sid1 = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid1: " + e)
+    }
+    let (_, _, rest1, _) = match tr.loopback_read_header(sid1, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr1: " + e)
+    }
+    let (_, rem1) = events_test_read_sse_until(tr, sid1, rest1.to_string(), 2)
+
+    // P2-5: Place barrier AFTER reading stale snapshot [s1, s-ext] and BEFORE committing!
+    let entered : Channel[Unit] = Channel::new(1)
+    let release : Channel[Unit] = Channel::new(1)
+    hub.set_after_poll_read_gate(Some((entered, release)))
+    hub.notify_changed()
+    let poll_done : Channel[Unit] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let _ = hub.tick_once(w, ctx)
+      let _ = poll_done.try_send(())
+    })
+    assert(entered.recv_timeout(5000L) == Ok(Some(())), "poll must pause AFTER reading stale snapshot")
+
+    // Archive s1 and create s2 while poll is paused AFTER reading the stale snapshot!
+    let st_arch = events_test_open_store(w, tmp, 1700005021000L)
+    assert(st_arch.set_archived(w, "s1", true, "manual") is Ok(_), "archive s1 at post-read barrier")
+    let _ = events_test_seed_chat(w, st_arch, "s2", "salix:inst-a", "New S2", "hi s2", 1700005021000L)
+    st_arch.close(w)
+
+    // Spawn same-domain `open_stream`: MUST block on per-domain lock until paused poll finishes!
+    let open_done : Channel[Int64] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let sid_new = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+        Ok(id) => id
+        Err(e) => panic("open sid_new at barrier: " + e)
+      }
+      let (_, _, _, _) = match tr.loopback_read_header(sid_new, timeout_ms=5000L) {
+        Ok(v) => v
+        Err(e) => panic("hdr_new: " + e)
+      }
+      let _ = open_done.try_send(sid_new)
+    })
+    // Prove `open_stream` is serialized behind `dom_lock` (does NOT overtake the paused poll).
+    assert(open_done.recv_timeout(60L) == Err(()), "P2-5: same-domain open_stream must serialize behind dom_lock")
+
+    // Release paused poll -> commits stale snapshot FIRST, then open_stream reads fresh [s-ext, s2]!
+    let _ = release.try_send(())
+    assert(poll_done.recv_timeout(5000L) == Ok(Some(())), "poll must finish after barrier release")
+    let sid_new = match open_done.recv_timeout(5000L) {
+      Ok(Some(id)) => id
+      _ => panic("open_stream must complete after dom_lock release")
+    }
+    let viewer_key = mesh_events_viewer_key(
+      station_mesh::Viewer::{
+        sub: "u_owner",
+        email: "lin@example.com",
+        name: "Lin",
+        role: "owner",
+        workspace: "ws-ev-g6",
+        device: "",
+      },
+      "zh",
+      "salix:inst-a",
+    )
+    let (has_bucket, has_s1, has_s2) = hub.mu.with_lock(fn(st) -> (Bool, Bool, Bool) {
+      match st.rows_told.get(viewer_key) {
+        Some(m) => (true, m.get("s1") is Some(_), m.get("s2") is Some(_))
+        None => (false, false, false)
+      }
+    })
+    assert(has_bucket && !has_s1 && has_s2, "P2-5: bucket must exist with s2 present and s1 NEVER resurrected")
+    assert(tr.loopback_stop_stream(sid_new, timeout_ms=5000L) is Ok(_), "stop sid_new")
+    // Drain chat(s2) and chat-removed(s1) on sid1 (2 frames, zero resurrection of s1).
+    let (ev_pair, rem2) = events_test_read_sse_until(tr, sid1, rem1, 2)
+    let mut saw_s2 = false
+    let mut saw_rm_s1 = false
+    for ev in ev_pair {
+      if ev.event == Some("chat") && ev.data.unwrap_or("").index_of("\"s2\"") >= 0 {
+        saw_s2 = true
+      }
+      if ev.event == Some("chat-removed") && ev.data == Some("{\"id\":\"s1\"}") {
+        saw_rm_s1 = true
+      }
+    }
+    assert(saw_s2 && saw_rm_s1, "sid1 received both s2 chat and s1 chat-removed cleanly")
+
+    // 3. P2-5: >1 MiB (~1.25 MiB) schema-valid `/chats` row with multi-byte UTF-8 Chinese characters
+    //    straddling multiple 128 KiB chunk boundaries, verified byte-safely and via `validate_mesh_chat_rows`!
+    let utf8_unit = "中文边界测试" // 18 bytes (6 UTF-8 3-byte chars)
+    let detail_chunk = events_test_repeat_str(utf8_unit, 4500) // 81,000 bytes (<= 100,000 cap)
+    let big_agents : Array[base_codec::Json] = []
+    for ai in 0..<16 {
+      big_agents.push(base_codec::json_obj([
+        ("key", base_codec::json_str("s-utf8-" + ai.to_string())),
+        ("runtime", base_codec::json_str("claude")),
+        ("model", base_codec::json_str("claude-sonnet")),
+        ("effort", base_codec::json_null()),
+        ("process", base_codec::json_str("cold")),
+        ("pending", base_codec::json_int64(0L)),
+        (
+          "lastTurn",
+          base_codec::json_obj([
+            ("kind", base_codec::json_str("message")),
+            ("outcome", base_codec::json_str("completed")),
+            ("declared", base_codec::json_null()),
+            ("detail", base_codec::json_str("头部" + ai.to_string() + ":" + detail_chunk + ":尾部" + ai.to_string())),
+            ("startedAt", base_codec::json_int64(1700005022000L)),
+            ("endedAt", base_codec::json_int64(1700005022500L)),
+          ]),
+        ),
+      ]))
+    }
+    let big_row_json = base_codec::json_obj([
+      ("id", base_codec::json_str("s-utf8-0")),
+      ("session", base_codec::json_str("s-utf8-0")),
+      ("thread", base_codec::json_int64(999L)),
+      ("title", base_codec::json_str("跨分片UTF8大帧测试")),
+      ("agents", base_codec::json_arr(big_agents)),
+      (
+        "last",
+        base_codec::json_obj([
+          ("seq", base_codec::json_int64(1L)),
+          ("authorKind", base_codec::json_str("person")),
+          ("author", base_codec::json_str("lin@example.com")),
+          ("authorName", base_codec::json_str("Lin")),
+          ("text", base_codec::json_str("多字节边界校验")),
+          ("createdAt", base_codec::json_int64(1700005022500L)),
+        ]),
+      ),
+      ("unread", base_codec::json_bool(false)),
+      ("mine", base_codec::json_bool(true)),
+      ("lastActiveAt", base_codec::json_int64(1700005022500L)),
+      ("connect", base_codec::json_null()),
+      ("origin", base_codec::json_null()),
+      ("creator", base_codec::json_null()),
+      ("people", base_codec::json_arr([])),
+      ("archiveReminderDismissed", base_codec::json_bool(false)),
+    ])
+    let big_encoded = base_codec::json_stringify(big_row_json)
+    assert(big_encoded.length() > 1200000, "big UTF-8 chat row must exceed 1.2 MiB")
+    let big_row = EncodedChatRow::{ id: "s-utf8-0", encoded: big_encoded }
+    let to_reset_big : Array[(station_mesh::StationMeshTransport, Int64)] = []
+    hub.mu.with_lock(fn(st) {
+      let now_b = monotonic_now_locked(hub.cfg, st)
+      let _ = tell_rows_locked(hub.cfg, w, st, viewer_key, [big_row], now_b, false, None, None, to_reset_big)
+    })
+    reset_overflowed_streams(to_reset_big)
+
+    let rem2_bytes : Array[Byte] = []
+    let rb = rem2.to_bytes()
+    for i in 0..<rb.length() {
+      rem2_bytes.push(rb[i])
+    }
+    let (ev_big, _) = events_test_read_sse_bytes_until(tr, sid1, rem2_bytes, 1)
+    assert(ev_big[0].event == Some("chat"), "P2-5: >1 MiB UTF-8 frame delivered as single SSE event")
+    let big_data = ev_big[0].data.unwrap_or("")
+    assert(big_data == big_encoded, "P2-5: >1 MiB multi-byte UTF-8 payload must match byte-for-byte across 128 KiB chunks")
+    let parsed_big = match base_codec::json_parse(big_data) {
+      Ok(j) => j
+      Err(e) => panic("P2-5: reassembled >1 MiB UTF-8 JSON parse failed: " + e)
+    }
+    assert(validate_mesh_chat_rows([parsed_big]) is Ok(_), "P2-5: reassembled >1 MiB row must pass desktop chat-row validator")
+    assert(events_test_json_str_field(parsed_big, "title") == Some("跨分片UTF8大帧测试"), "title field intact")
+    assert(events_test_json_str_field(parsed_big, "id") == Some("s-utf8-0"), "id field intact")
+
+    assert(tr.loopback_stop_stream(sid1, timeout_ms=5000L) is Ok(_), "stop sid1")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  // 4. P1-1: Online oversize frame (> max_frame_bytes) MUST reset all existing live streams in that domain
+  //    (NOT send an online `missed` frame that leaves same-round archived row Y stuck on desktop!).
+  let hub_small_max = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+    max_frame_bytes: 2048,
+  })
+  let tmp_ov = fs::join(fs::temp_dir(w), "cue-mesh-events-g6-ov")
+  let _ = fs::remove_all(w, tmp_ov)
+  assert(fs::create_dir_all(w, tmp_ov) is Ok(_), "mkdir tmp_ov")
+  let ctx_ov = StationMeshHttpContext::{ data_dir: tmp_ov, config_lock: Mutex::new(()) }
+  let st_ov0 = events_test_open_store(w, tmp_ov, 1700005019000L)
+  let _ = events_test_seed_chat(w, st_ov0, "s-keep-Y", "salix:inst-a", "Row Y", "y", 1700005019000L)
+  st_ov0.close(w)
+  let skey_ov = bridge_test_key(245)
+  let (cli_ov_seed, cred_ov, facts_ov) = events_test_make_auth(246, "ws-ev-ov", "lin@example.com", "owner", "k-ov")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let p_ov = match station_mesh::parse_device_mesh_facts(facts_ov) { Some(f) => f; None => panic("p_ov") }
+    let cfg_ov = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey_ov.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(p_ov), host: Some("salix:inst-a") }],
+    }
+    let tr_ov = match station_mesh::StationMeshTransport::start(w, s, cfg_ov) {
+      Ok(t) => t
+      Err(e) => panic("start tr_ov: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr_ov, ctx_ov, Some(hub_small_max))
+    })
+    let cli_ov = match tr_ov.loopback_connect(cli_ov_seed, cred_ov, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect ov: " + e)
+    }
+    let sid_ov = match tr_ov.loopback_open_request(cli_ov, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_ov: " + e)
+    }
+    let (_, _, rest_ov, _) = match tr_ov.loopback_read_header(sid_ov, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_ov: " + e)
+    }
+    let (init_ov, _) = events_test_read_sse_until(tr_ov, sid_ov, rest_ov.to_string(), 2)
+    let old_cur = init_ov[1].id.unwrap_or("")
+
+    // Same round: add oversize row `s-ov` (> 2048 B) AND archive `s-keep-Y`!
+    let st_ov = events_test_open_store(w, tmp_ov, 1700005020000L)
+    let _ = events_test_seed_chat(w, st_ov, "s-ov", "salix:inst-a", events_test_repeat_str("Z", 3000), "m", 1700005020000L)
+    assert(st_ov.set_archived(w, "s-keep-Y", true, "manual") is Ok(_), "archive s-keep-Y in same round")
+    st_ov.close(w)
+    hub_small_max.notify_changed()
+
+    // Live stream MUST be reset with exact `MESH_STREAM_CANCELLED` (NEVER clean FIN or online `missed`)!
+    let expected_ov_reset = "stream reset by peer: error " + station_mesh::MESH_STREAM_CANCELLED.to_string()
+    let mut got_reset = false
+    for _ in 0..<64 {
+      match tr_ov.loopback_read_chunk(sid_ov, timeout_ms=3000L) {
+        Err(e) if e.index_of(expected_ov_reset) >= 0 => {
+          got_reset = true
+          break
+        }
+        Ok(ch) => {
+          assert(ch.bytes.to_string().index_of("event: missed") < 0, "P1-1: live stream must NOT get online missed frame")
+          assert(!ch.ended, "P2-3: oversize stream must reset with MESH_STREAM_CANCELLED, not clean FIN")
+        }
+        Err(e) => panic("P2-3: expected " + expected_ov_reset + " on oversize reset, got: " + e)
+      }
+    }
+    assert(got_reset, "P1-1: online oversize frame must reset live stream with MESH_STREAM_CANCELLED")
+    assert(events_test_wait_subs(hub_small_max, 0), "P2-3: reset subscriber must unregister before reconnect")
+    let (_, kept_ov, _, _) = hub_small_max.debug_stats()
+    assert(kept_ov == 0, "P1-1: oversize frame must NOT be stored in EventLog")
+
+    // Now archive oversize `s-ov`, add small row `s-Z`, and reconnect with old cursor -> non-resumed `missed`
+    // and `/chats` snapshot excludes `s-keep-Y` and includes `s-Z`!
+    let st_ov2 = events_test_open_store(w, tmp_ov, 1700005021000L)
+    assert(st_ov2.set_archived(w, "s-ov", true, "manual") is Ok(_), "archive s-ov")
+    let _ = events_test_seed_chat(w, st_ov2, "s-Z", "salix:inst-a", "Small Z", "z", 1700005021000L)
+    st_ov2.close(w)
+
+    let sid_ov2 = match tr_ov.loopback_open_request(cli_ov, "GET", "/events?since=" + old_cur, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_ov2: " + e)
+    }
+    let (_, hdrs_ov2, rest_ov2, _) = match tr_ov.loopback_read_header(sid_ov2, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_ov2: " + e)
+    }
+    events_test_assert_base_headers(hdrs_ov2, false)
+    let (fov2, _) = events_test_read_sse_until(tr_ov, sid_ov2, rest_ov2.to_string(), 3)
+    assert(fov2[1].event == Some("missed"), "reconnect after oversize reset gets non-resumed missed")
+
+    let v_ov = station_mesh::Viewer::{
+      sub: "u_owner",
+      email: "lin@example.com",
+      name: "Lin",
+      role: "owner",
+      workspace: "ws-ev-ov",
+      device: "d",
+    }
+    let snap_ov = match read_mesh_chats_snapshot(w, ctx_ov, v_ov, "salix:inst-a", true, false) {
+      Ok(r) => r
+      Err(e) => panic("read_mesh_chats_snapshot after reconnect: " + e)
+    }
+    assert(snap_ov.length() == 1, "exactly 1 active row s-Z")
+    let snap_ov_str = base_codec::json_stringify(snap_ov[0])
+    assert(snap_ov_str.index_of("s-Z") >= 0 && snap_ov_str.index_of("s-keep-Y") < 0, "P1-1: final rows exclude Y and include Z")
+
+    assert(tr_ov.loopback_stop_stream(sid_ov2, timeout_ms=5000L) is Ok(_), "stop sid_ov2")
+    tr_ov.loopback_close(cli_ov, timeout_ms=1000L)
+    tr_ov.stop()
+  })
+
+  // 5. P1-4: SQL `LIMIT 5001` counts ONLY truly valid visible rows (not zero-member candidate threads)!
+  let tmp_5k = fs::join(fs::temp_dir(w), "cue-mesh-events-g6-5k")
+  let _ = fs::remove_all(w, tmp_5k)
+  assert(fs::create_dir_all(w, tmp_5k) is Ok(_), "mkdir tmp_5k")
+  let st_5k = events_test_open_store(w, tmp_5k, 1700005030000L)
+  st_5k.close(w)
+  let db5k = match sql_db::Db::attach(fs::join(tmp_5k, "station.db"), wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach 5k: " + e.message)
+  }
+  assert(db5k.exec("BEGIN") is Ok(_), "begin 5k")
+  assert(
+    db5k.exec(
+      "INSERT INTO sessions(key, connect, scope, title, created_by, runtime, profile, profile_pinned, workspace, token, running, created_at, last_active_at, host) " +
+      "VALUES ('s-home', 'c1', 'thread', 't', 'lin@example.com', 'claude', 'default', 0, '/tmp', 'tok', 0, 1, 1, 'salix:inst-5k')",
+    ) is Ok(_),
+    "insert s-home",
+  )
+  // (a) 5005 zero-member candidate threads -> MUST NOT fail! Returns 0 valid rows!
+  assert(
+    db5k.exec(
+      "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 5005) " +
+      "INSERT INTO threads(surface, channel, thread_ts, title, created_by, created_at, home) " +
+      "SELECT 'ember', 'ember', 'ts-zero-' || x, 'T' || x, 'lin@example.com', 1, 's-home' FROM cnt",
+    ) is Ok(_),
+    "insert 5005 zero-member threads",
+  )
+  assert(db5k.exec("COMMIT") is Ok(_), "commit 5k zero")
+  let _ = db5k.close()
+
+  let ctx_5k = StationMeshHttpContext::{ data_dir: tmp_5k, config_lock: Mutex::new(()) }
+  let v5k = station_mesh::Viewer::{
+    sub: "u_owner",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "owner",
+    workspace: "ws-5k",
+    device: "dev",
+  }
+  let zero_snap = match read_mesh_chats_snapshot(w, ctx_5k, v5k, "salix:inst-5k", true, false) {
+    Ok(r) => r
+    Err(e) => panic("P1-4(a): 5005 zero-member threads must succeed with 0 rows, got err: " + e)
+  }
+  assert(zero_snap.length() == 0, "P1-4(a): 5005 zero-member threads -> 0 visible rows")
+
+  // (b) Add 5000 valid memberships (total 5005 candidate threads, 5000 valid) -> MUST SUCCEED with 5000 rows!
+  let db5k2 = match sql_db::Db::attach(fs::join(tmp_5k, "station.db"), wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach 5k2: " + e.message)
+  }
+  assert(db5k2.exec("BEGIN") is Ok(_), "begin 5k valid")
+  assert(
+    db5k2.exec(
+      "INSERT INTO thread_sessions(thread, session, connect, joined_at) " +
+      "SELECT id, 's-home', 'ember', 1 FROM threads WHERE thread_ts LIKE 'ts-zero-%' ORDER BY id LIMIT 5000",
+    ) is Ok(_),
+    "attach 5000 valid memberships",
+  )
+  assert(db5k2.exec("COMMIT") is Ok(_), "commit 5k valid")
+  let _ = db5k2.close()
+
+  let st_5k_ro1 = match station_store::Store::open_readonly(w, fs::join(tmp_5k, "station.db"), fs::join(tmp_5k, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly 5k1: " + e.message)
+  }
+  let valid_5000 = match st_5k_ro1.list_host_ember_threads("salix:inst-5k", false) {
+    Ok(r) => r
+    Err(e) => panic("list_host_ember_threads 5000: " + e.message)
+  }
+  assert(valid_5000.length() == 5000, "P1-4(b): 5 zero-member + 5000 valid must return 5000, got " + valid_5000.length().to_string())
+  st_5k_ro1.close(w)
+
+  // (c) Add 1 more valid membership (now 5001 truly valid rows) -> MUST BE REJECTED!
+  let db5k3 = match sql_db::Db::attach(fs::join(tmp_5k, "station.db"), wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach 5k3: " + e.message)
+  }
+  assert(
+    db5k3.exec(
+      "INSERT INTO thread_sessions(thread, session, connect, joined_at) " +
+      "SELECT id, 's-home', 'ember', 1 FROM threads WHERE id NOT IN (SELECT thread FROM thread_sessions) ORDER BY id LIMIT 1",
+    ) is Ok(_),
+    "attach 5001st valid membership",
+  )
+  let _ = db5k3.close()
+  match read_mesh_chats_snapshot(w, ctx_5k, v5k, "salix:inst-5k", true, false) {
+    Err(msg) => assert(msg.index_of("too_many_chats") >= 0, "P2-3: 5001 rows error must contain too_many_chats, got: " + msg)
+    Ok(r) => panic("P1-4(c): 5001 truly valid host rows must be rejected, got " + r.length().to_string())
+  }
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup g6")
+  assert(fs::remove_all(w, tmp_ov) is Ok(_), "cleanup g6 ov")
+  assert(fs::remove_all(w, tmp_5k) is Ok(_), "cleanup g6 5k")
+}
+
+test "station_mesh_events 7: R3 P1-3 backoff & atomic DB replace, P1-2 retry & probe race, P1-6 scoped notify & poll throttle, P2-1 queue bytes, StationDataHub lifecycle E2E" (w : World) {
+  let tmp = fs::join(fs::temp_dir(w), "cue-mesh-events-g7")
+  let _ = fs::remove_all(w, tmp)
+  assert(fs::create_dir_all(w, tmp) is Ok(_), "mkdir tmp")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  let st_init = events_test_open_store(w, tmp, 1700006000000L)
+  let _ = events_test_seed_chat(w, st_init, "s-init", "salix:inst-a", "Init Chat", "init", 1700006000000L)
+  st_init.close(w)
+
+  let skey0 = bridge_test_key(251)
+  let (cli0_seed, cred0, facts0) = events_test_make_auth(252, "ws-p0", "lin@example.com", "owner", "k-p0")
+
+  // 1(a). R3 P1-3 + R3 P2-2: Consecutive first-reconcile failures (2x) MUST exponentially back off
+  //       (100ms then 200ms), never tight-loop, then recover and advance `last_dv`/`last_stamp`.
+  let bo_now : Mutex[Int64] = Mutex::new(20000L)
+  let hub_bo = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(bo_now),
+    deterministic_runs: true,
+    poll_ms: 5000L,
+  })
+  let bo_done : Channel[Bool] = Channel::new(8)
+  hub_bo.set_probe_done_ch(Some(bo_done))
+  hub_bo.set_fail_next_snapshots(2)
+  scope(w, fn(s : Scope) -> Unit {
+    let p0 = match station_mesh::parse_device_mesh_facts(facts0) { Some(f) => f; None => panic("p0") }
+    let cfg0 = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey0.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(p0), host: Some("salix:inst-a") }],
+    }
+    let tr0 = match station_mesh::StationMeshTransport::start(w, s, cfg0) {
+      Ok(t) => t
+      Err(e) => panic("start tr0: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr0, ctx, Some(hub_bo))
+    })
+    let cli0 = match tr0.loopback_connect(cli0_seed, cred0, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect cli0: " + e)
+    }
+    let sid0 = match tr0.loopback_open_request(cli0, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid0: " + e)
+    }
+    let (_, _, rest0, _) = match tr0.loopback_read_header(sid0, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr0: " + e)
+    }
+    let _ = events_test_read_sse_until(tr0, sid0, rest0.to_string(), 2)
+    // 1st failure completes (probe_db discarded + 100ms backoff registered).
+    assert(bo_done.recv_timeout(5000L) == Ok(Some(false)), "R3 P2-2: expected 1st probe failure completion signal")
+    assert(hub_bo.probe_check_count() == 1, "R3 P1-3: expected 1 initial probe")
+    // Advance +90ms (< 100ms backoff) -> MUST NOT retry!
+    let wait_bo : Channel[Unit] = Channel::new(1)
+    let _ = bo_now.replace_with(fn(v) { (v + 90L, ()) })
+    hub_bo.wake()
+    let _ = wait_bo.recv_timeout(60L)
+    assert(
+      hub_bo.probe_check_count() == 1,
+      "R3 P2-2: +90ms < 100ms must stay in 1st backoff, got " + hub_bo.probe_check_count().to_string(),
+    )
+    // Advance +15ms (total +105ms >= 100ms) -> 2nd probe fails and registers 200ms backoff!
+    let _ = bo_now.replace_with(fn(v) { (v + 15L, ()) })
+    hub_bo.wake()
+    assert(bo_done.recv_timeout(5000L) == Ok(Some(false)), "R3 P2-2: expected 2nd probe failure completion signal")
+    assert(hub_bo.probe_check_count() == 2, "R3 P2-2: expected 2nd probe after 100ms backoff")
+    // Advance +150ms (< 200ms backoff) -> MUST NOT retry!
+    let _ = bo_now.replace_with(fn(v) { (v + 150L, ()) })
+    hub_bo.wake()
+    let _ = wait_bo.recv_timeout(60L)
+    assert(
+      hub_bo.probe_check_count() == 2,
+      "R3 P2-2: +150ms < 200ms must stay in 2nd backoff, got " + hub_bo.probe_check_count().to_string(),
+    )
+    // Advance +60ms (total +210ms >= 200ms) -> 3rd probe succeeds and advances baseline!
+    let _ = bo_now.replace_with(fn(v) { (v + 60L, ()) })
+    hub_bo.wake()
+    assert(bo_done.recv_timeout(5000L) == Ok(Some(true)), "R3 P2-2: expected 3rd probe success completion signal")
+    assert(hub_bo.probe_check_count() == 3, "R3 P2-2: expected 3rd probe after 200ms backoff")
+    // Now advance +1000ms (< 5000ms poll_ms) -> 0 extra probes because baseline advanced!
+    let _ = bo_now.replace_with(fn(v) { (v + 1000L, ()) })
+    hub_bo.wake()
+    let _ = wait_bo.recv_timeout(60L)
+    assert(
+      hub_bo.probe_check_count() == 3,
+      "R3 P1-3: after recovery, probe must respect poll_ms=5000ms, got " + hub_bo.probe_check_count().to_string(),
+    )
+    assert(tr0.loopback_stop_stream(sid0, timeout_ms=5000L) is Ok(_), "stop sid0")
+    tr0.loopback_close(cli0, timeout_ms=1000L)
+    tr0.stop()
+  })
+
+  // 1(b). R3 P1: Cross-platform online DB file replacement (`journal_mode=DELETE`, zero active sidecars)
+  //       detected cleanly by coordinator reopen (no deleting active WAL/SHM under Windows).
+  let tmp_rep = fs::join(fs::temp_dir(w), "cue-mesh-events-g7-replace")
+  let _ = fs::remove_all(w, tmp_rep)
+  assert(fs::create_dir_all(w, tmp_rep) is Ok(_), "mkdir tmp_rep")
+  let st_rep0 = events_test_open_store(w, tmp_rep, 1700006050000L)
+  let _ = events_test_seed_chat(w, st_rep0, "s-before-rep", "salix:inst-a", "Before Replace", "v1", 1700006050000L)
+  st_rep0.close(w)
+  events_test_checkpoint_to_delete_mode(w, tmp_rep)
+  let ctx_rep = StationMeshHttpContext::{ data_dir: tmp_rep, config_lock: Mutex::new(()) }
+  let hub_rep = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    deterministic_runs: true,
+    poll_ms: 20L,
+  })
+  let rep_done : Channel[Bool] = Channel::new(8)
+  let rep_closed : Channel[Unit] = Channel::new(8)
+  hub_rep.set_probe_done_ch(Some(rep_done))
+  hub_rep.set_probe_closed_ch(Some(rep_closed))
+  scope(w, fn(s : Scope) -> Unit {
+    let p0 = match station_mesh::parse_device_mesh_facts(facts0) { Some(f) => f; None => panic("p0") }
+    let cfg_rep = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey0.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(p0), host: Some("salix:inst-a") }],
+    }
+    let tr_rep = match station_mesh::StationMeshTransport::start(w, s, cfg_rep) {
+      Ok(t) => t
+      Err(e) => panic("start tr_rep: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr_rep, ctx_rep, Some(hub_rep))
+    })
+    let cli_rep = match tr_rep.loopback_connect(cli0_seed, cred0, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect cli_rep: " + e)
+    }
+    let sid_rep = match tr_rep.loopback_open_request(cli_rep, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open sid_rep: " + e)
+    }
+    let (_, _, rest_rep, _) = match tr_rep.loopback_read_header(sid_rep, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("hdr_rep: " + e)
+    }
+    let (init_rep, rem_rep) = events_test_read_sse_until(tr_rep, sid_rep, rest_rep.to_string(), 2)
+    let rep_cursor = init_rep[1].id.unwrap_or("")
+    // Wait for exact post-commit probe completion signal (probe_db now holds old DB open).
+    assert(rep_done.recv_timeout(5000L) == Ok(Some(true)), "R3 P2-2: wait for initial probe commit before replace")
+    // Build a fresh non-WAL (`DELETE` mode) SQLite DB in a sibling directory and atomically replace `station.db`.
+    let tmp_stage = fs::join(fs::temp_dir(w), "cue-mesh-events-g7-replace-stage")
+    let _ = fs::remove_all(w, tmp_stage)
+    assert(fs::create_dir_all(w, tmp_stage) is Ok(_), "mkdir tmp_stage")
+    let st_new = events_test_open_store(w, tmp_stage, 1700006060000L)
+    let _ = events_test_seed_chat(w, st_new, "s-before-rep", "salix:inst-a", "Before Replace", "v1", 1700006050000L)
+    let _ = events_test_seed_chat(w, st_new, "s-atomic-replaced", "salix:inst-a", "Atomic Replaced", "v2", 1700006060000L)
+    st_new.close(w)
+    events_test_checkpoint_to_delete_mode(w, tmp_stage)
+    let src_rep_db = fs::join(tmp_stage, "station.db")
+    let dst_rep_db = fs::join(tmp_rep, "station.db")
+    let old_rep_id = match fs::stat(w, dst_rep_db) {
+      Ok(m) => (m.dev.to_uint64(), m.ino.to_uint64())
+      Err(e) => panic("stat old station.db: " + e.message)
+    }
+    match fs::rename(w, src_rep_db, dst_rep_db) {
+      Ok(_) => {
+        // POSIX / online-replace path: same live stream receives `s-atomic-replaced` via probe reopen.
+        let (ev_rep, _) = events_test_read_sse_labeled(tr_rep, sid_rep, rem_rep, 1, "g7-atomic-replace")
+        assert(
+          ev_rep[0].event == Some("chat") && ev_rep[0].data.unwrap_or("").index_of("s-atomic-replaced") >= 0,
+          "R3 P1-3: atomic DB file replacement must reopen probe_db and deliver s-atomic-replaced",
+        )
+        assert(tr_rep.loopback_stop_stream(sid_rep, timeout_ms=5000L) is Ok(_), "stop sid_rep")
+      }
+      Err(e) if e.kind == ioerr::ErrorKind::ResourceBusy || e.kind == ioerr::ErrorKind::PermissionDenied => {
+        // Windows sharing path: SQLite opens main DB without FILE_SHARE_DELETE.
+        // 1) Old DB file identity must still be unchanged.
+        let still_old_id = match fs::stat(w, dst_rep_db) {
+          Ok(m) => (m.dev.to_uint64(), m.ino.to_uint64())
+          Err(se) => panic("stat old station.db after busy rename: " + se.message)
+        }
+        assert(still_old_id == old_rep_id, "R4 P1: old DB file identity must remain unchanged after sharing error")
+        // 2) Close sole stream and wait for `probe_closed_ch` proving `probe_db` released the handle.
+        while rep_closed.try_recv() is Ok(Some(_)) { () }
+        assert(tr_rep.loopback_stop_stream(sid_rep, timeout_ms=5000L) is Ok(_), "stop sid_rep for Windows handoff")
+        assert(
+          rep_closed.recv_timeout(5000L) is Ok(Some(_)),
+          "R4 P1: probe_db must release main DB handle on last-subscriber close",
+        )
+        // 3) Retry the exact same `fs::rename` -> must succeed and change file identity.
+        assert(fs::rename(w, src_rep_db, dst_rep_db) is Ok(_), "R4 P1: retry rename after probe_db close must succeed")
+        let new_rep_id = match fs::stat(w, dst_rep_db) {
+          Ok(m) => (m.dev.to_uint64(), m.ino.to_uint64())
+          Err(se) => panic("stat replaced station.db: " + se.message)
+        }
+        assert(new_rep_id != old_rep_id, "R4 P1: replaced DB file identity must differ from old DB")
+        // 4) Reconnect with old cursor -> must resume and deliver `s-atomic-replaced`!
+        let sid_rep2 = match tr_rep.loopback_open_request(cli_rep, "GET", "/events?since=" + rep_cursor, Bytes::new(0), timeout_ms=5000L) {
+          Ok(id) => id
+          Err(oe) => panic("reopen sid_rep2: " + oe)
+        }
+        let (st_r2, hdrs_r2, rest_r2, _) = match tr_rep.loopback_read_header(sid_rep2, timeout_ms=5000L) {
+          Ok(v) => v
+          Err(he) => panic("hdr_rep2: " + he)
+        }
+        assert(st_r2 == 200, "R4 P1: resumed stream after replace must return 200")
+        events_test_assert_base_headers(hdrs_r2, true)
+        let (ev_rep2, _) = events_test_read_sse_labeled(tr_rep, sid_rep2, rest_r2.to_string(), 2, "g7-win-replace-resume")
+        assert(
+          ev_rep2[1].event == Some("chat") && ev_rep2[1].data.unwrap_or("").index_of("s-atomic-replaced") >= 0,
+          "R4 P1: reconnected stream must deliver s-atomic-replaced from replaced DB",
+        )
+        assert(tr_rep.loopback_stop_stream(sid_rep2, timeout_ms=5000L) is Ok(_), "stop sid_rep2")
+      }
+      Err(e) => panic("atomic rename new non-WAL station.db failed with unexpected error: " + e.message)
+    }
+    tr_rep.loopback_close(cli_rep, timeout_ms=1000L)
+    tr_rep.stop()
+    assert(fs::remove_all(w, tmp_stage) is Ok(_), "cleanup tmp_stage")
+  })
+  assert(fs::remove_all(w, tmp_rep) is Ok(_), "cleanup tmp_rep")
+
+  // 2. P1-2(a) (`poll_ms = 0` failed snapshot read -> backoff retry delivers X without new write)
+  //    + P1-6 (host-scoped notify A increments A by 1 and B by 0!)
+  //    + P2-1 (live `sub.queue` byte cap resets slow subscriber).
+  let now_cell : Mutex[Int64] = Mutex::new(1700006100000L)
+  let hub_r = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+  })
+  let skey_r = bridge_test_key(255)
+  let (cli_a_seed, cred_a, facts_a) = events_test_make_auth(256, "ws-ra", "lin@example.com", "owner", "k-ra")
+  let (cli_b_seed, cred_b, facts_b) = events_test_make_auth(258, "ws-rb", "lin@example.com", "owner", "k-rb")
+  scope(w, fn(s : Scope) -> Unit {
+    let pa = match station_mesh::parse_device_mesh_facts(facts_a) { Some(f) => f; None => panic("pa") }
+    let pb = match station_mesh::parse_device_mesh_facts(facts_b) { Some(f) => f; None => panic("pb") }
+    let cfg_r = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey_r.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(pb), host: Some("salix:inst-b") },
+      ],
+    }
+    let tr_r = match station_mesh::StationMeshTransport::start(w, s, cfg_r) {
+      Ok(t) => t
+      Err(e) => panic("start tr_r: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr_r, ctx, Some(hub_r))
+    })
+    let cli_a = match tr_r.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect a: " + e)
+    }
+    let cli_b = match tr_r.loopback_connect(cli_b_seed, cred_b, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("connect b: " + e)
+    }
+    let sid_a = match tr_r.loopback_open_request(cli_a, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open a: " + e)
+    }
+    let sid_b = match tr_r.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic("open b: " + e)
+    }
+    let (_, _, rest_a, _) = match tr_r.loopback_read_header(sid_a, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, _, rest_b, _) = match tr_r.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, rem_a) = events_test_read_sse_until(tr_r, sid_a, rest_a.to_string(), 2)
+    let (_, _) = events_test_read_sse_until(tr_r, sid_b, rest_b.to_string(), 2)
+
+    // P1-6: Host-scoped notification for A MUST refresh ONLY A (snapshot_reads += 1, NOT +2)!
+    let reads_before_scoped = hub_r.snapshot_read_count()
+    hub_r.notify_changed_for_host(Some("salix:inst-a"))
+    let wait_s : Channel[Unit] = Channel::new(1)
+    for _ in 0..<100 {
+      if hub_r.snapshot_read_count() >= reads_before_scoped + 1 {
+        break
+      }
+      let _ = wait_s.recv_timeout(10L)
+    }
+    let _ = wait_s.recv_timeout(40L)
+    assert(
+      hub_r.snapshot_read_count() == reads_before_scoped + 1,
+      "P1-6: notify_changed_for_host(A) must read ONLY A (+1), not B (+2), got delta=" +
+      (hub_r.snapshot_read_count() - reads_before_scoped).to_string(),
+    )
+
+    // P1-2(a) + R3 P2-2: Under poll_ms=0, inject 2 consecutive snapshot failures, commit s-retry + notify A,
+    // verify 100ms & 200ms exponential backoff via `debug_domain_retry_count`, then deliver s-retry!
+    let bk_ra = mesh_events_viewer_key(
+      station_mesh::Viewer::{
+        sub: "u_owner",
+        email: "lin@example.com",
+        name: "Lin",
+        role: "owner",
+        workspace: "ws-ra",
+        device: "d",
+      },
+      "zh",
+      "salix:inst-a",
+    )
+    hub_r.set_fail_next_snapshots(2)
+    let st_rt = events_test_open_store(w, tmp, 1700006101000L)
+    let _ = events_test_seed_chat(w, st_rt, "s-retry", "salix:inst-a", "Retry OK", "retry", 1700006101000L)
+    st_rt.close(w)
+    hub_r.notify_changed_for_host(Some("salix:inst-a"))
+    // Wait for 1st failure to register retry_count == 1 (100ms backoff).
+    for _ in 0..<100 {
+      if hub_r.debug_domain_retry_count(bk_ra) == 1 {
+        break
+      }
+      let _ = wait_s.recv_timeout(10L)
+    }
+    assert(hub_r.debug_domain_retry_count(bk_ra) == 1, "R3 P2-2: expected domain retry_count == 1 after 1st failure")
+    // Advance +105ms (>= 100ms) -> 2nd failure registers retry_count == 2 (200ms backoff).
+    let _ = now_cell.replace_with(fn(v) { (v + 105L, ()) })
+    hub_r.wake()
+    for _ in 0..<100 {
+      if hub_r.debug_domain_retry_count(bk_ra) == 2 {
+        break
+      }
+      let _ = wait_s.recv_timeout(10L)
+    }
+    assert(hub_r.debug_domain_retry_count(bk_ra) == 2, "R3 P2-2: expected domain retry_count == 2 after 2nd failure")
+    // Advance +150ms (< 200ms) -> still in 2nd backoff!
+    let _ = now_cell.replace_with(fn(v) { (v + 150L, ()) })
+    hub_r.wake()
+    let _ = wait_s.recv_timeout(50L)
+    assert(hub_r.debug_domain_retry_count(bk_ra) == 2, "R3 P2-2: +150ms < 200ms must stay at retry_count == 2")
+    // Advance +60ms (total +210ms >= 200ms) WITHOUT any new write or notify -> s-retry MUST arrive!
+    let _ = now_cell.replace_with(fn(v) { (v + 60L, ()) })
+    hub_r.wake()
+    let (ev_retry, _) = events_test_read_sse_until(tr_r, sid_a, rem_a, 1)
+    assert(ev_retry[0].event == Some("chat") && ev_retry[0].data.unwrap_or("").index_of("s-retry") >= 0, "P1-2(a): backoff retry must deliver s-retry under poll_ms=0")
+    assert(hub_r.debug_domain_retry_count(bk_ra) == 0, "R3 P2-2: retry_domains cleared on recovery")
+
+    assert(tr_r.loopback_stop_stream(sid_a, timeout_ms=5000L) is Ok(_), "stop a")
+    assert(tr_r.loopback_stop_stream(sid_b, timeout_ms=5000L) is Ok(_), "stop b")
+    tr_r.loopback_close(cli_a, timeout_ms=1000L)
+    tr_r.loopback_close(cli_b, timeout_ms=1000L)
+    tr_r.stop()
+  })
+
+  // 3. P1-2(b) + R3 P2-2: First-connect probe race under virtual clock (zero real-clock sleep race) —
+  //    A opens -> initial probe commits -> external write -> B opens BEFORE next poll -> advance virtual clock -> A gets update!
+  let race_now : Mutex[Int64] = Mutex::new(30000L)
+  let hub_race = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(race_now),
+    deterministic_runs: true,
+    poll_ms: 5000L,
+  })
+  let race_done : Channel[Bool] = Channel::new(8)
+  hub_race.set_probe_done_ch(Some(race_done))
+  scope(w, fn(s : Scope) -> Unit {
+    let pa = match station_mesh::parse_device_mesh_facts(facts_a) { Some(f) => f; None => panic("pa") }
+    let pb = match station_mesh::parse_device_mesh_facts(facts_b) { Some(f) => f; None => panic("pb") }
+    let cfg_race = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey_r.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(pb), host: Some("salix:inst-b") },
+      ],
+    }
+    let tr_race = match station_mesh::StationMeshTransport::start(w, s, cfg_race) {
+      Ok(t) => t
+      Err(e) => panic("start tr_race: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr_race, ctx, Some(hub_race))
+    })
+    let cli_a = match tr_race.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let cli_b = match tr_race.loopback_connect(cli_b_seed, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a = match tr_race.loopback_open_request(cli_a, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest_a, _) = match tr_race.loopback_read_header(sid_a, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, rem_a) = events_test_read_sse_until(tr_race, sid_a, rest_a.to_string(), 2)
+    assert(race_done.recv_timeout(5000L) == Ok(Some(true)), "R3 P2-2: wait for A initial probe commit")
+
+    // External write commits `s-race` -> B opens stream deterministically BEFORE coordinator's next poll!
+    let st_rc = events_test_open_store(w, tmp, 1700006200000L)
+    let _ = events_test_seed_chat(w, st_rc, "s-race", "salix:inst-a", "Race S", "race", 1700006200000L)
+    st_rc.close(w)
+    let sid_b = match tr_race.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest_b, _) = match tr_race.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = events_test_read_sse_until(tr_race, sid_b, rest_b.to_string(), 2)
+
+    // Advance virtual clock past poll_ms=5000ms -> A MUST STILL receive `s-race`!
+    let _ = race_now.replace_with(fn(v) { (v + 5100L, ()) })
+    hub_race.wake()
+    let (ev_race, _) = events_test_read_sse_until(tr_race, sid_a, rem_a, 1)
+    assert(ev_race[0].event == Some("chat") && ev_race[0].data.unwrap_or("").index_of("s-race") >= 0, "P1-2(b): B opening first must NOT mask external write from A")
+
+    assert(tr_race.loopback_stop_stream(sid_a, timeout_ms=5000L) is Ok(_), "stop a")
+    assert(tr_race.loopback_stop_stream(sid_b, timeout_ms=5000L) is Ok(_), "stop b")
+    tr_race.loopback_close(cli_a, timeout_ms=1000L)
+    tr_race.loopback_close(cli_b, timeout_ms=1000L)
+    tr_race.stop()
+  })
+
+  // 4. P1-6(b) strict `poll_ms` throttling + P2-1 live `sub.queue` byte cap.
+  let thr_now : Mutex[Int64] = Mutex::new(10000L)
+  let hub_thr = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(thr_now),
+    deterministic_runs: true,
+    poll_ms: 5000L,
+    sub_queue_cap: 256,
+    max_sub_queue_bytes: 512,
+  })
+  scope(w, fn(s : Scope) -> Unit {
+    let pa = match station_mesh::parse_device_mesh_facts(facts_a) { Some(f) => f; None => panic("pa") }
+    let cfg_t = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey_r.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") }],
+    }
+    let tr_t = match station_mesh::StationMeshTransport::start(w, s, cfg_t) { Ok(t) => t; Err(e) => panic(e.message) }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr_t, ctx, Some(hub_thr))
+    })
+    let cli_t = match tr_t.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let gate_b : Channel[Unit] = Channel::new(1)
+    hub_thr.set_next_subscriber_pause_gate(Some(gate_b))
+    let sid_t = match tr_t.loopback_open_request(cli_t, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest_t, _) = match tr_t.loopback_read_header(sid_t, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = events_test_read_sse_until(tr_t, sid_t, rest_t.to_string(), 2)
+
+    // Wait for initial probe, then advance virtual clock 10x100ms (< 5000ms poll_ms) -> 0 extra probes!
+    let wait_t : Channel[Unit] = Channel::new(1)
+    for _ in 0..<100 {
+      if hub_thr.probe_check_count() >= 1 {
+        break
+      }
+      let _ = wait_t.recv_timeout(10L)
+    }
+    let p_base = hub_thr.probe_check_count()
+    for _ in 0..<10 {
+      let _ = thr_now.replace_with(fn(v) { (v + 100L, ()) })
+      hub_thr.wake()
+      let _ = wait_t.recv_timeout(15L)
+    }
+    assert(hub_thr.probe_check_count() == p_base, "P1-6(b): probe must be strictly throttled by poll_ms=5000ms, not 50ms")
+
+    // P2-1: Enqueue 2 frames totaling > 512 bytes while sub_queue_cap=256 -> byte cap MUST reset subscriber!
+    let to_reset_b : Array[(station_mesh::StationMeshTransport, Int64)] = []
+    let frame_300 = "data: " + events_test_repeat_str("B", 300) + "\n\n"
+    hub_thr.mu.with_lock(fn(st) {
+      let now_b = monotonic_now_locked(hub_thr.cfg, st)
+      let _ = deliver_frame_locked(hub_thr.cfg, st, None, frame_300, now_b, to_reset_b)
+      let _ = deliver_frame_locked(hub_thr.cfg, st, None, frame_300, now_b, to_reset_b)
+    })
+    reset_overflowed_streams(to_reset_b)
+    assert(to_reset_b.length() == 1, "P2-1: 2 frames > 512 bytes must trigger byte-cap reset even when sub_queue_cap=256")
+    let _ = gate_b.try_send(())
+    tr_t.loopback_close(cli_t, timeout_ms=1000L)
+    tr_t.stop()
+  })
+
+  // 5. Real shared `acquire_station_data_hub` + default `run_station_mesh_http_loop` +
+  //    `StationDataHub::notify_mesh_chats_changed` under `poll_ms = 0` + `close_mesh_bridge` teardown!
+  let tmp_e2e = fs::join(fs::temp_dir(w), "cue-mesh-events-g7-e2e")
+  let _ = fs::remove_all(w, tmp_e2e)
+  assert(fs::create_dir_all(w, tmp_e2e) is Ok(_), "mkdir tmp_e2e")
+  let st_e0 = events_test_open_store(w, tmp_e2e, 1700006300000L)
+  st_e0.close(w)
+  let real_hub = acquire_station_data_hub(tmp_e2e)
+  real_hub.mesh_events.set_poll_ms_override(Some(0))
+  scope(w, fn(s : Scope) -> Unit {
+    let pa = match station_mesh::parse_device_mesh_facts(facts_a) { Some(f) => f; None => panic("pa") }
+    let cfg_e = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey_r.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") }],
+    }
+    let tr_e = match station_mesh::StationMeshTransport::start(w, s, cfg_e) { Ok(t) => t; Err(e) => panic(e.message) }
+    // Default production `run_station_mesh_http_loop` (resolves `real_hub.mesh_events` via `STATION_DATA_HUBS`)!
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr_e, station_mesh_http_context_for_hub(real_hub))
+    })
+    let cli_e = match tr_e.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_e = match tr_e.loopback_open_request(cli_e, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest_e, _) = match tr_e.loopback_read_header(sid_e, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, rem_e) = events_test_read_sse_until(tr_e, sid_e, rest_e.to_string(), 2)
+
+    // Seed an ember chat in DB and notify via `StationDataHub::notify_mesh_chats_changed`!
+    let st_e1 = events_test_open_store(w, tmp_e2e, 1700006301000L)
+    let _ = events_test_seed_chat(w, st_e1, "s-real-hook", "salix:inst-a", "Real Hook", "ok", 1700006301000L)
+    st_e1.close(w)
+    real_hub.notify_mesh_chats_changed(Some("salix:inst-a"))
+
+    let (ev_real, _) = events_test_read_sse_labeled(tr_e, sid_e, rem_e, 1, "g7-real-hub-notify")
+    assert(ev_real[0].event == Some("chat") && ev_real[0].data.unwrap_or("").index_of("s-real-hook") >= 0, "StationDataHub::notify_mesh_chats_changed must wake default production SSE hub under poll_ms=0")
+
+    assert(tr_e.loopback_stop_stream(sid_e, timeout_ms=5000L) is Ok(_), "stop sid_e")
+    tr_e.loopback_close(cli_e, timeout_ms=1000L)
+    tr_e.stop()
+  })
+  real_hub.close_mesh_bridge()
+  let (e_rt, e_bk, e_lk, e_gn, e_un) = real_hub.mesh_events.debug_internal_counts()
+  assert(
+    e_rt == 0 && e_bk == 0 && e_lk == 0 && e_gn == 0 && e_un == 0,
+    "close_mesh_bridge must clear all SSE state to 0",
+  )
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup g7")
+  assert(fs::remove_all(w, tmp_e2e) is Ok(_), "cleanup g7 e2e")
+}
+
+test "station_mesh_events 8: R2 P1-2 post-dv write race, P1-3 fail->replace->recover->write, P1-4 dirty spam backoff & healthy domain, P2-2 zero-sub 0 ticks & host churn" (w : World) {
+  let skey = bridge_test_key(261)
+  let (cli_a_seed, cred_a, facts_a) = events_test_make_auth(262, "ws-r2a", "lin@example.com", "owner", "k-r2a")
+  let (cli_b_seed, cred_b, facts_b) = events_test_make_auth(264, "ws-r2b", "lin@example.com", "owner", "k-r2b")
+  let pa = match station_mesh::parse_device_mesh_facts(facts_a) { Some(f) => f; None => panic("pa") }
+  let pb = match station_mesh::parse_device_mesh_facts(facts_b) { Some(f) => f; None => panic("pb") }
+
+  // 1. R2 P1-2: Empty-WAL / post-`PRAGMA data_version` write race!
+  //    Pause coordinator right after reading `dv`, commit `s-post-dv` with 0 notifications,
+  //    release pause -> coordinator MUST NOT swallow the write with a post-dv stamp; `s-post-dv` MUST arrive!
+  let tmp_p12 = fs::join(fs::temp_dir(w), "cue-mesh-events-g8-p12")
+  let _ = fs::remove_all(w, tmp_p12)
+  assert(fs::create_dir_all(w, tmp_p12) is Ok(_), "mkdir tmp_p12")
+  let st_p12 = events_test_open_store(w, tmp_p12, 1700007000000L)
+  st_p12.close(w)
+  let ctx_p12 = StationMeshHttpContext::{ data_dir: tmp_p12, config_lock: Mutex::new(()) }
+  let hub_p12 = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    deterministic_runs: true,
+    poll_ms: 20L,
+  })
+  let p12_done : Channel[Bool] = Channel::new(8)
+  hub_p12.set_probe_done_ch(Some(p12_done))
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) { Ok(t) => t; Err(e) => panic(e.message) }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx_p12, Some(hub_p12))
+    })
+    let cli = match tr.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest, _) = match tr.loopback_read_header(sid, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, rem) = events_test_read_sse_until(tr, sid, rest.to_string(), 2)
+    // Wait for exact initial probe commit so baseline is established before arming post-dv barrier.
+    assert(p12_done.recv_timeout(5000L) == Ok(Some(true)), "R3 P2-2: wait for initial probe commit in P1-2 test")
+    // Arm the post-dv barrier (fires ONLY in `Some(prev_dv) if dv == prev_dv` branch!).
+    let entered : Channel[Unit] = Channel::new(1)
+    let release : Channel[Unit] = Channel::new(1)
+    hub_p12.set_after_probe_dv_gate(Some((entered, release)))
+    assert(entered.recv_timeout(5000L) is Ok(_), "R2 P1-2: coordinator did not reach after_probe_dv_gate")
+    // Commit `s-post-dv` while coordinator is paused right after reading unchanged `dv`, with ZERO notify calls!
+    let st_w = events_test_open_store(w, tmp_p12, 1700007001000L)
+    let _ = events_test_seed_chat(w, st_w, "s-post-dv", "salix:inst-a", "Post DV Write", "post-dv", 1700007001000L)
+    st_w.close(w)
+    let _ = release.try_send(())
+    let (ev_p12, _) = events_test_read_sse_labeled(tr, sid, rem, 1, "g8-p12-post-dv")
+    assert(
+      ev_p12[0].event == Some("chat") && ev_p12[0].data.unwrap_or("").index_of("s-post-dv") >= 0,
+      "R2 P1-2: write committed after unchanged dv read must NOT be masked by post-dv stamp overwrite",
+    )
+    assert(tr.loopback_stop_stream(sid, timeout_ms=5000L) is Ok(_), "stop sid p12")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+  assert(fs::remove_all(w, tmp_p12) is Ok(_), "cleanup tmp_p12")
+
+  // 2. R2 P1-3: First reconcile fails -> atomic DB replace to DB B -> recover -> subsequent write to DB B!
+  //    Proves `probe_db` is discarded on failed reconcile and never stays stuck on old unlinked DB A.
+  let tmp_p13 = fs::join(fs::temp_dir(w), "cue-mesh-events-g8-p13")
+  let tmp_p13_stage = fs::join(fs::temp_dir(w), "cue-mesh-events-g8-p13-stage")
+  let _ = fs::remove_all(w, tmp_p13)
+  let _ = fs::remove_all(w, tmp_p13_stage)
+  assert(fs::create_dir_all(w, tmp_p13) is Ok(_), "mkdir tmp_p13")
+  assert(fs::create_dir_all(w, tmp_p13_stage) is Ok(_), "mkdir tmp_p13_stage")
+  let st_a0 = events_test_open_store(w, tmp_p13, 1700007100000L)
+  let _ = events_test_seed_chat(w, st_a0, "s-db-a", "salix:inst-a", "DB A", "a", 1700007100000L)
+  st_a0.close(w)
+  let ctx_p13 = StationMeshHttpContext::{ data_dir: tmp_p13, config_lock: Mutex::new(()) }
+  let now_p13 : Mutex[Int64] = Mutex::new(50000L)
+  let hub_p13 = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_p13),
+    deterministic_runs: true,
+    poll_ms: 5000L,
+  })
+  let p13_done : Channel[Bool] = Channel::new(8)
+  let p13_closed : Channel[Unit] = Channel::new(8)
+  hub_p13.set_probe_done_ch(Some(p13_done))
+  hub_p13.set_probe_closed_ch(Some(p13_closed))
+  hub_p13.set_fail_next_snapshots(1)
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) { Ok(t) => t; Err(e) => panic(e.message) }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx_p13, Some(hub_p13))
+    })
+    let cli = match tr.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest, _) = match tr.loopback_read_header(sid, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, rem) = events_test_read_sse_until(tr, sid, rest.to_string(), 2)
+    // Wait for exact completion barrier proving `probe_db` is closed AND backoff deadline is registered
+    // BEFORE removing WAL sidecars or replacing `station.db` (Windows sharing-safe!).
+    assert(p13_closed.recv_timeout(5000L) is Ok(Some(_)), "R3 P1: probe_db must close on failed reconcile before WAL replace")
+    assert(p13_done.recv_timeout(5000L) == Ok(Some(false)), "R3 P2-2: wait for failed reconcile backoff registration")
+    // Atomically replace station.db with WAL DB B containing identical `s-db-a` + new `s-db-b-1`.
+    let st_b0 = events_test_open_store(w, tmp_p13_stage, 1700007100000L)
+    let _ = events_test_seed_chat(w, st_b0, "s-db-a", "salix:inst-a", "DB A", "a", 1700007100000L)
+    let _ = events_test_seed_chat(w, st_b0, "s-db-b-1", "salix:inst-a", "DB B One", "b1", 1700007101000L)
+    st_b0.close(w)
+    events_test_remove_if_exists(w, fs::join(tmp_p13, "station.db-wal"), "R3 P1 remove station.db-wal p13")
+    events_test_remove_if_exists(w, fs::join(tmp_p13, "station.db-shm"), "R3 P1 remove station.db-shm p13")
+    assert(
+      fs::rename(w, fs::join(tmp_p13_stage, "station.db"), fs::join(tmp_p13, "station.db")) is Ok(_),
+      "R2 P1-3: atomic rename DB B over DB A",
+    )
+    // Advance clock past 100ms backoff -> coordinator reopens on DB B and delivers `s-db-b-1`!
+    let _ = now_p13.replace_with(fn(v) { (v + 150L, ()) })
+    hub_p13.wake()
+    let (ev_b1, rem_b1) = events_test_read_sse_labeled(tr, sid, rem, 1, "g8-p13-db-b-1")
+    assert(
+      ev_b1[0].event == Some("chat") && ev_b1[0].data.unwrap_or("").index_of("s-db-b-1") >= 0,
+      "R2 P1-3: recovery after fail+replace must deliver s-db-b-1 from DB B",
+    )
+    // Now commit `s-db-b-2` to DB B with 0 notifications and advance past poll_ms -> MUST arrive!
+    let st_b2 = events_test_open_store(w, tmp_p13, 1700007102000L)
+    let _ = events_test_seed_chat(w, st_b2, "s-db-b-2", "salix:inst-a", "DB B Two", "b2", 1700007102000L)
+    st_b2.close(w)
+    let _ = now_p13.replace_with(fn(v) { (v + 5100L, ()) })
+    hub_p13.wake()
+    let (ev_b2, _) = events_test_read_sse_labeled(tr, sid, rem_b1, 1, "g8-p13-db-b-2")
+    assert(
+      ev_b2[0].event == Some("chat") && ev_b2[0].data.unwrap_or("").index_of("s-db-b-2") >= 0,
+      "R2 P1-3: subsequent write to DB B must be detected by reopened probe_db, got: " + ev_b2[0].raw,
+    )
+    assert(tr.loopback_stop_stream(sid, timeout_ms=5000L) is Ok(_), "stop sid p13")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+  assert(fs::remove_all(w, tmp_p13) is Ok(_), "cleanup tmp_p13")
+  assert(fs::remove_all(w, tmp_p13_stage) is Ok(_), "cleanup tmp_p13_stage")
+
+  // 3. R2 P1-4: Dirty notification spam MUST NOT bypass failing domain A's backoff or prematurely reset A,
+  //    while healthy domain B in the same hub refreshes immediately!
+  let tmp_p14 = fs::join(fs::temp_dir(w), "cue-mesh-events-g8-p14")
+  let _ = fs::remove_all(w, tmp_p14)
+  assert(fs::create_dir_all(w, tmp_p14) is Ok(_), "mkdir tmp_p14")
+  let st_p14 = events_test_open_store(w, tmp_p14, 1700007200000L)
+  st_p14.close(w)
+  let ctx_p14 = StationMeshHttpContext::{ data_dir: tmp_p14, config_lock: Mutex::new(()) }
+  let now_p14 : Mutex[Int64] = Mutex::new(60000L)
+  let hub_p14 = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_p14),
+    deterministic_runs: true,
+    poll_ms: 0L,
+  })
+  let bk_p14_a = mesh_events_viewer_key(
+    station_mesh::Viewer::{
+      sub: "u_a",
+      email: "lin@example.com",
+      name: "Lin",
+      role: "owner",
+      workspace: "ws-r2a",
+      device: "d",
+    },
+    "zh",
+    "salix:inst-a",
+  )
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(pb), host: Some("salix:inst-b") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) { Ok(t) => t; Err(e) => panic(e.message) }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx_p14, Some(hub_p14))
+    })
+    let cli_a = match tr.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let cli_b = match tr.loopback_connect(cli_b_seed, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a = match tr.loopback_open_request(cli_a, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let sid_b = match tr.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest_a, _) = match tr.loopback_read_header(sid_a, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, _, rest_b, _) = match tr.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let (_, rem_a) = events_test_read_sse_until(tr, sid_a, rest_a.to_string(), 2)
+    let (_, rem_b) = events_test_read_sse_until(tr, sid_b, rest_b.to_string(), 2)
+
+    // Inject 1 failure for A, write `s-a-bo` and notify A -> retry_count(A) becomes 1 (backoff until +100ms).
+    hub_p14.set_fail_next_snapshots(1)
+    let st_a = events_test_open_store(w, tmp_p14, 1700007201000L)
+    let _ = events_test_seed_chat(w, st_a, "s-a-bo", "salix:inst-a", "A Backoff", "a", 1700007201000L)
+    st_a.close(w)
+    hub_p14.notify_changed_for_host(Some("salix:inst-a"))
+    let wait_14 : Channel[Unit] = Channel::new(1)
+    for _ in 0..<100 {
+      if hub_p14.debug_domain_retry_count(bk_p14_a) == 1 {
+        break
+      }
+      let _ = wait_14.recv_timeout(10L)
+    }
+    assert(hub_p14.debug_domain_retry_count(bk_p14_a) == 1, "R2 P1-4: domain A must record retry count 1")
+
+    // Spam 10 dirty notifications at the SAME virtual clock while A is backed off, AND write healthy host B!
+    let st_b = events_test_open_store(w, tmp_p14, 1700007202000L)
+    let _ = events_test_seed_chat(w, st_b, "s-b-ok", "salix:inst-b", "B Healthy", "b", 1700007202000L)
+    st_b.close(w)
+    for _ in 0..<10 {
+      hub_p14.notify_changed_for_host(Some("salix:inst-a"))
+      hub_p14.notify_changed()
+    }
+    // Healthy domain B MUST receive `s-b-ok` immediately without being blocked by A's backoff!
+    let (ev_b, _) = events_test_read_sse_labeled(tr, sid_b, rem_b, 1, "g8-p14-healthy-b")
+    assert(
+      ev_b[0].event == Some("chat") && ev_b[0].data.unwrap_or("").index_of("s-b-ok") >= 0,
+      "R2 P1-4: healthy domain B must still deliver while A is in backoff",
+    )
+    // Domain A MUST NOT have bypassed backoff or burned its retry budget or been reset!
+    assert(
+      hub_p14.debug_domain_retry_count(bk_p14_a) == 1,
+      "R2 P1-4: dirty spam must NOT bypass A's backoff, got retry_count=" + hub_p14.debug_domain_retry_count(bk_p14_a).to_string(),
+    )
+    assert(hub_p14.active_subscriber_count() == 2, "R2 P1-4: A must NOT be prematurely reset during backoff")
+
+    // Advance +50ms (< 100ms backoff) + notify -> still in backoff!
+    let _ = now_p14.replace_with(fn(v) { (v + 50L, ()) })
+    hub_p14.notify_changed_for_host(Some("salix:inst-a"))
+    let _ = wait_14.recv_timeout(40L)
+    assert(hub_p14.debug_domain_retry_count(bk_p14_a) == 1, "R2 P1-4: +50ms < 100ms must still respect backoff")
+
+    // Advance +100ms (total +150ms >= 100ms) -> A retries once and delivers `s-a-bo`!
+    let _ = now_p14.replace_with(fn(v) { (v + 100L, ()) })
+    hub_p14.wake()
+    let (ev_a, _) = events_test_read_sse_labeled(tr, sid_a, rem_a, 1, "g8-p14-recover-a")
+    assert(
+      ev_a[0].event == Some("chat") && ev_a[0].data.unwrap_or("").index_of("s-a-bo") >= 0,
+      "R2 P1-4: after backoff window elapses, A must deliver s-a-bo",
+    )
+    assert(hub_p14.debug_domain_retry_count(bk_p14_a) == 0, "R2 P1-4: retry_domains cleared on recovery")
+
+    assert(tr.loopback_stop_stream(sid_a, timeout_ms=5000L) is Ok(_), "stop a p14")
+    assert(tr.loopback_stop_stream(sid_b, timeout_ms=5000L) is Ok(_), "stop b p14")
+    tr.loopback_close(cli_a, timeout_ms=1000L)
+    tr.loopback_close(cli_b, timeout_ms=1000L)
+    tr.stop()
+  })
+  assert(fs::remove_all(w, tmp_p14) is Ok(_), "cleanup tmp_p14")
+
+  // 4. R2 P2-2: Zero-subscriber coordinator blocks on `wake_ch` (0 ticks over 120ms) &
+  //    50 distinct `notify_changed_for_host` churn calls keep `dirty_hosts` bounded at 0!
+  let tmp_p22 = fs::join(fs::temp_dir(w), "cue-mesh-events-g8-p22")
+  let _ = fs::remove_all(w, tmp_p22)
+  assert(fs::create_dir_all(w, tmp_p22) is Ok(_), "mkdir tmp_p22")
+  let st_p22 = events_test_open_store(w, tmp_p22, 1700007300000L)
+  st_p22.close(w)
+  let ctx_p22 = StationMeshHttpContext::{ data_dir: tmp_p22, config_lock: Mutex::new(()) }
+  let hub_p22 = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    deterministic_runs: true,
+    poll_ms: 20L,
+  })
+  let idle_ch_22 : Channel[Unit] = Channel::new(8)
+  hub_p22.set_idle_wait_ch(Some(idle_ch_22))
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) { Ok(t) => t; Err(e) => panic(e.message) }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx_p22, Some(hub_p22))
+    })
+    let wait_22 : Channel[Unit] = Channel::new(1)
+    // Wait for explicit idle-wait entry signal before measuring 0 ticks!
+    assert(idle_ch_22.recv_timeout(5000L) is Ok(Some(_)), "R3 P2-2: coordinator did not enter idle wait")
+    let ticks_before = hub_p22.coordinator_tick_count()
+    let _ = wait_22.recv_timeout(120L)
+    let ticks_after = hub_p22.coordinator_tick_count()
+    assert(
+      ticks_after == ticks_before,
+      "R2 P2-2: zero-subscriber coordinator must block on wake_ch with 0 idle ticks, got delta=" +
+      (ticks_after - ticks_before).to_string(),
+    )
+    for i in 0..<50 {
+      hub_p22.notify_changed_for_host(Some("salix:churn-" + i.to_string()))
+    }
+    assert(
+      hub_p22.debug_dirty_host_count() == 0,
+      "R2 P2-2: notify_changed_for_host with 0 subscribers must NOT grow dirty_hosts, got " +
+      hub_p22.debug_dirty_host_count().to_string(),
+    )
+    tr.stop()
+  })
+  assert(fs::remove_all(w, tmp_p22) is Ok(_), "cleanup tmp_p22")
+
+  // 5. R3 P2-1: Active `probe_db` + single stream removed directly inside `tick_once` (oversize reset)
+  //    with NO reconnect -> coordinator MUST close `probe_db` BEFORE blocking on `wake_ch.recv()`
+  //    and exhibit 0 periodic wakeups afterward!
+  let tmp_p21 = fs::join(fs::temp_dir(w), "cue-mesh-events-g8-p21")
+  let _ = fs::remove_all(w, tmp_p21)
+  assert(fs::create_dir_all(w, tmp_p21) is Ok(_), "mkdir tmp_p21")
+  let st_p21 = events_test_open_store(w, tmp_p21, 1700007400000L)
+  st_p21.close(w)
+  let ctx_p21 = StationMeshHttpContext::{ data_dir: tmp_p21, config_lock: Mutex::new(()) }
+  let p21_now : Mutex[Int64] = Mutex::new(70000L)
+  let hub_p21 = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(p21_now),
+    deterministic_runs: true,
+    poll_ms: 5000L,
+    max_frame_bytes: 2048,
+  })
+  let p21_done : Channel[Bool] = Channel::new(8)
+  let p21_closed : Channel[Unit] = Channel::new(8)
+  let p21_idle : Channel[Unit] = Channel::new(8)
+  hub_p21.set_probe_done_ch(Some(p21_done))
+  hub_p21.set_probe_closed_ch(Some(p21_closed))
+  hub_p21.set_idle_wait_ch(Some(p21_idle))
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(pa), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) { Ok(t) => t; Err(e) => panic(e.message) }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx_p21, Some(hub_p21))
+    })
+    let cli = match tr.loopback_connect(cli_a_seed, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (_, _, rest, _) = match tr.loopback_read_header(sid, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = events_test_read_sse_until(tr, sid, rest.to_string(), 2)
+    // Wait for active `probe_db` baseline commit.
+    assert(p21_done.recv_timeout(5000L) == Ok(Some(true)), "R3 P2-1: wait for active probe_db commit")
+    // Drain any pre-connect idle_wait signals.
+    while p21_idle.try_recv() is Ok(Some(_)) { () }
+    // Write oversize chat (> 2048 B) -> `tick_once` actively resets & removes the sole subscriber!
+    let st_ov = events_test_open_store(w, tmp_p21, 1700007401000L)
+    let _ = events_test_seed_chat(w, st_ov, "s-p21-ov", "salix:inst-a", events_test_repeat_str("X", 3000), "ov", 1700007401000L)
+    st_ov.close(w)
+    hub_p21.notify_changed()
+    // Without reconnecting, coordinator MUST close `probe_db` and enter blocking idle wait!
+    assert(p21_closed.recv_timeout(5000L) is Ok(Some(_)), "R3 P2-1: probe_db MUST close when tick_once removes last subscriber")
+    assert(p21_idle.recv_timeout(5000L) is Ok(Some(_)), "R3 P2-1: coordinator MUST enter idle wait after removing last subscriber")
+    let ticks_before_21 = hub_p21.coordinator_tick_count()
+    let wait_21 : Channel[Unit] = Channel::new(1)
+    let _ = wait_21.recv_timeout(100L)
+    assert(
+      hub_p21.coordinator_tick_count() == ticks_before_21,
+      "R3 P2-1: zero periodic wakeups after oversize removal, got delta=" +
+      (hub_p21.coordinator_tick_count() - ticks_before_21).to_string(),
+    )
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+  assert(fs::remove_all(w, tmp_p21) is Ok(_), "cleanup tmp_p21")
+}

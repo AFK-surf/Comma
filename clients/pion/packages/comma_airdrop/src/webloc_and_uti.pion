@@ -1,0 +1,325 @@
+///| Strict HTTP/HTTPS URL validation, `.webloc` XML plist generation via `xml`,
+///| 15-line static UTI table, path validation, `NSIRD_AirDrop_*` wrapper detection,
+///| and NFC + ASCII-case-insensitive basename deduplication.
+
+import "unicode_norm"
+import "url"
+import "xml"
+
+///| Validate an AirDrop link URL:
+///| - Rejects empty strings, ASCII control chars (< 0x20 or 0x7f)
+///| - Must parse cleanly as `http` or `https` with a non-empty host and valid port (1..65535)
+pub fn validate_http_url(raw : String) -> Result[String, AirDropError] {
+  let len = raw.length()
+  if len == 0 {
+    return Err(AirDropError::InvalidLink("empty URL"))
+  }
+  let mut i = 0
+  while i < len {
+    let c = raw.code_unit_at(i)
+    if c < 0x20 || c == 0x7F {
+      return Err(AirDropError::InvalidLink("URL contains control characters"))
+    }
+    i = i + 1
+  }
+  let parsed = match url::Url::parse(raw) {
+    Ok(u) => u
+    Err(_) => return Err(AirDropError::InvalidLink("malformed URL"))
+  }
+  let scheme = parsed.scheme()
+  if scheme != "http" && scheme != "https" {
+    return Err(AirDropError::InvalidLink("URL scheme must be http or https"))
+  }
+  match parsed.host_str() {
+    None => return Err(AirDropError::InvalidLink("URL missing host"))
+    Some(h) => if h.length() == 0 { return Err(AirDropError::InvalidLink("URL has empty host")) }
+  }
+  match parsed.port() {
+    Some(p) => if p <= 0 || p > 65535 { return Err(AirDropError::InvalidLink("URL port out of range")) }
+    None => ()
+  }
+  Ok(raw)
+}
+
+///| Generate an Apple `.webloc` XML property list containing only `{"URL": link}` using `xml::Writer`.
+///| Never opens or fetches the URL.
+pub fn encode_webloc_xml(link : String) -> Result[Bytes, AirDropError] {
+  let _ = validate_http_url(link)?
+  let w = xml::Writer::new_with_indent((32).to_byte(), 2)
+  let _ = match w.write_xml_decl("1.0", Some("UTF-8"), None) {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml decl failed"))
+  }
+  let _ = match w.write_start_element("plist", [("version", "1.0")]) {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml plist start failed"))
+  }
+  let _ = match w.write_start_element("dict", []) {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml dict start failed"))
+  }
+  let _ = match w.write_start_element("key", []) {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml key start failed"))
+  }
+  let _ = match w.write_text("URL") {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml key text failed"))
+  }
+  let _ = match w.write_end_element("key") {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml key end failed"))
+  }
+  let _ = match w.write_start_element("string", []) {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml string start failed"))
+  }
+  let _ = match w.write_text(link) {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml string text failed"))
+  }
+  let _ = match w.write_end_element("string") {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml string end failed"))
+  }
+  let _ = match w.write_end_element("dict") {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml dict end failed"))
+  }
+  let _ = match w.write_end_element("plist") {
+    Ok(_) => ()
+    Err(_) => return Err(AirDropError::Io("xml plist end failed"))
+  }
+  Ok((w.into_string() + "\n").to_bytes())
+}
+
+///| Derive a safe `.webloc` filename from a validated HTTP/HTTPS URL.
+pub fn webloc_filename_for_url(raw : String) -> String {
+  let host = match url::Url::parse(raw) {
+    Ok(u) => match u.host_str() {
+      Some(h) => if h.length() > 0 { h } else { "link" }
+      None => "link"
+    }
+    Err(_) => "link"
+  }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let max_len = if host.length() > 64 { 64 } else { host.length() }
+  while i < max_len {
+    let c = host.code_unit_at(i)
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_byte((95).to_byte())
+    }
+    i = i + 1
+  }
+  let stem = sb.to_string()
+  if stem.length() == 0 || stem == "." || stem == ".." {
+    "link.webloc"
+  } else {
+    stem + ".webloc"
+  }
+}
+
+pub fn ascii_lower(s : String) -> String {
+  let len = s.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < len {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else if c < 128 {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_substring(s, i, i + 1)
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///| Static 15-entry UTI lookup table for outgoing AirDrop `FileType` (fallback `public.data`).
+pub fn uti_for_filename(filename : String) -> String {
+  let (_, ext_with_dot) = split_stem_ext(filename)
+  let ext = ascii_lower(ext_with_dot)
+  match ext {
+    ".png" => "public.png"
+    ".jpg" | ".jpeg" => "public.jpeg"
+    ".heic" => "public.heic"
+    ".gif" => "com.compuserve.gif"
+    ".webp" => "org.webmproject.webp"
+    ".pdf" => "com.adobe.pdf"
+    ".txt" => "public.plain-text"
+    ".md" => "net.daringfireball.markdown"
+    ".json" => "public.json"
+    ".html" | ".htm" => "public.html"
+    ".zip" => "public.zip-archive"
+    ".mp4" => "public.mpeg-4"
+    ".mov" => "com.apple.quicktime-movie"
+    ".mp3" => "public.mp3"
+    ".webloc" => "com.apple.web-internet-location"
+    _ => "public.data"
+  }
+}
+
+///| Split a filename into `(stem, ext_with_dot)`. Leading dot (hidden file) is not an extension.
+pub fn split_stem_ext(name : String) -> (String, String) {
+  let len = name.length()
+  let mut dot = -1
+  let mut i = len - 1
+  while i > 0 {
+    if name.code_unit_at(i) == 46 { // '.'
+      dot = i
+      break
+    }
+    i = i - 1
+  }
+  if dot <= 0 || dot == len - 1 {
+    (name, "")
+  } else {
+    (name.slice(0, dot), name.slice(dot, len))
+  }
+}
+
+///| Validate a single safe path component (no `/`, `\`, NUL, control chars, `.` or `..`, non-empty).
+pub fn is_safe_component(comp : String) -> Bool {
+  let len = comp.length()
+  if len == 0 || comp == "." || comp == ".." {
+    return false
+  }
+  let mut i = 0
+  while i < len {
+    let c = comp.code_unit_at(i)
+    if c == 0 || c == 47 || c == 92 || c < 0x20 || c == 0x7F {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Normalize and validate a relative path (strips leading `./` and trailing `/`).
+///| Rejects absolute paths, NUL, `\`, empty segments, `.` and `..`.
+pub fn normalize_safe_rel_path(raw : String) -> Result[String, AirDropError] {
+  let mut s = raw
+  while s.length() >= 2 && s.code_unit_at(0) == 46 && s.code_unit_at(1) == 47 {
+    s = s.slice(2, s.length())
+  }
+  while s.length() > 0 && s.code_unit_at(s.length() - 1) == 47 {
+    s = s.slice(0, s.length() - 1)
+  }
+  if s.length() == 0 {
+    return Err(AirDropError::InvalidProtocol("empty relative path"))
+  }
+  if s.code_unit_at(0) == 47 {
+    return Err(AirDropError::InvalidProtocol("absolute path rejected"))
+  }
+  let parts : Array[String] = []
+  let len = s.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= len {
+    if i == len || s.code_unit_at(i) == 47 {
+      let comp = s.slice(start, i)
+      if !is_safe_component(comp) {
+        return Err(AirDropError::InvalidProtocol("unsafe path component: " + comp))
+      }
+      parts.push(comp)
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if parts.length() == 0 {
+    return Err(AirDropError::InvalidProtocol("empty relative path"))
+  }
+  let sb = StringBuilder::new()
+  let mut j = 0
+  while j < parts.length() {
+    if j > 0 {
+      sb.write_byte((47).to_byte())
+    }
+    sb.write_string(parts[j])
+    j = j + 1
+  }
+  Ok(sb.to_string())
+}
+
+///| Return the basename (final path component) of a normalized relative path.
+pub fn path_basename(rel : String) -> String {
+  let len = rel.length()
+  let mut i = len - 1
+  while i >= 0 {
+    if rel.code_unit_at(i) == 47 {
+      return rel.slice(i + 1, len)
+    }
+    i = i - 1
+  }
+  rel
+}
+
+///| Return the first path component of a normalized relative path.
+pub fn path_first_component(rel : String) -> String {
+  let len = rel.length()
+  let mut i = 0
+  while i < len {
+    if rel.code_unit_at(i) == 47 {
+      return rel.slice(0, i)
+    }
+    i = i + 1
+  }
+  rel
+}
+
+///| Check whether a directory name matches `^NSIRD_AirDrop_[A-Za-z0-9]{6}$`.
+pub fn is_nsird_wrapper_dir(name : String) -> Bool {
+  // "NSIRD_AirDrop_" is 14 chars + 6 alphanumeric chars = 20 chars.
+  if name.length() != 20 {
+    return false
+  }
+  if name.slice(0, 14) != "NSIRD_AirDrop_" {
+    return false
+  }
+  let mut i = 14
+  while i < 20 {
+    let c = name.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Build a collision-avoiding candidate name: index 0 -> `name`, index k -> `stem (k)ext`.
+pub fn numbered_filename(name : String, index : Int) -> String {
+  if index <= 0 {
+    return name
+  }
+  let (stem, ext) = split_stem_ext(name)
+  stem + " (" + index.to_string() + ")" + ext
+}
+
+///| Deduplicate an array of basenames NFC- and ASCII-case-insensitively, appending ` (1)`, ` (2)`, ...
+pub fn deduplicate_basenames(names : Array[String]) -> Array[String] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[String] = []
+  for name in names {
+    let mut k = 0
+    let mut chosen = name
+    while true {
+      let cand = numbered_filename(name, k)
+      let norm_key = ascii_lower(unicode_norm::nfc(cand))
+      if !seen.contains(norm_key) {
+        seen.set(norm_key, true)
+        chosen = cand
+        break
+      }
+      k = k + 1
+    }
+    out.push(chosen)
+  }
+  out
+}

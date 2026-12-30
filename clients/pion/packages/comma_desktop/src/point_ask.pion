@@ -27,6 +27,10 @@ extern "C" fn comma_point_generation(gen : Int) -> Unit
 extern "C" fn comma_point_read(gen : Int, x : Double, y : Double, mode : Int, pid : Int, wid : Int,
   bx : Double, by : Double, bw : Double, bh : Double, len : Ptr) -> Ptr
 extern "C" fn comma_point_read_region(gen : Int, expected : Int, rx : Double, ry : Double, rw : Double, rh : Double, len : Ptr) -> Ptr
+extern "C" fn comma_point_read_physical(gen : Int, x : Double, y : Double, mode : Int, pid : Int, wid : Int,
+  bx : Double, by : Double, bw : Double, bh : Double, len : Ptr) -> Ptr
+extern "C" fn comma_point_read_region_physical(gen : Int, expected : Int, rx : Double, ry : Double, rw : Double, rh : Double, len : Ptr) -> Ptr
+extern "C" fn comma_point_physical_to_dip(x : Double, y : Double, dx : Ptr, dy : Ptr) -> Double
 extern "C" fn comma_point_fill_back(gen : Int, pid : Int, wid : Int, bx : Double, by : Double, bw : Double, bh : Double,
   text : Ptr, text_len : Int64, len : Ptr) -> Ptr
 extern "C" fn comma_point_app_icon(bundle_id : Ptr, len : Ptr) -> Ptr
@@ -46,6 +50,7 @@ pub fn read_screen_cursor() -> Option[(Double, Double)] {
 // mode 0 is a hover, 1 a local AX hit, 2 a window-only selection, 3 a drag-selected region, 4 an async bundle app-icon read, 5 a safe fill-back paste.
 pub struct PointCmd {
   gen : Int; mode : Int; x : Double; y : Double; pid : Int; wid : Int
+  physical : Bool
   rect : (Double, Double, Double, Double)
   bundle_id : String
   text : String
@@ -81,16 +86,19 @@ pub fn point_ask_side(target : (Double, Double, Double, Double), work : (Double,
 }
 
 ///|
-/// The panel `height` tall on its `side` (point_ask_side): it grows away from the target, and into it only where the
-/// work area ends.
-pub fn point_ask_panel_rect(target : (Double, Double, Double, Double), work : (Double, Double, Double, Double), side : (Double, Bool), height : Double) -> (Double, Double, Double, Double) {
+/// The panel `height` tall on its `side` (point_ask_side), or pinned at `held` once dragged: it grows away from the
+/// target (or down from `held`), and shifts inward only where the work area ends.
+pub fn point_ask_panel_rect(target : (Double, Double, Double, Double), work : (Double, Double, Double, Double), side : (Double, Bool), height : Double, held~ : Option[(Double, Double)] = None) -> (Double, Double, Double, Double) {
   let (tx, _, tw, _) = target; let (wx, wy, ww, wh) = work
   let edge = point_ask_gap.1
   let width = comma_app_state::router_compact_size.0
   let pw = if ww - 2.0 * edge < width { ww - 2.0 * edge } else { width }; let ph = if wh - 2.0 * edge < height { wh - 2.0 * edge } else { height }
   let within = fn(v : Double, low : Double, high : Double) { if v < low { low } else if v > high { high } else { v } }
-  let y = if side.1 { side.0 - ph } else { side.0 }
-  (within(tx + (tw - pw) * 0.5, wx + edge, wx + ww - pw - edge), within(y, wy + edge, wy + wh - ph - edge), pw, ph)
+  let (x, y) = match held {
+    Some((hx, hy)) => (hx, hy)
+    None => (tx + (tw - pw) * 0.5, if side.1 { side.0 - ph } else { side.0 })
+  }
+  (within(x, wx + edge, wx + ww - pw - edge), within(y, wy + edge, wy + wh - ph - edge), pw, ph)
 }
 
 fn point_bounds(j : json::Json) -> Option[comma_protocol::ScreenBounds] {
@@ -173,8 +181,12 @@ pub fn run_point_worker(ctx : ui::WorkerCtx[PointCmd, PointEv], latest : AtomicI
     }
     let (x,y,w,h) = cmd.rect
     let len = unsafe { ptr_alloc(8L) }
-    let p = if cmd.mode == 3 {
+    let p = if cmd.mode == 3 && cmd.physical {
+      unsafe { comma_point_read_region_physical(cmd.gen, cmd.wid, x, y, w, h, len) }
+    } else if cmd.mode == 3 {
       unsafe { comma_point_read_region(cmd.gen, cmd.wid, x, y, w, h, len) }
+    } else if cmd.physical {
+      unsafe { comma_point_read_physical(cmd.gen, cmd.x, cmd.y, cmd.mode, cmd.pid, cmd.wid, x, y, w, h, len) }
     } else {
       unsafe { comma_point_read(cmd.gen, cmd.x, cmd.y, cmd.mode, cmd.pid, cmd.wid, x, y, w, h, len) }
     }
@@ -196,6 +208,13 @@ fn map_region_notice(abort_reason : String, prot : Bool) -> String {
   }
 }
 
+struct PointDisplay {
+  full : (Double, Double, Double, Double)
+  work : (Double, Double, Double, Double)
+  // Only a Windows physical request identifies an unambiguous monitor scale.
+  scale : Double
+}
+
 pub struct PointAskHost {
   mut open_source : String
   mut close_cua : () -> Unit
@@ -207,7 +226,11 @@ pub struct PointAskHost {
   mut full : () -> (Double, Double, Double, Double); mut work : (Double, Double, Double, Double)
   mut move_to_cursor : (Int) -> Bool
   mut full_of : (Int) -> (Double, Double, Double, Double)
+  mut display_at : (Double, Double, Bool) -> Option[PointDisplay]
+  mut window_scale : (Int) -> Double
+  mut physical_to_dip : (Double, Double) -> Option[(Double,Double,Double)]
   mut work_of : (Int) -> (Double, Double, Double, Double)
+  mut work_at_cursor : () -> (Double, Double, Double, Double)
   mut front_no_activate : (Int) -> Bool
   mut now_ms : () -> Int64
   mut on_region_abort_log : (String, String) -> Unit
@@ -219,10 +242,13 @@ pub struct PointAskHost {
   // (`warm` and `kept`: the panel and the overlay kept hidden, letting every click through, for the next selection of
   // `kept_for`'s account; `ended` told to their views as a selection ends, so none keeps its words or drag)
   mut warm : Int; mut kept : Int; mut kept_for : String; ended : signals::Signal[Int]; mut overlay : Int; mut panel : Int;
-  // (the panel's window is one column of the display for the whole selection, never moved or resized: `room` the
-  // display's size, `side` the panel's, `place` where its card is in it; `opened` told as a target is picked, `taken`
-  // once the panel draws the label the overlay had)
+  // (the panel's window covers the selection display for the whole session, never moved or resized: `room` the
+  // display's size, `side` the panel's, `place` where its card is in it; `held` the pinned screen top-left once
+  // dragged, `grab` the card's displayed top-left at drag Down, `dragging` whether this press has moved, `fit` the
+  // card's latest laid height; `opened` told as a target is picked, `taken` once the panel draws the label)
   mut room : (Double, Double); mut side : (Double, Bool); mut column : (Double, Double, Double, Double)
+  mut held : Option[(Double, Double)]; mut grab : Option[(Double, Double)]; mut dragging : Bool; mut fit : Double
+  mut shown : Option[(Double, Double, Double, Double)]
   place : signals::Signal[Option[comma_app::PointPlace]]; opened : signals::Signal[Int]; taken : signals::Signal[Bool]
   // (`going`: the panel of the selection just ended, on its way back to the label till `leave_until`)
   leaving : signals::Signal[Bool]; mut going : Int; mut leave_until : Int64; mut release_key : () -> Unit
@@ -250,8 +276,8 @@ pub struct PointAskHost {
   mut seen : (Int, Int, Int)
   mut endpoint : Option[PointBridge]
   mut driving : Option[PointJob]
-  mut last_point : Option[(Double,Double)]
-  mut driven_work : Option[(Double,Double,Double,Double)]
+  mut last_point : Option[(Double,Double,Bool)]
+  mut driven_display : Option[PointDisplay]
   mut before_submit : Option[comma_app::PointAskUiState]
   icon_tried : Map[String, Bool]
   // The Router thread the answers come in while Home's Router chat folds thread replies (point-to-ask.ts
@@ -270,7 +296,10 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
     work: (0.0,0.0,0.0,0.0),
     move_to_cursor: fn(wid) { ui::window_move_to_cursor_screen(wid) },
     full_of: fn(wid) { ui::screen_full_bounds(wid) },
+    display_at: point_display_at, physical_to_dip: point_physical_to_dip,
+    window_scale: fn(wid) { unsafe { comma_point_window_scale(wid) } },
     work_of: fn(wid) { ui::screen_work_area(wid) },
+    work_at_cursor: fn() { ui::screen_work_area_at_cursor() },
     front_no_activate: fn(wid) { ui::window_front_here(wid, activate=false) },
     now_ms: fn() { clock_monotonic_us() / 1000L },
     on_region_abort_log: fn(reason, bundle_id) {
@@ -283,13 +312,13 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
     schedule_auto_close: fn(delay_ms) { ui::wake_after(delay_ms.to_double()) },
     prepare_screenshot: fn(_, _, done) { done(Err("station_unavailable")) },
     state: signals::signal(comma_app::point_ask_closed_ui), warm: 0, kept: 0, kept_for: "", ended: signals::signal(0), overlay: 0, panel: 0,
-    room: (0.0,0.0), side: (0.0,false), column: (0.0,0.0,0.0,0.0), place: signals::signal(None), opened: signals::signal(0), taken: signals::signal(false),
+    room: (0.0,0.0), side: (0.0,false), column: (0.0,0.0,0.0,0.0), held: None, grab: None, dragging: false, fit: 0.0, shown: None, place: signals::signal(None), opened: signals::signal(0), taken: signals::signal(false),
     leaving: signals::signal(false), going: 0, leave_until: 0L, release_key: fn() { unsafe { comma_point_release_key() } },
     unmark: signals::signal(None), fading: 0, fade_until: 0L,
     picking: false, selecting_region: false, hit: (0,0), fill_target: None, fill: comma_core::PointFillState::new(),
     notice_until_ms: 0L, prev_region_bundle_id: "", context: None, region_png: None, region_file: None, region_preparing: false, region_required: false, region_gen: 0,
     account: "", ws: "", home: "", request: "", again: None, turn: None,
-    ids: [], parent: None, questions: [], next_ask_id: 0, session_before: None, session_replies: Map::new(), seen: (-1,-1,-1), endpoint:None, driving:None, last_point:None, driven_work:None, before_submit:None, icon_tried: Map::new(), thread_root: "", thread_group: "", round_root: "" }
+    ids: [], parent: None, questions: [], next_ask_id: 0, session_before: None, session_replies: Map::new(), seen: (-1,-1,-1), endpoint:None, driving:None, last_point:None, driven_display:None, before_submit:None, icon_tried: Map::new(), thread_root: "", thread_group: "", round_root: "" }
   // (read by the overlay's and the panel's trees, each a window of its own)
   host.state.set_broadcast(true); host.ended.set_broadcast(true)
   host.place.set_broadcast(true); host.opened.set_broadcast(true); host.taken.set_broadcast(true); host.leaving.set_broadcast(true)
@@ -306,7 +335,12 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
       if host.panel == wid { host.put_card(h) }
     }, model=Some(bridge.model), on_voice_guard=fn() {
       host.can_start_voice()
-    }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) }, ended=host.ended,
+    }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) }, on_move=fn(k, dx, dy) { if host.panel == wid { host.moved(k, dx, dy) } }, on_shown=fn(r) {
+      if host.panel == wid && !host.leaving.untracked() && r.2 > 0.0 && r.3 > 0.0 {
+        host.shown = Some(r)
+        ui::window_set_hit_rects(wid, [r])
+      }
+    }, ended=host.ended,
       place=host.place, opened=host.opened, on_opened=fn() { if host.panel == wid { host.taken.set(true) } },
       leaving=host.leaving, on_left=fn() { if host.going == wid { host.finish_leave() } })
   })
@@ -357,31 +391,97 @@ fn PointAskHost::on_screenshot_prepared(self : PointAskHost, gen : Int, res : Re
 
 fn PointAskHost::card(self : PointAskHost, h : Double) -> (Double,Double,Double,Double) {
   let st = self.state.untracked()
-  point_ask_panel_rect((st.bx,st.by,st.bw,st.bh), self.work, self.side, h)
+  point_ask_panel_rect((st.bx,st.by,st.bw,st.bh), self.work, self.side, h, held=self.held)
 }
 
-// The panel's side and its column of the display for the target in state: wide enough for the card and for the label it
-// comes from and goes back to, each with its shadow.
+// The panel's side and its full-display frame for the target in state (matches the selection overlay's display bounds
+// so dragging never moves or resizes the native window).
 fn PointAskHost::choose_place(self : PointAskHost) -> Unit {
   let st = self.state.untracked()
   self.side = point_ask_side((st.bx,st.by,st.bw,st.bh), self.work)
-  let (x,_,w,_) = self.card(comma_app::point_input_height())
-  let (from,to) = comma_app::point_label_reach(st.bx-st.ox, self.room.0)
-  let inset = comma_app::point_shadow_insets.0
-  let left = (if x-st.ox < from { x-st.ox } else { from }) - inset
-  let right = (if x-st.ox+w > to { x-st.ox+w } else { to }) + inset
-  let left = if left < 0.0 { 0.0 } else { left }
-  let right = if right > self.room.0 { self.room.0 } else { right }
-  self.column = (st.ox+left,st.oy,right-left,self.room.1)
+  self.column = (st.ox, st.oy, self.room.0, self.room.1)
 }
 
 // The card `h` tall in the panel's window: only where it is drawn and takes clicks changes, never the window.
-fn PointAskHost::put_card(self : PointAskHost, h : Double) -> Unit {
-  let st = self.state.untracked()
-  let (x,y,w,height) = self.card(h)
+fn PointAskHost::put_card(self : PointAskHost, h : Double, by_hand~ : Bool = false) -> Unit {
+  self.fit = h
+  let active_drag = by_hand || self.dragging
+  let clamp_h = if active_drag {
+    match self.shown {
+      Some(r) if r.3 > 0.0 && r.3 < h => r.3
+      _ => h
+    }
+  } else {
+    h
+  }
+  let (x,y,w,height) = self.card(clamp_h)
   let (cx,cy,_,_) = self.column
-  self.place.set(Some(comma_app::PointPlace::{ card: (x-cx,y-cy,w), overlay: (st.ox-cx,st.oy-cy), room: self.room, tallest: self.work.3-2.0*point_ask_gap.1 }))
-  ui::window_set_hit_rects(self.panel,[(x-cx,y-cy,w,height)])
+  self.place.set(Some(comma_app::PointPlace::{
+    card: (x-cx,y-cy,w),
+    room: self.room,
+    tallest: self.work.3-2.0*point_ask_gap.1,
+    work_y: (self.work.1 + point_ask_gap.1 - cy, self.work.1 + self.work.3 - point_ask_gap.1 - cy),
+    moved: self.held.is_some(),
+    held: active_drag,
+  }))
+  if self.shown.is_none() {
+    ui::window_set_hit_rects(self.panel,[(x-cx,y-cy,w,height)])
+  }
+}
+
+// Drag the card within the selection display by its header or pill icon area without moving or resizing the window.
+fn PointAskHost::moved(self : PointAskHost, kind : view::DragIs, dx : Double, dy : Double) -> Unit {
+  if self.panel <= 0 { return }
+  let h = if self.fit > 0.0 { self.fit } else { comma_app::point_input_height() }
+  match kind {
+    view::DragIs::Down => {
+      let (cx, cy, _, _) = self.column
+      let (x, y) = match self.shown {
+        Some(r) => (cx + r.0, cy + r.1)
+        None => {
+          let r = self.card(h)
+          (r.0, r.1)
+        }
+      }
+      self.grab = Some((x, y))
+      self.dragging = false
+    }
+    view::DragIs::Moved => {
+      match self.grab {
+        Some((gx, gy)) if self.dragging || dx != 0.0 || dy != 0.0 => {
+          self.dragging = true
+          self.held = Some((gx + dx, gy + dy))
+          self.put_card(h, by_hand=true)
+        }
+        _ => ()
+      }
+    }
+    view::DragIs::Up | view::DragIs::Off => {
+      if self.dragging {
+        if kind == view::DragIs::Up {
+          match self.grab {
+            Some((gx, gy)) => self.held = Some((gx + dx, gy + dy))
+            None => ()
+          }
+        }
+        self.dragging = false
+        let (x, y, _, _) = self.card(h)
+        self.held = Some((x, y))
+        self.put_card(h, by_hand=false)
+      }
+      self.grab = None
+    }
+  }
+}
+
+// Selection display's work area, preferring the overlay's own display over the live cursor screen.
+fn PointAskHost::overlay_work(self : PointAskHost) -> (Double, Double, Double, Double) {
+  if self.overlay > 0 {
+    let ow = (self.work_of)(self.overlay)
+    if ow.2 > 0.0 && ow.3 > 0.0 { return ow }
+  }
+  if self.work.2 > 0.0 && self.work.3 > 0.0 { return self.work }
+  (self.work_at_cursor)()
 }
 
 fn PointAskHost::advance(self : PointAskHost) -> Int {
@@ -534,6 +634,20 @@ pub fn PointAskHost::enter_selection(self : PointAskHost, bridge~ : Bool = false
     (self.on_diag_log)("point_ask: enter_selection overlay open failed (created=true, wid=" + self.overlay.to_string() + ")")
     self.cancel(); return
   }
+  self.work = self.overlay_work()
+  // On Windows align the hidden panel to the selection display synchronously here (while the cursor is guaranteed on
+  // display A), so async `open_panel_for` never calls `move_to_cursor` or guesses displays from overlapping mixed-DPI
+  // logical coordinates.
+  if self.is_win() {
+    if !point_kept(self.warm, point_ask_panel_what) {
+      self.warm = ui::window_open_here(pa_win_spec(point_ask_panel_what, "point-ask-panel", full, hidden=true, mac=false))
+      if self.warm > 0 { comma_host::aux_window_mouse(self.warm, true) }
+    }
+    if self.warm > 0 {
+      let _ = (self.move_to_cursor)(self.warm)
+      hostapi::window_set_frame(self.warm, full.0, full.1, full.2, full.3)
+    }
+  }
   if !(self.front_no_activate)(self.overlay) {
     (self.on_diag_log)("point_ask: enter_selection front_no_activate=false (created=" + (!reused).to_string() + ", wid=" + self.overlay.to_string() + ")")
   }
@@ -546,23 +660,15 @@ fn PointAskHost::open_panel_for(self : PointAskHost, st : comma_app::PointAskUiS
   let reused = point_kept(self.warm, point_ask_panel_what)
   if reused {
     self.panel = self.warm; self.warm = 0
-    if self.is_win() { let _ = (self.move_to_cursor)(self.panel) }
   } else {
     self.warm = 0
   }
-  let work_at = fn(wid : Int) -> (Double, Double, Double, Double) {
-    if self.is_win() && wid > 0 {
-      let mw = (self.work_of)(wid)
-      if mw.2 > 0.0 && mw.3 > 0.0 { return mw }
-    }
-    ui::screen_work_area_at_cursor()
-  }
-  self.work = self.driven_work.unwrap_or(work_at(if reused { self.panel } else { self.overlay }))
+  self.work = match self.driven_display { Some(display) => display.work; None => self.overlay_work() }
   self.choose_place()
   let frame = self.column
   self.state.set(comma_app::PointAskUiState::{ ..st, input_top: Some(self.card(comma_app::point_input_height()).1-st.oy) })
   if reused {
-    hostapi::window_set_frame(self.panel,frame.0,frame.1,frame.2,frame.3)
+    self.set_selection_frame(self.panel,frame)
     self.put_card(comma_app::point_input_height())
     self.opened.set(self.opened.untracked() + 1)
     hostapi::window_set_visible(self.panel,true)
@@ -576,16 +682,8 @@ fn PointAskHost::open_panel_for(self : PointAskHost, st : comma_app::PointAskUiS
       self.cancel(); return
     }
     if self.is_win() {
-      let _ = (self.move_to_cursor)(self.panel)
-      let aligned_work = self.driven_work.unwrap_or(work_at(self.panel))
-      if aligned_work != self.work {
-        self.work = aligned_work
-        self.choose_place()
-        self.state.set(comma_app::PointAskUiState::{ ..st, input_top: Some(self.card(comma_app::point_input_height()).1-st.oy) })
-      }
-      let af = self.column
-      hostapi::window_set_frame(self.panel, af.0, af.1, af.2, af.3)
-      unsafe { comma_point_bind_screen(1, self.panel, af.0, af.1, af.2, af.3) }
+      self.set_selection_frame(self.panel,frame)
+      unsafe { comma_point_bind_screen(1, self.panel, frame.0, frame.1, frame.2, frame.3) }
     }
     self.put_card(comma_app::point_input_height())
     self.opened.set(self.opened.untracked() + 1)
@@ -603,16 +701,16 @@ fn PointAskHost::read(self : PointAskHost, pick : Bool) -> Unit {
   let st = self.state.untracked()
   if pick && (self.hit.0 <= 0 || st.bw <= 0.0 || st.protected_target) { return }
   let (x,y) = match (self.cursor)() { Some(p) => p; None => { self.cancel(); return } }
-  self.driven_work = None
-  self.read_at(pick,x,y)
+  self.driven_display = None
+  self.read_at(pick,x,y,false)
 }
 
-fn PointAskHost::read_at(self : PointAskHost, pick : Bool, x : Double, y : Double) -> Unit {
+fn PointAskHost::read_at(self : PointAskHost, pick : Bool, x : Double, y : Double, physical : Bool) -> Unit {
   let st = self.state.untracked()
-  if !pick { self.last_point = Some((x,y)) }
+  if !pick { self.last_point = Some((x,y,physical)) }
   self.picking = pick
   let mode = if !pick { 0 } else if st.window_only { 2 } else { 1 }
-  let cmd = PointCmd::{ gen: self.advance(), mode, x, y, pid: self.hit.0, wid: self.hit.1, rect: (st.bx,st.by,st.bw,st.bh), bundle_id: "", text: "", fill_msg_id: "" }
+  let cmd = PointCmd::{ gen: self.advance(), mode, x, y, physical, pid: self.hit.0, wid: self.hit.1, rect: (st.bx,st.by,st.bw,st.bh), bundle_id: "", text: "", fill_msg_id: "" }
   if !self.worker.send(cmd) { self.cancel(); return }
   if !pick { return }
   self.notice_until_ms = 0L
@@ -625,22 +723,30 @@ fn PointAskHost::read_at(self : PointAskHost, pick : Bool, x : Double, y : Doubl
 
 pub fn PointAskHost::select_region(self : PointAskHost, rect : (Double, Double, Double, Double)) -> Unit {
   if self.driving.is_some() || rect.2 < 12.0 || rect.3 < 12.0 { return }
-  self.driven_work = None
-  self.region_at(rect,0)
+  self.driven_display = None
+  self.region_at(rect,0,false)
 }
 
-fn PointAskHost::region_at(self : PointAskHost, rect : (Double,Double,Double,Double), expected : Int) -> Unit {
+fn PointAskHost::region_at(self : PointAskHost, rect : (Double,Double,Double,Double), expected : Int, physical : Bool) -> Unit {
   if self.panel > 0 || self.overlay <= 0 || self.picking || self.selecting_region { return }
   if !self.valid() || (self.revoked)() { self.cancel(); return }
+  // Render only the preview in DIP. The capture worker keeps the original pixels.
+  let preview = if physical {
+    let (cx,cy,k) = match (self.physical_to_dip)(rect.0 + rect.2/2.0,rect.1 + rect.3/2.0) {
+      Some(p) => p
+      None => { self.drive_done("invalid_argument","Region center is outside the desktop."); return }
+    }
+    (cx - rect.2/k/2.0,cy - rect.3/k/2.0,rect.2/k,rect.3/k)
+  } else { rect }
   self.selecting_region = true
   self.picking = true
   self.notice_until_ms = 0L
   let st = self.state.untracked()
   self.prev_region_bundle_id = st.bundle_id
-  self.state.set(comma_app::PointAskUiState::{ ..st, drag_preview: Some(rect), committing_region: true, region_notice: "" })
+  self.state.set(comma_app::PointAskUiState::{ ..st, drag_preview: Some(preview), committing_region: true, region_notice: "" })
   let gen = self.advance()
-  if self.is_win() { unsafe { comma_point_prepare_region(gen, rect.0, rect.1, rect.2, rect.3) } }
-  let cmd = PointCmd::{ gen, mode: 3, x: rect.0, y: rect.1, pid: 0, wid: expected, rect, bundle_id: "", text: "", fill_msg_id: "" }
+  if self.is_win() && !physical { unsafe { comma_point_prepare_region(gen, rect.0, rect.1, rect.2, rect.3) } }
+  let cmd = PointCmd::{ gen, mode: 3, physical, x: rect.0, y: rect.1, pid: 0, wid: expected, rect, bundle_id: "", text: "", fill_msg_id: "" }
   if !self.worker.send(cmd) { self.cancel() }
 }
 
@@ -655,7 +761,7 @@ pub fn PointAskHost::fill_back(self : PointAskHost, msg_id : String) -> Unit {
   }
   if !self.fill.begin(msg_id, text, st.awaiting) { return }
   self.state.set(comma_app::PointAskUiState::{ ..st, fill_back_msg_id: msg_id, fill_back_status: "filling", fill_back_error: "" })
-  let cmd = PointCmd::{ gen: self.advance(), mode: 5, x: 0.0, y: 0.0, pid, wid, rect: (bx, by, bw, bh), bundle_id: "", text, fill_msg_id: msg_id }
+  let cmd = PointCmd::{ gen: self.advance(), mode: 5, physical: false, x: 0.0, y: 0.0, pid, wid, rect: (bx, by, bw, bh), bundle_id: "", text, fill_msg_id: msg_id }
   if !self.worker.send(cmd) {
     let _ = self.fill.finish(msg_id, false, "paste_failed", st.awaiting, (self.now_ms)())
     self.state.set(comma_app::PointAskUiState::{ ..self.state.untracked(), fill_back_msg_id: msg_id, fill_back_status: "failed", fill_back_error: "paste_failed" })
@@ -847,7 +953,7 @@ fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
   if self.driving.is_some() { self.after_hover(); return }
   // One hidden panel, letting every click through till it shows, kept for the selections after; its field emptied as each ends.
   if !point_kept(self.warm, point_ask_panel_what) && next.bw > 0.0 && !next.protected_target {
-    self.work = ui::screen_work_area_at_cursor()
+    if self.work.2 <= 0.0 || self.work.3 <= 0.0 { self.work = self.overlay_work() }
     self.choose_place()
     self.warm = ui::window_open_here(pa_win_spec(point_ask_panel_what,"point-ask-panel",self.column,hidden=true,mac=self.is_mac()))
   }
@@ -954,12 +1060,12 @@ pub fn PointAskHost::cancel(self : PointAskHost) -> Unit {
   if self.is_win() && !leaves && self.panel > 0 && self.window_holds_focus(self.panel) { (self.release_key)() }
   self.open_source = ""
   let _ = self.advance()
-  self.last_point = None; self.driven_work = None
+  self.last_point = None; self.driven_display = None
   self.clear_overlay()
   unsafe { comma_point_end_session() }
   let w = if self.panel > 0 && !leaves { self.panel } else { self.warm }
   self.warm = if point_kept(w, point_ask_panel_what) { point_hide(w); w } else { 0 }
-  self.panel = 0; self.hit = (0,0); self.fill_target = None; self.fill.clear(); self.picking = false; self.selecting_region = false; self.notice_until_ms = 0L; self.prev_region_bundle_id = ""
+  self.panel = 0; self.work = (0.0, 0.0, 0.0, 0.0); self.held = None; self.grab = None; self.dragging = false; self.fit = 0.0; self.shown = None; self.hit = (0,0); self.fill_target = None; self.fill.clear(); self.picking = false; self.selecting_region = false; self.notice_until_ms = 0L; self.prev_region_bundle_id = ""
   if self.request != "" { self.core.drop_point_request(self.request) }
   self.context = None; self.region_png = None; self.region_file = None; self.region_preparing = false; self.region_required = false; self.region_gen = 0
   self.unfollow_thread()
@@ -1070,7 +1176,7 @@ fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
     for bid in want {
       if bid != "" && self.icon_tried.get(bid).is_none() && self.icon_tried.length() < 128 {
         self.icon_tried.set(bid, true)
-        if !self.worker.send(PointCmd::{ gen: 0, mode: 4, x: 0.0, y: 0.0, pid: 0, wid: 0, rect: (0.0,0.0,0.0,0.0), bundle_id: bid, text: "", fill_msg_id: "" }) { self.icon_tried.remove(bid) }
+        if !self.worker.send(PointCmd::{ gen: 0, mode: 4, physical: false, x: 0.0, y: 0.0, pid: 0, wid: 0, rect: (0.0,0.0,0.0,0.0), bundle_id: bid, text: "", fill_msg_id: "" }) { self.icon_tried.remove(bid) }
       }
     }
   }
@@ -1442,19 +1548,65 @@ fn PointAskHost::drive_progress(self : PointAskHost) -> Unit {
 
 extern "C" fn comma_point_display(x : Double, y : Double, out : Ptr) -> Int
 
-fn PointAskHost::move_to_point(self : PointAskHost, x : Double, y : Double) -> Unit {
+extern "C" fn comma_point_display_physical(x : Double, y : Double, out : Ptr) -> Double
+extern "C" fn comma_point_window_scale(wid : Int) -> Double
+
+fn point_physical_to_dip(x : Double, y : Double) -> Option[(Double,Double,Double)] {
+  let dx = unsafe { ptr_alloc(8L) }; let dy = unsafe { ptr_alloc(8L) }
+  let k = unsafe { comma_point_physical_to_dip(x,y,dx,dy) }
+  let result = if k > 0.0 { Some((unsafe { ptr_read_f64(dx,0L) },unsafe { ptr_read_f64(dy,0L) },k)) } else { None }
+  unsafe { ptr_free(dx) }; unsafe { ptr_free(dy) }
+  result
+}
+
+fn point_display_at(x : Double, y : Double, physical : Bool) -> Option[PointDisplay] {
   let p = unsafe { ptr_alloc(64L) }
-  if (unsafe { comma_point_display(x,y,p) }) != 0 {
-    let ox = unsafe { ptr_read_f64(p,0L) }; let oy = unsafe { ptr_read_f64(p,8L) }
-    self.room = (unsafe { ptr_read_f64(p,16L) },unsafe { ptr_read_f64(p,24L) })
-    self.driven_work = Some((unsafe { ptr_read_f64(p,32L) },unsafe { ptr_read_f64(p,40L) },unsafe { ptr_read_f64(p,48L) },unsafe { ptr_read_f64(p,56L) }))
-    let st = self.state.untracked()
-    if st.ox != ox || st.oy != oy {
-      hostapi::window_set_frame(self.overlay,ox,oy,unsafe { ptr_read_f64(p,16L) },unsafe { ptr_read_f64(p,24L) })
-      self.state.set(comma_app::PointAskUiState::{..st,ox,oy})
+  let k = if physical { unsafe { comma_point_display_physical(x,y,p) } } else { 0.0 }
+  let result = if k > 0.0 || (!physical && unsafe { comma_point_display(x,y,p) } != 0) {
+    let full = (unsafe { ptr_read_f64(p,0L) },unsafe { ptr_read_f64(p,8L) },unsafe { ptr_read_f64(p,16L) },unsafe { ptr_read_f64(p,24L) })
+    let work = (unsafe { ptr_read_f64(p,32L) },unsafe { ptr_read_f64(p,40L) },unsafe { ptr_read_f64(p,48L) },unsafe { ptr_read_f64(p,56L) })
+    Some(PointDisplay::{ full,work,scale:k })
+  } else { None }
+  unsafe { ptr_free(p) }
+  result
+}
+
+// On Windows the first window_set_frame uses the window's current DPI. Land
+// inside the target screen before applying its full DIP frame after WM_DPICHANGED.
+// The panel can still be on the original screen when capture completes.
+fn PointAskHost::set_selection_frame(self : PointAskHost, wid : Int, frame : (Double,Double,Double,Double)) -> Unit {
+  match self.driven_display {
+    Some(display) if display.scale > 0.0 => {
+      let current = (self.window_scale)(wid)
+      if current > 0.0 && current != display.scale {
+        let ratio = display.scale / current
+        let size = if ratio < 1.0 { ratio } else { 1.0 }
+        hostapi::window_set_frame(wid,frame.0*ratio,frame.1*ratio,frame.2*size,frame.3*size)
+      }
+    }
+    _ => ()
+  }
+  hostapi::window_set_frame(wid,frame.0,frame.1,frame.2,frame.3)
+}
+
+fn PointAskHost::move_to_point(self : PointAskHost, x : Double, y : Double, physical : Bool) -> Bool {
+  let display = match (self.display_at)(x,y,physical) {
+    Some(d) => d
+    None => {
+      if physical { self.drive_done("invalid_argument","Point is outside the desktop."); return false }
+      return true
     }
   }
-  unsafe { ptr_free(p) }
+  let full = display.full
+  self.driven_display = Some(display)
+  let st = self.state.untracked()
+  if (st.ox,st.oy,self.room.0,self.room.1) != full {
+    self.room = (full.2,full.3)
+    self.set_selection_frame(self.overlay,full)
+    if self.is_win() { unsafe { comma_point_bind_screen(0,self.overlay,full.0,full.1,full.2,full.3) } }
+    self.state.set(comma_app::PointAskUiState::{..st,ox:full.0,oy:full.1})
+  }
+  true
 }
 
 fn PointAskHost::changed_target(self : PointAskHost) -> Unit {
@@ -1475,12 +1627,11 @@ fn PointAskHost::after_hover(self : PointAskHost) -> Unit {
   }
   if cmd.op == "hover" { self.drive_done("",""); return }
   if cmd.op == "select_region" {
-    self.region_at((cmd.x.unwrap_or(0.0),cmd.y,cmd.w,cmd.h),cmd.expected)
+    self.region_at((cmd.x.unwrap_or(0.0),cmd.y,cmd.w,cmd.h),cmd.expected,cmd.physical)
     return
   }
-  let (x,y) = self.last_point.unwrap_or((st.bx+st.bw/2.0,st.by+st.bh/2.0))
-  self.move_to_point(x,y)
-  self.read_at(true,x,y)
+  let (x,y,physical) = self.last_point.unwrap_or((st.bx+st.bw/2.0,st.by+st.bh/2.0,false))
+  if self.move_to_point(x,y,physical) { self.read_at(true,x,y,physical) }
 }
 
 // Enter through the same window, AX, screenshot and QuickChat paths as a click.
@@ -1517,6 +1668,6 @@ fn PointAskHost::drive(self : PointAskHost, job : PointJob) -> Unit {
   let region = cmd.op == "select_region"
   let x = cmd.x.unwrap_or(0.0) + (if region { cmd.w/2.0 } else { 0.0 })
   let y = cmd.y + (if region { cmd.h/2.0 } else { 0.0 })
-  self.move_to_point(x,y)
-  if region && cmd.expected == 0 { self.after_hover() } else { self.read_at(false,x,y) }
+  if !self.move_to_point(x,y,cmd.physical) { return }
+  if region && cmd.expected == 0 { self.after_hover() } else { self.read_at(false,x,y,cmd.physical) }
 }

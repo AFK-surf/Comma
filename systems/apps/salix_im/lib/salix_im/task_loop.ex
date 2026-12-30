@@ -25,7 +25,7 @@ defmodule SalixIM.TaskLoop do
   alias SalixIM.Ports.TaskLoops
 
   @ended_statuses ~w(completed cancelled failed)
-  @request_keys ~w(cadence max_runs ends_at until)
+  @request_keys ~w(cadence max_runs ends_at until target_widget_id)
   @cadence_keys ~w(every_minutes cron timezone events)
   @every_minutes 5..1440
   @max_runs 1..1000
@@ -40,6 +40,9 @@ defmodule SalixIM.TaskLoop do
   @message_type "task_loop"
 
   def message_type, do: @message_type
+
+  @doc false
+  def request_keys, do: @request_keys
 
   # ---- the Router's request --------------------------------------------------
 
@@ -59,12 +62,14 @@ defmodule SalixIM.TaskLoop do
          {:ok, cadence} <- cadence(params["cadence"], opts[:timezone]),
          {:ok, max_runs} <- max_runs(params["max_runs"]),
          {:ok, ends_at} <- ends_at(params["ends_at"], Keyword.fetch!(opts, :now)),
-         {:ok, until} <- until(params["until"]) do
+         {:ok, until} <- until(params["until"]),
+         {:ok, target_widget_id} <- target_widget_id(params["target_widget_id"]) do
       {:ok,
        %{"cadence" => cadence}
        |> put_present("max_runs", max_runs)
        |> put_present("ends_at", ends_at)
-       |> put_present("until", until)}
+       |> put_present("until", until)
+       |> put_present("target_widget_id", target_widget_id)}
     end
   end
 
@@ -197,6 +202,18 @@ defmodule SalixIM.TaskLoop do
 
   defp until(_value), do: {:error, "loop.until must be text"}
 
+  defp target_widget_id(nil), do: {:ok, nil}
+
+  defp target_widget_id(value) when is_binary(value) do
+    case text(value) do
+      "" -> {:error, "loop.target_widget_id must not be empty"}
+      id when byte_size(id) > 64 -> {:error, "loop.target_widget_id is over 64 bytes"}
+      id -> {:ok, id}
+    end
+  end
+
+  defp target_widget_id(_value), do: {:error, "loop.target_widget_id must be text"}
+
   defp known_keys(map, keys, name) do
     case Map.keys(map) -- keys do
       [] -> :ok
@@ -213,7 +230,7 @@ defmodule SalixIM.TaskLoop do
   """
   @spec request_loop(map(), String.t(), String.t(), map()) :: {:ok, map()} | {:error, term()}
   def request_loop(scope, worker_agent_id, conversation_id, %{"cadence" => cadence} = request) do
-    TaskLoops.request_task_loop(%{
+    %{
       "tenant_id" => scope.tenant_id,
       "group_id" => scope.group_id,
       "agent_id" => worker_agent_id,
@@ -221,8 +238,20 @@ defmodule SalixIM.TaskLoop do
       "trigger" => cadence,
       "max_runs" => request["max_runs"],
       "ends_at" => request["ends_at"],
-      "stop_condition" => request["until"]
-    })
+      "stop_condition" => request["until"],
+      "target_widget_id" => request["target_widget_id"]
+    }
+    |> then(fn payload ->
+      if request["detach_widget"] == true,
+        do: Map.put(payload, "detach_widget", true),
+        else: payload
+    end)
+    |> then(fn payload ->
+      if request["strict_pending_match"] == true,
+        do: Map.put(payload, "strict_pending_match", true),
+        else: payload
+    end)
+    |> TaskLoops.request_task_loop()
   end
 
   @doc "The Task's Loop (`SalixIM.Ports.TaskLoops` view), or nil. One indexed read."

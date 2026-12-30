@@ -944,7 +944,8 @@ fn general_category(c : view::View, f : Frame) -> Unit {
         row_button(x, fn() { msg("settings_onboarding_replay_action") }, fn() {
           let desktop_host = !signals::untracked(is_web)
           let mac_host = m.platform == comma_app_state::Platform::MacOS && desktop_host
-          let has_shortcut = mac_host && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
+          let shortcut_host = desktop_host && onboarding_shortcut_supported(m.platform)
+          let has_shortcut = shortcut_host && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
           m.act(comma_app_state::AppAction::CloseSettings)
           if desktop_host {
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(mac_host, has_shortcut)))
@@ -1893,13 +1894,11 @@ pub fn settings_modal(f : Frame) -> Unit {
         let tr = signals::untracked(fn() { trail.get() })
         if reset || tr.shown().category != tab.id() {
           settings_clear_subpages()
-          if signals::untracked(compute_sandbox_open) { set_compute_sandbox_open(false); compute_recovery_forget() }
           trail.set(if reset { comma_app_state::SettingsTrail::new(tab.id()) } else { tr.open_category(tab.id(), false) })
         }
       }
       None => {
         settings_clear_subpages()
-        if signals::untracked(compute_sandbox_open) { set_compute_sandbox_open(false); compute_recovery_forget() }
       }
     }
   })
@@ -1920,17 +1919,7 @@ pub fn settings_modal(f : Frame) -> Unit {
   let step = fn(by : Int) {
     guard signals::untracked(fn() { trail.get() }).step(by) is Some(next) else { return }
     let tab = comma_app_state::settings_tab_of(next.shown().category)
-    let page = if next.shown().page == "" { None } else {
-      match pages.get(next.at) {
-        Some(p) if p.recovery && m.settings.get() != Some(tab) => {
-          // Devices forgets Recovery on mount. Record the sandbox here so the mount keeps Forward.
-          let sandbox = SettingsSnapshot::{ ..p, recovery: false }
-          pages.set(next.at, sandbox)
-          Some(sandbox)
-        }
-        other => other
-      }
-    }
+    let page = if next.shown().page == "" { None } else { pages.get(next.at) }
     comma_ui::cause(fn() {
       trail.set(next)
       if m.settings.get() != Some(tab) { m.act(comma_app_state::AppAction::OpenSettings(tab)) }
@@ -1998,7 +1987,7 @@ pub fn settings_modal(f : Frame) -> Unit {
       comma_ui::modal_scrim_node(o, e, open, true, fn() { m.act(comma_app_state::AppAction::CloseSettings) }, label=fn() { msg("settings_close") })
       // (while Theme Studio is open a press beside the card closes it alone, as the topmost overlay's is: it takes the press
       // the scrim would)
-      o.show(fn() { studio_open.get() }, fn(u : view::View) -> Unit { comma_ui::closes_outside(u, fn() { comma_ui::cause(fn() { studio_open.set(false) }) }, "Close " + msg("settings_theme_custom")) })
+      o.show(fn() { studio_open.get() }, fn(u : view::View) -> Unit { comma_ui::closes_outside(u, fn() { comma_ui::cause(fn() { studio_open.set(false) }) }, comma_ui::close_label(msg("settings_theme_custom"))) })
       // (the card's place, then its menus' layer over it, then what it holds: a category shown at once (Model & API read
       // before) makes its menus as it is made)
       let card_at = o.box(fn(_c : view::View) -> Unit { () })
@@ -2143,7 +2132,6 @@ pub fn settings_modal(f : Frame) -> Unit {
   dialogs_host.reacts(fn() {
     m.settings_dialog.get() != comma_app_state::SettingsDialog::NoDialog ||
     m.settings_feed.get().quote is Some(_) ||
-    compute_asked.get().is_some() ||
     (cw_dialog.get() != "" && cw_target.get().is_some())
   }, fn(on : Bool) -> Unit {
     if on && !dialogs_made.v {
@@ -2188,48 +2176,18 @@ pub fn settings_head_clearance(card_w : Double, wide : Bool) -> Double {
 #derive(Eq)
 struct SettingsSnapshot {
   stack : Array[(comma_app_state::SettingsTab, SettingsSubpage)]
-  sandbox : Bool
-  recovery : Bool
 }
 
 fn settings_snapshot() -> SettingsSnapshot {
-  let stack = settings_subpage_stack.get()
-  let sandbox = stack.length() > 0 && stack[stack.length() - 1].0 == comma_app_state::SettingsTab::Devices && compute_sandbox_open()
-  SettingsSnapshot::{ stack, sandbox, recovery: sandbox && compute_recovery_screen.get() }
+  SettingsSnapshot::{ stack: settings_subpage_stack.get() }
 }
 
 fn settings_detail_back() -> Bool {
-  if signals::untracked(compute_sandbox_open) {
-    compute_recovery_forget()
-    set_compute_sandbox_open(false)
-    true
-  } else { settings_pop_subpage() }
+  settings_pop_subpage()
 }
 
-fn settings_restore(m : comma_app_state::AppModel, page : Option[SettingsSnapshot]) -> Unit {
-  if compute_recovery_screen.get() { compute_recovery_forget() }
+fn settings_restore(_m : comma_app_state::AppModel, page : Option[SettingsSnapshot]) -> Unit {
   settings_subpage_stack.set(match page { Some(p) => p.stack; None => [] })
-  let sandbox = match page {
-    Some(p) if p.sandbox && compute_on_local_page(m) => match compute_port() {
-      Some(raw) if !raw.hidden.get() => {
-        if p.recovery {
-          let port = compute_port_here(m, raw)
-          match compute_recovery_port() {
-            Some(r) => {
-              compute_recovery_ws.v = port.workspace_id
-              compute_recovery_screen.set(true)
-              (r.discover)(port.workspace_id, "")
-            }
-            None => ()
-          }
-        }
-        true
-      }
-      _ => false
-    }
-    _ => false
-  }
-  set_compute_sandbox_open(sandbox)
 }
 
 ///|

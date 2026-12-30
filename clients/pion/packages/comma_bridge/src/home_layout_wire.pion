@@ -241,7 +241,11 @@ fn row_widget(r : comma_protocol::HomeWidgetRow) -> Option[comma_app_state::Home
   } else {
     fallback_page
   }
-  let size = if r.size == "regular" { comma_app_state::WidgetSize::Regular } else { comma_app_state::WidgetSize::Large }
+  let size = match r.size {
+    "large" => comma_app_state::WidgetSize::Large
+    "medium" => comma_app_state::WidgetSize::Medium
+    _ => comma_app_state::WidgetSize::Small
+  }
   let has_loop = r.kind == "loop_ui" || r.kind == "schedule_ui" || r.loop_id != "" || r.schedule_id != ""
   let loop_task = if r.source_loop_task_id != "" {
     r.source_loop_task_id
@@ -303,7 +307,11 @@ fn space_fields(s : comma_app_state::HomeSpace) -> Array[(String, json::Json)] {
 }
 
 fn size_name(s : comma_app_state::WidgetSize) -> String {
-  if s == comma_app_state::WidgetSize::Regular { "regular" } else { "large" }
+  match s {
+    comma_app_state::WidgetSize::Small => "small"
+    comma_app_state::WidgetSize::Medium => "medium"
+    comma_app_state::WidgetSize::Large => "large"
+  }
 }
 
 // (what the widget's state says already stays)

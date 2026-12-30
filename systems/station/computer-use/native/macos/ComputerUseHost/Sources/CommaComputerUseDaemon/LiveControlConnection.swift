@@ -118,8 +118,9 @@ final class LiveControlConnection: @unchecked Sendable {
         }
         let sock = socket
         let onTimeout: @Sendable () -> Void = { [weak self, weak executor] in
+            let idle = self?.cancelWork() ?? true
             executor?.stop()
-            if self?.cancelWork() ?? true { releaseLease() }
+            if idle { releaseLease() }
             shutdown(sock, SHUT_RDWR); self?.markClosed()
         }
         var cancelWatchdog: (() -> Void)?, defaultTimer: DispatchSourceTimer?
@@ -153,6 +154,9 @@ final class LiveControlConnection: @unchecked Sendable {
                         sendJSON(Self.errorEnvelope(id: id, code: "unsupported_action", message: "Missing action_id"))
                     }
                 case "stop":
+                    // Mark work cancelled before executor.stop() unblocks in-flight actions so drainWork
+                    // cannot race ahead and emit an act_receipt before the stop ack.
+                    _ = cancelWork()
                     executor.stop()
                     if cancelWork(waitMs: stopDrainTimeoutMs) {
                         releaseLease()
@@ -362,7 +366,8 @@ final class LiveControlConnection: @unchecked Sendable {
             }
             guard let item = next else { release?(); return }
             let result = await Self.handleMessage(item.payload, executor: executor, defaultCrop: defaultCrop, defaultMaxWidth: defaultMaxWidth, defaultQuality: defaultQuality)
-            if !Task.isCancelled { sendJSON(result.reply) }
+            let cancelled = workLock.withLock { workCancelled }
+            if !Task.isCancelled && !cancelled { sendJSON(result.reply) }
         }
     }
     @discardableResult

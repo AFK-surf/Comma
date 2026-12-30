@@ -354,11 +354,12 @@ defmodule CommaWeb.ProactiveResearch do
             {:error, :unavailable}
         end
       end,
-      fn url ->
+      fn url, deadline_ms ->
         with {:ok, clean_url} <- ProactiveEvidence.sanitize_public_fetch_url(url),
              {:ok, [item | _]} <-
                Web.contents([clean_url],
                  max_characters: 1_200,
+                 deadline_ms: deadline_ms,
                  receive_timeout: 8_000,
                  retry: false
                ) do
@@ -575,10 +576,20 @@ defmodule CommaWeb.ProactiveResearch do
     else
       run_started_ms = if telemetry?, do: SystemsClock.monotonic_time(:millisecond)
 
+      deadline_ms =
+        case timeout_ms do
+          :infinity ->
+            opts[:deadline_ms]
+
+          ms ->
+            stop = SystemsClock.monotonic_time(:millisecond) + ms
+            min(stop, opts[:deadline_ms] || stop)
+        end
+
       normalized
       |> SystemsClock.async_stream(
         fn %{"source" => source, "query" => query} ->
-          {matches, telemetry} = execute_one(env, source, query)
+          {matches, telemetry} = execute_one(env, source, query, deadline_ms)
 
           result = %{
             "source" => source,
@@ -704,15 +715,17 @@ defmodule CommaWeb.ProactiveResearch do
     if excess <= 0, do: prefix, else: fit_text(prefix, div(budget * budget, budget + excess))
   end
 
-  defp execute_one(env, source, query) do
+  defp execute_one(env, source, query, deadline_ms) do
     key = String.to_existing_atom(source)
     track? = source == "slack_search" and Map.get(env, :slack_search_telemetry) == true
     started_ms = if track?, do: SystemsClock.monotonic_time(:millisecond)
 
     try do
       case Map.get(env, key) do
-        fun when is_function(fun, 1) ->
-          case fun.(query) do
+        fun when is_function(fun, 1) or (source == "web_read" and is_function(fun, 2)) ->
+          result = if is_function(fun, 2), do: fun.(query, deadline_ms), else: fun.(query)
+
+          case result do
             {:slack_search_result, list, %{} = meta} when is_list(list) ->
               kept = Enum.take(list, @max_matches_per_query)
 

@@ -7,13 +7,14 @@ defmodule Comma.HomeOnboarding do
      whitelisted content-integration plugins (`google`, `google-workspace`, `github`,
      `slack`, `linear`, `notion`, `feishu`, `lark`, `figma`, `zoom`) to starter Home
      Widgets with honest on-demand refresh actions. Compute/device plugins are ignored.
-  2. Trigger B (`ensure_default_widgets/3`, one-shot on first empty `GET /home/layout`):
-     when a workspace has never completed default seeding (`defaults_seeded_at == nil`),
-     has no whitelisted content integrations installed, and has zero non-builtin widget
-     history, seeds `default:weather` + `default:next_holiday` (`1×1`).
-  3. Zero-LLM live read projection (`refresh_ephemeral_widgets/3`): refreshes
-     unedited (`view_rev == 1`) `default:weather` and `default:next_holiday` cards in
-     memory using the quantized lat/lon ETS cache and local timezone date.
+  2. Trigger B (`reconcile_layout/4`, one-shot on first `GET /home/layout`):
+     when a workspace has never completed default seeding (`defaults_seeded_at == nil`)
+     and is still in initial onboarding state (no custom/edited/loop-bound widgets and
+     no `dismissed_seed_keys`), seeds BOTH `default:weather` + `default:next_holiday`
+     (`1×1`) AND starter cards for any installed whitelisted plugins in one atomic pass.
+  3. Zero-LLM live read projection (`refresh_ephemeral_layout/3`): projects untouched
+     starter cards in the viewer's language in memory (including upgrading legacy
+     unedited `app:*` starter buttons to native silent `refresh` actions).
   4. Uninstall cleanup (`cleanup_for_uninstalled_plugin/3`): archives unedited
      (`view_rev == 1`, `loop_id == nil`) `app:<slug>` cards without marking them
      dismissed so re-installing later re-seeds cleanly.
@@ -59,7 +60,7 @@ defmodule Comma.HomeOnboarding do
     if is_nil(group_id) or not MapSet.member?(@whitelisted_slugs, slug) do
       {:ok, []}
     else
-      specs = plugin_specs(slug, plugin_meta)
+      specs = plugin_specs(slug, plugin_meta, opts)
       HomeWidgets.seed_widgets(group_id, specs, only_if_onboarding_home?: true)
     end
   rescue
@@ -120,11 +121,12 @@ defmodule Comma.HomeOnboarding do
     if is_nil(group_id) do
       {:ok, []}
     else
-      resolved_geo = normalize_geo(geo)
+      locale = locale(opts)
+      resolved_geo = Map.put(normalize_geo(geo), :locale, locale)
       now = Keyword.get(opts, :now) || SystemsClock.utc_now()
 
       specs = [
-        Weather.build_widget_spec(resolved_geo, Keyword.put_new(opts, :now, now)),
+        Weather.build_widget_spec(resolved_geo, Keyword.merge(opts, now: now, locale: locale)),
         Holidays.build_widget_spec(resolved_geo, now)
       ]
 
@@ -166,66 +168,65 @@ defmodule Comma.HomeOnboarding do
       dismissed_seed_keys = MapSet.new(Map.get(layout, "dismissed_seed_keys") || [])
       dismissed_builtins = MapSet.new(Map.get(layout, "dismissed_builtin_types") || [])
 
-      empty_home? =
+      onboarding_home? =
         MapSet.size(dismissed_seed_keys) == 0 and
-          not Enum.any?(widgets, &(&1["kind"] != "builtin" and &1["phase"] != "archived"))
+          not Enum.any?(widgets, fn widget ->
+            widget["kind"] != "builtin" and widget["phase"] != "archived" and
+              (is_nil(widget["seed_key"]) or
+                 not is_nil(widget["loop_id"]) or
+                 not is_nil(widget["schedule_id"]) or
+                 ((widget["view_rev"] || 1) > 1 and not ephemeral_unmodified?(widget)))
+          end)
 
-      if not empty_home? do
+      if not onboarding_home? do
         _ = HomeWidgets.mark_defaults_seeded(group_id)
         :noop
       else
+        viewer_locale = locale(opts)
+        geo = Map.put(normalize_geo(resolve_lazy_geo(geo_or_fun)), :locale, viewer_locale)
+        now = Keyword.get(opts, :now) || SystemsClock.utc_now()
+
+        weather_opts =
+          opts
+          |> Keyword.merge(now: now, locale: viewer_locale, skip_availability_check: true)
+
+        default_specs = [
+          Weather.build_widget_spec(geo, weather_opts),
+          Holidays.build_widget_spec(geo, now)
+        ]
+
         installed_slugs =
           workspace_id
           |> fetch_installed_slugs(opts)
           |> Enum.filter(&MapSet.member?(@whitelisted_slugs, &1))
 
-        case installed_slugs do
-          [_ | _] ->
-            active_builtins =
-              widgets
-              |> Enum.filter(&(&1["phase"] != "archived"))
-              |> Enum.map(& &1["builtin_type"])
-              |> Enum.reject(&is_nil/1)
-              |> MapSet.new()
+        active_builtins =
+          widgets
+          |> Enum.filter(&(&1["phase"] != "archived"))
+          |> Enum.map(& &1["builtin_type"])
+          |> Enum.reject(&is_nil/1)
+          |> MapSet.new()
 
-            missing_specs =
-              installed_slugs
-              |> Enum.flat_map(&plugin_specs(&1, nil))
-              |> Enum.uniq_by(& &1["seed_key"])
-              |> Enum.reject(fn spec ->
-                bt = spec["builtin_type"]
+        plugin_specs =
+          installed_slugs
+          |> Enum.flat_map(&plugin_specs(&1, nil, opts))
+          |> Enum.uniq_by(& &1["seed_key"])
+          |> Enum.reject(fn spec ->
+            bt = spec["builtin_type"]
 
-                spec["kind"] == "builtin" and is_binary(bt) and
-                  (MapSet.member?(active_builtins, bt) or
-                     MapSet.member?(dismissed_builtins, bt))
-              end)
+            spec["kind"] == "builtin" and is_binary(bt) and
+              (MapSet.member?(active_builtins, bt) or
+                 MapSet.member?(dismissed_builtins, bt))
+          end)
 
-            case missing_specs do
-              [] ->
-                _ = HomeWidgets.mark_defaults_seeded(group_id)
-                :noop
+        combined_specs = default_specs ++ plugin_specs
 
-              specs ->
-                case HomeWidgets.seed_widgets(group_id, specs,
-                       only_if_empty?: true,
-                       mark_defaults_seeded?: true
-                     ) do
-                  {:ok, [_ | _] = inserted} -> {:seeded, inserted}
-                  _ -> :noop
-                end
-            end
-
-          [] ->
-            geo = resolve_lazy_geo(geo_or_fun)
-
-            case ensure_default_widgets(
-                   workspace,
-                   geo,
-                   Keyword.put(opts, :skip_availability_check, true)
-                 ) do
-              {:ok, [_ | _] = inserted} -> {:seeded, inserted}
-              _ -> :noop
-            end
+        case HomeWidgets.seed_widgets(group_id, combined_specs,
+               only_if_onboarding_home?: true,
+               mark_defaults_seeded?: true
+             ) do
+          {:ok, [_ | _] = inserted} -> {:seeded, inserted}
+          _ -> :noop
         end
       end
     end
@@ -237,77 +238,163 @@ defmodule Comma.HomeOnboarding do
 
   def reconcile_layout(_workspace, _layout, _geo_or_fun, _opts), do: :noop
 
-  @doc """
-  Zero-LLM live read projection for unedited (`view_rev == 1`) `default:weather`
-  and `default:next_holiday` cards in `layout`. Skips `geo_or_fun` completely when
-  the layout contains no eligible ephemeral cards.
-  """
-  @spec refresh_ephemeral_layout(map(), (-> map()) | map() | nil, keyword()) :: map()
+  @doc "Projects untouched starter cards for this viewer without writing to the shared layout."
   def refresh_ephemeral_layout(layout, geo_or_fun, opts \\ [])
 
   def refresh_ephemeral_layout(%{"widgets" => widgets} = layout, geo_or_fun, opts)
-      when is_list(widgets) and is_list(opts) do
-    has_ephemeral? = Enum.any?(widgets, &ephemeral_refreshable?/1)
+      when is_list(widgets) do
+    geo =
+      if Enum.any?(
+           widgets,
+           &(untouched?(&1) and MapSet.member?(@ephemeral_seed_keys, &1["seed_key"]))
+         ),
+         do: resolve_lazy_geo(geo_or_fun)
 
-    if not has_ephemeral? do
-      layout
-    else
-      geo = normalize_geo(resolve_lazy_geo(geo_or_fun))
-      now = Keyword.get(opts, :now) || SystemsClock.utc_now()
-      weather_opts = Keyword.put_new(opts, :now, now)
-
-      updated_widgets =
-        Enum.map(widgets, fn widget ->
-          if ephemeral_refreshable?(widget) do
-            refresh_single_ephemeral(widget, geo, now, weather_opts)
-          else
-            widget
-          end
-        end)
-
-      Map.put(layout, "widgets", updated_widgets)
-    end
+    Map.put(layout, "widgets", Enum.map(widgets, &project_widget(&1, geo, opts)))
   rescue
     _ -> layout
   end
 
-  def refresh_ephemeral_layout(layout, _geo_or_fun, _opts), do: layout
+  def refresh_ephemeral_layout(layout, _, _), do: layout
 
-  defp ephemeral_refreshable?(%{
-         "seed_key" => sk,
-         "view_rev" => 1,
-         "phase" => phase
-       })
-       when phase != "archived",
-       do: MapSet.member?(@ephemeral_seed_keys, sk)
+  @doc """
+  Returns true when `widget` is an active, system-managed `default:weather` or
+  `default:next_holiday` onboarding widget whose view has not been edited by a user or agent.
+  """
+  @spec ephemeral_unmodified?(map()) :: boolean()
+  def ephemeral_unmodified?(%{"seed_key" => sk} = widget) when is_binary(sk) do
+    if widget["phase"] == "archived" do
+      false
+    else
+      view_rev = widget["view_rev"] || 1
+      ephemeral_rev = get_in(widget, ["state_json", "_ephemeral_view_rev"])
 
-  defp ephemeral_refreshable?(_), do: false
-
-  defp refresh_single_ephemeral(%{"seed_key" => "default:weather"} = widget, geo, _now, opts) do
-    spec = Weather.build_widget_spec(geo, opts)
-
-    widget
-    |> Map.put("title", spec["title"])
-    |> Map.put("icon", spec["icon"])
-    |> Map.put("ui_payload", spec["ui_payload"])
-    |> Map.put("state_json", spec["state_json"])
+      MapSet.member?(@ephemeral_seed_keys, sk) and
+        is_nil(widget["ui_ref"]) and
+        (view_rev == 1 or ephemeral_rev == view_rev)
+    end
   end
 
-  defp refresh_single_ephemeral(%{"seed_key" => "default:next_holiday"} = widget, geo, now, _opts) do
-    spec = Holidays.build_widget_spec(geo, now)
+  def ephemeral_unmodified?(_), do: false
 
-    widget
-    |> Map.put("title", spec["title"])
-    |> Map.put("icon", spec["icon"])
-    |> Map.put("ui_payload", spec["ui_payload"])
-    |> Map.put("state_json", spec["state_json"])
+  @doc """
+  Returns the canonical starter refresh specification (`%{seed_key, size, title, icon, subtitle, body, request}`)
+  for an `app:*` onboarding seed key so `HomeWidgetRefresh` and `plugin_specs/3` share one source of truth.
+  """
+  @spec seed_refresh_spec(String.t() | nil, keyword()) :: {:ok, map()} | :error
+  def seed_refresh_spec(seed_key, opts \\ [])
+
+  def seed_refresh_spec(seed_key, opts) when is_binary(seed_key) and is_list(opts) do
+    case app_starter_attrs(seed_key, Comma.Locale.zh?(locale(opts))) do
+      %{} = attrs -> {:ok, attrs}
+      nil -> :error
+    end
   end
 
-  defp refresh_single_ephemeral(widget, _geo, _now, _opts), do: widget
+  def seed_refresh_spec(_seed_key, _opts), do: :error
 
-  @doc "Returns deterministic starter Home Widget spec(s) for a whitelisted plugin slug."
-  @spec plugin_specs(String.t(), map() | nil) :: [map()]
-  def plugin_specs(plugin_slug, _plugin_meta \\ nil) when is_binary(plugin_slug) do
+  defp untouched?(%{"view_rev" => 1} = widget) do
+    widget["phase"] != "archived" and is_nil(widget["loop_id"]) and is_nil(widget["schedule_id"])
+  end
+
+  defp untouched?(widget) when is_map(widget) do
+    is_nil(widget["loop_id"]) and is_nil(widget["schedule_id"]) and ephemeral_unmodified?(widget)
+  end
+
+  defp untouched?(_), do: false
+
+  @doc "Identify starter cards from server metadata, including meetings created before seed keys."
+  def project_widget(widget, geo_or_fun, opts \\ []) do
+    if untouched?(widget), do: project_starter(widget, geo_or_fun, opts), else: widget
+  rescue
+    _ -> widget
+  end
+
+  defp project_starter(%{"kind" => "builtin", "builtin_type" => "meetings"} = widget, _, opts) do
+    if widget["seed_key"] in [nil, "builtin:meetings"] and widget["title"] in ["Meetings", "会议"] do
+      Map.put(widget, "title", meetings_title(Comma.Locale.zh?(locale(opts))))
+    else
+      widget
+    end
+  end
+
+  defp project_starter(widget, geo_or_fun, opts) do
+    with %{} = spec <- starter(widget["seed_key"], geo_or_fun, opts) do
+      projected =
+        widget
+        |> Map.merge(Map.take(spec, ~w(ui_payload state_json)))
+        |> Map.put("title", projected_title(widget, spec))
+        |> Map.put("icon", projected_icon(widget, spec))
+
+      case get_in(widget, ["state_json", "_refreshed_at"]) do
+        time when is_integer(time) -> put_in(projected, ["state_json", "_refreshed_at"], time)
+        _ -> projected
+      end
+    else
+      _ -> widget
+    end
+  end
+
+  # Title and icon edits do not change view_rev. Weather icons track live conditions.
+  defp projected_icon(widget, spec) do
+    if widget["seed_key"] == "default:weather" or widget["icon"] in [nil, "", spec["icon"]],
+      do: spec["icon"],
+      else: widget["icon"]
+  end
+
+  defp projected_title(widget, spec) do
+    title = widget["title"]
+
+    if title in [nil, "", spec["title"]] or default_title?(widget, title),
+      do: spec["title"],
+      else: title
+  end
+
+  defp default_title?(%{"seed_key" => "app:feishu"}, title), do: title in ["Feishu", "飞书"]
+
+  defp default_title?(%{"seed_key" => "default:weather"} = widget, title) do
+    case get_in(widget, ["state_json", "city"]) do
+      city when is_binary(city) and city != "" -> title in ["#{city} Weather", "#{city}天气"]
+      _ -> String.ends_with?(title, [" Weather", "天气"])
+    end
+  end
+
+  defp default_title?(%{"seed_key" => "default:next_holiday"}, title),
+    do: Holidays.known_name?(title)
+
+  defp default_title?(_, _), do: false
+
+  defp meetings_title(zh), do: if(zh, do: "会议", else: "Meetings")
+
+  defp starter("default:weather", geo, opts) do
+    Weather.build_widget_spec(
+      normalize_geo(resolve_lazy_geo(geo)),
+      Keyword.put(opts, :locale, locale(opts))
+    )
+  end
+
+  defp starter("default:next_holiday", geo, opts) do
+    location = Map.put(normalize_geo(resolve_lazy_geo(geo)), :locale, locale(opts))
+    Holidays.build_widget_spec(location, opts[:now] || SystemsClock.utc_now())
+  end
+
+  defp starter("app:gmail" = key, _, opts) do
+    Enum.find(plugin_specs("google", nil, opts), &(&1["seed_key"] == key))
+  end
+
+  defp starter("app:" <> slug = key, _, opts) do
+    Enum.find(plugin_specs(slug, nil, opts), &(&1["seed_key"] == key))
+  end
+
+  defp starter(_, _, _), do: nil
+
+  defp locale(opts),
+    do: Comma.Locale.normalize(opts[:locale]) || Comma.Locale.resolve(opts[:user], nil)
+
+  @doc "Starter cards for a supported integration."
+  def plugin_specs(plugin_slug, _plugin_meta \\ nil, opts \\ []) when is_binary(plugin_slug) do
+    zh = Comma.Locale.zh?(locale(opts))
+
     case normalize_slug(plugin_slug) do
       s when s in ["google", "google-workspace"] ->
         [
@@ -316,139 +403,195 @@ defmodule Comma.HomeOnboarding do
             "kind" => "builtin",
             "builtin_type" => "meetings",
             "size" => "large",
-            "title" => "Meetings",
+            "title" => meetings_title(zh),
             "icon" => "calendar"
           },
-          app_widget_spec(%{
-            seed_key: "app:gmail",
-            size: "large",
-            title: "Gmail",
-            icon: "gmail",
-            subtitle: "Important unread & priority emails",
-            badge: "Connected",
-            body: "Tap Update now to pull your important unread Gmail threads.",
-            request: "Summarize my important unread Gmail messages and highlight anything urgent."
-          })
+          app_widget_spec(zh, app_starter_attrs("app:gmail", zh))
         ]
 
-      "github" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:github",
-            size: "large",
-            title: "GitHub",
-            icon: "github",
-            subtitle: "PRs awaiting review & assigned issues",
-            badge: "Connected",
-            body: "Tap Update now to pull PRs awaiting your review and assigned issues.",
-            request: "Show my GitHub PRs awaiting review and issues assigned to me."
-          })
-        ]
-
-      "slack" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:slack",
-            size: "large",
-            title: "Slack",
-            icon: "slack",
-            subtitle: "Unread @mentions & key threads",
-            badge: "Connected",
-            body: "Tap Update now to summarize your unread Slack @mentions and threads.",
-            request: "Summarize my unread Slack @mentions and important threads."
-          })
-        ]
-
-      "linear" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:linear",
-            size: "large",
-            title: "Linear",
-            icon: "linear",
-            subtitle: "Current cycle issues assigned to me",
-            badge: "Connected",
-            body: "Tap Update now to load your current Linear cycle issues.",
-            request: "List my Linear issues in the current cycle and highlight blockers."
-          })
-        ]
-
-      "notion" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:notion",
-            size: "large",
-            title: "Notion",
-            icon: "notion",
-            subtitle: "Recent doc updates & @mentions",
-            badge: "Connected",
-            body: "Tap Update now to check recent Notion updates and @mentions.",
-            request: "Show recent Notion document updates and pages mentioning me."
-          })
-        ]
-
-      "feishu" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:feishu",
-            size: "large",
-            title: "Feishu",
-            icon: "feishu",
-            subtitle: "Unread messages & pending approvals",
-            badge: "Connected",
-            body: "Tap Update now to summarize unread Feishu messages and approvals.",
-            request: "Summarize my unread Feishu messages and pending approvals."
-          })
-        ]
-
-      "lark" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:lark",
-            size: "large",
-            title: "Lark",
-            icon: "feishu",
-            subtitle: "Unread messages & pending approvals",
-            badge: "Connected",
-            body: "Tap Update now to summarize unread Lark messages and approvals.",
-            request: "Summarize my unread Lark messages and pending approvals."
-          })
-        ]
-
-      "figma" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:figma",
-            size: "regular",
-            title: "Figma",
-            icon: "figma",
-            subtitle: "Design comments & @mentions",
-            badge: "Connected",
-            body: "Ready to sync — open ⋯ to refresh.",
-            request: "Check my recent Figma design comments and @mentions."
-          })
-        ]
-
-      "zoom" ->
-        [
-          app_widget_spec(%{
-            seed_key: "app:zoom",
-            size: "regular",
-            title: "Zoom",
-            icon: "zoom",
-            subtitle: "Next Zoom meeting",
-            badge: "Connected",
-            body: "Ready to sync — open ⋯ to refresh.",
-            request: "Check my next upcoming Zoom meeting and join link."
-          })
-        ]
+      slug when slug in ~w(github slack linear notion feishu lark figma zoom) ->
+        [app_widget_spec(zh, app_starter_attrs("app:" <> slug, zh))]
 
       _other ->
         []
     end
   end
 
-  defp app_widget_spec(attrs) do
+  defp app_starter_attrs("app:gmail", zh) do
+    %{
+      seed_key: "app:gmail",
+      size: "large",
+      title: "Gmail",
+      icon: "gmail",
+      subtitle: if(zh, do: "重要未读邮件", else: "Important unread & priority emails"),
+      body:
+        if(zh,
+          do: "点击「立即更新」查看 Gmail 中的重要未读邮件。",
+          else: "Tap Update now to pull your important unread Gmail threads."
+        ),
+      request:
+        if(zh,
+          do: "帮我汇总 Gmail 中的重要未读邮件，并标出紧急事项。",
+          else: "Summarize my important unread Gmail messages and highlight anything urgent."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:github", zh) do
+    %{
+      seed_key: "app:github",
+      size: "large",
+      title: "GitHub",
+      icon: "github",
+      subtitle: if(zh, do: "待评审的拉取请求和分配给我的议题", else: "PRs awaiting review & assigned issues"),
+      body:
+        if(zh,
+          do: "点击「立即更新」查看待评审的拉取请求和分配给你的议题。",
+          else: "Tap Update now to pull PRs awaiting your review and assigned issues."
+        ),
+      request:
+        if(zh,
+          do: "帮我列出 GitHub 上待我评审的拉取请求和分配给我的议题。",
+          else: "Show my GitHub PRs awaiting review and issues assigned to me."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:slack", zh) do
+    %{
+      seed_key: "app:slack",
+      size: "large",
+      title: "Slack",
+      icon: "slack",
+      subtitle: if(zh, do: "未读的提及和重要讨论", else: "Unread @mentions & key threads"),
+      body:
+        if(zh,
+          do: "点击「立即更新」汇总 Slack 中提到你的未读消息和重要讨论。",
+          else: "Tap Update now to summarize your unread Slack @mentions and threads."
+        ),
+      request:
+        if(zh,
+          do: "帮我汇总 Slack 中提到我的未读消息和重要讨论。",
+          else: "Summarize my unread Slack @mentions and important threads."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:linear", zh) do
+    %{
+      seed_key: "app:linear",
+      size: "large",
+      title: "Linear",
+      icon: "linear",
+      subtitle: if(zh, do: "本周期分配给我的任务", else: "Current cycle issues assigned to me"),
+      body:
+        if(zh,
+          do: "点击「立即更新」查看本周期的 Linear 任务。",
+          else: "Tap Update now to load your current Linear cycle issues."
+        ),
+      request:
+        if(zh,
+          do: "列出我在 Linear 本周期的任务，并标出阻塞项。",
+          else: "List my Linear issues in the current cycle and highlight blockers."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:notion", zh) do
+    %{
+      seed_key: "app:notion",
+      size: "large",
+      title: "Notion",
+      icon: "notion",
+      subtitle: if(zh, do: "最近的文档更新和提及", else: "Recent doc updates & @mentions"),
+      body:
+        if(zh,
+          do: "点击「立即更新」查看 Notion 文档更新和提到你的页面。",
+          else: "Tap Update now to check recent Notion updates and @mentions."
+        ),
+      request:
+        if(zh,
+          do: "帮我查看最近更新的 Notion 文档和提到我的页面。",
+          else: "Show recent Notion document updates and pages mentioning me."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:feishu", zh) do
+    %{
+      seed_key: "app:feishu",
+      size: "large",
+      title: if(zh, do: "飞书", else: "Feishu"),
+      icon: "feishu",
+      subtitle: if(zh, do: "未读消息和待审批事项", else: "Unread messages & pending approvals"),
+      body:
+        if(zh,
+          do: "点击「立即更新」汇总未读的飞书消息和待审批事项。",
+          else: "Tap Update now to summarize unread Feishu messages and approvals."
+        ),
+      request:
+        if(zh,
+          do: "帮我汇总未读的飞书消息和待审批事项。",
+          else: "Summarize my unread Feishu messages and pending approvals."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:lark", zh) do
+    %{
+      seed_key: "app:lark",
+      size: "large",
+      title: "Lark",
+      icon: "feishu",
+      subtitle: if(zh, do: "未读消息和待审批事项", else: "Unread messages & pending approvals"),
+      body:
+        if(zh,
+          do: "点击「立即更新」汇总未读的 Lark 消息和待审批事项。",
+          else: "Tap Update now to summarize unread Lark messages and approvals."
+        ),
+      request:
+        if(zh,
+          do: "帮我汇总未读的 Lark 消息和待审批事项。",
+          else: "Summarize my unread Lark messages and pending approvals."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:figma", zh) do
+    %{
+      seed_key: "app:figma",
+      size: "regular",
+      title: "Figma",
+      icon: "figma",
+      subtitle: if(zh, do: "设计评论和提及", else: "Design comments & @mentions"),
+      body: if(zh, do: "已就绪，打开 ⋯ 即可刷新。", else: "Ready to sync — open ⋯ to refresh."),
+      request:
+        if(zh,
+          do: "帮我查看最近的 Figma 设计评论和提到我的消息。",
+          else: "Check my recent Figma design comments and @mentions."
+        )
+    }
+  end
+
+  defp app_starter_attrs("app:zoom", zh) do
+    %{
+      seed_key: "app:zoom",
+      size: "regular",
+      title: "Zoom",
+      icon: "zoom",
+      subtitle: if(zh, do: "下一场 Zoom 会议", else: "Next Zoom meeting"),
+      body: if(zh, do: "已就绪，打开 ⋯ 即可刷新。", else: "Ready to sync — open ⋯ to refresh."),
+      request:
+        if(zh,
+          do: "帮我查看下一场 Zoom 会议和入会链接。",
+          else: "Check my next upcoming Zoom meeting and join link."
+        )
+    }
+  end
+
+  defp app_starter_attrs(_, _), do: nil
+
+  defp app_widget_spec(zh, attrs) do
     # Regular (1×1) tiles follow the Home tile budget: no controls (prevents useCut clipping).
     children =
       if attrs.size == "regular" do
@@ -472,9 +615,9 @@ defmodule Comma.HomeOnboarding do
           },
           %{
             "type" => "button",
-            "label" => "Update now",
+            "label" => if(zh, do: "立即更新", else: "Update now"),
             "variant" => "secondary",
-            "action" => %{"request" => attrs.request}
+            "action" => %{"refresh" => true}
           }
         ]
       end

@@ -1,3 +1,5 @@
+import { media_click } from "@comma/i18n/messages";
+import { useCommaMessages } from "@comma/i18n/react";
 import {
   type ChangeEvent,
   type CSSProperties,
@@ -126,10 +128,12 @@ export { MediaControlTooltip, mediaControlShortcuts };
 
 export const resolveMediaFullWindowShortcut = (
   platform: AppKeybindingPlatform = detectAppKeybindingPlatform()
-) =>
-  platform === "macos"
-    ? ({ eventModifier: "metaKey", keys: ["⌘", "Click"] } as const)
-    : ({ eventModifier: "ctrlKey", keys: ["Ctrl", "Click"] } as const);
+) => {
+  const click: string = media_click();
+  return platform === "macos"
+    ? ({ eventModifier: "metaKey", keys: ["⌘", click] } as const)
+    : ({ eventModifier: "ctrlKey", keys: ["Ctrl", click] } as const);
+};
 
 const stepPlaybackRateValue = (current: number, direction: -1 | 1) => {
   const currentIndex = playbackRates.findIndex((rate) => rate === current);
@@ -763,6 +767,7 @@ export const ChatPanelMediaPlayer = ({
   pending = false,
   tone = "light",
 }: ChatPanelMediaPlayerProps) => {
+  const messages = useCommaMessages();
   const { instant, run } = useInstantInteractionMotion();
   const { beginScrubbing, endScrubbing } = controller;
   const keyboardFocusMotion = useKeyboardFocusMotion();
@@ -789,10 +794,12 @@ export const ChatPanelMediaPlayer = ({
     "--chat-panel-media-progress": `${progress}%`,
   } as CSSProperties;
   const fullWindowShortcut = resolveMediaFullWindowShortcut();
-  const mediaLabel = kind === "audio" ? "Audio" : "Video";
-  const progressLabel = `${formatMediaTime(
-    controller.currentTime
-  )} of ${formatMediaTime(controller.duration)}`;
+  const audio = kind === "audio";
+  const item = audio ? messages.media_audio_name() : messages.media_video_name();
+  const progressLabel = messages.media_progress_of({
+    current: formatMediaTime(controller.currentTime),
+    total: formatMediaTime(controller.duration),
+  });
 
   useEffect(
     () => () => {
@@ -976,7 +983,10 @@ export const ChatPanelMediaPlayer = ({
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Shortcut keys bubble from focusable controls inside this playback group.
     <fieldset
       aria-busy={pending || undefined}
-      aria-label={label ?? `${mediaLabel} playback controls`}
+      aria-label={
+        label ??
+        (audio ? messages.media_audio_controls() : messages.media_video_controls())
+      }
       className="chat-panel-media-player @container"
       data-controls-pinned={controlsPinned ? "true" : "false"}
       data-instant-motion={instant ? "true" : "false"}
@@ -995,13 +1005,21 @@ export const ChatPanelMediaPlayer = ({
         )}
       >
         <MediaControlTooltip
-          content={controller.isPlaying ? "Pause" : "Play"}
+          content={
+            controller.isPlaying
+              ? messages.whiteboard_video_pause()
+              : messages.whiteboard_video_play()
+          }
           shortcut={mediaControlShortcuts.play}
         >
           <button
             aria-busy={pending || undefined}
             aria-keyshortcuts="Space"
-            aria-label={controller.isPlaying ? `Pause ${kind}` : `Play ${kind}`}
+            aria-label={
+              controller.isPlaying
+                ? messages.media_pause_item({ item })
+                : messages.media_play_item({ item })
+            }
             className={mediaControlClassName}
             {...buttonPressFeedback}
             onClick={(event) =>
@@ -1019,12 +1037,16 @@ export const ChatPanelMediaPlayer = ({
         <MediaVolumeControl
           buttonClassName={mediaControlClassName}
           labels={{
-            muted: "Muted. Change volume",
-            mute: "Mute",
-            popover: `${mediaLabel} volume controls`,
-            slider: `${mediaLabel} volume`,
-            unmute: "Unmute",
-            volume: (percent) => `Volume ${percent}%`,
+            muted: messages.media_muted_change_volume(),
+            mute: messages.onboarding_sound_mute(),
+            popover: audio
+              ? messages.media_audio_volume_controls()
+              : messages.media_video_volume_controls(),
+            slider: audio
+              ? messages.media_audio_volume()
+              : messages.media_video_volume(),
+            unmute: messages.onboarding_sound_unmute(),
+            volume: (percent) => messages.media_volume({ value: String(percent) }),
           }}
           onOpenChange={setVolumePopoverOpen}
           onToggleMuted={controller.toggleMuted}
@@ -1054,7 +1076,9 @@ export const ChatPanelMediaPlayer = ({
             <span className="chat-panel-media-progress-thumb" />
           </span>
           <input
-            aria-label={`${mediaLabel} playback position`}
+            aria-label={
+              audio ? messages.media_audio_position() : messages.media_video_position()
+            }
             aria-valuetext={progressLabel}
             className="chat-panel-media-progress"
             data-no-press-feedback
@@ -1081,13 +1105,13 @@ export const ChatPanelMediaPlayer = ({
         </time>
         <MediaControlTooltip
           composite
-          content="Playback speed"
+          content={messages.whiteboard_video_speed()}
           shortcut={mediaControlShortcuts.playbackSpeed}
         >
           <MenuTrigger isOpen={rateMenuOpen} onOpenChange={handleRateMenuOpenChange}>
             <AriaButton
               aria-keyshortcuts="Comma Period"
-              aria-label={`Playback speed ${formatPlaybackRate(controller.playbackRate)}`}
+              aria-label={`${messages.whiteboard_video_speed()} ${formatPlaybackRate(controller.playbackRate)}`}
               className={cx(
                 controlBaseClassName,
                 "chat-panel-media-speed-control w-6xl min-w-6xl",
@@ -1143,7 +1167,7 @@ export const ChatPanelMediaPlayer = ({
                 ref={ratePopoverPresenceRef}
               >
                 <Menu
-                  aria-label="Playback speed"
+                  aria-label={messages.whiteboard_video_speed()}
                   className="chat-panel-media-rate-menu text-xs"
                   disallowEmptySelection
                   onAction={(key) => {
@@ -1189,9 +1213,12 @@ export const ChatPanelMediaPlayer = ({
           />
         ) : null}
         {onExpand ? (
-          <MediaControlTooltip content="Full window" shortcut={fullWindowShortcut.keys}>
+          <MediaControlTooltip
+            content={messages.ui_video_picture_in_picture_full_window()}
+            shortcut={fullWindowShortcut.keys}
+          >
             <button
-              aria-label="Full window"
+              aria-label={messages.ui_video_picture_in_picture_full_window()}
               className={mediaControlClassName}
               data-slot="chat-panel-video-expand"
               {...buttonPressFeedback}

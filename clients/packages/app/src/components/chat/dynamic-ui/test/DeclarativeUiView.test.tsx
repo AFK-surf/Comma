@@ -2,9 +2,13 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock, type VirtualUiClock } from "@comma/ui/clock/virtual";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  DeclarativeUiPayload,
-  ViewSize,
+import {
+  cirHasExplicitMedium,
+  evaluateWhen,
+  tileParts,
+  type DeclarativeUiPayload,
+  type ViewNode,
+  type ViewSize,
 } from "@comma/chat-contract/dynamic-ui-view";
 import chatWidgets from "../../../../../../../shared/chat-widgets.json";
 import homeWidgets from "../../../../../../../shared/home-widgets.json";
@@ -329,7 +333,7 @@ const pressed = () =>
 describe("DeclarativeUiView in a Home tile", () => {
   it("lays one widget out for each size", () => {
     const labeling = widgets["blind-labeling"]!;
-    const { rerender } = render(drawAt(labeling, "regular"));
+    const { rerender } = render(drawAt(labeling, "small"));
     expect(screen.getByText("34")).toBeTruthy();
     expect(screen.getByText("of 120")).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
@@ -372,11 +376,11 @@ describe("DeclarativeUiView in a Home tile", () => {
   it("says how far a bar is where no words stand over it", () => {
     const bar = { type: "progress", value: 5, max: 8, steps: 8 } as const;
     const payload = { version: 5, summary: "s", view: bar };
-    const { rerender } = render(drawAt(payload, "regular"));
+    const { rerender } = render(drawAt(payload, "small"));
     const meter = screen.getByRole("progressbar");
     expect(meter.getAttribute("aria-valuenow")).toBe("5");
     expect(meter.getAttribute("aria-valuemax")).toBe("8");
-    rerender(drawAt({ ...payload, view: { ...bar, valueText: "5 of 8" } }, "regular"));
+    rerender(drawAt({ ...payload, view: { ...bar, valueText: "5 of 8" } }, "small"));
     expect(screen.getByText("5 of 8")).toBeTruthy();
     expect(screen.queryByRole("progressbar")).toBeNull();
   });
@@ -384,7 +388,7 @@ describe("DeclarativeUiView in a Home tile", () => {
   it("draws every shared widget at every size", () => {
     const onError = vi.fn();
     for (const [name, payload] of Object.entries({ ...widgets, ...chatWidgets }))
-      for (const size of ["regular", "large", "expanded", "chat"] as const) {
+      for (const size of ["small", "large", "expanded", "chat"] as const) {
         const { container, unmount } = render(
           drawAt(payload as DeclarativeUiPayload, size, { onError })
         );
@@ -589,7 +593,7 @@ describe("DeclarativeUiView in a Home tile", () => {
             children: [{ type: "metric", value: "42" }],
           },
         },
-        "regular"
+        "small"
       )
     );
     const header = container.querySelector("header")!;
@@ -632,11 +636,749 @@ describe("DeclarativeUiView in a Home tile", () => {
               children: [{ type: "text", text: "ok" }],
             },
           },
-          "regular"
+          "small"
         )
       );
       expect(badContainer.querySelector("img")).toBeNull();
       unmountBad();
     }
+  });
+
+  it("contracts wide tables in Small tiles by column priority while keeping all columns at Medium/Large", () => {
+    const latencyPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Service latency",
+      view: {
+        type: "surface",
+        title: "Service latency",
+        children: [
+          {
+            type: "table",
+            columns: ["Service", "Owner", "p95", "Errors"],
+            rows: [
+              ["checkout-api", "Kai", "182 ms", "0.02%"],
+              ["search", "Mia", "96 ms", "0.11%"],
+            ],
+          },
+        ],
+      },
+    };
+
+    const smallView = render(drawAt(latencyPayload, "small"));
+    const smallHeaders = Array.from(smallView.container.querySelectorAll("th")).map(
+      (th) => th.textContent
+    );
+    expect(smallHeaders).toEqual(["Service", "p95"]);
+    expect(smallView.queryByText("Owner")).toBeNull();
+    expect(smallView.queryByText("Errors")).toBeNull();
+    expect(smallView.getByText("182 ms")).toBeTruthy();
+    smallView.unmount();
+
+    for (const wideSize of ["medium", "large"] as const) {
+      const wideView = render(drawAt(latencyPayload, wideSize));
+      const wideHeaders = Array.from(wideView.container.querySelectorAll("th")).map(
+        (th) => th.textContent
+      );
+      expect(wideHeaders).toEqual(["Service", "Owner", "p95", "Errors"]);
+      wideView.unmount();
+    }
+
+    // Without a numeric column, prefer the first status/toned/badge column over secondary text.
+    const statusPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Rollout status",
+      view: {
+        type: "surface",
+        title: "Rollout status",
+        children: [
+          {
+            type: "table",
+            columns: ["Service", "Owner", "Region", "Status"],
+            rows: [
+              ["checkout-api", "Kai", "us-east", { text: "Degraded", tone: "warning" }],
+              ["search", "Mia", "eu-west", { text: "Healthy", tone: "success" }],
+            ],
+          },
+        ],
+      },
+    };
+    const statusSmall = render(drawAt(statusPayload, "small"));
+    expect(
+      Array.from(statusSmall.container.querySelectorAll("th")).map(
+        (th) => th.textContent
+      )
+    ).toEqual(["Service", "Status"]);
+    expect(statusSmall.getByText("Degraded")).toBeTruthy();
+    statusSmall.unmount();
+
+    // All-text fallback keeps primary + first secondary column.
+    const textOnlyPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Roster",
+      view: {
+        type: "surface",
+        title: "Roster",
+        children: [
+          {
+            type: "table",
+            columns: ["Name", "Role", "Team"],
+            rows: [["Lin", "Lead", "Core"]],
+          },
+        ],
+      },
+    };
+    const textSmall = render(drawAt(textOnlyPayload, "small"));
+    expect(
+      Array.from(textSmall.container.querySelectorAll("th")).map((th) => th.textContent)
+    ).toEqual(["Name", "Role"]);
+    textSmall.unmount();
+  });
+
+  it("keeps legacy v5 regular/large, unconditional, Match, and explicit-medium cards non-empty across Small/Medium/Large/Expanded", () => {
+    // 1. Legacy v5 card with $size=regular and $size=large|expanded (no explicit medium) + observedAt
+    const legacyStars: DeclarativeUiPayload = {
+      version: 5,
+      summary: "design-dna stars",
+      view: {
+        type: "surface",
+        title: "design-dna stars",
+        observedAt: "2026-12-30T02:54:00Z",
+        children: [
+          {
+            type: "metric",
+            label: "GitHub Stars",
+            value: "1,248",
+            delta: { value: "+42", direction: "up", good: true },
+            when: "$size=regular",
+          },
+          {
+            type: "chart",
+            chart: "line",
+            labels: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            values: [1180, 1192, 1205, 1218, 1226, 1235, 1248],
+            when: "$size=regular",
+          },
+          {
+            type: "grid",
+            cols: 2,
+            when: "$size=large|expanded",
+            children: [
+              {
+                type: "metric",
+                label: "Stars",
+                value: "1,248",
+                delta: { value: "+42", direction: "up", good: true },
+              },
+              { type: "metric", label: "Forks", value: "184" },
+            ],
+          },
+          {
+            type: "table",
+            when: "$size=large|expanded",
+            columns: ["Metric", "7d", "30d"],
+            rows: [
+              ["Stars", "+42", "+168"],
+              ["Forks", "+6", "+21"],
+            ],
+          },
+        ],
+      },
+    };
+    for (const sz of ["small", "medium"] as const) {
+      const v = render(drawAt(legacyStars, sz));
+      expect(v.getByText("1,248")).toBeTruthy();
+      expect(v.container.querySelector("figure")).toBeTruthy();
+      expect(v.queryByText("Forks")).toBeNull();
+      v.unmount();
+    }
+    for (const sz of ["large", "expanded"] as const) {
+      const v = render(drawAt(legacyStars, sz));
+      expect(v.getByText("1,248")).toBeTruthy();
+      expect(v.getAllByText("Forks").length).toBeGreaterThanOrEqual(2);
+      expect(v.getByText("+168")).toBeTruthy();
+      v.unmount();
+    }
+
+    // 2. Legacy v5 single-branch card (no when) renders at every size
+    const noWhen: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Uptime",
+      view: {
+        type: "surface",
+        title: "Uptime",
+        children: [{ type: "metric", value: "99.98%", label: "30d SLA" }],
+      },
+    };
+    for (const sz of ["small", "medium", "large", "expanded"] as const) {
+      const v = render(drawAt(noWhen, sz));
+      expect(v.getByText("99.98%")).toBeTruthy();
+      v.unmount();
+    }
+
+    // 3. Legacy CIR Match with only { regular, large } falls back cleanly at Medium and Expanded
+    const legacyMatch = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Legacy Match",
+      clock: "none" as const,
+      consts: [1],
+      data: {},
+      state: {},
+      exprs: [],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "Legacy Match" }, children: [1] },
+        { type: "Match" as const, cases: { regular: 2, large: 3 } },
+        { type: "Metric" as const, props: { label: "Compact", value: "42" } },
+        { type: "Metric" as const, props: { label: "Full", value: "420" } },
+      ],
+      root: 0,
+    };
+    for (const [sz, want] of [
+      ["small", "42"],
+      ["medium", "42"],
+      ["large", "420"],
+      ["expanded", "420"],
+    ] as const) {
+      const v = render(drawAt(legacyMatch as unknown as DeclarativeUiPayload, sz));
+      expect(v.getByText(want)).toBeTruthy();
+      v.unmount();
+    }
+
+    // 4. Explicit medium branch (v5 $size=medium and CIR Match.cases.medium) strictly hits medium
+    const explicitMediumV5: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Explicit Medium",
+      view: {
+        type: "surface",
+        title: "Explicit Medium",
+        children: [
+          { type: "text", text: "SMALL-ONLY", when: "$size=regular" },
+          { type: "text", text: "MEDIUM-CUSTOM", when: "$size=medium" },
+          { type: "text", text: "LARGE-ONLY", when: "$size=large|expanded" },
+        ],
+      },
+    };
+    const emMed = render(drawAt(explicitMediumV5, "medium"));
+    expect(emMed.getByText("MEDIUM-CUSTOM")).toBeTruthy();
+    expect(emMed.queryByText("SMALL-ONLY")).toBeNull();
+    expect(emMed.queryByText("LARGE-ONLY")).toBeNull();
+    emMed.unmount();
+
+    const explicitMediumCir = {
+      ...legacyMatch,
+      nodes: [
+        { type: "Surface" as const, props: { title: "Explicit CIR" }, children: [1] },
+        { type: "Match" as const, cases: { regular: 2, medium: 3, large: 4 } },
+        { type: "Text" as const, props: { text: "CIR-SMALL" } },
+        { type: "Text" as const, props: { text: "CIR-MEDIUM" } },
+        { type: "Text" as const, props: { text: "CIR-LARGE" } },
+      ],
+    };
+    const ecMed = render(
+      drawAt(explicitMediumCir as unknown as DeclarativeUiPayload, "medium")
+    );
+    expect(ecMed.getByText("CIR-MEDIUM")).toBeTruthy();
+    expect(ecMed.queryByText("CIR-SMALL")).toBeNull();
+    expect(ecMed.queryByText("CIR-LARGE")).toBeNull();
+    ecMed.unmount();
+  });
+
+  it("PR 3C R2: reachable explicit-medium detection, Match->Stack expansion, empty-Chart guard, date vs numeric table parity, and viewTree defaults", () => {
+    // 1. Reachable-subtree explicit-medium detection: inline when / ref / const vs orphan exprs
+    const inlineMediumCir = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Inline medium",
+      clock: "none" as const,
+      consts: ["medium"],
+      data: {},
+      state: {},
+      exprs: [["eq", ["env", "size"], ["const", 0]]],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "Inline" }, children: [1, 2] },
+        {
+          type: "Text" as const,
+          when: ["eq", ["env", "size"], "regular"],
+          props: { text: "REG-BRANCH" },
+        },
+        {
+          type: "Text" as const,
+          when: ["eq", ["env", "size"], "medium"],
+          props: { text: "MED-INLINE" },
+        },
+      ],
+      root: 0,
+    };
+    expect(cirHasExplicitMedium(inlineMediumCir as never)).toBe(true);
+    const inMed = render(
+      drawAt(inlineMediumCir as unknown as DeclarativeUiPayload, "medium")
+    );
+    expect(inMed.getByText("MED-INLINE")).toBeTruthy();
+    expect(inMed.queryByText("REG-BRANCH")).toBeNull();
+    inMed.unmount();
+
+    const refConstMediumCir = {
+      ...inlineMediumCir,
+      nodes: [
+        { type: "Surface" as const, props: { title: "RefConst" }, children: [1, 2] },
+        {
+          type: "Text" as const,
+          when: ["eq", ["env", "size"], "regular"],
+          props: { text: "REG-ONLY" },
+        },
+        {
+          type: "Text" as const,
+          when: ["ref", 0],
+          props: { text: "MED-REF-CONST" },
+        },
+      ],
+    };
+    expect(cirHasExplicitMedium(refConstMediumCir as never)).toBe(true);
+
+    // Unreferenced orphan exprs entry comparing against "medium" MUST NOT poison a legacy card
+    const orphanExprCir = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Orphan expr",
+      clock: "none" as const,
+      consts: [1],
+      data: {},
+      state: {},
+      exprs: [["eq", ["env", "size"], "medium"]],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "Orphan" }, children: [1] },
+        {
+          type: "Text" as const,
+          when: ["eq", ["env", "size"], "regular"],
+          props: { text: "LEGACY-VISIBLE" },
+        },
+      ],
+      root: 0,
+    };
+    expect(cirHasExplicitMedium(orphanExprCir as never)).toBe(false);
+    const orphMed = render(
+      drawAt(orphanExprCir as unknown as DeclarativeUiPayload, "medium")
+    );
+    expect(orphMed.getByText("LEGACY-VISIBLE")).toBeTruthy();
+    orphMed.unmount();
+
+    // 2. Date + numeric 3-col table with placeholder ("—") selects numeric Latency (not Date) & keeps right-align
+    const dateLatencyPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Deploys",
+      view: {
+        type: "surface",
+        title: "Deploys",
+        children: [
+          {
+            type: "table",
+            columns: ["Service", "Date", "Latency", "Note"],
+            rows: [
+              ["api", "2026-12-30", "182 ms", "7/7 passed"],
+              ["web", "2026-12-29", "—", "10:00-10:30"],
+            ],
+          },
+        ],
+      },
+    };
+    const dlSmall = render(drawAt(dateLatencyPayload, "small"));
+    const headers = Array.from(dlSmall.container.querySelectorAll("th"));
+    expect(headers.map((th) => th.textContent)).toEqual(["Service", "Latency"]);
+    expect(headers[1]!.className).toContain("text-right");
+    dlSmall.unmount();
+
+    // 3. Empty Chart next to Metric does NOT trigger Medium 2-col split
+    const emptyChartCir = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Empty Chart",
+      clock: "none" as const,
+      consts: [1],
+      data: {},
+      state: {},
+      exprs: [],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "Weight" }, children: [1, 2] },
+        { type: "Metric" as const, props: { value: "71.4", unit: "kg" } },
+        {
+          type: "Chart" as const,
+          props: { chart: "line", labels: [], values: [] },
+        },
+      ],
+      root: 0,
+    };
+    const ecEmpty = render(
+      drawAt(emptyChartCir as unknown as DeclarativeUiPayload, "medium")
+    );
+    expect(ecEmpty.getByText("71.4")).toBeTruthy();
+    expect(ecEmpty.container.querySelector(".max-w-\\[48\\%\\]")).toBeNull();
+    ecEmpty.unmount();
+
+    // 4. viewTree.ts evaluateWhen & tileParts default hasExplicitMedium = false
+    expect(evaluateWhen("$size=regular", {}, "medium")).toBe(true);
+    expect(evaluateWhen("$size=regular", {}, "medium", true)).toBe(false);
+    const stackedNodes: ViewNode[] = [
+      {
+        type: "stack",
+        when: "$size=regular",
+        children: [{ type: "metric", value: "42" }],
+      },
+      {
+        type: "stack",
+        when: "$size=large|expanded",
+        children: [{ type: "metric", value: "420" }],
+      },
+    ];
+    expect(tileParts(stackedNodes, "medium")).toEqual([
+      { type: "metric", value: "42" },
+    ]);
+    expect(tileParts(stackedNodes, "medium", true)).toEqual(stackedNodes);
+  });
+
+  it("PR 3C R3: Large/Expanded focus stability, strict expr-slot scanning & ref deref, narrow Small table floor, U+202F numeric, and empty chart title", () => {
+    // 1. P1-1: Large <-> Expanded preserves Input DOM identity & focus across Match, Match->Stack, and hidden siblings;
+    // typing first char in Large when a preceding sibling toggles `when` does NOT unmount or blur Input.
+    const focusMatchStackCir = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Focus Match Stack",
+      clock: "none" as const,
+      consts: [""],
+      data: {},
+      state: { draft: { type: "string" as const, init: "", persist: true } },
+      exprs: [
+        ["neq", ["state", "draft"], ""],
+        ["env", "event"],
+      ],
+      handlers: [[["set", "draft", 1]]],
+      nodes: [
+        { type: "Surface" as const, props: { title: "Notes" }, children: [1] },
+        { type: "Match" as const, cases: { regular: 2, large: 2 } },
+        { type: "Stack" as const, children: [3, 4] },
+        {
+          type: "Text" as const,
+          when: 0,
+          props: { text: "Draft non-empty" },
+        },
+        {
+          type: "Input" as const,
+          props: {
+            label: "Note",
+            placeholder: "Type note",
+            value: { $expr: ["state", "draft"] },
+          },
+          onChange: 0,
+        },
+      ],
+      root: 0,
+    };
+
+    const focusView = render(
+      drawAt(focusMatchStackCir as unknown as DeclarativeUiPayload, "large")
+    );
+    const inputBefore = focusView.getByPlaceholderText("Type note") as HTMLInputElement;
+    inputBefore.focus();
+    expect(document.activeElement).toBe(inputBefore);
+
+    // Type first character in Large -> preceding Text toggles from hidden to visible, Input stays mounted & focused
+    fireEvent.change(inputBefore, { target: { value: "a" } });
+    expect(focusView.getByText("Draft non-empty")).toBeTruthy();
+    const inputAfterType = focusView.getByPlaceholderText(
+      "Type note"
+    ) as HTMLInputElement;
+    expect(inputAfterType).toBe(inputBefore);
+    expect(document.activeElement).toBe(inputBefore);
+
+    // Resize Large -> Expanded -> Large: Input stays mounted & focused across Match -> Stack
+    focusView.rerender(
+      drawAt(focusMatchStackCir as unknown as DeclarativeUiPayload, "expanded")
+    );
+    expect(focusView.getByPlaceholderText("Type note")).toBe(inputBefore);
+    expect(document.activeElement).toBe(inputBefore);
+    focusView.rerender(
+      drawAt(focusMatchStackCir as unknown as DeclarativeUiPayload, "large")
+    );
+    expect(focusView.getByPlaceholderText("Type note")).toBe(inputBefore);
+    expect(document.activeElement).toBe(inputBefore);
+    focusView.unmount();
+
+    // Direct Surface children with hidden sibling before Input in Large
+    const directSiblingCir = {
+      ...focusMatchStackCir,
+      nodes: [
+        { type: "Surface" as const, props: { title: "Direct" }, children: [1, 2] },
+        { type: "Text" as const, when: 0, props: { text: "Visible now" } },
+        {
+          type: "Input" as const,
+          props: {
+            label: "Direct note",
+            placeholder: "Direct input",
+            value: { $expr: ["state", "draft"] },
+          },
+          onChange: 0,
+        },
+      ],
+    };
+    const directView = render(
+      drawAt(directSiblingCir as unknown as DeclarativeUiPayload, "large")
+    );
+    const directInput = directView.getByPlaceholderText(
+      "Direct input"
+    ) as HTMLInputElement;
+    directInput.focus();
+    fireEvent.change(directInput, { target: { value: "x" } });
+    expect(directView.getByText("Visible now")).toBeTruthy();
+    expect(directView.getByPlaceholderText("Direct input")).toBe(directInput);
+    expect(document.activeElement).toBe(directInput);
+    directView.rerender(
+      drawAt(directSiblingCir as unknown as DeclarativeUiPayload, "expanded")
+    );
+    expect(directView.getByPlaceholderText("Direct input")).toBe(directInput);
+    expect(document.activeElement).toBe(directInput);
+    directView.unmount();
+
+    // 2. P1-2: Never chase `["const", 0]` or bare numeric literals `["eq", 0, 0]` into orphan `exprs[0]`;
+    // deref `["ref", id]` -> `["const", 0]` and `["ref", id]` -> `["env", "size"]` identically in scan & eval.
+    const orphanWithConstZero = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Const zero",
+      clock: "none" as const,
+      consts: ["regular"],
+      data: {},
+      state: {},
+      exprs: [["eq", ["env", "size"], "medium"]],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "Const0" }, children: [1, 2] },
+        {
+          type: "Text" as const,
+          when: ["eq", ["env", "size"], ["const", 0]],
+          props: { text: "CONST-REG-VISIBLE" },
+        },
+        {
+          type: "Text" as const,
+          when: ["eq", 0, 0],
+          props: { text: "NUM-ZERO-VISIBLE" },
+        },
+      ],
+      root: 0,
+    };
+    expect(cirHasExplicitMedium(orphanWithConstZero as never)).toBe(false);
+    const czView = render(
+      drawAt(orphanWithConstZero as unknown as DeclarativeUiPayload, "medium")
+    );
+    expect(czView.getByText("CONST-REG-VISIBLE")).toBeTruthy();
+    expect(czView.getByText("NUM-ZERO-VISIBLE")).toBeTruthy();
+    czView.unmount();
+
+    const refToConstMedium = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Ref const medium",
+      clock: "none" as const,
+      consts: ["medium"],
+      data: {},
+      state: {},
+      exprs: [["const", 0]],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "RefConstMed" }, children: [1, 2] },
+        {
+          type: "Text" as const,
+          when: ["eq", ["env", "size"], "regular"],
+          props: { text: "REG-HIDDEN" },
+        },
+        {
+          type: "Text" as const,
+          when: ["eq", ["env", "size"], ["ref", 0]],
+          props: { text: "REF-CONST-MED" },
+        },
+      ],
+      root: 0,
+    };
+    expect(cirHasExplicitMedium(refToConstMedium as never)).toBe(true);
+    const rcmView = render(
+      drawAt(refToConstMedium as unknown as DeclarativeUiPayload, "medium")
+    );
+    expect(rcmView.getByText("REF-CONST-MED")).toBeTruthy();
+    expect(rcmView.queryByText("REG-HIDDEN")).toBeNull();
+    rcmView.unmount();
+
+    const refEnvSizeLegacy = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Ref env size",
+      clock: "none" as const,
+      consts: ["regular"],
+      data: {},
+      state: {},
+      exprs: [["env", "size"]],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "RefEnv" }, children: [1] },
+        {
+          type: "Text" as const,
+          when: ["eq", ["ref", 0], ["const", 0]],
+          props: { text: "REF-ENV-LEGACY-OK" },
+        },
+      ],
+      root: 0,
+    };
+    expect(cirHasExplicitMedium(refEnvSizeLegacy as never)).toBe(false);
+    const relView = render(
+      drawAt(refEnvSizeLegacy as unknown as DeclarativeUiPayload, "medium")
+    );
+    expect(relView.getByText("REF-ENV-LEGACY-OK")).toBeTruthy();
+    relView.unmount();
+
+    // 3. P1-3: Narrow Small 2-col Grid removes hardcoded 40px secondary floor so col 0 keeps >= 28px
+    const narrowGridTable: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Narrow",
+      view: {
+        type: "surface",
+        title: "Narrow",
+        children: [
+          {
+            type: "grid",
+            cols: 2,
+            children: [
+              {
+                type: "table",
+                columns: ["Svc", "p95"],
+                rows: [["checkout-api", "1234567890 ms"]],
+              },
+              { type: "metric", value: "99%" },
+            ],
+          },
+        ],
+      },
+    };
+    const ngView = render(drawAt(narrowGridTable, "small"));
+    const secHeadSpan = ngView.container.querySelector(
+      "th:nth-child(2) > span"
+    ) as HTMLElement | null;
+    expect(secHeadSpan).toBeTruthy();
+    expect(parseFloat(secHeadSpan!.style.maxWidth)).toBeLessThan(40);
+    ngView.unmount();
+
+    // 4. P2-1: U+202F narrow no-break space numeric parity (and tab rejected)
+    const nbspTable: DeclarativeUiPayload = {
+      version: 5,
+      summary: "NBSP",
+      view: {
+        type: "surface",
+        title: "NBSP",
+        children: [
+          {
+            type: "table",
+            columns: ["Svc", "BadTab", "Latency"],
+            rows: [["api", "1\t200 ms", "1\u202F200 ms"]],
+          },
+        ],
+      },
+    };
+    const nbspView = render(drawAt(nbspTable, "small"));
+    expect(
+      Array.from(nbspView.container.querySelectorAll("th")).map((th) => th.textContent)
+    ).toEqual(["Svc", "Latency"]);
+    nbspView.unmount();
+
+    // 5. P2-2: Chart with empty evaluated title `""` uses 24px floor (not 54px)
+    const emptyTitleChartCir = {
+      version: 6 as const,
+      format: "cir/1" as const,
+      summary: "Empty title chart",
+      clock: "none" as const,
+      consts: [""],
+      data: {},
+      state: {},
+      exprs: [["const", 0]],
+      handlers: [],
+      nodes: [
+        { type: "Surface" as const, props: { title: "EmptyTitle" }, children: [1, 2] },
+        { type: "Text" as const, props: { role: "label", text: "Trend" } },
+        {
+          type: "Chart" as const,
+          props: {
+            chart: "line",
+            title: { $expr: 0 },
+            labels: ["Mon", "Tue", "Wed"],
+            values: [1, 2, 3],
+          },
+        },
+      ],
+      root: 0,
+    };
+    const etView = render(
+      drawAt(emptyTitleChartCir as unknown as DeclarativeUiPayload, "small")
+    );
+    const fig = etView.container.querySelector("figure") as HTMLElement;
+    expect(fig.style.minHeight).toBe("24px");
+    // Group wrapper minHeight: SUB_LINE (18) + GAP_PX.xs (4) + 24 = 46px (not 76px)
+    expect((fig.parentElement as HTMLElement).style.minHeight).toBe("46px");
+    etView.unmount();
+  });
+
+  it("renders refresh action buttons only when onRefresh is wired and invokes onRefresh without drafting chat", async () => {
+    const starter: DeclarativeUiPayload = {
+      version: 5,
+      summary: "GitHub starter",
+      view: {
+        type: "surface",
+        title: "GitHub",
+        children: [
+          { type: "text", text: "Tap Update now" },
+          {
+            type: "button",
+            label: "Update now",
+            variant: "secondary",
+            action: { refresh: true },
+          },
+        ],
+      },
+    };
+
+    const onRequest = vi.fn();
+    const onRefresh = vi.fn();
+
+    // Without onRefresh (e.g. chat surface), refresh button is omitted
+    const hiddenView = render(
+      <DeclarativeUiView
+        payload={starter}
+        size="chat"
+        locale="en"
+        onSaveState={() => {}}
+        onRequest={onRequest}
+        onOpenLink={() => {}}
+        onError={() => {}}
+      />
+    );
+    expect(hiddenView.queryByRole("button", { name: "Update now" })).toBeNull();
+    hiddenView.unmount();
+
+    // With onRefresh (Home tile / expanded panel), clicking triggers onRefresh only
+    const shownView = render(
+      <DeclarativeUiView
+        payload={starter}
+        size="large"
+        locale="en"
+        onSaveState={() => {}}
+        onRequest={onRequest}
+        onOpenLink={() => {}}
+        onError={() => {}}
+        onRefresh={onRefresh}
+      />
+    );
+    const btn = shownView.getByRole("button", { name: "Update now" });
+    fireEvent.click(btn);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(onRequest).not.toHaveBeenCalled();
+    shownView.unmount();
   });
 });

@@ -8,6 +8,26 @@ defmodule BillingStripe.PriceSync do
     end)
   end
 
+  @doc "Set the sale flag on a synchronized Stripe price."
+  def update_purchasable(price_id, purchasable, command_id) when is_boolean(purchasable) do
+    with {:ok, config} <- config() do
+      params = %{metadata: %{"comma_purchasable" => to_string(purchasable)}}
+
+      opts =
+        stripe_opts(config) ++
+          [
+            headers: %{"Idempotency-Key" => "comma:price:#{command_id}"},
+            connect_timeout: 3_000,
+            recv_timeout: 8_000
+          ]
+
+      case config.api.update_price(price_id, params, opts) do
+        {:ok, _price} -> :ok
+        {:error, _reason} -> {:error, :stripe_price_update_failed}
+      end
+    end
+  end
+
   defp do_sync_catalog(catalog, opts) do
     cond do
       opts[:dry_run] -> validate_catalog(catalog, opts)

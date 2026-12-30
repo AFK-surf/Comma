@@ -1,4 +1,12 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBftApi } from "../src/api";
@@ -11,6 +19,7 @@ import {
   validateSlackCredential,
 } from "../src/slackSetup";
 import { buildOpenSlackHref } from "../src/TeamOnboardingPage";
+import { DEFAULT_MONOID_ORIGIN, resolveMonoidOrigin } from "../src/useMonoidConnect";
 import {
   isValidSlackConfigToken,
   previewSlackBotName,
@@ -813,7 +822,7 @@ describe("TeamOnboardingPage — S1 single-token default, error handling & S2a/S
         document.dispatchEvent(new Event("visibilitychange"));
         document.dispatchEvent(new Event("visibilitychange"));
       });
-      await screen.findByRole("heading", { name: "先让 Comma 看一两个频道" });
+      await screen.findByRole("heading", { name: "先选一两个频道" });
       expect(getAfterSaveCount).toBe(1);
       expect(botCheckCalls).toBe(1);
     } finally {
@@ -931,7 +940,7 @@ describe("TeamOnboardingPage — S3 cross-day resume & visibilitychange auto-rec
       document.dispatchEvent(new Event("visibilitychange"));
     });
 
-    await screen.findByRole("heading", { name: "先让 Comma 看一两个频道" });
+    await screen.findByRole("heading", { name: "先选一两个频道" });
     await screen.findByRole("checkbox", { name: "#eng" });
     expect(botCheckCalls).toBe(1);
   });
@@ -1154,14 +1163,12 @@ describe("TeamOnboardingPage — S4 channel picker, custom menu, external locks 
     await screen.findByRole("heading", { name: "已进 3 个频道" });
     expect(reportCalls).toHaveLength(1);
 
-    // S5 collapsible tools row expands to show Monoid bound-offline status
-    expect(screen.queryByText("已绑定（离线）")).toBeNull();
-    await user.click(screen.getByRole("button", { name: /顺手连上工具/ }));
-    expect(screen.getByText("已绑定（离线）")).toBeInTheDocument();
+    // S5 shows GitHub row directly (uncollapsed) and Monoid status line in alt
+    expect(screen.getByText("GitHub")).toBeInTheDocument();
 
     // "Add more channels" returns to S4
     await user.click(screen.getByRole("button", { name: "再加几个频道" }));
-    await screen.findByRole("heading", { name: "先让 Comma 看一两个频道" });
+    await screen.findByRole("heading", { name: "先选一两个频道" });
   });
 
   it("recovers from S5 partial failure + bot-checks 503 via recheck action before retrying remaining failed channels (report still triggered once)", async () => {
@@ -1486,7 +1493,7 @@ describe("TeamOnboardingPage — R1-R6 invariants preserved", () => {
 
     oauthRecovered = true;
     await user.click(await screen.findByRole("button", { name: "再查一次" }));
-    await screen.findByRole("heading", { name: "先让 Comma 看一两个频道" });
+    await screen.findByRole("heading", { name: "先选一两个频道" });
   });
 
   it("blocks channel join while initial bot-checks is pending, latches token_invalid across skipped, and repairs credentials with exact app_id check", async () => {
@@ -1596,12 +1603,10 @@ describe("TeamOnboardingPage — R1-R6 invariants preserved", () => {
     await screen.findByRole("heading", { name: "Slack 不认这个 Token 了" });
     await user.click(screen.getByRole("button", { name: "再查一次" }));
     await screen.findByRole("heading", { name: "Slack 接口暂时不可用" });
-    expect(
-      screen.queryByRole("heading", { name: "先让 Comma 看一两个频道" })
-    ).toBeNull();
+    expect(screen.queryByRole("heading", { name: "先选一两个频道" })).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "再查一次" }));
-    await screen.findByRole("heading", { name: "先让 Comma 看一两个频道" });
+    await screen.findByRole("heading", { name: "先选一两个频道" });
   });
 
   it("repairs credentials fail in S2b with locked app_id, draft cleanup, single primary CTA, forced bot-checks, and exact app_id OAuth guard", async () => {
@@ -1684,7 +1689,7 @@ describe("TeamOnboardingPage — R1-R6 invariants preserved", () => {
         );
         const beforeSaveChecks = botCheckCount;
         await user.click(screen.getByRole("button", { name: "保存并安装到 Slack" }));
-        await screen.findByRole("heading", { name: "先让 Comma 看一两个频道" });
+        await screen.findByRole("heading", { name: "先选一两个频道" });
         expect(botCheckCount).toBeGreaterThan(beforeSaveChecks);
         if (returnedAppId === "A08K2M4QX7T") {
           expect(openSpy).toHaveBeenCalledTimes(1);
@@ -1773,7 +1778,7 @@ describe("TeamOnboardingPage — R1-R6 invariants preserved", () => {
 
     renderAt("/onboarding/team?org=northstar", fetchMock, "zh_Hans");
 
-    await screen.findByRole("heading", { name: "先让 Comma 看一两个频道" });
+    await screen.findByRole("heading", { name: "先选一两个频道" });
     await waitFor(() => {
       expect(resolveLateAChannels).not.toBeNull();
     });
@@ -2359,6 +2364,21 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
           ],
         });
       }
+      if (url.endsWith("/stillfail") && method === "GET") {
+        return jsonResponse({
+          project: { id: "prj_1", name: "Northstar", role: "admin" },
+          days: 30,
+          stations: [],
+          tasks: [],
+          usage: [],
+          takeover: {
+            enabled: false,
+            device_id: null,
+            ready: false,
+            station_ready: false,
+          },
+        });
+      }
       if (
         url.endsWith("/dashboard/api/v1/onboarding/complete?org=northstar") &&
         method === "POST"
@@ -2379,29 +2399,24 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
     await screen.findByRole("heading", { name: "Joined 2 channels" });
     expect(completeCalls).toBe(0);
 
-    // Expand tools section and check Monoid href points to /stillfail (not /devices)
-    await user.click(screen.getByRole("button", { name: /Connect tools anytime/ }));
-    const monoidLink = screen.getByRole("link", { name: "Connect Monoid Computer" });
-    expect(monoidLink).toHaveAttribute(
-      "href",
-      "/orgs/northstar/projects/prj_1/stillfail"
-    );
+    // S5 shows in-place Monoid connect controls in alt and direct GitHub link
+    expect(await screen.findByRole("button", { name: "Connect it" })).toBeVisible();
     const githubLink = screen.getByRole("link", { name: "Connect GitHub" });
     expect(githubLink).toHaveAttribute(
       "href",
       "/orgs/northstar/projects/prj_1/plugins"
     );
 
-    // Clicking Monoid link when completeWizard fails -> stays on S5, shows error, does NOT navigate
-    await user.click(monoidLink);
+    // Clicking GitHub link when completeWizard fails -> stays on S5, shows error, does NOT navigate
+    await user.click(githubLink);
     await screen.findByText("Complete failed");
     expect(completeCalls).toBe(1);
     expect(window.location.pathname).toBe("/onboarding/team");
 
-    // Clicking Monoid link again when completeWizard succeeds -> navigates to /stillfail
-    await user.click(monoidLink);
+    // Clicking GitHub link again when completeWizard succeeds -> navigates to /plugins
+    await user.click(githubLink);
     await waitFor(() => {
-      expect(window.location.pathname).toBe("/orgs/northstar/projects/prj_1/stillfail");
+      expect(window.location.pathname).toBe("/orgs/northstar/projects/prj_1/plugins");
     });
     expect(completeCalls).toBe(2);
   });
@@ -2458,6 +2473,21 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
           ],
         });
       }
+      if (url.endsWith("/stillfail") && method === "GET") {
+        const isBeta = url.includes("/orgs/beta/");
+        return jsonResponse({
+          project: {
+            id: isBeta ? "prj_2" : "prj_1",
+            name: isBeta ? "Beta" : "Alpha",
+            role: "admin",
+          },
+          days: 30,
+          stations: [],
+          tasks: [],
+          usage: [],
+          takeover: null,
+        });
+      }
       if (url.includes("/onboarding/complete?org=alpha") && method === "POST") {
         completedOrgs.push("alpha");
         return alphaCompletePromise;
@@ -2471,8 +2501,7 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
 
     renderAt("/onboarding/team?org=alpha", fetchMock, "en");
     await screen.findByRole("heading", { name: "Joined 1 channel" });
-    await user.click(screen.getByRole("button", { name: /Connect tools anytime/ }));
-    await user.click(screen.getByRole("link", { name: "Connect Monoid Computer" }));
+    await user.click(await screen.findByRole("link", { name: "Connect GitHub" }));
     expect(completedOrgs).toEqual(["alpha"]);
 
     // Switch org while alpha's completeWizard is still in-flight
@@ -2482,18 +2511,17 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
     await screen.findByText("Beta");
     await screen.findByRole("heading", { name: "Joined 1 channel" });
 
-    // Late alpha resolution must NOT navigate to alpha's /stillfail or pollute beta's state
+    // Late alpha resolution must NOT navigate to alpha's /plugins or pollute beta's state
     await act(async () => {
       resolveAlphaComplete(jsonResponse({ redirect: "/orgs/alpha", notice: null }));
     });
     expect(window.location.pathname).toBe("/onboarding/team");
     expect(window.location.search).toBe("?org=beta");
 
-    // Clicking Monoid link on beta still calls completeWizard("beta") and navigates to beta's /stillfail
-    await user.click(screen.getByRole("button", { name: /Connect tools anytime/ }));
-    await user.click(screen.getByRole("link", { name: "Connect Monoid Computer" }));
+    // Clicking GitHub link on beta still calls completeWizard("beta") and navigates to beta's /plugins
+    await user.click(await screen.findByRole("link", { name: "Connect GitHub" }));
     await waitFor(() => {
-      expect(window.location.pathname).toBe("/orgs/beta/projects/prj_2/stillfail");
+      expect(window.location.pathname).toBe("/orgs/beta/projects/prj_2/plugins");
     });
     expect(completedOrgs).toEqual(["alpha", "beta"]);
   });
@@ -2536,6 +2564,31 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
             ],
           });
         }
+        if (url.endsWith("/stillfail") && method === "GET") {
+          return jsonResponse({
+            project: { id: "prj_1", name: "Northstar", role: "admin" },
+            days: 30,
+            stations: [
+              {
+                id: "dev_1",
+                name: "Monoid A",
+                workspace_id: "ws_1",
+                connected: true,
+                connected_at: 1_700_000_000_000,
+              },
+              {
+                id: "dev_2",
+                name: "Monoid B",
+                workspace_id: "ws_2",
+                connected: false,
+                connected_at: 1_700_000_000_000,
+              },
+            ],
+            tasks: [],
+            usage: [],
+            takeover: null,
+          });
+        }
         if (
           url.endsWith("/dashboard/api/v1/onboarding/complete?org=northstar") &&
           method === "POST"
@@ -2548,18 +2601,17 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
         return errorResponse(404, "not_found", "Not found");
       });
 
-    // Case 1: click Monoid link in S5 -> immediately click "Add more channels" -> resolve completeWizard -> stays on S4 with 0 navigations
+    // Case 1: click Monoid Manage link in S5 -> immediately click "Add more channels" -> resolve completeWizard -> stays on S4 with 0 navigations
     const pushStateSpy = vi.spyOn(window.history, "pushState");
     try {
       renderAt("/onboarding/team?org=northstar", makeFetch(), "en");
       await screen.findByRole("heading", { name: "Joined 1 channel" });
-      await user.click(screen.getByRole("button", { name: /Connect tools anytime/ }));
-      await user.click(screen.getByRole("link", { name: "Connect Monoid Computer" }));
+      await user.click(await screen.findByRole("link", { name: "Manage" }));
       expect(completeCalls).toBe(1);
 
       await user.click(screen.getByRole("button", { name: "Add more channels" }));
       await screen.findByRole("heading", {
-        name: "Pick one or two channels for Comma",
+        name: "Pick one or two channels",
       });
 
       await act(async () => {
@@ -2568,19 +2620,18 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
       expect(window.location.pathname).toBe("/onboarding/team");
       expect(pushStateSpy).not.toHaveBeenCalled();
       expect(
-        screen.getByRole("heading", { name: "Pick one or two channels for Comma" })
+        screen.getByRole("heading", { name: "Pick one or two channels" })
       ).toBeInTheDocument();
 
-      // Case 2: rapid GitHub -> Monoid clicks while completeWizard is in-flight -> 1 POST total, only navigates to /stillfail (1 history entry)
+      // Case 2: rapid GitHub -> Monoid Manage clicks while completeWizard is in-flight -> 1 POST total, only navigates to /stillfail (1 history entry)
       cleanup();
       completeCalls = 0;
       pushStateSpy.mockClear();
       renderAt("/onboarding/team?org=northstar", makeFetch(), "en");
       await screen.findByRole("heading", { name: "Joined 1 channel" });
-      await user.click(screen.getByRole("button", { name: /Connect tools anytime/ }));
 
       await user.click(screen.getByRole("link", { name: "Connect GitHub" }));
-      await user.click(screen.getByRole("link", { name: "Connect Monoid Computer" }));
+      await user.click(await screen.findByRole("link", { name: "Manage" }));
       expect(completeCalls).toBe(1);
 
       await act(async () => {
@@ -2639,6 +2690,21 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
           ],
         });
       }
+      if (url.endsWith("/stillfail") && method === "GET") {
+        return jsonResponse({
+          project: { id: "prj_1", name: "Northstar", role: "admin" },
+          days: 30,
+          stations: [],
+          tasks: [],
+          usage: [],
+          takeover: {
+            enabled: false,
+            device_id: null,
+            ready: false,
+            station_ready: false,
+          },
+        });
+      }
       if (
         url.endsWith("/dashboard/api/v1/onboarding/complete?org=northstar") &&
         method === "POST"
@@ -2675,12 +2741,13 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
     try {
       renderAt("/onboarding/team?org=northstar", fetchMock, "en");
       await screen.findByRole("heading", { name: "Joined 1 channel" });
-      await user.click(screen.getByRole("button", { name: /Connect tools anytime/ }));
-      const monoidLink = screen.getByRole("link", { name: "Connect Monoid Computer" });
+      const githubLink = await screen.findByRole("link", {
+        name: "Connect GitHub",
+      });
 
       // 1. Uncompleted + Cmd/Ctrl+click + completeWizard 503 -> closes blank popup, stays on S5 with error
       await user.keyboard("{Control>}");
-      await user.click(monoidLink);
+      await user.click(githubLink);
       await user.keyboard("{/Control}");
 
       await screen.findByText("Popup gate 503");
@@ -2692,14 +2759,14 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
       expect(popups[0]?.location.assign).not.toHaveBeenCalled();
       expect(window.location.pathname).toBe("/onboarding/team");
 
-      // 2. Uncompleted + Cmd/Ctrl+click + completeWizard succeeds -> redirects popup to /stillfail
+      // 2. Uncompleted + Cmd/Ctrl+click + completeWizard succeeds -> redirects popup to /plugins
       await user.keyboard("{Meta>}");
-      await user.click(monoidLink);
+      await user.click(githubLink);
       await user.keyboard("{/Meta}");
 
       await waitFor(() => {
         expect(popups[1]?.location.assign).toHaveBeenCalledWith(
-          "/orgs/northstar/projects/prj_1/stillfail"
+          "/orgs/northstar/projects/prj_1/plugins"
         );
       });
       expect(completeCalls).toBe(2);
@@ -2717,7 +2784,7 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
       document.addEventListener("click", onDocumentClick);
       try {
         await user.keyboard("{Control>}");
-        await user.click(monoidLink);
+        await user.click(githubLink);
         await user.keyboard("{/Control}");
       } finally {
         document.removeEventListener("click", onDocumentClick);
@@ -2767,6 +2834,16 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
           ],
         });
       }
+      if (url.endsWith("/stillfail") && method === "GET") {
+        return jsonResponse({
+          project: { id: "prj_1", name: "Northstar", role: "admin" },
+          days: 30,
+          stations: [],
+          tasks: [],
+          usage: [],
+          takeover: null,
+        });
+      }
       if (
         url.endsWith("/dashboard/api/v1/onboarding/complete?org=northstar") &&
         method === "POST"
@@ -2794,11 +2871,12 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
     try {
       renderAt("/onboarding/team?org=northstar", fetchMock, "en");
       await screen.findByRole("heading", { name: "Joined 1 channel" });
-      await user.click(screen.getByRole("button", { name: /Connect tools anytime/ }));
-      const monoidLink = screen.getByRole("link", { name: "Connect Monoid Computer" });
+      const githubLink = await screen.findByRole("link", {
+        name: "Connect GitHub",
+      });
 
       await user.keyboard("{Meta>}");
-      await user.click(monoidLink);
+      await user.click(githubLink);
       await user.keyboard("{/Meta}");
 
       expect(openSpy).toHaveBeenCalledTimes(1);
@@ -2817,6 +2895,1109 @@ describe("TeamOnboardingPage — KR-PostDogfood exit completion, Monoid /stillfa
     } finally {
       openSpy.mockRestore();
       pushStateSpy.mockRestore();
+    }
+  });
+});
+
+describe("TeamOnboardingPage — Track 7 pre-join Monoid status & custom bot name", () => {
+  function makeS4Fetch(options: {
+    botName?: string | null;
+    stillfail?: () => Response;
+    onComplete?: () => void;
+    joinedCount?: number;
+  }) {
+    return vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/orgs/northstar/onboarding/team") && method === "GET") {
+        return jsonResponse(
+          installedOnboarding({
+            slack: {
+              ...installedOnboarding().slack,
+              bot_name: options.botName ?? null,
+            },
+          })
+        );
+      }
+      if (url.endsWith("/bot-checks") && method === "POST") {
+        return jsonResponse(
+          makeChecksPayload({
+            channels_joined: {
+              status: (options.joinedCount ?? 0) > 0 ? "ok" : "needs_manual",
+              reason_class:
+                (options.joinedCount ?? 0) > 0
+                  ? "channels_joined"
+                  : "no_channels_joined",
+              evidence: {
+                channels_joined: options.joinedCount ?? 0,
+                truncated: false,
+              },
+            },
+          })
+        );
+      }
+      if (url.endsWith("/public-channels") && method === "GET") {
+        return jsonResponse({
+          connect_id: "con_slack_1",
+          truncated: false,
+          channels: [
+            {
+              id: "C01ENG",
+              name: "eng",
+              is_member: (options.joinedCount ?? 0) > 0,
+              num_members: 23,
+              is_ext_shared: false,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/stillfail") && method === "GET") {
+        return options.stillfail
+          ? options.stillfail()
+          : jsonResponse({
+              project: { id: "prj_1", name: "Northstar", role: "admin" },
+              days: 30,
+              stations: [],
+              tasks: [],
+              usage: [],
+              takeover: {
+                enabled: false,
+                device_id: null,
+                ready: false,
+                station_ready: false,
+              },
+            });
+      }
+      if (url.endsWith("/stillfail/line") && method === "POST") {
+        return jsonResponse({
+          line: "comma wss://salix.example.test tok_s4_1",
+          device_id: "dev_s4_1",
+        });
+      }
+      if (url.includes("/onboarding/complete") && method === "POST") {
+        options.onComplete?.();
+        return jsonResponse({ redirect: "/orgs/northstar", notice: null });
+      }
+      return errorResponse(404, "not_found", "Not found");
+    });
+  }
+
+  it("renders custom bot_name and unnamed fallback without hardcoded Comma, and opens Monoid connect in-place without calling completeWizard", async () => {
+    const user = userEvent.setup();
+    let completeCalls = 0;
+    const popup = {
+      closed: false,
+      focus: vi.fn(),
+      close: vi.fn(),
+      postMessage: vi.fn(),
+    };
+    const openSpy = vi
+      .spyOn(window, "open")
+      .mockReturnValue(popup as unknown as Window);
+
+    try {
+      // 1. Named bot from backend
+      renderAt(
+        "/onboarding/team?org=northstar",
+        makeS4Fetch({
+          botName: "Northstar AI",
+          onComplete: () => {
+            completeCalls += 1;
+          },
+        }),
+        "zh_Hans"
+      );
+      await screen.findByRole("heading", { name: "先选一两个频道" });
+      expect(
+        screen.getByText("选好后 Northstar AI 立刻进群，后面都在 Slack 里继续。")
+      ).toBeVisible();
+      expect(screen.getByText("/invite @Northstar AI")).toBeVisible();
+
+      expect(screen.queryByRole("button", { name: "改用命令" })).toBeNull();
+      const connectBtn = await screen.findByRole("button", { name: "连上它" });
+      await user.click(connectBtn);
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(
+        await screen.findByDisplayValue("comma wss://salix.example.test tok_s4_1")
+      ).toBeVisible();
+      expect(window.location.pathname).toBe("/onboarding/team");
+      expect(completeCalls).toBe(0);
+      cleanup();
+
+      // 2. Unnamed bot (bot_name: null) falls back to unnamed copy (no hardcoded "Comma")
+      renderAt("/onboarding/team?org=northstar", makeS4Fetch({ botName: null }), "en");
+      await screen.findByRole("heading", { name: "Pick one or two channels" });
+      expect(
+        screen.getByText(
+          "Your bot joins right away. Everything after this happens in Slack."
+        )
+      ).toBeVisible();
+      expect(screen.getByText("/invite")).toBeVisible();
+      expect(screen.getByText(/and choose your bot/)).toBeVisible();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("maps every Monoid cardState, takingOver danger styling, unreadable fallback, non-admin hiding, and visibilitychange silent refresh", async () => {
+    let stillfailCalls = 0;
+    let payload: Record<string, unknown> = {
+      project: { id: "prj_1", name: "Northstar", role: "admin" },
+      days: 30,
+      stations: [
+        {
+          id: "dev_1",
+          name: "Monoid Tokyo",
+          workspace_id: "ws_1",
+          connected: true,
+          connected_at: 1_700_000_000_000,
+        },
+      ],
+      tasks: [],
+      usage: [],
+      takeover: { enabled: false, device_id: null, ready: false, station_ready: true },
+    };
+
+    const fetchMock = makeS4Fetch({
+      botName: "Northstar AI",
+      stillfail: () => {
+        stillfailCalls += 1;
+        return jsonResponse(payload);
+      },
+    });
+
+    // online -> "Monoid is connected, but this team isn't running on it yet." + "Turn on" button
+    renderAt("/onboarding/team?org=northstar", fetchMock, "en");
+    await screen.findByText(
+      "Monoid is connected, but this team isn't running on it yet."
+    );
+    expect(screen.getByRole("button", { name: "Turn on" })).toBeVisible();
+    expect(stillfailCalls).toBe(1);
+
+    // visibilitychange to visible triggers silent refresh -> transitions to router
+    payload = {
+      ...payload,
+      takeover: { enabled: true, device_id: "dev_1", ready: true, station_ready: true },
+    };
+    const visSpy = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    visSpy.mockRestore();
+    await screen.findByText("Running on your Monoid");
+    expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
+    expect(stillfailCalls).toBe(2);
+    cleanup();
+
+    // offline + takingOver -> bad tone (red)
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeS4Fetch({
+        stillfail: () =>
+          jsonResponse({
+            project: { id: "prj_1", name: "Northstar", role: "admin" },
+            days: 30,
+            stations: [
+              {
+                id: "dev_1",
+                name: "Monoid Tokyo",
+                workspace_id: "ws_1",
+                connected: false,
+                connected_at: 1_700_000_000_000,
+              },
+            ],
+            tasks: [],
+            usage: [],
+            takeover: {
+              enabled: true,
+              device_id: "dev_1",
+              ready: false,
+              station_ready: true,
+            },
+          }),
+      }),
+      "en"
+    );
+    const offlineText = await screen.findByText(
+      "Monoid Tokyo is offline. New messages wait until it is back."
+    );
+    expect(offlineText.closest(".to-run")).toHaveAttribute("data-s", "bad");
+    expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+    cleanup();
+
+    // stations.length > 0 with takeover: null -> unreadable
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeS4Fetch({
+        stillfail: () =>
+          jsonResponse({
+            project: { id: "prj_1", name: "Northstar", role: "admin" },
+            days: 30,
+            stations: [
+              {
+                id: "dev_1",
+                name: "Monoid Tokyo",
+                workspace_id: "ws_1",
+                connected: true,
+                connected_at: 1_700_000_000_000,
+              },
+            ],
+            tasks: [],
+            usage: [],
+            takeover: null,
+          }),
+      }),
+      "en"
+    );
+    await screen.findByText("Couldn't read Monoid's status");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+    cleanup();
+
+    // non-admin: none hides row completely; online shows text without action link
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeS4Fetch({
+        stillfail: () =>
+          jsonResponse({
+            project: { id: "prj_1", name: "Northstar", role: "member" },
+            days: 30,
+            stations: [],
+            tasks: [],
+            usage: [],
+            takeover: {
+              enabled: false,
+              device_id: null,
+              ready: false,
+              station_ready: false,
+            },
+          }),
+      }),
+      "en"
+    );
+    await screen.findByRole("heading", { name: "Pick one or two channels" });
+    await waitFor(() => {
+      expect(screen.queryByRole("link", { name: /Using Monoid/ })).toBeNull();
+    });
+    cleanup();
+
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeS4Fetch({
+        stillfail: () =>
+          jsonResponse({
+            project: { id: "prj_1", name: "Northstar", role: "member" },
+            days: 30,
+            stations: [
+              {
+                id: "dev_1",
+                name: "Monoid Tokyo",
+                workspace_id: "ws_1",
+                connected: true,
+                connected_at: 1_700_000_000_000,
+              },
+            ],
+            tasks: [],
+            usage: [],
+            takeover: {
+              enabled: false,
+              device_id: null,
+              ready: false,
+              station_ready: true,
+            },
+          }),
+      }),
+      "en"
+    );
+    await screen.findByText(
+      "Monoid is connected, but this team isn't running on it yet. An admin can fix this."
+    );
+    expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
+  });
+
+  it("auto-retries fresh group_not_ready (status=unknown, remote_ready=false) up to 4 times with bounded backoff before showing status-unknown", async () => {
+    const groupNotReadyPayload = makeOnboarding({
+      milestones: {
+        ...makeOnboarding().milestones,
+        default_swarm_ready: {
+          ready: false,
+          status: "unknown",
+          project_id: "prj_1",
+          salix_group_id: "grp_1",
+          router_ready: false,
+          remote_ready: false,
+        },
+      },
+      blocked_stage: "default_swarm_ready",
+      waiting_on: "unknown",
+      next_action: "retry_status_check",
+    });
+
+    // Case 1: first GET returns group_not_ready, second GET returns known -> smoothly enters S1a without flashing status-unknown
+    let calls = 0;
+    const recoverFetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/orgs/northstar/onboarding/team") && method === "GET") {
+        calls += 1;
+        return jsonResponse(calls === 1 ? groupNotReadyPayload : makeOnboarding());
+      }
+      return errorResponse(404, "not_found", "Not found");
+    });
+
+    renderAt("/onboarding/team?org=northstar", recoverFetch, "en");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(calls).toBe(1);
+    expect(
+      screen.queryByRole("heading", { name: "Slack status is temporarily unavailable" })
+    ).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      await Promise.resolve();
+    });
+    expect(calls).toBe(2);
+    expect(
+      await screen.findByRole("heading", { name: "Name your Slack bot" })
+    ).toBeVisible();
+    cleanup();
+
+    // Case 2: 5 consecutive group_not_ready responses -> exhausts 4 bounded retries (1000 + 1500 + 2000 + 3000ms), falls back to status-unknown and stops polling
+    let stuckCalls = 0;
+    const stuckFetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/orgs/northstar/onboarding/team") && method === "GET") {
+        stuckCalls += 1;
+        return jsonResponse(groupNotReadyPayload);
+      }
+      return errorResponse(404, "not_found", "Not found");
+    });
+
+    renderAt("/onboarding/team?org=northstar", stuckFetch, "en");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(stuckCalls).toBe(1);
+
+    for (const delay of [1000, 1500, 2000, 3000]) {
+      expect(
+        screen.queryByRole("heading", {
+          name: "Slack status is temporarily unavailable",
+        })
+      ).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(delay);
+      });
+    }
+
+    expect(stuckCalls).toBe(5);
+    expect(
+      screen.getByRole("heading", {
+        name: "Slack status is temporarily unavailable",
+      })
+    ).toBeVisible();
+
+    // No further automatic retries after exhaustion
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(stuckCalls).toBe(5);
+
+    // Clicking manual retry after exhaustion recovers to S1a
+    let manualRecovered = false;
+    stuckFetch.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/orgs/northstar/onboarding/team") && method === "GET") {
+        manualRecovered = true;
+        return jsonResponse(makeOnboarding());
+      }
+      return errorResponse(404, "not_found", "Not found");
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check status again" }));
+      await Promise.resolve();
+    });
+    expect(manualRecovered).toBe(true);
+    expect(
+      await screen.findByRole("heading", { name: "Name your Slack bot" })
+    ).toBeVisible();
+  });
+
+  it("handles multiple legacy Monoid stations without promising Turn it on, gates error-state Check link by known admin role, and drops out-of-order stillfail refreshes", async () => {
+    const makeMultiS4Fetch = (stillfail: () => Promise<Response> | Response) =>
+      vi.fn<typeof globalThis.fetch>(async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/orgs/northstar/onboarding/team") && method === "GET") {
+          return jsonResponse(
+            makeOnboarding({
+              slack: {
+                status: "installed",
+                connected: true,
+                installed: true,
+                connect_id: "con_1",
+                workspace_name: "Northstar",
+                bot_name: "Northstar AI",
+                install_url: "https://slack.com/oauth/v2/authorize?client_id=1",
+                manifest_create_url: null,
+                missing_scopes: [],
+                scope_status: "known",
+              },
+              milestones: {
+                ...makeOnboarding().milestones,
+                slack_app_configured: {
+                  ready: true,
+                  status: "installed",
+                  connect_id: "con_1",
+                  app_id: "A08K2M4QX7T",
+                },
+                slack_oauth_installed: {
+                  ready: true,
+                  status: "known",
+                  workspace_name: "Northstar",
+                  missing_scopes: [],
+                  scope_status: "known",
+                },
+              },
+            })
+          );
+        }
+        if (url.includes("/bot-checks") && method === "POST") {
+          return jsonResponse({
+            recorded: true,
+            warning: null,
+            checks: {
+              ran_at: "2026-12-29T10:00:00Z",
+              gates: [
+                {
+                  gate_id: "credentials",
+                  label: "Creds",
+                  status: "ok",
+                  reason_class: "configured",
+                  next_action: null,
+                  required: true,
+                  evidence: {},
+                },
+                {
+                  gate_id: "token_live",
+                  label: "Token",
+                  status: "ok",
+                  reason_class: "token_valid",
+                  next_action: null,
+                  required: true,
+                  evidence: {},
+                },
+                {
+                  gate_id: "scopes",
+                  label: "Scopes",
+                  status: "ok",
+                  reason_class: "scopes_complete",
+                  next_action: null,
+                  required: true,
+                  evidence: { missing_scopes: [] },
+                },
+                {
+                  gate_id: "channels_joined",
+                  label: "Channels",
+                  status: "needs_manual",
+                  reason_class: "no_channels_joined",
+                  next_action: null,
+                  required: true,
+                  evidence: { channels_joined: 0, truncated: false },
+                },
+              ],
+            },
+          });
+        }
+        if (url.includes("/public-channels") && method === "GET") {
+          return jsonResponse({
+            connect_id: "con_1",
+            truncated: false,
+            channels: [
+              {
+                id: "C01",
+                name: "general",
+                is_member: false,
+                num_members: 10,
+                is_ext_shared: false,
+              },
+            ],
+          });
+        }
+        if (
+          url.endsWith("/orgs/northstar/projects/prj_1/stillfail") &&
+          method === "GET"
+        ) {
+          return stillfail();
+        }
+        return errorResponse(404, "not_found", "Not found");
+      });
+
+    const dev1Offline = {
+      id: "dev_1",
+      name: "Monoid A",
+      workspace_id: "ws_1",
+      connected: false,
+      connected_at: 1_700_000_000_000,
+    };
+    const dev2Offline = {
+      id: "dev_2",
+      name: "Monoid B",
+      workspace_id: "ws_2",
+      connected: false,
+      connected_at: 1_700_000_000_000,
+    };
+    const dev1Online = { ...dev1Offline, connected: true };
+
+    // 1. Two offline stations (admin) -> monoidMultiple + Manage link, never "Turn it on"
+    let multiPayload: Record<string, unknown> = {
+      project: { id: "prj_1", name: "Northstar", role: "admin" },
+      days: 30,
+      stations: [dev1Offline, dev2Offline],
+      tasks: [],
+      usage: [],
+      takeover: { enabled: false, device_id: null, ready: false, station_ready: false },
+    };
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeMultiS4Fetch(() => jsonResponse(multiPayload)),
+      "en"
+    );
+    await screen.findByText("More than one Monoid is connected — keep one");
+    expect(screen.queryByRole("link", { name: "Turn it on" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Manage" })).toHaveAttribute(
+      "href",
+      "/orgs/northstar/projects/prj_1/stillfail?from=onboarding"
+    );
+
+    // 2. One online + one offline -> still monoidMultiple, never "Turn it on"
+    multiPayload = {
+      ...multiPayload,
+      stations: [dev1Online, dev2Offline],
+    };
+    const visSpy = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await screen.findByText("More than one Monoid is connected — keep one");
+    expect(screen.queryByRole("link", { name: "Turn it on" })).toBeNull();
+
+    // 3. Reduced to 1 online station via visibilitychange -> recovers cardState ("online")
+    multiPayload = {
+      ...multiPayload,
+      stations: [dev1Online],
+      takeover: { enabled: false, device_id: null, ready: false, station_ready: true },
+    };
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await screen.findByText(
+      "Monoid is connected, but this team isn't running on it yet."
+    );
+    expect(screen.getByRole("button", { name: "Turn on" })).toBeVisible();
+    cleanup();
+
+    // 4. Two stations as non-admin -> text only, no Manage link
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeMultiS4Fetch(() =>
+        jsonResponse({
+          project: { id: "prj_1", name: "Northstar", role: "member" },
+          days: 30,
+          stations: [dev1Offline, dev2Offline],
+          tasks: [],
+          usage: [],
+          takeover: {
+            enabled: false,
+            device_id: null,
+            ready: false,
+            station_ready: false,
+          },
+        })
+      ),
+      "en"
+    );
+    await screen.findByText("More than one Monoid is connected — keep one");
+    expect(screen.queryByRole("link", { name: "Manage" })).toBeNull();
+    cleanup();
+
+    // 5. Initial error state (unknown role) -> shows unreadable text without Try again button
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeMultiS4Fetch(() => errorResponse(500, "internal", "boom")),
+      "en"
+    );
+    await screen.findByText("Couldn't read Monoid's status");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    cleanup();
+
+    // 6. Out-of-order stillfail refreshes: older response arriving after newer is dropped
+    let resolveFirst: ((res: Response) => void) | null = null;
+    let resolveSecond: ((res: Response) => void) | null = null;
+    let callIdx = 0;
+    renderAt(
+      "/onboarding/team?org=northstar",
+      makeMultiS4Fetch(() => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }),
+      "en"
+    );
+    await screen.findByRole("heading", { name: "Pick one or two channels" });
+    expect(callIdx).toBe(1);
+
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(callIdx).toBe(2);
+
+    // Newer request resolves first with router state
+    await act(async () => {
+      resolveSecond?.(
+        jsonResponse({
+          project: { id: "prj_1", name: "Northstar", role: "admin" },
+          days: 30,
+          stations: [dev1Online],
+          tasks: [],
+          usage: [],
+          takeover: {
+            enabled: true,
+            device_id: "dev_1",
+            ready: true,
+            station_ready: true,
+          },
+        })
+      );
+      await Promise.resolve();
+    });
+    await screen.findByText("Running on your Monoid");
+
+    // Stale first request resolves later with offline state -> must be ignored
+    await act(async () => {
+      resolveFirst?.(
+        jsonResponse({
+          project: { id: "prj_1", name: "Northstar", role: "admin" },
+          days: 30,
+          stations: [dev1Offline],
+          tasks: [],
+          usage: [],
+          takeover: {
+            enabled: true,
+            device_id: "dev_1",
+            ready: false,
+            station_ready: true,
+          },
+        })
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Running on your Monoid")).toBeVisible();
+    expect(screen.queryByText(/is offline/)).toBeNull();
+    visSpy.mockRestore();
+  });
+
+  it("connects Monoid via manual command drawer without opening a popup, auto-enables takeover on connect, and persists S4 picks in sessionStorage", async () => {
+    const user = userEvent.setup();
+    window.sessionStorage.clear();
+
+    const takeoverCalls: Array<{ enabled: boolean; device_id?: string }> = [];
+    let stillfailPayload: Record<string, unknown> = {
+      project: { id: "prj_1", name: "Orbit AI", role: "admin" },
+      days: 30,
+      stations: [],
+      tasks: [],
+      usage: [],
+      takeover: { enabled: false, device_id: null, ready: false, station_ready: false },
+    };
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/orgs/northstar/onboarding/team") && method === "GET") {
+        return jsonResponse(
+          installedOnboarding({
+            slack: {
+              ...installedOnboarding().slack,
+              bot_name: "Orbit AI",
+            },
+          })
+        );
+      }
+      if (url.endsWith("/bot-checks") && method === "POST") {
+        return jsonResponse(
+          makeChecksPayload({
+            channels_joined: {
+              status: "needs_manual",
+              reason_class: "no_channels_joined",
+              evidence: { channels_joined: 0, truncated: false },
+            },
+          })
+        );
+      }
+      if (url.endsWith("/public-channels") && method === "GET") {
+        return jsonResponse({
+          connect_id: "con_slack_1",
+          truncated: false,
+          channels: [
+            {
+              id: "C01ENG",
+              name: "eng",
+              is_member: false,
+              num_members: 23,
+              is_ext_shared: false,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/stillfail") && method === "GET") {
+        return jsonResponse(stillfailPayload);
+      }
+      if (url.endsWith("/stillfail/line") && method === "POST") {
+        return jsonResponse({
+          line: "comma wss://salix.example.test tok_cmd_1",
+          device_id: "dev_cmd_1",
+        });
+      }
+      if (url.endsWith("/stillfail/takeover") && method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          enabled: boolean;
+          device_id?: string;
+        };
+        takeoverCalls.push(body);
+        stillfailPayload = {
+          ...stillfailPayload,
+          takeover: {
+            enabled: true,
+            device_id: body.device_id ?? "dev_cmd_1",
+            ready: true,
+            station_ready: true,
+          },
+        };
+        return jsonResponse({
+          notice: "Monoid now runs this Agent Swarm as its Router.",
+          takeover: {
+            enabled: true,
+            device_id: body.device_id ?? "dev_cmd_1",
+            ready: true,
+          },
+        });
+      }
+      return errorResponse(404, "not_found", "Not found");
+    });
+
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const pollCallbacks: Array<() => void> = [];
+    const origSetInterval = window.setInterval.bind(window);
+    const intervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((
+      cb: TimerHandler,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      if (ms === 5_000 && typeof cb === "function") {
+        pollCallbacks.push(cb as () => void);
+        return 0 as unknown as number;
+      }
+      return origSetInterval(cb, ms, ...args);
+    }) as typeof window.setInterval);
+    try {
+      renderAt("/onboarding/team?org=northstar", fetchMock, "en");
+      await screen.findByRole("heading", { name: "Pick one or two channels" });
+
+      // Select a channel in S4 — should be persisted to sessionStorage.
+      await user.click(await screen.findByRole("checkbox", { name: "#eng" }));
+      expect(
+        window.sessionStorage.getItem(
+          "bft.teamOnboarding.s4.northstar:prj_1:con_slack_1"
+        )
+      ).toContain("C01ENG");
+
+      // One-click popup button is hidden: no separate "use a command" link, clicking "Connect it" opens command drawer directly.
+      expect(screen.queryByRole("button", { name: "use a command" })).toBeNull();
+      await user.click(await screen.findByRole("button", { name: "Connect it" }));
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(
+        await screen.findByDisplayValue("comma wss://salix.example.test tok_cmd_1")
+      ).toBeVisible();
+
+      // When the command-owned device connects and becomes ready, takeover auto-enables -> C4 router.
+      stillfailPayload = {
+        ...stillfailPayload,
+        stations: [
+          {
+            id: "dev_cmd_1",
+            name: "Acme · studio-1",
+            workspace_id: "ws_1",
+            connected: true,
+            connected_at: 1_700_000_000_000,
+            shared: false,
+            workspace: { name: "Acme", station: "studio-1" },
+          },
+        ],
+        takeover: {
+          enabled: false,
+          device_id: null,
+          ready: false,
+          station_ready: true,
+        },
+      };
+      await act(async () => {
+        for (const cb of pollCallbacks) cb();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(takeoverCalls).toEqual([{ enabled: true, device_id: "dev_cmd_1" }]);
+      });
+      expect(
+        await screen.findByText("Runs on Monoid: Acme, on studio-1")
+      ).toBeVisible();
+
+      // Unmount and remount -> S4 channel pick is restored from sessionStorage.
+      cleanup();
+      renderAt("/onboarding/team?org=northstar", fetchMock, "en");
+      await screen.findByRole("heading", { name: "Pick one or two channels" });
+      expect(
+        await screen.findByRole("button", { name: "Join selected (1)" })
+      ).toBeEnabled();
+    } finally {
+      intervalSpy.mockRestore();
+      openSpy.mockRestore();
+      window.sessionStorage.clear();
+    }
+  });
+
+  it("hides popup retry in C8 waiting, cleans up waiting/in-flight command lines via pending_only DELETE, and preserves C10 unreadable, offline & shared station states", async () => {
+    const user = userEvent.setup();
+
+    // resolveMonoidOrigin protocol allowlist
+    expect(resolveMonoidOrigin("https://monoid.example.com/path")).toBe(
+      "https://monoid.example.com"
+    );
+    expect(resolveMonoidOrigin("http://localhost/connect")).toBe("http://localhost");
+    expect(resolveMonoidOrigin("http://127.0.0.1/connect")).toBe("http://127.0.0.1");
+    expect(resolveMonoidOrigin("http://evil.example")).toBe(DEFAULT_MONOID_ORIGIN);
+    expect(resolveMonoidOrigin("file:///etc/passwd")).toBe(DEFAULT_MONOID_ORIGIN);
+    expect(resolveMonoidOrigin("javascript:alert(1)")).toBe(DEFAULT_MONOID_ORIGIN);
+
+    let deleteUrls: string[] = [];
+    let stillfailPayload: Record<string, unknown> = {
+      project: { id: "prj_1", name: "Orbit AI", role: "admin" },
+      days: 30,
+      stations: [
+        {
+          id: "dev_wait_1",
+          name: "Monoid",
+          workspace_id: null,
+          connected: false,
+          connected_at: null,
+          shared: false,
+        },
+      ],
+      tasks: [],
+      usage: [],
+      takeover: { enabled: false, device_id: null, ready: false, station_ready: false },
+    };
+    let lineHandler: () => Promise<Response> = async () =>
+      jsonResponse({
+        line: "comma wss://salix.example.test tok_line",
+        device_id: "dev_line_1",
+      });
+
+    const makeFetch = () =>
+      vi.fn<typeof globalThis.fetch>(async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.endsWith("/orgs/northstar/onboarding/team") && method === "GET") {
+          return jsonResponse(
+            installedOnboarding({
+              slack: {
+                ...installedOnboarding().slack,
+                bot_name: "Orbit AI",
+              },
+            })
+          );
+        }
+        if (url.endsWith("/bot-checks") && method === "POST") {
+          return jsonResponse(
+            makeChecksPayload({
+              channels_joined: {
+                status: "needs_manual",
+                reason_class: "no_channels_joined",
+                evidence: { channels_joined: 0, truncated: false },
+              },
+            })
+          );
+        }
+        if (url.endsWith("/public-channels") && method === "GET") {
+          return jsonResponse({
+            connect_id: "con_slack_1",
+            truncated: false,
+            channels: [],
+          });
+        }
+        if (url.endsWith("/stillfail") && method === "GET") {
+          return jsonResponse(stillfailPayload);
+        }
+        if (url.endsWith("/stillfail/line") && method === "POST") {
+          return lineHandler();
+        }
+        if (url.includes("/stillfail/stations/") && method === "DELETE") {
+          deleteUrls.push(url);
+          if (url.includes("dev_wait_1")) {
+            stillfailPayload = { ...stillfailPayload, stations: [] };
+          }
+          return jsonResponse({ notice: "Cancelled." });
+        }
+        return errorResponse(404, "not_found", "Not found");
+      });
+
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      // 1. C8 waiting: no "Open the window again" popup button; Cancel sends ONLY 1 DELETE to /pending.
+      renderAt("/onboarding/team?org=northstar", makeFetch(), "en");
+      await screen.findByText("Monoid isn't connected yet.");
+      expect(
+        screen.queryByRole("button", { name: "Open the window again" })
+      ).toBeNull();
+      expect(screen.getByRole("button", { name: "New line" })).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(deleteUrls).toHaveLength(1);
+        expect(deleteUrls[0]).toContain("/stillfail/stations/dev_wait_1/pending");
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+      cleanup();
+
+      // 2. Cancelling an in-flight POST /stillfail/line cleans up its orphan device_id via /pending.
+      deleteUrls = [];
+      let resolveSlowLine!: (res: Response) => void;
+      lineHandler = () =>
+        new Promise<Response>((r) => {
+          resolveSlowLine = r;
+        });
+      renderAt("/onboarding/team?org=northstar", makeFetch(), "en");
+      await user.click(await screen.findByRole("button", { name: "Connect it" }));
+      expect(openSpy).not.toHaveBeenCalled();
+      await user.click(await screen.findByRole("button", { name: "Cancel" }));
+      await act(async () => {
+        resolveSlowLine(
+          jsonResponse({
+            line: "comma wss://salix.example.test tok_orphan",
+            device_id: "dev_orphan_line",
+          })
+        );
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(deleteUrls).toEqual([
+          expect.stringContaining("/stillfail/stations/dev_orphan_line/pending"),
+        ]);
+      });
+      cleanup();
+
+      // 3. stations: [] with takeover: null -> C10 unreadable; non-takeover offline & shared station copy accuracy.
+      renderAt(
+        "/onboarding/team?org=northstar",
+        makeS4Fetch({
+          stillfail: () =>
+            jsonResponse({
+              project: { id: "prj_1", name: "Northstar", role: "admin" },
+              days: 30,
+              stations: [],
+              tasks: [],
+              usage: [],
+              takeover: null,
+            }),
+        }),
+        "en"
+      );
+      await screen.findByText("Couldn't read Monoid's status");
+      cleanup();
+
+      renderAt(
+        "/onboarding/team?org=northstar",
+        makeS4Fetch({
+          stillfail: () =>
+            jsonResponse({
+              project: { id: "prj_1", name: "Northstar", role: "admin" },
+              days: 30,
+              stations: [
+                {
+                  id: "dev_off",
+                  name: "Monoid Tokyo",
+                  workspace_id: "ws_1",
+                  connected: false,
+                  connected_at: 1_700_000_000_000,
+                },
+              ],
+              tasks: [],
+              usage: [],
+              takeover: {
+                enabled: false,
+                device_id: null,
+                ready: false,
+                station_ready: false,
+              },
+            }),
+        }),
+        "en"
+      );
+      expect(await screen.findByText("Monoid Tokyo is offline.")).toBeVisible();
+      expect(screen.queryByText(/New messages wait/)).toBeNull();
+      cleanup();
+
+      renderAt(
+        "/onboarding/team?org=northstar",
+        makeS4Fetch({
+          stillfail: () =>
+            jsonResponse({
+              project: { id: "prj_1", name: "Northstar", role: "admin" },
+              days: 30,
+              stations: [
+                {
+                  id: "dev_shared",
+                  name: "Shared Monoid",
+                  workspace_id: "ws_1",
+                  connected: true,
+                  connected_at: 1_700_000_000_000,
+                  shared: true,
+                },
+              ],
+              tasks: [],
+              usage: [],
+              takeover: {
+                enabled: false,
+                device_id: null,
+                ready: false,
+                station_ready: false,
+              },
+            }),
+        }),
+        "en"
+      );
+      expect(
+        await screen.findByText(
+          "Monoid is connected, but this team isn't running on it yet."
+        )
+      ).toBeVisible();
+      expect(screen.queryByText(/needs a newer Monoid/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
+    } finally {
+      openSpy.mockRestore();
     }
   });
 });

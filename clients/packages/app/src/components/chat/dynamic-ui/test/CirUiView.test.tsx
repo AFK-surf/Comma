@@ -1,3 +1,4 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import {
   CIR_FORMAT,
   CIR_VERSION,
@@ -6,7 +7,9 @@ import {
 import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { CoreProvider, type CoreClient } from "@comma/core-client";
 import { DeclarativeUiView } from "../DeclarativeUiView";
 import { readWidgetDraft } from "../../../home/spaces/widgetDraft";
 import { writeWidgetFocus } from "../../../home/spaces/widgetFocus";
@@ -419,7 +422,7 @@ describe("DeclarativeUiView CIR v1 unified pipeline", () => {
       root: 0,
     };
 
-    for (const sz of ["regular", "large", "expanded", "chat"] as const) {
+    for (const sz of ["small", "large", "expanded", "chat"] as const) {
       const r1 = render(
         <DeclarativeUiView
           payload={surfaceStackEach}
@@ -687,4 +690,509 @@ describe("DeclarativeUiView CIR v1 unified pipeline", () => {
     expect(under).toContain("transparent");
     expect(alone).not.toContain("transparent");
   });
+
+  it("evaluates dynamic <Item> icon, status, people ({name, src}), tone, at, and auto-paginates 12 rows as ‹ 1 / 3 ›", () => {
+    const clock = createVirtualUiClock({ start: Date.parse("2026-12-29T12:00:00Z") });
+    restoreClock = installUiClock(clock);
+
+    const prs = Array.from({ length: 12 }, (_, i) => ({
+      title: `PR #${412 - i} Update renderer`,
+      sub: `clients/ui`,
+      icon: i % 2 === 0 ? "git-pr" : "git-merge",
+      status: i === 0 ? "active" : "done",
+      tone: i === 0 ? "positive" : "neutral",
+      badge: i === 0 ? "CI" : "Ready",
+      at: "2026-12-29T11:30:00Z",
+      people:
+        i === 0
+          ? [{ name: "Lin", src: "https://example.com/lin.png" }]
+          : [{ name: "Mei" }, { name: "Alex" }, { name: "Sam" }, { name: "Kai" }],
+    }));
+
+    const payload: CirPayload = {
+      version: CIR_VERSION,
+      format: CIR_FORMAT,
+      summary: "Open PRs",
+      clock: "none",
+      consts: [],
+      state: {},
+      data: { prs },
+      exprs: [
+        ["data", "prs"],
+        ["get", ["item"], "title"],
+        ["get", ["item"], "sub"],
+        ["get", ["item"], "icon"],
+        ["get", ["item"], "status"],
+        ["get", ["item"], "tone"],
+        ["get", ["item"], "badge"],
+        ["get", ["item"], "at"],
+        ["get", ["item"], "people"],
+      ],
+      handlers: [],
+      nodes: [
+        {
+          type: "Surface",
+          props: { icon: "github", title: "Open PRs", meta: "12 open" },
+          children: [1],
+        },
+        { type: "List", each: { listExpr: 0, templateNode: 2 } },
+        {
+          type: "Item",
+          props: {
+            title: { $expr: 1 },
+            subtitle: { $expr: 2 },
+            icon: { $expr: 3 },
+            status: { $expr: 4 },
+            tone: { $expr: 5 },
+            badge: { $expr: 6 },
+            at: { $expr: 7 },
+            people: { $expr: 8 },
+          },
+        },
+      ],
+      root: 0,
+    };
+
+    const { container } = render(
+      <DeclarativeUiView
+        payload={payload}
+        size="large"
+        locale="en-US"
+        onSaveState={vi.fn()}
+        onRequest={vi.fn()}
+        onOpenLink={vi.fn()}
+        onError={vi.fn()}
+      />
+    );
+
+    // Page 1 shows first 4 rows and compact paginator "1 / 3"
+    expect(screen.getByText("PR #412 Update renderer")).toBeTruthy();
+    expect(screen.getByText("PR #409 Update renderer")).toBeTruthy();
+    expect(screen.queryByText("PR #408 Update renderer")).toBeNull();
+    expect(screen.getByText("1 / 3")).toBeTruthy();
+
+    // Dynamic people objects render avatar image (safe URL) and +N pile
+    expect(
+      container.querySelector('img[src="https://example.com/lin.png"]')
+    ).toBeTruthy();
+    expect(screen.getAllByText("+2").length).toBeGreaterThan(0);
+
+    // Dynamic GitHub brand mark + git-pr/git-merge glyphs
+    expect(container.querySelector('[data-provider-logo="github"]')).toBeTruthy();
+
+    // Clicking next page advances locally to page 2 without network
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect(screen.getByText("2 / 3")).toBeTruthy();
+    expect(screen.getByText("PR #408 Update renderer")).toBeTruthy();
+    expect(screen.queryByText("PR #412 Update renderer")).toBeNull();
+  });
+
+  it("keeps <Tabs> strictly single-line (nowrap) and auto-paginates overflowing <Table>", () => {
+    const payload: CirPayload = {
+      version: CIR_VERSION,
+      format: CIR_FORMAT,
+      summary: "Tabs & Table",
+      clock: "none",
+      consts: [],
+      state: {},
+      data: {},
+      exprs: [],
+      handlers: [],
+      nodes: [
+        {
+          type: "Surface",
+          props: { icon: "jira", title: "狗花和猫" },
+          children: [1],
+        },
+        {
+          type: "Tabs",
+          props: { active: "wed" },
+          children: [2, 3, 4, 5, 6],
+        },
+        { type: "Tab", props: { id: "wed", label: "周三" }, children: [7] },
+        { type: "Tab", props: { id: "thu", label: "周四" }, children: [] },
+        { type: "Tab", props: { id: "fri", label: "周五" }, children: [] },
+        { type: "Tab", props: { id: "sat", label: "周六" }, children: [] },
+        { type: "Tab", props: { id: "sun", label: "周日" }, children: [] },
+        {
+          type: "Table",
+          props: {
+            columns: ["Task", "Status"],
+            rows: Array.from({ length: 8 }, (_, i) => [`Row ${i + 1}`, "OK"]),
+          },
+        },
+      ],
+      root: 0,
+    };
+
+    const { container } = render(
+      <DeclarativeUiView
+        payload={payload}
+        size="large"
+        locale="zh-CN"
+        onSaveState={vi.fn()}
+        onRequest={vi.fn()}
+        onOpenLink={vi.fn()}
+        onError={vi.fn()}
+      />
+    );
+
+    // Jira brand logo present
+    expect(container.querySelector('[data-provider-logo="jira"]')).toBeTruthy();
+
+    // Tabs track renders all 5 tabs inside a horizontal scroll wrapper
+    const scrollWrap = container.querySelector("[data-segmented-scroll]");
+    expect(scrollWrap).toBeTruthy();
+    expect(scrollWrap?.querySelectorAll("button").length).toBe(5);
+
+    // Table auto-paginates 8 rows at 4/page -> "1 / 2"
+    expect(screen.getByText("Row 1")).toBeTruthy();
+    expect(screen.queryByText("Row 5")).toBeNull();
+    expect(screen.getByText("1 / 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect(screen.getByText("2 / 2")).toBeTruthy();
+    expect(screen.getByText("Row 5")).toBeTruthy();
+  });
+
+  it("R4: loads signed /v1/comma/cas/ui/ media & avatars via authenticated core files.read blob channel and revokes on unmount", async () => {
+    const casPath =
+      "/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc-123";
+    const payload: CirPayload = {
+      version: CIR_VERSION,
+      format: CIR_FORMAT,
+      summary: "Signed CAS media",
+      clock: "none",
+      consts: [],
+      state: {},
+      data: {},
+      exprs: [],
+      handlers: [],
+      nodes: [
+        {
+          type: "Surface",
+          props: { title: "Preview" },
+          children: [1, 2],
+        },
+        {
+          type: "Media",
+          props: { src: casPath, alt: "Chart", width: 320, height: 160 },
+        },
+        {
+          type: "List",
+          children: [3],
+        },
+        {
+          type: "Item",
+          props: {
+            title: "Owner",
+            people: [{ name: "Lin", src: casPath }],
+          },
+        },
+      ],
+      root: 0,
+    };
+
+    const calls: Array<{ name: string; params: unknown }> = [];
+    let blobSeq = 0;
+    const revoked: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+
+    URL.createObjectURL = vi.fn(() => `blob:cas-core-${++blobSeq}`);
+    URL.revokeObjectURL = vi.fn((u: string) => {
+      revoked.push(u);
+    });
+
+    const fakeCore = {
+      call: vi.fn(async (name: string, params: unknown) => {
+        calls.push({ name, params });
+        return {
+          bytes: new Uint8Array([137, 80, 78, 71]),
+          type: "image/png",
+        };
+      }),
+    } as unknown as CoreClient;
+
+    try {
+      const authedRender = render(
+        <CoreProvider client={fakeCore}>
+          <DeclarativeUiView
+            payload={payload}
+            size="chat"
+            locale="en-US"
+            onSaveState={vi.fn()}
+            onRequest={vi.fn()}
+            onOpenLink={vi.fn()}
+            onError={vi.fn()}
+          />
+        </CoreProvider>
+      );
+
+      // Flush microtasks + React state for core files.read -> Blob -> object URL
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Deduplicated: 1 core files.read call shared between <Media> and <Faces>
+      expect(calls).toEqual([
+        {
+          name: "files.read",
+          params: { source: "ui-cas-media", path: casPath },
+        },
+      ]);
+
+      const authedImgs = [...authedRender.container.querySelectorAll("img")].map(
+        (img) => img.getAttribute("src")
+      );
+      expect(authedImgs).toEqual(["blob:cas-core-1", "blob:cas-core-1"]);
+
+      // Unmount revokes the blob URL deterministically
+      authedRender.unmount();
+      expect(revoked).toContain("blob:cas-core-1");
+
+      // Without a connected core, never emit bare unauthenticated <img> src
+      calls.length = 0;
+      const anonRender = render(
+        <DeclarativeUiView
+          payload={payload}
+          size="chat"
+          locale="en-US"
+          onSaveState={vi.fn()}
+          onRequest={vi.fn()}
+          onOpenLink={vi.fn()}
+          onError={vi.fn()}
+        />
+      );
+      expect(calls).toHaveLength(0);
+      expect(
+        [...anonRender.container.querySelectorAll("img")].some((img) =>
+          (img.getAttribute("src") ?? "").includes("/v1/comma/cas/ui/")
+        )
+      ).toBe(false);
+      anonRender.unmount();
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it("R3/R4: strict semantic-pair badge dedup keeps non-redundant badges (including waiting+Blocked/Review) and hides only exact status duplicates", () => {
+    const payload: CirPayload = {
+      version: CIR_VERSION,
+      format: CIR_FORMAT,
+      summary: "Badge dedup",
+      clock: "none",
+      consts: [],
+      state: {},
+      data: {},
+      exprs: [],
+      handlers: [],
+      nodes: [
+        { type: "Surface", props: { title: "PRs" }, children: [1] },
+        { type: "List", children: [2, 3, 4, 5, 6, 7, 8, 9] },
+        {
+          type: "Item",
+          props: { title: "Row 1", icon: "github", badge: "Failed" },
+        },
+        {
+          type: "Item",
+          props: { title: "Row 2", icon: "git-pull-request", badge: "Draft" },
+        },
+        {
+          type: "Item",
+          props: {
+            title: "Row 3",
+            icon: "file-text",
+            status: "active",
+            badge: "Error",
+          },
+        },
+        {
+          type: "Item",
+          props: { title: "Row 4", icon: "git-merge", badge: "Merged" },
+        },
+        {
+          type: "Item",
+          props: { title: "Row 5", icon: "check-circle", badge: "Ready" },
+        },
+        {
+          type: "Item",
+          props: { title: "Row 6", icon: "alert-circle", badge: "Blocked" },
+        },
+        {
+          type: "Item",
+          props: { title: "Row 7", status: "waiting", badge: "Blocked" },
+        },
+        {
+          type: "Item",
+          props: { title: "Row 8", status: "waiting", badge: "Review" },
+        },
+      ],
+      root: 0,
+    };
+
+    render(
+      <DeclarativeUiView
+        payload={payload}
+        size="expanded"
+        locale="en-US"
+        onSaveState={vi.fn()}
+        onRequest={vi.fn()}
+        onOpenLink={vi.fn()}
+        onError={vi.fn()}
+      />
+    );
+
+    // Non-status icons and mismatched status pairs MUST preserve their badges
+    expect(screen.getByText("Failed")).toBeTruthy();
+    expect(screen.getByText("Draft")).toBeTruthy();
+    expect(screen.getByText("Error")).toBeTruthy();
+    // waiting status preserves Blocked and Review badges
+    expect(screen.getByText("Blocked")).toBeTruthy();
+    expect(screen.getByText("Review")).toBeTruthy();
+    // Exact status-carrying icon + badge duplicates MUST be hidden
+    expect(screen.queryByText("Merged")).toBeNull();
+    expect(screen.queryByText("Ready")).toBeNull();
+  });
 });
+
+it.each(["en", "zh-CN"] as const)(
+  "shows temporary feedback for a successful CIR copy in %s",
+  async (locale) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const zh = locale === "zh-CN";
+    const clock = createVirtualUiClock({ start: 1798500000000 });
+    const restore = installUiClock(clock);
+    onTestFinished(restore);
+    const user = userEvent.setup({ delay: null });
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    const payload: CirPayload = {
+      version: CIR_VERSION,
+      format: CIR_FORMAT,
+      summary: "Copy",
+      clock: "none",
+      streaming: false,
+      consts: [],
+      data: {},
+      state: {},
+      exprs: [],
+      handlers: [[["copy", "hello"]]],
+      nodes: [
+        { type: "Surface", props: { title: "Card" }, children: [1] },
+        { type: "Button", props: { label: "Copy query" }, onPress: 0 },
+      ],
+      root: 0,
+    };
+    render(
+      <DeclarativeUiView
+        payload={payload}
+        size="chat"
+        locale={locale}
+        onSaveState={vi.fn()}
+        onRequest={vi.fn()}
+        onOpenLink={vi.fn()}
+        onError={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Copy query" }));
+    expect(writeText).toHaveBeenCalledWith("hello");
+    const feedback = zh ? "已复制" : "Copied";
+    expect(screen.getByText(feedback)).toBeTruthy();
+    act(() => {
+      clock.advance(1799);
+    });
+    expect(screen.getByText(feedback)).toBeTruthy();
+    act(() => {
+      clock.advance(1);
+    });
+    expect(screen.queryByText(feedback)).toBeNull();
+  }
+);
+
+it.each([
+  { locale: "en", empty: false },
+  { locale: "zh-CN", empty: false },
+  { locale: "en", empty: true },
+  { locale: "zh-CN", empty: true },
+] as const)(
+  "localizes media, tab and line chart fallbacks in $locale (empty strings: $empty) and preserves supplied labels",
+  ({ locale, empty }) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const zh = locale === "zh-CN";
+    const chart = {
+      chart: "line",
+      labels: ["A", "B"],
+      values: [1, 2],
+      ...(empty ? { title: "" } : {}),
+    };
+    const src = "https://example.com/preview.png";
+    const payload: CirPayload = {
+      version: CIR_VERSION,
+      format: CIR_FORMAT,
+      summary: "Traffic",
+      consts: [],
+      data: {},
+      state: {},
+      exprs: [],
+      handlers: [],
+      nodes: [
+        { type: "Tabs", props: empty ? { id: "" } : {}, children: [1, 2] },
+        { type: "Tab", props: { id: "first", label: "First" }, children: [3, 4, 5, 6] },
+        { type: "Tab", props: { id: "second", label: "Second" }, children: [7] },
+        { type: "Media", props: { src } },
+        { type: "Media", props: { src, alt: "Traffic map" } },
+        { type: "Chart", props: chart },
+        { type: "Chart", props: { ...chart, max: 10 } },
+        { type: "Tabs", props: { id: "Compare" }, children: [8, 9] },
+        { type: "Tab", props: { id: "daily", label: "Daily" }, children: [10, 11] },
+        { type: "Tab", props: { id: "weekly", label: "Weekly" }, children: [12] },
+        { type: "Chart", props: { ...chart, title: "Daily traffic" } },
+        {
+          type: "Chart",
+          props: {
+            chart: "line",
+            labels: chart.labels,
+            max: 10,
+            ...(empty ? { title: "" } : {}),
+            series: [{ name: "Visits", values: chart.values }],
+          },
+        },
+        { type: "Text", props: { text: "Week" } },
+      ],
+      root: 0,
+    };
+    render(
+      <DeclarativeUiView
+        payload={payload}
+        size="chat"
+        locale={locale}
+        onSaveState={vi.fn()}
+        onRequest={vi.fn()}
+        onOpenLink={vi.fn()}
+        onError={vi.fn()}
+      />
+    );
+    fireEvent.error(screen.getByAltText(""));
+    fireEvent.error(screen.getByAltText("Traffic map"));
+    expect(screen.getByText(zh ? "媒体预览" : "Media preview")).toBeTruthy();
+    expect(screen.getByText("Traffic map")).toBeTruthy();
+    expect(screen.getByLabelText(zh ? "选项卡" : "Tabs")).toBeTruthy();
+    const line = zh ? "折线图" : "Line chart";
+    expect(screen.getAllByLabelText(line)).toHaveLength(2);
+    expect(screen.getByTitle(line)).toBeTruthy();
+    fireEvent.click(screen.getByText("Second"));
+    expect(screen.getByLabelText("Compare")).toBeTruthy();
+    expect(screen.getByLabelText("Daily traffic")).toBeTruthy();
+    expect(screen.getByTitle("Daily traffic")).toBeTruthy();
+    expect(screen.getByRole("img", { name: "Visits" })).toBeTruthy();
+  }
+);

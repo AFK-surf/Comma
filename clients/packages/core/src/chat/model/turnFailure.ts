@@ -179,9 +179,150 @@ export function unwrapProviderApiError(raw: string): {
   return code ? { error, code } : { error };
 }
 
+const WORKER_BILLING_FAILURES: Readonly<
+  Record<string, { reason: ChatTurnFailureReason; code: string }>
+> = {
+  model_unavailable: { reason: "failed", code: "worker_model_unavailable" },
+  quota_exhausted: { reason: "rate_limit", code: "worker_quota_exhausted" },
+  provider_quota_exhausted: {
+    reason: "rate_limit",
+    code: "worker_provider_quota_exhausted",
+  },
+  subscription_authentication_required: {
+    reason: "auth",
+    code: "worker_subscription_auth",
+  },
+  insufficient_credits: { reason: "failed", code: "worker_insufficient_credits" },
+  account_inactive: { reason: "auth", code: "worker_account_inactive" },
+  missing_account: { reason: "auth", code: "worker_missing_account" },
+};
+
+const WORKER_BILLING_PREFIX = "I stopped without a result: this Task cannot run (";
+const WORKER_GUARD_PREFIX =
+  "I stopped without a result: the runtime ended this execution because my responses stopped making progress";
+const WORKER_MODEL_PREFIX =
+  "I stopped without a result: the model service could not continue this request";
+
+function formatWorkerCause(
+  httpStatus: number | undefined,
+  cause: string | undefined
+): string {
+  if (
+    typeof httpStatus === "number" &&
+    Number.isInteger(httpStatus) &&
+    httpStatus >= 100 &&
+    httpStatus <= 599
+  ) {
+    return `HTTP ${httpStatus}`;
+  }
+  const trimmed = typeof cause === "string" ? cause.trim() : "";
+  if (trimmed === "") return "";
+  const match = /\bHTTP\s+([1-5]\d{2})\b/i.exec(trimmed);
+  if (match) return `HTTP ${match[1]!}`;
+  return "";
+}
+
+function parseWorkerTaskFailure(
+  rawDetail: unknown,
+  strippedText: string
+): ChatTurnFailure {
+  if (rawDetail && typeof rawDetail === "object" && !Array.isArray(rawDetail)) {
+    const obj = rawDetail as Record<string, unknown>;
+    const reason = typeof obj.reason === "string" ? obj.reason.trim() : "";
+    const httpStatus =
+      typeof obj.http_status === "number" &&
+      Number.isInteger(obj.http_status) &&
+      obj.http_status >= 100 &&
+      obj.http_status <= 599
+        ? obj.http_status
+        : undefined;
+    const cause = typeof obj.cause === "string" ? obj.cause : undefined;
+    if (reason === "rate_limit") {
+      return {
+        reason: "rate_limit",
+        code: "worker_rate_limit",
+        error: formatWorkerCause(httpStatus, cause),
+      };
+    }
+    if (reason === "timeout_producing") {
+      return { reason: "failed", code: "worker_timeout_producing", error: "" };
+    }
+    if (reason === "timeout") {
+      return { reason: "failed", code: "worker_timeout", error: "" };
+    }
+    if (reason === "model_failed") {
+      return {
+        reason: "failed",
+        code: "worker_model_failed",
+        error: formatWorkerCause(httpStatus, cause),
+      };
+    }
+    if (reason === "guard_parked") {
+      return { reason: "no_result", code: "worker_guard_parked", error: "" };
+    }
+    const billing = WORKER_BILLING_FAILURES[reason];
+    if (billing) {
+      return { reason: billing.reason, code: billing.code, error: "" };
+    }
+  }
+
+  const text = strippedText.trim();
+  if (text.startsWith(WORKER_BILLING_PREFIX)) {
+    const rest = text.slice(WORKER_BILLING_PREFIX.length);
+    const reasonMatch = /^([a-z0-9_]+)/i.exec(rest);
+    const billing = reasonMatch
+      ? WORKER_BILLING_FAILURES[reasonMatch[1]!.toLowerCase()]
+      : undefined;
+    if (billing) {
+      return { reason: billing.reason, code: billing.code, error: "" };
+    }
+    return { reason: "failed", code: "worker_model_failed", error: "" };
+  }
+
+  if (text.startsWith(WORKER_GUARD_PREFIX)) {
+    return { reason: "no_result", code: "worker_guard_parked", error: "" };
+  }
+
+  if (text.startsWith(WORKER_MODEL_PREFIX)) {
+    let rest = text.slice(WORKER_MODEL_PREFIX.length);
+    const idleIdx = rest.indexOf(". Nothing more will happen");
+    if (idleIdx >= 0) {
+      rest = rest.slice(0, idleIdx);
+    } else if (rest.endsWith(".")) {
+      rest = rest.slice(0, -1);
+    }
+    rest = rest.trim();
+    let rawCause = "";
+    if (rest.startsWith("(") && rest.endsWith(")")) {
+      rawCause = rest.slice(1, -1).trim();
+    } else if (rest.startsWith("(")) {
+      const close = rest.indexOf(").");
+      if (close > 0) rawCause = rest.slice(1, close).trim();
+    }
+    const lowerCause = rawCause.toLowerCase();
+    if (lowerCause.includes("the model was still producing output")) {
+      return { reason: "failed", code: "worker_timeout_producing", error: "" };
+    }
+    if (lowerCause.includes("the model did not answer in time")) {
+      return { reason: "failed", code: "worker_timeout", error: "" };
+    }
+    const httpMatch = /\bHTTP\s+([1-5]\d{2})\b/i.exec(rawCause);
+    if (httpMatch) {
+      const status = httpMatch[1]!;
+      return status === "429"
+        ? { reason: "rate_limit", code: "worker_rate_limit", error: "HTTP 429" }
+        : { reason: "failed", code: "worker_model_failed", error: `HTTP ${status}` };
+    }
+    return { reason: "failed", code: "worker_model_failed", error: "" };
+  }
+
+  return { reason: "failed", code: "worker_model_failed", error: "" };
+}
+
 /**
  * Parses a Salix message into a structured `ChatTurnFailure` when it represents
- * a station turn failure: either tagged by Salix (`metadata.message_type = "task_turn_failed"`)
+ * a station turn failure: either tagged by Salix (`metadata.message_type = "task_turn_failed"`),
+ * a Worker task failure report (`metadata.worker_task_failure = true`),
  * or a legacy untagged `station_task` warning notice from a station before tagging shipped.
  */
 export function parseSalixTurnFailure(
@@ -212,12 +353,18 @@ export function parseSalixTurnFailure(
     };
   }
 
-  if (
-    messageType !== undefined ||
-    message.actor_type !== "agent" ||
-    message.metadata?.kind !== "station_task" ||
-    message.metadata?.declared != null
-  ) {
+  if (messageType !== undefined || message.actor_type !== "agent") {
+    return undefined;
+  }
+
+  if (message.metadata?.worker_task_failure === true) {
+    return parseWorkerTaskFailure(
+      message.metadata?.worker_task_failure_detail,
+      strippedText
+    );
+  }
+
+  if (message.metadata?.kind !== "station_task" || message.metadata?.declared != null) {
     return undefined;
   }
 

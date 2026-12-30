@@ -10,6 +10,9 @@ defmodule Comma.PodLifecycleTest do
     on_exit(fn ->
       PodLifecycle.reset_for_test()
 
+      if SystemsRuntime.Proc.whereis(SalixWeb.ExternalAPI.Calls),
+        do: SystemsRuntime.Registry.put_meta(SalixWeb.ExternalAPI.Calls, :draining, false)
+
       if SystemsRuntime.Proc.whereis(Comma.Oban) do
         for queue <- [:comma_external, :comma_discovery] do
           Oban.resume_queue(Comma.Oban, queue: queue, local_only: true)

@@ -615,7 +615,6 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
                   {cardKindIcon(focusCard.kind)}
                 </span>
                 <span className="comma-chat-dock-focus-title">{focusCard.title}</span>
-                <span className="comma-chat-dock-kicker">{focusCard.kindLabel}</span>
               </AriaButton>
               <div className="comma-chat-dock-focus-actions">
                 {focusCard.expiresAt !== null ? (

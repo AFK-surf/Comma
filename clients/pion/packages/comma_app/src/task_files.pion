@@ -55,7 +55,7 @@ fn TaskFileActs::ask(self : TaskFileActs, key : String, c : comma_app_state::Mor
 
 // A Task's file's menu (TaskFileMenu.tsx): Add to Context (the composer of `thread`; "" where there is no message to add
 // it to); Copy, with the file itself and its name, where the host puts files on the clipboard (`canCopyFile`), else Copy
-// name alone; on the macOS app Open in, its apps listed as it opens, and Reveal in Finder (`createFileOpenInAction`),
+// name alone; where the host lists applications, Open in (listed as it opens) and reveal in the file manager,
 // elsewhere Download.
 fn task_file_menu(acts : TaskFileActs, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> Array[comma_ui::ContextEntry] {
   let m = acts.model
@@ -80,9 +80,9 @@ fn task_file_menu(acts : TaskFileActs, thread : String, task : String, fl : comm
       comma_ui::context_row(copy_name)
     },
   ]
-  if m.platform == comma_app_state::Platform::MacOS && open_with_port.v is Some(_) {
+  if open_with_port.v is Some(_) {
     out.push(comma_ui::context_submenu_by(msg("ui_file_open_in"), fn() { open_in_apps(fl.name, open_in) }, divided=true))
-    out.push(comma_ui::context_row(comma_ui::menu_item(msg("file_download_reveal_in_finder"), fn() { open_in("") })))
+    out.push(comma_ui::context_row(comma_ui::menu_item(file_reveal_label(m), fn() { open_in("") })))
   } else {
     out.push(comma_ui::context_row(comma_ui::menu_item(msg("drive_file_menu_download"), fn() { acts.run(comma_app_state::MoreCmd::DownloadChatFile(fl.key, fl.name)) }, divided=true)))
   }

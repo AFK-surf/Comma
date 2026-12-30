@@ -283,9 +283,9 @@ const reconcileWidgetPlaces = (
   for (const entry of orderedEntries) {
     const beside =
       entry.beside &&
-      entry.size === "regular" &&
+      entry.size === "small" &&
       lastCol === 0 &&
-      lastSize === "regular" &&
+      lastSize === "small" &&
       lastOrder >= 0;
     const sortOrder = beside ? lastOrder : lastOrder + 1;
     const col = beside ? 1 : 0;
@@ -543,9 +543,9 @@ export function useReaderHomeLayout(
                 if (!row || !aliveIds.has(row.id)) continue;
                 const beside =
                   place.beside === true &&
-                  place.size === "regular" &&
+                  place.size === "small" &&
                   lastCol === 0 &&
-                  lastSize === "regular" &&
+                  lastSize === "small" &&
                   lastOrder >= 0;
                 const sortOrder = beside ? lastOrder : lastOrder + 1;
                 const col = beside ? 1 : 0;

@@ -334,7 +334,7 @@ fn open_link_url(model : Option[comma_app_state::AppModel], href : String) -> Un
     return
   }
   match model {
-    Some(m) => m.act(comma_app_state::AppAction::Surface(if comma_app_state::link_tab_kind(href) != "" { comma_app_state::SurfaceAct::OpenBrowserTab(href) } else { comma_app_state::SurfaceAct::OpenExternal(href) }))
+    Some(m) => m.act(if comma_app_state::link_tab_kind(href) != "" { comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenLink(href)) } else { comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(href)) })
     None => ()
   }
 }
@@ -1733,10 +1733,16 @@ fn pressed_for_page() -> Bool {
 
 ///|
 /// A Task opened beside what shows (InlineTask / MessageTaskCards' `onOpen`), where there is a model to open it in; with
-/// Cmd or Ctrl held, its own page (`InlineTaskLink`'s `onClick`).
+/// Cmd or Ctrl held, opens a background Workspace Tab when multi-tab is active (leaving the current tab untouched), else
+/// its own page (`InlineTaskLink`'s `onClick`).
 pub fn open_task_in(model : Option[comma_app_state::AppModel], id : String) -> Unit {
   match model {
-    Some(m) => if pressed_for_page() { open_task_page(m, id) } else {
+    Some(m) => if wants_background_tab(m) {
+      m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+        comma_app_state::WorkspaceTabTarget::TabRoute(m.task_detail_route(id)),
+        true,
+      )))
+    } else if pressed_for_page() { open_task_page(m, id) } else {
       m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(id)))
     }
     None => ()
@@ -2245,7 +2251,7 @@ fn user_widget_reply_card(
   title_snap : String,
   kind_snap : String,
   subtitle_snap : String,
-  size_snap~ : comma_app_state::WidgetSize = comma_app_state::WidgetSize::Regular,
+  size_snap~ : comma_app_state::WidgetSize = comma_app_state::WidgetSize::Small,
   model? : comma_app_state::AppModel,
   widget_scope? : WidgetReplyScope,
   other~ : Bool = false,
@@ -7281,7 +7287,8 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
         let opens = stamped_has_at(st_flags, idx) || cites_in(questions, msg_.id)
         let joins = match prev {
           Some(p) if !opens =>
-            if who.role == "member" || p.role == "member" {
+            // Each committed user message can root its own thread, even within one writer run.
+            if who.role == "self" || who.role == "member" {
               p.role == who.role && p.actor == who.actor && p.platform == who.platform
             } else {
               comma_app_state::same_sender(p, who) && root == prev_root
@@ -8715,9 +8722,21 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
                   chat_media_generating_slot(slot_group, activity_visible=Some(slot_visible), end_room=chat_reply_end_room)
                 })
               }
+              let browser_conv_id = fn() -> String {
+                if thread == "home" { mdl.more.home_conversation.get() } else { thread }
+              }
+              let mount_inline_browser = fn() -> Unit {
+                if !in_tray && !signals::untracked(fn() { chat_floating.get(frame) }) {
+                  match layer_over(col, chat_layer()) {
+                    Some(l) => inline_agent_browser_dock_node(col, l, mdl, browser_conv_id)
+                    None => ()
+                  }
+                }
+              }
               if thread == "home" {
                 activity_and_skel()
                 computer_use_inline_card(col, mdl, thread, inline?=cu)
+                mount_inline_browser()
                 // (the proposals no dated reply owns wait on the newest turn)
                 col.switch_by(fn() { proposals_at("") }, fn(s : view::View, ps : Array[comma_app_state::LabelProposalRow]) -> Unit {
                   label_proposal_cards(tray_proposals_pad(s, ps.length()), mdl, ps)
@@ -8727,6 +8746,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
                 suggestion_chips(col, mdl, thread)
                 activity_and_skel()
                 computer_use_inline_card(col, mdl, thread, inline?=cu)
+                mount_inline_browser()
               }
             })
             None => ()
@@ -8862,16 +8882,25 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
         })
       }, est=comma_tokens::space_4xl * 2.0, from_end=in_tray, follows=fn() { follows }, near_top?=older, place~, keep_alive=fn() {
         let kept = held_players.get()
-        match cu {
-          Some(c) if (c.shown)() != "" =>
-            if kept.contains(thread_tail_key) {
-              kept
-            } else {
-              let out = kept.copy()
-              out.push(thread_tail_key)
-              out
-            }
-          _ => kept
+        let keep_cu = match cu {
+          Some(c) if (c.shown)() != "" => true
+          _ => false
+        }
+        let keep_browser = !in_tray && !chat_floating.get(frame) && (match model {
+          Some(mdl) =>
+            inline_agent_browser_dock_shown(mdl, fn() { if thread == "home" { mdl.more.home_conversation.get() } else { thread } })
+          None => false
+        })
+        if keep_cu || keep_browser {
+          if kept.contains(thread_tail_key) {
+            kept
+          } else {
+            let out = kept.copy()
+            out.push(thread_tail_key)
+            out
+          }
+        } else {
+          kept
         }
       }, at_once=true, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, reused=reused_row_kind, make_reused=make_reused_row, end_room=fn() { if in_tray { TRAY_CHAT_COMPOSER_PAD } else if tail { latest_turn_foot } else { comma_tokens::space_2xl } }, head=fn(h : view::View) {
         // (the thread's top inset over its first row (`.comma-chat-thread { padding-top: 24px }`), the first timestamp
@@ -9453,7 +9482,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
     match shell.laid_size_told() {
       Some((w, _)) => {
         let room = w - composer_pill_taken(comma_ui::default_border_width(shell))
-        let (_, h) = field.laid(font_size=role.size, line=role.line, max_lines=2).size(Some(if room > 1.0 { room } else { 1.0 }))
+        let (_, h) = field.laid(font_size=role.size, weight=comma_tokens::weight_regular, line=role.line, max_lines=2).size(Some(if room > 1.0 { room } else { 1.0 }))
         h > 1.5 * role.line * shell.words_scale()
       }
       None => false
@@ -9624,6 +9653,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
       }
     },
     size_by=fn() { role.size },
+    weight=comma_tokens::weight_regular,
     line=role.line,
     colors_by=tray_inks(shell, fn() { let c = comma_ui::colors(); (c.ai_input_panel_text_primary, comma_ui::alpha(c.ai_input_panel_text_placeholder, scenes.shown()), c.fg_brand_primary) }),
     // (Composer.tsx: an empty composer shows the turn's first follow-up as its placeholder)
@@ -10489,7 +10519,6 @@ pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (vie
 fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal : () -> Unit, toggle : () -> Unit, open : () -> Bool, now : () -> Int64, dismiss~ : Option[() -> Unit] = None) -> Unit {
   let _ = slot.by_room(fn(inner : view::View, room : view::Room) -> Unit {
   let _ = inner.box(fn(b : view::View) -> Unit {
-    let show_kind = fn() { let w = room.width(); w <= 0.0 || w >= 320.0 }
     let show_dismiss = fn() { rest == 0 || { let w = room.width(); w <= 0.0 || w >= 260.0 } }
     let main_lit : signals::Signal[Bool] = signals::signal(false)
     let hand = comma_ui::eased_by(b, fn() { main_lit.get() || comma_ui::lit(b, fn() { true }) || open() || b.focus_within() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
@@ -10504,10 +10533,9 @@ fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal :
     .min_width(view::Live::Is(Some(0.0)))
     .padding(view::Live::By(fn() { let line = comma_ui::default_border_width(b); (comma_tokens::space_md + line, comma_tokens::space_xs, comma_tokens::space_xs + line, comma_tokens::space_xs) }))
     comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(b), c.ai_input_panel_bg_input) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    let kind = attention_kind_label(card.kind)
     let action = attention_action_label(card.kind)
-    // (the whole bubble reveals the card: its glyph and title, which give way as it narrows, and its kind and action,
-    // which keep their width (`flex: none`); the action only names what the bubble does)
+    // (the whole bubble reveals the card: its glyph and title, which give way as it narrows, and its action,
+    // which keeps its width (`flex: none`); the action only names what the bubble does)
     let c_lit : signals::Signal[Bool] = signals::signal(false)
     let a_lit : signals::Signal[Bool] = signals::signal(false)
     let _ = plain_button(b, fn() { card.title }, reveal, fn(c : view::View) {
@@ -10518,12 +10546,6 @@ fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal :
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = words_node(w, fn() { card.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
       })
-      if dismiss is Some(_) {
-        c.show(show_kind, fn(ks : view::View) -> Unit {
-          let _ = ks.shrink(view::Live::Is(0.0))
-          let _ = words_node(ks, fn() { kind }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
-        })
-      }
     }, hover_ground=false)
     match dismiss {
       Some(dis) => {
@@ -10567,10 +10589,9 @@ fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal :
         }, hover_ground=false)
       }
       None => {
-        let _ = plain_button(b, fn() { kind + " · " + action }, reveal, fn(c : view::View) {
+        let _ = plain_button(b, fn() { action }, reveal, fn(c : view::View) {
           c.reacts(fn() { comma_ui::lit(c, fn() { true }) }, fn(v : Bool) { a_lit.set(v); main_lit.set(v || c_lit.get()) })
           let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md))
-          let _ = words_node(c, fn() { kind }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
           // (`.comma-chat-dock-focus-actions`: a request's time left before its call to act (DockCountdown))
           match card.expires_at {
             Some(at) => dock_countdown(c, at, now)
@@ -12369,7 +12390,7 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
                 if card is None { card = drawn.get(k) }
               }
               let source = flight_source(flights, card, key, sides, comma_tokens::radius_xl)
-              c.open_in_whiteboard(x, nw, nh, source?=source)
+              let _ = c.open_in_whiteboard(x, nw, nh, source?=source)
             }
             None => ()
           }
@@ -12640,15 +12661,27 @@ fn inline_video_node(parent : view::View, m : comma_app_state::AppModel, f : com
   inline_media_node(parent, m, f, comma_app_state::ChatMediaKind::Video, fn(p : view::View, pv : view::View, layer : comma_ui::Layer, media : player::Media, playable : () -> Bool) {
     let float = inline_float(p, pv, layer, media, playable)
     let generation = m.more.workspace_generation.untracked()
+    let grabber : signals::Ref[Option[((ui::NativeView, Double) -> Unit, (String, String, String, String) -> Unit)]] = signals::ref_new(None)
+    let ensure_grabber = fn() -> ((ui::NativeView, Double) -> Unit, (String, String, String, String) -> Unit) {
+      match grabber.v {
+        Some(pair) => pair
+        None => {
+          let pair = video_frame_grab_pair(p, m, fname, media)
+          grabber.v = Some(pair)
+          pair
+        }
+      }
+    }
     let menu : Option[(view::View, view::Menu) -> Unit] = match chat_menus.untracked(p) {
       Some(c) => {
-        let copier : signals::Ref[Option[(ui::NativeView, Double) -> Unit]] = signals::ref_new(None)
         let place : signals::Ref[Option[MenuPlace]] = signals::ref_new(None)
         let cm = chat_file_media(f, generated~)
         Some(fn(v : view::View, ev : view::Menu) {
-          let copy_frame = match copier.v { Some(g) => g; None => video_frame_copier(p, m, fname, media) }
-          copier.v = Some(copy_frame)
-          c.video_menu(place_on(place, v), ev, cm, media, copy_frame)
+          let (copy_frame, grab_poster) = ensure_grabber()
+          c.video_menu(place_on(place, v), ev, cm, media, copy_frame, on_whiteboard_open=fn(bid : String, x : ChatMedia) {
+            let fpath = match x.file { Some(cf) => cf.path; None => "" }
+            grab_poster(bid, x.key, fpath, x.name)
+          })
         })
       }
       None => None
@@ -12658,15 +12691,19 @@ fn inline_video_node(parent : view::View, m : comma_app_state::AppModel, f : com
         let cm = chat_file_media(f, generated~)
         let flights = board_flights.untracked(pv)
         (Some(fn() {
-          let dur_ms = (media.status().duration * 1000.0).to_int()
-          c.open_in_whiteboard(
+          let (nw, nh, dur_ms) = wb_video_metrics_from_status(media.status())
+          let bid = c.open_in_whiteboard(
             cm,
-            1280,
-            720,
+            nw,
+            nh,
             is_video=true,
-            duration_ms=if dur_ms > 0 { dur_ms } else { 0 },
-            source?=flight_source(flights, Some(pv), "", (0.0, 0.0), comma_tokens::radius_xl),
+            duration_ms=dur_ms,
+            source?=flight_source(flights, Some(pv), "", (nw.to_double(), nh.to_double()), comma_tokens::radius_xl),
           )
+          if bid != "" {
+            let (_, grab_poster) = ensure_grabber()
+            grab_poster(bid, cm.key, f.path, cm.name)
+          }
         }), fn() { c.opens_in_whiteboard(cm) })
       }
       None => (None, fn() { false })
@@ -13173,10 +13210,9 @@ struct FileOpenIn {
   name : String
 }
 
-// (whether a file in a message has Open in (fileOpenActions.ts `createResolvedFileOpenInAction`: the macOS app alone;
-// a file only on the sender's computer has none to save))
+// (Open in requires a host that lists applications and a file the recipient can save.)
 fn file_open_in(m : comma_app_state::AppModel, key : String, name : String, local : Bool) -> Option[FileOpenIn] {
-  if local || m.platform != comma_app_state::Platform::MacOS || open_with_port.v is None {
+  if local || open_with_port.v is None {
     return None
   }
   match chat_layer() {
@@ -13216,7 +13252,7 @@ fn file_open_in_node(card : view::View, o : FileOpenIn, primary? : (String, () -
     let row = comma_tokens::type_small.line + comma_tokens::space_sm * 2.0
     comma_ui::menu_node(o.layer, b, open, fn() {
       let rows = open_in_apps(o.name, choose)
-      rows.push(comma_ui::menu_item(msg("file_download_reveal_in_finder"), fn() { choose("") }, divided=true))
+      rows.push(comma_ui::menu_item(file_reveal_label(o.m), fn() { choose("") }, divided=true))
       rows
     }, label=msg("ui_file_open_in"), along=view::Along::End, rows_most=row * 9.5 - comma_tokens::space_sm)
     col.show(fn() { stands(comma_app_state::FileOpen::OpenFailed) }, fn(e : view::View) -> Unit {
@@ -13549,8 +13585,10 @@ pub fn message_menu(anchor : view::View, m : comma_app_state::AppModel, thread :
     let words = if picked != "" { picked } else { message_copy_words(msg_) }
     // (Reply only where it is committed (replyThread.ts `canReplyTo`: never the reply streaming in, a send not yet taken
     // or failed))
-    let reply = if thread != "" && signals::untracked(fn() { m.can_reply_to(thread, msg_.id) }) { msg("chat_reply") } else { "" }
-    let forward = if share is Some(_) { msg("chat_forward_share_image") } else if msg_.id != "" && thread != "home" && !signals::untracked(fn() { m.is_together(thread) }) { msg("chat_forward_collaboration") } else { "" }
+    // (a Router thread's message is Home's own: no Reply, as its composer is the thread's already, nor sent on)
+    let in_router_thread = thread.starts_with(router_thread_scope)
+    let reply = if thread != "" && !in_router_thread && signals::untracked(fn() { m.can_reply_to(thread, msg_.id) }) { msg("chat_reply") } else { "" }
+    let forward = if share is Some(_) { msg("chat_forward_share_image") } else if msg_.id != "" && thread != "home" && !in_router_thread && !signals::untracked(fn() { m.is_together(thread) }) { msg("chat_forward_collaboration") } else { "" }
     if words == "" && reply == "" && forward == "" {
       ui::leave_menu_to_host()
       return
@@ -13977,10 +14015,15 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
 }
 
 fn slot_line_scanned(m : comma_app_state::AppModel, thread : String, msg_state : (Bool, Bool), home_messages : () -> Array[comma_app_state::Message], now_override~ : Int64 = 0L) -> SlotLine {
-  if !msg_state.1 && thread != "home" {
+  if thread != "home" {
     let told = match task_line_in(m, thread) { Some(l) => l.people; None => None }
     match told {
-      Some(people) => return task_slot_line(m, thread, people, if now_override > 0L { now_override } else { m.clock.get() })
+      Some(people) => {
+        let line = task_slot_line(m, thread, people, if now_override > 0L { now_override } else { m.clock.get() })
+        if !msg_state.1 || (line is SlotLine::SlotTaskStop(_, _, _, _)) {
+          return line
+        }
+      }
       None => ()
     }
   }
@@ -14390,8 +14433,17 @@ fn notice_action_by(parent : view::View, label : () -> String, run : () -> Unit,
 ///|
 /// Localized title for a structured station turn failure (`TaskTurnFailedCard.tsx` `failureTitle`).
 pub fn turn_failure_title(failure : comma_app_state::TurnFailure) -> String {
-  if failure.code == "claude_code_version_too_old" {
-    return msg("task_turn_failed_claude_outdated_title")
+  match failure.code {
+    "claude_code_version_too_old" => return msg("task_turn_failed_claude_outdated_title")
+    "worker_rate_limit" => return msg("task_turn_failed_rate_limit_title")
+    "worker_model_failed" | "worker_timeout" | "worker_timeout_producing" => return msg("task_turn_failed_model_title")
+    "worker_guard_parked" => return msg("task_turn_failed_no_result_title")
+    "worker_model_unavailable" => return msg("chat_model_unavailable_title")
+    "worker_quota_exhausted" => return msg("billing_subscription_limit_title")
+    "worker_provider_quota_exhausted" => return msg("billing_provider_quota_title")
+    "worker_subscription_auth" | "worker_account_inactive" | "worker_missing_account" => return msg("task_turn_failed_auth_title")
+    "worker_insufficient_credits" => return msg("billing_out_of_credits_title")
+    _ => ()
   }
   match failure.reason {
     "auth" => msg("task_turn_failed_auth_title")
@@ -14406,12 +14458,31 @@ pub fn turn_failure_title(failure : comma_app_state::TurnFailure) -> String {
 ///|
 /// Localized detail text for a structured station turn failure (`TaskTurnFailedCard.tsx`).
 pub fn turn_failure_detail(failure : comma_app_state::TurnFailure) -> String {
-  if failure.error != "" {
-    failure.error
-  } else if failure.reason == "no_result" {
-    msg("task_turn_failed_no_result_detail")
-  } else {
-    ""
+  match failure.code {
+    "worker_rate_limit" | "worker_model_failed" =>
+      if failure.error != "" {
+        msg("task_turn_failed_model_detail_with_cause", args=[("cause", failure.error)])
+      } else {
+        msg("task_turn_failed_model_detail")
+      }
+    "worker_timeout" => msg("task_turn_failed_timeout_detail")
+    "worker_timeout_producing" => msg("task_turn_failed_timeout_producing_detail")
+    "worker_guard_parked" => msg("task_turn_failed_guard_detail")
+    "worker_model_unavailable" => msg("chat_model_unavailable_detail")
+    "worker_quota_exhausted" => msg("billing_subscription_limit_detail")
+    "worker_provider_quota_exhausted" => msg("billing_provider_quota_detail")
+    "worker_subscription_auth" => msg("chat_issue_subscription_sign_in")
+    "worker_insufficient_credits" => msg("billing_out_of_credits_detail")
+    "worker_account_inactive" => msg("chat_billing_account_inactive")
+    "worker_missing_account" => msg("chat_billing_account_missing")
+    _ =>
+      if failure.error != "" {
+        failure.error
+      } else if failure.reason == "no_result" {
+        msg("task_turn_failed_no_result_detail")
+      } else {
+        ""
+      }
   }
 }
 
@@ -14650,7 +14721,34 @@ fn task_turn_failed_card(parent : view::View, message_id : String, failure : com
       let can_update_in_app = fn() { standing() && claude_outdated && station_device() != "" }
       let show_update = fn() { can_update_in_app() && update.status.get() != "done" }
       let show_copy = fn() { standing() && claude_outdated && (!can_update_in_app() || update.status.get() == "failed") }
-      let can_switch = fn() -> Bool { open_switch is Some(_) && (claude_outdated || switchable_reason) && task_run_switchable(model, thread) }
+      let non_switchable_code = failure.code == "worker_insufficient_credits" || failure.code == "worker_account_inactive" || failure.code == "worker_missing_account"
+      let has_participant_switch_notice = fn() -> Bool {
+        match model {
+          Some(mdl) =>
+            match task_line_in(mdl, thread) {
+              Some(l) =>
+                match l.people {
+                  Some(people) => {
+                    let mut error_count = 0
+                    let mut worker_switch_stop = false
+                    for p in people {
+                      if p.status.state == "error" {
+                        error_count = error_count + 1
+                        if p.status.actor_role == "worker" && (p.status.issue == "model_unavailable" || p.status.issue == "quota_exhausted" || p.status.issue == "provider_quota_exhausted") {
+                          worker_switch_stop = true
+                        }
+                      }
+                    }
+                    error_count == 1 && worker_switch_stop
+                  }
+                  None => false
+                }
+              None => false
+            }
+          None => false
+        }
+      }
+      let can_switch = fn() -> Bool { open_switch is Some(_) && !non_switchable_code && (claude_outdated || switchable_reason) && task_run_switchable(model, thread) && !has_participant_switch_notice() }
       let has_actions = fn() { standing() && (show_update() || show_copy() || can_switch()) }
       // (`<output>` text-xs success-primary once it is updated, with the version it has; its failure's words text-xs
       // error-primary, read out as an alert)
@@ -15238,9 +15336,10 @@ fn composer_sections(m : comma_app_state::AppModel, thread : String, token : (St
       }
     }
     for t in [("computer-use", "Computer use", "WindowCursorIcon", "chat_command_computer_use", "computer-use"), ("browser-use", "Browser use", "WindowAppIcon", "chat_command_browser_use", "browser-use"), ("new-task", "New task", "ListChecksIcon", "chat_command_new_task", "new-task"), ("mini-app-builder", "New app", "SquareGridCircleIcon", "chat_command_new_app", "new-app")] {
-      let (sid, label, icon, said, alias) = t
+      let (sid, english, icon, said, alias) = t
+      let label = msg(said + "_label")
       if sid == "new-task" { widget_row() }
-      if have.contains(sid) && !named.contains(sid) && hits([label, sid, alias]) {
+      if have.contains(sid) && !named.contains(sid) && hits([label, english, sid, alias]) {
         tools.push(MenuEntry::{ id: "tool:" + sid, glyph: glyph_of(icon), label, detail: msg(said), into: "", press: fn() { take(label, "/" + sid, msg(said)) }, bare: false })
       }
     }

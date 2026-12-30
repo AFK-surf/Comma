@@ -1,0 +1,351 @@
+// R3 deterministic regression tests for Batch 1a:
+// - P1-A: optional string fields reject explicit JSON `null` (`detail`/`assignee`) & `recommended` must be Bool;
+//         2001 entries succeed for both `after=0` and `from=1&to=2001` (2000 limit ONLY on `entries_before` with `before`)
+// - P1-B: Slack origin ranking includes archived threads, uses max-`n` message `at` (out-of-order timestamps),
+//         and checks ALL candidate members (including archived/non-shown members)
+// - P1-C: real `card` vs `need` precedence (close card -> `need` appears), 201-session chunking & stable tie sort
+
+import "fs"
+import "json"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+test "R3 P1-A: optional card/options null & non-bool recommended return 500; 2001 entries ok for after & from/to" (w : World) {
+  let tmp = mesh_reads_test_tmp(w, "mesh-r3-p1a-")
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700002000000L }) {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+  assert(st.insert_session(mesh_reads_test_session("sa", Some("salix:ws-a"), 1700002000000L)) is Ok(_), "sa")
+  let th = match st.open_thread_of("ember", "c", "t-p1a", Some("P1A"), Some("lin@example.com"), Some("sa")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(th.id, "sa", "ember") is Ok(_), "join")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  let check_bad_card = fn(card_sql : String, opts_sql : String, label : String) -> Unit {
+    assert(st.db().exec("DELETE FROM entries") is Ok(_), "clear entries")
+    assert(
+      st.db().run_args(
+        "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, card, options, at) VALUES (?, 1, 'message', 'm1', 'agent', 'sa', 'pick', " + card_sql + ", " + opts_sql + ", 1700002000100)",
+        [sql_db::SqlArg::I64(th.id)],
+      ) is Ok(_),
+      "ins bad " + label,
+    )
+    let (st_c, _, _) = mesh_http_expect_buffered(
+      dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-a"), "owner")),
+    )
+    assert(st_c == 500, label + " must return 500 on /chats, got " + st_c.to_string())
+    let (st_e, _, _) = mesh_http_expect_buffered(
+      dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/threads/" + th.id.to_string() + "/entries?after=0", Some("salix:ws-a"), "owner")),
+    )
+    assert(st_e == 500, label + " must return 500 on /entries, got " + st_e.to_string())
+  }
+
+  check_bad_card("'{\"type\":\"options\",\"assignee\":null,\"options\":[{\"label\":\"Ok\"}]}'", "NULL", "card.assignee:null")
+  check_bad_card("'{\"type\":\"options\",\"options\":[{\"label\":\"Ok\",\"detail\":null}]}'", "NULL", "card.option.detail:null")
+  check_bad_card("'{\"type\":\"options\",\"options\":[{\"label\":\"Ok\",\"recommended\":\"yes\"}]}'", "NULL", "card.option.recommended:str")
+  check_bad_card("NULL", "'[{\"label\":\"Ok\",\"detail\":null}]'", "legacy.options.detail:null")
+  check_bad_card("NULL", "'[{\"label\":\"Ok\",\"recommended\":\"yes\"}]'", "legacy.options.recommended:str")
+
+  // 2001 entries: both `after=0` and `from=1&to=2001` must return 200 with all 2001 entries (n=1..2001).
+  assert(st.db().exec("DELETE FROM entries") is Ok(_), "clear for 2001")
+  assert(st.db().exec("BEGIN") is Ok(_), "begin 2001")
+  for i in 1..<2002 {
+    assert(
+      st.db().run_args(
+        "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (?, ?, 'message', ?, 'person', 'lin@example.com', 'x', ?)",
+        [
+          sql_db::SqlArg::I64(th.id),
+          sql_db::SqlArg::I64(i.to_int64()),
+          sql_db::SqlArg::Str("e" + i.to_string()),
+          sql_db::SqlArg::I64(1700002000000L + i.to_int64()),
+        ],
+      ) is Ok(_),
+      "ins 2001",
+    )
+  }
+  assert(st.db().exec("COMMIT") is Ok(_), "commit 2001")
+  st.close(w)
+
+  let base = "/threads/" + th.id.to_string() + "/entries"
+  let (st_after, _, body_after) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base + "?after=0", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_after == 200, "after=0 with 2001 entries must return 200, got " + st_after.to_string())
+  match json_get_field(body_after, "entries") {
+    Some(json::JsonValue::JArr(es)) => {
+      assert(es.length() == 2001, "after=0 must return all 2001 entries, got " + es.length().to_string())
+      assert(json_get_int(es[0], "n") == Some(1) && json_get_int(es[2000], "n") == Some(2001), "after=0 n=1..2001")
+    }
+    _ => panic("expected entries array")
+  }
+
+  let (st_ft, _, body_ft) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base + "?from=1&to=2001", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_ft == 200, "from=1&to=2001 with 2001 entries must return 200, got " + st_ft.to_string())
+  match json_get_field(body_ft, "entries") {
+    Some(json::JsonValue::JArr(es)) => {
+      assert(es.length() == 2001, "from/to must return all 2001 entries, got " + es.length().to_string())
+      assert(json_get_int(es[0], "n") == Some(1) && json_get_int(es[2000], "n") == Some(2001), "from/to n=1..2001")
+    }
+    _ => panic("expected entries array")
+  }
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+test "R3 P1-B: Slack origin ranking (archived vs active, max-n out-of-order at, non-shown member)" (w : World) {
+  let tmp = mesh_reads_test_tmp(w, "mesh-r3-p1b-")
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700002100000L }) {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+  assert(st.insert_session(mesh_reads_test_session("s-arch", Some("salix:ws-a"), 1700002100000L)) is Ok(_), "s-arch")
+  assert(st.insert_session(mesh_reads_test_session("s-ooo", Some("salix:ws-a"), 1700002100000L)) is Ok(_), "s-ooo")
+  assert(st.insert_session(mesh_reads_test_session("s-shown", Some("salix:ws-a"), 1700002100000L)) is Ok(_), "s-shown")
+  assert(st.insert_session(mesh_reads_test_session("s-hidden-m", Some("salix:ws-a"), 1700002100000L)) is Ok(_), "s-hidden-m")
+  // Archive `s-hidden-m` so it is NOT in `in_chat_keys` / `active_keys` of an active ember chat,
+  // yet still a member of that ember chat!
+  assert(
+    st.db().exec("UPDATE sessions SET archived_at = 1700002100050, archived_by = 'manual' WHERE key = 's-hidden-m'") is Ok(_),
+    "archive s-hidden-m",
+  )
+
+  // 1. Archived Slack A (latest msg at=200) vs Active Slack B (at=100) -> A MUST win!
+  let sl_a = match st.open_thread_of("slack", "C1", "a1", Some("Archived Slack A"), Some("slack:c1:U1"), Some("s-arch")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(sl_a.id, "s-arch", "c1") is Ok(_), "j a")
+  let m_a = station_store::NewMessage::{
+    thread: sl_a.id, ts: "ma1", author_kind: "person", author: "U1", text: "from A",
+    attachments: [], quotes: [], declared: None, client: None, profile: None, card: None,
+    options: None, at: Some(200L), milestones: None, deliver_to_slots: None, visible_to_slots: None,
+  }
+  let _ = match st.insert_message(w, m_a) { Ok(r) => r; Err(e) => panic(e.message) }
+  assert(st.archive_thread(w, sl_a.id) is Ok(_), "archive sl_a")
+
+  let sl_b = match st.open_thread_of("slack", "C1", "b1", Some("Active Slack B"), Some("slack:c1:U1"), Some("s-arch")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(sl_b.id, "s-arch", "c1") is Ok(_), "j b")
+  let m_b = station_store::NewMessage::{
+    thread: sl_b.id, ts: "mb1", author_kind: "person", author: "U1", text: "from B",
+    attachments: [], quotes: [], declared: None, client: None, profile: None, card: None,
+    options: None, at: Some(100L), milestones: None, deliver_to_slots: None, visible_to_slots: None,
+  }
+  let _ = match st.insert_message(w, m_b) { Ok(r) => r; Err(e) => panic(e.message) }
+
+  let em_arch = match st.open_thread_of("ember", "c", "ea1", None, Some("lin@example.com"), Some("s-arch")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(em_arch.id, "s-arch", "ember") is Ok(_), "j em_arch")
+
+  // 2. Out-of-order timestamps: sl_ooo1 has (n=1 at=500, n=2 at=100) -> latest by max n is 100;
+  //    sl_ooo2 has (n=1 at=200) -> 200 > 100, so sl_ooo2 MUST win!
+  let sl_ooo1 = match st.open_thread_of("slack", "C1", "o1", Some("OOO Lower MaxN"), Some("slack:c1:U1"), Some("s-ooo")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(sl_ooo1.id, "s-ooo", "c1") is Ok(_), "j o1")
+  assert(
+    st.db().run_args(
+      "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (?, 1, 'message', 'o1m1', 'person', 'U1', 'old', 500), (?, 2, 'message', 'o1m2', 'person', 'U1', 'new', 100)",
+      [sql_db::SqlArg::I64(sl_ooo1.id), sql_db::SqlArg::I64(sl_ooo1.id)],
+    ) is Ok(_),
+    "ins ooo1",
+  )
+  let sl_ooo2 = match st.open_thread_of("slack", "C1", "o2", Some("OOO Winner 200"), Some("slack:c1:U1"), Some("s-ooo")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(sl_ooo2.id, "s-ooo", "c1") is Ok(_), "j o2")
+  assert(
+    st.db().run_args(
+      "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (?, 1, 'message', 'o2m1', 'person', 'U1', 'mid', 200)",
+      [sql_db::SqlArg::I64(sl_ooo2.id)],
+    ) is Ok(_),
+    "ins ooo2",
+  )
+  let em_ooo = match st.open_thread_of("ember", "c", "eo1", None, Some("lin@example.com"), Some("s-ooo")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(em_ooo.id, "s-ooo", "ember") is Ok(_), "j em_ooo")
+
+  // 3. Non-shown (archived) member `s-hidden-m` contributes same-host Slack title to active ember chat `em_mem`.
+  let sl_mem = match st.open_thread_of("slack", "C1", "m1", Some("Borrowed From NonShown Member"), Some("slack:c1:U1"), Some("s-hidden-m")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(sl_mem.id, "s-hidden-m", "c1") is Ok(_), "j sl_mem")
+  let em_mem = match st.open_thread_of("ember", "c", "em1", None, Some("lin@example.com"), Some("s-shown")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(em_mem.id, "s-shown", "ember") is Ok(_), "j em_mem shown")
+  assert(st.join_thread(em_mem.id, "s-hidden-m", "ember") is Ok(_), "j em_mem hidden")
+
+  st.close(w)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let (st_c, _, body_c) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_c == 200, "GET /chats 200")
+  match body_c {
+    json::JsonValue::JArr(rows) => {
+      let mut saw_arch = false
+      let mut saw_ooo = false
+      let mut saw_mem = false
+      for row in rows {
+        let tid = json_get_int(row, "thread").unwrap_or(-1)
+        if tid == em_arch.id.to_int() {
+          saw_arch = true
+          assert(json_get_str(row, "title") == Some("Archived Slack A"), "archived Slack A (200) must beat active B (100)")
+        } else if tid == em_ooo.id.to_int() {
+          saw_ooo = true
+          assert(json_get_str(row, "title") == Some("OOO Winner 200"), "max-n timestamp 100 must lose to 200")
+        } else if tid == em_mem.id.to_int() {
+          saw_mem = true
+          assert(json_get_str(row, "title") == Some("Borrowed From NonShown Member"), "non-shown member must contribute Slack title")
+        }
+      }
+      assert(saw_arch && saw_ooo && saw_mem, "must see all 3 Slack origin test rows")
+    }
+    _ => panic("expected array")
+  }
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+test "R3 P1-C: real card-over-need precedence transition and 201-session chunking with stable sort" (w : World) {
+  let tmp = mesh_reads_test_tmp(w, "mesh-r3-p1c-")
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700002200000L }) {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+
+  // 1. Real card-over-need transition: n=2 is a non-card agent asking message (pointed to by `need_help` turn),
+  //    n=3 is a pending card. While n=3 is open -> `card` present, `need` absent; once n=3 is closed -> `need` appears!
+  assert(st.insert_session(mesh_reads_test_session("s-prec", Some("salix:ws-prec"), 1700002200000L)) is Ok(_), "s-prec")
+  let th_p = match st.open_thread_of("ember", "c", "tp1", Some("Precedence"), Some("lin@example.com"), Some("s-prec")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(th_p.id, "s-prec", "ember") is Ok(_), "j tp")
+  let _ = match st.insert_message(w, station_store::new_message(th_p.id, "p1", "person", "lin@example.com", "ctx")) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  let (n_ask, _) = match st.insert_message(w, station_store::new_message(th_p.id, "p2", "agent", "s-prec", "Please confirm")) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  assert(
+    st.db().run_args(
+      "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, card, at) VALUES (?, 3, 'message', 'p3', 'agent', 's-prec', 'Choose', '{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}', 1700002200300)",
+      [sql_db::SqlArg::I64(th_p.id)],
+    ) is Ok(_),
+    "ins pending card n=3",
+  )
+  assert(
+    st.db().run_args(
+      "INSERT INTO turns (id, session_key, kind, outcome, declared, need, about_thread, about_n, about_ts, started_at, ended_at) VALUES ('t-prec', 's-prec', 'chat', 'ok', 'need_help', 'confirm', ?, ?, 'p2', 1700002200000, 1700002200250)",
+      [sql_db::SqlArg::I64(th_p.id), sql_db::SqlArg::I64(n_ask)],
+    ) is Ok(_),
+    "ins need turn",
+  )
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let (st1, _, b1) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-prec"), "owner")),
+  )
+  assert(st1 == 200, "precedence step 1 200")
+  match b1 {
+    json::JsonValue::JArr(rows) => {
+      assert(rows.length() == 1, "1 row")
+      assert(json_get_field(rows[0], "card") is Some(_), "step 1 must have card")
+      assert(json_get_field(rows[0], "need") is None, "step 1 card must suppress need")
+    }
+    _ => panic("expected array")
+  }
+
+  // Close card n=3 -> now `need` must appear pointing to n=2!
+  assert(
+    st.db().run_args(
+      "INSERT INTO closed_cards (thread, n, viewer, at) VALUES (?, 3, 'lin@example.com', 1700002200400)",
+      [sql_db::SqlArg::I64(th_p.id)],
+    ) is Ok(_),
+    "close card n=3",
+  )
+  let (st2, _, b2) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-prec"), "owner")),
+  )
+  assert(st2 == 200, "precedence step 2 200")
+  match b2 {
+    json::JsonValue::JArr(rows) => {
+      assert(rows.length() == 1, "1 row")
+      assert(json_get_field(rows[0], "card") is None, "step 2 card must be gone")
+      match json_get_field(rows[0], "need") {
+        Some(nd) => assert(json_get_int(nd, "seq") == Some(n_ask.to_int()), "step 2 need must appear with seq=2")
+        None => panic("step 2 must surface local need after card is closed")
+      }
+    }
+    _ => panic("expected array")
+  }
+
+  // 2. 201-session chunking (> 200 SQL IN chunk boundary) + tie-breaking stable sort (`id` DESC).
+  assert(st.db().exec("BEGIN") is Ok(_), "begin 201")
+  for i in 1..<202 {
+    let sk = "s201-" + i.to_string()
+    assert(st.insert_session(mesh_reads_test_session(sk, Some("salix:ws-201"), 1700002200000L)) is Ok(_), "ins s201")
+    let t = match st.open_thread_of("ember", "c", "t201-" + i.to_string(), Some("Chat " + i.to_string()), Some("lin@example.com"), Some(sk)) {
+      Ok(r) => r
+      Err(e) => panic(e.message)
+    }
+    assert(st.join_thread(t.id, sk, "ember") is Ok(_), "j201")
+    assert(
+      st.db().run_args(
+        "INSERT INTO turns (id, session_key, kind, outcome, started_at, ended_at) VALUES (?, ?, 'chat', 'ok', 1700002200000, 1700002200100)",
+        [sql_db::SqlArg::Str("turn201-" + i.to_string()), sql_db::SqlArg::Str(sk)],
+      ) is Ok(_),
+      "turn201",
+    )
+  }
+  assert(st.db().exec("COMMIT") is Ok(_), "commit 201")
+  st.close(w)
+
+  let (st201, _, b201) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-201"), "owner")),
+  )
+  assert(st201 == 200, "201 chats must return 200")
+  match b201 {
+    json::JsonValue::JArr(rows) => {
+      assert(rows.length() == 201, "expected all 201 rows across chunk boundary, got " + rows.length().to_string())
+      let mut prev_tid = 999999999
+      for row in rows {
+        let tid = json_get_int(row, "thread").unwrap_or(-1)
+        assert(tid < prev_tid, "tied timestamps must sort strictly by thread id DESC")
+        prev_tid = tid
+        match json_get_field(row, "agents") {
+          Some(json::JsonValue::JArr(ags)) => {
+            assert(ags.length() == 1 && json_get_field(ags[0], "lastTurn") is Some(_), "every chunked agent must have lastTurn")
+          }
+          _ => panic("expected agents")
+        }
+      }
+    }
+    _ => panic("expected array")
+  }
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}

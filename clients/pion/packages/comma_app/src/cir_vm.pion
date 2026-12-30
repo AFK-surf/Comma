@@ -48,6 +48,7 @@ pub struct CirHandlerOutcome {
   pub request : Option[String]
   pub open_url : Option[String]
   pub expand : Bool
+  pub refresh : Bool
   pub fuel_used : Int
   pub exhausted : Bool
 }
@@ -231,7 +232,9 @@ pub fn cir_is_safe_media_src(src : String) -> Bool {
     }
     return true
   }
-  if src.starts_with("/cas/") || src.starts_with("/blobs/") || src.starts_with("/media/") {
+  if src.starts_with("/v1/comma/cas/ui/") || src.starts_with("/cas/") || src.starts_with("/blobs/") || src.starts_with("/media/") {
+    let prefix_len = if src.starts_with("/v1/comma/cas/ui/") { 17 } else if src.starts_with("/cas/") { 5 } else { 7 }
+    if n <= prefix_len || n - prefix_len > 512 { return false }
     for i in 1..<n {
       let c = src.code_unit_at(i).to_int()
       let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 47 || c == 95
@@ -239,7 +242,7 @@ pub fn cir_is_safe_media_src(src : String) -> Bool {
     }
     return true
   }
-  comma_app_state::dynamic_ui_link_ok(src)
+  false
 }
 
 fn cir_is_safe_dasharray(s : String) -> Bool {
@@ -1098,9 +1101,281 @@ struct CirEvalState {
   data : json::Json
   exprs : Array[json::Json]
   env : CirEnv
+  legacy_medium : Bool
   mut fuel : Int
   max_fuel : Int
   mut exhausted : Bool
+}
+
+struct CirMediumScan {
+  nodes : Array[json::Json]
+  exprs : Array[json::Json]
+  consts : Array[json::Json]
+  handlers : Array[json::Json]
+  visited_nodes : Array[Int]
+  visited_exprs : Array[Int]
+  visited_handlers : Array[Int]
+}
+
+let cir_ref_deref_limit : Int = 8
+
+fn cir_scan_has_id(arr : Array[Int], id : Int) -> Bool {
+  for x in arr { if x == id { return true } }
+  false
+}
+
+fn cir_scan_json_int(j : json::Json) -> Option[Int] {
+  match j {
+    json::Json::Int(i) => Some(i.to_int())
+    json::Json::Float(d) if duv_is_finite(d) && d == d.trunc() => Some(d.to_int())
+    _ => None
+  }
+}
+
+// (bounded deref of explicit `["ref", id]` chains shared by scanner and evaluator; never treats bare numbers as expr IDs)
+fn cir_deref_expr(exprs : Array[json::Json], arg : json::Json) -> json::Json {
+  let mut cur = arg
+  for _ in 0..<cir_ref_deref_limit {
+    match cur {
+      json::Json::Array(xs) if xs.length() >= 2 => {
+        match xs[0] {
+          json::Json::Str("ref") => {
+            match cir_scan_json_int(xs[1]) {
+              Some(id) if id >= 0 && id < exprs.length() => cur = exprs[id]
+              _ => break
+            }
+          }
+          _ => break
+        }
+      }
+      _ => break
+    }
+  }
+  cur
+}
+
+fn cir_deref_is_size_env(exprs : Array[json::Json], arg : json::Json) -> Bool {
+  match cir_deref_expr(exprs, arg) {
+    json::Json::Array(xs) if xs.length() >= 2 => {
+      xs[0] is json::Json::Str("env") && xs[1] is json::Json::Str("size")
+    }
+    _ => false
+  }
+}
+
+fn cir_deref_const_str(exprs : Array[json::Json], consts : Array[json::Json], arg : json::Json) -> Option[String] {
+  match cir_deref_expr(exprs, arg) {
+    json::Json::Str(s) => Some(s)
+    json::Json::Array(xs) if xs.length() >= 2 => {
+      match xs[0] {
+        json::Json::Str("const") => {
+          match cir_scan_json_int(xs[1]) {
+            Some(idx) if idx >= 0 && idx < consts.length() => {
+              match consts[idx] { json::Json::Str(s) => Some(s); _ => None }
+            }
+            _ => None
+          }
+        }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn cir_scan_expr_id(scan : CirMediumScan, id : Int, depth : Int) -> Bool {
+  if depth > CIR_MAX_EXPR_DEPTH || id < 0 || id >= scan.exprs.length() || cir_scan_has_id(scan.visited_exprs, id) {
+    return false
+  }
+  scan.visited_exprs.push(id)
+  cir_scan_inline_expr(scan, scan.exprs[id], depth + 1)
+}
+
+// (true expression-reference slot: `when`, `listExpr`, `$expr`, handler op args, collection callbacks)
+fn cir_scan_expr_slot(scan : CirMediumScan, e : json::Json, depth : Int) -> Bool {
+  if depth > CIR_MAX_EXPR_DEPTH { return false }
+  match cir_scan_json_int(e) {
+    Some(id) => return cir_scan_expr_id(scan, id, depth)
+    None => ()
+  }
+  cir_scan_inline_expr(scan, e, depth)
+}
+
+// (inline expression AST: bare numeric literals and `["const", idx]` are NEVER chased into `exprs[id]`)
+fn cir_scan_inline_expr(scan : CirMediumScan, e : json::Json, depth : Int) -> Bool {
+  if depth > CIR_MAX_EXPR_DEPTH { return false }
+  match e.as_obj() {
+    Some(_) => {
+      match e.get("$expr") {
+        Some(inner) => return cir_scan_expr_slot(scan, inner, depth + 1)
+        None => return false
+      }
+    }
+    None => ()
+  }
+  match e {
+    json::Json::Array(xs) if xs.length() > 0 => {
+      let op = match xs[0] { json::Json::Str(s) => s; _ => "" }
+      if op == "const" { return false }
+      if op == "ref" && xs.length() >= 2 {
+        return match cir_scan_json_int(xs[1]) {
+          Some(id) => cir_scan_expr_id(scan, id, depth + 1)
+          None => false
+        }
+      }
+      if (op == "eq" || op == "neq") && xs.length() >= 3 {
+        if (cir_deref_is_size_env(scan.exprs, xs[1]) && cir_deref_const_str(scan.exprs, scan.consts, xs[2]) == Some("medium")) || (cir_deref_is_size_env(scan.exprs, xs[2]) && cir_deref_const_str(scan.exprs, scan.consts, xs[1]) == Some("medium")) {
+          return true
+        }
+      }
+      if (op == "filter" || op == "map" || op == "sortBy") && xs.length() >= 3 {
+        if cir_scan_inline_expr(scan, xs[1], depth + 1) { return true }
+        if cir_scan_expr_slot(scan, xs[2], depth + 1) { return true }
+        for i in 3..<xs.length() {
+          if cir_scan_inline_expr(scan, xs[i], depth + 1) { return true }
+        }
+        return false
+      }
+      for i in 1..<xs.length() {
+        if cir_scan_inline_expr(scan, xs[i], depth + 1) { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn cir_scan_props_medium(scan : CirMediumScan, v : json::Json, depth : Int) -> Bool {
+  if depth > CIR_MAX_EXPR_DEPTH { return false }
+  match v {
+    json::Json::Array(xs) => {
+      for x in xs { if cir_scan_props_medium(scan, x, depth + 1) { return true } }
+      false
+    }
+    _ => match v.as_obj() {
+      Some(o) => {
+        match v.get("$expr") {
+          Some(inner) => return cir_scan_expr_slot(scan, inner, 0)
+          None => ()
+        }
+        for entry in o.entries() {
+          if cir_scan_props_medium(scan, entry.1, depth + 1) { return true }
+        }
+        false
+      }
+      None => false
+    }
+  }
+}
+
+fn cir_scan_handler_medium(scan : CirMediumScan, h_idx : Int) -> Bool {
+  if h_idx < 0 || h_idx >= scan.handlers.length() || cir_scan_has_id(scan.visited_handlers, h_idx) { return false }
+  scan.visited_handlers.push(h_idx)
+  let ops = match scan.handlers[h_idx] { json::Json::Array(xs) => xs; _ => return false }
+  for op in ops {
+    let parts = match op { json::Json::Array(xs) if xs.length() > 0 => xs; _ => continue }
+    let name = match parts[0] { json::Json::Str(s) => s; _ => continue }
+    if name == "set" && parts.length() >= 3 && cir_scan_expr_slot(scan, parts[2], 0) { return true }
+    if name == "inc" && parts.length() >= 3 {
+      if cir_scan_expr_slot(scan, parts[2], 0) { return true }
+      if parts.length() >= 4 && !(parts[3] is json::Json::Null) && cir_scan_expr_slot(scan, parts[3], 0) { return true }
+      if parts.length() >= 5 && !(parts[4] is json::Json::Null) && cir_scan_expr_slot(scan, parts[4], 0) { return true }
+    }
+    if (name == "copy" || name == "request" || name == "openUrl") && parts.length() >= 2 && cir_scan_expr_slot(scan, parts[1], 0) {
+      return true
+    }
+  }
+  false
+}
+
+fn cir_scan_node_medium(scan : CirMediumScan, idx : Int, depth : Int) -> Bool {
+  if depth > CIR_MAX_DEPTH || idx < 0 || idx >= scan.nodes.length() || cir_scan_has_id(scan.visited_nodes, idx) {
+    return false
+  }
+  scan.visited_nodes.push(idx)
+  let node = scan.nodes[idx]
+  match node.get("when") {
+    Some(w) if cir_scan_expr_slot(scan, w, 0) => return true
+    _ => ()
+  }
+  match node.get_i64("onPress") {
+    Some(h) if cir_scan_handler_medium(scan, h.to_int()) => return true
+    _ => ()
+  }
+  match node.get_i64("onChange") {
+    Some(h) if cir_scan_handler_medium(scan, h.to_int()) => return true
+    _ => ()
+  }
+  match node.get("props") {
+    Some(p) if cir_scan_props_medium(scan, p, 0) => return true
+    _ => ()
+  }
+  if node.get_str("type") == Some("Match") {
+    match node.get("cases") {
+      Some(cases) => {
+        if cases.get("medium") is Some(_) { return true }
+        match cases.as_obj() {
+          Some(o) => {
+            for entry in o.entries() {
+              match entry.1 {
+                json::Json::Int(ci) => if cir_scan_node_medium(scan, ci.to_int(), depth + 1) { return true }
+                json::Json::Array(xs) => {
+                  for x in xs {
+                    match cir_scan_json_int(x) {
+                      Some(ci) if cir_scan_node_medium(scan, ci, depth + 1) => return true
+                      _ => ()
+                    }
+                  }
+                }
+                _ => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  match node.get("each") {
+    Some(each_obj) => {
+      match each_obj.get("listExpr") {
+        Some(le) if cir_scan_expr_slot(scan, le, 0) => return true
+        _ => ()
+      }
+      match each_obj.get_i64("templateNode") {
+        Some(ti) if cir_scan_node_medium(scan, ti.to_int(), depth + 1) => return true
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  match node.get("children") {
+    Some(json::Json::Array(xs)) => {
+      for c in xs {
+        match cir_scan_json_int(c) {
+          Some(ci) if cir_scan_node_medium(scan, ci, depth + 1) => return true
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  false
+}
+
+///|
+/// Whether a CIR payload's reachable tree from `root` explicitly declares any `medium` branch
+/// (`Match.cases.medium` or an `["env", "size"]` comparison against `"medium"` in inline or
+/// referenced expressions, props, or reachable handlers). Unreferenced orphan nodes/exprs are ignored.
+pub fn cir_doc_has_medium(doc : json::Json) -> Bool {
+  let nodes = match doc.get("nodes") { Some(json::Json::Array(xs)) => xs; _ => return false }
+  let exprs = match doc.get("exprs") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let consts = match doc.get("consts") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let handlers = match doc.get("handlers") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let root = match doc.get_i64("root") { Some(r) => r.to_int(); None => return false }
+  let scan = CirMediumScan::{ nodes, exprs, consts, handlers, visited_nodes: [], visited_exprs: [], visited_handlers: [] }
+  cir_scan_node_medium(scan, root, 0)
 }
 
 fn cir_tick(ctx : CirEvalState, cost : Int) -> Bool {
@@ -1272,15 +1547,23 @@ fn cir_eval_node(ctx : CirEvalState, expr : json::Json, item : json::Json, index
         }
         return if ctx.exhausted { json::Json::Null } else { cir_num_json(cir_js_round(a)) }
       }
-      if op == "eq" {
+      if op == "eq" || op == "neq" {
         let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
         let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
-        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(cir_deep_eq(a, b)) }
-      }
-      if op == "neq" {
-        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
-        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
-        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(!cir_deep_eq(a, b)) }
+        let eq = if xs.length() > 2 && cir_deref_is_size_env(ctx.exprs, xs[1]) {
+          match b {
+            json::Json::Str(cand) => duv_size_matches(ctx.env.size, cand, !ctx.legacy_medium)
+            _ => cir_deep_eq(a, b)
+          }
+        } else if xs.length() > 2 && cir_deref_is_size_env(ctx.exprs, xs[2]) {
+          match a {
+            json::Json::Str(cand) => duv_size_matches(ctx.env.size, cand, !ctx.legacy_medium)
+            _ => cir_deep_eq(a, b)
+          }
+        } else {
+          cir_deep_eq(a, b)
+        }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(if op == "eq" { eq } else { !eq }) }
       }
       if op == "lt" {
         let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
@@ -1596,11 +1879,11 @@ fn cir_eval_node(ctx : CirEvalState, expr : json::Json, item : json::Json, index
   }
 }
 
-pub fn cir_eval_expr(doc : json::Json, expr_or_id : json::Json, env : CirEnv, max_fuel~ : Int = CIR_MAX_FUEL) -> CirEvalResult {
+pub fn cir_eval_expr(doc : json::Json, expr_or_id : json::Json, env : CirEnv, max_fuel~ : Int = CIR_MAX_FUEL, legacy_medium~ : Bool = false) -> CirEvalResult {
   let consts = match doc.get("consts") { Some(json::Json::Array(xs)) => xs; _ => [] }
   let data = doc.get("data").unwrap_or(json::Json::obj([]))
   let exprs = match doc.get("exprs") { Some(json::Json::Array(xs)) => xs; _ => [] }
-  let ctx = CirEvalState::{ consts, data, exprs, env, fuel: 0, max_fuel, exhausted: false }
+  let ctx = CirEvalState::{ consts, data, exprs, env, legacy_medium, fuel: 0, max_fuel, exhausted: false }
   let active_refs : Array[Int] = []
   let target = match expr_or_id {
     json::Json::Int(id64) => {
@@ -1617,10 +1900,10 @@ pub fn cir_eval_expr(doc : json::Json, expr_or_id : json::Json, env : CirEnv, ma
   CirEvalResult::{ value: if ctx.exhausted { json::Json::Null } else { out_v }, fuel_used: ctx.fuel, exhausted: ctx.exhausted }
 }
 
-pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fuel~ : Int = CIR_MAX_FUEL) -> CirHandlerOutcome {
+pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fuel~ : Int = CIR_MAX_FUEL, legacy_medium~ : Bool = false) -> CirHandlerOutcome {
   let handlers = match doc.get("handlers") { Some(json::Json::Array(xs)) => xs; _ => [] }
   if handler_idx < 0 || handler_idx >= handlers.length() {
-    return CirHandlerOutcome::{ next_state: env.state, state_changed: false, copied: None, request: None, open_url: None, expand: false, fuel_used: 0, exhausted: false }
+    return CirHandlerOutcome::{ next_state: env.state, state_changed: false, copied: None, request: None, open_url: None, expand: false, refresh: false, fuel_used: 0, exhausted: false }
   }
   let ops = match handlers[handler_idx] { json::Json::Array(xs) => xs; _ => [] }
   let mut cur_state = env.state
@@ -1629,10 +1912,11 @@ pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fu
   let mut request : Option[String] = None
   let mut open_url : Option[String] = None
   let mut expand = false
+  let mut refresh = false
   let mut fuel_used = 0
 
   let abort = fn(used : Int) -> CirHandlerOutcome {
-    CirHandlerOutcome::{ next_state: env.state, state_changed: false, copied: None, request: None, open_url: None, expand: false, fuel_used: used, exhausted: true }
+    CirHandlerOutcome::{ next_state: env.state, state_changed: false, copied: None, request: None, open_url: None, expand: false, refresh: false, fuel_used: used, exhausted: true }
   }
 
   for op in ops {
@@ -1643,7 +1927,7 @@ pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fu
     if name == "set" && parts.length() >= 3 {
       let key = match parts[1] { json::Json::Str(k) => k; _ => continue }
       if !cir_valid_state_key(key) { continue }
-      let res = cir_eval_expr(doc, parts[2], step_env, max_fuel=max_fuel - fuel_used)
+      let res = cir_eval_expr(doc, parts[2], step_env, max_fuel=max_fuel - fuel_used, legacy_medium~)
       fuel_used = fuel_used + res.fuel_used
       if res.exhausted { return abort(fuel_used) }
       let changed = match cir_state_lookup(cur_state, key) {
@@ -1669,13 +1953,13 @@ pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fu
     } else if name == "inc" && parts.length() >= 3 {
       let key = match parts[1] { json::Json::Str(k) => k; _ => continue }
       if !cir_valid_state_key(key) { continue }
-      let d_res = cir_eval_expr(doc, parts[2], step_env, max_fuel=max_fuel - fuel_used)
+      let d_res = cir_eval_expr(doc, parts[2], step_env, max_fuel=max_fuel - fuel_used, legacy_medium~)
       fuel_used = fuel_used + d_res.fuel_used
       if d_res.exhausted { return abort(fuel_used) }
       let cur = cir_to_num(cir_state_lookup(cur_state, key).unwrap_or(json::Json::Int(0L)))
       let mut next_v = cir_clean_num(cur + cir_to_num(d_res.value))
       if parts.length() >= 4 && !(parts[3] is json::Json::Null) {
-        let lo_res = cir_eval_expr(doc, parts[3], step_env, max_fuel=max_fuel - fuel_used)
+        let lo_res = cir_eval_expr(doc, parts[3], step_env, max_fuel=max_fuel - fuel_used, legacy_medium~)
         fuel_used = fuel_used + lo_res.fuel_used
         if lo_res.exhausted { return abort(fuel_used) }
         if !(lo_res.value is json::Json::Null) {
@@ -1684,7 +1968,7 @@ pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fu
         }
       }
       if parts.length() >= 5 && !(parts[4] is json::Json::Null) {
-        let hi_res = cir_eval_expr(doc, parts[4], step_env, max_fuel=max_fuel - fuel_used)
+        let hi_res = cir_eval_expr(doc, parts[4], step_env, max_fuel=max_fuel - fuel_used, legacy_medium~)
         fuel_used = fuel_used + hi_res.fuel_used
         if hi_res.exhausted { return abort(fuel_used) }
         if !(hi_res.value is json::Json::Null) {
@@ -1701,19 +1985,19 @@ pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fu
         state_changed = true
       }
     } else if name == "copy" && parts.length() >= 2 {
-      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used)
+      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used, legacy_medium~)
       fuel_used = fuel_used + res.fuel_used
       if res.exhausted { return abort(fuel_used) }
       let txt = cir_to_str(res.value)
       if txt.length() > 0 { copied = Some(cir_utf8_slice(txt, 0, Some(4000))) }
     } else if name == "request" && parts.length() >= 2 {
-      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used)
+      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used, legacy_medium~)
       fuel_used = fuel_used + res.fuel_used
       if res.exhausted { return abort(fuel_used) }
       let txt = cir_to_str(res.value).trim().to_string()
       if txt.length() > 0 { request = Some(cir_utf8_slice(txt, 0, Some(4000))) }
     } else if name == "openUrl" && parts.length() >= 2 {
-      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used)
+      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used, legacy_medium~)
       fuel_used = fuel_used + res.fuel_used
       if res.exhausted { return abort(fuel_used) }
       let url = cir_to_str(res.value)
@@ -1722,9 +2006,13 @@ pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fu
       fuel_used = fuel_used + 1
       if fuel_used > max_fuel { return abort(fuel_used) }
       expand = true
+    } else if name == "refresh" {
+      fuel_used = fuel_used + 1
+      if fuel_used > max_fuel { return abort(fuel_used) }
+      refresh = true
     }
   }
-  CirHandlerOutcome::{ next_state: cur_state, state_changed, copied, request, open_url, expand, fuel_used, exhausted: false }
+  CirHandlerOutcome::{ next_state: cur_state, state_changed, copied, request, open_url, expand, refresh, fuel_used, exhausted: false }
 }
 
 fn cir_matches_slot_type(v : json::Json, slot_type : String) -> Bool {

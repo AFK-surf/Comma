@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { keycapSymbol } from "./SettingsShortcutKeycaps";
 import {
   useEffect,
@@ -62,16 +63,21 @@ const emptyKeycaps = ["-", "-"] as const;
 export const AppKeybindingShortcut = ({
   ariaLabel,
   className,
-  clearLabel = "Clear shortcut",
+  clearLabel: clearLabelProp,
   disabled = false,
-  emptyLabel = "Not set",
+  emptyLabel: emptyLabelProp,
   errorMessage,
   onChange,
   onClear,
   platform,
-  recordingLabel = "Press shortcut",
+  recordingLabel: recordingLabelProp,
   value,
 }: AppKeybindingShortcutProps) => {
+  const messages = useCommaMessages();
+  const clearLabel: string = clearLabelProp ?? messages.settings_clear_shortcut();
+  const emptyLabel: string = emptyLabelProp ?? messages.settings_shortcut_empty();
+  const recordingLabel: string =
+    recordingLabelProp ?? messages.settings_press_shortcut();
   const [capture, setCapture] = useState<CaptureState>({ kind: "idle" });
   const controlRef = useRef<HTMLButtonElement>(null);
   const sequenceTimerRef = useRef<CancelUiTimer | undefined>(undefined);

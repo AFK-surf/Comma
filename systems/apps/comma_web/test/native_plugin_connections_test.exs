@@ -1203,9 +1203,12 @@ defmodule CommaWeb.NativePluginConnectionsTest do
              })
 
     assert {:ok, plugins} = Comma.Plugins.list(user, %{}, w["id"])
-    # Listed with the services of mainland China.
-    assert %{"name" => "飞书", "category" => "中国服务"} =
+
+    assert %{"name" => "飞书", "category" => "China Services"} =
              Enum.find(plugins, &(&1["id"] == "feishu"))
+
+    assert {:ok, localized} = Comma.Plugins.list(user, %{}, w["id"], locale: "zh-CN")
+    assert %{"category" => "中国服务"} = Enum.find(localized, &(&1["id"] == "feishu"))
 
     assert {:ok, begun} = PluginConnections.install(user, %{}, w["id"], "feishu")
     refute begun["plugin"]["installed"]

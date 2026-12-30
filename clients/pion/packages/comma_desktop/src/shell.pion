@@ -519,8 +519,13 @@ pub struct Shell {
   update_clock : UpdateClock
   // Custom-drawn pure Invar tray menu floating panel host (`tray_menu.pion`).
   tray : TrayMenuHost
-  // Custom-drawn pure Invar macOS menu bar chat panel host (`tray_chat.pion`; installed only when `tray_chat` ports are given).
+  // Custom-drawn pure Invar tray chat panel host (`tray_chat.pion` / `tray_chat_win.pion`; installed only when `tray_chat` ports are given).
   tray_chat : Option[TrayChatHost]
+  // Whether `tray_chat` runs in Windows tray panel mode (false on macOS/Linux).
+  tray_chat_windows : Bool
+  // Injectable Windows session-lock probe (`comma_point_is_screen_locked()` on Windows; false on other OSes unless overridden in tests).
+  screen_locked : () -> Bool
+  mut screen_locked_seen : Bool
   // Real monotonic clock (ms) for tray debounce / open-refresh / timeout elapsed windows (never freezes when Core.step is idle).
   tray_mono_ms : () -> Int64
   // Real Unix epoch wall clock (ms) for tray relative timestamps ("Updated Xm ago", "resets 4d") and recording stop times.
@@ -590,7 +595,7 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     // (the app's menu, application-menu.ts :157-174: About; Check for Updates; Settings… on its shortcut; Services; Hide,
     // Hide Others, Show All; Quit. Nothing in it resets the app: that is Settings', asked first)
     let settings = shortcut("Settings…", comma_app_state::Shortcut::GoSettings)
-    menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + command(app_menu_words("Check for Updates…"), comma_app_state::MenuCommand::CheckUpdates.id()) + "," + sep + "," + settings + "," + sep + "," + role("Services", "services") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
+    menus.push("{\"title\":" + quoted(app_menu_words("Comma")) + ",\"items\":[" + role(app_menu_words("About Comma"), "about") + "," + command(app_menu_words("Check for Updates…"), comma_app_state::MenuCommand::CheckUpdates.id()) + "," + sep + "," + settings + "," + sep + "," + role(app_menu_words("Services"), "services") + "," + sep + "," + role(app_menu_words("Hide Comma"), "hide") + "," + role(app_menu_words("Hide Others"), "hideOthers") + "," + role(app_menu_words("Show All"), "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
     // (File, application-menu.ts :175-197: New Task; the recorder's; Drive's; the Chat Sidebar's browser tabs; Close)
     let file : Array[String] = [shortcut("New Task", comma_app_state::Shortcut::NewTask), sep]
     for c in [comma_app_state::MenuCommand::RecordStart, comma_app_state::MenuCommand::RecordPause, comma_app_state::MenuCommand::RecordResume, comma_app_state::MenuCommand::RecordStop, comma_app_state::MenuCommand::GoRecordingSettings] {
@@ -611,9 +616,9 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     file.push(palette(comma_app_state::MenuCommand::BrowserNewTab))
     file.push(palette(comma_app_state::MenuCommand::BrowserCloseTab))
     file.push(sep)
-    file.push(role("Close Window", "close"))
-    menus.push("{\"title\":\"File\",\"items\":[" + file.join(",") + "]}")
-    menus.push("{\"title\":\"Edit\",\"items\":[" + role("Undo", "undo") + "," + role("Redo", "redo") + "," + sep + "," + role("Cut", "cut") + "," + role("Copy", "copy") + "," + role("Paste", "paste") + "," + role("Select All", "selectAll") + "]}")
+    file.push(role(app_menu_words("Close Window"), "close"))
+    menus.push("{\"title\":" + quoted(app_menu_words("File")) + ",\"items\":[" + file.join(",") + "]}")
+    menus.push("{\"title\":" + quoted(app_menu_words("Edit")) + ",\"items\":[" + role(app_menu_words("Undo"), "undo") + "," + role(app_menu_words("Redo"), "redo") + "," + sep + "," + role(app_menu_words("Cut"), "cut") + "," + role(app_menu_words("Copy"), "copy") + "," + role(app_menu_words("Paste"), "paste") + "," + role(app_menu_words("Select All"), "selectAll") + "]}")
     // (View, application-menu.ts :199-223: the places and Search; Back and Forward; the sidebars and Open Comma. Its
     // keys the window's first (`"role": "actions"`: the view takes them before the menu, so a key does its command once,
     // in whichever window has it))
@@ -639,9 +644,9 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     view_items.push(sep)
     view_items.push(role(app_menu_words("Toggle Full Screen"), "fullScreen"))
     menus.push("{\"title\":" + quoted(app_menu_words("View")) + ",\"role\":\"actions\",\"items\":[" + view_items.join(",") + "]}")
-    menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::msg("desktop_menu_open_preview_window"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
+    menus.push("{\"title\":" + quoted(app_menu_words("Window")) + ",\"role\":\"window\",\"items\":[" + role(app_menu_words("Minimize"), "minimize") + "," + role(app_menu_words("Zoom"), "zoom") + "," + sep + "," + item(comma_app::msg("desktop_menu_open_preview_window"), "document_window") + "," + sep + "," + role(app_menu_words("Bring All to Front"), "front") + "]}")
     // (Help, application-menu.ts :242: Keyboard Shortcuts)
-    menus.push("{\"title\":\"Help\",\"items\":[" + palette(comma_app_state::MenuCommand::GoShortcuts) + "]}")
+    menus.push("{\"title\":" + quoted(app_menu_words("Help")) + ",\"items\":[" + palette(comma_app_state::MenuCommand::GoShortcuts) + "]}")
   }
   if icon {
     // (status-tray.ts :360-450, as far as the host's menu says it: Open and Quick Chat; the In progress Tasks, newest
@@ -671,16 +676,16 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     rows.push(item(comma_app::msg("electron_tray_check_updates"), "check_updates"))
     rows.push(sep)
     rows.push(role(comma_app::msg("electron_tray_quit", args=name), "quit"))
-    // (on macOS, left click opens the menu bar chat panel when signed in as a non-guest member and right click opens
-    // the tray menu; when signed out or guest on macOS, and on Windows, either click opens the tray menu; Linux's
-    // tray host shows `items` on a right click itself, as Electron's did)
+    // (on macOS and Windows, left click opens the tray chat panel when signed in as a non-guest member and right click
+    // opens the tray menu; when signed out or guest, either click opens the tray menu; Linux's tray host shows `items`
+    // on a right click itself, as Electron's did)
     let right = if mac || windows { "\"right\":\"event\"," } else { "" }
     menus.push(tray_head(mac, product, right, product) + ",\"items\":[" + rows.join(",") + "]}")
   } else if windows {
     // (Windows has no menu bar: when the tray icon is disabled, tell the host to suppress it even across Explorer
     // restarts and let closing the main window quit cleanly instead of minimizing to the taskbar; macOS omits the
     // tray entry so its NSStatusItem is removed without altering macOS window-close behavior)
-    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}")
+    menus.push("{\"title\":" + quoted(app_menu_words("Comma")) + ",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}")
   }
   "[" + menus.join(",") + "]"
 }
@@ -696,31 +701,48 @@ pub fn app_menu_action(id : String) -> String {
 /// A menu bar word as application-menu.ts says it (its `translations`, by the app's language): the menu's own words,
 /// not the pages' messages.
 pub fn app_menu_words(label : String) -> String {
-  if comma_app::locale() != comma_i18n::Locale::ZhCn {
-    return label
-  }
   match label {
-    "File" => "文件"
-    "View" => "显示"
-    "Window" => "窗口"
-    "Settings…" => "设置…"
-    "Home" => "首页"
-    "Inbox" => "收件箱"
-    "Tasks" => "任务"
-    "Plugins" => "插件"
-    "Search Tasks…" => "搜索任务…"
-    "New Task" => "新建 Task"
-    "Back" => "后退"
-    "Forward" => "前进"
-    "Show Left Sidebar" => "显示左侧栏"
-    "Show Right Sidebar" => "显示右侧栏"
-    "Open Comma" => "打开 Comma"
-    "Show Comma" => "显示 Comma"
-    "Check for Updates…" => "检查更新…"
-    "Zoom In" => "放大"
-    "Zoom Out" => "缩小"
-    "Actual Size" => "实际大小"
-    "Toggle Full Screen" => "切换全屏幕"
+    "File" => comma_app::msg("desktop_menu_file")
+    "View" => comma_app::msg("desktop_menu_view")
+    "Window" => comma_app::msg("desktop_menu_window")
+    "Settings…" => comma_app::msg("desktop_menu_settings")
+    "Home" => comma_app::msg("desktop_menu_home")
+    "Inbox" => comma_app::msg("desktop_menu_inbox")
+    "Tasks" => comma_app::msg("desktop_menu_tasks")
+    "Plugins" => comma_app::msg("desktop_menu_plugins")
+    "Search Tasks…" => comma_app::msg("desktop_menu_search_tasks")
+    "New Task" => comma_app::msg("desktop_menu_new_task")
+    "Back" => comma_app::msg("desktop_menu_back")
+    "Forward" => comma_app::msg("desktop_menu_forward")
+    "Show Left Sidebar" => comma_app::msg("desktop_menu_show_left_sidebar")
+    "Show Right Sidebar" => comma_app::msg("desktop_menu_show_right_sidebar")
+    "Open Comma" => comma_app::msg("desktop_menu_open_comma")
+    "Show Comma" => comma_app::msg("desktop_menu_show_comma")
+    "Check for Updates…" => comma_app::msg("desktop_menu_check_for_updates")
+    "Zoom In" => comma_app::msg("desktop_menu_zoom_in")
+    "Zoom Out" => comma_app::msg("desktop_menu_zoom_out")
+    "Actual Size" => comma_app::msg("desktop_menu_actual_size")
+    "Toggle Full Screen" => comma_app::msg("desktop_menu_toggle_full_screen")
+    "Comma" => comma_app::msg("desktop_menu_comma")
+    "About Comma" => comma_app::msg("desktop_menu_about_comma")
+    "Services" => comma_app::msg("desktop_menu_services")
+    "Hide Comma" => comma_app::msg("desktop_menu_hide_comma")
+    "Hide Others" => comma_app::msg("desktop_menu_hide_others")
+    "Show All" => comma_app::msg("desktop_menu_show_all")
+    "Close Window" => comma_app::msg("desktop_menu_close_window")
+    "Edit" => comma_app::msg("desktop_menu_edit")
+    "Undo" => comma_app::msg("desktop_menu_undo")
+    "Redo" => comma_app::msg("desktop_menu_redo")
+    "Cut" => comma_app::msg("desktop_menu_cut")
+    "Copy" => comma_app::msg("desktop_menu_copy")
+    "Paste" => comma_app::msg("desktop_menu_paste")
+    "Select All" => comma_app::msg("desktop_menu_select_all")
+    "Minimize" => comma_app::msg("desktop_menu_minimize")
+    "Zoom" => comma_app::msg("desktop_menu_zoom")
+    "Bring All to Front" => comma_app::msg("desktop_menu_bring_all_to_front")
+    "Help" => comma_app::msg("desktop_menu_help")
+    "Drive" => comma_app::msg("nav_drive")
+    "Routines" => comma_app::msg("phone_routines")
     _ => label
   }
 }
@@ -842,22 +864,28 @@ fn window_to_front() -> Unit {
 /// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
 /// and the model's shell effects. `prefs` this device's as read before the window (an icon turned off never shows).
 /// `tray_chat` installs the menu bar chat panel host with those ports; omitted leaves it uninstalled.
-pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], tray_chat? : TrayChatPorts, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Shell {
+pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], tray_chat? : TrayChatPorts, mac~ : Bool = desktop_os() == DesktopOs::MacOS, windows~ : Bool = bridge.ports.platform == comma_app_state::Platform::Windows, screen_locked~ : () -> Bool = fn() { desktop_os() == DesktopOs::Windows && unsafe { comma_point_is_screen_locked() } != 0 }) -> Shell {
   if mac {
     mac_notice_auth_clear()
   }
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
   let tray_chat : Option[TrayChatHost] = match tray_chat {
-    Some(ports) => Some(TrayChatHost::new(ports~))
+    Some(ports) => Some(TrayChatHost::new(ports~, windows~))
     None => None
   }
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_rebind_seen: 0, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), notice_mac: mac, pending_notices: [], notice_perm_seen: (false, ""), update_sched: UpdateSchedule::new(), update_clock, tray, tray_chat, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false, unified: false, velo_ready: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_rebind_seen: 0, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), notice_mac: mac, pending_notices: [], notice_perm_seen: (false, ""), update_sched: UpdateSchedule::new(), update_clock, tray, tray_chat, tray_chat_windows: windows, screen_locked, screen_locked_seen: false, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false, unified: false, velo_ready: false }
   match sh.tray_chat {
     Some(tc) => {
       // (Home attaches its claim of what the panel hands it as `home_page` mounts, and only with this on: on here,
       // `install_shell` being before `ui::run`; `comma_app::set_tray_chat_on`)
       comma_app::set_tray_chat_on(true)
+      if windows {
+        tc.set_on_open_changed(fn(active : Bool) { sh.set_tray_chat_explicit(active) })
+        tc.set_win_env_probe(fn(wid : Int) { tray_chat_win_live_env(wid, scale=tc.win_live_scale) })
+        tc.set_win_move_to_cursor(fn(wid : Int) { ui::window_move_to_cursor_screen(wid) })
+        tc.set_win_focus_no_activate(fn(wid : Int) { ui::window_focus_no_activate(wid) })
+      }
       // (the chat panel's host asks the call's words as it begins to close: of the model as it is then)
       tc.said_by(fn() {
         match sh.tray_call_said() {
@@ -893,6 +921,12 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
       Some(ev) => sh.tray_activate(ev)
       None => ()
     }
+    if hostapi::system_display_changed(json) {
+      match sh.tray_chat {
+        Some(tc) if tc.windows => tc.close_instant(reason="display_changed")
+        _ => ()
+      }
+    }
     match hostapi::system_window_blur(json) {
       Some(wid) => {
         sh.tray_blur(wid)
@@ -913,11 +947,24 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
           None => hostapi::log("shell: a link not Comma's, left: " + url.slice(0, if url.length() < 24 { url.length() } else { 24 }))
         }
         hostapi::SystemSaid::Menu(action) => sh.menu(action)
+        hostapi::SystemSaid::Shown(_) | hostapi::SystemSaid::Network => compute_node_network_recovered()
         _ => ()
       }
     }
   })
   // (the global shortcut: Shell::follow_hotkeys registers the one this device keeps)
+  // Windows display-off / sleep / WTS session lock (`win_suspend.h` merges `display_off || session_locked` ->
+  // `win_life.h:tell_state()`) drops app visibility and pauses frames without emitting a second edge if display
+  // turns off before the session locks; dismiss any open/closing Windows tray chat panel synchronously on `!shown`.
+  match sh.tray_chat {
+    Some(tc) if tc.windows =>
+      ui::on_app_change(fn(shown : Bool, _front : Bool) {
+        if !shown {
+          sh.on_windows_app_hidden()
+        }
+      })
+    _ => ()
+  }
   ui::on_message(hotkey_channel, fn(json : String, _b : Option[Bytes]) {
     if sh.quitting {
       return
@@ -1068,7 +1115,7 @@ pub fn Shell::set_on_update_quit(self : Shell, f : (String) -> Unit) -> Unit {
 pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false, mac~ : Bool = false, product~ : String = "Comma") -> String {
   if !icon {
     return if windows {
-      "[{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}]"
+      "[{\"title\":" + quoted(app_menu_words("Comma")) + ",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}]"
     } else {
       "[]"
     }
@@ -1177,10 +1224,88 @@ fn Shell::tray_chat_eligible(self : Shell) -> Bool {
   signals::untracked(fn() { self.bridge.model.floating_router_on() })
 }
 
-fn Shell::tray_route(self : Shell, kind : String, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> TrayClickRoute {
+fn Shell::set_tray_chat_explicit(self : Shell, active : Bool) -> Unit {
+  match self.file_card_presenter {
+    Some(fcp) => fcp.set_explicit_surface("tray_chat", active)
+    None => ()
+  }
+}
+
+fn Shell::tray_route(self : Shell, kind : String, mac~ : Bool = desktop_os() == DesktopOs::MacOS, windows~ : Bool = self.tray_chat_windows) -> TrayClickRoute {
   match self.tray_chat {
-    Some(_) => tray_click_route(mac, self.tray_chat_eligible(), kind)
+    Some(_) => tray_click_route(mac, self.tray_chat_eligible(), kind, windows~)
     None => TrayClickRoute::TrayMenu
+  }
+}
+
+fn Shell::tray_chat_win_callbacks(self : Shell, tc : TrayChatHost) -> comma_app::TrayChatWinCallbacks {
+  let sh = self
+  comma_app::TrayChatWinCallbacks::{
+    on_hit_rects: fn(r : Array[(Double, Double, Double, Double)]) { tc.apply_hit_rects(r) },
+    on_close_finished: fn() { tc.on_close_finished() },
+    on_dismiss: fn() { tc.begin_close() },
+    on_to_main: fn() { tc.on_main_window_handoff() },
+    on_pointer_entered: fn() { tc.on_pointer_entered() },
+    on_pointer_left: fn() { tc.on_pointer_left((sh.tray_mono_ms)()) },
+    on_scale: fn(s : Double) { tc.on_win_scale(s) },
+    on_env_changed: fn() { tc.close_instant(reason="dpi_changed") },
+  }
+}
+
+///|
+/// Synchronously dismisses an open or closing Windows tray chat panel when app visibility drops (`!shown`:
+/// display-off, sleep, or `WTS_SESSION_LOCK`). Preserves 0 `screen_locked()` probes while closed, and ensures
+/// display-off followed by lock (`win_suspend.h` -> `UNCHANGED`) never leaves a stale floating panel after unlock.
+fn Shell::on_windows_app_hidden(self : Shell) -> Unit {
+  let tc = match self.tray_chat {
+    Some(tc) if tc.windows => tc
+    _ => return
+  }
+  if !tc.open && !tc.closing {
+    self.screen_locked_seen = false
+    return
+  }
+  let locked = (self.screen_locked)()
+  self.screen_locked_seen = locked
+  if locked {
+    self.on_screen_locked()
+  } else {
+    tc.close_instant(reason="app_hidden")
+  }
+}
+
+///|
+/// Checks Windows session lock only while the Windows tray chat panel is open or closing (0 input-desktop probes when
+/// closed) and immediately closes it if locked.
+fn Shell::check_windows_screen_lock(self : Shell) -> Unit {
+  let tc = match self.tray_chat {
+    Some(tc) if tc.windows => tc
+    _ => return
+  }
+  if !tc.open && !tc.closing {
+    self.screen_locked_seen = false
+    return
+  }
+  if (self.screen_locked)() {
+    self.screen_locked_seen = true
+    self.on_screen_locked()
+  } else {
+    self.screen_locked_seen = false
+  }
+}
+
+///|
+/// Immediately dismisses floating tray panels when the Windows session locks (`WTS_SESSION_LOCK` / `screen_locked`).
+pub fn Shell::on_screen_locked(self : Shell) -> Unit {
+  if self.quitting {
+    return
+  }
+  if self.tray.open {
+    self.tray.hide((self.tray_mono_ms)())
+  }
+  match self.tray_chat {
+    Some(tc) if tc.windows => tc.close_instant(reason="screen_locked")
+    _ => ()
   }
 }
 
@@ -1203,16 +1328,28 @@ fn Shell::tray_chat_window_tree(self : Shell, root : view::View) -> Unit {
     Some(tc) => tc
     None => return
   }
-  comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
-  comma_app::tray_chat_tree(
-    root,
-    self.bridge.model,
-    fn() { tc.open_sig.get() },
-    fn() { tc.open_rev_sig.get() },
-    fn() { tc.placement_sig.get() },
-    fn() { tc.focused() },
-    self.tray_chat_callbacks(tc),
-  )
+  if tc.windows {
+    comma_app::tray_chat_win_tree(
+      root,
+      self.bridge.model,
+      fn() { tc.open_sig.get() },
+      fn() { tc.open_rev_sig.get() },
+      fn() { tc.win_placement_sig.get() },
+      fn() { tc.focused() },
+      self.tray_chat_win_callbacks(tc),
+    )
+  } else {
+    comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
+    comma_app::tray_chat_tree(
+      root,
+      self.bridge.model,
+      fn() { tc.open_sig.get() },
+      fn() { tc.open_rev_sig.get() },
+      fn() { tc.placement_sig.get() },
+      fn() { tc.focused() },
+      self.tray_chat_callbacks(tc),
+    )
+  }
   // (built while its close waits: a cold panel closed again before its first frame. The tree is made closed, no edge
   // of `open` comes to run the close on and nothing was shown to take back: the close is finished here, by this
   // window's own timer as a close's end is; `on_close_finished` takes it only while the host still waits)
@@ -1246,7 +1383,8 @@ fn Shell::tray_call_said(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::
   comma_app::tray_call_mini_label(dc.active(), dc.phase, dc.connected_at_ms > 0L, self.tray_call_ran_ms())
 }
 
-// (the call in the menu bar while the chat panel is closed: where the panel is what a left click opens)
+// (the call in the menu bar while the chat panel is closed: where the panel is what a left click opens;
+// on Windows, runs the per-frame environment & no-foreground watchdog instead)
 fn Shell::tray_call_sync(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   let tc = match self.tray_chat {
     Some(tc) => tc
@@ -1256,6 +1394,20 @@ fn Shell::tray_call_sync(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::
   if tc.close_watch(mono) {
     hostapi::log("tray_chat close_forced waited_ms=\{tc.last_close_waited_ms} wid=\{tc.wid}")
   }
+  if tc.windows {
+    if tc.open || tc.closing {
+      self.check_windows_screen_lock()
+      if !tc.open && !tc.closing {
+        return
+      }
+    } else {
+      self.screen_locked_seen = false
+    }
+    if tc.win_watch(mono) {
+      hostapi::log("tray_chat_win watch_closed reason=\{tc.last_activate_reason} wid=\{tc.wid}")
+    }
+    return
+  }
   let said = self.tray_call_said(mac~)
   match said {
     Some((l, wait)) => tc.call_sync(Some(l), wait, mono)
@@ -1263,7 +1415,7 @@ fn Shell::tray_call_sync(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::
   }
 }
 
-fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
+fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate, mac~ : Bool = desktop_os() == DesktopOs::MacOS, windows~ : Bool = self.tray_chat_windows) -> Unit {
   if self.quitting {
     return
   }
@@ -1272,7 +1424,7 @@ fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate, mac~ : Bool = 
   }
   let mono_ms = (self.tray_mono_ms)()
   match self.tray_chat {
-    Some(tc) => match self.tray_route(ev.kind, mac~) {
+    Some(tc) => match self.tray_route(ev.kind, mac~, windows~) {
       TrayClickRoute::TrayChat => {
         if self.tray.open {
           self.tray.hide(mono_ms)
@@ -1582,6 +1734,16 @@ pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : 
 pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
   root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), quick_chat_runs(m)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
+  // Close floating tray panels whenever `in_menu_bar` turns false — including direct `DesktopLoaded` prefs backfill.
+  root.reacts(fn() { m.desktop.get().in_menu_bar }, fn(on : Bool) {
+    if !on {
+      self.tray.close_panel((self.tray_mono_ms)())
+      match self.tray_chat {
+        Some(tc) => tc.close_panel()
+        None => ()
+      }
+    }
+  }, at_start=false)
   // (the shortcuts as this device changed them: the menu bar's keys with them)
   root.reacts(fn() { m.pref(comma_app_state::shortcuts_pref, "") }, fn(_s : String) { self.say_menus() }, at_start=false)
   match self.voice_sample {

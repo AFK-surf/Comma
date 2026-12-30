@@ -57,7 +57,11 @@ export function PluginCredentialsDialog({
             <InputField
               readOnly
               className="min-w-0 flex-1 ph-no-capture"
-              label={configuration.label}
+              label={
+                !configuration.label || configuration.label === "Line for Monoid"
+                  ? messages.plugins_show_command_label()
+                  : configuration.label
+              }
               value={configuration.value ?? ""}
               onFocus={(event) => event.target.select()}
             />

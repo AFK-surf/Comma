@@ -1,5 +1,5 @@
-// Open in on a message's file card (ChatPanelPreviewCard.tsx, ChatPanelFileOpenInMenu.tsx): the macOS app's alone, its
-// menu the system's applications then Reveal in Finder, "Opening…" while one is under way, its failure under it.
+// Open in on a message's file card (ChatPanelPreviewCard.tsx, ChatPanelFileOpenInMenu.tsx): the system's applications
+// then the action to show the file in its folder, "Opening…" while one is under way, its failure under it.
 
 import "comma_app_state"
 import "comma_tokens"
@@ -8,16 +8,26 @@ import "signals"
 import "ui"
 import "view"
 
-fn foi_page(m : comma_app_state::AppModel, w~ : Double = 480.0, cards~ : Int = 1, scale? : Double, seen~ : signals::Ref[Option[view::View]] = signals::ref_new(None)) -> ui::Tester {
+// Use the same desktop for the Invar test host and the app model.
+fn file_menu_host_platform(platform : comma_app_state::Platform) -> Int {
+  match platform {
+    comma_app_state::Platform::MacOS => 0
+    comma_app_state::Platform::Windows => 3
+    comma_app_state::Platform::Linux => 5
+  }
+}
+
+fn foi_page(m : comma_app_state::AppModel, w~ : Double = 480.0, cards~ : Int = 1, scale? : Double, seen~ : signals::Ref[Option[view::View]] = signals::ref_new(None), tray~ : Bool = false) -> ui::Tester {
   let t = ui::Tester::tree(fn(root : view::View) {
     seen.v = Some(root)
     let layer = comma_ui::Layer::new()
     comma_ui::layer_node(root, layer)
     set_chat_layer(layer)
+    if tray { chat_tray.provide_is(root, Some(seam_make_ctx(m).0)) }
     for _i in 0..<cards {
       let _ = root.box(fn(p : view::View) { message_files_node(p, m, "reply") })
     }
-  }, w~, h=600.0, scale?=scale, theme=comma_ui::ui_theme, platform=0)
+  }, w~, h=600.0, scale?=scale, theme=comma_ui::ui_theme, platform=file_menu_host_platform(m.platform))
   t.set_a11y(true)
   t.run_for(300.0)
   t
@@ -47,16 +57,18 @@ fn foi_open(t : ui::Tester) -> Unit {
   t.run_for(400.0)
 }
 
-test "a file card's Open in lists the system's applications, then Reveal in Finder; the one chosen gets the file" {
-  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+fn foi_desktop(platform : comma_app_state::Platform, reveal : String) -> Unit {
+  let m = comma_app_state::AppModel::new(tasks=[], platform~)
   let fx = effects_of(m)
   let key = "att:reply:0"
   foi_apps([("app.markup", "Markup"), ("app.words", "Words")])
   foi_files(m, [foi_notes])
   let t = foi_page(m)
   debug_assert(t.query(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "notes.csv")])) is None, "no Download on the card")
+  let before = t.ui_craft_audit()
   foi_open(t)
-  debug_assert(foi_rows(t) == ["Markup", "Words", msg("file_download_reveal_in_finder")], "its rows: \{foi_rows(t).join(", ")}")
+  debug_assert(foi_rows(t) == ["Markup", "Words", reveal], "its rows: \{foi_rows(t).join(", ")}")
+  debug_assert(t.ui_craft_audit() == before, "opening the menu introduces no layout faults")
   let b = t.get(view::Role::Button, label=msg("ui_file_open_in")).rect
   let row = t.get(view::Role::MenuItem, label="Markup").rect
   debug_assert(row.1 >= b.1 + b.3 && row.0 + row.2 <= b.0 + b.2 + 1.0, "under it, at its end")
@@ -65,15 +77,24 @@ test "a file card's Open in lists the system's applications, then Reveal in Find
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile(key, "notes.csv", "app.words", false)), "handed to the one chosen")
   debug_assert(foi_rows(t).length() == 0, "its menu gone")
   foi_open(t)
-  t.click(view::Role::MenuItem, label=msg("file_download_reveal_in_finder"))
+  t.click(view::Role::MenuItem, label=reveal)
   t.run_for(400.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile(key, "notes.csv", "", false)), "shown in Finder")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile(key, "notes.csv", "", false)), "shown in its folder")
   // (the card itself still opens the preview)
   t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "notes.csv")]))
   t.run_for(200.0)
   debug_assert(signals::untracked(fn() { m.sidebar_tab.get() }) == comma_app_state::SidebarTab::Files && signals::untracked(fn() { m.more.preview_tabs.get() }).active == Some(key), "the card previews it")
   t.dispose()
   set_open_with(None)
+}
+
+test "a file card's Open in lists the system's applications, then Reveal in Finder on macOS" {
+  foi_desktop(comma_app_state::Platform::MacOS, msg("file_download_reveal_in_finder"))
+}
+
+test "a file card's Open in lists the system's applications, then Show in Folder on Windows and Linux" {
+  foi_desktop(comma_app_state::Platform::Windows, msg("file_download_show_in_folder"))
+  foi_desktop(comma_app_state::Platform::Linux, msg("file_download_show_in_folder"))
 }
 
 test "Open in says Opening… and takes no press while under way, then its failure on the card it was chosen on alone" {
@@ -151,7 +172,7 @@ test "Open in with no application for the file says so, Reveal in Finder still t
   set_open_with(None)
 }
 
-test "a file card has no control but its preview where there is no Open in: off macOS, with no host, a sender's own file" {
+test "a file card has no Open in for a sender's own file, in tray chat or without a host" {
   let only_preview = fn(m : comma_app_state::AppModel, f : comma_app_state::ChatFile, why : String) {
     foi_files(m, [f])
     let t = foi_page(m)
@@ -164,11 +185,19 @@ test "a file card has no control but its preview where there is no Open in: off 
     t.dispose()
   }
   foi_apps([("app.words", "Words")])
-  only_preview(comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::Windows), foi_notes, "Windows")
+  let win = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::Windows)
+  for f in [foi_notes, comma_app_state::ChatFile::{ ..foi_notes, name: "brief.md", mime: "text/markdown" }] {
+    foi_files(win, [f])
+    let tray = foi_page(win, tray=true)
+    debug_assert(shows(tray, f.name) && tray.query(view::Role::Button, label=msg("ui_file_open_in")) is None, "Windows tray keeps the card without Open in")
+    tray.dispose()
+  }
+  only_preview(win, comma_app_state::ChatFile::{ ..foi_notes, local: true, path: "C:/Users/lin/notes.csv" }, "a local file on Windows")
   let mac = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
   only_preview(mac, comma_app_state::ChatFile::{ ..foi_notes, local: true, path: "/Users/lin/notes.csv" }, "a file on the sender's computer")
   set_open_with(None)
   only_preview(mac, foi_notes, "no applications to ask for")
+  only_preview(win, foi_notes, "no host on Windows")
 }
 
 test "Open in keeps its border's room as thick as the screen draws it, at 1x and at 2x" {

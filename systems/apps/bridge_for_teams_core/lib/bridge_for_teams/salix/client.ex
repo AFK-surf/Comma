@@ -784,6 +784,16 @@ defmodule BridgeForTeams.Salix.Client do
   # has, a new one's line to connect with, and removing one or all of them.
   @callback stillfail_stations(group_id :: String.t()) :: result()
   @callback stillfail_connect_line(tenant_id :: String.t(), group_id :: String.t()) :: result()
+  @callback stillfail_connect_line_with_device(tenant_id :: String.t(), group_id :: String.t()) ::
+              result()
+  @callback stillfail_attach_token_hash(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              token_hash :: String.t(),
+              replace_device_id :: String.t() | nil
+            ) :: result()
+  @callback cancel_pending_stillfail_station(group_id :: String.t(), device_id :: String.t()) ::
+              result()
   @callback link_stillfail_station(
               tenant_id :: String.t(),
               target_group_id :: String.t(),
@@ -799,6 +809,9 @@ defmodule BridgeForTeams.Salix.Client do
                       station_tasks: 2,
                       stillfail_stations: 1,
                       stillfail_connect_line: 2,
+                      stillfail_connect_line_with_device: 2,
+                      stillfail_attach_token_hash: 4,
+                      cancel_pending_stillfail_station: 2,
                       link_stillfail_station: 4,
                       list_tenant_stillfail_stations: 1,
                       remove_stillfail_station: 2,
@@ -1271,6 +1284,13 @@ defmodule BridgeForTeams.Salix.Client do
               {:ok, %{String.t() => map()}} | {:error, term()}
   @callback create_preset_reflection_task(map()) :: {:ok, map()} | {:error, term()}
   @optional_callbacks create_preset_reflection_task: 1
+  @callback preset_reflection_status(String.t(), [String.t()]) :: {:ok, map()} | {:error, term()}
+  @callback preset_reflection_status(String.t(), [String.t()], keyword()) ::
+              {:ok, map()} | {:error, term()}
+  @callback coordinate_preset_reflection_loop(map()) :: {:ok, map()} | {:error, term()}
+  @optional_callbacks preset_reflection_status: 2,
+                      preset_reflection_status: 3,
+                      coordinate_preset_reflection_loop: 1
   @callback install_reflection_loop(String.t(), String.t(), String.t(), map()) ::
               {:ok, term()} | {:error, term()}
   @optional_callbacks install_reflection_loop: 4

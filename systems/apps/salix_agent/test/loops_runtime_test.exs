@@ -755,7 +755,7 @@ defmodule SalixAgent.LoopsRuntimeTest do
          %{ctx: ctx} do
       loop = create_loop!(ctx, SpinfoamFixture.idle_program())
       loop_id = loop["loop_id"]
-      old_object = await(fn -> Host.object_for_loop(loop_id) end, &is_binary/1)
+      old_object = await_adopted(loop_id)
       assert is_binary(old_object)
       old_ref = Map.fetch!(Host.loop_objects(), old_object)
       assert [{old_owner, _}] = Registry.lookup(SalixAgent.Registry, ctx.agent_id)
@@ -875,7 +875,7 @@ defmodule SalixAgent.LoopsRuntimeTest do
       )
 
     assert obj2 != obj1
-    {:ok, row2} = Store.get(loop_id)
+    row2 = await(fn -> elem(Store.get(loop_id), 1) end, &(&1["object_id"] == obj2))
     assert row2["incarnation"] > inc1
     assert row2["object_id"] == obj2
   end
@@ -883,10 +883,22 @@ defmodule SalixAgent.LoopsRuntimeTest do
   # An Agent Server gone with its node, as during a Pod replacement.
   defp stranded_event_loop!(ctx) do
     loop_id = create_loop!(ctx, SpinfoamFixture.event_program())["loop_id"]
-    object = await(fn -> Host.object_for_loop(loop_id) end, &is_binary/1)
+    object = await_adopted(loop_id)
     :ok = Fleet.stop_existing(ctx.agent_id)
     assert_object_unloaded(object)
     loop_id
+  end
+
+  defp await_adopted(loop_id) do
+    {object_id, _inflight} =
+      await(
+        fn ->
+          {Host.object_for_loop(loop_id), :sys.get_state(SalixAgent.Loops.Reconciler).inflight}
+        end,
+        &match?({object, inflight} when is_binary(object) and inflight == %{}, &1)
+      )
+
+    object_id
   end
 
   # The Agent row absent from the online store, while its Sessions remain.

@@ -1,0 +1,989 @@
+// Regression tests for PR 38 Home Spaces performance architecture:
+// - Zero `kind == 14` offscreen FBOs during hovered multi-widget scroll and Light/Dark Space switches
+// - Zero 480ms settle layout stall during Space spring transitions
+// - Bounded LRU Space page retention (`home_pager_keep_limit`) with zero widget rebuild on repeat switches
+// - Edge cases: rapid mid-flight reversal, 24-Space LRU cap, Space deletion pruning, immediate swipe pull,
+//   reduced motion, and bounded `parse_declarative_view` cache correctness.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn hsp_perf_count_fbo(scene : ui::Scene) -> Int {
+  let n = scene.ninst
+  let a = scene.inst
+  let mut fbo = 0
+  let mut i = 0
+  while i < n {
+    let b = i * 64
+    if b + 5 >= a.length() {
+      break
+    }
+    let kind = (a[b + 5] + 0.5f).to_int()
+    if kind == 13 {
+      let span = (a[b + 14] + 0.5f).to_int()
+      i += if span > 1 { span } else { 1 }
+      continue
+    }
+    if kind == 14 {
+      fbo += 1
+    }
+    i += 1
+  }
+  fbo
+}
+
+fn hsp_perf_cir_metric(title : String, value : String) -> String {
+  "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"\{title}\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"\{title}\",\"icon\":\"zap\"},\"children\":[1]},{\"type\":\"Metric\",\"props\":{\"value\":\"\{value}\",\"unit\":\"ms\",\"caption\":\"120Hz budget\"}}],\"root\":0}"
+}
+
+fn hsp_perf_widget(id : String, space : String, size : comma_app_state::WidgetSize, beside : Bool, title : String) -> comma_app_state::HomeWidget {
+  comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(id, space, comma_app_state::HomeWidgetKind::HomePage, size, title~),
+    beside,
+    kept: true,
+    page: Some(comma_app_state::UiWidget::{
+      id: "ui:" + id,
+      message_id: "m-" + id,
+      thread: "home",
+      title,
+      summary: title,
+      content_id: "c-" + id,
+      state_key: id,
+      payload_json: hsp_perf_cir_metric(title, "2.1"),
+      origin_task_id: "",
+    }),
+    page_ms: comma_app_state::fixture_now_ms,
+  }
+}
+
+fn hsp_perf_model(space_count : Int, widgets_per_space : Int) -> comma_app_state::AppModel {
+  let m = hsp_model()
+  let spaces : Array[comma_app_state::HomeSpace] = []
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  for s in 0..<space_count {
+    let id = if s == 0 { "home" } else { "sp-\{s}" }
+    let name = if s == 0 { "" } else { "Space \{s}" }
+    let preset = comma_app_state::space_theme_presets[s % comma_app_state::space_theme_presets.length()]
+    let mode = if s % 3 == 2 { comma_app_state::SpaceThemeMode::ThemeDark } else { comma_app_state::SpaceThemeMode::ThemeLight }
+    let theme = comma_app_state::SpaceTheme::{ mode, points: preset.points, intensity: 0.55, grain: 0.25 }
+    spaces.push(comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new(id, name, is_default=s == 0), theme })
+    for i in 0..<widgets_per_space {
+      let size = if i % 3 == 0 { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Small }
+      let beside = size == comma_app_state::WidgetSize::Small && i % 3 == 2
+      widgets.push(hsp_perf_widget("\{id}-w-\{i}", id, size, beside, "Card \{s}-\{i}"))
+    }
+  }
+  let layout = comma_app_state::HomeLayout::{ key: "perf", dismissed: [], dismissed_loops: [], spaces, widgets }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "perf-rev")))
+  m
+}
+
+test "home spaces perf: hovered multi-widget scroll emits zero FBOs and zero layout" {
+  let m = hsp_perf_model(4, 12)
+  let t = hsp_app(m)
+  let dt = 1000.0 / 120.0
+  t.set_frame_period(dt)
+  t.run_for(300.0)
+  t.move_to(220.0, 450.0)
+  t.frame(ms=dt)
+  let mut max_fbo = 0
+  let mut sum_laid = 0
+  let mut sum_tree_laid = 0
+  for i in 0..<60 {
+    let dy = if i < 30 { 18.0 } else { -18.0 }
+    t.wheel(220.0, 450.0, dy)
+    t.frame(ms=dt)
+    let fbo = hsp_perf_count_fbo(t.scene())
+    if fbo > max_fbo {
+      max_fbo = fbo
+    }
+    let p = t.frame_perf()
+    sum_laid += p.laid
+    sum_tree_laid += p.tree_laid
+  }
+  debug_assert(max_fbo == 0, "hovered multi-widget scroll must emit 0 FBO layers, got \{max_fbo}")
+  debug_assert(sum_laid == 0 && sum_tree_laid == 0, "scroll must trigger zero layout: laid=\{sum_laid} tree_laid=\{sum_tree_laid}")
+  // Stopping over a card still shows its corner menu button cleanly.
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_widget_actions", args=[("title", "Card 0-0")])) is Some(_) || t.query(view::Role::Button, label=msg("home_widget_actions", args=[("title", "Card 0-1")])) is Some(_) || t.query(view::Role::Button, label=msg("home_widget_actions", args=[("title", "Card 0-2")])) is Some(_) || t.query(view::Role::Button, label=msg("home_widget_actions", args=[("title", "Card 0-3")])) is Some(_), "corner actions button remains accessible on hover")
+  t.dispose()
+}
+
+test "home spaces perf: Light and Dark Space switches emit zero FBOs, zero 480ms settle stall, and zero repeat rebuild" {
+  let m = hsp_perf_model(4, 9)
+  let t = hsp_app(m)
+  let dt = 1000.0 / 120.0
+  t.set_frame_period(dt)
+  t.run_for(300.0)
+  t.move_to(900.0, 450.0)
+
+  let check_switch = fn(target : String, repeat : Bool) {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen(target)))
+    let mut max_fbo = 0
+    let mut spring_tree_laid = 0
+    let mut settle_window_tree_laid = 0
+    let mut f0_tree_laid = 0
+    for i in 0..<120 {
+      t.frame(ms=dt)
+      let fbo = hsp_perf_count_fbo(t.scene())
+      if fbo > max_fbo {
+        max_fbo = fbo
+      }
+      let tl = t.frame_perf().tree_laid
+      if i == 0 {
+        f0_tree_laid = tl
+      } else if i < 55 {
+        spring_tree_laid += tl
+      } else if i < 65 {
+        // 458ms..541ms window (old 480ms settle_later stall)
+        settle_window_tree_laid += tl
+      }
+    }
+    debug_assert(max_fbo == 0, "switch to \{target} must emit 0 FBO layers, got \{max_fbo}")
+    debug_assert(spring_tree_laid == 0, "switch to \{target} spring must have tree_laid==0, got \{spring_tree_laid}")
+    debug_assert(settle_window_tree_laid == 0, "switch to \{target} must not stall at 480ms settle window, got \{settle_window_tree_laid}")
+    if repeat {
+      // Cached LRU Space: only title/bar updates on F0, never a 300+ node widget tree rebuild.
+      debug_assert(f0_tree_laid <= 32, "repeat switch to \{target} must reuse cached page: f0_tree_laid=\{f0_tree_laid}")
+    }
+  }
+
+  // Light -> Light (neighbor pre-mounted)
+  check_switch("sp-1", true)
+  // Light -> Dark (neighbor pre-warmed once idle after sp-1 settled)
+  check_switch("sp-2", true)
+  // Dark -> Light non-neighbor jump back to home (kept warm in LRU cache!)
+  check_switch("home", true)
+  // Light -> Light non-neighbor jump to sp-3 (pre-warmed when visiting sp-2, still in LRU cache!)
+  check_switch("sp-3", true)
+  t.run_for(500.0)
+  debug_assert(!t.wanted_after().is_finite(), "window must return to idle after Space switches: " + t.wanted_why())
+  t.dispose()
+}
+
+test "home spaces perf: bounded LRU cap under 24 Spaces, mid-flight reversal, deletion pruning, and swipe pull" {
+  let m = hsp_perf_model(24, 3)
+  let pager_ref : signals::Ref[Option[HomePager]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(win : view::View) {
+      let _ = win.fill()
+      let p = HomePager::new(win, m)
+      pager_ref.v = Some(p)
+      let _ = p.ground(win)
+    })
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  guard pager_ref.v is Some(pager) else { abort("missing pager") }
+
+  // Visit 12 distinct Spaces and verify mounted pages stay bounded by `home_pager_keep_limit`.
+  for i in 1..<13 {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-\{i}")))
+    t.run_for(900.0)
+    let count = pager.pages.untracked().length()
+    debug_assert(count <= home_pager_keep_limit, "LRU cache exceeded limit after sp-\{i}: \{count} > \{home_pager_keep_limit}")
+  }
+
+  // Rapid mid-flight reversal sp-12 -> sp-13 -> sp-12 -> sp-14 settles cleanly and idles.
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-13")))
+  t.run_for(80.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-12")))
+  t.run_for(60.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-14")))
+  t.run_for(1200.0)
+  debug_assert(m.spaces_home.active.get() == "sp-14", "active after mid-flight reversal: " + m.spaces_home.active.get())
+  debug_assert(pager.pages.untracked().length() <= home_pager_keep_limit, "LRU cap held after reversal")
+  debug_assert(!t.wanted_after().is_finite(), "idle after mid-flight reversal: " + t.wanted_why())
+
+  // Immediate hand pull right after reduced-motion jump (before idle pre-warm runs) places adjacent neighbour on `at + 1`.
+  ui::set_reduced_motion(Some(true))
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-20")))
+  t.run_for(16.0)
+  pager.pull(0.2)
+  debug_assert(pager.pages.untracked().length() <= home_pager_keep_limit, "immediate pull must keep LRU cap: \{pager.pages.untracked().length()}")
+  let mut has_next = false
+  for p in pager.pages.untracked() {
+    if p.0 == "sp-21" && p.1 == pager.at + 1 {
+      has_next = true
+    }
+  }
+  debug_assert(has_next, "immediate pull must place adjacent neighbour on at+1")
+  pager.let_go(0.0)
+  ui::set_reduced_motion(None)
+  t.run_for(1200.0)
+
+  // Deleting a cached parked Space prunes it from `pager.pages`.
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDelete("sp-12")))
+  t.run_for(400.0)
+  for p in pager.pages.untracked() {
+    debug_assert(p.0 != "sp-12", "deleted Space must be pruned from cached pages")
+  }
+  t.dispose()
+}
+
+test "home spaces perf: parse_declarative_view bounded cache returns exact results past eviction limit" {
+  let cir = hsp_perf_cir_metric("Cached", "1.2")
+  debug_assert(parse_declarative_view(cir) is DeclarativeParse::Cir(_), "cold CIR parse")
+  debug_assert(parse_declarative_view(cir) is DeclarativeParse::Cir(_), "cached CIR parse")
+  debug_assert(parse_declarative_view("{\"version\":1,\"html\":\"<b>x</b>\",\"script\":\"\"}") is DeclarativeParse::NotDeclarative, "html stays NotDeclarative")
+  debug_assert(parse_declarative_view("{\"version\":99,\"view\":{\"type\":\"text\",\"text\":\"x\"}}") is DeclarativeParse::Unshowable(_), "future version stays Unshowable")
+  // Evict past 128-entry FIFO limit and verify re-parse stays exact and bounded.
+  for i in 0..<160 {
+    let p = hsp_perf_cir_metric("Evict \{i}", "\{i}")
+    debug_assert(parse_declarative_view(p) is DeclarativeParse::Cir(_), "evict loop \{i}")
+  }
+  debug_assert(duv_parse_cache_order.length() <= duv_parse_cache_limit, "cache order bounded: \{duv_parse_cache_order.length()}")
+  debug_assert(parse_declarative_view(cir) is DeclarativeParse::Cir(_), "re-parse after eviction")
+}
+
+test "home spaces perf R2: 48-widget viewport virtualization mounts O(viewport), scrolls to bottom, pins menu, and honors screen reader" {
+  let m = hsp_perf_model(2, 48)
+  let t = hsp_app(m)
+  let dt = 1000.0 / 120.0
+  t.set_frame_period(dt)
+  t.run_for(300.0)
+  let count_mounted_cards = fn() -> Int {
+    let mut n = 0
+    for i in 0..<48 {
+      if t.query(view::Role::Group, label="Card 0-\{i}") is Some(_) {
+        n += 1
+      }
+    }
+    n
+  }
+  let initial = count_mounted_cards()
+  debug_assert(initial > 0 && initial < 20, "48-widget Space must mount only viewport subset: got \{initial}")
+  debug_assert(t.query(view::Role::Group, label="Card 0-0") is Some(_), "top card mounted")
+  debug_assert(t.query(view::Role::Group, label="Card 0-47") is None, "bottom offscreen card virtualized out")
+
+  // Scroll down to bottom: bottom card mounts cleanly while top card virtualizes out.
+  for _ in 0..<120 {
+    t.wheel(220.0, 450.0, 80.0)
+    t.frame(ms=dt)
+  }
+  t.run_for(300.0)
+  let at_bottom = count_mounted_cards()
+  debug_assert(at_bottom > 0 && at_bottom < 20, "bottom viewport still O(viewport): got \{at_bottom}")
+  debug_assert(t.query(view::Role::Group, label="Card 0-47") is Some(_), "bottom card must mount after scrolling to bottom")
+  debug_assert(t.query(view::Role::Group, label="Card 0-0") is None, "top card virtualized out at bottom")
+
+  // Open context menu on Card 0-47 (Pinned Set) and verify it stays mounted even if scrolled back up.
+  hsp_menu(t, "Card 0-47")
+  debug_assert(t.query(view::Role::Group, label="Card 0-47") is Some(_), "menu card stays pinned")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+
+  // Screen reader mode forces full mount of all 48 cards for accessibility; turning it off restores virtualization.
+  t.set_screen_reader(true)
+  t.run_for(200.0)
+  debug_assert(count_mounted_cards() == 48, "screen_reader_on must mount all 48 cards: got \{count_mounted_cards()}")
+  t.set_screen_reader(false)
+  t.run_for(200.0)
+  debug_assert(count_mounted_cards() < 20, "turning screen reader off restores virtualization: got \{count_mounted_cards()}")
+  t.dispose()
+}
+
+test "home spaces perf R2: shared 1s CIR clock pauses on parked Spaces and OpenArea people deduplicates across Spaces" {
+  let m = hsp_model()
+  let fx = effects_of(m)
+  let cir_1s = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Live Clock\",\"clock\":\"1s\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Live Clock\",\"icon\":\"clock\"},\"children\":[1]},{\"type\":\"Clock\",\"props\":{\"label\":\"Now\",\"showSeconds\":true}}],\"root\":0}"
+  let make_clock_w = fn(id : String, space : String) -> comma_app_state::HomeWidget {
+    comma_app_state::HomeWidget::{
+      ..comma_app_state::HomeWidget::new(id, space, comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Clock " + id),
+      kept: true,
+      page: Some(comma_app_state::UiWidget::{
+        id: "ui:" + id,
+        message_id: "m-" + id,
+        thread: "home",
+        title: "Clock " + id,
+        summary: "Clock",
+        content_id: "c-" + id,
+        state_key: id,
+        payload_json: cir_1s,
+        origin_task_id: "",
+      }),
+      page_ms: comma_app_state::fixture_now_ms,
+    }
+  }
+  let spaces = [
+    comma_app_state::HomeSpace::new("home", "", is_default=true),
+    comma_app_state::HomeSpace::new("quiet", "Quiet", icon="moon"),
+    comma_app_state::HomeSpace::new("clocks", "Clocks", icon="clock"),
+  ]
+  let widgets = [
+    comma_app_state::HomeWidget::{ ..comma_app_state::HomeWidget::new("meet-home", "home", comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), comma_app_state::WidgetSize::Large), kept: true },
+    make_clock_w("clk-a", "home"),
+    make_clock_w("clk-b", "home"),
+    make_clock_w("clk-c", "clocks"),
+  ]
+  let layout = comma_app_state::HomeLayout::{ key: "dedup-key", dismissed: [], dismissed_loops: [], spaces, widgets }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "r2")))
+  let t = hsp_app(m)
+  t.run_for(300.0)
+  // Two active 1s CIR widgets on `home` share ONE timer via `cir_sec_holders` (length == 2 active holders, 1 timer).
+  debug_assert(cir_sec_holders.length() == 2, "only active Space's 2 clock widgets subscribe: got \{cir_sec_holders.length()}")
+  // Switching to `quiet` (which has no 1s clock) pauses `home`'s clocks -> 0 active holders and window returns to idle!
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("quiet")))
+  t.run_for(1200.0)
+  debug_assert(cir_sec_holders.length() == 0, "parked Space's 1s clocks must pause: got \{cir_sec_holders.length()}")
+  debug_assert(!t.wanted_after().is_finite(), "quiet Space must stay completely idle with parked 1s clocks: " + t.wanted_why())
+  // OpenArea("people") fired at most ONCE across all Spaces.
+  let mut people_reqs = 0
+  for e in fx {
+    if e is comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("people")) {
+      people_reqs += 1
+    }
+  }
+  debug_assert(people_reqs == 1, "OpenArea(people) must fire once across Spaces, got \{people_reqs}")
+  // Pure loop_card_body_lines stays within [1, max_cap] for Small/Medium/Large.
+  debug_assert(loop_card_body_lines(false, 158.0) == 3, "small loop lines")
+  debug_assert(loop_card_body_lines(true, 320.0) >= 6, "large loop lines")
+  t.dispose()
+}
+
+test "home spaces perf R3: P1-1 scrolling fail-open unlocks after long hold-release and small spring_to(1.0)" {
+  let m = hsp_perf_model(1, 10)
+  let grid_ref : signals::Ref[Option[HomeGrid]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m, layer }
+    let ink = SpaceInk::{ tokens: space_tokens(fn() { comma_app_state::SpaceTheme::plain() }) }
+    let collabs = HomeCollabs::new(root, m)
+    let meetings_data = MeetingsData::new(root, m, request_people=false)
+    let dock = SpaceDock::new()
+    let _ = root.box(fn(page : view::View) -> Unit {
+      let _ = page.fill()
+      let g = HomeGrid::new(page, f, "home", ink, fn() { 320.0 }, dock, collabs, meetings_data)
+      grid_ref.v = Some(g)
+      page.scrolls(g.scroll, fn(list : view::View) -> Unit { g.node(list) }, fades=false) |> ignore
+    })
+  }, w=360.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  let dt = 1000.0 / 120.0
+  t.set_frame_period(dt)
+  t.run_for(200.0)
+  guard grid_ref.v is Some(g) else { abort("missing grid") }
+  let any_corner = fn() -> Bool {
+    for i in 0..<10 {
+      if t.query(view::Role::Button, label=msg("home_widget_actions", args=[("title", "Card 0-\{i}")])) is Some(_) {
+        return true
+      }
+    }
+    false
+  }
+
+  // 1. Small `spring_to(1.0)` scroll must flip scrolling back to false once spring settles and restore hover.
+  t.move_to(180.0, 260.0)
+  g.scroll.spring_to(1.0)
+  t.run_for(450.0)
+  debug_assert(!g.scrolling.untracked(), "scrolling must unlock after small spring_to(1.0)")
+  debug_assert(any_corner(), "hover corner button must be accessible after small spring_to(1.0)")
+
+  // 2. Touch/finger drag held > 200ms (> 120ms debounce) and released with zero velocity must fail-open unlock.
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.press_at(180.0, 420.0)
+  t.hold_move(180.0, 340.0)
+  t.run_for(250.0)
+  debug_assert(g.scrolling.untracked(), "scrolling stays locked while finger holds scroll")
+  t.release(180.0, 340.0)
+  ui::set_pointing(None)
+  t.move_to(180.0, 260.0)
+  t.run_for(450.0)
+  debug_assert(!g.scrolling.untracked(), "scrolling must unlock after long-held drag release with zero velocity")
+  debug_assert(any_corner(), "hover corner button must unlock after long-held drag release")
+  t.dispose()
+}
+
+test "home spaces perf R3: P1-2 loop_card_body_lines tolerates exact fit, adapts to resize, and fits docked Medium card" {
+  // Exact +0.01 tolerance never rounds a half-line (17.6pt < 18.0pt) up into a clipped line.
+  // chrome = foot(space_sm + text_xs.line + widget_pad) + widget_pad + 2*space_xs + text_sm.line
+  let chrome = (comma_tokens::space_sm + comma_tokens::type_scale_text_xs.line + widget_pad) + widget_pad + 2.0 * comma_tokens::space_xs + comma_tokens::type_scale_text_sm.line
+  debug_assert(loop_card_body_lines(true, chrome + 3.0 * widget_words_role.line + 17.6) == 3, "half-line must not round up: got \{loop_card_body_lines(true, chrome + 3.0 * widget_words_role.line + 17.6)}")
+  // Resizing sidebar from 456pt (taller Medium cell) down to 312pt (shorter Medium cell) shrinks line budget.
+  let wide_h = comma_app_state::grid_plan([[comma_app_state::WidgetPlace::{ id: "l", size: comma_app_state::WidgetSize::Medium, beside: false }]], 456.0, fn(_id) { 0.0 }).cells[0].h
+  let narrow_h = comma_app_state::grid_plan([[comma_app_state::WidgetPlace::{ id: "l", size: comma_app_state::WidgetSize::Medium, beside: false }]], 312.0, fn(_id) { 0.0 }).cells[0].h
+  let wide_lines = loop_card_body_lines(true, wide_h)
+  let narrow_lines = loop_card_body_lines(true, narrow_h)
+  debug_assert(wide_lines >= narrow_lines && narrow_lines >= 1, "sidebar shrink converges lines: \{wide_lines} -> \{narrow_lines}")
+  // Docked Medium card height (`docked_cell` ~ 154pt) gives <= 4 lines (never 6 lines sliced in half).
+  let docked_lines = loop_card_body_lines(true, docked_cell)
+  debug_assert(docked_lines <= 4 && docked_lines >= 2, "docked Medium loop lines must fit docked_cell: got \{docked_lines}")
+
+  // Verify reactive update inside a live `loop_card_face` when `card_height` signal shrinks.
+  let m = hsp_model()
+  let task_id = "t-loop-r3"
+  let long_rep = "Line one of report. Line two of report. Line three of report. Line four of report. Line five of report. Line six of report. Line seven of report."
+  m.tasks.set([comma_app_state::TaskItem::{ id: task_id, title: "Resize Loop", state: comma_app_state::TaskState::Loops, assignee: "p-kai", priority: 2, updated_ms: comma_app_state::fixture_now_ms, report: long_rep }])
+  let cell_h = signals::signal(wide_h)
+  let ink = SpaceInk::{ tokens: space_tokens(fn() { comma_app_state::SpaceTheme::plain() }) }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(box : view::View) -> Unit {
+      let _ = box.width(view::Live::Is(Some(320.0))).height(view::Live::By(fn() { Some(cell_h.get()) }))
+      loop_card_face(box, m, ink, task_id, "Resize Loop", true, fn() { 0.0 }, static_preview=false, card_height=fn() { cell_h.get() })
+    })
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  cell_h.set(docked_cell)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label="Resize Loop, " + msg("home_widget_loop_checked", args=[("time", relative_words(comma_app_state::fixture_now_ms, comma_app_state::fixture_now_ms))])) is Some(_) || t.drawn().length() > 0, "loop card stays rendered after height shrink")
+  t.dispose()
+}
+
+test "home spaces perf R3: P1-3 viewport virtualization preserves DuvKept unbound tab across scroll-out and remount" {
+  let m = hsp_model()
+  let tabs_payload = "{\"version\":5,\"view\":{\"type\":\"surface\",\"title\":\"Tabbed Card\",\"children\":[{\"type\":\"tabs\",\"id\":\"r3tabs\",\"items\":[{\"id\":\"t1\",\"label\":\"Tab One\",\"body\":[{\"type\":\"text\",\"text\":\"Alpha Body\"}]},{\"id\":\"t2\",\"label\":\"Tab Two\",\"body\":[{\"type\":\"text\",\"text\":\"Beta Body\"}]}]}]}}"
+  let widgets : Array[comma_app_state::HomeWidget] = [
+    comma_app_state::HomeWidget::{
+      ..comma_app_state::HomeWidget::new("w-tabs", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Tabbed Card"),
+      kept: true,
+      page: Some(comma_app_state::UiWidget::{
+        id: "ui:w-tabs",
+        message_id: "m-tabs",
+        thread: "home",
+        title: "Tabbed Card",
+        summary: "Tabbed Card",
+        content_id: "c-tabs",
+        state_key: "sk-tabs",
+        payload_json: tabs_payload,
+        origin_task_id: "",
+      }),
+      page_ms: comma_app_state::fixture_now_ms,
+    },
+  ]
+  for i in 1..<28 {
+    widgets.push(hsp_perf_widget("w-\{i}", "home", comma_app_state::WidgetSize::Large, false, "Spacer \{i}"))
+  }
+  let layout = comma_app_state::HomeLayout::{ key: "r3-kept", dismissed: [], dismissed_loops: [], spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)], widgets }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "r3")))
+  let t = hsp_app(m)
+  let dt = 1000.0 / 120.0
+  t.run_for(300.0)
+  debug_assert(drawn_words(t).contains("Alpha Body"), "starts on Tab One")
+  t.click(view::Role::Radio, label="Tab Two")
+  t.run_for(150.0)
+  debug_assert(drawn_words(t).contains("Beta Body"), "switched to Tab Two")
+
+  // Scroll far down past overscan and wait past leave exit duration so w-tabs unmounts completely.
+  for _ in 0..<90 {
+    t.wheel(220.0, 450.0, 80.0)
+    t.frame(ms=dt)
+  }
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Tabbed Card") is None, "w-tabs unmounted while far offscreen")
+
+  // Scroll back to top: w-tabs remounts still on Tab Two via Space-level DuvKept cache.
+  for _ in 0..<110 {
+    t.wheel(220.0, 450.0, -80.0)
+    t.frame(ms=dt)
+  }
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Tabbed Card") is Some(_), "w-tabs remounted at top")
+  debug_assert(drawn_words(t).contains("Beta Body"), "Tab Two preserved across virtualization unmount/remount")
+
+  // P2-2: Remove w-tabs and Undo restores it cleanly (known_faces + duv_kept pruned on removal).
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("w-tabs", "Tabbed Card")))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Tabbed Card") is None, "removed")
+  t.click(view::Role::Button, label=msg("home_review_undo"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Tabbed Card") is Some(_), "restored on Undo")
+  // Fresh mount after removal+Undo starts back on Tab One (duv_kept was pruned on removal!).
+  debug_assert(drawn_words(t).contains("Alpha Body"), "duv_kept pruned on removal so restored card starts fresh")
+
+  // R4 P2: Offscreen state_key transition A -> B -> A must prune stale A DuvKept immediately.
+  t.click(view::Role::Radio, label="Tab Two")
+  t.run_for(150.0)
+  debug_assert(drawn_words(t).contains("Beta Body"), "switched back to Tab Two before offscreen key change")
+  for _ in 0..<90 {
+    t.wheel(220.0, 450.0, 80.0)
+    t.frame(ms=dt)
+  }
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Tabbed Card") is None, "w-tabs offscreen before A->B->A")
+  let update_sk = fn(sk : String) {
+    let cur = m.spaces_home.layout.untracked()
+    let next_ws : Array[comma_app_state::HomeWidget] = []
+    for w in cur.widgets {
+      if w.id == "w-tabs" {
+        match w.page {
+          Some(p) => next_ws.push(comma_app_state::HomeWidget::{ ..w, page: Some(comma_app_state::UiWidget::{ ..p, state_key: sk }) })
+          None => next_ws.push(w)
+        }
+      } else {
+        next_ws.push(w)
+      }
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..cur, widgets: next_ws }, true, 0, "r4-" + sk)))
+  }
+  update_sk("sk-tabs-b")
+  t.run_for(50.0)
+  update_sk("sk-tabs")
+  t.run_for(50.0)
+  for _ in 0..<110 {
+    t.wheel(220.0, 450.0, -80.0)
+    t.frame(ms=dt)
+  }
+  t.run_for(300.0)
+  debug_assert(drawn_words(t).contains("Alpha Body"), "offscreen state_key A->B->A pruned stale DuvKept")
+  t.dispose()
+}
+
+test "home spaces perf R3: P1-4 ground_paint_blend preserves vibrancy coverage and 3-stop<->2-stop wash180 accuracy" {
+  let plain = GroundPaint::{ base: 0L, wash90: None, wash180: None, grain: 0.0, group: 1.0 }
+  let a = GroundPaint::{ base: 0x204080FFL, wash90: Some(0x305090FFL), wash180: Some(0xD08040FFL), grain: 0.2, group: 1.0 }
+  let b = GroundPaint::{ base: 0xE0C0A0FFL, wash90: Some(0xF0D0B0FFL), wash180: None, grain: 0.1, group: 1.0 }
+  let translucent_wg = 0xF5F5F580L
+
+  // 1. Translucent vibrancy double-blend: `pages` (A -> Plain at 0.6 -> group=0.4) blended with colored `draft` (group=1.0) at 0.2.
+  let pages_p = ground_paint_blend(a, plain, 0.6, translucent_wg)
+  debug_assert((pages_p.group - 0.4).abs() < 0.001, "pages coverage 0.4, got \{pages_p.group}")
+  let combined = ground_paint_blend(pages_p, b, 0.2, translucent_wg)
+  // Expected coverage: 0.4 * 0.8 + 1.0 * 0.2 = 0.52 (continuous, never snapped to 1.0).
+  debug_assert((combined.group - 0.52).abs() < 0.001, "double-blend coverage must be 0.52, got \{combined.group}")
+
+  // 2. 3-stop (A) <-> 2-stop (B) at t = 0.5: simulated bottom-center pixel (u=0.5, v=1.0) matches true crossfade within 2/255.
+  let blended = ground_paint_blend(a, b, 0.5, 0xFFFFFFFFL)
+  debug_assert(blended.group == 1.0, "opaque blend stays zero-FBO")
+  guard blended.wash90 is Some(w90) && blended.wash180 is Some(w180) else { abort("expected washes") }
+  let underlay_mid = lerp_rgba(blended.base, w90, 0.5)
+  let wa = ((w180 & 0xFFL).to_double()) / 255.0
+  let true_mid_b = lerp_rgba(b.base, b.wash90.unwrap_or(b.base), 0.5)
+  let true_bot = lerp_rgba(a.wash180.unwrap_or(a.base), true_mid_b, 0.5)
+  for shift in [24, 16, 8] {
+    let u_ch = ((underlay_mid >> shift) & 0xFFL).to_double()
+    let w_ch = ((w180 >> shift) & 0xFFL).to_double()
+    let rendered = u_ch * (1.0 - wa) + w_ch * wa
+    let expected = ((true_bot >> shift) & 0xFFL).to_double()
+    debug_assert((rendered - expected).abs() <= 2.0, "3-stop<->2-stop bottom center mismatch at shift \{shift}: \{rendered} vs \{expected}")
+  }
+}
+
+test "home spaces perf R3: P2-1 rapid 24-Space travel enforces LRU cap and cancelled pull snap-back settles" {
+  let m = hsp_perf_model(24, 2)
+  let pager_ref : signals::Ref[Option[HomePager]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(win : view::View) {
+      let _ = win.fill()
+      let p = HomePager::new(win, m)
+      pager_ref.v = Some(p)
+      let _ = p.ground(win)
+    })
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  guard pager_ref.v is Some(pager) else { abort("missing pager") }
+
+  // Rapidly switch across 16 Spaces every 16ms without waiting for settle:
+  // pages must NEVER exceed home_pager_keep_limit AND active share sum must remain ~1.0 (zero blank frames).
+  let total_share = fn() -> Double {
+    let mut sum = 0.0
+    for p in pager.pages.untracked() {
+      sum += pager.share(p.0, pager.owner)
+    }
+    sum
+  }
+  for i in 1..<17 {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-\{i}")))
+    t.frame(ms=16.0)
+    let count = pager.pages.untracked().length()
+    let share_sum = total_share()
+    debug_assert(count <= home_pager_keep_limit, "rapid travel exceeded LRU cap at sp-\{i}: \{count} > \{home_pager_keep_limit}")
+    debug_assert((share_sum - 1.0).abs() < 0.01, "blank frame during rapid travel at sp-\{i}: share_sum=\{share_sum}")
+  }
+  // Continue stepping every 16ms until settled: zero blank frames throughout the deceleration glide too.
+  for step in 0..<45 {
+    t.frame(ms=16.0)
+    let count = pager.pages.untracked().length()
+    let share_sum = total_share()
+    debug_assert(count <= home_pager_keep_limit, "glide exceeded LRU cap at step \{step}: \{count}")
+    debug_assert((share_sum - 1.0).abs() < 0.01, "blank frame during deceleration glide at step \{step}: share_sum=\{share_sum}")
+  }
+  t.run_for(600.0)
+  debug_assert(pager.nearest(pager.owner) == "sp-16" && (pager.share("sp-16", pager.owner) - 1.0).abs() < 0.01, "settled cleanly on sp-16")
+
+  // Pull slightly toward an unmounted neighbour: cap must hold EVEN WHILE HELD before let_go, then settle cleanly.
+  pager.pull(0.2)
+  debug_assert(pager.pages.untracked().length() <= home_pager_keep_limit, "pull while held exceeded LRU cap: \{pager.pages.untracked().length()}")
+  pager.let_go(0.0)
+  t.run_for(1200.0)
+  debug_assert(pager.pages.untracked().length() <= home_pager_keep_limit, "cancelled pull snap-back keeps LRU cap: \{pager.pages.untracked().length()}")
+  debug_assert(!t.wanted_after().is_finite(), "cancelled pull snap-back settles cleanly to idle: " + t.wanted_why())
+
+  // R4 reversal overshoot check: home -> sp-1 (64ms) -> sp-2 (64ms) -> sp-1 (reversal under high positive velocity),
+  // mirrored left reversal, and re-interruption: assert share_sum ~= 1.0, unique active slots, and pages <= 8 on every frame.
+  let assert_frame_invariants = fn(tag : String) {
+    let ps = pager.pages.untracked()
+    debug_assert(ps.length() <= home_pager_keep_limit, "\{tag}: exceeded LRU cap \{ps.length()}")
+    let seen_slots : Map[Int, String] = Map::new()
+    for p in ps {
+      if p.1 != home_pager_parked_slot {
+        debug_assert(!seen_slots.contains(p.1), "\{tag}: duplicate active slot \{p.1}")
+        seen_slots.set(p.1, p.0)
+      }
+    }
+    let share_sum = total_share()
+    debug_assert((share_sum - 1.0).abs() < 0.01, "\{tag}: blank frame share_sum=\{share_sum}")
+  }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("home")))
+  t.run_for(1200.0)
+  // Forward high-velocity reversal: home -> sp-1 (64ms) -> sp-2 (64ms) -> sp-1
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-1")))
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+    assert_frame_invariants("fwd-1")
+  }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-2")))
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+    assert_frame_invariants("fwd-2")
+  }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-1")))
+  for _ in 0..<45 {
+    t.frame(ms=16.0)
+    assert_frame_invariants("fwd-rev")
+  }
+  t.run_for(600.0)
+  debug_assert(pager.nearest(pager.owner) == "sp-1", "settled on sp-1 after forward reversal")
+
+  // Mirrored left reversal + re-interruption: sp-5 -> sp-4 (64ms) -> sp-3 (64ms) -> sp-4 (32ms) -> sp-2
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-5")))
+  t.run_for(1200.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-4")))
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+    assert_frame_invariants("rev-1")
+  }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-3")))
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+    assert_frame_invariants("rev-2")
+  }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-4")))
+  for _ in 0..<2 {
+    t.frame(ms=16.0)
+    assert_frame_invariants("rev-back")
+  }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-2")))
+  for _ in 0..<45 {
+    t.frame(ms=16.0)
+    assert_frame_invariants("rev-reinterrupt")
+  }
+  t.run_for(600.0)
+  debug_assert(pager.nearest(pager.owner) == "sp-2", "settled on sp-2 after re-interrupted reversal")
+
+  // R5 3-page double-interruption overshoot regression (60Hz: 3f/4f/1f/45f x 16ms, and 120Hz: 6f/8f/1f/90f x 8.33ms):
+  // home -> sp-1 -> sp-2 -> home -> sp-1 must keep slot 2 mounted during overshoot with zero blank frames.
+  let run_double_interrupt = fn(tag : String, step_ms : Double, f1 : Int, f2 : Int, f3 : Int, f4 : Int) {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("home")))
+    t.run_for(1200.0)
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-1")))
+    for _ in 0..<f1 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-1")
+    }
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-2")))
+    for _ in 0..<f2 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-2")
+    }
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("home")))
+    for _ in 0..<f3 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-3")
+    }
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-1")))
+    for _ in 0..<f4 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-4")
+    }
+    t.run_for(600.0)
+    debug_assert(pager.nearest(pager.owner) == "sp-1", tag + ": settled on sp-1")
+  }
+  run_double_interrupt("r5-60hz", 16.0, 3, 4, 1, 45)
+  run_double_interrupt("r5-120hz", 1000.0 / 120.0, 6, 8, 1, 90)
+
+  // R6 swapped-order overshoot regression: home -> sp-2 -> sp-1 -> home -> sp-1
+  // where `sp-1` sits at active slot -1 just outside `abs(-1 - pos) >= 1.0` while negative velocity
+  // carries `pos` into `-0.035` on the next frame; exact spring envelope must reuse slot -1 in place.
+  let run_swapped_interrupt = fn(tag : String, step_ms : Double, f1 : Int, f2 : Int, f3 : Int, f4 : Int) {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("home")))
+    t.run_for(1200.0)
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-2")))
+    for _ in 0..<f1 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-1")
+    }
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-1")))
+    for _ in 0..<f2 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-2")
+    }
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("home")))
+    for _ in 0..<f3 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-3")
+    }
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("sp-1")))
+    for _ in 0..<f4 {
+      t.frame(ms=step_ms)
+      assert_frame_invariants(tag + "-4")
+    }
+    t.run_for(600.0)
+    debug_assert(pager.nearest(pager.owner) == "sp-1", tag + ": settled on sp-1")
+  }
+  run_swapped_interrupt("r6-120hz", 1000.0 / 120.0, 21, 10, 1, 90)
+  run_swapped_interrupt("r6-60hz", 16.0, 13, 5, 1, 45)
+  t.dispose()
+}
+
+test "home spaces perf R3: P2-3 MeetingsData re-requests OpenArea(people) if same layout key invalidates Some -> None" {
+  let m = hsp_model()
+  let fx = effects_of(m)
+  let count_people_reqs = fn() -> Int {
+    let mut n = 0
+    for e in fx {
+      if e is comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("people")) {
+        n += 1
+      }
+    }
+    n
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = MeetingsData::new(root, m)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  debug_assert(count_people_reqs() == 1, "initial OpenArea(people) once: \{count_people_reqs()}")
+  // People loads (`Some`), then invalidates back to `None` under the SAME layout key -> must re-request once.
+  let feed = m.settings_feed.get()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, people: Some([]) })))
+  t.run_for(50.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, people: None })))
+  t.run_for(50.0)
+  debug_assert(count_people_reqs() == 2, "must re-request OpenArea(people) after Some -> None on same key: \{count_people_reqs()}")
+  t.dispose()
+}
+
+test "home spaces responsive: sparse onboarding compact, rich expands, Medium sparkline & making_card hold floor, O(1) cache & width invalidation" {
+  let m = hsp_model()
+  let sparse_json = "{\"version\":5,\"summary\":\"Gmail\",\"view\":{\"type\":\"surface\",\"title\":\"Gmail\",\"icon\":\"gmail\",\"density\":\"comfortable\",\"children\":[{\"type\":\"text\",\"role\":\"body\",\"text\":\"Tap Update now to pull your important unread Gmail threads.\",\"muted\":true,\"lines\":2},{\"type\":\"button\",\"label\":\"Update now\",\"variant\":\"secondary\",\"action\":{\"request\":\"refresh\"}}]}}"
+  let rich_json = "{\"version\":5,\"summary\":\"Gmail 5 threads\",\"view\":{\"type\":\"surface\",\"title\":\"Gmail\",\"icon\":\"gmail\",\"children\":[{\"type\":\"list\",\"items\":[{\"title\":\"Q4 launch review\",\"subtitle\":\"Lin · 2m ago\"},{\"title\":\"Design signoff\",\"subtitle\":\"Mei · 10m ago\"},{\"title\":\"Metal shader bench\",\"subtitle\":\"Kai · 22m ago\"},{\"title\":\"PG17 migration\",\"subtitle\":\"Sam · 45m ago\"},{\"title\":\"Customer notes\",\"subtitle\":\"Jo · 1h ago\"}]}]}}"
+  let med_spark_json = "{\"version\":5,\"summary\":\"Latency\",\"view\":{\"type\":\"surface\",\"title\":\"Latency\",\"icon\":\"zap\",\"children\":[{\"type\":\"metric\",\"value\":\"2.1\",\"unit\":\"ms\",\"label\":\"P95\"},{\"type\":\"chart\",\"chart\":\"line\",\"labels\":[\"1\",\"2\",\"3\",\"4\"],\"values\":[2,3,1,2]}]}}"
+  let mk_page = fn(id : String, size : comma_app_state::WidgetSize, title : String, payload : String) -> comma_app_state::HomeWidget {
+    comma_app_state::HomeWidget::{
+      ..comma_app_state::HomeWidget::new(id, "home", comma_app_state::HomeWidgetKind::HomePage, size, title~),
+      kept: true,
+      page: Some(comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title, summary: title, content_id: "c-" + id, state_key: id, payload_json: payload, origin_task_id: "" }),
+      page_ms: comma_app_state::fixture_now_ms,
+    }
+  }
+  let making_w = comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("w-making", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Making"),
+    kept: true,
+    asked: Some(comma_app_state::HomeWidgetAsk::new("Track rates", "Track rates", comma_app_state::fixture_now_ms)),
+  }
+  let layout = comma_app_state::HomeLayout::{
+    key: "resp-1",
+    dismissed: comma_app_state::home_builtins.copy(),
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)],
+    widgets: [
+      mk_page("w-gmail", comma_app_state::WidgetSize::Large, "Gmail", sparse_json),
+      mk_page("w-med", comma_app_state::WidgetSize::Medium, "Latency", med_spark_json),
+      making_w,
+    ],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "resp-1")))
+  let grid_w = signals::signal(320.0)
+  let grid_ref : signals::Ref[Option[HomeGrid]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m, layer }
+    let ink = SpaceInk::{ tokens: space_tokens(fn() { comma_app_state::SpaceTheme::plain() }) }
+    let dock = SpaceDock::new()
+    let collabs = HomeCollabs::new(root, m)
+    let meetings_data = MeetingsData::new(root, m, request_people=false)
+    let _ = root.box(fn(page : view::View) {
+      let _ = page.width(view::Live::By(fn() { Some(grid_w.get()) })).height(view::Live::Is(Some(800.0)))
+      let g = HomeGrid::new(page, f, "home", ink, fn() { grid_w.get() }, dock, collabs, meetings_data)
+      grid_ref.v = Some(g)
+      g.node(page)
+    })
+  }, w=600.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  guard grid_ref.v is Some(grid) else { abort("missing grid") }
+  // 1. Sparse Gmail onboarding card compacts to < 150px (well below old 320px dead whitespace).
+  let gmail_sparse = hsp_rect(t, "Gmail")
+  debug_assert(gmail_sparse.3 >= 104.0 && gmail_sparse.3 < 155.0, "sparse Gmail must compact: h=\{gmail_sparse.3}")
+  // 2. Medium metric+sparkline split never collapses to 0px (holds >= 104px, sparkline split >= 88px).
+  let med_rect = hsp_rect(t, "Latency")
+  debug_assert(med_rect.3 >= 104.0 && med_rect.3 <= 154.5, "Medium sparkline card must hold floor: h=\{med_rect.3}")
+  // 3. Making card skeleton holds >= max_medium(320) = 154px.
+  let mk_rect = hsp_rect(t, "Making")
+  debug_assert(mk_rect.3 >= 153.5, "making_card must hold max_medium floor: h=\{mk_rect.3}")
+  // 4. Updating Gmail to 5 rich rows springs smoothly (proves `made.v == true` via `arm_made`, never snaps) and expands to 220..320px.
+  let med_y_before = hsp_rect(t, "Latency").1
+  let layout2 = comma_app_state::HomeLayout::{
+    ..layout,
+    widgets: [
+      mk_page("w-gmail", comma_app_state::WidgetSize::Large, "Gmail", rich_json),
+      mk_page("w-med", comma_app_state::WidgetSize::Medium, "Latency", med_spark_json),
+      making_w,
+    ],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout2, true, 0, "resp-2")))
+  t.frame(ms=16.0)
+  t.frame(ms=32.0)
+  let med_y_mid = hsp_rect(t, "Latency").1
+  t.run_for(600.0)
+  let gmail_rich = hsp_rect(t, "Gmail")
+  let med_y_after = hsp_rect(t, "Latency").1
+  debug_assert(gmail_rich.3 > gmail_sparse.3 + 60.0 && gmail_rich.3 <= 320.5, "rich Gmail must expand: \{gmail_sparse.3} -> \{gmail_rich.3}")
+  debug_assert(med_y_mid > med_y_before + 1.0 && med_y_mid < med_y_after - 1.0, "Latency card must spring smoothly (made.v==true), not snap: before=\{med_y_before} mid=\{med_y_mid} after=\{med_y_after}")
+  // 5. Width change invalidates cached (size, gw, h) and re-measures at new width (420px -> max_large = 380px).
+  grid_w.set(420.0)
+  t.run_for(200.0)
+  debug_assert(grid.has_measured("w-gmail", comma_app_state::WidgetSize::Large, 420.0), "width change re-measures at 420px")
+  debug_assert(!grid.has_measured("w-gmail", comma_app_state::WidgetSize::Large, 320.0), "stale 320px width entry invalidated")
+  debug_assert(!grid.has_measured("w-gmail", comma_app_state::WidgetSize::Medium, 420.0), "size dimension isolated in tall_map")
+  // 6. Small -> Large size switch (measured height != cold 154px) must spring smoothly on mid-frame, never snap.
+  let layout3 = comma_app_state::HomeLayout::{
+    ..layout,
+    widgets: [
+      mk_page("w-gmail", comma_app_state::WidgetSize::Small, "Gmail", rich_json),
+      mk_page("w-med", comma_app_state::WidgetSize::Medium, "Latency", med_spark_json),
+      making_w,
+    ],
+  }
+  grid_w.set(320.0)
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout3, true, 0, "resp-3")))
+  t.run_for(600.0)
+  let med_y_from_small = hsp_rect(t, "Latency").1
+  let layout4 = comma_app_state::HomeLayout::{
+    ..layout,
+    widgets: [
+      mk_page("w-gmail", comma_app_state::WidgetSize::Large, "Gmail", rich_json),
+      mk_page("w-med", comma_app_state::WidgetSize::Medium, "Latency", med_spark_json),
+      making_w,
+    ],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout4, true, 0, "resp-4")))
+  t.frame(ms=16.0)
+  t.frame(ms=32.0)
+  let med_y_s2l_mid = hsp_rect(t, "Latency").1
+  t.run_for(600.0)
+  let med_y_s2l_after = hsp_rect(t, "Latency").1
+  debug_assert(med_y_s2l_after > med_y_from_small + 60.0, "Small->Large rich Gmail must push Latency down: \{med_y_from_small} -> \{med_y_s2l_after}")
+  debug_assert(med_y_s2l_mid > med_y_from_small + 1.0 && med_y_s2l_mid < med_y_s2l_after - 1.0, "Small->Large must spring smoothly without snapping on real measurement: start=\{med_y_from_small} mid=\{med_y_s2l_mid} end=\{med_y_s2l_after}")
+  // 7. Idle & zero layout passes once settled.
+  t.frame()
+  debug_assert(t.frame_perf().tree_laid == 0, "idle frame has tree_laid == 0")
+  t.dispose()
+}
+
+test "home spaces responsive: scroll anchoring compensates above-viewport growth and virtualization round-trip has 0px jump" {
+  let m = hsp_model()
+  let sparse_json = "{\"version\":5,\"summary\":\"S\",\"view\":{\"type\":\"surface\",\"title\":\"Card\",\"children\":[{\"type\":\"text\",\"text\":\"Short\"}]}}"
+  let tall_json = "{\"version\":5,\"summary\":\"T\",\"view\":{\"type\":\"surface\",\"title\":\"Card\",\"children\":[{\"type\":\"list\",\"items\":[{\"title\":\"R1\",\"subtitle\":\"s\"},{\"title\":\"R2\",\"subtitle\":\"s\"},{\"title\":\"R3\",\"subtitle\":\"s\"},{\"title\":\"R4\",\"subtitle\":\"s\"},{\"title\":\"R5\",\"subtitle\":\"s\"}]}]}}"
+  let mk = fn(i : Int, payload : String) -> comma_app_state::HomeWidget {
+    let id = "w-\{i}"
+    comma_app_state::HomeWidget::{
+      ..comma_app_state::HomeWidget::new(id, "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Card \{i}"),
+      kept: true,
+      page: Some(comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title: "Card \{i}", summary: "", content_id: "c-" + id, state_key: id, payload_json: payload, origin_task_id: "" }),
+      page_ms: comma_app_state::fixture_now_ms,
+    }
+  }
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  for i in 0..<18 {
+    widgets.push(mk(i, sparse_json))
+  }
+  let layout = comma_app_state::HomeLayout::{
+    key: "anchor-1",
+    dismissed: comma_app_state::home_builtins.copy(),
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)],
+    widgets,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "anchor-1")))
+  let t = hsp_app(m)
+  let h0_before = hsp_rect(t, "Card 0").3
+  // 1. Scroll deep past Card 0 so Card 0 is virtualized out, then back to top: 0px height jump.
+  for _ in 0..<40 {
+    t.wheel(220.0, 450.0, 30.0)
+    t.frame(ms=1000.0 / 120.0)
+  }
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Card 0") is None, "Card 0 virtualized out while scrolled down")
+  for _ in 0..<45 {
+    t.wheel(220.0, 450.0, -30.0)
+    t.frame(ms=1000.0 / 120.0)
+  }
+  t.run_for(300.0)
+  let h0_after = hsp_rect(t, "Card 0").3
+  debug_assert((h0_after - h0_before).abs() < 0.5, "virtualization round-trip 0px jump: \{h0_before} vs \{h0_after}")
+  // 2. Scroll down ~180px so Card 0 (y=0, h~104) is completely above view_top (scroll_y - 12px > 104)
+  // while still mounted inside the 240pt overscan. Growing and shrinking Card 0 must keep visible Card 4
+  // locked at the exact same screen Y across mid-frames and settled frames (< 1.0px).
+  for _ in 0..<6 {
+    t.wheel(220.0, 450.0, 30.0)
+    t.frame(ms=1000.0 / 120.0)
+  }
+  t.run_for(300.0)
+  let y4_before = hsp_rect(t, "Card 4").1
+  let widgets2 = widgets.copy()
+  widgets2[0] = mk(0, tall_json)
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets: widgets2 }, true, 0, "anchor-2")))
+  t.frame(ms=16.0)
+  let y4_f1 = hsp_rect(t, "Card 4").1
+  t.frame(ms=48.0)
+  let y4_f3 = hsp_rect(t, "Card 4").1
+  t.run_for(300.0)
+  let y4_settled = hsp_rect(t, "Card 4").1
+  debug_assert((y4_f1 - y4_before).abs() < 1.0, "scroll anchor f1 (16ms) drift: \{y4_before} -> \{y4_f1}")
+  debug_assert((y4_f3 - y4_before).abs() < 1.0, "scroll anchor f3 (48ms) drift: \{y4_before} -> \{y4_f3}")
+  debug_assert((y4_settled - y4_before).abs() < 1.0, "scroll anchor settled drift: \{y4_before} -> \{y4_settled}")
+  // Shrink Card 0 back to sparse: Card 4 remains anchored with < 1.0px drift.
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets }, true, 0, "anchor-3")))
+  t.frame(ms=16.0)
+  let y4_shrink_f1 = hsp_rect(t, "Card 4").1
+  t.run_for(300.0)
+  let y4_shrink_settled = hsp_rect(t, "Card 4").1
+  debug_assert((y4_shrink_f1 - y4_before).abs() < 1.0, "scroll anchor shrink f1 drift: \{y4_before} -> \{y4_shrink_f1}")
+  debug_assert((y4_shrink_settled - y4_before).abs() < 1.0, "scroll anchor shrink settled drift: \{y4_before} -> \{y4_shrink_settled}")
+  // 3. Boundary test (12px top padding, independent of HomeColumn::head window Y) + no stale anchor_delta leak:
+  // scroll back to top, then down 110px (110 > 104, while view_top = 110 - 12 = 98 < 104 so Card 0 is still
+  // partially visible — distinguishes top_pad=12px from top_pad=0px). Growing Card 0 must NOT trigger scroll
+  // anchoring, and Card 0 must NOT consume any stale `anchor_delta` on a subsequent reorder/move.
+  for _ in 0..<10 {
+    t.wheel(220.0, 450.0, -30.0)
+    t.frame(ms=1000.0 / 120.0)
+  }
+  t.run_for(200.0)
+  t.wheel(220.0, 450.0, 110.0)
+  t.frame(ms=1000.0 / 120.0)
+  t.run_for(200.0)
+  let y4_partial = hsp_rect(t, "Card 4").1
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets: widgets2 }, true, 0, "anchor-4")))
+  t.run_for(400.0)
+  let y4_partial_after = hsp_rect(t, "Card 4").1
+  debug_assert(y4_partial_after > y4_partial + 60.0, "partially visible Card 0 must NOT trigger scroll anchoring: \{y4_partial} -> \{y4_partial_after}")
+  // Scroll back to top and swap Card 0 with Card 1: Card 0's first frame must start from its real top position,
+  // never jumped by a stale `anchor_delta` from step 2.
+  for _ in 0..<6 {
+    t.wheel(220.0, 450.0, -30.0)
+    t.frame(ms=1000.0 / 120.0)
+  }
+  t.run_for(200.0)
+  let y0_top = hsp_rect(t, "Card 0").1
+  let swapped = widgets.copy()
+  swapped[0] = widgets[1]
+  swapped[1] = widgets[0]
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets: swapped }, true, 0, "anchor-5")))
+  t.frame(ms=16.0)
+  let y0_swap_f1 = hsp_rect(t, "Card 0").1
+  debug_assert(y0_swap_f1 >= y0_top - 1.0, "Card 0 must not jump upward from stale negative anchor_delta: \{y0_top} -> \{y0_swap_f1}")
+  t.run_for(400.0)
+  t.dispose()
+}

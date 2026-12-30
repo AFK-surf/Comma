@@ -5,7 +5,8 @@ defmodule SalixAgent.AppStoreConnect.HTTP do
 
   Security & stability invariants:
   - `deadline_ms` budget is checked before every request and retry, and passed
-    down as a bounded `receive_timeout`.
+    down as a bounded `receive_timeout`. For GET, the deadline also bounds
+    the full Req call, including pool checkout and connection setup.
   - HTTP 429 `Retry-After` on GET requests uses bounded backoff via
     `SystemsClock.sleep/1` (respecting `deadline_ms`).
   - `maybe_gunzip/2` uses `:zlib.safeInflate/2` with a hard 32 MiB output cap
@@ -354,7 +355,7 @@ defmodule SalixAgent.AppStoreConnect.HTTP do
         adapter.request(method, url, headers, body, opts)
 
       true ->
-        Req.request(
+        request = [
           method: method,
           url: url,
           headers: headers,
@@ -363,9 +364,28 @@ defmodule SalixAgent.AppStoreConnect.HTTP do
           redirect: false,
           decode_body: false,
           receive_timeout: Keyword.get(opts, :receive_timeout, 20_000)
-        )
+        ]
+
+        request_with_deadline(method, request, opts[:deadline_ms])
     end
   end
+
+  # A receive timeout alone does not cover pool checkout and connection setup.
+  defp request_with_deadline(:get, request, deadline) when is_integer(deadline) do
+    remaining = deadline - SystemsClock.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      case SystemsClock.run_bounded(fn -> Req.request(request) end, remaining) do
+        {:ok, response} -> response
+        {:exit, reason} -> {:error, reason}
+        :timeout -> {:error, :deadline_exceeded}
+      end
+    else
+      {:error, :deadline_exceeded}
+    end
+  end
+
+  defp request_with_deadline(_, request, _), do: Req.request(request)
 
   # ---- Bounded streaming gunzip (defeats gzip bombs) ----
 

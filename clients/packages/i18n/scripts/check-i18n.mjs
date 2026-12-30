@@ -61,6 +61,52 @@ function parameters(value) {
   ].toSorted();
 }
 
+// Exact, untranslated product names and input examples.
+const unchanged = new Map([
+  ["admin_org_swarms", "Agent Swarms"], // CFT product name
+  ["settings_debug_quick_control_computer_engine_live_control", "Comma Live Control"], // Engine name
+  ["coding_runtime_claude", "Claude Code"], // Runtime name
+  ["admin_cmft_ws_tag_v2", "CMFT v2"], // Protocol version
+  ["router_floating_title", "Comma Router"], // Product name
+  ["doc_import_link_placeholder", "https://example.feishu.cn/docx/…"], // Literal input format
+  ["admin_org_grant_start_hint", "YYYY-MM"], // Literal input format
+  ["settings_new_task_title", "/new-task"], // Literal input format
+  ["workspace_create_slug_placeholder", "your-team"], // Literal input format
+  ["team_settings_invite_email_placeholder", "name@example.com"], // Literal input format
+  ["personal_meeting_bot_url_placeholder", "https://meet.google.com/abc-defg-hij"], // Literal input format
+  ["asc_tf_invite_placeholder", "name@example.com"], // Literal input format
+  ["asc_title", "App Store Connect"], // Apple service
+  ["asc_view_xcode_cloud", "Xcode Cloud"], // Apple service
+  ["asc_view_app_clips", "App Clip"], // Apple feature
+]);
+function wrongLanguage(key, en, zh) {
+  if (Array.isArray(en)) {
+    return en.some((variant, index) =>
+      Object.entries(variant.match).some(([selector, text]) =>
+        wrongLanguage(key, text, zh[index]?.match?.[selector])
+      )
+    );
+  }
+  const han = /\p{Script=Han}/u;
+  if (han.test(en))
+    return (
+      en !== "简体中文" ||
+      !["admin_language_chinese", "team_settings_language_zh"].includes(key)
+    );
+  const words = en.replace(/\{[^}]*\}/g, "").match(/[A-Za-z]+/g);
+  return en === zh && words?.length >= 2 && unchanged.get(key) !== en;
+}
+const pluralExample = [{ match: { other: "{count} open tasks" } }];
+if (
+  !wrongLanguage("demo", pluralExample, pluralExample) ||
+  !wrongLanguage("demo", "New widget", "New widget") ||
+  !wrongLanguage("demo", "新建", "新建") ||
+  wrongLanguage("demo", "New widget", "新建小组件") ||
+  wrongLanguage("asc_title", "App Store Connect", "App Store Connect") ||
+  wrongLanguage("admin_language_chinese", "简体中文", "简体中文")
+)
+  throw new Error("Language check self-test failed.");
+
 const source = entries(catalogs[0]);
 const sourceKeys = [...source.keys()].toSorted();
 
@@ -77,6 +123,8 @@ for (const [index, locale] of locales.entries()) {
   for (const key of sourceKeys) {
     const value = target.get(key);
     const values = strings(value);
+    if (locale === "zh-CN" && wrongLanguage(key, source.get(key), value))
+      throw new Error("Check the English and Chinese translations for " + key);
     if (values.length === 0 || values.some((text) => !text.trim())) {
       throw new Error(`${locale}.${key} is empty.`);
     }

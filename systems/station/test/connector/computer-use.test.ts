@@ -4,8 +4,8 @@
 // application, socket paths are per runtime and fit macOS's limit, and screenshots are stored bounded and expiring.
 // The daemon is a real Unix socket that answers one request (local IPC); image expiry runs on the connector's clock.
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { mkdirSync, rmSync, existsSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type Server, Socket } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Effect, Exit } from "effect";
@@ -30,7 +30,8 @@ import {
   makeComputerUse,
   makeComputerUseDaemons,
 } from "../../src/connector/computer-use.ts";
-import { type DriverConnection, makeWindowsComputerUse } from "../../src/connector/computer-use-windows.ts";
+import { sendPointToAsk } from "../../src/connector/computer-use-point-to-ask.ts";
+import { type DriverConnection, makeWindowsComputerUse, type WindowsComputerUseDeps } from "../../src/connector/computer-use-windows.ts";
 import { ScreenHelpers } from "../../src/screens/helper.ts";
 import { tempDir } from "./support/temp.ts";
 
@@ -1931,6 +1932,270 @@ test("TestComputerUseBackgroundMousePrimitivesClickHoverScrollAndBatch", macOnly
   }
 });
 
+const pipeName = "\\\\.\\pipe\\comma-pta-" + process.pid.toString(16).padStart(24, "0");
+const pairing = { socketPath: pipeName, token: "0123456789abcdef".repeat(4), pid: process.pid };
+const overlay = { active: true, enabled: true, mode: "picking", found: true, appName: "Notes", summary: "选中",
+  bounds: { x: -40.5, y: 120, w: 30, h: 15 }, protectedTarget: false, messagesCount: 0 };
+
+async function windowsBridge(
+  respond: (socket: Socket, request: Record<string, unknown>) => void,
+  after?: WindowsComputerUseDeps["after"],
+  executable = "",
+) {
+  const runtime = tempDir("pt-");
+  const dir = join(runtime, "computer-use");
+  mkdirSync(dir);
+  const file = join(dir, "point-to-ask-bridge.json");
+  writeFileSync(file, JSON.stringify(pairing));
+  const endpoint = process.platform === "win32" ? pipeName : join(runtime, "b.sock");
+  const received: Record<string, unknown>[] = [];
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    let data = "";
+    conn.setEncoding("utf8").on("data", (chunk) => {
+      data += chunk;
+      const lf = data.indexOf("\n");
+      if (lf < 0) return;
+      assert.equal(lf, data.length - 1);
+      const request = JSON.parse(data);
+      received.push(request);
+      respond(conn, request);
+    });
+  });
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(endpoint, resolve));
+  const driver: string[] = [];
+  const helpers = new ScreenHelpers();
+  const win = makeWindowsComputerUse({
+    executable, home: join(runtime, "cua-driver"), cursorThemes: "", env: {}, after,
+    storeImage: () => Effect.succeed({ ok: true }),
+    isHeld: () => helpers.held(),
+    watchHold: (listener) => helpers.watchHold(listener),
+    connectPointToAsk: (path) => {
+      assert.equal(path, pipeName);
+      return createConnection(endpoint);
+    },
+  }, async () => {
+    driver.push("connect");
+    return {
+      async callTool(name) {
+        driver.push(name);
+        const structured = name === "list_apps" ? { apps: [{ name: "Notes", pid: 1 }] }
+          : name === "list_windows" ? { windows: [{ window_id: 42 }] }
+          : name === "get_window_state" ? {
+            window_bounds: { x: -400, y: 60, width: 1200, height: 900 }, screenshot_width: 600, screenshot_height: 300,
+            elements: [
+              { element_index: 1, element_token: "one", frame: { x: -50, y: 200, w: 40, h: 10 }, screenshot_frame: { x: 5, y: 4, w: 10, h: 10 } },
+              { element_index: 2, element_token: "two" },
+              { element_index: 3, element_token: "three", screenshot_frame: { x: 5, y: 4, w: 10, h: 10 } },
+            ],
+          } : {};
+        return { structured, text: "", isError: false };
+      },
+      close: async () => {},
+    };
+  });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: executable, computerUseSocketPath: "", computerUseRuntimePath: dir, env: {} },
+    () => {}, undefined, helpers, win,
+  );
+  return {
+    dir, file, received, driver, cu, helpers,
+    call: (args: Record<string, unknown>, session_id = "owner") => run(cu.call({ action: "point-to-ask", args, session_id })),
+    async close() {
+      await run(cu.shutdown);
+      helpers.dispose();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test("Windows Point to Ask sends seven authenticated requests without starting Cua Driver", async () => {
+  const bridge = await windowsBridge((socket) => {
+    const reply = Buffer.from(JSON.stringify({ ok: true, state: overlay }) + "\n");
+    const split = reply.indexOf("选") + 1;
+    socket.write(reply.subarray(0, split));
+    socket.end(reply.subarray(split));
+  });
+  try {
+    const ops = [
+      { op: "open" }, { op: "hover", x: -10.5, y: 5 }, { op: "select" },
+      { op: "select_region", x: 2, y: 3, w: 20, h: 6 }, { op: "submit", text: "why?\n为什么" },
+      { op: "state" }, { op: "cancel" },
+    ];
+    for (const op of ops) {
+      const result = await bridge.call({ ...op, token: "ignored", expectedWindowId: 123, pid: 1, coordinateSpace: "physical" });
+      assert.equal(result.ok, true, String(result.error));
+      assert.deepEqual(result.state, overlay);
+      assert.equal(result.text, `Point to Ask (${op.op})\n  Active: yes\n  Mode: picking\n  Found: yes\n  App: Notes\n  Summary: 选中\n  Bounds: x=-40.5, y=120.0, w=30.0, h=15.0\n  Messages: 0`);
+    }
+    assert.deepEqual(bridge.received, ops.map((op) => ({ ...op, token: pairing.token })));
+    assert.deepEqual(bridge.driver, []);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Windows Point to Ask availability follows the pairing without Cua Driver", async () => {
+  const bridge = await windowsBridge((socket) => socket.end('{"ok":true}\n'));
+  try {
+    assert.equal(bridge.cu.available(), true);
+    rmSync(bridge.file);
+    assert.equal(bridge.cu.available(), false);
+    writeFileSync(bridge.file, JSON.stringify({ ...pairing, physicalCoords: true }));
+    assert.equal(bridge.cu.available(), true);
+    assert.equal((await bridge.call({ op: "hover", x: 1300, y: 50 })).ok, true);
+    assert.deepEqual(bridge.received, [{ op: "hover", x: 1300, y: 50, token: pairing.token }]);
+    rmSync(bridge.dir, { recursive: true });
+    assert.equal(bridge.cu.available(), false);
+    const target = tempDir("pta-target-");
+    writeFileSync(join(target, "point-to-ask-bridge.json"), JSON.stringify(pairing));
+    symlinkSync(target, bridge.dir, process.platform === "win32" ? "junction" : "dir");
+    assert.equal(bridge.cu.available(), false);
+    assert.match(String((await bridge.call({ op: "open" })).error), /regular file/);
+    assert.equal(bridge.received.length, 1);
+    assert.deepEqual(bridge.driver, []);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Windows Point to Ask rejects invalid pairing and invalid actions before connecting", async () => {
+  const bridge = await windowsBridge((socket) => socket.end('{"ok":true}\n'));
+  const check = async (pattern: RegExp) => assert.match(String((await bridge.call({ op: "open" })).error), pattern);
+  try {
+    rmSync(bridge.file);
+    await check(/not found/);
+    mkdirSync(bridge.file);
+    await check(/regular file/);
+    rmSync(bridge.file, { recursive: true });
+    if (process.platform !== "win32") {
+      const link = bridge.file + ".target";
+      writeFileSync(link, JSON.stringify(pairing));
+      symlinkSync(link, bridge.file);
+      await check(/regular file/);
+      rmSync(bridge.file);
+    }
+    for (const raw of ["{", "null", JSON.stringify({ ...pairing, token: "z".repeat(64) }),
+      ...[null, 1, "true"].map((physicalCoords) => JSON.stringify({ ...pairing, physicalCoords })),
+      JSON.stringify({ ...pairing, token: "a".repeat(63) }), ...["", "\\\\remote\\pipe\\comma-pta-" + "1".repeat(24),
+        pipeName + "\\x", pipeName + "\n", pipeName.slice(0, -1), pipeName.replace("pta", "qcc")].map((socketPath) => JSON.stringify({ ...pairing, socketPath }))]) {
+      writeFileSync(bridge.file, raw);
+      await check(/malformed/);
+    }
+    for (const pid of [0, -1, 0.5, "1", 2147483648]) {
+      writeFileSync(bridge.file, JSON.stringify({ ...pairing, pid }));
+      await check(/invalid pid/);
+    }
+    writeFileSync(bridge.file, JSON.stringify({ ...pairing, pid: 2147483647 }));
+    await check(/not running/);
+    writeFileSync(bridge.file, JSON.stringify(pairing));
+    for (const [args, pattern] of [
+      [{ op: "other" }, /one of/], [{ op: "hover", x: 3 }, /both/],
+      [{ op: "select", element_index: 1 }, /snapshot_id/], [{ op: "submit", text: "  " }, /text/],
+      [{ op: "select_region", x: 1, y: 1, w: 1, h: -1 }, /positive/],
+      [{ op: "select", snapshot_id: "gone", element_index: 1 }, /no longer known/],
+      [{ op: "submit", text: "问".repeat(22000) }, /maximum line length/],
+    ] as const) assert.match(String((await bridge.call(args)).error), pattern);
+    assert.deepEqual(bridge.received, []);
+    assert.deepEqual(bridge.driver, []);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Windows Point to Ask uses the owning snapshot for screen coordinates and window identity", async () => {
+  const bridge = await windowsBridge((socket) => socket.end('{"ok":true}\n'), undefined, "cua-driver.exe");
+  try {
+    const read = await run(bridge.cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "owner" }));
+    assert.equal(read.ok, true, String(read.error));
+    const calls = [...bridge.driver];
+    assert.match(String((await bridge.call({ op: "select", snapshot_id: "w1" }, "other")).error), /another session/);
+    assert.match(String((await bridge.call({ op: "hover", snapshot_id: "w1", element_index: 2 })).error), /no usable frame/);
+    assert.match(String((await bridge.call({ op: "select", snapshot_id: "w1", element_index: 8 })).error), /not in that snapshot/);
+    assert.match(String((await bridge.call({ op: "select", snapshot_id: "w1", x: 1e308, y: 1e308 })).error), /finite screen coordinates/);
+    // Older desktops assume DIP. Never send them a UIA center or a screenshot point as DIP.
+    for (const config of [pairing, { ...pairing, physicalCoords: false }]) {
+      writeFileSync(bridge.file, JSON.stringify(config));
+      for (const args of [{ element_index: 1 }, { x: 5, y: 6 }]) {
+        assert.match(String((await bridge.call({ op: "select", snapshot_id: "w1", ...args })).error), /Update Comma Desktop/);
+      }
+    }
+    assert.deepEqual(bridge.received, []);
+    assert.equal((await bridge.call({ op: "select", snapshot_id: "w1" })).ok, true);
+    writeFileSync(bridge.file, JSON.stringify({ ...pairing, physicalCoords: true }));
+    for (const args of [
+      { op: "hover", element_index: 1, x: 2, y: 2 }, { op: "select", element_index: 3 },
+      { op: "select", x: 5, y: 6 }, { op: "select" }, { op: "select-region", x: 5, y: 6, w: 9, h: 0.1 },
+    ]) assert.equal((await bridge.call({ ...args, snapshot_id: "w1" })).ok, true);
+    const current = { token: pairing.token, expectedWindowId: 42, op: "select" };
+    const expected = { token: pairing.token, expectedWindowId: 42, coordinateSpace: "physical" };
+    assert.deepEqual(bridge.received, [
+      current,
+      { ...expected, op: "hover", x: -30, y: 205 }, { ...expected, op: "select", x: -380, y: 87 },
+      { ...expected, op: "select", x: -390, y: 78 }, current,
+      { ...expected, op: "select_region", x: -390, y: 78, w: 18, h: 1 },
+    ]);
+    assert.deepEqual(bridge.driver, calls);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Windows Point to Ask handles further socket errors after the request fails", async () => {
+  const dir = tempDir("pt-");
+  writeFileSync(join(dir, "point-to-ask-bridge.json"), JSON.stringify(pairing));
+  const socket = new Socket();
+  const result = sendPointToAsk(dir, { op: "state" }, new AbortController().signal, undefined, () => socket);
+  socket.emit("error", new Error("connect"));
+  assert.equal(socket.destroyed, true);
+  socket.emit("error", new Error("close"));
+  await assert.rejects(result, /Failed to connect to Point to Ask bridge/);
+});
+
+test("Windows Point to Ask bounds each reply in bytes and reports desktop errors", async () => {
+  const exact = '{"ok":true}'.padEnd(256 * 1024);
+  const replies = [
+    exact, exact + " ", "{", '{"ok":"true"}', '{"ok":true,"state":{}}',
+    JSON.stringify({ ok: false, error: "target_changed", message: "Window changed.", state: overlay }),
+    '{"ok":false,"error":"timeout_in_flight"}',
+  ];
+  const bridge = await windowsBridge((socket) => socket.end(replies.shift() + "\n"));
+  try {
+    const state = () => bridge.call({ op: "state" });
+    assert.equal((await state()).ok, true);
+    assert.match(String((await state()).error), /maximum line length/);
+    for (let i = 0; i < 3; i++) assert.match(String((await state()).error), /decode/);
+    assert.deepEqual(await state(), { ok: false, error: "target_changed: Window changed.", state: overlay, interrupted: false });
+    assert.equal((await bridge.call({ op: "submit", text: "ask" })).error,
+      "submit timed out after sending; check Point-to-Ask state before retrying");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Windows Point to Ask stops once on timeout and on user takeover even after resume", async () => {
+  let expire: (() => void) | undefined;
+  const bridge = await windowsBridge((_socket, req) => {
+    if (req.op === "open") {
+      const release = bridge.helpers.hold();
+      release();
+    } else expire!();
+  }, (ms, fire) => {
+    assert.equal(ms, 15_000);
+    expire = fire;
+    return () => { expire = undefined; };
+  });
+  try {
+    assert.equal((await bridge.call({ op: "state" })).error, "Timed out waiting for Point to Ask bridge response.");
+    assert.equal((await bridge.call({ op: "submit", text: "ask" })).error, "submit timed out after sending; check Point-to-Ask state before retrying");
+    assert.equal((await bridge.call({ op: "open" })).error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+    assert.deepEqual(bridge.received.map((r) => r.op), ["state", "submit", "open"]);
+    assert.equal(expire, undefined);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test("TestComputerUseWindowsRefusesMousePrimitivesItCannotCarryOut", async () => {
   const calls: string[] = [];
   const connection: DriverConnection = {
@@ -1975,12 +2240,12 @@ test("TestComputerUseWindowsRefusesMousePrimitivesItCannotCarryOut", async () =>
   try {
     const state = await run(cu.call({ action: "get_app_state", args: { app: "notepad" }, session_id: "s" }));
     assert.equal(state.ok, true);
-    assert.doesNotMatch(String(state.help), /hover|args\.button|args\.x and args\.y, args\.direction/);
+    assert.doesNotMatch(String(state.help), /- hover:|args\.button|args\.x and args\.y, args\.direction/);
     const sent = calls.length;
     for (const [action, args, pattern] of [
       ["hover", { snapshot_id: "x", x: 1, y: 2 }, /hover is not supported on Windows/],
       ["press_global_key", { key: "option+command+space" }, /press_global_key is not supported on Windows/],
-      ["point_to_ask", { op: "open" }, /point_to_ask is not supported on Windows/],
+      ["actions", { snapshot_id: "w1", steps: [{ op: "click", x: 1, y: 2 }, { op: "point-to-ask" }] }, /steps\[1\]: unsupported op "point_to_ask"/],
       ["right_click", { snapshot_id: "x", element_index: 1 }, /right_click is not supported on Windows/],
       ["double_click", { snapshot_id: "x", x: 1, y: 2 }, /double_click is not supported on Windows/],
       ["click", { snapshot_id: "x", element_index: 1, button: "right" }, /only left clicks/],

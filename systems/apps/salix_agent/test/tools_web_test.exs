@@ -11,7 +11,7 @@ defmodule SalixAgent.ToolsWebTest do
   alias SalixAgent.{AgentWorkspace, SpinfoamFixture, ToolDisclosure}
 
   defmodule MockExa do
-    @moduledoc "Mock Exa /contents endpoint; records requests for assertions."
+    @moduledoc "Mock Exa /search and /contents endpoints; records requests for assertions."
     @behaviour Plug
     import Plug.Conn
 
@@ -19,11 +19,50 @@ defmodule SalixAgent.ToolsWebTest do
     def child_spec(_), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [[]]}}
     def requests, do: Agent.get(__MODULE__, & &1)
     def last_request, do: __MODULE__ |> Agent.get(& &1) |> List.first()
+    def reply_with(results), do: Agent.update(__MODULE__, &[%{response: results} | &1])
 
     @impl true
     def init(opts), do: opts
 
     @impl true
+    def call(%{method: "POST", request_path: "/search"} = conn, _opts) do
+      {:ok, raw, conn} = read_body(conn)
+      req = Jason.decode!(raw)
+      api_key = conn |> get_req_header("x-api-key") |> List.first()
+      Agent.update(__MODULE__, &[%{body: req, api_key: api_key} | &1])
+
+      case req["query"] do
+        "402" ->
+          send_resp(conn, 402, "credits exhausted")
+
+        "429" ->
+          send_resp(conn, 429, "rate limited")
+
+        "empty" ->
+          Req.Test.json(conn, %{"results" => []})
+
+        "dates" ->
+          results =
+            for date <- [nil, 0, %{}, "  ", " 2026-01-01 ", String.duplicate("x", 80)] do
+              %{"url" => "https://example.org", "publishedDate" => date}
+            end
+
+          Req.Test.json(conn, %{"results" => results})
+
+        "long" ->
+          Req.Test.json(conn, %{"results" => [%{"url" => String.duplicate("x", 4097)}]})
+
+        _ ->
+          results =
+            for n <- 1..11 do
+              item = %{"title" => "T#{n}", "url" => "https://example.org/#{n}", "text" => "Body"}
+              if n == 1, do: Map.put(item, "publishedDate", "2026-02-20T17:00:00Z"), else: item
+            end
+
+          Req.Test.json(conn, %{"results" => results})
+      end
+    end
+
     def call(%{method: "POST", request_path: "/contents"} = conn, _opts) do
       {:ok, raw, conn} = read_body(conn)
       req = Jason.decode!(raw)
@@ -33,8 +72,34 @@ defmodule SalixAgent.ToolsWebTest do
       urls = req["urls"] || []
 
       cond do
+        results = Enum.find_value(requests(), & &1[:response]) ->
+          Req.Test.json(conn, %{results: results})
+
         Enum.any?(urls, &String.contains?(&1, "exa-402")) ->
           send_resp(conn, 402, "credits exhausted")
+
+        Enum.any?(urls, &String.contains?(&1, "/partial/")) ->
+          results =
+            for url <- Enum.reverse(urls),
+                path = URI.parse(url).path,
+                path in ~w(/partial/ok /partial/blank /partial/shell /partial/footer /partial/down) do
+              text =
+                case path do
+                  "/partial/ok" -> "OK"
+                  "/partial/blank" -> "   "
+                  "/partial/shell" -> "You need to enable JavaScript to run this app."
+                  "/partial/footer" -> "© 2026 Google LLC"
+                  "/partial/down" -> ""
+                end
+
+              %{url: url, title: "Original", text: text, highlights: ["source"]}
+            end
+
+          Req.Test.json(conn, %{
+            requestId: "partial",
+            costDollars: %{total: 0.01},
+            results: results
+          })
 
         Enum.any?(urls, &String.contains?(&1, "exa-429")) ->
           send_resp(conn, 429, "rate limited")
@@ -249,6 +314,132 @@ defmodule SalixAgent.ToolsWebTest do
       |> send_resp(200, "<html><body>nope</body></html>")
     end
 
+    def call(%{method: "GET", request_path: "/partial/" <> path} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      html = put_resp_content_type(conn, "text/html")
+
+      case path do
+        "title" ->
+          send_resp(html, 200, "<title>Site</title>")
+
+        "delay" ->
+          SystemsClock.advance(4_600)
+          send_resp(html, 200, "<p>finished</p>")
+
+        "article" ->
+          send_resp(html, 200, """
+          <title>Site</title><meta property="og:title" content="  ">
+          <script type="application/ld+json">
+          {"@graph":[{"@type":"Organization","name":"Publisher","description":"Company history"},
+          {"@type":"Article","headline":"  ","name":"Launch","description":"Mission","articleBody":"Success"}]}
+          </script>
+          <script type="application/ld+json">{"@type":"WebPage","author":"Wrong author"}</script>
+          """)
+
+        "empty-meta" ->
+          send_resp(html, 200, """
+          <title>Visible</title><meta property="og:title" content=""><p>Body</p>
+          """)
+
+        "player" ->
+          send_resp(html, 200, """
+          <script>var ytInitialPlayerResponse = {};
+          ytInitialPlayerResponse = {"videoDetails":{"title":"  "}};
+          ytInitialPlayerResponse = {"videoDetails":{"title":"Clip","viewCount":" "},
+            "microformat":{"playerMicroformatRenderer":{"viewCount":"42"}}};
+          ytInitialPlayerResponse = {"videoDetails":{"title":"Later"}};</script><p>Summary</p>
+          """)
+
+        "micro" ->
+          send_resp(html, 200, """
+          <script>ytInitialPlayerResponse = {"microformat":{"playerMicroformatRenderer":
+            {"title":{"simpleText":"Only micro"},"viewCount":"91"}}};</script>
+          """)
+
+        "player-limit" ->
+          send_resp(html, 200, """
+          <script>#{String.duplicate("ytInitialPlayerResponse = {};", 4)}
+          ytInitialPlayerResponse = {"videoDetails":{"title":"Too late"}};</script><p>Summary</p>
+          """)
+
+        "down" ->
+          send_resp(conn, 503, "")
+
+        "slow" ->
+          SystemsClock.advance(5_001)
+          send_resp(html, 200, "too late")
+
+        "budget" ->
+          SystemsClock.advance(20_000)
+          send_resp(html, 200, "too late")
+
+        "binary" ->
+          conn
+          |> put_resp_content_type("application/octet-stream")
+          |> send_resp(200, String.duplicate("x", 3 * 1024 * 1024))
+
+        "over" ->
+          prefix = "<p>visible</p><script>"
+          padding = String.duplicate("x", 2 * 1024 * 1024 - byte_size(prefix) - 1)
+          send_resp(html, 200, prefix <> padding <> "中</script><p>outside</p>")
+
+        "metadata" ->
+          send_resp(html, 200, """
+          <meta content="OG &amp; title" property="og:title">
+          <meta property="og:description" content="OG summary">
+          <meta name="description" content="Other &#x26; details">
+          <script type="application/ld+json">{malformed}</script>
+          <script type="application/ld+json">
+          {"@graph":[{"headline":"Article","author":[{"name":"Reporter"}],
+          "datePublished":"2026-03-04","articleBody":"First paragraph","description":"Abstract"}]}
+          </script>
+          <noscript>hidden</noscript><a style="display: none;">hidden link</a>
+          <div hidden>hidden block</div><p>Static &amp; text</p>
+          """)
+
+        video when video in ["watch", "shorts"] ->
+          details = %{
+            title: "A short film",
+            author: "Director",
+            viewCount: "3240000",
+            shortDescription:
+              "Quoted \"; }\" line\n" <>
+                String.duplicate("景", 4500) <>
+                " https://studio.example/?v=1&lang=zh"
+          }
+
+          micro = %{publishDate: "2026-02-01"}
+
+          {details, micro} =
+            if video == "shorts" do
+              {Map.delete(details, :viewCount), Map.put(micro, :viewCount, details.viewCount)}
+            else
+              {details, micro}
+            end
+
+          player = %{
+            videoDetails: details,
+            microformat: %{playerMicroformatRenderer: micro},
+            streamingData: %{url: "hidden-stream"}
+          }
+
+          send_resp(html, 200, """
+          <title>Generic</title><script>#{String.duplicate("x", 832 * 1024)}</script>
+          <script>var ytInitialPlayerResponse = #{Jason.encode!(player)}; hidden_js();</script>
+          <p>#{String.duplicate("尾", 11_000)}</p>
+          """)
+
+        _ ->
+          send_resp(html, 200, "<p>direct #{path}</p>")
+      end
+    end
+
+    def call(%{method: "GET", request_path: path} = conn, _opts)
+        when path in ["/", "/news", "/news/"] do
+      Agent.update(__MODULE__, &[%{direct_get: path} | &1])
+      send_resp(conn, 200, "direct #{path}")
+    end
+
     def call(conn, _opts), do: send_resp(conn, 404, "not found")
   end
 
@@ -348,7 +539,7 @@ defmodule SalixAgent.ToolsWebTest do
   describe "defs/0" do
   end
 
-  describe "web.read_pages (Bandit mock)" do
+  describe "Exa (Bandit mock)" do
     setup do
       start_supervised!(MockExa)
 
@@ -377,6 +568,130 @@ defmodule SalixAgent.ToolsWebTest do
       end)
 
       {:ok, port: port}
+    end
+
+    test "query-only searches include available dates and default to five results", %{ctx: ctx} do
+      output = SalixAgent.Tools.web_search(%{"query" => "news"}, ctx)
+      assert [first, second | _] = String.split(output, "\n\n")
+      assert first == "### T1\nhttps://example.org/1\nPublished: 2026-02-20T17:00:00Z\nBody"
+      assert second == "### T2\nhttps://example.org/2\nBody"
+      assert {:ok, items} = Web.search("news")
+      assert length(items) == 5
+      assert hd(items)["publishedDate"] == "2026-02-20T17:00:00Z"
+
+      assert MockExa.last_request().body == %{
+               "query" => "news",
+               "numResults" => 5,
+               "contents" => %{"text" => %{"maxCharacters" => 1500}}
+             }
+    end
+
+    test "search filters domains and dates, caps results and includes dates", %{ctx: ctx} do
+      args = %{
+        "query" => "news",
+        "limit" => 8,
+        "include_domains" => ["example.org", "news-2.example.co.jp"],
+        "start_published_date" => "2026-02-01"
+      }
+
+      assert :ok = SalixAgent.Tools.validate_tool_params("web.search", args, ctx)
+
+      output =
+        SalixAgent.Tools.web_search(Map.merge(args, %{"headers" => [], "json" => %{}}), ctx)
+
+      assert %{api_key: "test-key", body: body} = MockExa.last_request()
+
+      assert body == %{
+               "query" => "news",
+               "numResults" => 8,
+               "includeDomains" => args["include_domains"],
+               "startPublishedDate" => "2026-02-01",
+               "contents" => %{"text" => %{"maxCharacters" => 1500}}
+             }
+
+      items = String.split(output, "\n\n")
+      assert [first, second | _] = items
+      assert length(items) == 8
+      assert first =~ "Published: 2026-02-20T17:00:00Z"
+      assert second == "### T2\nhttps://example.org/2\nBody"
+
+      date = "2026-02-01T05:00:00+09:00"
+      assert {:ok, [one]} = Web.search("news", limit: 1, start_published_date: date)
+      assert one["publishedDate"] == "2026-02-20T17:00:00Z"
+      assert MockExa.last_request().body["startPublishedDate"] == date
+      assert {:ok, ten} = Web.search("news", limit: 10)
+      assert length(ten) == 10
+    end
+
+    test "search passes excluded hosts and rejects conflicting filters before HTTP", %{ctx: ctx} do
+      args = %{"query" => "news", "exclude_domains" => ["spam.example", "news.example.org"]}
+      assert :ok = SalixAgent.Tools.validate_tool_params("web.search", args, ctx)
+      assert SalixAgent.Tools.web_search(args, ctx) =~ "https://example.org/1"
+      assert MockExa.last_request().body["excludeDomains"] == args["exclude_domains"]
+
+      assert_raise RuntimeError, "web.search: conflicting_domain_filters", fn ->
+        SalixAgent.Tools.web_search(Map.put(args, "include_domains", ["example.org"]), ctx)
+      end
+
+      assert length(MockExa.requests()) == 1
+    end
+
+    test "search omits blank and non-string dates and bounds the remaining dates" do
+      assert {:ok, items} = Web.search("dates", limit: 6)
+      {invalid, [trimmed, long]} = Enum.split(items, 4)
+      refute Enum.any?(invalid, &Map.has_key?(&1, "publishedDate"))
+      assert trimmed["publishedDate"] == "2026-01-01"
+      assert long["publishedDate"] == String.duplicate("x", 64)
+    end
+
+    test "invalid search filters never reach Exa", %{ctx: ctx} do
+      bad_hosts = [
+        "example.org",
+        [],
+        [nil],
+        ["localhost"],
+        ["127.0.0.1"],
+        ["example.org", "example.org/path"],
+        ["*.example.org"],
+        ["https://example.org"],
+        ["example.org:80"],
+        ["a..org"],
+        ["-a.org"],
+        ["a-.org"],
+        ["a.org\n"],
+        [String.duplicate("x", 64) <> ".org"],
+        [Enum.join(List.duplicate(String.duplicate("a", 63), 4), ".")],
+        List.duplicate("example.org", 11)
+      ]
+
+      for {key, values} <- [
+            {"limit", [0, 11, 2.5, false, nil, "5"]},
+            {"include_domains", bad_hosts},
+            {"exclude_domains", bad_hosts},
+            {"start_published_date",
+             [nil, "", "2025-02-29", "2026-02-20T25:00:00Z", "2026-02-20T00:00:00", "today"]}
+          ],
+          value <- values do
+        assert_raise RuntimeError, "web.search: invalid_#{key}", fn ->
+          SalixAgent.Tools.web_search(%{"query" => "news", key => value}, ctx)
+        end
+      end
+
+      assert MockExa.requests() == []
+    end
+
+    test "search distinguishes empty results, refusals and request failures", %{ctx: ctx} do
+      assert SalixAgent.Tools.web_search(%{"query" => "empty"}, ctx) == ""
+      assert {:error, :invalid_response} = Web.search("long")
+      assert {:error, {:http, 402}} = Web.search("402", retry: false)
+      assert {:error, {:http, 429}} = Web.search("429", retry: false)
+
+      assert {:error, {:transport, %Req.TransportError{reason: :timeout}}} =
+               Web.search("timeout", plug: &Req.Test.transport_error(&1, :timeout), retry: false)
+
+      SystemsRuntime.delete_env(:salix_agent, :exa_api_key)
+      assert {:error, :not_configured} = Web.search("news")
+      assert length(MockExa.requests()) == 4
     end
 
     test "fetches contents for comma-separated urls and formats the Go payload shape", %{ctx: ctx} do
@@ -627,6 +942,376 @@ defmodule SalixAgent.ToolsWebTest do
       assert :ok = SalixAgent.Tools.validate_schema(combined_params, combined_schema)
     end
 
+    test "matches IDs and equivalent URLs before direct reads without changing result order", %{
+      ctx: ctx,
+      port: port
+    } do
+      allow_local_pages(true)
+      first = "http://localhost:#{port}/partial/title?q=1#section"
+      second = "http://localhost:#{port}/partial/down"
+      alias_url = "HTTP://LOCALHOST:#{port}/partial/title?q=1"
+
+      article = %{
+        url: alias_url,
+        title: "News",
+        text: "Report",
+        author: "Ada",
+        publishedDate: "2026-12-01",
+        highlights: ["important"]
+      }
+
+      MockExa.reply_with([%{url: first, id: second, text: "Second"}, article])
+
+      response = Web.exa_contents(%{"urls" => [first, second]}, ctx) |> Jason.decode!()
+      assert [news, %{"text" => "Second"}] = response["results"]
+      assert news == Jason.decode!(Jason.encode!(article))
+      assert {:ok, [%{"text" => "Report"}, %{"text" => "Second"}]} = Web.contents([first, second])
+      assert direct_paths() == []
+    end
+
+    test "matches empty and slash root paths both ways without a GET", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+
+      for scheme <- ~w(http https), {request, reply} <- [{"", "/"}, {"/", ""}] do
+        base = "#{scheme}://127.0.0.1:#{port}"
+        urls = [base <> request, base <> "/about"]
+        about = %{"url" => base <> "/about", "text" => "About"}
+
+        home = %{
+          "url" => base <> reply,
+          "title" => "Home",
+          "text" => "Report",
+          "author" => "Ada",
+          "publishedDate" => "2026-12-01",
+          "highlights" => ["important"]
+        }
+
+        MockExa.reply_with([about, home])
+        response = Web.exa_contents(%{"urls" => urls}, ctx) |> Jason.decode!()
+        assert {:ok, pages} = Web.contents(urls)
+        assert direct_paths() == []
+        assert response["results"] == [home, about]
+        assert pages == [Map.take(home, ~w(url title text)), about]
+      end
+    end
+
+    test "keeps trailing slashes distinct away from the root", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+      base = "http://127.0.0.1:#{port}"
+
+      for {path, other} <- [{"/news", "/news/"}, {"/news/", "/news"}] do
+        url = base <> path
+        MockExa.reply_with([%{url: base <> other, text: "Other page"}])
+        expected = [%{"url" => url, "text" => "direct #{path}"}]
+        assert {:ok, ^expected} = Web.contents(url)
+
+        assert %{"results" => ^expected} =
+                 Web.exa_contents(%{"url" => url}, ctx) |> Jason.decode!()
+      end
+
+      assert direct_paths() == ["/news", "/news", "/news/", "/news/"]
+    end
+
+    test "reserves exact matches before assigning equivalent URLs", %{port: port} do
+      allow_local_pages(true)
+      base = "http://127.0.0.1:#{port}/partial/down"
+      first = base <> "#one"
+      second = base <> "#two"
+      MockExa.reply_with([%{url: base, text: "Other"}, %{url: first, text: "Exact"}])
+
+      assert {:ok, [%{"text" => "Exact"}, %{"text" => "Other"}]} = Web.contents([first, second])
+      assert direct_paths() == []
+    end
+
+    test "matches default ports and fragments without a direct read", %{ctx: ctx} do
+      allow_local_pages(false)
+      urls = ["https://localhost/a", "http://localhost/b"]
+
+      MockExa.reply_with([
+        %{url: "http://LOCALHOST:80/b", text: "B"},
+        %{url: "https://LOCALHOST:443/a#ref", text: "A"}
+      ])
+
+      assert %{"results" => [%{"text" => "A"}, %{"text" => "B"}]} =
+               Web.exa_contents(%{"urls" => urls}, ctx) |> Jason.decode!()
+
+      assert direct_paths() == []
+    end
+
+    test "does not equate different query, path or port, or lose unmatched text to a title", %{
+      ctx: ctx,
+      port: port
+    } do
+      allow_local_pages(true)
+      url = "http://127.0.0.1:#{port}/partial/title"
+
+      for other <- [url <> "?a=1", url <> "/more", "http://127.0.0.1:1/partial/title"] do
+        MockExa.reply_with([%{url: other, text: "Original report"}])
+
+        assert %{"results" => [%{"url" => ^other, "text" => "Original report"}]} =
+                 Web.exa_contents(%{"url" => url}, ctx) |> Jason.decode!()
+      end
+
+      assert direct_paths() == List.duplicate("/partial/title", 3)
+    end
+
+    test "merges complementary records before the output cap in both orders", %{
+      ctx: ctx,
+      port: port
+    } do
+      allow_local_pages(true)
+      url = "http://127.0.0.1:#{port}/partial/down"
+
+      meta = %{
+        url: url,
+        author: "Ada",
+        publishedDate: "2026-12-01",
+        highlights: ["important"],
+        text: "  "
+      }
+
+      body = %{url: url, title: "Launch", text: "Report", author: "", highlights: []}
+
+      for records <- [[meta, body], [body, meta]] do
+        MockExa.reply_with(records)
+        assert {:ok, [%{"title" => "Launch", "text" => "Report"}]} = Web.contents(url)
+
+        assert %{
+                 "results" => [
+                   %{
+                     "author" => "Ada",
+                     "publishedDate" => "2026-12-01",
+                     "highlights" => ["important"],
+                     "title" => "Launch",
+                     "text" => "Report"
+                   }
+                 ]
+               } =
+                 Web.exa_contents(%{"url" => url}, ctx) |> Jason.decode!()
+      end
+
+      assert direct_paths() == []
+    end
+
+    test "ignores malformed provider URLs and keeps valid siblings", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+      url = "http://127.0.0.1:#{port}/partial/down"
+
+      malformed = [
+        %{url: %{href: url}, text: "bad"},
+        %{id: url, url: %{href: url}, text: "bad"},
+        %{url: 1},
+        %{url: nil}
+      ]
+
+      MockExa.reply_with(malformed ++ [%{url: url, text: "OK"}])
+      assert {:ok, [%{"text" => "OK"}]} = Web.contents(url)
+
+      assert %{"results" => [%{"text" => "OK"}]} =
+               Web.exa_contents(%{"url" => url}, ctx) |> Jason.decode!()
+
+      assert direct_paths() == []
+
+      MockExa.reply_with(malformed)
+      assert {:ok, []} = Web.contents(url)
+      assert direct_paths() == ["/partial/down"]
+    end
+
+    test "keeps one JSON-LD entity and skips empty title candidates", %{port: port} do
+      allow_local_pages(true)
+      base = "http://127.0.0.1:#{port}/partial/"
+      assert {:ok, [article, other]} = Web.contents([base <> "article", base <> "empty-meta"])
+      assert article["title"] == "Launch"
+      assert article["text"] == "Mission\nSuccess"
+      assert other["title"] == "Visible"
+      assert other["text"] == "Body"
+    end
+
+    test "uses the first populated player within four assignments, including microformat alone",
+         %{port: port} do
+      allow_local_pages(true)
+
+      urls =
+        for path <- ~w(player micro player-limit), do: "http://127.0.0.1:#{port}/partial/#{path}"
+
+      assert {:ok, [clip, micro, limited]} = Web.contents(urls, max_urls: 3)
+      assert clip["title"] == "Clip"
+      assert clip["text"] == "Views: 42\nSummary"
+      assert micro["title"] == "Only micro"
+      assert micro["text"] == "Views: 91"
+      assert limited["text"] == "Summary"
+      refute Map.has_key?(limited, "title")
+    end
+
+    test "keeps Exa results if the caller cannot wait for a direct read", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+      SystemsClock.manual()
+      on_exit(fn -> SystemsClock.reset() end)
+      url = "http://127.0.0.1:#{port}/partial/delay"
+      MockExa.reply_with([%{url: url, title: "Exa title"}])
+      now = SystemsClock.monotonic_time(:millisecond)
+      ctx = Map.put(ctx, :tool_deadline_ms, now + 700)
+
+      assert %{"results" => [%{"title" => "Exa title"}]} =
+               Web.exa_contents(%{"url" => url}, ctx) |> Jason.decode!()
+
+      assert direct_paths() == []
+
+      plug = fn conn ->
+        SystemsClock.advance(7_700)
+        Req.Test.json(conn, %{results: [%{url: url, title: "Exa title"}]})
+      end
+
+      assert {:ok, [late]} = Web.contents(url, deadline_ms: now + 12_000, plug: plug)
+      assert late == %{"title" => "Exa title", "url" => url}
+      deadline = SystemsClock.monotonic_time(:millisecond) + 13_000
+
+      assert {:ok, [%{"text" => "finished"}]} =
+               Web.contents(url, deadline_ms: deadline, plug: plug)
+
+      assert direct_paths() == ~w(/partial/delay /partial/delay)
+    end
+
+    test "repairs only missing, blank and exact shell results in request order", %{
+      ctx: ctx,
+      port: port
+    } do
+      allow_local_pages(true)
+
+      urls =
+        for path <- ~w(missing ok blank shell down),
+            do: "http://127.0.0.1:#{port}/partial/#{path}"
+
+      response = Web.exa_contents(%{"urls" => urls}, ctx) |> Jason.decode!()
+
+      assert response["requestId"] == "partial"
+      assert response["costDollars"] == %{"total" => 0.01}
+      assert response["count"] == 5
+      assert Enum.map(response["results"], & &1["url"]) == urls
+
+      assert [
+               %{"text" => "direct missing"},
+               %{"text" => "OK"},
+               %{"text" => "direct blank", "highlights" => ["source"]},
+               %{"text" => "direct shell"},
+               %{"title" => "Original"}
+             ] = response["results"]
+
+      assert direct_paths() == ~w(/partial/missing /partial/blank /partial/shell /partial/down)
+
+      assert {:ok, [item]} = Web.contents(hd(urls))
+      assert item["text"] == "direct missing"
+
+      assert {:ok, [short]} = Web.contents(Enum.at(urls, 1))
+      assert short["text"] == "OK"
+    end
+
+    test "reads a repeated missing URL once and preserves both positions", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+      url = "http://127.0.0.1:#{port}/partial/missing"
+      footer = "http://127.0.0.1:#{port}/partial/footer"
+      response = Web.exa_contents(%{"urls" => [url, footer, url]}, ctx) |> Jason.decode!()
+
+      assert Enum.map(response["results"], & &1["text"]) ==
+               ["direct missing", "direct footer", "direct missing"]
+
+      assert direct_paths() == ~w(/partial/missing /partial/footer)
+    end
+
+    test "reads player metadata after 256 KiB without returning scripts", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+
+      for path <- ["watch", "shorts"] do
+        suffix = if path == "watch", do: "?exa-402", else: ""
+        url = "http://127.0.0.1:#{port}/partial/#{path}#{suffix}"
+        response = Web.exa_contents(%{"url" => url}, ctx) |> Jason.decode!()
+        assert [%{"title" => "A short film", "text" => text}] = response["results"]
+        assert text =~ "Director"
+        assert text =~ "3240000"
+        assert text =~ "2026-02-01"
+
+        assert text =~
+                 "Quoted \"; }\" line " <>
+                   String.duplicate("景", 4500) <> " https://studio.example/?v=1&lang=zh"
+
+        assert String.valid?(text)
+        assert String.length(text) == 10_000
+        refute text =~ "hidden"
+      end
+    end
+
+    test "combines JSON-LD, Open Graph, description and visible text", %{port: port} do
+      allow_local_pages(true)
+      assert {:ok, [item]} = Web.contents("http://127.0.0.1:#{port}/partial/metadata")
+      assert item["title"] == "OG & title"
+
+      for part <- [
+            "Reporter",
+            "2026-03-04",
+            "First paragraph",
+            "Abstract",
+            "OG summary",
+            "Other & details",
+            "Static & text"
+          ] do
+        assert item["text"] =~ part
+      end
+
+      refute item["text"] =~ "hidden"
+      refute item["text"] =~ "malformed"
+    end
+
+    test "caps only HTML at 2 MiB and rejects binary responses", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+      base = "http://127.0.0.1:#{port}/partial/"
+      urls = [base <> "binary", base <> "over"]
+      response = Web.exa_contents(%{"urls" => urls}, ctx) |> Jason.decode!()
+      assert [%{"url" => url, "text" => "visible"}] = response["results"]
+      assert url == base <> "over"
+
+      assert {:error, :unsupported_content} =
+               SalixAgent.Tools.HttpRequest.public_get(base <> "binary",
+                 body_limit: &SalixAgent.Tools.WebPage.body_limit/1
+               )
+
+      assert {:ok, %{body: prefix, truncated: true}} =
+               SalixAgent.Tools.HttpRequest.public_get(url, max_bytes: 3 * 1024 * 1024)
+
+      assert byte_size(prefix) == 256 * 1024
+    end
+
+    test "does not GET private, localhost, credentialed or non-HTTP URLs missing from Exa", %{
+      ctx: ctx,
+      port: port
+    } do
+      allow_local_pages(false)
+
+      urls = [
+        "http://127.0.0.1:#{port}/partial/local",
+        "http://localhost:#{port}/partial/local",
+        "http://[::1]:#{port}/partial/local",
+        "http://169.254.169.254/partial/local",
+        "https://user:pass@example.org/partial/secret",
+        "file:///partial/file"
+      ]
+
+      assert %{"count" => 0} = Web.exa_contents(%{"urls" => urls}, ctx) |> Jason.decode!()
+      assert direct_paths() == []
+    end
+
+    test "shares a single direct GET budget across Exa omissions", %{ctx: ctx, port: port} do
+      allow_local_pages(true)
+      SystemsClock.manual()
+      on_exit(fn -> SystemsClock.reset() end)
+
+      urls =
+        for path <- ~w(slow first budget last ok), do: "http://127.0.0.1:#{port}/partial/#{path}"
+
+      response = Web.exa_contents(%{"urls" => urls}, ctx) |> Jason.decode!()
+      assert [%{"text" => "direct first"}, %{"text" => "OK"}] = response["results"]
+      assert direct_paths() == ~w(/partial/slow /partial/first /partial/budget)
+    end
+
     test "falls back to SSRF-safe direct GET on Exa 402 for both contents/2 and web.read_pages, respecting max_characters",
          %{ctx: ctx, port: port} do
       prev_allow = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
@@ -867,6 +1552,16 @@ defmodule SalixAgent.ToolsWebTest do
 
   defp commit_workspace!(agent, operation_id, events) do
     assert {:ok, _} = AgentWorkspace.seed_operation(agent, operation_id, %{}, events)
+  end
+
+  defp allow_local_pages(allow) do
+    prev = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
+    SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, allow)
+    on_exit(fn -> restore_env(:http_request_allow_private_hosts, prev) end)
+  end
+
+  defp direct_paths do
+    for %{direct_get: path} <- Enum.reverse(MockExa.requests()), do: path
   end
 
   defp restore_env(key, nil), do: SystemsRuntime.delete_env(:salix_agent, key)

@@ -64,7 +64,8 @@ export type CirHandlerOp =
   | ["copy", CirExprRef]
   | ["request", CirExprRef]
   | ["openUrl", CirExprRef]
-  | ["expand"];
+  | ["expand"]
+  | ["refresh"];
 
 export type CirHandler = CirHandlerOp[];
 
@@ -163,8 +164,8 @@ export type CirNode = {
   /** Handler index in `payload.handlers` for primary interaction (press/change). */
   onPress?: number;
   onChange?: number;
-  /** Match cases by `$size`: `regular | large | expanded | chat`. */
-  cases?: Partial<Record<ViewSize | "default", number | number[]>>;
+  /** Match cases by `$size`: `small | medium | large | expanded | chat` (legacy `regular` aliases `small`). */
+  cases?: Partial<Record<ViewSize | "regular" | "default", number | number[]>>;
 };
 
 export type CirPayload = {
@@ -214,7 +215,8 @@ const SVG_POINTS_RE = /^[0-9eE+\-.,\s]{1,4000}$/;
 const SVG_DASHARRAY_RE = /^[0-9.,\s]{1,64}$/;
 const SVG_TRANSFORM_RE =
   /^(?:\s*(?:translate|scale|rotate)\(\s*-?\d+(?:\.\d+)?(?:\s*[,\s]\s*-?\d+(?:\.\d+)?){0,2}\s*\)\s*){1,4}$/;
-const SAFE_MEDIA_PATH_RE = /^\/(?:cas|blobs|media)\/[a-zA-Z0-9._\-/]{1,512}$/;
+const SAFE_MEDIA_PATH_RE =
+  /^\/(?:v1\/comma\/cas\/ui|cas|blobs|media)\/[a-zA-Z0-9._\-/]{1,512}$/;
 
 const VALID_NODE_KINDS = new Set<string>([
   "Surface",
@@ -664,6 +666,21 @@ export function validateCirPayload(payload: unknown): CirValidationResult {
     if (node.type === "Media" && p.src !== undefined) {
       if (typeof p.src !== "string" || !isSafeCirMediaSrc(p.src)) {
         return "CIR Media.src must be a static safe media URL or cas: ref";
+      }
+    }
+    if (Array.isArray(p.people)) {
+      for (const person of p.people) {
+        if (
+          person &&
+          typeof person === "object" &&
+          !Array.isArray(person) &&
+          (person as Record<string, unknown>).src !== undefined
+        ) {
+          const src = (person as Record<string, unknown>).src;
+          if (typeof src !== "string" || !isSafeCirMediaSrc(src)) {
+            return "CIR people[].src must be a static safe media URL or cas: ref";
+          }
+        }
       }
     }
     if (node.type === "LinkCard") {

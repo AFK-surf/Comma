@@ -63,18 +63,18 @@ test "agent browser ready binding reaches task header from dedicated task stream
     Some(v) => debug_assert(v.agent == "ag_1" && v.session == "s_1", "task B ready discovery must not replace task A docked Core view")
     None => debug_assert(false, "task B ready discovery must not close task A docked Core view")
   }
-  // Explicitly open B's floating browser from B's header trigger while A is docked.
+  // Explicitly open B's browser from B's header trigger while A is docked (defaults to Inline, never auto-Floating).
   r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
   r.b.sync()
-  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "task B opened floating")
-  debug_assert(r.b.model.agent_browser.get().docked_bindings.length() == 1, "task A preserved in independent docked_bindings while B floats")
-  // Switch back to A: B's floating panel closes and A's docked browser + Core view are preserved/restored.
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "task B opened inline by default")
+  debug_assert(r.b.model.agent_browser.get().docked_bindings.length() == 1, "task A preserved in independent docked_bindings while B is inline")
+  // Switch back to A: B's inline panel closes and A's docked browser + Core view are preserved/restored.
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
   r.b.sync()
-  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "task A remains docked after returning from floating task B")
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "task A remains docked after returning from inline task B")
   match h.core.browser_view() {
-    Some(v) => debug_assert(v.agent == "ag_1" && v.session == "s_1", "task A Core view intact after returning from floating task B")
-    None => debug_assert(false, "task A Core view must exist after returning from floating task B")
+    Some(v) => debug_assert(v.agent == "ag_1" && v.session == "s_1", "task A Core view intact after returning from inline task B")
+    None => debug_assert(false, "task A Core view must exist after returning from inline task B")
   }
 
   // (b3) Same conversation/worker swapping session (`s_1` -> `s_B`) immediately closes obsolete docked `s_1` view.
@@ -119,7 +119,7 @@ test "station local task opens zero Salix foreground participant streams" {
 test "agent browser independent app instances receive distinct server-admissible viewer ids" {
   let first = signed_in()
   let second = signed_in()
-  let open = comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1")
+  let open = comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1", "c_1", "p_1")
   first.b.agent_browser_fx(open)
   second.b.agent_browser_fx(open)
   match (first.app.host.core.browser_view(), second.app.host.core.browser_view()) {
@@ -136,19 +136,19 @@ test "agent browser independent app instances receive distinct server-admissible
 
 test "agent browser open view reuses stable viewer id per session and uses distinct ids across sessions" {
   let r = signed_in()
-  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1"))
+  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1", "c_1", "p_1"))
   let v1 = match r.app.host.core.browser_view() {
     Some(v) => v.viewer
     None => ""
   }
   debug_assert(v1.length() >= 16 && v1.length() <= 64, "viewer id within 16..64 chars: " + v1)
-  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1"))
+  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1", "c_1", "p_1"))
   let v2 = match r.app.host.core.browser_view() {
     Some(v) => v.viewer
     None => ""
   }
   debug_assert(v2 == v1, "reopening same session reuses stable viewer id to avoid 409 lease lockout")
-  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_2"))
+  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_2", "c_1", "p_1"))
   let v3 = match r.app.host.core.browser_view() {
     Some(v) => v.viewer
     None => ""
@@ -162,7 +162,7 @@ fn ab_projected_frame(data : String) -> comma_app_state::AgentBrowserFrame {
   let h = r.app.host
   let path = "/v1/comma/workspaces/ws_demo/browsers/ag_1/s_1"
   let binding = "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\""
-  h.cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "11111111-1111-4111-8111-111111111111"))
+  h.cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "11111111-1111-4111-8111-111111111111", "c_1", "p_1"))
   debug_assert(h.respond("POST", path, 200, binding + ",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Docs\",\"url\":\"https://example.com\"}]}"), "tabs answered")
   let stream = path + "/events?tab_id=t1&viewer_id=11111111-1111-4111-8111-111111111111"
   debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
@@ -295,7 +295,7 @@ fn home_browser_after_send(state : String) -> Run {
   r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
   r.b.sync()
   let viewer = match h.core.browser_view() { Some(v) => v.viewer; None => "" }
-  debug_assert(viewer != "" && m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "floating browser open")
+  debug_assert(viewer != "" && m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "inline browser open by default")
   r.b.act(comma_app_state::AppAction::SendTo("home", "Continue the task"))
   r.b.sync()
   debug_assert(asked(r, "POST", base + "/messages") == 1, "Home sent the message")
@@ -304,7 +304,7 @@ fn home_browser_after_send(state : String) -> Run {
     None => debug_assert(false, "Home chat remains open")
   }
   debug_assert(m.agent_browser.get().header_binding == binding, "sending after " + state + " keeps the header binding")
-  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "floating browser remains open")
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "inline browser remains open")
   debug_assert(match h.core.browser_view() { Some(v) => v.viewer == viewer; None => false }, "same core viewer")
   debug_assert(asked(r, "GET", path) == 1, "no repeat discovery")
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
@@ -349,8 +349,12 @@ test "agent browser sends a key's code and keyCode and a press's count, buttons 
   let h = r.app.host
   let path = "/v1/comma/workspaces/ws_demo/browsers/ag_1/s_1"
   let binding = "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\""
-  h.cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "11111111-1111-4111-8111-111111111111"))
+  h.cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "11111111-1111-4111-8111-111111111111", "c_1", "p_1"))
   debug_assert(h.respond("POST", path, 200, binding + ",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Docs\",\"url\":\"https://example.com\"}]}"), "tabs answered")
+  let stream = path + "/events?tab_id=t1&viewer_id=11111111-1111-4111-8111-111111111111"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  let valid_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+  debug_assert(h.stream_push(stream, "data: {\"browser\":" + binding + "},\"can_control\":true,\"frame\":{\"data\":\"" + valid_jpeg + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"), "frame delivered")
   h.cmd(comma_core::CoreCmd::BrowserViewCommand("take_control"))
   debug_assert(h.respond("POST", path, 200, binding + "}"), "in control")
   let sends = fn(fx : comma_app_state::AgentBrowserFx, want : Array[String]) {
@@ -416,5 +420,79 @@ test "cross-session docked browser receiving browser_not_ready on close clears d
   r.b.sync()
   debug_assert(!m.side_tab_open("agent-browser:ws_demo:ag_1:s_1"), "sidebar tab stays closed on Home")
   debug_assert(!m.right_sidebar_open.get(), "right sidebar stays closed on Home")
+  r.b.assert_current()
+}
+
+test "agent browser handoff_pending auto-opens Inline (never Floating) and late OpenInline card takes over without restarting view" {
+  let r = signed_in()
+  let h = r.app.host
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-handoff"))))
+  let task_stream = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-handoff"
+  debug_assert(h.stream_accept(task_stream, 200, ""), "task stream accepted")
+  debug_assert(
+    h.stream_push(task_stream, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-handoff\",\"bound_worker\":{\"name\":\"Worker\",\"participant_id\":\"p_h\"},\"participants\":[]}\n\n"),
+    "participant pushed",
+  )
+  r.b.sync()
+  let path = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=t-handoff&participant_id=p_h"
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(
+    h.respond("GET", path, 200, "{\"browsers\":[{\"agent_id\":\"ag_h\",\"session_id\":\"s_h\",\"status\":\"ready\",\"control\":\"handoff_pending\",\"busy\":false,\"shared_storage\":false,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\"}]}"),
+    "handoff_pending binding answered",
+  )
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "handoff_pending opens Inline, never Floating")
+  let viewer_before = match h.core.browser_view() { Some(v) => v.viewer; None => "" }
+  debug_assert(viewer_before != "", "core view opened")
+
+  // Late-arriving AskBrowserControl card calls OpenInline for the same binding: takes over active_inline seamlessly with no stream restart.
+  let b = match m.agent_browser.get().binding {
+    Some(x) => x
+    None => {
+      debug_assert(false, "binding exists")
+      return
+    }
+  }
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b, 1)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "stays Inline")
+  debug_assert(m.agent_browser.get().active_inline == Some(b), "card took over active_inline")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.viewer == viewer_before, "same live viewer preserved on card takeover")
+    None => debug_assert(false, "core view still open")
+  }
+  r.b.assert_current()
+}
+
+test "agent browser P1 #3: card arriving before participant_id stays open on task and closes Floating when leaving conversation" {
+  let r = signed_in()
+  let h = r.app.host
+  let m = r.b.model
+  // Navigate to a task whose bound_worker participant_id has NOT arrived yet (watch == ("", "", "")).
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-early-card"))))
+  r.b.sync()
+  // AskBrowserControl card opens inline immediately via workspace_id.
+  let b = comma_app_state::AgentBrowserBinding::{
+    workspace_id: "ws_demo",
+    agent_id: "ag_early",
+    session_id: "s_early",
+    conversation_id: "t-early-card",
+    participant_id: "",
+    shared_storage: false,
+  }
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b, 1)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "early card stays Inline when watch has no participant yet")
+  debug_assert(h.core.browser_view() is Some(_), "core browser view stays open")
+
+  // Pop out to Floating while participant_id is still empty, then navigate to Inbox -> LeaveConversation MUST close it!
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "popped out to Floating")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "leaving conversation closes Floating even without participant_id")
+  debug_assert(h.core.browser_view() is None, "core browser view closed on leave")
   r.b.assert_current()
 }

@@ -356,13 +356,25 @@ pub struct BillingPlan {
   pub amount_minor : Int64
   pub grant_credits : Int64
   pub billing_period : Option[String]
+  // None means the sale response predates credit_multipliers.
+  pub sale_multiplier : Option[String]
 }
 
 pub fn decode_billing_plan(v : json::Json, path : String) -> Result[BillingPlan, DecodeError] {
   let _ = obj_of(v, path)?
+  let package_code = opt_str(v, "package_code", path)?.unwrap_or("")
+  let sale_multiplier = match v.get("credit_multipliers") {
+    None => None
+    Some(policy) => {
+      let policy_path = path + ".credit_multipliers"
+      let _ = obj_of(policy, policy_path)?
+      let key = if package_code == "comma_personal" { "llm:deepseek-flash" } else { "llm:*" }
+      Some(opt_str(policy, key, policy_path)?.unwrap_or("1"))
+    }
+  }
   Ok(BillingPlan::{
     plan_key: req_str(v, "plan_key", path)?,
-    package_code: opt_str(v, "package_code", path)?.unwrap_or(""),
+    package_code,
     package_version: opt_str(v, "package_version", path)?.unwrap_or(""),
     name: req_str(v, "name", path)?,
     mode: req_enum(v, "mode", path, ["payment", "subscription"])?,
@@ -370,6 +382,7 @@ pub fn decode_billing_plan(v : json::Json, path : String) -> Result[BillingPlan,
     amount_minor: req_int(v, "amount_minor", path)?,
     grant_credits: req_int(v, "grant_credits", path)?,
     billing_period: nullish_str(v, "billing_period", path)?,
+    sale_multiplier,
   })
 }
 

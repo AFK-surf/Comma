@@ -16,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import surf.comma.android.R
 import surf.comma.android.ui.Appearance
 import surf.comma.android.ui.theme.DesignTypography
 
@@ -23,6 +24,22 @@ import surf.comma.android.ui.theme.DesignTypography
 @Config(sdk = [35])
 class LocalSettingsTest {
     private val app = RuntimeEnvironment.getApplication()
+
+    @Config(qualifiers = "fr-rFR")
+    @Test fun unsupportedLanguageFallsBackToEnglish() {
+        assertEquals("CHATS", app.getString(R.string.title_conversations))
+        assertEquals("Welcome to Comma", app.getString(R.string.auth_welcome_title))
+        assertEquals("You’re offline", app.getString(R.string.connection_offline_title))
+        assertEquals("Generating image", app.getString(R.string.chat_generating_image))
+    }
+
+    @Config(qualifiers = "zh-rCN")
+    @Test fun simplifiedChineseUsesTranslatedResources() {
+        assertEquals("对话", app.getString(R.string.title_conversations))
+        assertEquals("欢迎使用 Comma", app.getString(R.string.auth_welcome_title))
+        assertEquals("你似乎离线了", app.getString(R.string.connection_offline_title))
+        assertEquals("正在生成图片", app.getString(R.string.chat_generating_image))
+    }
 
     @After fun tearDown() {
         DesignTypography.promoteOneStep = false

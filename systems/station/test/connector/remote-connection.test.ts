@@ -912,6 +912,34 @@ test("reconnect logs omit raw parse error text and rate-limit repeated identical
     }),
   ));
 
+test("an unscoped device connector backs off exponentially on repeated AuthError", () =>
+  run(
+    Effect.gen(function* () {
+      let attempts = 0;
+      const refusing = Layer.succeed(Sockets)({
+        dial: () => {
+          attempts += 1;
+          return Effect.fail(new AuthError(403, "revoked"));
+        },
+      });
+      const c = makeConnector(
+        { ...isolated, server: "https://salix.test", token: "device-token", name: "laptop", root: tempDir(), reconnect: true, testClock: true },
+        refusing,
+      );
+      const remote = yield* Effect.forkChild(c.runRemote);
+      yield* settle;
+      assert.equal(attempts, 1);
+      // 1st backoff ~1s, 2nd ~2s, 3rd ~4s, 4th ~8s -> advancing 30s must NOT hammer every ~2s (would be >=12 attempts).
+      for (let i = 0; i < 6; i++) {
+        yield* c.advanceClockForTest(Duration.seconds(5));
+        yield* settle;
+      }
+      assert.ok(attempts >= 4 && attempts <= 7, `expected exponential AuthError backoff (4..7 attempts in 30s), got ${attempts}`);
+      yield* Fiber.interrupt(remote);
+      yield* c.close();
+    }),
+  ));
+
 test("a local_file_read scoped device connector still stops on AuthError", () =>
   run(
     Effect.gen(function* () {

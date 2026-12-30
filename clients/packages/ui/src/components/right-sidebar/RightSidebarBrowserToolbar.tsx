@@ -74,7 +74,7 @@ const reloadTransitionFallbackBufferMs = 30;
 export const RightSidebarBrowserToolbar = ({
   address,
   addressInvalid = false,
-  addressPlaceholder = "Search or enter URL",
+  addressPlaceholder,
   canGoBack,
   canGoForward,
   className,
@@ -254,12 +254,15 @@ export const RightSidebarBrowserToolbar = ({
     reloadSwapOwedRef.current = true;
   };
 
+  const selectionLabel = inspecting
+    ? messages.browser_cancel_element_selection()
+    : messages.browser_select_element();
   const showStop = loading && !reloadTurning;
 
   return (
     <form
       {...formProps}
-      aria-label={formProps["aria-label"] ?? "Browser navigation"}
+      aria-label={formProps["aria-label"] ?? messages.browser_navigation()}
       className={cx(
         "comma-right-sidebar-browser-toolbar relative flex h-10 items-center gap-xl bg-main-panel-bg px-lg py-sm shadow-[inset_0_-0.5px_0_0_var(--color-border-primary)]",
         className
@@ -270,7 +273,7 @@ export const RightSidebarBrowserToolbar = ({
     >
       <div className="flex shrink-0 items-center gap-xs">
         <button
-          aria-label="Back"
+          aria-label={messages.shell_back()}
           className={toolbarButtonClassName}
           disabled={disabled || !canGoBack}
           onClick={onBack}
@@ -279,7 +282,7 @@ export const RightSidebarBrowserToolbar = ({
           <ArrowLeftIcon className="comma-icon-press-back size-3.5" />
         </button>
         <button
-          aria-label="Forward"
+          aria-label={messages.shell_forward()}
           className={toolbarButtonClassName}
           disabled={disabled || !canGoForward}
           onClick={onForward}
@@ -288,7 +291,9 @@ export const RightSidebarBrowserToolbar = ({
           <ArrowRightIcon className="comma-icon-press-forward size-3.5" />
         </button>
         <button
-          aria-label={loading ? "Stop loading" : "Reload"}
+          aria-label={
+            loading ? messages.browser_stop_loading() : messages.mini_app_reload()
+          }
           className={cx(toolbarButtonClassName, "comma-right-sidebar-browser-reload")}
           disabled={disabled}
           onClick={handleReloadOrStop}
@@ -335,7 +340,7 @@ export const RightSidebarBrowserToolbar = ({
       </div>
 
       <label className="comma-right-sidebar-browser-address flex min-w-0 flex-1 items-start rounded-xs px-md py-xs outline-none transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]">
-        <span className="sr-only">Address</span>
+        <span className="sr-only">{messages.chat_browser_address()}</span>
         <input
           aria-invalid={addressInvalid ? "true" : undefined}
           className={cx(
@@ -346,7 +351,7 @@ export const RightSidebarBrowserToolbar = ({
           onBlur={onAddressBlur}
           onChange={(event) => onAddressChange(event.currentTarget.value)}
           onFocus={onAddressFocus}
-          placeholder={addressPlaceholder}
+          placeholder={addressPlaceholder ?? messages.asc_shell_browser_address()}
           spellCheck={false}
           type="text"
           value={address}
@@ -357,7 +362,7 @@ export const RightSidebarBrowserToolbar = ({
         <div className="flex shrink-0 items-center gap-xs">
           {onInspect ? (
             <button
-              aria-label={inspecting ? "Cancel element selection" : "Select element"}
+              aria-label={selectionLabel}
               aria-pressed={inspecting}
               className={cx(
                 toolbarButtonClassName,
@@ -365,7 +370,7 @@ export const RightSidebarBrowserToolbar = ({
               )}
               disabled={disabled}
               onClick={onInspect}
-              title={inspecting ? "Cancel element selection" : "Select element"}
+              title={selectionLabel}
               type="button"
             >
               <SquareCursorIcon className="size-3.5" />
@@ -409,7 +414,7 @@ export const RightSidebarBrowserToolbar = ({
 
       {loading ? (
         <progress
-          aria-label="Loading page"
+          aria-label={messages.browser_loading_page()}
           className="comma-right-sidebar-browser-progress"
         />
       ) : null}

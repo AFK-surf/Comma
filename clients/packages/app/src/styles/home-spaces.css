@@ -360,6 +360,10 @@
 
 .comma-widget-grid {
   --cell: calc((100% - 12px) / 2);
+  --cell-size: calc((100cqi - 12px) / 2);
+  --widget-max-small: clamp(140px, var(--cell-size), 176px);
+  --widget-max-medium: clamp(154px, var(--cell-size), 188px);
+  --widget-max-large: clamp(280px, 100cqi, 380px);
   position: relative;
   margin: 0;
   padding: 0;
@@ -401,8 +405,13 @@
   display: block;
 }
 
-.comma-widget[data-size="regular"] {
+.comma-widget[data-size="small"] {
   width: var(--cell);
+}
+
+.comma-widget[data-size="medium"],
+.comma-widget[data-size="large"] {
+  width: 100%;
 }
 
 .comma-widget-lift {
@@ -420,15 +429,20 @@
     opacity 160ms var(--motion-easing-surface-smooth-out);
 }
 
-.comma-widget[data-size="regular"] > .comma-widget-lift {
-  aspect-ratio: 1;
+.comma-widget[data-size="small"] > .comma-widget-lift {
+  height: var(--widget-max-small, clamp(140px, var(--cell-size), 176px));
 }
 
-/* One cell high at the least, two and the gap between them at the most. */
-.comma-widget[data-size="large"] > .comma-widget-lift {
+/* Medium (full-width compact): natural flow bounded by [104px, clamp(154px, cell, 188px)]. */
+.comma-widget[data-size="medium"] > .comma-widget-lift {
+  --widget-max-h: var(--widget-max-medium, clamp(154px, var(--cell-size), 188px));
   display: flex;
-  min-height: calc((100cqw - 12px) / 2);
-  max-height: 100cqw;
+}
+
+/* Large (full-width rich): natural flow bounded by [104px, clamp(280px, width, 380px)]. */
+.comma-widget[data-size="large"] > .comma-widget-lift {
+  --widget-max-h: var(--widget-max-large, clamp(280px, 100cqi, 380px));
+  display: flex;
 }
 
 .comma-widget-grid {
@@ -462,9 +476,26 @@
   padding: var(--spacing-lg);
 }
 
-.comma-widget[data-size="regular"] .comma-widget-body {
+.comma-widget[data-size="small"] > .comma-widget-lift > .comma-widget-body {
   position: absolute;
   inset: 0;
+}
+
+.comma-widget[data-size="medium"] > .comma-widget-lift > .comma-widget-body,
+.comma-widget[data-size="large"] > .comma-widget-lift > .comma-widget-body {
+  position: relative;
+  min-height: 104px;
+  max-height: var(--widget-max-h);
+  overflow: clip;
+}
+
+.comma-widget[data-size="medium"]
+  > .comma-widget-lift
+  > .comma-widget-body:has(> .comma-widget-making),
+.comma-widget[data-size="large"]
+  > .comma-widget-lift
+  > .comma-widget-body:has(> .comma-widget-making) {
+  min-height: var(--widget-max-medium, clamp(154px, var(--cell-size), 188px));
 }
 
 .comma-widget[data-held] {
@@ -868,7 +899,11 @@
 .comma-widget-refreshing svg {
   width: 14px;
   height: 14px;
-  animation: comma-widget-refresh-spin 900ms steps(54, end) infinite;
+  animation: comma-widget-refresh-spin 750ms steps(45, end) infinite;
+}
+
+.comma-widget-panel-refreshing svg {
+  animation: comma-widget-refresh-spin 750ms steps(45, end) infinite;
 }
 
 /* Mutual exclusion in the shared 28x28 corner slot: avoid double border/shadow on desktop hover/focus/menu. */
@@ -899,7 +934,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comma-widget-refreshing svg {
+  .comma-widget-refreshing svg,
+  .comma-widget-panel-refreshing svg {
     animation: none;
   }
 }
@@ -1117,13 +1153,12 @@
   outline: none;
 }
 
-.comma-widget[data-size="regular"]
-  .comma-widget-content
-  > .comma-meetings-connect-card {
+.comma-widget[data-size="small"] .comma-widget-content > .comma-meetings-connect-card {
   flex: 1;
   min-height: calc(100% + 2 * var(--spacing-lg));
 }
 
+.comma-widget[data-size="medium"] .comma-widget-content > .comma-meetings-connect-card,
 .comma-widget[data-size="large"] .comma-widget-content > .comma-meetings-connect-card {
   flex: 1;
   min-height: calc(100% + 2 * var(--spacing-lg));
@@ -1147,6 +1182,7 @@
   transition: background 150ms ease-out;
 }
 
+.comma-meetings-connect-well[data-size="medium"],
 .comma-meetings-connect-well[data-size="large"] {
   flex: 1;
   flex-direction: row;
@@ -1155,7 +1191,7 @@
   padding: var(--spacing-lg);
 }
 
-.comma-meetings-connect-well[data-size="regular"] {
+.comma-meetings-connect-well[data-size="small"] {
   flex: 1;
   flex-direction: column;
   align-items: flex-start;
@@ -1183,6 +1219,7 @@
   overflow: hidden;
 }
 
+.comma-meetings-connect-well[data-size="medium"] .comma-meetings-connect-copy,
 .comma-meetings-connect-well[data-size="large"] .comma-meetings-connect-copy {
   flex: 1;
   min-width: 0;
@@ -1190,7 +1227,7 @@
   line-height: 18px;
 }
 
-.comma-meetings-connect-well[data-size="regular"] .comma-meetings-connect-copy {
+.comma-meetings-connect-well[data-size="small"] .comma-meetings-connect-copy {
   font-size: var(--text-xs);
   line-height: 16px;
 }
@@ -1209,6 +1246,7 @@
     transform 120ms ease-out;
 }
 
+.comma-meetings-connect-well[data-size="medium"] .comma-meetings-connect-cta,
 .comma-meetings-connect-well[data-size="large"] .comma-meetings-connect-cta {
   flex: none;
   height: 30px;
@@ -1216,7 +1254,7 @@
   font-size: var(--text-sm);
 }
 
-.comma-meetings-connect-well[data-size="regular"] .comma-meetings-connect-cta {
+.comma-meetings-connect-well[data-size="small"] .comma-meetings-connect-cta {
   width: 100%;
   margin-top: auto;
   height: 28px;
@@ -1242,6 +1280,7 @@
   perspective: 320px;
 }
 
+.comma-calendar-flip-stage[data-size="medium"],
 .comma-calendar-flip-stage[data-size="large"] {
   width: 40px;
   height: 40px;
@@ -1249,7 +1288,7 @@
   --flip-tile-pad: 7px;
 }
 
-.comma-calendar-flip-stage[data-size="regular"] {
+.comma-calendar-flip-stage[data-size="small"] {
   width: 36px;
   height: 36px;
   --flip-tile-radius: 9px;
@@ -1841,7 +1880,7 @@ button.comma-widget-glance:disabled {
   top: 0;
   left: 0;
   width: var(--cell);
-  aspect-ratio: 1;
+  height: var(--widget-max-small, clamp(140px, var(--cell-size), 176px));
   transition: opacity var(--motion-duration-state-swap-exit) var(--motion-ease-sharp-in);
   will-change: transform;
 }
@@ -3001,6 +3040,7 @@ button.comma-widget-glance:disabled {
   flex-shrink: 0;
   align-items: center;
   justify-content: flex-end;
+  gap: var(--spacing-xs);
   height: var(--spacing-4xl);
   padding-inline: var(--spacing-xl);
 }
@@ -3342,7 +3382,7 @@ button.comma-widget-glance:disabled {
   overflow: hidden;
 }
 
-/* A Large one is two cells and the gap between them. */
+/* Medium (2x1) and Large (2x2) span two cells plus the gap between them. */
 .comma-widget-docked[data-size="large"] {
   width: 328px;
   max-width: 100%;
@@ -3350,9 +3390,20 @@ button.comma-widget-glance:disabled {
   mask-image: linear-gradient(to bottom, #000 200px, transparent 240px);
 }
 
-.comma-widget-docked[data-size="regular"] {
+.comma-widget-docked[data-size="medium"] {
+  width: 328px;
+  max-width: 100%;
+  height: 158px;
+}
+
+.comma-widget-docked[data-size="small"] {
   width: 158px;
   height: 158px;
+}
+
+.comma-widget-docked[data-size="small"] > .comma-widget-body,
+.comma-widget-docked[data-size="medium"] > .comma-widget-body {
+  height: 100%;
 }
 
 :is(

@@ -13,7 +13,7 @@ defmodule Comma.MiniApps.Web do
          :ok <- validate_query(query),
          :ok <- MiniApps.owner_available(rt.app, "web_search") do
       case Web.search(query, receive_timeout: 15_000, retry: false, redirect: false) do
-        {:ok, results} -> {:ok, results}
+        {:ok, results} -> {:ok, Enum.map(results, &Map.take(&1, ~w(title url text)))}
         {:error, :invalid} -> {:error, :invalid}
         {:error, _reason} -> {:error, :unavailable}
       end

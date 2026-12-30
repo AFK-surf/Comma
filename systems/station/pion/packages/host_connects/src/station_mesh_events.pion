@@ -1,0 +1,1903 @@
+// Pure-Pion device-mesh `GET /events` SSE hub (KR3 Batch 2b-2, desktop-first subset).
+// Emits: `retry: 3000`, bare `id: <run>.<n>`, `event: missed`, `event: chat`, `event: chat-removed`, `: ping`.
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/api/events.ts (`Events`, `open`, `tellRows`, `PING_MS`, `KEPT_MS`)
+// - AFK-surf/Cue: systems/station/src/api/routes/events.ts (`GET /events`)
+// - AFK-surf/Cue: clients/pion/packages/comma_protocol/src/stations.pion (`station_resumed`, `zchat_row`)
+// - AFK-surf/Cue: clients/pion/packages/comma_protocol/src/sse.pion (`SSE_MAX_PENDING_BYTES`)
+// - AFK-surf/Cue: clients/pion/packages/comma_core/src/station_activity.pion (`followed_event`)
+
+import "base_codec"
+import "fs"
+import "rand"
+import "sql_db"
+import "station_mesh"
+
+/// Heartbeat interval while subscribers are active (25s, matching `events.ts:PING_MS`).
+pub let MESH_EVENTS_PING_MS : Int64 = 25000L
+/// Default gentle DB fallback probe interval while subscribers are active (1s).
+let MESH_EVENTS_POLL_MS : Int64 = 1000L
+/// Default per-subscriber bounded outbound frame queue capacity (frame count).
+let MESH_EVENTS_SUB_QUEUE_CAP : Int = 256
+/// Default per-subscriber bounded outbound frame queue byte limit (8 MiB).
+pub let MESH_EVENTS_SUB_QUEUE_BYTES : Int = 8388608
+/// Default bounded initial replay + offline diff frame count before downgrading to non-resumed `missed`.
+pub let MESH_EVENTS_MAX_INITIAL_FRAMES : Int = 256
+/// Default bounded initial replay + offline diff byte budget (8 MiB).
+pub let MESH_EVENTS_MAX_INITIAL_BYTES : Int = 8388608
+/// Desktop SSE client single-frame pending buffer limit (`comma_protocol/src/sse.pion:SSE_MAX_PENDING_BYTES`).
+pub let MESH_EVENTS_CLIENT_MAX_FRAME_BYTES : Int = 8388608
+/// Per-chunk write slice size (128 KiB, matching `station_mesh_files.pion:MESH_FILE_CHUNK_BYTES`).
+let MESH_EVENTS_CHUNK_BYTES : Int = 131072
+/// Sliding window of acknowledged in-flight chunks per SSE stream.
+let MESH_EVENTS_MAX_INFLIGHT : Int = 4
+/// Bounded retry budget when global `data_queue_cap` is transiently saturated.
+let MESH_EVENTS_QUEUE_FULL_MAX_RETRIES : Int = 100
+/// Max consecutive per-domain snapshot refresh failures before clearing bucket & resetting domain streams.
+let MESH_EVENTS_MAX_REFRESH_RETRIES : Int = 4
+
+/// Configurable parameters for `MeshEventsHub` (100% `Send`, supports deterministic virtual-clock tests).
+pub struct MeshEventsConfig {
+  pub keep_ms : Int64
+  pub keep_most : Int
+  pub keep_bytes : Int
+  pub ping_ms : Int64
+  pub poll_ms : Int64
+  pub linger_ms : Int64
+  pub sub_queue_cap : Int
+  pub max_sub_queue_bytes : Int
+  pub max_initial_frames : Int
+  pub max_initial_bytes : Int
+  pub max_frame_bytes : Int
+  pub virtual_now_ms : Option[Mutex[Int64]]
+  pub deterministic_runs : Bool
+  pub force_entropy_fail : Bool
+}
+
+pub fn mesh_events_config_default() -> MeshEventsConfig {
+  MeshEventsConfig::{
+    keep_ms: MESH_EVENTS_KEPT_MS,
+    keep_most: MESH_EVENTS_KEPT_MOST,
+    keep_bytes: MESH_EVENTS_KEPT_BYTES,
+    ping_ms: MESH_EVENTS_PING_MS,
+    poll_ms: MESH_EVENTS_POLL_MS,
+    linger_ms: MESH_EVENTS_KEPT_MS,
+    sub_queue_cap: MESH_EVENTS_SUB_QUEUE_CAP,
+    max_sub_queue_bytes: MESH_EVENTS_SUB_QUEUE_BYTES,
+    max_initial_frames: MESH_EVENTS_MAX_INITIAL_FRAMES,
+    max_initial_bytes: MESH_EVENTS_MAX_INITIAL_BYTES,
+    max_frame_bytes: MESH_EVENTS_CLIENT_MAX_FRAME_BYTES,
+    virtual_now_ms: None,
+    deterministic_runs: false,
+    force_entropy_fail: false,
+  }
+}
+
+/// One active SSE subscriber registered in `MeshEventsState.clients`.
+/// Note: `initial_frames` is owned exclusively by the writer pump and NEVER retained here.
+struct MeshEventSubscriber {
+  id : Int64
+  stream_id : Int64
+  tr : station_mesh::StationMeshTransport
+  bucket_key : String
+  viewer : station_mesh::Viewer
+  lang : String
+  is_en : Bool
+  host : String
+  queue : Channel[String]
+  queued_bytes : AtomicInt
+  overflowed : AtomicInt
+  closed : AtomicInt
+  pause_gate : Option[Channel[Unit]]
+}
+
+struct MeshEventsDomain {
+  bucket_key : String
+  viewer : station_mesh::Viewer
+  is_en : Bool
+  host : String
+  epoch : Int64
+}
+
+struct EncodedChatRow {
+  id : String
+  encoded : String
+}
+
+struct DomainRetryEntry {
+  fail_count : Int
+  next_retry_ms : Int64
+}
+
+struct MeshEventsState {
+  log_store : MeshEventLogStore
+  rows_told : Map[String, Map[String, String]]
+  domain_locks : Map[String, Mutex[Unit]]
+  domain_last_unsub_ms : Map[String, Int64]
+  domain_gen : Map[String, Int64]
+  retry_domains : Map[String, DomainRetryEntry]
+  pending_dirty_domains : Map[String, Bool]
+  mut notify_gen : Int64
+  mut next_domain_epoch : Int64
+  mut clients : Array[MeshEventSubscriber]
+  mut next_sub_id : Int64
+  mut run_seq : Int64
+  mut max_seen_now_ms : Option[Int64]
+  mut last_ping_ms : Int64
+  mut poll_count : Int64
+  mut dirty_all : Bool
+  dirty_hosts : Map[String, Bool]
+  mut pause_next_sub_gate : Option[Channel[Unit]]
+  mut after_poll_read_gate : Option[(Channel[Unit], Channel[Unit])]
+  mut after_probe_dv_gate : Option[(Channel[Unit], Channel[Unit])]
+  mut probe_done_ch : Option[Channel[Bool]]
+  mut probe_closed_ch : Option[Channel[Unit]]
+  mut idle_wait_ch : Option[Channel[Unit]]
+}
+
+/// Thread-safe SSE event hub for `GET /events` on the pure-Pion device-mesh transport.
+pub struct MeshEventsHub {
+  cfg : MeshEventsConfig
+  mu : Mutex[MeshEventsState]
+  wake_ch : Channel[Unit]
+  poll_ms_override : AtomicInt
+  snapshot_reads : AtomicInt
+  probe_checks : AtomicInt
+  coordinator_ticks : AtomicInt
+  fail_next_snapshots : AtomicInt
+}
+
+pub fn mesh_events_hub_new() -> MeshEventsHub {
+  mesh_events_hub_new_with_config(mesh_events_config_default())
+}
+
+pub fn mesh_events_hub_new_with_config(cfg : MeshEventsConfig) -> MeshEventsHub {
+  let state = MeshEventsState::{
+    log_store: MeshEventLogStore::new_with_keeps(cfg.keep_ms, cfg.keep_most, cfg.keep_bytes),
+    rows_told: Map::new(),
+    domain_locks: Map::new(),
+    domain_last_unsub_ms: Map::new(),
+    domain_gen: Map::new(),
+    retry_domains: Map::new(),
+    pending_dirty_domains: Map::new(),
+    notify_gen: 0L,
+    next_domain_epoch: 1L,
+    clients: [],
+    next_sub_id: 1L,
+    run_seq: 0L,
+    max_seen_now_ms: None,
+    last_ping_ms: 0L,
+    poll_count: 0L,
+    dirty_all: false,
+    dirty_hosts: Map::new(),
+    pause_next_sub_gate: None,
+    after_poll_read_gate: None,
+    after_probe_dv_gate: None,
+    probe_done_ch: None,
+    probe_closed_ch: None,
+    idle_wait_ch: None,
+  }
+  MeshEventsHub::{
+    cfg,
+    mu: Mutex::new(move state),
+    wake_ch: Channel::new(1),
+    poll_ms_override: AtomicInt::new(-1),
+    snapshot_reads: AtomicInt::new(0),
+    probe_checks: AtomicInt::new(0),
+    coordinator_ticks: AtomicInt::new(0),
+    fail_next_snapshots: AtomicInt::new(0),
+  }
+}
+
+/// Canonical domain key `(viewer.email, viewer.workspace, lang, scopeHost)`.
+pub fn mesh_events_viewer_key(viewer : station_mesh::Viewer, lang : String, host : String) -> String {
+  viewer.email + "\u{0000}" + viewer.workspace + "\u{0000}" + lang + "\u{0000}" + host
+}
+
+/// Extract the string `id` field from a serialized `/chats` row (`String(row.id ?? "")`).
+fn mesh_events_chat_row_id(row : base_codec::Json) -> String {
+  match base_codec::json_get(row, "id") {
+    Some(base_codec::Json::Str(s)) => s
+    Some(base_codec::Json::Num(n, raw)) => if raw != "" { raw } else { n.to_int64().to_string() }
+    _ => ""
+  }
+}
+
+/// Encode `/chats` JSON rows into `(id, json_string)` pairs OUTSIDE the global hub mutex.
+fn encode_mesh_chat_rows(rows : Array[base_codec::Json]) -> Array[EncodedChatRow] {
+  let out : Array[EncodedChatRow] = []
+  for row in rows {
+    out.push(EncodedChatRow::{
+      id: mesh_events_chat_row_id(row),
+      encoded: base_codec::json_stringify(row),
+    })
+  }
+  out
+}
+
+/// Build SSE response headers matching Cue Node `events.ts:224` + idempotent headers.
+pub fn mesh_events_response_headers(resumes : Bool) -> ImmArray[(String, String)] {
+  let out : Array[(String, String)] = [
+    ("content-type", "text/event-stream"),
+    ("cache-control", "no-store"),
+    ("connection", "keep-alive"),
+    ("x-accel-buffering", "no"),
+    ("comma-station-idempotent", "1"),
+    ("stillfail-idempotent", "1"),
+  ]
+  if resumes {
+    out.push(("comma-station-resumed", "1"))
+    out.push(("stillfail-resumed", "1"))
+  }
+  out.to_imm()
+}
+
+/// Default production clock is monotonic (`clock_monotonic_us / 1000L`), immune to NTP/wall-clock jumps.
+/// Tests may inject a controlled monotonic `virtual_now_ms`.
+fn mesh_events_raw_now_ms(cfg : MeshEventsConfig) -> Int64 {
+  match cfg.virtual_now_ms {
+    Some(m) => m.with_lock(fn(v) { v })
+    None => clock_monotonic_us() / 1000L
+  }
+}
+
+/// Monotonic non-decreasing clock view inside `MeshEventsState`: even if an injected clock regresses,
+/// timers, pings, FIFO expiry, and linger cleanup never stall.
+fn monotonic_now_locked(cfg : MeshEventsConfig, st : MeshEventsState) -> Int64 {
+  let raw = mesh_events_raw_now_ms(cfg)
+  match st.max_seen_now_ms {
+    Some(prev) =>
+    if raw < prev {
+      prev
+    } else {
+      st.max_seen_now_ms = Some(raw)
+      raw
+    }
+    None => {
+      st.max_seen_now_ms = Some(raw)
+      raw
+    }
+  }
+}
+
+fn MeshEventsHub::effective_poll_ms(self : MeshEventsHub) -> Int64 {
+  let ov = self.poll_ms_override.load()
+  if ov >= 0 { ov.to_int64() } else { self.cfg.poll_ms }
+}
+
+/// Test hook: override `poll_ms` on an existing hub (e.g. `acquire_station_data_hub` E2E tests).
+fn MeshEventsHub::set_poll_ms_override(self : MeshEventsHub, ms : Option[Int]) -> Unit {
+  match ms {
+    Some(v) if v >= 0 => self.poll_ms_override.store(v)
+    _ => self.poll_ms_override.store(-1)
+  }
+  self.wake()
+}
+
+fn mesh_events_hex8(n : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for shift in [28, 24, 20, 16, 12, 8, 4, 0] {
+    let nib = ((n >> shift) & 15L).to_int()
+    sb.write_byte(digits.code_unit_at(nib).to_byte())
+  }
+  sb.to_string()
+}
+
+/// Generate a collision-free 8-hex-char bucket `run` ID.
+/// Returns `None` if entropy fails (disabling resume rather than using a fixed/predictable fallback).
+fn mesh_events_try_make_run_id(
+  cfg : MeshEventsConfig,
+  w : World,
+  st : MeshEventsState,
+) -> Option[String] {
+  if cfg.force_entropy_fail {
+    return None
+  }
+  if cfg.deterministic_runs {
+    for _ in 0..<16 {
+      st.run_seq = st.run_seq + 1L
+      let cand = mesh_events_hex8(st.run_seq)
+      if !st.log_store.has_run(cand) {
+        return Some(cand)
+      }
+    }
+    return None
+  }
+  for _ in 0..<8 {
+    match rand::random_hex(w, 4) {
+      Ok(h) if h.length() == 8 && !st.log_store.has_run(h) => return Some(h)
+      _ => ()
+    }
+  }
+  None
+}
+
+fn effective_max_frame_bytes(cfg : MeshEventsConfig) -> Int {
+  let m = if cfg.max_frame_bytes > 0 { cfg.max_frame_bytes } else { MESH_EVENTS_CLIENT_MAX_FRAME_BYTES }
+  if cfg.keep_bytes > 0 && cfg.keep_bytes < m { cfg.keep_bytes } else { m }
+}
+
+fn effective_max_sub_queue_bytes(cfg : MeshEventsConfig) -> Int {
+  if cfg.max_sub_queue_bytes > 0 { cfg.max_sub_queue_bytes } else { MESH_EVENTS_SUB_QUEUE_BYTES }
+}
+
+fn sse_frame_byte_len(run : String, seq : Int64, name : String, data : String) -> Int {
+  // "id: <run>.<seq>\nevent: <name>\ndata: <data>\n\n"
+  4 + run.length() + 1 + seq.to_string().length() + 8 + name.length() + 7 + data.length() + 2
+}
+
+fn refresh_retry_backoff_ms(fail_count : Int) -> Int64 {
+  if fail_count <= 1 {
+    100L
+  } else if fail_count == 2 {
+    200L
+  } else if fail_count == 3 {
+    400L
+  } else {
+    1000L
+  }
+}
+
+/// Signal that station chat state changed (optionally scoped to `host`) so active subscribers refresh immediately.
+/// Scoped `Some(host)` ONLY dirties that host and NEVER triggers a global refresh of other hosts.
+/// When zero subscribers are connected, avoids accumulating unbounded host keys in `dirty_hosts`.
+pub fn MeshEventsHub::notify_changed_for_host(self : MeshEventsHub, host : Option[String]) -> Unit {
+  let has_clients = self.mu.with_lock(fn(st) -> Bool {
+    st.notify_gen = st.notify_gen + 1L
+    if st.clients.length() == 0 {
+      return false
+    }
+    match host {
+      Some(h) if h.length() > 0 => st.dirty_hosts.set(h, true)
+      _ => st.dirty_all = true
+    }
+    true
+  })
+  if has_clients {
+    let _ = self.wake_ch.try_send(())
+  }
+}
+
+/// Signal that a session's running/turn state changed so active subscribers refresh immediately.
+pub fn MeshEventsHub::notify_running_changed(self : MeshEventsHub, host : Option[String]) -> Unit {
+  self.notify_changed_for_host(host)
+}
+
+/// Signal that station state (sessions/threads/messages/archive) changed across hosts.
+pub fn MeshEventsHub::notify_changed(self : MeshEventsHub) -> Unit {
+  self.notify_changed_for_host(None)
+}
+
+/// Wake the coordinator loop (e.g. after advancing a virtual clock or stopping the transport).
+pub fn MeshEventsHub::wake(self : MeshEventsHub) -> Unit {
+  let _ = self.wake_ch.try_send(())
+}
+
+/// Test hook: attach a pause gate to the next opened subscriber's writer pump to deterministically test backpressure.
+fn MeshEventsHub::set_next_subscriber_pause_gate(self : MeshEventsHub, gate : Option[Channel[Unit]]) -> Unit {
+  self.mu.with_lock(fn(st) { st.pause_next_sub_gate = gate })
+}
+
+/// Test hook: pause the next poll refresh AFTER reading the snapshot and BEFORE committing to `rows_told`.
+fn MeshEventsHub::set_after_poll_read_gate(
+  self : MeshEventsHub,
+  gate : Option[(Channel[Unit], Channel[Unit])],
+) -> Unit {
+  self.mu.with_lock(fn(st) { st.after_poll_read_gate = gate })
+}
+
+/// Test hook: pause coordinator right after reading an unchanged `PRAGMA data_version` on an established baseline.
+fn MeshEventsHub::set_after_probe_dv_gate(
+  self : MeshEventsHub,
+  gate : Option[(Channel[Unit], Channel[Unit])],
+) -> Unit {
+  self.mu.with_lock(fn(st) { st.after_probe_dv_gate = gate })
+}
+
+/// Test hook: signal `(true = committed, false = failed + probe_db discarded + backoff registered)` after probe reconcile.
+fn MeshEventsHub::set_probe_done_ch(self : MeshEventsHub, ch : Option[Channel[Bool]]) -> Unit {
+  self.mu.with_lock(fn(st) { st.probe_done_ch = ch })
+}
+
+/// Test hook: signal whenever the coordinator closes and discards its open `probe_db` handle.
+fn MeshEventsHub::set_probe_closed_ch(self : MeshEventsHub, ch : Option[Channel[Unit]]) -> Unit {
+  self.mu.with_lock(fn(st) { st.probe_closed_ch = ch })
+}
+
+/// Test hook: signal right before the coordinator enters blocking zero-subscriber `wake_ch.recv()`.
+fn MeshEventsHub::set_idle_wait_ch(self : MeshEventsHub, ch : Option[Channel[Unit]]) -> Unit {
+  self.mu.with_lock(fn(st) { st.idle_wait_ch = ch })
+}
+
+/// Number of coordinator loop iterations executed so far (must remain constant when 0 subscribers are connected).
+pub fn MeshEventsHub::coordinator_tick_count(self : MeshEventsHub) -> Int {
+  self.coordinator_ticks.load()
+}
+
+/// Number of currently queued `dirty_hosts` keys (for host-churn boundedness assertions).
+pub fn MeshEventsHub::debug_dirty_host_count(self : MeshEventsHub) -> Int {
+  self.mu.with_lock(fn(st) { st.dirty_hosts.length() })
+}
+
+/// Inspect current retry fail count for `bucket_key` (0 if not in backoff).
+pub fn MeshEventsHub::debug_domain_retry_count(self : MeshEventsHub, bucket_key : String) -> Int {
+  self.mu.with_lock(fn(st) {
+    match st.retry_domains.get(bucket_key) {
+      Some(e) => e.fail_count
+      None => 0
+    }
+  })
+}
+
+/// Test hook: inject `count` transient snapshot read failures in `tick_once` to test backoff retry.
+fn MeshEventsHub::set_fail_next_snapshots(self : MeshEventsHub, count : Int) -> Unit {
+  self.fail_next_snapshots.store(count)
+}
+
+/// Test hook: pre-reserve a bucket `run` ID to test deterministic collision retry.
+fn MeshEventsHub::seed_test_bucket_run(self : MeshEventsHub, bucket_key : String, run_id : String) -> Unit {
+  self.mu.with_lock(fn(st) {
+    let _ = st.log_store.at_or_create(bucket_key, fn() -> String { run_id })
+  })
+}
+
+/// Number of currently active subscribers.
+pub fn MeshEventsHub::active_subscriber_count(self : MeshEventsHub) -> Int {
+  self.mu.with_lock(fn(st) { st.clients.length() })
+}
+
+/// Number of poll cycles executed so far.
+pub fn MeshEventsHub::poll_count(self : MeshEventsHub) -> Int64 {
+  self.mu.with_lock(fn(st) { st.poll_count })
+}
+
+/// Number of full `/chats` business SQLite snapshots executed so far (must remain 0 across idle ticks).
+pub fn MeshEventsHub::snapshot_read_count(self : MeshEventsHub) -> Int {
+  self.snapshot_reads.load()
+}
+
+/// Number of external DB probe checks (`db_file_stamp` / `PRAGMA data_version`) run by coordinator.
+pub fn MeshEventsHub::probe_check_count(self : MeshEventsHub) -> Int {
+  self.probe_checks.load()
+}
+
+/// Inspect `(rows_told_domains, total_kept, total_bytes, bucket_count)` for tests.
+pub fn MeshEventsHub::debug_stats(self : MeshEventsHub) -> (Int, Int, Int, Int) {
+  self.mu.with_lock(fn(st) {
+    let (kept, bytes, buckets) = st.log_store.stats()
+    (st.rows_told.length(), kept, bytes, buckets)
+  })
+}
+
+/// Inspect `(rows_told, buckets, domain_locks, domain_gen, domain_last_unsub_ms)` for leak assertions.
+pub fn MeshEventsHub::debug_internal_counts(self : MeshEventsHub) -> (Int, Int, Int, Int, Int) {
+  self.mu.with_lock(fn(st) {
+    let (_, _, buckets) = st.log_store.stats()
+    (
+      st.rows_told.length(),
+      buckets,
+      st.domain_locks.length(),
+      st.domain_gen.length(),
+      st.domain_last_unsub_ms.length(),
+    )
+  })
+}
+
+/// Inspect `domain_last_unsub_ms[bucket_key]` for deterministic linger tests.
+pub fn MeshEventsHub::debug_domain_unsub_ms(self : MeshEventsHub, bucket_key : String) -> Option[Int64] {
+  self.mu.with_lock(fn(st) { st.domain_last_unsub_ms.get(bucket_key) })
+}
+
+/// Lazily evict any domains whose last active subscriber left at least `linger_ms` ago.
+pub fn MeshEventsHub::sweep_expired_domains(self : MeshEventsHub) -> Unit {
+  let cfg = self.cfg
+  self.mu.with_lock(fn(st) {
+    let now = monotonic_now_locked(cfg, st)
+    evict_expired_domains_locked(st, now, cfg.linger_ms, None)
+  })
+}
+
+/// Clear all SSE state (domains, event logs, locks, epochs) on hub teardown.
+pub fn MeshEventsHub::clear_all_state(self : MeshEventsHub) -> Unit {
+  self.mu.with_lock(fn(st) {
+    for sub in st.clients {
+      sub.closed.store(1)
+      sub.queue.close()
+    }
+    st.clients = []
+    st.rows_told.clear()
+    st.domain_locks.clear()
+    st.domain_last_unsub_ms.clear()
+    st.domain_gen.clear()
+    st.retry_domains.clear()
+    st.pending_dirty_domains.clear()
+    st.dirty_all = false
+    st.dirty_hosts.clear()
+    st.log_store.clear_all()
+  })
+  self.wake()
+}
+
+fn probe_read_data_version(db : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+  let mut ver : Int64 = 0L
+  match db.each_row_args(
+    "PRAGMA data_version",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      ver = cur.raw_i64(0)
+    },
+  ) {
+    Ok(_) => Ok(ver)
+    Err(e) => Err(e)
+  }
+}
+
+fn probe_open_readonly_db(db_path : String) -> Option[sql_db::Db] {
+  match sql_db::Db::attach(db_path, wait_ms=250) {
+    Ok(d) =>
+    if !d.set_no_ckpt_on_close(true) {
+      d.close()
+      None
+    } else {
+      match d.set_read_pragmas(query_only=true) {
+        Ok(_) => {
+          // Touch sqlite_master once so SQLite attaches WAL `-shm` on this readonly handle;
+          // keeps `db_file_stamp` valid across idle ticks while `no_ckpt_on_close` avoids close checkpoints.
+          let _ = d.each_row_args(
+            "SELECT 1 FROM sqlite_master LIMIT 1",
+            [],
+            fn(_cur : sql_db::RowCursor) { () },
+          )
+          Some(d)
+        }
+        Err(_) => {
+          d.close()
+          None
+        }
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn has_active_sub_in_domain_locked(st : MeshEventsState, bucket_key : String) -> Bool {
+  for sub in st.clients {
+    if sub.bucket_key == bucket_key && sub.closed.load() == 0 && sub.overflowed.load() == 0 {
+      return true
+    }
+  }
+  false
+}
+
+/// Evict any domain `k` that has had 0 active subscribers for at least `linger_ms` (1h),
+/// clearing `rows_told`, bucket, `domain_last_unsub_ms`, `domain_last_open_sub_id`, `domain_locks`,
+/// `domain_gen`, and `retry_domains`.
+fn evict_expired_domains_locked(
+  st : MeshEventsState,
+  now : Int64,
+  linger_ms : Int64,
+  keep_lock_for : Option[String],
+) -> Unit {
+  let expired : Array[String] = []
+  for k in st.domain_last_unsub_ms.keys() {
+    if has_active_sub_in_domain_locked(st, k) {
+      continue
+    }
+    match st.domain_last_unsub_ms.get(k) {
+      Some(unsub_at) if now - unsub_at >= linger_ms => expired.push(k)
+      _ => ()
+    }
+  }
+  for k in expired {
+    let _ = st.domain_last_unsub_ms.remove(k)
+    let _ = st.rows_told.remove(k)
+    if keep_lock_for != Some(k) {
+      let _ = st.domain_locks.remove(k)
+    }
+    let _ = st.domain_gen.remove(k)
+    let _ = st.retry_domains.remove(k)
+    let _ = st.pending_dirty_domains.remove(k)
+    st.log_store.remove_bucket(k)
+  }
+}
+
+/// Acquire (or create) the per-domain serialization mutex for `bucket_key`.
+/// Strict lock order: `domain_lock(k)` -> `self.mu` (never reversed).
+fn MeshEventsHub::domain_lock_for(self : MeshEventsHub, bucket_key : String) -> Mutex[Unit] {
+  self.mu.with_lock(fn(st) {
+    match st.domain_locks.get(bucket_key) {
+      Some(m) => m
+      None => {
+        let m : Mutex[Unit] = Mutex::new(())
+        st.domain_locks.set(bucket_key, m)
+        m
+      }
+    }
+  })
+}
+
+/// Mark a domain's `last_unsub_ms` ONLY when an actual subscriber removal leaves the domain
+/// with 0 active subscribers and `domain_last_unsub_ms` is not yet recorded.
+fn mark_domain_unsub_if_empty_locked(st : MeshEventsState, bucket_key : String, now : Int64) -> Unit {
+  if has_active_sub_in_domain_locked(st, bucket_key) {
+    return
+  }
+  let _ = st.retry_domains.remove(bucket_key)
+  let _ = st.pending_dirty_domains.remove(bucket_key)
+  if st.domain_last_unsub_ms.get(bucket_key) is None {
+    st.domain_last_unsub_ms.set(bucket_key, now)
+  }
+}
+
+/// Deliver `text` to matching subscribers in `st.clients` without blocking.
+/// Enforces BOTH frame count cap (`sub.queue`) AND byte cap (`max_sub_queue_bytes`).
+/// Any overflowed subscriber is removed and returned in `to_reset` so `tr.reset_stream` runs outside `self.mu`.
+fn deliver_frame_locked(
+  cfg : MeshEventsConfig,
+  st : MeshEventsState,
+  target_bucket : Option[String],
+  text : String,
+  now : Int64,
+  to_reset : Array[(station_mesh::StationMeshTransport, Int64)],
+) -> Unit {
+  let max_q_bytes = effective_max_sub_queue_bytes(cfg)
+  let frame_len = text.length()
+  let kept : Array[MeshEventSubscriber] = []
+  let removed_buckets : Array[String] = []
+  for sub in st.clients {
+    if sub.closed.load() != 0 || sub.overflowed.load() != 0 {
+      removed_buckets.push(sub.bucket_key)
+      continue
+    }
+    let matches = match target_bucket {
+      Some(k) => sub.bucket_key == k
+      None => true
+    }
+    if !matches {
+      kept.push(sub)
+      continue
+    }
+    let cur_bytes = sub.queued_bytes.load()
+    if cur_bytes + frame_len > max_q_bytes {
+      sub.overflowed.store(1)
+      sub.closed.store(1)
+      sub.queue.close()
+      to_reset.push((sub.tr, sub.stream_id))
+      removed_buckets.push(sub.bucket_key)
+      continue
+    }
+    match sub.queue.try_send(text) {
+      Ok(true) => {
+        let _ = sub.queued_bytes.fetch_add(frame_len)
+        kept.push(sub)
+      }
+      _ => {
+        sub.overflowed.store(1)
+        sub.closed.store(1)
+        sub.queue.close()
+        to_reset.push((sub.tr, sub.stream_id))
+        removed_buckets.push(sub.bucket_key)
+      }
+    }
+  }
+  st.clients = kept
+  for bk in removed_buckets {
+    mark_domain_unsub_if_empty_locked(st, bk, now)
+  }
+}
+
+/// Reset all active subscribers in `bucket_key` (used on online oversize frame, missing baseline, or retry exhaustion).
+fn reset_domain_subscribers_locked(
+  st : MeshEventsState,
+  bucket_key : String,
+  now : Int64,
+  to_reset : Array[(station_mesh::StationMeshTransport, Int64)],
+) -> Unit {
+  let kept : Array[MeshEventSubscriber] = []
+  let mut any_removed = false
+  for sub in st.clients {
+    if sub.bucket_key == bucket_key {
+      sub.overflowed.store(1)
+      sub.closed.store(1)
+      sub.queue.close()
+      to_reset.push((sub.tr, sub.stream_id))
+      any_removed = true
+    } else {
+      kept.push(sub)
+    }
+  }
+  if any_removed {
+    st.clients = kept
+    mark_domain_unsub_if_empty_locked(st, bucket_key, now)
+  }
+}
+
+fn reset_overflowed_streams(to_reset : Array[(station_mesh::StationMeshTransport, Int64)]) -> Unit {
+  for pair in to_reset {
+    let _ = pair.0.reset_stream(pair.1)
+  }
+}
+
+struct TellRowsOutcome {
+  emitted_frames : Array[String]
+  had_oversize : Bool
+  budget_exceeded : Bool
+}
+
+/// Diff pre-encoded `rows` against `rows_told[bucket_key]`, logging and broadcasting `chat` / `chat-removed`.
+/// - `chat-removed` IDs are derived strictly from `before \ now` (never querying DB post-delete).
+/// - Online oversize frame (`> effective_max_frame_bytes`): clears the bucket AND resets all existing
+///   live subscribers in `bucket_key` (forcing desktop reconnect to full `/chats`; never emits an online
+///   `missed` frame that desktop would ignore).
+/// - `collect_budget`: `Some((max_frames, max_bytes))` ONLY when a resuming subscriber is opening;
+///   bails out immediately and frees collected frames on budget overflow. `None` allocates zero temp frames.
+fn tell_rows_locked(
+  cfg : MeshEventsConfig,
+  w : World,
+  st : MeshEventsState,
+  bucket_key : String,
+  rows : Array[EncodedChatRow],
+  now : Int64,
+  from_open : Bool,
+  expected_epoch : Option[Int64],
+  collect_budget : Option[(Int, Int)],
+  to_reset : Array[(station_mesh::StationMeshTransport, Int64)],
+) -> TellRowsOutcome {
+  // Reject stale commits if domain epoch changed or was evicted.
+  match expected_epoch {
+    Some(exp_ep) =>
+    if st.domain_gen.get(bucket_key) != Some(exp_ep) {
+      return TellRowsOutcome::{
+        emitted_frames: [],
+        had_oversize: false,
+        budget_exceeded: false,
+      }
+    }
+    None => ()
+  }
+  let now_map : Map[String, String] = Map::new()
+  let ordered_ids : Array[String] = []
+  for row in rows {
+    if now_map.get(row.id) is None {
+      ordered_ids.push(row.id)
+    }
+    now_map.set(row.id, row.encoded)
+  }
+  let before_opt = st.rows_told.get(bucket_key)
+  let before = match before_opt {
+    Some(b) => {
+      st.rows_told.set(bucket_key, now_map)
+      b
+    }
+    None => {
+      st.rows_told.set(bucket_key, now_map)
+      if st.domain_gen.get(bucket_key) is None {
+        let ep = st.next_domain_epoch
+        st.next_domain_epoch = ep + 1L
+        st.domain_gen.set(bucket_key, ep)
+      }
+      if !from_open && has_active_sub_in_domain_locked(st, bucket_key) {
+        st.log_store.clear_bucket(bucket_key)
+        reset_domain_subscribers_locked(st, bucket_key, now, to_reset)
+      }
+      return TellRowsOutcome::{
+        emitted_frames: [],
+        had_oversize: false,
+        budget_exceeded: false,
+      }
+    }
+  }
+
+  let max_frame = effective_max_frame_bytes(cfg)
+  let mut emitted_frames : Array[String] = []
+  let mut collected_bytes = 0
+  let mut budget_exceeded = false
+  let mut had_oversize = false
+
+  let record_for_opener = fn(frame_text : String) -> Unit {
+    match collect_budget {
+      Some((max_f, max_b)) if !budget_exceeded => {
+        let next_b = collected_bytes + frame_text.length()
+        if emitted_frames.length() + 1 > max_f || next_b > max_b {
+          budget_exceeded = true
+          emitted_frames = []
+        } else {
+          emitted_frames.push(frame_text)
+          collected_bytes = next_b
+        }
+      }
+      _ => ()
+    }
+  }
+
+  let emit_one = fn(name : String, data : String, of_key : String) -> Unit {
+    if had_oversize {
+      return
+    }
+    let next_hdr = st.log_store.peek_next_header(bucket_key)
+    let est_run = match next_hdr {
+      Some((r, _)) => r
+      None => "00000000"
+    }
+    let est_seq = match next_hdr {
+      Some((_, s)) => s
+      None => 1L
+    }
+    if sse_frame_byte_len(est_run, est_seq, name, data) > max_frame {
+      had_oversize = true
+      emitted_frames = []
+      st.log_store.clear_bucket(bucket_key)
+      reset_domain_subscribers_locked(st, bucket_key, now, to_reset)
+      return
+    }
+    if next_hdr is None {
+      match mesh_events_try_make_run_id(cfg, w, st) {
+        Some(run_id) => {
+          let logged = st.log_store.append(
+            bucket_key,
+            fn() -> String { run_id },
+            name,
+            data,
+            now,
+            Some(of_key),
+          )
+          record_for_opener(logged.text)
+          deliver_frame_locked(cfg, st, Some(bucket_key), logged.text, now, to_reset)
+        }
+        None => {
+          // Entropy failure: emit live frame without `id:` and do NOT record resumable cursor.
+          let unindexed = "event: " + name + "\ndata: " + data + "\n\n"
+          record_for_opener(unindexed)
+          deliver_frame_locked(cfg, st, Some(bucket_key), unindexed, now, to_reset)
+        }
+      }
+      return
+    }
+    let logged = st.log_store.append(
+      bucket_key,
+      fn() -> String { est_run },
+      name,
+      data,
+      now,
+      Some(of_key),
+    )
+    record_for_opener(logged.text)
+    deliver_frame_locked(cfg, st, Some(bucket_key), logged.text, now, to_reset)
+  }
+
+  for id in ordered_ids {
+    let encoded = now_map.get(id).unwrap_or("")
+    if before.get(id) != Some(encoded) {
+      emit_one("chat", encoded, "chat\u{0000}" + id)
+    }
+  }
+  for gone in before.keys() {
+    if now_map.get(gone) is None {
+      let payload = base_codec::json_stringify(
+        base_codec::json_obj([("id", base_codec::json_str(gone))]),
+      )
+      emit_one("chat-removed", payload, "chat\u{0000}" + gone)
+    }
+  }
+  TellRowsOutcome::{ emitted_frames, had_oversize, budget_exceeded }
+}
+
+/// Prepared SSE stream subscription ready to send 200 headers and spawn its writer pump.
+/// `initial_frames` is a one-shot slot drained and cleared to `None` before the live pump loop starts.
+struct OpenedMeshEventStream {
+  headers : ImmArray[(String, String)]
+  sub : MeshEventSubscriber
+  initial_frames : Mutex[Option[ImmArray[String]]]
+}
+
+/// Open a `GET /events` SSE subscription synchronously with zero drop window:
+/// - Serialized per domain `k` via `domain_lock(k)` so older polls can never overwrite newer snapshots.
+/// - Fails closed with `Err(...)` (mapped to HTTP 503) if baseline `/chats` read or validation fails,
+///   cleaning up any unused temporary `domain_locks` entry.
+/// - NEVER overwrites coordinator's global DB probe baseline (eliminating first-connect probe races).
+/// - On resume, enforces immediate `(max_initial_frames, max_initial_bytes)` budget bailout BEFORE
+///   sending headers; downgrades cleanly to non-resumed `missed` + bare `id:` if exceeded or oversize.
+fn MeshEventsHub::open_stream(
+  self : MeshEventsHub,
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+) -> Result[OpenedMeshEventStream, String] {
+  let viewer = req.admitted.viewer
+  let is_en = mesh_req_is_en(req)
+  let lang = if is_en { "en" } else { "zh" }
+  let bucket_key = mesh_events_viewer_key(viewer, lang, host)
+  let pairs = mesh_parse_query_pairs(req.search)
+  let since = mesh_query_first(pairs, "since")
+
+  let dom_lock = self.domain_lock_for(bucket_key)
+  let mut result : Result[OpenedMeshEventStream, String] = Err("events open aborted")
+
+  dom_lock.with_lock(fn(_) {
+    let notify_gen_before = self.mu.with_lock(fn(st) { st.notify_gen })
+    let _ = self.snapshot_reads.fetch_add(1)
+    let rows = match read_mesh_chats_snapshot(w, ctx, viewer, host, is_en, false) {
+      Ok(r) =>
+      match validate_mesh_chat_rows(r) {
+        Ok(_) => r
+        Err(msg) => {
+          self.mu.with_lock(fn(st) {
+            if !has_active_sub_in_domain_locked(st, bucket_key) &&
+            st.rows_told.get(bucket_key) is None &&
+            st.domain_last_unsub_ms.get(bucket_key) is None {
+              let _ = st.domain_locks.remove(bucket_key)
+            }
+          })
+          result = Err(msg)
+          return
+        }
+      }
+      Err(msg) => {
+        self.mu.with_lock(fn(st) {
+          if !has_active_sub_in_domain_locked(st, bucket_key) &&
+          st.rows_told.get(bucket_key) is None &&
+          st.domain_last_unsub_ms.get(bucket_key) is None {
+            let _ = st.domain_locks.remove(bucket_key)
+          }
+        })
+        result = Err(msg)
+        return
+      }
+    }
+    let encoded_rows = encode_mesh_chat_rows(rows)
+
+    let to_reset : Array[(station_mesh::StationMeshTransport, Int64)] = []
+    let cfg = self.cfg
+    let max_init_frames = if cfg.max_initial_frames > 0 { cfg.max_initial_frames } else { MESH_EVENTS_MAX_INITIAL_FRAMES }
+    let max_init_bytes = if cfg.max_initial_bytes > 0 { cfg.max_initial_bytes } else { MESH_EVENTS_MAX_INITIAL_BYTES }
+    let mut host_changed_during_open = false
+
+    let (headers, sub, initial_frames) = self.mu.with_lock(fn(st) {
+      let now = monotonic_now_locked(cfg, st)
+      evict_expired_domains_locked(st, now, cfg.linger_ms, Some(bucket_key))
+      let was_empty = st.clients.length() == 0
+      let _ = st.domain_last_unsub_ms.remove(bucket_key)
+      let _ = st.retry_domains.remove(bucket_key)
+      if was_empty {
+        st.last_ping_ms = now
+      }
+      if st.domain_gen.get(bucket_key) is None {
+        let ep = st.next_domain_epoch
+        st.next_domain_epoch = ep + 1L
+        st.domain_gen.set(bucket_key, ep)
+      }
+
+      let mut resumes = match since {
+        Some(s) =>
+        match st.rows_told.get(bucket_key) {
+          Some(_) => st.log_store.has(bucket_key, s, now)
+          None => false
+        }
+        None => false
+      }
+
+      let initial_frames_arr : Array[String] = ["retry: 3000\n\n"]
+
+      if resumes {
+        // Bounded historical replay with immediate bailout BEFORE diffing offline changes.
+        let replay_opt : Option[(Array[String], Int)] = match since {
+          Some(s) => st.log_store.after_bounded(bucket_key, s, now, max_init_frames, max_init_bytes)
+          None => Some(([], 0))
+        }
+        match replay_opt {
+          Some((replay, replay_bytes)) => {
+            let rem_frames = max_init_frames - replay.length()
+            let rem_bytes = max_init_bytes - replay_bytes
+            let outcome = tell_rows_locked(
+              cfg,
+              w,
+              st,
+              bucket_key,
+              encoded_rows,
+              now,
+              true,
+              None,
+              Some((rem_frames, rem_bytes)),
+              to_reset,
+            )
+            if outcome.had_oversize || outcome.budget_exceeded {
+              resumes = false
+              initial_frames_arr.push("event: missed\ndata: {}\n\n")
+              let cursor_opt : Option[String] = match st.log_store.peek_next_header(bucket_key) {
+                Some(_) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { "" }))
+                None =>
+                match mesh_events_try_make_run_id(cfg, w, st) {
+                  Some(run_id) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { run_id }))
+                  None => None
+                }
+              }
+              match cursor_opt {
+                Some(c) => initial_frames_arr.push("id: " + c + "\n\n")
+                None => ()
+              }
+            } else {
+              for f in replay {
+                initial_frames_arr.push(f)
+              }
+              for f in outcome.emitted_frames {
+                initial_frames_arr.push(f)
+              }
+            }
+          }
+          None => {
+            // Historical replay alone exceeded budget -> downgrade immediately without collecting diff frames.
+            resumes = false
+            let _ = tell_rows_locked(
+              cfg,
+              w,
+              st,
+              bucket_key,
+              encoded_rows,
+              now,
+              true,
+              None,
+              None,
+              to_reset,
+            )
+            initial_frames_arr.push("event: missed\ndata: {}\n\n")
+            let cursor_opt : Option[String] = match st.log_store.peek_next_header(bucket_key) {
+              Some(_) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { "" }))
+              None =>
+              match mesh_events_try_make_run_id(cfg, w, st) {
+                Some(run_id) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { run_id }))
+                None => None
+              }
+            }
+            match cursor_opt {
+              Some(c) => initial_frames_arr.push("id: " + c + "\n\n")
+              None => ()
+            }
+          }
+        }
+      } else {
+        if since is Some(_) {
+          initial_frames_arr.push("event: missed\ndata: {}\n\n")
+        }
+        let _ = tell_rows_locked(
+          cfg,
+          w,
+          st,
+          bucket_key,
+          encoded_rows,
+          now,
+          true,
+          None,
+          None,
+          to_reset,
+        )
+        if st.rows_told.get(bucket_key) is Some(_) {
+          let cursor_opt : Option[String] = match st.log_store.peek_next_header(bucket_key) {
+            Some(_) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { "" }))
+            None =>
+            match mesh_events_try_make_run_id(cfg, w, st) {
+              Some(run_id) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { run_id }))
+              None => None
+            }
+          }
+          match cursor_opt {
+            Some(c) => initial_frames_arr.push("id: " + c + "\n\n")
+            None => ()
+          }
+        }
+      }
+
+      let sub_id = st.next_sub_id
+      st.next_sub_id = st.next_sub_id + 1L
+      let _ = st.domain_last_unsub_ms.remove(bucket_key)
+      let _ = st.pending_dirty_domains.remove(bucket_key)
+      let pause_gate = st.pause_next_sub_gate
+      st.pause_next_sub_gate = None
+      let qcap = if cfg.sub_queue_cap > 0 { cfg.sub_queue_cap } else { 1 }
+      let sub = MeshEventSubscriber::{
+        id: sub_id,
+        stream_id: req.stream_id,
+        tr,
+        bucket_key,
+        viewer,
+        lang,
+        is_en,
+        host,
+        queue: Channel::new(qcap),
+        queued_bytes: AtomicInt::new(0),
+        overflowed: AtomicInt::new(0),
+        closed: AtomicInt::new(0),
+        pause_gate,
+      }
+      st.clients.push(sub)
+      if st.notify_gen != notify_gen_before {
+        host_changed_during_open = true
+      }
+      (mesh_events_response_headers(resumes), sub, Mutex::new(Some(initial_frames_arr.to_imm())))
+    })
+
+    reset_overflowed_streams(to_reset)
+    if host_changed_during_open {
+      self.notify_changed_for_host(Some(host))
+    } else {
+      self.wake()
+    }
+    result = Ok(OpenedMeshEventStream::{ headers, sub, initial_frames })
+  })
+  result
+}
+
+/// Remove a subscriber cleanly; if this call actually removed a subscriber and left the domain with
+/// 0 active subscribers, record `domain_last_unsub_ms` for lazy 1h expiry. Late duplicate calls are no-ops.
+fn MeshEventsHub::unregister_subscriber(self : MeshEventsHub, w : World, sub_id : Int64) -> Unit {
+  let _ = w
+  let cfg = self.cfg
+  let mut became_empty = false
+  self.mu.with_lock(fn(st) {
+    let now = monotonic_now_locked(cfg, st)
+    evict_expired_domains_locked(st, now, cfg.linger_ms, None)
+    let kept : Array[MeshEventSubscriber] = []
+    let mut removed_bucket : Option[String] = None
+    for sub in st.clients {
+      if sub.id == sub_id {
+        sub.closed.store(1)
+        sub.queue.close()
+        removed_bucket = Some(sub.bucket_key)
+      } else {
+        kept.push(sub)
+      }
+    }
+    match removed_bucket {
+      Some(bk) => {
+        st.clients = kept
+        mark_domain_unsub_if_empty_locked(st, bk, now)
+        if st.clients.length() == 0 {
+          became_empty = true
+        }
+      }
+      None => ()
+    }
+  })
+  if became_empty {
+    self.wake()
+  }
+}
+
+/// Close and unregister all subscribers belonging to a stopping transport (called when loop exits).
+fn MeshEventsHub::close_all_subscribers(self : MeshEventsHub, w : World) -> Unit {
+  let _ = w
+  let cfg = self.cfg
+  self.mu.with_lock(fn(st) {
+    let now = monotonic_now_locked(cfg, st)
+    evict_expired_domains_locked(st, now, cfg.linger_ms, None)
+    let touched : Array[String] = []
+    for sub in st.clients {
+      sub.closed.store(1)
+      sub.queue.close()
+      touched.push(sub.bucket_key)
+    }
+    st.clients = []
+    for bk in touched {
+      mark_domain_unsub_if_empty_locked(st, bk, now)
+    }
+  })
+  self.wake()
+}
+
+/// Run one synchronous coordinator pass.
+/// Returns `true` if every attempted domain refresh succeeded and no dirty domain was deferred by backoff,
+/// and `false` if any domain refresh failed or was skipped due to unexpired retry backoff.
+pub fn MeshEventsHub::tick_once(self : MeshEventsHub, w : World, ctx : StationMeshHttpContext) -> Bool {
+  let to_reset : Array[(station_mesh::StationMeshTransport, Int64)] = []
+  let domains : Array[MeshEventsDomain] = []
+  let mut explicit_dirty_all = false
+  let dirty_host_set : Map[String, Bool] = Map::new()
+  let due_retry_set : Map[String, Bool] = Map::new()
+  let mut had_deferred_retry = false
+  let mut read_gate : Option[(Channel[Unit], Channel[Unit])] = None
+  let cfg = self.cfg
+
+  self.mu.with_lock(fn(st) {
+    let now = monotonic_now_locked(cfg, st)
+    evict_expired_domains_locked(st, now, cfg.linger_ms, None)
+    if st.clients.length() == 0 {
+      st.dirty_all = false
+      st.dirty_hosts.clear()
+      st.retry_domains.clear()
+      st.pending_dirty_domains.clear()
+      return
+    }
+    if cfg.ping_ms > 0L && now - st.last_ping_ms >= cfg.ping_ms {
+      st.last_ping_ms = now
+      deliver_frame_locked(cfg, st, None, ": ping\n\n", now, to_reset)
+    }
+    if st.clients.length() == 0 {
+      st.dirty_all = false
+      st.dirty_hosts.clear()
+      st.retry_domains.clear()
+      st.pending_dirty_domains.clear()
+      return
+    }
+    // Check per-domain backoff retries (active even when `poll_ms == 0`).
+    for bk in st.retry_domains.keys() {
+      match st.retry_domains.get(bk) {
+        Some(entry) if now >= entry.next_retry_ms => due_retry_set.set(bk, true)
+        _ => ()
+      }
+    }
+    let has_dirty_hosts = st.dirty_hosts.length() > 0
+    let has_due_retries = due_retry_set.length() > 0
+    let has_pending_dirty = st.pending_dirty_domains.length() > 0
+    if st.dirty_all || has_dirty_hosts || has_due_retries || has_pending_dirty {
+      explicit_dirty_all = st.dirty_all
+      for h in st.dirty_hosts.keys() {
+        dirty_host_set.set(h, true)
+      }
+      st.dirty_all = false
+      st.dirty_hosts.clear()
+      let seen : Map[String, Bool] = Map::new()
+      for sub in st.clients {
+        if sub.closed.load() != 0 || sub.overflowed.load() != 0 {
+          continue
+        }
+        if seen.get(sub.bucket_key) is None {
+          seen.set(sub.bucket_key, true)
+          let wants_refresh = explicit_dirty_all ||
+          dirty_host_set.get(sub.host) is Some(_) ||
+          due_retry_set.get(sub.bucket_key) is Some(_) ||
+          st.pending_dirty_domains.get(sub.bucket_key) is Some(_)
+          if !wants_refresh {
+            continue
+          }
+          // P1-4: Never let dirty notifications bypass an unexpired per-domain backoff deadline.
+          let in_unexpired_backoff = match st.retry_domains.get(sub.bucket_key) {
+            Some(entry) if now < entry.next_retry_ms => true
+            _ => false
+          }
+          if in_unexpired_backoff {
+            st.pending_dirty_domains.set(sub.bucket_key, true)
+            had_deferred_retry = true
+            continue
+          }
+          let _ = st.pending_dirty_domains.remove(sub.bucket_key)
+          match st.domain_gen.get(sub.bucket_key) {
+            Some(ep) =>
+            domains.push(MeshEventsDomain::{
+              bucket_key: sub.bucket_key,
+              viewer: sub.viewer,
+              is_en: sub.is_en,
+              host: sub.host,
+              epoch: ep,
+            })
+            None => ()
+          }
+        }
+      }
+      if domains.length() > 0 {
+        st.poll_count = st.poll_count + 1L
+        read_gate = st.after_poll_read_gate
+        st.after_poll_read_gate = None
+      }
+    }
+  })
+  reset_overflowed_streams(to_reset)
+
+  if domains.length() == 0 {
+    return !had_deferred_retry
+  }
+
+  let mut all_succeeded = true
+  let mut gate_slot = read_gate
+
+  for dom in domains {
+    let dom_lock = self.domain_lock_for(dom.bucket_key)
+    let mut dom_ok = false
+    let to_reset2 : Array[(station_mesh::StationMeshTransport, Int64)] = []
+    dom_lock.with_lock(fn(_) {
+      let _ = self.snapshot_reads.fetch_add(1)
+      let injected_fail = self.fail_next_snapshots.load() > 0 && self.fail_next_snapshots.fetch_add(-1) > 0
+      let encoded_opt : Option[Array[EncodedChatRow]] = if injected_fail {
+        None
+      } else {
+        match read_mesh_chats_snapshot(w, ctx, dom.viewer, dom.host, dom.is_en, false) {
+          Ok(rows) =>
+          match validate_mesh_chat_rows(rows) {
+            Ok(_) => Some(encode_mesh_chat_rows(rows))
+            Err(_) => None
+          }
+          Err(_) => None
+        }
+      }
+      // Dual-barrier concurrency test hook: pause AFTER reading snapshot and BEFORE committing.
+      match gate_slot {
+        Some((entered, release)) => {
+          gate_slot = None
+          let _ = entered.try_send(())
+          let _ = release.recv_timeout(5000L)
+        }
+        None => ()
+      }
+      match encoded_opt {
+        Some(encoded_rows) => {
+          self.mu.with_lock(fn(st) {
+            let now = monotonic_now_locked(cfg, st)
+            let _ = st.retry_domains.remove(dom.bucket_key)
+            let _ = st.pending_dirty_domains.remove(dom.bucket_key)
+            let _ = tell_rows_locked(
+              cfg,
+              w,
+              st,
+              dom.bucket_key,
+              encoded_rows,
+              now,
+              false,
+              Some(dom.epoch),
+              None,
+              to_reset2,
+            )
+          })
+          dom_ok = true
+        }
+        None => {
+          self.mu.with_lock(fn(st) {
+            if !has_active_sub_in_domain_locked(st, dom.bucket_key) {
+              let _ = st.retry_domains.remove(dom.bucket_key)
+              let _ = st.pending_dirty_domains.remove(dom.bucket_key)
+              return
+            }
+            let now = monotonic_now_locked(cfg, st)
+            let prev_fails = match st.retry_domains.get(dom.bucket_key) {
+              Some(e) => e.fail_count
+              None => 0
+            }
+            let next_fails = prev_fails + 1
+            if next_fails > MESH_EVENTS_MAX_REFRESH_RETRIES {
+              let _ = st.retry_domains.remove(dom.bucket_key)
+              let _ = st.pending_dirty_domains.remove(dom.bucket_key)
+              st.log_store.clear_bucket(dom.bucket_key)
+              reset_domain_subscribers_locked(st, dom.bucket_key, now, to_reset2)
+            } else {
+              let delay = refresh_retry_backoff_ms(next_fails)
+              st.retry_domains.set(
+                dom.bucket_key,
+                DomainRetryEntry::{ fail_count: next_fails, next_retry_ms: now + delay },
+              )
+            }
+          })
+        }
+      }
+    })
+    reset_overflowed_streams(to_reset2)
+    if !dom_ok {
+      all_succeeded = false
+    }
+  }
+  all_succeeded && !had_deferred_retry
+}
+
+/// Scoped background coordinator task for one `run_station_mesh_http_loop` lifetime.
+/// Exclusively owns the external DB change probe (`fs::stat` `(dev, ino)` + `station_store::db_file_stamp`
+/// + thread-local readonly `PRAGMA data_version`), strictly throttled by `poll_ms` (disabled when `poll_ms == 0`).
+/// - Blocks on `wake_ch.recv()` with zero periodic wakeups while 0 subscribers are connected.
+/// - Tracks `probe_db_id` separately and discards `probe_db` on reconcile failure (never compares `dv` across connections).
+/// - Captures `stamp_before` BEFORE reading `PRAGMA data_version` and never overwrites `last_stamp` with post-`dv` stamps.
+/// - Never opens/closes raw `.db` or `-shm` fds, preserving all Unix POSIX `fcntl(F_SETLK)` record locks.
+fn run_mesh_events_coordinator(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  ctx : StationMeshHttpContext,
+  hub : MeshEventsHub,
+  stop_ch : Channel[Unit],
+) -> Unit {
+  let db_path = fs::join(ctx.data_dir, "station.db")
+  let mut probe_db : Option[sql_db::Db] = None
+  let mut probe_db_id : Option[(UInt64, UInt64)] = None
+  let mut last_stamp : Option[(Int64, Int64, Int64, Int64)] = None
+  let mut last_dv : Option[Int64] = None
+  let mut last_probe_at_ms : Int64 = -1L
+  let mut probe_fail_count : Int = 0
+  let mut probe_next_retry_ms : Int64 = 0L
+
+  while !tr.is_stopped() {
+    match stop_ch.try_recv() {
+      Ok(_) => break
+      Err(()) => ()
+    }
+    let _ = hub.coordinator_ticks.fetch_add(1)
+    let active_now = hub.active_subscriber_count() > 0
+    let poll_ms = hub.effective_poll_ms()
+    let mut pending_stamp : Option[(Int64, Int64, Int64, Int64)] = last_stamp
+    let mut pending_dv : Option[Int64] = last_dv
+    let mut probe_advanced = false
+
+    if !active_now {
+      let mut closed_now = false
+      match probe_db {
+        Some(d) => {
+          d.close()
+          probe_db = None
+          closed_now = true
+        }
+        None => ()
+      }
+      probe_db_id = None
+      last_stamp = None
+      last_dv = None
+      last_probe_at_ms = -1L
+      probe_fail_count = 0
+      probe_next_retry_ms = 0L
+      if closed_now {
+        let ch_opt = hub.mu.with_lock(fn(st) { st.probe_closed_ch })
+        match ch_opt {
+          Some(ch) => { let _ = ch.try_send(()) }
+          None => ()
+        }
+      }
+    } else if poll_ms > 0L {
+      let now = hub.mu.with_lock(fn(st) { monotonic_now_locked(hub.cfg, st) })
+      let probe_due = if last_probe_at_ms < 0L {
+        true
+      } else if probe_fail_count > 0 {
+        now >= probe_next_retry_ms
+      } else {
+        now - last_probe_at_ms >= poll_ms
+      }
+      if probe_due {
+        last_probe_at_ms = now
+        let _ = hub.probe_checks.fetch_add(1)
+        let cur_db_id : Option[(UInt64, UInt64)] = match fs::stat(w, db_path) {
+          Ok(m) => Some((m.dev.to_uint64(), m.ino.to_uint64()))
+          Err(_) => None
+        }
+        match cur_db_id {
+          None => {
+            match probe_db {
+              Some(d) => {
+                d.close()
+                probe_db = None
+              }
+              None => ()
+            }
+            probe_db_id = None
+            last_stamp = None
+            last_dv = None
+            probe_fail_count = 0
+            probe_next_retry_ms = 0L
+          }
+          Some(cur_id) => {
+            // P1-3: Compare against `probe_db_id` (the open handle's actual file identity).
+            let handle_replaced = match probe_db_id {
+              Some(open_id) => cur_id != open_id
+              None => false
+            }
+            if handle_replaced {
+              match probe_db {
+                Some(d) => {
+                  d.close()
+                  probe_db = None
+                }
+                None => ()
+              }
+              probe_db_id = None
+              last_stamp = None
+              last_dv = None
+            }
+            if probe_db is None {
+              match probe_open_readonly_db(db_path) {
+                Some(d) => {
+                  probe_db = Some(d)
+                  probe_db_id = Some(cur_id)
+                  last_stamp = None
+                  last_dv = None
+                }
+                None => {
+                  probe_fail_count = probe_fail_count + 1
+                  probe_next_retry_ms = now + refresh_retry_backoff_ms(probe_fail_count)
+                }
+              }
+            }
+            match probe_db {
+              Some(d) => {
+                // P1-2: Capture `stamp_before` BEFORE reading `PRAGMA data_version` so any write
+                // occurring after `dv` is read produces a newer stamp on the next probe.
+                let stamp_before = station_store::db_file_stamp(db_path)
+                let stamp_unchanged_valid = match (stamp_before, last_stamp) {
+                  (Some(cs), Some(ps)) => cs == ps
+                  _ => false
+                }
+                let need_dv_check = last_dv is None || !stamp_unchanged_valid
+                if need_dv_check {
+                  match probe_read_data_version(d) {
+                    Ok(dv) => {
+                      match last_dv {
+                        None => {
+                          hub.notify_changed()
+                          pending_stamp = stamp_before
+                          pending_dv = Some(dv)
+                          probe_advanced = true
+                        }
+                        Some(prev_dv) if dv != prev_dv => {
+                          hub.notify_changed()
+                          pending_stamp = stamp_before
+                          pending_dv = Some(dv)
+                          probe_advanced = true
+                        }
+                        Some(_) => {
+                          // P2-2: Only fire `after_probe_dv_gate` when baseline exists and `dv` is unchanged.
+                          let dv_gate = hub.mu.with_lock(fn(st) {
+                            let g = st.after_probe_dv_gate
+                            st.after_probe_dv_gate = None
+                            g
+                          })
+                          match dv_gate {
+                            Some((entered, release)) => {
+                              let _ = entered.try_send(())
+                              let _ = release.recv_timeout(5000L)
+                            }
+                            None => ()
+                          }
+                          let stamp_distinct = match (stamp_before, last_stamp) {
+                            (Some(cs), Some(ps)) => cs != ps
+                            (None, Some(_)) => true
+                            _ => false
+                          }
+                          if stamp_distinct {
+                            // Stamp changed while `PRAGMA data_version` stayed equal: reopen once in case
+                            // the file was replaced on a filesystem with reused inode numbers.
+                            d.close()
+                            probe_db = None
+                            probe_db_id = None
+                            match probe_open_readonly_db(db_path) {
+                              Some(d2) => {
+                                probe_db = Some(d2)
+                                probe_db_id = Some(cur_id)
+                                let stamp_reopen = station_store::db_file_stamp(db_path)
+                                match probe_read_data_version(d2) {
+                                  Ok(dv2) => {
+                                    hub.notify_changed()
+                                    pending_stamp = stamp_reopen
+                                    pending_dv = Some(dv2)
+                                    probe_advanced = true
+                                  }
+                                  Err(_) => {
+                                    d2.close()
+                                    probe_db = None
+                                    probe_db_id = None
+                                    last_dv = None
+                                    last_stamp = None
+                                    probe_fail_count = probe_fail_count + 1
+                                    probe_next_retry_ms = now + refresh_retry_backoff_ms(probe_fail_count)
+                                  }
+                                }
+                              }
+                              None => {
+                                last_dv = None
+                                last_stamp = None
+                                probe_fail_count = probe_fail_count + 1
+                                probe_next_retry_ms = now + refresh_retry_backoff_ms(probe_fail_count)
+                              }
+                            }
+                          }
+                          // P1-2: When `dv` and prior stamp did not change, NEVER overwrite `last_stamp`
+                          // with a post-`dv` stamp (keeps empty-WAL -> first-commit transition detectable).
+                        }
+                      }
+                    }
+                    Err(_) => {
+                      d.close()
+                      probe_db = None
+                      probe_db_id = None
+                      last_dv = None
+                      last_stamp = None
+                      probe_fail_count = probe_fail_count + 1
+                      probe_next_retry_ms = now + refresh_retry_backoff_ms(probe_fail_count)
+                    }
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+    }
+
+    let all_ok = hub.tick_once(w, ctx)
+    if probe_advanced {
+      if all_ok {
+        last_stamp = pending_stamp
+        last_dv = pending_dv
+        probe_fail_count = 0
+        probe_next_retry_ms = 0L
+        let done_ch = hub.mu.with_lock(fn(st) { st.probe_done_ch })
+        match done_ch {
+          Some(ch) => { let _ = ch.try_send(true) }
+          None => ()
+        }
+      } else {
+        // P1-3: Discard `probe_db` on reconcile failure so next retry binds cleanly to current file identity.
+        let mut closed_now = false
+        match probe_db {
+          Some(d) => {
+            d.close()
+            probe_db = None
+            closed_now = true
+          }
+          None => ()
+        }
+        probe_db_id = None
+        last_stamp = None
+        last_dv = None
+        let now_after = hub.mu.with_lock(fn(st) { monotonic_now_locked(hub.cfg, st) })
+        probe_fail_count = probe_fail_count + 1
+        probe_next_retry_ms = now_after + refresh_retry_backoff_ms(probe_fail_count)
+        let (closed_ch, done_ch) = hub.mu.with_lock(fn(st) { (st.probe_closed_ch, st.probe_done_ch) })
+        if closed_now {
+          match closed_ch {
+            Some(ch) => { let _ = ch.try_send(()) }
+            None => ()
+          }
+        }
+        match done_ch {
+          Some(ch) => { let _ = ch.try_send(false) }
+          None => ()
+        }
+      }
+    }
+    if tr.is_stopped() {
+      break
+    }
+
+    let wait_ms = hub.mu.with_lock(fn(st) -> Int64 {
+      if st.clients.length() == 0 {
+        return -1L
+      }
+      if st.dirty_all || st.dirty_hosts.length() > 0 {
+        return 1L
+      }
+      let now = monotonic_now_locked(hub.cfg, st)
+      let mut next_ms : Int64 = if hub.cfg.virtual_now_ms is Some(_) { 50L } else { 250L }
+      if poll_ms > 0L {
+        let rem_poll = if last_probe_at_ms < 0L {
+          1L
+        } else if probe_fail_count > 0 {
+          probe_next_retry_ms - now
+        } else {
+          last_probe_at_ms + poll_ms - now
+        }
+        let clamped_poll = if rem_poll < 5L { 5L } else { rem_poll }
+        if clamped_poll < next_ms {
+          next_ms = clamped_poll
+        }
+      }
+      if hub.cfg.ping_ms > 0L {
+        let rem_ping = st.last_ping_ms + hub.cfg.ping_ms - now
+        let clamped_ping = if rem_ping < 5L { 5L } else { rem_ping }
+        if clamped_ping < next_ms {
+          next_ms = clamped_ping
+        }
+      }
+      for bk in st.retry_domains.keys() {
+        match st.retry_domains.get(bk) {
+          Some(entry) => {
+            let rem_retry = entry.next_retry_ms - now
+            let clamped_retry = if rem_retry < 5L { 5L } else { rem_retry }
+            if clamped_retry < next_ms {
+              next_ms = clamped_retry
+            }
+          }
+          None => ()
+        }
+      }
+      next_ms
+    })
+    if wait_ms < 0L {
+      // P2-1: Always close any open `probe_db` BEFORE blocking on `wake_ch.recv()`, including when
+      // `tick_once` itself actively removed the last subscriber (e.g. oversize reset or overflow).
+      let mut closed_before_idle = false
+      match probe_db {
+        Some(d) => {
+          d.close()
+          probe_db = None
+          closed_before_idle = true
+        }
+        None => ()
+      }
+      probe_db_id = None
+      last_stamp = None
+      last_dv = None
+      last_probe_at_ms = -1L
+      probe_fail_count = 0
+      probe_next_retry_ms = 0L
+      let (closed_ch, idle_ch) = hub.mu.with_lock(fn(st) { (st.probe_closed_ch, st.idle_wait_ch) })
+      if closed_before_idle {
+        match closed_ch {
+          Some(ch) => { let _ = ch.try_send(()) }
+          None => ()
+        }
+      }
+      match idle_ch {
+        Some(ch) => { let _ = ch.try_send(()) }
+        None => ()
+      }
+      match hub.wake_ch.recv() {
+        Some(_) => ()
+        None => break
+      }
+    } else {
+      let _ = hub.wake_ch.recv_timeout(wait_ms)
+    }
+  }
+  match probe_db {
+    Some(d) => d.close()
+    None => ()
+  }
+}
+
+/// Push one SSE frame onto `tr` sliced in 128 KiB chunks with 4-chunk ACK sliding window,
+/// preserving exact SSE byte boundaries without hitting `transport.pion`'s 1 MiB single-chunk limit.
+fn sse_push_frame(
+  tr : station_mesh::StationMeshTransport,
+  sub : MeshEventSubscriber,
+  cancel_ch : Channel[Bool],
+  receipts : Array[Channel[Bool]],
+  frame : String,
+) -> (Bool, Bool) {
+  let bytes = frame.to_bytes()
+  let total = bytes.length()
+  if total == 0 {
+    return (true, false)
+  }
+  let mut offset = 0
+  while offset < total {
+    let mut end = offset + MESH_EVENTS_CHUNK_BYTES
+    if end > total {
+      end = total
+    }
+    let chunk = if offset == 0 && end == total { bytes } else { bytes.slice(offset, end) }
+    let mut retries = 0
+    let mut sent_chunk = false
+    while !sent_chunk {
+      if sub.overflowed.load() != 0 {
+        return (false, true)
+      }
+      if sub.closed.load() != 0 || mesh_stream_cancelled(tr, cancel_ch) {
+        return (false, false)
+      }
+      match tr.push_stream_chunk_ack(sub.stream_id, chunk) {
+        Some(rc) => {
+          receipts.push(rc)
+          while receipts.length() >= MESH_EVENTS_MAX_INFLIGHT {
+            let oldest = receipts.remove(0)
+            if oldest.recv() != Some(true) {
+              return (false, sub.overflowed.load() != 0)
+            }
+          }
+          sent_chunk = true
+        }
+        None => {
+          if receipts.length() > 0 {
+            let oldest = receipts.remove(0)
+            if oldest.recv() != Some(true) {
+              return (false, sub.overflowed.load() != 0)
+            }
+          } else {
+            retries = retries + 1
+            if retries > MESH_EVENTS_QUEUE_FULL_MAX_RETRIES {
+              return (false, true)
+            }
+            match cancel_ch.recv_timeout(10L) {
+              Err(()) => ()
+              Ok(_) => return (false, false)
+            }
+          }
+        }
+      }
+    }
+    offset = end
+  }
+  (true, false)
+}
+
+/// Drain and release the one-shot `initial_frames` slot before entering the long-lived SSE loop.
+fn flush_mesh_event_initial_frames(
+  tr : station_mesh::StationMeshTransport,
+  sub : MeshEventSubscriber,
+  init_slot : Mutex[Option[ImmArray[String]]],
+  cancel_ch : Channel[Bool],
+  receipts : Array[Channel[Bool]],
+) -> (Bool, Bool) {
+  let frames_opt = init_slot.replace_with(fn(v) { (None, v) })
+  match frames_opt {
+    Some(frames) => {
+      for frame in frames {
+        let (sent, reset) = sse_push_frame(tr, sub, cancel_ch, receipts, frame)
+        if !sent {
+          return (false, reset)
+        }
+      }
+    }
+    None => ()
+  }
+  (true, false)
+}
+
+/// Independent per-subscriber SSE writer pump.
+/// Drains and clears `init_slot` to `None` before entering the live loop so replay buffers are never retained.
+fn pump_mesh_event_stream(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  hub : MeshEventsHub,
+  sub : MeshEventSubscriber,
+  init_slot : Mutex[Option[ImmArray[String]]],
+  cancel_ch : Channel[Bool],
+) -> Unit {
+  let receipts : Array[Channel[Bool]] = []
+  let (init_ok, init_need_reset) = flush_mesh_event_initial_frames(tr, sub, init_slot, cancel_ch, receipts)
+  let mut ok = init_ok
+  let mut need_reset = init_need_reset
+
+  if ok {
+    match sub.pause_gate {
+      Some(gate) => {
+        // Wait for gate OR overflow/close/cancel so a slow client can be reset while gate is still held.
+        while true {
+          if sub.overflowed.load() != 0 {
+            ok = false
+            need_reset = true
+            break
+          }
+          if sub.closed.load() != 0 || mesh_stream_cancelled(tr, cancel_ch) {
+            ok = false
+            break
+          }
+          match gate.recv_timeout(20L) {
+            Ok(_) => break
+            Err(()) => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+
+  while ok {
+    if sub.overflowed.load() != 0 {
+      need_reset = true
+      break
+    }
+    if sub.closed.load() != 0 || mesh_stream_cancelled(tr, cancel_ch) {
+      break
+    }
+    match sub.queue.recv_timeout(25L) {
+      Ok(Some(frame)) => {
+        let _ = sub.queued_bytes.fetch_add(-frame.length())
+        let (sent, reset) = sse_push_frame(tr, sub, cancel_ch, receipts, frame)
+        if !sent {
+          ok = false
+          need_reset = reset
+          break
+        }
+      }
+      Ok(None) => {
+        if sub.overflowed.load() != 0 {
+          need_reset = true
+        }
+        break
+      }
+      Err(()) => ()
+    }
+  }
+
+  if need_reset || sub.overflowed.load() != 0 {
+    let _ = tr.reset_stream(sub.stream_id)
+  }
+  hub.unregister_subscriber(w, sub.id)
+}
+
+/// Public trigger for write handlers (`Batch 2a-1/2a-2`) to wake `GET /events` immediately after DB writes.
+pub fn notify_mesh_events_changed(hub : StationDataHub) -> Unit {
+  hub.notify_mesh_chats_changed(None)
+}

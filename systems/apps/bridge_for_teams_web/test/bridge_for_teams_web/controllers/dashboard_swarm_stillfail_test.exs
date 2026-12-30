@@ -39,6 +39,50 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
     end
 
     def remove_stillfail_station(_group_id, _device_id), do: {:ok, :removed}
+
+    def stillfail_attach_token_hash(tenant_id, group_id, token_hash, replace_device_id \\ nil) do
+      case SystemsRuntime.get_env(:bridge_for_teams_core, :stillfail_page_test_attach_result) do
+        fun when is_function(fun, 4) ->
+          fun.(tenant_id, group_id, token_hash, replace_device_id)
+
+        fun when is_function(fun, 3) ->
+          fun.(tenant_id, group_id, token_hash)
+
+        {:ok, _} = ok ->
+          ok
+
+        {:error, _} = err ->
+          err
+
+        nil ->
+          {:ok, %{"server" => "wss://salix.example.test", "device_id" => "dev_attached"}}
+      end
+    end
+
+    def stillfail_connect_line_with_device(_tenant_id, _group_id) do
+      case SystemsRuntime.get_env(:bridge_for_teams_core, :stillfail_page_test_line_result) do
+        {:ok, _} = ok ->
+          ok
+
+        {:error, _} = err ->
+          err
+
+        nil ->
+          {:ok, %{"line" => "comma wss://salix.example.test tok_1", "device_id" => "dev_line_1"}}
+      end
+    end
+
+    def cancel_pending_stillfail_station(_group_id, _device_id) do
+      case SystemsRuntime.get_env(
+             :bridge_for_teams_core,
+             :stillfail_page_test_cancel_pending_result
+           ) do
+        {:ok, _} = ok -> ok
+        {:error, _} = err -> err
+        nil -> {:ok, :removed}
+      end
+    end
+
     def list_group_im_connects(_group_id, _provider), do: {:ok, []}
     def slack_manifest(_name), do: {:ok, %{}}
     def get_group(_group_id), do: {:error, :not_found}
@@ -122,6 +166,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
       SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_stations)
       SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_tenant_owned)
       SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_link_result)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_attach_result)
     end)
 
     %{conn: conn, user: user, org: org, project: project}
@@ -719,6 +764,216 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
         |> json_response(200)
 
       assert resp["data"]["station"]["id"] == "dev_a"
+    end
+  end
+
+  describe "POST /stillfail/attach" do
+    @valid_hash String.duplicate("a", 64)
+
+    test "registers token_hash for swarm admins and records an audit event", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      parent = self()
+
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_attach_result,
+        fn tenant_id, group_id, token_hash, replace_device_id ->
+          send(parent, {:attach_called, tenant_id, group_id, token_hash, replace_device_id})
+          {:ok, %{"server" => "wss://salix.example.test", "device_id" => "dev_attached_1"}}
+        end
+      )
+
+      resp =
+        conn
+        |> post(swarm_path(org, project, "/stillfail/attach"), %{"token_hash" => @valid_hash})
+        |> json_response(200)
+
+      assert resp["ok"] == true
+
+      assert resp["data"] == %{
+               "server" => "wss://salix.example.test",
+               "device_id" => "dev_attached_1"
+             }
+
+      assert_received {:attach_called, tenant_id, group_id, @valid_hash, nil}
+      assert tenant_id == org.salix_tenant_id
+      assert group_id == project.salix_group_id
+
+      # Passing replace_device_id forwards it to Salix; non-string fails with 422.
+      assert %{"device_id" => "dev_attached_1"} =
+               conn
+               |> post(swarm_path(org, project, "/stillfail/attach"), %{
+                 "token_hash" => @valid_hash,
+                 "replace_device_id" => "dev_wait_1"
+               })
+               |> json_response(200)
+               |> data()
+
+      assert_received {:attach_called, ^tenant_id, ^group_id, @valid_hash, "dev_wait_1"}
+
+      assert %{"error" => %{"code" => "invalid_replace_device_id"}} =
+               conn
+               |> post(swarm_path(org, project, "/stillfail/attach"), %{
+                 "token_hash" => @valid_hash,
+                 "replace_device_id" => 123
+               })
+               |> json_response(422)
+
+      assert [audit1, audit2] =
+               Observability.list_audit_logs(org.id,
+                 action: "project.stillfail_station_attached",
+                 result: "ok"
+               )
+
+      assert audit1.resource_id == project.id
+      assert audit1.metadata["device_id"] == "dev_attached_1"
+      assert audit2.resource_id == project.id
+      assert audit2.metadata["device_id"] == "dev_attached_1"
+    end
+
+    test "rejects invalid token_hash with 422 invalid_token_hash", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      for bad <- [nil, "", "abc", String.duplicate("A", 64), String.duplicate("g", 64)] do
+        body = if is_nil(bad), do: %{}, else: %{"token_hash" => bad}
+
+        assert %{"error" => %{"code" => "invalid_token_hash"}} =
+                 conn
+                 |> post(swarm_path(org, project, "/stillfail/attach"), body)
+                 |> json_response(422)
+      end
+    end
+
+    test "rejects non-admin members with 403 forbidden", %{
+      org: org,
+      project: project
+    } do
+      %{conn: member_conn, user: member} =
+        register_and_log_in_user(%{conn: Phoenix.ConnTest.build_conn()})
+
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               member_conn
+               |> post(swarm_path(org, project, "/stillfail/attach"), %{
+                 "token_hash" => @valid_hash
+               })
+               |> json_response(403)
+    end
+
+    test "maps :too_many_stillfail_stations to 409 already_connected", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_attach_result,
+        {:error, :too_many_stillfail_stations}
+      )
+
+      assert %{"error" => %{"code" => "already_connected"}} =
+               conn
+               |> post(swarm_path(org, project, "/stillfail/attach"), %{
+                 "token_hash" => @valid_hash
+               })
+               |> json_response(409)
+    end
+
+    test "rejects trailing newline in token_hash and does not leak raw errors on 503", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      assert %{"error" => %{"code" => "invalid_token_hash"}} =
+               conn
+               |> post(swarm_path(org, project, "/stillfail/attach"), %{
+                 "token_hash" => @valid_hash <> "\n"
+               })
+               |> json_response(422)
+
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_attach_result,
+        {:error, {:internal_secret, "do_not_leak"}}
+      )
+
+      resp =
+        conn
+        |> post(swarm_path(org, project, "/stillfail/attach"), %{
+          "token_hash" => @valid_hash
+        })
+        |> json_response(503)
+
+      assert %{"error" => %{"code" => "unavailable", "message" => msg}} = resp
+      refute msg =~ "do_not_leak"
+    end
+
+    test "POST /stillfail/line returns line and device_id", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      assert %{"line" => "comma wss://salix.example.test tok_1", "device_id" => "dev_line_1"} =
+               conn
+               |> post(swarm_path(org, project, "/stillfail/line"), %{})
+               |> json_response(200)
+               |> data()
+    end
+
+    test "DELETE /stillfail/stations/:device_id/pending cancels pending and refuses connected without releasing takeover",
+         %{
+           conn: conn,
+           org: org,
+           project: project
+         } do
+      stations(connected: true)
+
+      assert %{"takeover" => %{"enabled" => true}} =
+               conn |> set_takeover(org, project, true, "dev_1") |> json_response(200) |> data()
+
+      # Dedicated pending cancel route returns 200 when pending cancel succeeds.
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_cancel_pending_result,
+        {:ok, :removed}
+      )
+
+      assert %{"notice" => _} =
+               conn
+               |> delete(swarm_path(org, project, "/stillfail/stations/dev_pending/pending"))
+               |> json_response(200)
+               |> data()
+
+      # When already connected, returns 409 already_connected and preserves active takeover.
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_cancel_pending_result,
+        {:error, :already_connected}
+      )
+
+      assert %{"error" => %{"code" => "already_connected"}} =
+               conn
+               |> delete(swarm_path(org, project, "/stillfail/stations/dev_1/pending"))
+               |> json_response(409)
+
+      assert %{"takeover" => %{"enabled" => true, "device_id" => "dev_1"}} =
+               page(conn, org, project)
+
+      # Formal DELETE /stillfail/stations/:device_id still disconnects and releases takeover.
+      assert %{"notice" => _} =
+               conn
+               |> delete(swarm_path(org, project, "/stillfail/stations/dev_1"))
+               |> json_response(200)
+               |> data()
+
+      assert %{"takeover" => %{"enabled" => false}} = page(conn, org, project)
     end
   end
 

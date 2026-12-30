@@ -13,13 +13,45 @@ import "signals"
 import "ui"
 import "view"
 
-// (Space to Space, and a page pushed over them)
+// (Space to Space, and a page pushed over them: critically damped, omega = 2*pi / response)
+let travel_spring_response : Double = 0.36
+let travel_spring_omega : Double = 2.0 * 3.14159265358979323846 / travel_spring_response
+
 fn travel_spring() -> motion::Spec {
-  motion::spring_response(response=0.36, damping_ratio=1.0, threshold=0.001)
+  motion::spring_response(response=travel_spring_response, damping_ratio=1.0, threshold=0.001)
+}
+
+// Closed-form trajectory envelope `(lo, hi)` of a critically damped spring (`zeta = 1`, `omega`)
+// starting from `(pos, vel)` toward `target`: covers both backward overshoot (`0 < u < 1`) and
+// forward high-velocity overshoot past `target` (`u > 1`).
+fn travel_envelope(pos : Double, vel : Double, target : Double) -> (Double, Double) {
+  let d = pos - target
+  let denom = vel + travel_spring_omega * d
+  let x_ext = if vel * denom > 0.0 {
+    let u = vel / denom
+    target + (d + vel / travel_spring_omega) * (-u).exp()
+  } else {
+    pos
+  }
+  let lo0 = if pos < target { pos } else { target }
+  let hi0 = if pos > target { pos } else { target }
+  (if x_ext < lo0 { x_ext } else { lo0 }, if x_ext > hi0 { x_ext } else { hi0 })
 }
 
 // (how long what left is kept: the spring's own way there)
 let push_leave_ms : Double = 480.0
+
+// (re-check interval while waiting for the travel spring to finish before idle pre-warming)
+let settle_poll_ms : Double = 100.0
+
+// (stagger delay between idle neighbor pre-warms after the spring comes to rest)
+let prewarm_step_ms : Double = 16.0
+
+// (bounded LRU page cache: recently visited Spaces stay parked offscreen so repeat switches lay out 0 nodes)
+let home_pager_keep_limit : Int = 8
+
+// (sentinel slot for parked LRU pages: short-circuited before reading `pos` so parked pages have 0 120Hz work)
+let home_pager_parked_slot : Int = -1000000
 
 // (what a pushed page covers steps back: so far to the left, so much smaller)
 let push_back : Double = comma_ui::tw(6.0)
@@ -36,8 +68,10 @@ pub struct HomePager {
   m : comma_app_state::AppModel
   owner : view::View
   pos : motion::NodeWay
-  // The pages made, each with its slot: the one shown and its neighbours.
+  // The pages made, each with its slot: the one shown, its neighbours, and parked LRU pages (`home_pager_parked_slot`).
   pages : signals::Signal[Array[(String, Int)]]
+  // Recently visited Space IDs (most recent first) for bounded LRU retention.
+  recent : Array[String]
   push : motion::NodeWay
   under : motion::NodeWay
   // How far the ground is the one of the Space being made, and how far short of its place a page made just now is.
@@ -77,6 +111,7 @@ fn HomePager::new(owner : view::View, m : comma_app_state::AppModel) -> HomePage
     owner,
     pos: motion::NodeWay::new(0.0),
     pages: signals::broadcast_signal([(first, 0)]),
+    recent: [first],
     push: motion::NodeWay::new(open),
     under: motion::NodeWay::new(open),
     making: motion::NodeWay::new(if pane == comma_app_state::SpacesPane::PaneNewSpace { 1.0 } else { 0.0 }),
@@ -95,14 +130,19 @@ fn HomePager::new(owner : view::View, m : comma_app_state::AppModel) -> HomePage
   }
   p.settle()
   owner.reacts(fn() { (h.active.get(), h.pane.get()) }, fn(to : (String, comma_app_state::SpacesPane)) { p.go(to.0, to.1) }, at_start=false)
-  // (another order, a Space more or less: the neighbours are others)
+  // (another order, a Space more or less: prune deleted Spaces and update neighbours without stalling motion)
   owner.reacts(fn() {
     let ids : Array[String] = []
     for s in h.layout.get().spaces {
       ids.push(s.id)
     }
     ids
-  }, fn(_ids : Array[String]) { if !p.pos.goes(owner) { p.settle() } }, at_start=false)
+  }, fn(_ids : Array[String]) {
+    if !p.pos.goes(owner) {
+      p.rebalance_mounted()
+      p.schedule_prewarm()
+    }
+  }, at_start=false)
   p
 }
 
@@ -123,7 +163,34 @@ fn place_of(ids : Array[String], id : String) -> Int {
   -1
 }
 
-// At rest: the page shown and the one on either side of it.
+fn HomePager::touch_recent(self : HomePager, id : String) -> Unit {
+  if id == "" {
+    return
+  }
+  let mut i = 0
+  while i < self.recent.length() {
+    if self.recent[i] == id {
+      let _ = self.recent.remove(i)
+    } else {
+      i += 1
+    }
+  }
+  self.recent.insert(0, id)
+  while self.recent.length() > home_pager_keep_limit * 2 {
+    let _ = self.recent.pop()
+  }
+}
+
+fn HomePager::lru_rank(self : HomePager, id : String) -> Int {
+  for i in 0..<self.recent.length() {
+    if self.recent[i] == id {
+      return i
+    }
+  }
+  1000000
+}
+
+// Initial mount at startup: the page shown and its immediate neighbours.
 fn HomePager::settle(self : HomePager) -> Unit {
   let ids = self.order()
   let here = place_of(ids, self.shown)
@@ -134,7 +201,66 @@ fn HomePager::settle(self : HomePager) -> Unit {
   if here >= 0 && here + 1 < ids.length() {
     out.push((ids[here + 1], self.at + 1))
   }
-  self.keep(out)
+  self.keep_with_lru(out, ids)
+}
+
+// Zero-mount rebalance at rest: places `shown` and any already-mounted neighbours on their active slots,
+// parks other live Spaces at `home_pager_parked_slot`, drops deleted Spaces, and enforces LRU bound.
+fn HomePager::rebalance_mounted(self : HomePager) -> Unit {
+  let ids = self.order()
+  let here = place_of(ids, self.shown)
+  let left = if here > 0 { ids[here - 1] } else { "" }
+  let right = if here >= 0 && here + 1 < ids.length() { ids[here + 1] } else { "" }
+  let was = self.pages.untracked()
+  let required : Array[(String, Int)] = []
+  if here >= 0 || place_of_page(was, self.shown) >= 0 {
+    required.push((self.shown, self.at))
+  }
+  if left != "" && place_of_page(was, left) >= 0 {
+    required.push((left, self.at - 1))
+  }
+  if right != "" && place_of_page(was, right) >= 0 {
+    required.push((right, self.at + 1))
+  }
+  self.keep_with_lru(required, ids)
+}
+
+// Combines `required` active/neighbour pages with already-mounted valid parked pages up to `home_pager_keep_limit`,
+// preserving existing `self.pages` array order so `track.each` never reorders or re-lays-out kept views.
+fn HomePager::keep_with_lru(self : HomePager, required : Array[(String, Int)], ids : Array[String]) -> Unit {
+  let was = self.pages.untracked()
+  let kept_ids : Array[String] = []
+  for q in required {
+    if !kept_ids.contains(q.0) {
+      kept_ids.push(q.0)
+    }
+  }
+  // Collect candidate parked pages from `was` that still exist in `ids`.
+  let parked : Array[String] = []
+  for p in was {
+    if !kept_ids.contains(p.0) && place_of(ids, p.0) >= 0 {
+      parked.push(p.0)
+    }
+  }
+  // Sort parked candidates by most-recently-used first (insertion sort, tiny array).
+  for i in 1..<parked.length() {
+    let cur = parked[i]
+    let cur_rank = self.lru_rank(cur)
+    let mut j = i - 1
+    while j >= 0 && self.lru_rank(parked[j]) > cur_rank {
+      parked[j + 1] = parked[j]
+      j -= 1
+    }
+    parked[j + 1] = cur
+  }
+  let to = required.copy()
+  for id in parked {
+    if to.length() >= home_pager_keep_limit {
+      break
+    }
+    to.push((id, home_pager_parked_slot))
+  }
+  self.keep(to)
 }
 
 // (those there already in the order they are in: a page that only goes by its slot is not laid out anew)
@@ -167,17 +293,95 @@ fn place_of_page(pages : Array[(String, Int)], id : String) -> Int {
   -1
 }
 
-fn HomePager::settle_later(self : HomePager) -> Unit {
-  self.quiet += 1
+// Mounts at most ONE unmounted immediate neighbour after the spring is at rest, staggering the second if needed.
+fn HomePager::prewarm_one(self : HomePager, turn : Int) -> Unit {
+  if self.quiet != turn || self.pos.goes(self.owner) {
+    return
+  }
+  let ids = self.order()
+  let here = place_of(ids, self.shown)
+  if here < 0 {
+    return
+  }
+  let was = self.pages.untracked()
+  let left = if here > 0 { ids[here - 1] } else { "" }
+  let right = if here + 1 < ids.length() { ids[here + 1] } else { "" }
+  let left_missing = left != "" && place_of_page(was, left) < 0
+  let right_missing = right != "" && place_of_page(was, right) < 0
+  if !left_missing && !right_missing {
+    return
+  }
+  let required : Array[(String, Int)] = [(self.shown, self.at)]
+  let mut mounted_one = false
+  if right != "" {
+    if !right_missing {
+      required.push((right, self.at + 1))
+    } else if !mounted_one {
+      required.push((right, self.at + 1))
+      mounted_one = true
+    }
+  }
+  if left != "" {
+    if !left_missing {
+      required.push((left, self.at - 1))
+    } else if !mounted_one {
+      required.push((left, self.at - 1))
+      mounted_one = true
+    }
+  }
+  self.keep_with_lru(required, ids)
+  if left_missing && right_missing {
+    let _ = ui::after(self.owner, prewarm_step_ms, fn() {
+      if self.quiet == turn && !self.pos.goes(self.owner) {
+        comma_ui::cause(fn() { self.prewarm_one(turn) })
+      }
+    })
+  }
+}
+
+fn HomePager::schedule_prewarm(self : HomePager) -> Unit {
+  let ids = self.order()
+  let here = place_of(ids, self.shown)
+  if here < 0 {
+    return
+  }
+  let was = self.pages.untracked()
+  let left_missing = here > 0 && place_of_page(was, ids[here - 1]) < 0
+  let right_missing = here + 1 < ids.length() && place_of_page(was, ids[here + 1]) < 0
+  if !left_missing && !right_missing {
+    return
+  }
   let turn = self.quiet
-  let _ = ui::after(self.owner, push_leave_ms, fn() {
-    if self.quiet == turn {
+  let _ = ui::after(self.owner, prewarm_step_ms, fn() {
+    if self.quiet == turn && !self.pos.goes(self.owner) {
+      comma_ui::cause(fn() { self.prewarm_one(turn) })
+    }
+  })
+}
+
+fn HomePager::wait_settle(self : HomePager, turn : Int, delay : Double) -> Unit {
+  let _ = ui::after(self.owner, delay, fn() {
+    if self.quiet != turn {
+      return
+    }
+    if self.covered.untracked() != "" {
+      comma_ui::cause(fn() { self.covered.set("") })
+    }
+    if self.pos.goes(self.owner) {
+      self.wait_settle(turn, settle_poll_ms)
+    } else {
       comma_ui::cause(fn() {
-        self.covered.set("")
-        self.settle()
+        self.rebalance_mounted()
+        self.schedule_prewarm()
       })
     }
   })
+}
+
+fn HomePager::settle_later(self : HomePager) -> Unit {
+  self.quiet += 1
+  let turn = self.quiet
+  self.wait_settle(turn, push_leave_ms)
 }
 
 // (`way` to `to`: a spring; with motion reduced it is there at once, or, `fades`, over as long as a fade)
@@ -231,7 +435,11 @@ fn HomePager::go(self : HomePager, id : String, pane : comma_app_state::SpacesPa
   if made {
     self.arrive(id)
   } else if moved {
-    self.covered.set(if from_pane { self.shown } else { "" })
+    if from_pane {
+      self.covered.set(self.shown)
+    } else if self.covered.untracked() != "" {
+      self.covered.set("")
+    }
     self.travel(id)
   }
 }
@@ -239,10 +447,58 @@ fn HomePager::go(self : HomePager, id : String, pane : comma_app_state::SpacesPa
 // The Space `id`, just made, stands in its place where the ground is its own.
 fn HomePager::arrive(self : HomePager, id : String) -> Unit {
   self.shown = id
+  self.touch_recent(id)
   self.at += 1
-  self.pages.set([(id, self.at)])
+  self.keep_with_lru([(id, self.at)], self.order())
   self.pos.put(self.at.to_double())
   self.settle_later()
+}
+
+// Shared bounded LRU eviction helper used by both `travel` and `pull`:
+// keeps `kept.length() <= home_pager_keep_limit`, never evicting `keep_a`, `keep_b`, or slots in `[path_lo, path_hi]`.
+// Prefers evicting already-parked pages (largest `lru_rank` first), falling back to the active slot farthest from `pos_now`.
+fn HomePager::evict_to_cap(self : HomePager, kept : Array[(String, Int)], keep_a : String, keep_b : String, path_lo : Int, path_hi : Int, pos_now : Double) -> Unit {
+  while kept.length() > home_pager_keep_limit {
+    let mut victim = -1
+    let mut victim_parked = false
+    let mut worst_dist = -1.0
+    let mut worst_rank = -1
+    for i in 0..<kept.length() {
+      let p = kept[i]
+      if p.0 == keep_a || p.0 == keep_b {
+        continue
+      }
+      let parked = p.1 == home_pager_parked_slot
+      if !parked && p.1 >= path_lo && p.1 <= path_hi {
+        continue
+      }
+      let r = self.lru_rank(p.0)
+      let dist = if parked { 0.0 } else { (p.1.to_double() - pos_now).abs() }
+      let better = if victim < 0 {
+        true
+      } else if parked != victim_parked {
+        parked
+      } else if parked {
+        r > worst_rank
+      } else if dist > worst_dist + 0.001 {
+        true
+      } else if (dist - worst_dist).abs() <= 0.001 {
+        r > worst_rank
+      } else {
+        false
+      }
+      if better {
+        victim = i
+        victim_parked = parked
+        worst_dist = dist
+        worst_rank = r
+      }
+    }
+    if victim < 0 {
+      break
+    }
+    let _ = kept.remove(victim)
+  }
 }
 
 // To the Space `id`, one page on.
@@ -251,24 +507,65 @@ fn HomePager::travel(self : HomePager, id : String) -> Unit {
   let (from, to) = (place_of(ids, self.shown), place_of(ids, id))
   let turn = if to < from { -1 } else { 1 }
   let was = self.shown
-  let mut slot = self.at + turn
-  let kept : Array[(String, Int)] = []
-  // (a trip that turns round goes back to the page still there)
-  for p in self.pages.untracked() {
-    if p.0 == id && self.pos.goes(self.owner) && (p.1.to_double() - self.pos.shown(self.owner)).abs() < 1.0 {
-      slot = p.1
+  let prev = self.pages.untracked()
+  let now_t = self.owner.cause_at()
+  let going = self.pos.goes_at(now_t)
+  let pos_now = self.pos.value_at(now_t)
+  let vel_now = self.pos.velocity_at(now_t)
+  let vis_lo = pos_now.floor().to_int()
+  let vis_hi = pos_now.ceil().to_int()
+  // Keep every trip within <= 1 page beyond the current viewport (`[vis_lo, vis_hi]`):
+  // - While in flight (with motion enabled), if migrating `id` from its existing active slot `old_slot`
+  //   to `slot` would expose `old_slot` anywhere along the critically damped spring's exact trajectory
+  //   envelope `[env_lo, env_hi]` (including initial velocity overshoot), reuse `old_slot` in place.
+  // - Otherwise place `id` immediately beside `[vis_lo, vis_hi]` instead of accumulating `self.at + turn`.
+  let mut slot = if going {
+    if turn > 0 { vis_hi + 1 } else { vis_lo - 1 }
+  } else {
+    self.at + turn
+  }
+  if going && !ui::reduced_motion() {
+    let (env_lo, env_hi) = travel_envelope(pos_now, vel_now, slot.to_double())
+    for p in prev {
+      if p.0 == id && p.1 != home_pager_parked_slot {
+        let old = p.1.to_double()
+        if old > env_lo - 1.0 && old < env_hi + 1.0 {
+          slot = p.1
+          break
+        }
+      }
     }
   }
-  kept.push((was, self.at))
-  kept.push((id, slot))
-  for p in self.pages.untracked() {
-    // (the neighbour on the other side stays made: it is not in sight)
-    if p.0 != was && p.0 != id && p.1 != slot && p.1 != self.at {
+  // Protect the exact spring trajectory envelope plus previous target `self.at` from eviction.
+  let (fin_lo, fin_hi) = if going && !ui::reduced_motion() {
+    let (e_lo, e_hi) = travel_envelope(pos_now, vel_now, slot.to_double())
+    (e_lo.floor().to_int(), e_hi.ceil().to_int())
+  } else {
+    (vis_lo, vis_hi)
+  }
+  let lo0 = if slot < vis_lo { slot } else { vis_lo }
+  let lo1 = if self.at < lo0 { self.at } else { lo0 }
+  let path_lo = if fin_lo < lo1 { fin_lo } else { lo1 }
+  let hi0 = if slot > vis_hi { slot } else { vis_hi }
+  let hi1 = if self.at > hi0 { self.at } else { hi0 }
+  let path_hi = if fin_hi > hi1 { fin_hi } else { hi1 }
+  let kept : Array[(String, Int)] = [(id, slot)]
+  for p in prev {
+    if p.0 == id {
+      continue
+    }
+    // Keep non-colliding active slots intact during flight (rebalance_mounted parks them at rest),
+    // preventing high-velocity multi-interruption overshoot from ever exposing a blank slot.
+    if p.1 == slot {
+      kept.push((p.0, home_pager_parked_slot))
+    } else {
       kept.push(p)
     }
   }
   self.shown = id
+  self.touch_recent(id)
   self.at = slot
+  self.evict_to_cap(kept, was, id, path_lo, path_hi, pos_now)
   self.keep(kept)
   if ui::reduced_motion() {
     self.pos.put(slot.to_double())
@@ -289,6 +586,9 @@ fn HomePager::off(self : HomePager, slot : Int, v : view::View) -> Double {
 fn HomePager::share(self : HomePager, id : String, v : view::View) -> Double {
   for p in self.pages.get() {
     if p.0 == id {
+      if p.1 == home_pager_parked_slot {
+        return 0.0
+      }
       let d = self.off(p.1, v).abs()
       return if d >= 1.0 { 0.0 } else { 1.0 - d }
     }
@@ -303,6 +603,9 @@ fn HomePager::nearest(self : HomePager, v : view::View) -> String {
   let mut best = self.m.spaces_home.active.get()
   let mut near = 1.0e9
   for p in self.pages.get() {
+    if p.1 == home_pager_parked_slot {
+      continue
+    }
     let d = (p.1.to_double() - at).abs()
     if d < near - 0.0001 {
       near = d
@@ -324,6 +627,37 @@ fn HomePager::pull(self : HomePager, by : Double) -> Unit {
   let ended = (off < 0.0 && here <= 0) || (off > 0.0 && here >= ids.length() - 1)
   let off = if ended { (off - by) + by * end_give } else { off }
   let most = if ended { 0.25 } else { 1.0 }
+  // Ensure the neighbour being pulled into view stands on `self.at + dir` immediately (even before idle pre-warm).
+  let dir = if off > 0.0 { 1 } else if off < 0.0 { -1 } else { 0 }
+  if dir != 0 && here >= 0 && here + dir >= 0 && here + dir < ids.length() {
+    let next_id = ids[here + dir]
+    let target_slot = self.at + dir
+    let prev = self.pages.untracked()
+    let mut ready = false
+    for p in prev {
+      if p.0 == next_id && p.1 == target_slot {
+        ready = true
+        break
+      }
+    }
+    if !ready {
+      let kept : Array[(String, Int)] = [(next_id, target_slot)]
+      for p in prev {
+        if p.0 == next_id {
+          continue
+        }
+        if p.1 == target_slot {
+          kept.push((p.0, home_pager_parked_slot))
+        } else {
+          kept.push(p)
+        }
+      }
+      let path_lo = if target_slot < self.at { target_slot } else { self.at }
+      let path_hi = if target_slot > self.at { target_slot } else { self.at }
+      self.evict_to_cap(kept, self.shown, next_id, path_lo, path_hi, rest)
+      self.keep(kept)
+    }
+  }
   self.swiped = true
   self.pos.put(rest + (if off > most { most } else if off < -most { -most } else { off }))
 }
@@ -340,10 +674,13 @@ fn HomePager::let_go(self : HomePager, flung : Double) -> Unit {
   let step = if off > 0.5 || (off > 0.08 && flung > 0.8) { 1 } else if off < -0.5 || (off < -0.08 && flung < -0.8) { -1 } else { 0 }
   if step != 0 && here + step >= 0 && here + step < ids.length() {
     self.m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesStep(step)))
-  } else if ui::reduced_motion() {
-    self.pos.put(self.at.to_double())
   } else {
-    self.pos.go(self.owner, self.at.to_double(), travel_spring())
+    if ui::reduced_motion() {
+      self.pos.put(self.at.to_double())
+    } else {
+      self.pos.go(self.owner, self.at.to_double(), travel_spring())
+    }
+    self.settle_later()
   }
 }
 
@@ -417,97 +754,127 @@ fn HomePager::draft(self : HomePager) -> comma_app_state::SpaceTheme {
 }
 
 ///|
-/// The ground of the Spaces under the whole window, in `win`, made before what stands on it: the theme of the page
-/// shown; between two, both, as much of each as shows; and over them the theme of a Space being made, as far as its
-/// page has come in. The chrome is light or dark, and tinted, as the nearer one is: what it draws with is given back.
+/// The ground of the Spaces under the whole window, in `win`, made before what stands on it: a single unified layer
+/// that interpolates the base colour, both directional washes, and grain directly across the active Space, its
+/// neighbour in flight, and a Space being made. Eliminates full-window offscreen FBOs and duplicate grain tile grids
+/// during Space switches while preserving exact colours (including translucent macOS vibrancy Plain <-> Colored fades).
+/// The chrome is light or dark, and tinted, as the nearer one is: what it draws with is given back.
 fn HomePager::ground(self : HomePager, win : view::View) -> () -> comma_app_state::SpaceChromeTokens {
   let m = self.m
-  // (one layer for the even slots and one over it for the odd: a trip changes neither under the eye. Each is there only
-  // while a page stands on its slots: one Space alone has one)
-  let at_parity = fn(odd : Bool) -> () -> String {
+  let slot_id = fn(want_hi : Bool) -> () -> String {
     let last = signals::ref_new(self.shown)
     win.memo_by(fn() {
       let at = self.pos.shown(win)
-      let low = at.floor().to_int()
-      let slot = if (low % 2 != 0) == odd { low } else { low + 1 }
-      for p in self.pages.get() {
-        if p.1 == slot {
-          last.v = p.0
+      let lo = at.floor().to_int()
+      let pages = self.pages.get()
+      let mut lo_found = ""
+      let mut hi_found = ""
+      for p in pages {
+        if p.1 == lo {
+          lo_found = p.0
+        } else if p.1 == lo + 1 {
+          hi_found = p.0
         }
+      }
+      let picked = if want_hi {
+        if hi_found != "" { hi_found } else if lo_found != "" { lo_found } else { self.shown }
+      } else {
+        if lo_found != "" { lo_found } else if hi_found != "" { hi_found } else { self.shown }
+      }
+      if picked != "" {
+        last.v = picked
       }
       last.v
     }, fn(a, b) { a == b })
   }
-  let odd_share = fn(v : view::View) -> Double {
-    let at = self.pos.shown(v)
-    let low = at.floor()
-    let part = at - low
-    if low.to_int() % 2 != 0 { 1.0 - part } else { part }
-  }
-  let (even, odd) = (at_parity(false), at_parity(true))
-  let even_theme = fn() { home_theme_shown(m, even()) }
-  let odd_theme = fn() { home_theme_shown(m, odd()) }
-  let nothing = fn() -> Int64 { 0L }
-  let _ = win.box(fn(under : view::View) -> Unit {
-    let _ = under.over(view::Live::Is(true)).points(view::Live::Is(false))
-    let making = fn() { self.draft() }
-    let pages = under.box(fn(pages : view::View) -> Unit { let _ = pages.over(view::Live::Is(true)) })
-    // (whole under the colour of a Space being made; a Plain one paints nothing: they go as it comes)
-    let _ = pages.group_alpha(view::Live::By(fn() { if making().points.length() == 0 { 1.0 - self.making.shown(pages) } else { 1.0 } }))
-    let stood = fn(odd : Bool) -> Bool {
-      for p in self.pages.get() {
-        if (p.1 % 2 != 0) == odd {
-          return true
-        }
-      }
-      false
+  let (lo_id, hi_id) = (slot_id(false), slot_id(true))
+  let lo_tokens = space_tokens(fn() { home_theme_shown(m, lo_id()) })
+  let hi_tokens = space_tokens(fn() { home_theme_shown(m, hi_id()) })
+  let draft_tokens = space_tokens(fn() { self.draft() })
+  let any_grain = win.memo_by(fn() -> Bool {
+    if self.draft().grain > 0.0 {
+      return true
     }
-    let _ = pages.box(fn(evens : view::View) -> Unit {
-      let _ = evens.over(view::Live::Is(true))
-      evens.show(fn() { stood(false) }, at_once=true, fn(s : view::View) -> Unit {
-        let _ = s.over(view::Live::Is(true))
-        let g = space_ground_of(s, space_tokens(even_theme), ui::window_size_now, nothing)
-        // (whole under a colour coming over it, and not drawn once that is whole; where Plain comes, it goes)
-        let _ = g.group_alpha(view::Live::By(fn() {
-          let over = odd_share(g)
-          if over >= 1.0 { 0.0 } else if odd_theme().points.length() == 0 { 1.0 - over } else { 1.0 }
-        }))
-      })
-    })
-    pages.show(fn() { stood(true) }, at_once=true, fn(s : view::View) -> Unit {
-      let _ = s.over(view::Live::Is(true))
-      let o = space_ground_of(s, space_tokens(odd_theme), ui::window_size_now, nothing)
-      // (Plain paints nothing: no group of its own to blend)
-      let _ = o.group_alpha(view::Live::By(fn() { if odd_theme().points.length() == 0 { 1.0 } else { odd_share(o) } }))
-    })
-    under.show(fn() { m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneNewSpace || self.making.shown(under) > 0.0 }, at_once=true, fn(s : view::View) -> Unit {
-      let _ = s.over(view::Live::Is(true))
-      let d = space_ground_of(s, space_tokens(making), ui::window_size_now, nothing)
-      let _ = d.group_alpha(view::Live::By(fn() { if making().points.length() == 0 { 1.0 } else { self.making.shown(d) } }))
-    })
-  })
+    if m.spaces_home.trying.get() is Some((_, t)) && t.grain > 0.0 {
+      return true
+    }
+    for s in m.spaces_home.layout.get().spaces {
+      if s.theme.grain > 0.0 {
+        return true
+      }
+    }
+    false
+  }, fn(a, b) { a == b })
+  let paint = fn(v : view::View) -> GroundPaint {
+    let at = self.pos.shown(v)
+    let frac = at - at.floor()
+    let wg = comma_ui::window_ground()
+    let lo_p = ground_paint_of(lo_tokens(), 0L)
+    let base_p = if frac <= 0.001 || lo_id() == hi_id() {
+      lo_p
+    } else {
+      let hi_p = ground_paint_of(hi_tokens(), 0L)
+      if frac >= 0.999 {
+        hi_p
+      } else if lo_p == hi_p {
+        lo_p
+      } else {
+        ground_paint_blend(lo_p, hi_p, frac, wg)
+      }
+    }
+    let m_share = self.making.shown(v)
+    if m_share <= 0.001 {
+      base_p
+    } else {
+      let d_p = ground_paint_of(draft_tokens(), 0L)
+      if m_share >= 0.999 {
+        d_p
+      } else {
+        ground_paint_blend(base_p, d_p, m_share, wg)
+      }
+    }
+  }
+  let _ = space_ground_live_of(win, paint, ui::window_size_now, any_grain)
   let nearer = win.memo_by(fn() { if self.making.shown(win) > 0.5 { space_draft_id } else { self.nearest(win) } }, fn(a, b) { a == b })
   let theme = fn() { home_theme_shown(m, nearer()) }
   let tokens = space_tokens(theme)
   // (as the Spaces are turned off, and this shell let go of, the chrome is the app's own again)
   let _ = win.owns(fn() {
-    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
-    comma_ui::set_chrome_hue(None)
-  })
-  win.reacts(fn() { theme().mode }, fn(mode : comma_app_state::SpaceThemeMode) {
-    comma_ui::set_chrome_mode(match mode {
-      comma_app_state::SpaceThemeMode::ThemeAuto => comma_ui::ScopeMode::ScopeAuto
-      comma_app_state::SpaceThemeMode::ThemeLight => comma_ui::ScopeMode::ScopeLight
-      comma_app_state::SpaceThemeMode::ThemeDark => comma_ui::ScopeMode::ScopeDark
-    })
-    comma_ui::set_theme(None)
-    comma_ui::set_dark(match mode {
-      comma_app_state::SpaceThemeMode::ThemeAuto => None
-      comma_app_state::SpaceThemeMode::ThemeLight => Some(false)
-      comma_app_state::SpaceThemeMode::ThemeDark => Some(true)
+    signals::batch(fn() {
+      comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+      comma_ui::set_chrome_hue(None)
     })
   })
-  win.reacts(fn() { tokens().hue }, fn(hue : Option[comma_tokens::Theme]) { comma_ui::set_chrome_hue(hue) })
+  let last_mode : signals::Ref[Option[comma_app_state::SpaceThemeMode]] = signals::ref_new(None)
+  let last_hue : signals::Ref[Option[Option[comma_tokens::Theme]]] = signals::ref_new(None)
+  win.reacts(fn() { (theme().mode, tokens().hue) }, fn(to : (comma_app_state::SpaceThemeMode, Option[comma_tokens::Theme])) {
+    let (mode, hue) = to
+    let mode_changed = last_mode.v != Some(mode)
+    let hue_changed = last_hue.v != Some(hue)
+    if !mode_changed && !hue_changed {
+      return
+    }
+    last_mode.v = Some(mode)
+    last_hue.v = Some(hue)
+    signals::batch(fn() {
+      if mode_changed {
+        comma_ui::set_chrome_mode(match mode {
+          comma_app_state::SpaceThemeMode::ThemeAuto => comma_ui::ScopeMode::ScopeAuto
+          comma_app_state::SpaceThemeMode::ThemeLight => comma_ui::ScopeMode::ScopeLight
+          comma_app_state::SpaceThemeMode::ThemeDark => comma_ui::ScopeMode::ScopeDark
+        })
+        comma_ui::set_theme(None)
+        comma_ui::set_dark(match mode {
+          comma_app_state::SpaceThemeMode::ThemeAuto => None
+          comma_app_state::SpaceThemeMode::ThemeLight => Some(false)
+          comma_app_state::SpaceThemeMode::ThemeDark => Some(true)
+        })
+      }
+      if hue_changed {
+        comma_ui::set_chrome_hue(hue)
+      }
+    })
+  })
   tokens
 }
 
@@ -519,17 +886,28 @@ let space_draft_id : String = "home-space-draft"
 
 ///|
 /// `v` stands where the page of the Space `id`, at `slot`, stands: beside the one shown, as far as the column is wide
-/// (`width` and the insets either side of a card).
+/// (`width` and the insets either side of a card). Parked LRU pages (`home_pager_parked_slot`) short-circuit before
+/// reading `pos` so they incur zero 120Hz animation work while offscreen.
 fn HomePager::goes_with(self : HomePager, v : view::View, id : String, slot : () -> Int, width : () -> Double) -> Unit {
   let _ = v
   .drawn_off(view::Live::By(fn() {
-    let d = self.off(slot(), v)
+    let s = slot()
+    if s == home_pager_parked_slot {
+      return (-100000.0, 0.0)
+    }
+    let d = self.off(s, v)
     (d * (width() + comma_tokens::shell_sidebar_inset_start + comma_tokens::shell_sidebar_inset_end), 0.0)
   }), exact=true)
-  .group_alpha(view::Live::By(fn() { if self.covered.get() == id || self.off(slot(), v).abs() >= 1.0 { 0.0 } else { 1.0 } }))
+  .alpha(view::Live::By(fn() {
+    let s = slot()
+    if s == home_pager_parked_slot || self.covered.get() == id || self.off(s, v).abs() >= 1.0 { 0.0 } else { 1.0 }
+  }))
   // (out of sight, beside the one shown, under a pane or on another route, nothing in it goes round: what is still being
   // made there breathes for no one)
-  .quiet_cycles(view::Live::By(fn() { self.off(slot(), v).abs() >= 1.0 || self.under.shown(v) >= 1.0 || self.m.route.get() != comma_app_state::Route::Home }))
+  .quiet_cycles(view::Live::By(fn() {
+    let s = slot()
+    s == home_pager_parked_slot || self.off(s, v).abs() >= 1.0 || self.under.shown(v) >= 1.0 || self.m.route.get() != comma_app_state::Route::Home
+  }))
   // (a page out of sight is out of reach too: `inert`)
   .presses(view::Live::By(fn() { self.m.spaces_home.active.get() == id }))
   .hides(view::Live::By(fn() { self.m.spaces_home.active.get() != id }))

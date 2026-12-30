@@ -23,6 +23,7 @@ import {
   PeopleGroupIcon,
 } from "@comma/ui/components/icons";
 import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
+import { toast } from "@comma/ui/components/toast";
 import { normalizeProviderBrandName } from "@comma/ui/components/provider-brand-logos";
 import { taskStatusIcon } from "@comma/ui/components/task-workspace";
 import { memo, useCallback, useMemo, useState, type MouseEvent } from "react";
@@ -38,7 +39,11 @@ import { HomeCalendarConnectMenu } from "./HomeCalendarConnectMenu";
 import type { HomeReviewItem } from "./homeReviewModels";
 import type { WidgetPosterPayload } from "../chat/share-image/renderWidgetPosterCanvas";
 import type { HomeLayoutAdapter } from "./spaces/homeLayoutAdapter";
-import type { HomeSpaceRecord, HomeWidgetRecord } from "./spaces/homeLayoutModel";
+import {
+  isMaking,
+  type HomeSpaceRecord,
+  type HomeWidgetRecord,
+} from "./spaces/homeLayoutModel";
 import type { HomeWidgetSize } from "./spaces/widgetGrid";
 import { HomeSpaces, type HomeSpacesProps } from "./spaces/HomeSpaces";
 import type { HomeWidgetView } from "./spaces/HomeWidgetGrid";
@@ -995,6 +1000,20 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
                     writeWidgetDraft(`${own.key}:${widget.id}`, { text: words });
                     writeWidgetFocus(own.key, { kind: "reply", title, widget });
                   }}
+                  onRefresh={
+                    homeLayout.refreshWidget &&
+                    !isMaking(widget) &&
+                    widget.kind !== "builtin"
+                      ? () => {
+                          if (homeLayout.refreshingIds?.().has(widget.id)) return;
+                          void homeLayout.refreshWidget?.(widget.id).catch(() => {
+                            toast.error(messages.chat_failed(), {
+                              id: "home-widget-refresh",
+                            });
+                          });
+                        }
+                      : undefined
+                  }
                   size={size}
                   ui={ui}
                   workspaceId={workspaceId}
@@ -1046,7 +1065,7 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
             ),
             count: meetings.length,
             // Unconnected card is whole-card clickable; connected small card is full-bleed.
-            bare: connect ? true : meetings.length > 0 ? "regular" : undefined,
+            bare: connect ? true : meetings.length > 0 ? "small" : undefined,
             testId: "fp-daily-meetings",
             renderBody: (size) =>
               connect ? (
@@ -1078,7 +1097,7 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
                 <p className="comma-widget-caption">
                   {messages.home_widget_no_meetings()}
                 </p>
-              ) : size === "regular" ? (
+              ) : size === "small" ? (
                 <NextMeeting
                   actions={{ onFocusItem, onLinkContextMenu, onOpenUrl }}
                   meetings={meetings}
@@ -1086,6 +1105,7 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
               ) : (
                 <MeetingDay
                   actions={{ onFocusItem, onLinkContextMenu, onOpenUrl }}
+                  compact={size === "medium"}
                   meetings={meetings}
                 />
               ),
@@ -1104,24 +1124,26 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
                 <p className="comma-widget-caption">
                   {messages.home_widget_no_collabs()}
                 </p>
-              ) : size === "regular" ? (
+              ) : size === "small" ? (
                 <Glance caption={collabs[0]!.title} value={String(collabs.length)} />
               ) : (
                 <ul className="comma-fp-daily-list">
-                  {collabs.slice(0, rows).map((collab) => (
-                    <HomeDailyCollabRow
-                      collab={collab}
-                      key={collab.id}
-                      onCloseCollaboration={
-                        onCloseCollaboration ? handleCloseCollaboration : undefined
-                      }
-                      onLeaveCollaboration={
-                        onLeaveCollaboration ? handleLeaveCollaboration : undefined
-                      }
-                      onOpenCollaboration={onOpenCollaboration}
-                      onOpenTask={onOpenTask}
-                    />
-                  ))}
+                  {collabs
+                    .slice(0, size === "medium" ? Math.min(rows, 2) : rows)
+                    .map((collab) => (
+                      <HomeDailyCollabRow
+                        collab={collab}
+                        key={collab.id}
+                        onCloseCollaboration={
+                          onCloseCollaboration ? handleCloseCollaboration : undefined
+                        }
+                        onLeaveCollaboration={
+                          onLeaveCollaboration ? handleLeaveCollaboration : undefined
+                        }
+                        onOpenCollaboration={onOpenCollaboration}
+                        onOpenTask={onOpenTask}
+                      />
+                    ))}
                 </ul>
               ),
           };
@@ -1198,6 +1220,7 @@ function WidgetPage({
   onAnswers,
   onExpand,
   onPrompt,
+  onRefresh,
   size,
   ui: { groupId, part, payload },
   workspaceId,
@@ -1207,6 +1230,7 @@ function WidgetPage({
   onAnswers: (answers: NonNullable<HomeWidgetRecord["answers"]>) => void;
   onExpand: (() => void) | undefined;
   onPrompt?: ((words: string) => void) | undefined;
+  onRefresh?: (() => void) | undefined;
   size: HomeWidgetSize;
   ui: NonNullable<HomeWidgetRecord["ui"]>;
   workspaceId: string;
@@ -1242,6 +1266,7 @@ function WidgetPage({
       workspaceId={workspaceId}
       {...(onExpand ? { onExpand } : {})}
       {...(onPrompt ? { onPrompt } : {})}
+      {...(onRefresh ? { onRefresh } : {})}
     />
   );
 }
@@ -1448,12 +1473,12 @@ export function buildStaticHomeWidgetView({
           />
         ),
         count: meetings.length,
-        bare: meetings.length > 0 ? "regular" : undefined,
+        bare: meetings.length > 0 ? "small" : undefined,
         testId: "fp-daily-meetings",
         renderBody: (size) =>
           meetings.length === 0 ? (
             <p className="comma-widget-caption">{messages.home_widget_no_meetings()}</p>
-          ) : size === "regular" ? (
+          ) : size === "small" ? (
             <NextMeetingFace
               actions={{}}
               meetings={meetings}
@@ -1481,7 +1506,7 @@ export function buildStaticHomeWidgetView({
         renderBody: (size, rows) =>
           collabs.length === 0 ? (
             <p className="comma-widget-caption">{messages.home_widget_no_collabs()}</p>
-          ) : size === "regular" ? (
+          ) : size === "small" ? (
             <Glance caption={collabs[0]!.title} value={String(collabs.length)} />
           ) : (
             <ul className="comma-fp-daily-list">

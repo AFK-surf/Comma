@@ -1184,9 +1184,12 @@ def check_repo_invariants(host_bin: Path | None) -> dict[str, Any]:
     engine_path = REPO_ROOT / "systems/station/native/launcher/src/engine.rs"
     bundle_path = REPO_ROOT / "systems/station/scripts/bundle.sh"
     engine_rs = engine_path.read_text(encoding="utf-8")
+    # Keep the report key. Node remains the default outside Windows desktop staging.
     default_engine_node = (
-        "Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false)" in engine_rs
-        and "None => return Ok(false)" in engine_rs
+        'default_pion_for_channel(cfg!(windows), std::env::var("COMMA_DESKTOP_CHANNEL").ok().as_deref())' in engine_rs
+        and 'windows && channel.is_some_and(|s| s.trim().eq_ignore_ascii_case("staging"))' in engine_rs
+        and "Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(default_pion)" in engine_rs
+        and "None => return Ok(default_pion)" in engine_rs
         and '"node" => Ok(false)' in engine_rs
     )
 

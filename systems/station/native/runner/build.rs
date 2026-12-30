@@ -3,8 +3,11 @@
 //! built with this machine's compiler and run here, for the target's word size.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod build_bash;
+use build_bash::{bash_path, resolve_bash};
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -18,9 +21,24 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LAN_SCRIPT_SRC");
     println!("cargo:rerun-if-env-changed=COMMA_TOOL_CACHE");
 
-    let fetch_status = Command::new("bash")
-        .arg(spec_dir.join("fetch.sh"))
-        .arg(format!("OUT={}", dir.display()))
+    println!("cargo:rerun-if-changed=build_bash.rs");
+    println!("cargo:rerun-if-env-changed=COMMA_BASH");
+    if cfg!(windows) {
+        for name in ["PATH", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            println!("cargo:rerun-if-env-changed={name}");
+        }
+    }
+    let bash = resolve_bash(env::var_os("COMMA_BASH").map(PathBuf::from), cfg!(windows));
+    let mut fetch = Command::new(&bash);
+    // A direct usr/bin/bash.exe invocation also needs dirname, tar and sha256sum.
+    if cfg!(windows) {
+        let paths = env::var_os("PATH").unwrap_or_default();
+        let dirs = bash.parent().into_iter().map(Path::to_path_buf).chain(env::split_paths(&paths));
+        fetch.env("PATH", env::join_paths(dirs).expect("Git Bash PATH"));
+    }
+    let fetch_status = fetch
+        .arg(bash_path(&spec_dir.join("fetch.sh"), cfg!(windows)))
+        .arg(format!("OUT={}", bash_path(&dir, cfg!(windows))))
         .status()
         .expect("bash to run lan-script/fetch.sh");
     assert!(fetch_status.success(), "fetching pinned lan-script sources failed");

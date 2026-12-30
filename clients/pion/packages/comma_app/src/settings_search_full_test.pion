@@ -39,7 +39,7 @@ fn full_model(platform : comma_app_state::Platform, team~ : Bool = false) -> com
 }
 
 fn full_plan(key : String, mode : String, period : String) -> comma_app_state::BillingPlanRow {
-  comma_app_state::BillingPlanRow::{ key, name: key + " plan", mode, currency: "usd", amount_minor: 2000L, credits: 200000000L, period, package_code: key, package_version: "1" }
+  comma_app_state::BillingPlanRow::{ key, name: key + " plan", mode, currency: "usd", amount_minor: 2000L, credits: 200000000L, period, package_code: key, package_version: "1", sale_multiplier: None }
 }
 
 fn full_doc(i : Int) -> comma_app_state::SharedDocRow {

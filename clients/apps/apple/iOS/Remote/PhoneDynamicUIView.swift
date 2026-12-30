@@ -12,11 +12,26 @@ import CommaCore
     var link: URL?
     var failure: String?
     private(set) var runtimeReady = false
-    private var pending: [String: String] = [:]
-    private var saving = false
-    init(store: CommaStore, workspace: Workspace, ui: PhoneDynamicUI) {
+    @ObservationIgnored private var decodedCir: CirPayload?
+    @ObservationIgnored private var decodedSourceIdentity: ObjectIdentifier?
+    init(store: CommaStore, workspace: Workspace, ui: PhoneDynamicUI, initialProposal: String? = nil) {
         scope = WorkspaceSettingsScope(store: store, workspace: workspace); self.ui = ui
         feed = WorkspaceTopic(store: store, workspace: workspace, topic: "dynamicUi", parameters: Self.feedParameters(ui, workspace: workspace))
+        let key = Self.stateKey(ui, store: store, workspace: workspace)
+        let staged = initialProposal ?? DynamicUIPictures.shared.consumeProposal(for: key)
+        if let staged, !staged.isEmpty, staged.count <= 4000 {
+            proposal = staged
+        }
+    }
+    /// Decodes and caches the CIR payload once per feed update, avoiding repeated JSON decoding in `body`.
+    func resolveCir(from payload: Any) -> CirPayload? {
+        if let obj = payload as AnyObject?, decodedSourceIdentity == ObjectIdentifier(obj) {
+            return decodedCir
+        }
+        let parsed = CirPayloadDecoder.decode(raw: payload)
+        decodedCir = parsed
+        decodedSourceIdentity = (payload as AnyObject?).map(ObjectIdentifier.init)
+        return parsed
     }
     static func feedParameters(_ ui: PhoneDynamicUI, workspace: Workspace) -> [String: Any] {
         ["group": workspace.groupID, "conversation": ui.conversation, "message": ui.message, "index": String(ui.index)]
@@ -30,8 +45,20 @@ import CommaCore
     func loadState() async {
         guard scope.current else { return }
         let key = stateKey
+        let coordinator = DynamicUIPictures.shared
+        _ = await coordinator.flushPendingSave(for: key)
+        guard scope.current, !Task.isCancelled else { return }
+        let versionBeforeRead = coordinator.currentVersion(for: key)
         let value = await scope.store.core.first(["topic": "dynamicUiState", "key": key], read: { CoreJSON(value: $0) })
-        if scope.current, !Task.isCancelled { saved = value ?? CoreJSON(value: nil) }
+        guard scope.current, !Task.isCancelled else { return }
+        if let latestText = coordinator.latestStateText(for: key),
+           coordinator.currentVersion(for: key) > versionBeforeRead || coordinator.hasPendingWrite(for: key) {
+            var merged: [String: Any] = (value?.object as? [String: Any]) ?? [:]
+            merged["state"] = latestText
+            saved = CoreJSON(value: merged)
+        } else {
+            saved = value ?? CoreJSON(value: nil)
+        }
     }
     func receive(_ json: NSDictionary) {
         guard scope.current else { return }
@@ -39,27 +66,35 @@ import CommaCore
         case "ready": runtimeReady = true
         case "request": if let text = json.string("value"), text.count <= 4000 { proposal = text }
         case "open-link":
-            if let text = json.string("url"), text.count <= 4000, let url = URL(string: text), url.scheme == "https", url.user == nil, url.password == nil { link = url }
+            if let text = json.string("url"), CirSecurity.isSafeHttpsUrl(text), let url = URL(string: text) { link = url }
         case "error": failure = String((json.string("reason") ?? String(localized: "Interactive content failed")).prefix(200))
         case "save", "card-state":
             guard let value = json["value"], JSONSerialization.isValidJSONObject([value]), let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]), data.count <= 32768,
                   let text = String(data: data, encoding: .utf8) else { return }
-            let kind = json.string("type") == "save" ? "state" : "cards"
-            pending[kind] = text
-            if !saving { Task { await flush() } }
-        default: break
-        }
-    }
-    private func flush() async {
-        guard !saving else { return }; saving = true; defer { saving = false }
-        while scope.current, let (kind, text) = pending.first {
-            pending[kind] = nil
-            do {
-                _ = try await scope.call("dynamicUiState.save", ["key": stateKey, "kind": kind, "text": text], workspaceParameter: false)
-                DynamicUIPictures.shared.changed(stateKey)
+            let key = stateKey
+            if json.string("type") == "save" {
+                DynamicUIPictures.shared.enqueueImmediateSave(text, for: key, scope: scope)
+                var merged: [String: Any] = (saved.object as? [String: Any]) ?? [:]
+                merged["state"] = text
+                saved = CoreJSON(value: merged)
+                Task { [weak self] in
+                    guard let err = await DynamicUIPictures.shared.flushPendingSave(for: key) else { return }
+                    if let self, self.scope.current { self.failure = err.localizedDescription }
+                }
+            } else {
+                Task { [weak self] in
+                    guard let self, self.scope.current else { return }
+                    do {
+                        _ = try await self.scope.call("dynamicUiState.save", ["key": key, "kind": "cards", "text": text], workspaceParameter: false)
+                        DynamicUIPictures.shared.changed(key)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        if self.scope.current { self.failure = error.localizedDescription }
+                    }
+                }
             }
-            catch is CancellationError { return }
-            catch { failure = error.localizedDescription; return }
+        default: break
         }
     }
     nonisolated static func sheetTitle(
@@ -99,7 +134,31 @@ struct PhoneDynamicUIView: View {
     var body: some View {
         VStack(spacing: GroupedSurface.groupSpacing) {
             if let payload = model.feed.value.object?["ui"], model.feed.value.object?.string("status") == "ready", stateLoaded {
-                PhoneDynamicUIHost(model: model, payload: CoreJSON(value: payload), dark: colorScheme == .dark)
+                if let cir = model.resolveCir(from: payload) {
+                    ScrollView {
+                        CirCardView(
+                            payload: cir,
+                            size: .expanded,
+                            savedState: DynamicUIPictures.decodeSavedState(model.saved),
+                            store: model.scope.store,
+                            callbacks: CirActionCallbacks(
+                                onStateChange: { nextState in
+                                    model.receive(["type": "save", "value": CirValue.object(nextState).toJSON()] as NSDictionary)
+                                },
+                                onRequest: { req in
+                                    model.receive(["type": "request", "value": req] as NSDictionary)
+                                },
+                                onOpenUrl: { url in
+                                    model.receive(["type": "open-link", "url": url.absoluteString] as NSDictionary)
+                                }
+                            )
+                        )
+                        .padding(.vertical, GroupedSurface.margin)
+                    }
+                    .onAppear { model.receive(["type": "ready"] as NSDictionary) }
+                } else {
+                    PhoneDynamicUIHost(model: model, payload: CoreJSON(value: payload), dark: colorScheme == .dark)
+                }
             } else if model.feed.value.object?.string("status") == "failed" {
                 InlineError(message: model.feed.value.object?.string("reason") ?? String(localized: "Couldn’t load interactive content"), dismiss: { dismiss() })
             } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }

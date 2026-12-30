@@ -446,7 +446,8 @@ defmodule SalixVoice.LiveControl.Session do
        when target != nil and type in @aim_actions and is_number(x) and is_number(y) do
     pt = {x, y}
 
-    if not expired?(p.deadline) and p[:aimed_pt] != pt do
+    if P.supports?(target[:capabilities], "point") and not expired?(p.deadline) and
+         p[:aimed_pt] != pt do
       kill_aim(s[:aim_pid])
       device = s.device
 
@@ -894,6 +895,8 @@ defmodule SalixVoice.LiveControl.Session do
 
     hints = %{"ax_controls" => controls(ctx), "device_context" => ctx.target[:device_context]}
     f = Map.merge(Map.delete(f, "ax"), hints)
+    f = Map.put(f, :platform, ctx.target[:platform])
+    f = Map.put(f, :capabilities, ctx.target[:capabilities])
     f = Map.put(f, :standing_memory, ctx[:standing_memory])
     f = Map.put(f, :recent_commands, ctx[:recent_commands])
 
@@ -901,10 +904,26 @@ defmodule SalixVoice.LiveControl.Session do
 
     with {:ok, a, meta} <- ctx.model.next_action(ctx, text, f, history),
          space = meta[:coord_space] || ctx.model.coord_space(ctx),
-         {:ok, a} <- P.project(a, space, f) do
+         {:ok, a} <- project_action(a, space, f) do
       {:ok, a, meta, space, meta[:model_ms] || meta[:elapsed_ms] || now() - start}
     end
   end
+
+  # Reject before coordinate projection or speculative aiming. A draft only
+  # consumes a rejection when the command confirms it.
+  defp project_action(a, space, f) do
+    if supported?(f, a),
+      do: P.project(a, space, f),
+      else: {:ok, %{"type" => a["type"], rejected: "unsupported_action"}}
+  end
+
+  defp supported?(%{capabilities: nil}, _), do: true
+  defp supported?(%{platform: "windows"}, %{"type" => "wait", "until" => _}), do: false
+
+  defp supported?(f, %{"type" => "batch", "steps" => steps}),
+    do: P.supports?(f.capabilities, "batch") and Enum.all?(steps, &supported?(f, &1))
+
+  defp supported?(f, a), do: P.supports?(f.capabilities, a["type"])
 
   defp run(s, cmd, proposal) do
     ctx =
@@ -973,17 +992,21 @@ defmodule SalixVoice.LiveControl.Session do
         act_ms: nil
       }
 
+      sticky = ctx[:fallback] == true or meta[:sticky_fallback] == true
+      ctx = Map.put(ctx, :fallback, sticky)
+
       case admit(s, a, proposal && proposal.deadline) do
         :expired ->
           loop(s, opts, nil)
 
+        {:rejected, reason} ->
+          retry_rejected(ctx, a, reason, opts)
+
         :ok ->
-          sticky = ctx[:fallback] == true or meta[:sticky_fallback] == true
-          next(Map.put(ctx, :fallback, sticky), a, f, timing, opts)
+          next(ctx, a, f, timing, opts)
 
         {:ok, action_id} ->
-          sticky = ctx[:fallback] == true or meta[:sticky_fallback] == true
-          next(Map.put(ctx, :fallback, sticky), a, f, timing, opts, action_id)
+          next(ctx, a, f, timing, opts, action_id)
 
         :abort ->
           :abort
@@ -1007,6 +1030,9 @@ defmodule SalixVoice.LiveControl.Session do
         {:loop_detected, ctx.history}
     end
   end
+
+  defp admit(_s, %{rejected: reason}, deadline),
+    do: if(expired?(deadline), do: :expired, else: {:rejected, reason})
 
   defp admit(_s, %{"type" => type}, deadline) when type in ~w(done handoff zoom),
     do: if(expired?(deadline), do: :expired, else: :ok)
@@ -1153,12 +1179,9 @@ defmodule SalixVoice.LiveControl.Session do
         {:error, r, s.history}
 
       %{"outcome" => "rejected", "reason" => r}
-      when r in ["stale_target", "geom_changed", "wait_timeout"] ->
-        opts = if r == "geom_changed", do: Map.delete(opts, :zoom_rect), else: opts
-        entry = %{step: s.step, action: device_action["type"], outcome: "rejected", reason: r}
-
-        with :continue <- end_act(s, %{}),
-             do: loop(%{s | history: s.history ++ [entry], rejected: s.rejected + 1}, opts, nil)
+      when r in ["stale_target", "geom_changed", "wait_timeout"] or
+             (r == "unsupported_action" and is_map(s.target.capabilities)) ->
+        with :continue <- end_act(s, %{}), do: retry_rejected(s, device_action, r, opts)
 
       %{"outcome" => "rejected", "reason" => r} ->
         with :continue <- end_act(s, %{}), do: {:error, r, s.history}
@@ -1166,6 +1189,12 @@ defmodule SalixVoice.LiveControl.Session do
       _ ->
         {:error, "outcome_unknown", s.history}
     end
+  end
+
+  defp retry_rejected(s, a, reason, opts) do
+    opts = if reason == "geom_changed", do: Map.delete(opts, :zoom_rect), else: opts
+    entry = %{step: s.step, action: a["type"], outcome: "rejected", reason: reason}
+    loop(%{s | history: s.history ++ [entry], rejected: s.rejected + 1}, opts, nil)
   end
 
   defp history_entry(step, a, receipt, f) do

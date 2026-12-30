@@ -7,6 +7,16 @@ export type LodTier = 256 | 1024 | 2048 | 0; // 0 = Full resolution
 
 export const LOD_TIERS: readonly LodTier[] = [256, 1024, 2048, 0] as const;
 export const DEFAULT_LOD_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB
+export const DEFAULT_SOURCE_BLOB_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+
+/**
+ * Distinct LOD cache key for an in-memory video poster before its remote
+ * `poster_path` upload finishes, so it never collides with the video's own
+ * `asset.file_path` blob entry.
+ */
+export function localVideoPosterKey(filePath: string): string {
+  return `local-poster:${filePath}`;
+}
 
 export type DecodedImageSource = ImageBitmap | HTMLImageElement | HTMLCanvasElement;
 
@@ -49,18 +59,31 @@ function closeBitmapIfNeeded(image: DecodedImageSource): void {
 
 export class LodImageCache {
   private readonly maxBytes: number;
+  private readonly maxSourceBlobBytes: number;
   private readonly entries = new Map<string, LodEntry>();
   private readonly inflight = new Set<string>();
   private readonly sourceBlobs = new Map<string, Blob>();
   private totalBytes = 0;
+  private sourceBlobBytes = 0;
   private accessSeq = 0;
 
-  constructor(maxBytes = DEFAULT_LOD_MAX_BYTES) {
+  constructor(
+    maxBytes = DEFAULT_LOD_MAX_BYTES,
+    maxSourceBlobBytes = DEFAULT_SOURCE_BLOB_MAX_BYTES
+  ) {
     this.maxBytes = Math.max(1024 * 1024, maxBytes);
+    this.maxSourceBlobBytes = Math.max(
+      64 * 1024,
+      Math.min(maxSourceBlobBytes, this.maxBytes)
+    );
   }
 
   get byteSize(): number {
     return this.totalBytes;
+  }
+
+  get sourceBlobByteSize(): number {
+    return this.sourceBlobBytes;
   }
 
   get entryCount(): number {
@@ -68,11 +91,62 @@ export class LodImageCache {
   }
 
   registerBlob(assetKey: string, blob: Blob): void {
+    if (!assetKey) return;
+    // LodImageCache only caches still images and lightweight posters, never video streams.
+    if (blob.type.toLowerCase().startsWith("video/")) return;
+    const prev = this.sourceBlobs.get(assetKey);
+    if (prev) {
+      this.sourceBlobBytes = Math.max(0, this.sourceBlobBytes - prev.size);
+      this.sourceBlobs.delete(assetKey);
+    }
     this.sourceBlobs.set(assetKey, blob);
+    this.sourceBlobBytes += blob.size;
+    this.evictSourceBlobsIfNeeded(assetKey);
   }
 
   getBlob(assetKey: string): Blob | undefined {
-    return this.sourceBlobs.get(assetKey);
+    const hit = this.sourceBlobs.get(assetKey);
+    if (!hit) return undefined;
+    // Refresh LRU recency
+    this.sourceBlobs.delete(assetKey);
+    this.sourceBlobs.set(assetKey, hit);
+    return hit;
+  }
+
+  /**
+   * Re-keys already-decoded LOD tiers and source blob from `fromKey` to `toKey`
+   * without re-decoding or flashing blank (e.g. when a local video poster
+   * transitions to its uploaded `poster_path`).
+   */
+  moveAsset(fromKey: string, toKey: string): void {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    const blob = this.sourceBlobs.get(fromKey);
+    if (blob) {
+      this.sourceBlobs.delete(fromKey);
+      this.sourceBlobBytes = Math.max(0, this.sourceBlobBytes - blob.size);
+      if (!this.sourceBlobs.has(toKey)) {
+        this.sourceBlobs.set(toKey, blob);
+        this.sourceBlobBytes += blob.size;
+        this.evictSourceBlobsIfNeeded(toKey);
+      }
+    }
+    for (const tier of LOD_TIERS) {
+      const oldKey = entryKey(fromKey, tier);
+      const entry = this.entries.get(oldKey);
+      if (!entry) continue;
+      this.entries.delete(oldKey);
+      const nextKey = entryKey(toKey, tier);
+      if (this.entries.has(nextKey)) {
+        this.totalBytes -= entry.bytes;
+        closeBitmapIfNeeded(entry.image);
+        continue;
+      }
+      this.entries.set(nextKey, {
+        ...entry,
+        key: nextKey,
+        assetKey: toKey,
+      });
+    }
   }
 
   /**
@@ -175,10 +249,10 @@ export class LodImageCache {
 
     void (async () => {
       try {
-        let blob = this.sourceBlobs.get(assetKey) ?? null;
+        let blob = this.getBlob(assetKey) ?? null;
         if (!blob) {
           blob = await loadBlob();
-          if (blob) this.sourceBlobs.set(assetKey, blob);
+          if (blob) this.registerBlob(assetKey, blob);
         }
         if (!blob) return;
 
@@ -208,6 +282,16 @@ export class LodImageCache {
     }
   }
 
+  private evictSourceBlobsIfNeeded(protectedKey: string): void {
+    if (this.sourceBlobBytes <= this.maxSourceBlobBytes) return;
+    for (const [key, blob] of this.sourceBlobs) {
+      if (this.sourceBlobBytes <= this.maxSourceBlobBytes) break;
+      if (key === protectedKey) continue;
+      this.sourceBlobs.delete(key);
+      this.sourceBlobBytes = Math.max(0, this.sourceBlobBytes - blob.size);
+    }
+  }
+
   dispose(): void {
     for (const entry of this.entries.values()) {
       closeBitmapIfNeeded(entry.image);
@@ -216,6 +300,7 @@ export class LodImageCache {
     this.inflight.clear();
     this.sourceBlobs.clear();
     this.totalBytes = 0;
+    this.sourceBlobBytes = 0;
   }
 }
 

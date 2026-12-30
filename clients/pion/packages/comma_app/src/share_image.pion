@@ -1229,7 +1229,7 @@ let sh_widget_card_corner : Double = 22.0
 ///|
 /// Poster logical height in points for a Home widget (`Regular` 1x1 or `Large` 2x1).
 pub fn widget_share_poster_height(size : comma_app_state::WidgetSize) -> Double {
-  let card_h = if size == comma_app_state::WidgetSize::Regular { sh_widget_regular_side } else { sh_widget_large_height }
+  let card_h = if size == comma_app_state::WidgetSize::Large { sh_widget_large_height } else { sh_widget_regular_side }
   let natural = sh_header_baseline + 4.0 + 32.0 + card_h + 36.0 + sh_footer_chrome
   if natural > 520.0 { natural.ceil() } else { 520.0 }
 }
@@ -1244,10 +1244,11 @@ fn sh_widget_static_face(
   card_w : Double,
   themed : Bool,
 ) -> Unit {
-  let large = w.size == comma_app_state::WidgetSize::Large
+  let wide = w.size != comma_app_state::WidgetSize::Small
+  let compact = w.size == comma_app_state::WidgetSize::Medium
   let _ = body.fill().clips(view::Live::Is(true)).presses(view::Live::Is(false)).points(view::Live::Is(false))
   if w.page is Some(p) {
-    let view_size = if large { ViewSize::Large } else { ViewSize::Regular }
+    let view_size = match w.size { comma_app_state::WidgetSize::Small => ViewSize::Small; comma_app_state::WidgetSize::Medium => ViewSize::Medium; comma_app_state::WidgetSize::Large => ViewSize::Large }
     let _ = duv_tile_part(body, view_size)
     if !page_is_card(w) {
       let _ = body.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_md))
@@ -1261,23 +1262,23 @@ fn sh_widget_static_face(
     comma_app_state::HomeWidgetKind::HomeBuiltin("meetings") => {
       let day = signals::untracked(fn() { compute_static_meetings_day(m) })
       let card = MeetingsCard::new_static(m, ink, fn() { day })
-      if large {
-        card.large(body, fn() { card_w }, WidgetLinks::new(), fn() { 0.0 }, open=fn() { () })
+      if wide {
+        card.large(body, fn() { card_w }, WidgetLinks::new(), fn() { 0.0 }, open=fn() { () }, compact~)
       } else {
         card.regular(body, fn() { card_w }, WidgetLinks::new(), fn() { 0.0 })
       }
     }
     comma_app_state::HomeWidgetKind::HomeBuiltin(_) => {
       let rows = signals::untracked(fn() { compute_static_collabs(m) })
-      if large {
-        collabs_large_face(body, m, ink, fn() { rows }, fn() { 0.0 }, static_preview=true)
+      if wide {
+        collabs_large_face(body, m, ink, fn() { rows }, fn() { 0.0 }, static_preview=true, compact~)
       } else {
         collabs_regular_face(body, m, ink, fn() { rows }, fn() { 0.0 }, static_preview=true)
       }
     }
     comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) => {
       let snap_task = signals::untracked(fn() { comma_app_state::find_task(m.tasks.get(), task_id) })
-      loop_card_face(body, m, ink, task_id, w.title, large, fn() { 0.0 }, static_preview=true, task_override=fn() { snap_task })
+      loop_card_face(body, m, ink, task_id, w.title, wide, fn() { 0.0 }, static_preview=true, task_override=fn() { snap_task })
     }
     comma_app_state::HomeWidgetKind::HomePage => ()
   }
@@ -1398,6 +1399,19 @@ pub fn widget_share_poster_ground(wp : WidgetSharePayload) -> Int64 {
     0x141518FFL
   } else {
     sh_paper
+  }
+}
+
+///|
+/// Resolved QR plate ground and ink hex for `wp` (dark surface + light dots on dark posters, white + dark ink on light posters).
+pub fn widget_share_poster_qr_colors(wp : WidgetSharePayload) -> (Int64, String) {
+  let tokens = comma_app_state::derive_space_chrome_tokens(wp.theme, wp.is_dark)
+  let themed = wp.theme.points.length() > 0
+  if tokens.is_dark {
+    let plate = if themed { space_card_ground(tokens) } else { 0x1E2025FFL }
+    (plate, "#F4F5F7")
+  } else {
+    (0xFFFFFFFFL, sh_hex6(sh_ink))
   }
 }
 
@@ -1540,9 +1554,9 @@ pub fn widget_share_poster_node(
   )
   let initial_themed = wp.theme.points.length() > 0
   let has_own_card = page_is_card(wp.widget)
-  let is_regular = wp.widget.size == comma_app_state::WidgetSize::Regular
+  let is_regular = wp.widget.size == comma_app_state::WidgetSize::Small
   let card_w = if is_regular { sh_widget_regular_side } else { sh_content_width }
-  let card_h = if is_regular { sh_widget_regular_side } else { sh_widget_large_height }
+  let card_h = if wp.widget.size == comma_app_state::WidgetSize::Large { sh_widget_large_height } else { sh_widget_regular_side }
   let card_x = (sh_page_width - card_w) / 2.0
   let header_bottom = sh_header_baseline + 4.0
   let natural = header_bottom + 32.0 + card_h + 36.0 + sh_footer_chrome
@@ -1622,21 +1636,31 @@ pub fn widget_share_poster_node(
         let _ = lk.over(view::Live::Is(true), edges=(Some(sh_page_margin), Some(qr_y + sh_qr_side - lockup_h), None, None)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(lockup_h)))
         let _ = ui_svg::svg_node(lk, view::Live::By(fn() { "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1465 251\"><path fill=\"\{sh_hex6(primary_ink_fn())}\" d=\"\{sh_comma_lockup_path}\"/></svg>" }), width=w, height=lockup_h)
       })
+      let qr_plate_ground_fn = fn() -> Int64 {
+        if is_dark_fn() { card_ground_fn() } else { 0xFFFFFFFFL }
+      }
+      let qr_plate_edge_fn = fn() -> Int64 {
+        if is_dark_fn() { card_edge_fn() } else { 0x1A1B1E14L }
+      }
+      let qr_ink_hex_fn = fn() -> String {
+        if is_dark_fn() { "#F4F5F7" } else { sh_hex6(sh_ink) }
+      }
       let plate_x = sh_page_margin + sh_content_width - sh_plate_width
       let _ = page.box(fn(pl : view::View) -> Unit {
-        let _ = pl.over(view::Live::Is(true), edges=(Some(plate_x), Some(footer_top), None, None)).width(view::Live::Is(Some(sh_plate_width))).height(view::Live::Is(Some(sh_plate_height))).radius(view::Live::Is(6.0)).ground(view::Live::Is(0xFFFFFFFFL)).edge(view::Live::By(fn() { (0.5, if is_dark_fn() { 0xFFFFFF24L } else { 0x1A1B1E14L }) }))
+        let _ = pl.over(view::Live::Is(true), edges=(Some(plate_x), Some(footer_top), None, None)).width(view::Live::Is(Some(sh_plate_width))).height(view::Live::Is(Some(sh_plate_height))).radius(view::Live::Is(6.0)).ground(view::Live::By(qr_plate_ground_fn)).edge(view::Live::By(fn() { (0.5, qr_plate_edge_fn()) }))
       })
       for apple in [true, false] {
         let x = if apple { plate_x + sh_qr_plate_pad } else { sh_page_margin + sh_content_width - sh_qr_plate_pad - sh_qr_side }
-        match share_qr_svg(if apple { comma_ios_store_url } else { comma_android_store_url }, apple, sh_hex6(sh_ink)) {
-          Some(svg) => {
-            let _ = page.box(fn(q : view::View) -> Unit {
-              let _ = q.over(view::Live::Is(true), edges=(Some(x), Some(qr_y), None, None)).width(view::Live::Is(Some(sh_qr_side))).height(view::Live::Is(Some(sh_qr_side)))
-              let _ = ui_svg::svg_node(q, view::Live::Is(svg), width=sh_qr_side, height=sh_qr_side)
-            })
-          }
-          None => ()
-        }
+        let url = if apple { comma_ios_store_url } else { comma_android_store_url }
+        let _ = page.box(fn(q : view::View) -> Unit {
+          let _ = q.over(view::Live::Is(true), edges=(Some(x), Some(qr_y), None, None)).width(view::Live::Is(Some(sh_qr_side))).height(view::Live::Is(Some(sh_qr_side)))
+          let _ = ui_svg::svg_node(q, view::Live::By(fn() {
+            match share_qr_svg(url, apple, qr_ink_hex_fn()) {
+              Some(svg) => svg
+              None => ""
+            }
+          }), width=sh_qr_side, height=sh_qr_side)
+        })
       }
     })
   })

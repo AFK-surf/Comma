@@ -2064,7 +2064,7 @@ static inline int js_exepath(char *buffer, size_t *size_ptr) {
     return 0;
 
 error:
-    free(utf16_buffer);
+    free(utf16_buffer); /* nosem: c.lang.security.double-free -- error label is only reached before the free on the success path, which returns 0 */
     return -1;
 }
 #elif defined(__APPLE__)

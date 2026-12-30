@@ -1166,12 +1166,15 @@ fn Core::api_request_within(
   }
 }
 
-fn Core::open_stream(self : Core, path : String) -> Option[Int] {
+fn Core::open_stream(self : Core, path : String, language~ : String = "") -> Option[Int] {
   match self.lease() {
     None => None
     Some(lease) => {
       let id = self.fresh_id()
       let headers : Array[(String, String)] = [("accept", "text/event-stream")]
+      if language != "" {
+        headers.push(("accept-language", language))
+      }
       for x in comma_protocol::client_headers(Some(self.info.client)) {
         headers.push(x)
       }

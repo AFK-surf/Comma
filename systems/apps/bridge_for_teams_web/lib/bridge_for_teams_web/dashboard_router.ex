@@ -343,9 +343,16 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       get("/usage", DashboardAPIController, :project_usage)
       get("/stillfail", DashboardAPIController, :project_stillfail)
       post("/stillfail/line", DashboardAPIController, :connect_project_stillfail)
+      post("/stillfail/attach", DashboardAPIController, :attach_project_stillfail)
       post("/stillfail/reuse", DashboardAPIController, :reuse_project_stillfail)
       put("/stillfail/takeover", DashboardAPIController, :set_project_stillfail_takeover)
       delete("/stillfail/stations", DashboardAPIController, :disconnect_project_stillfail)
+
+      delete(
+        "/stillfail/stations/:device_id/pending",
+        DashboardAPIController,
+        :cancel_pending_project_stillfail_station
+      )
 
       delete(
         "/stillfail/stations/:device_id",
@@ -514,6 +521,12 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
         :update_project_connect_member_scope
       )
 
+      put(
+        "/connections/:provider/:connect_id/audience-exemptions",
+        DashboardAPIController,
+        :update_project_connect_audience_exemptions
+      )
+
       post(
         "/connections/:provider/:connect_id/member-grants",
         DashboardAPIController,
@@ -613,6 +626,13 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       post("/loops/:loop_id/pause", DashboardAPIController, :pause_project_loop)
       post("/loops/:loop_id/resume", DashboardAPIController, :resume_project_loop)
       post("/loops/:loop_id/end", DashboardAPIController, :end_project_loop)
+
+      post(
+        "/loops/presets/:preset_key/restore",
+        DashboardAPIController,
+        :restore_project_loop_preset
+      )
+
       get("/settings", DashboardAPIController, :project_settings)
       patch("/settings", DashboardAPIController, :update_project_settings)
       put("/settings/department", DashboardAPIController, :put_project_department)
@@ -1246,14 +1266,14 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # Integrations page is its messaging section), Settings (Access is a
     # section of it), and the retired Websites page, which opens the Overview.
     for page <-
-          ~w(agents devices plugins skills usage tasks schedules settings access websites stillfail) do
+          ~w(agents devices plugins skills usage tasks schedules settings access websites) do
       get("/orgs/:org/projects/:id/#{page}", SPAController, :index)
     end
 
-    # The onboarding integrations step links to its swarm's messaging setup,
-    # so Connections (and its retired Integrations address) skip the
-    # first-run gate.
-    for page <- ~w(connections integrations) do
+    # The onboarding steps link to the swarm's messaging and Monoid setup,
+    # so Connections (and its retired Integrations address) and Monoid
+    # (stillfail) skip the first-run gate.
+    for page <- ~w(connections integrations stillfail) do
       get("/orgs/:org/projects/:id/#{page}", SPAController, :before_onboarding)
     end
 

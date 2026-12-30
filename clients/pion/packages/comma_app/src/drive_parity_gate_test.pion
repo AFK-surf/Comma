@@ -348,6 +348,22 @@ test "P2-312 Drive: the window back in front reads Drive again; a new file shows
   t.dispose()
 }
 
+test "Drive transfers: a finished Windows download has a Show in Folder button for its saved path" {
+  let win = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), platform=comma_app_state::Platform::Windows)
+  let (m, fx, t) = dg_drive([dg_file("doc", "report.pdf")], m=win)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("doc")))
+  let path = "C:/Users/lin/Downloads/report.pdf"
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(m.ui.transfers.get()[0].id, comma_app_state::TransferStage::Moved(path))))
+  t.click(view::Role::Button, label=msg("drive_toolbar_transfer"))
+  t.run_for(500.0)
+  let row = t.get(view::Role::Group, label="drive-transfer:report.pdf")
+  debug_assert(t.query(view::Role::Button, label=msg("file_download_reveal_in_finder"), within=row) is None, "no Finder on Windows")
+  t.assert_ui_craft()
+  t.click(view::Role::Button, label=msg("file_download_show_in_folder"), within=row)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RevealPath(path)), "show the saved download")
+  t.dispose()
+}
+
 test "P1-042 P2-195 P2-406 Transfers: 12 rows scroll inside 500; Upload and Download tabs with their counts; a failed one retried; a finished one shown in its folder; the panel fades up in and out, clear of the preview" {
   let files : Array[comma_app_state::DriveFile] = []
   for i in 0..<12 {

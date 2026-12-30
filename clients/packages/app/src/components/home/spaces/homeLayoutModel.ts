@@ -609,7 +609,7 @@ export const homeLoopWidget = (
     : `loop-${loop.id}`,
   spaceId,
   kind: loop.scheduled ? "schedule_ui" : "loop_ui",
-  size: "regular",
+  size: "small",
   loopId: loop.id,
 });
 

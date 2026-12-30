@@ -278,7 +278,7 @@ export function HomeSpaces({
   const [lastReplied, setLastReplied] = useState<{
     id: string;
     view: HomeWidgetView;
-    size: "regular" | "large";
+    size: HomeWidgetSize;
   }>();
   const nowReplied = dockedReplyId === undefined ? undefined : views.get(dockedReplyId);
   const nowRepliedSize =

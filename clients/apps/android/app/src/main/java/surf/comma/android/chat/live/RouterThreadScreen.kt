@@ -324,7 +324,7 @@ internal class RouterThreadScreen(
                 val attachments = cards?.chat?.map { chat ->
                     if (sameRouterChat(chat.scope, scope)) chat.questionAttachments else emptyMap()
                 }?.distinctUntilChanged() ?: flowOf(emptyMap())
-                val pictures = surf.comma.android.dynamicui.DynamicUiPictures.get().version
+                val pictures = surf.comma.android.dynamicui.DynamicUiInlineStore.get().version
                 combine(threads.thread(scope, rootMessageId), images, requests, attachments, pictures) { detail, shown, all, attached, drawn ->
                     // Requests read for another account, Workspace or conversation are not this thread's; of the Router
                     // conversation's requests, the thread shows those its own messages asked for.

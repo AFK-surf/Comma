@@ -561,14 +561,14 @@ test "point_ask: the panel's window never moves or resizes; ended, it stays for 
   debug_assert(panel > 0 && h.taken.untracked(), "the panel has the label")
   // 1. From the composer to the card: the window as it was, the card where its side has it.
   let column = h.column; let overlay = h.overlay
-  debug_assert(column.1 == 0.0 && column.3 == 800.0 && column.2 < 1200.0, "a column as tall as the display")
+  debug_assert(column.0 == 0.0 && column.1 == 0.0 && column.2 == 1200.0 && column.3 == 800.0, "the panel spans the selection display")
   framed.clear()
   mouse.clear()
   t.in_window(panel,fn() { t.type_text("Why?"); t.key(ui::key_enter) })
   debug_assert(h.overlay == 0 && h.fading == overlay && ui::window_visible_of(overlay) && mouse.contains((overlay, true)), "sent: the box fades, no click taken")
   t.run_for(400.0)
   debug_assert(h.fading == 0 && h.kept == overlay && !ui::window_visible_of(overlay), "faded: hidden, kept for the next")
-  debug_assert(h.state.untracked().question() == "Why?" && h.place.untracked().unwrap_or(comma_app::PointPlace::{ card: (0.0,0.0,0.0), overlay: (0.0,0.0), room: (0.0,0.0), tallest: 0.0 }).card.1 == 168.0, "sent, under its target")
+  debug_assert(h.state.untracked().question() == "Why?" && h.place.untracked().unwrap_or(comma_app::PointPlace::{ card: (0.0,0.0,0.0), room: (0.0,0.0), tallest: 0.0, work_y: (0.0, 0.0), moved: false, held: false }).card.1 == 168.0, "sent, under its target")
   debug_assert((match h.place.untracked() { Some(p) => p.tallest; None => 0.0 }) == h.work.3 - 24.0 && h.work.3 > 700.0, "as tall as its display lets it be")
   debug_assert(!framed.contains(panel) && h.column == column, "the window neither moved nor resized")
   // 2. Closed: the selection is over at once, its window in sight till the panel is back.
@@ -947,7 +947,7 @@ test "B9 opening either overlay releases the other and stale selection events ca
 
 test "B10 bridge selection coexists with Quick CUA while a user selection excludes it" {
   let (t, h, c) = point_pair()
-  let open = PointDrive::{ op: "open", x: None, y: 0.0, w: 0.0, h: 0.0, expected: 0, text: "" }
+  let open = PointDrive::{ op: "open", physical: false, x: None, y: 0.0, w: 0.0, h: 0.0, expected: 0, text: "" }
   debug_assert(c.cua.summon(), "QCC active")
   h.drive(point_job(open, (h.now_ms)()))
   debug_assert(h.overlay > 0 && c.close_at < 0L, "bridge must not close QCC")
@@ -1080,10 +1080,10 @@ test "point_ask: Windows shortcut, monitor alignment, top inset, focus refusal, 
   qc_assert_capture(ov_spec, false)
   debug_assert(ov_spec.contains("\"minW\":1,\"minH\":1"), "Windows overlay spec sets minW/minH=1")
 
-  // 3. Hover + pick on Windows opens aligned panel and accepts win.chrome context.
+  // 3. Hover + pick on Windows opens the panel already aligned in enter_selection (no async move_to_cursor on pick) and accepts win.chrome context.
+  let after_enter = events.length()
   h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
     raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.chrome\",\"app_name\":\"Google Chrome\",\"summary\":\"Submit\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}}" })
-  events.clear()
   h.read(true)
   debug_assert(h.panel > 0, "panel opened on Windows pick")
   let pn_id = h.panel.to_string()
@@ -1091,9 +1091,9 @@ test "point_ask: Windows shortcut, monitor alignment, top inset, focus refusal, 
   let mut p_frame = -1
   for i, ev in events {
     if ev == "move:" + pn_id && p_move < 0 { p_move = i }
-    if ev.starts_with("frame:" + pn_id + ":") && p_frame < 0 { p_frame = i }
+    if i >= after_enter && ev.starts_with("frame:" + pn_id + ":") && p_frame < 0 { p_frame = i }
   }
-  debug_assert(p_move >= 0 && p_frame > p_move, "panel aligns monitor before framing on Windows: " + events.join(" | "))
+  debug_assert(p_move >= 0 && p_move < after_enter && p_frame >= after_enter && p_frame > p_move, "panel aligned synchronously in enter_selection before pick framing on Windows: " + events.join(" | "))
   h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
     raw: "{\"app\":{\"bundle_id\":\"win.chrome\",\"name\":\"Google Chrome\"},\"window\":{\"title\":\"Docs\"},\"target\":{\"role\":\"AXButton\",\"title\":\"Submit\",\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}},\"siblings\":[\"Cancel\"],\"editable\":false,\"has_selection\":false}" })
   debug_assert(h.context.is_some() && h.state.untracked().editable_mode == "", "Windows text-pointing context accepted")
@@ -1336,4 +1336,590 @@ test "point_ask: shortcut rebind keeps previous key atomically, syncs held confl
 
   h.shutdown()
   t.dispose()
+}
+
+test "point_ask: point_ask_panel_rect with held clamps to all 4 edges, grows downward, pushes up at bottom, and returns when shorter" {
+  let work = (0.0, 25.0, 1440.0, 875.0)
+  let target = (500.0, 120.0, 300.0, 60.0)
+  let side = point_ask_side(target, work)
+  let small = comma_app::point_input_height()
+  let tall = comma_app::point_card_tallest()
+
+  // 1. Interior held top-left: grows downward from pinned (x, y).
+  let p = Some((200.0, 180.0))
+  let r_small = point_ask_panel_rect(target, work, side, small, held=p)
+  let r_tall = point_ask_panel_rect(target, work, side, tall, held=p)
+  debug_assert(r_small.0 == 200.0 && r_small.1 == 180.0 && r_small.3 == small, "short card at held top-left")
+  debug_assert(r_tall.0 == 200.0 && r_tall.1 == 180.0 && r_tall.3 == tall, "tall card grows down from held top-left")
+
+  // 2. Clamping on all 4 work-area edges with 12px margin.
+  let tl = point_ask_panel_rect(target, work, side, small, held=Some((-300.0, -50.0)))
+  debug_assert(tl.0 == 12.0 && tl.1 == 37.0, "clamped to top-left with 12px margin: (\{tl.0}, \{tl.1})")
+  let br = point_ask_panel_rect(target, work, side, 220.0, held=Some((2000.0, 2000.0)))
+  debug_assert(br.0 == 1440.0 - br.2 - 12.0 && br.1 == 25.0 + 875.0 - 220.0 - 12.0, "clamped to bottom-right with 12px margin: (\{br.0}, \{br.1})")
+
+  // 3. Pinned near bottom: grows up when hitting bottom edge, returns to pinned top-left when height shrinks.
+  let low = Some((300.0, 720.0))
+  let low_short = point_ask_panel_rect(target, work, side, small, held=low)
+  let low_tall = point_ask_panel_rect(target, work, side, tall, held=low)
+  let low_back = point_ask_panel_rect(target, work, side, 120.0, held=low)
+  debug_assert(low_short.1 == 720.0, "short fits at pinned y=720")
+  debug_assert(low_tall.1 == 25.0 + 875.0 - tall - 12.0 && low_tall.1 < 720.0, "tall pushes up keeping 12px bottom margin")
+  debug_assert(low_back.1 == 720.0, "shrinking returns to pinned y=720")
+}
+
+test "point_ask: dragging pill and card header moves card with zero window_set_frame, tracks hit-rects, clamps release, preserves focus, resets on cancel, and scales at 1.5x/2.0x" {
+  ui::set_reduced_motion(Some(true))
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
+    h.locked = fn() { false }; h.revoked = fn() { false }
+    h.cursor = fn() { Some((520.0, 130.0)) }
+    h.full = fn() { (0.0, 0.0, 1200.0, 800.0) }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
+  app.settle(); h.sync_from_core()
+  let native = hostapi::host_ext()
+  let framed : Array[Int] = []
+  let prev_set_frame = native.window_set_frame
+  native.window_set_frame = fn(wid : Int, x : Double, y : Double, w : Double, height : Double) {
+    framed.push(wid)
+    prev_set_frame(wid, x, y, w, height)
+  }
+  let pick = fn(bx : Double, by : Double) {
+    h.driven_display = Some(PointDisplay::{ full: (0.0, 0.0, 1200.0, 800.0), work: (0.0, 25.0, 1200.0, 775.0), scale: 0.0 })
+    h.enter_selection()
+    for on in [false, true] {
+      h.read(on)
+      let raw = if on {
+        "{\"app\":{\"bundle_id\":\"app.charts\",\"name\":\"Charts\"},\"window\":{},\"target\":{\"bounds\":{\"x\":" + bx.to_string() + ",\"y\":" + by.to_string() + ",\"w\":300,\"h\":60}},\"siblings\":[]}"
+      } else {
+        "{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"Second\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":" + bx.to_string() + ",\"y\":" + by.to_string() + ",\"w\":300,\"h\":60}}"
+      }
+      h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: on, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw })
+      t.run_for(32.0)
+    }
+    h.work = (0.0, 25.0, 1200.0, 775.0)
+    if h.panel > 0 {
+      t.set_window_beside_size(h.panel, 1200.0, 800.0)
+      h.choose_place()
+      h.put_card(comma_app::point_input_height())
+      t.frame(ms=16.0)
+    }
+  }
+  let place_now = fn() -> comma_app::PointPlace {
+    h.place.untracked().unwrap_or(comma_app::PointPlace::{ card: (0.0, 0.0, 0.0), room: (0.0, 0.0), tallest: 0.0, work_y: (0.0, 0.0), moved: false, held: false })
+  }
+
+  pick(400.0, 100.0)
+  let panel = h.panel
+  debug_assert(panel > 0 && h.column == (0.0, 0.0, 1200.0, 800.0), "full-display panel window")
+  framed.clear()
+
+  // 1. Plain click on pill left icon zone without movement must NOT pin.
+  let p0 = place_now()
+  t.in_window(panel, fn() {
+    t.tap(p0.card.0 + 20.0, p0.card.1 + 22.0)
+    t.frame(ms=16.0)
+  })
+  debug_assert(h.held.is_none() && !place_now().moved && place_now().card == p0.card, "plain click does not pin")
+
+  // 2. Drag pill left icon zone -> card + hit-rects move 1:1, zero window_set_frame, focus stays on input.
+  t.in_window(panel, fn() {
+    t.hold_drag(p0.card.0 + 20.0, p0.card.1 + 22.0, p0.card.0 - 80.0, p0.card.1 + 82.0, steps=4)
+    t.frame(ms=16.0)
+  })
+  let mid_pill = place_now()
+  debug_assert(mid_pill.moved && mid_pill.held, "during drag: moved=true, held=true")
+  debug_assert((mid_pill.card.0 - (p0.card.0 - 100.0)).abs() < 0.5 && (mid_pill.card.1 - (p0.card.1 + 60.0)).abs() < 0.5, "pill moved 1:1: p0=(\{p0.card.0},\{p0.card.1}) mid=(\{mid_pill.card.0},\{mid_pill.card.1})")
+  let hits_mid = t.window_hit_rects(panel)
+  debug_assert(hits_mid.length() == 1 && (hits_mid[0].0 - mid_pill.card.0).abs() < 0.5 && (hits_mid[0].1 - mid_pill.card.1).abs() < 0.5, "hit-rects follow pill mid-drag")
+  t.in_window(panel, fn() {
+    t.release(p0.card.0 - 80.0, p0.card.1 + 82.0)
+    t.frame(ms=16.0)
+  })
+  let after_pill = place_now()
+  debug_assert(after_pill.moved && !after_pill.held && h.held.is_some(), "after release: moved=true, held=false")
+  debug_assert(!framed.contains(panel), "zero window_set_frame during pill drag")
+
+  // 3. Type immediately after drag without clicking input -> submit -> card expands downward from pinned top-left.
+  t.in_window(panel, fn() {
+    t.type_text("Why?")
+    t.key(ui::key_enter)
+    t.run_for(64.0)
+  })
+  let expanded = place_now()
+  debug_assert(h.state.untracked().question() == "Why?", "typing immediately after drag submitted question")
+  debug_assert((expanded.card.0 - after_pill.card.0).abs() < 0.5 && (expanded.card.1 - after_pill.card.1).abs() < 0.5, "expanded card keeps pinned top-left")
+  let hits_exp = t.window_hit_rects(panel)
+  debug_assert(hits_exp.length() == 1 && hits_exp[0].3 > comma_app::point_input_height() + 40.0, "hit-rect height grew with expanded card")
+
+  // 4. Drag expanded card near bottom so streaming pushes it upward, then shrinking returns it to pinned y.
+  let near_bottom_y = 670.0
+  t.in_window(panel, fn() {
+    t.drag(expanded.card.0 + 120.0, expanded.card.1 + 22.0, expanded.card.0 + 120.0, near_bottom_y + 22.0, steps=4)
+    t.frame(ms=16.0)
+  })
+  let pinned_low = place_now()
+  let pinned_y = match h.held { Some((_, y)) => y; None => 0.0 }
+  debug_assert(pinned_y > 500.0 && (pinned_low.card.1 - pinned_y).abs() < 0.5, "card dragged near bottom: \{pinned_y}")
+  let mut long_reply = ""
+  for i in 0..<14 {
+    long_reply = long_reply + "Paragraph " + i.to_string() + " with enough text to push the card taller.\n\n"
+  }
+  h.state.set(h.state.untracked().answered("ans-long", long_reply))
+  t.run_for(64.0)
+  let pushed = place_now()
+  let hits_pushed = t.window_hit_rects(panel)
+  debug_assert(pushed.card.1 < pinned_y - 20.0, "growing near bottom shifts card upward: \{pushed.card.1} < \{pinned_y}")
+  debug_assert((pushed.card.1 + hits_pushed[0].3 - (25.0 + 775.0 - 12.0)).abs() <= 1.0, "pushed-up card keeps 12px bottom margin")
+  // Shrink card back down (failed state) -> returns toward pinned_y.
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), messages: [comma_app::PointSaid::{ id: "ask-0", mine: true, text: "Why?" }], awaiting: false, failed: true })
+  t.run_for(64.0)
+  let shrunk = place_now()
+  debug_assert(shrunk.card.1 > pushed.card.1 + 20.0 && (shrunk.card.1 - pinned_y).abs() <= 1.0, "shrinking returns to pinned top-left: \{shrunk.card.1} vs \{pinned_y}")
+
+  // 5. Wild out-of-bounds drag past right & bottom edges -> clamped on release with zero off-screen drift on next drag.
+  t.in_window(panel, fn() {
+    t.drag(shrunk.card.0 + 120.0, shrunk.card.1 + 22.0, 2400.0, 1800.0, steps=5)
+    t.frame(ms=16.0)
+  })
+  let clamped = place_now()
+  let max_x = 1200.0 - clamped.card.2 - 12.0
+  debug_assert((clamped.card.0 - max_x).abs() < 0.5, "clamped to right edge with 12px margin: \{clamped.card.0} vs \{max_x}")
+  let held_clamped = h.held.unwrap_or((0.0, 0.0))
+  debug_assert((held_clamped.0 - clamped.card.0).abs() < 0.5 && (held_clamped.1 - clamped.card.1).abs() < 0.5, "release snapped held to clamped rect")
+  // Subsequent drag 40px left moves immediately by 40px (no off-screen dead zone).
+  t.in_window(panel, fn() {
+    t.drag(clamped.card.0 + 120.0, clamped.card.1 + 22.0, clamped.card.0 + 80.0, clamped.card.1 + 22.0, steps=3)
+    t.frame(ms=16.0)
+  })
+  let nudged = place_now()
+  debug_assert((nudged.card.0 - (clamped.card.0 - 40.0)).abs() < 0.5, "zero drift after out-of-bounds release: \{nudged.card.0} vs \{clamped.card.0 - 40.0}")
+  debug_assert(!framed.contains(panel), "still zero window_set_frame across all drags and resizes")
+
+  // 6. Drag header then immediately type without clicking input (after clearing failed state so composer is visible).
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), failed: false })
+  t.run_for(32.0)
+  t.in_window(panel, fn() {
+    t.click(view::Role::TextField, label=comma_app::msg("point_to_ask_question"))
+    t.frame(ms=16.0)
+    let cur = place_now()
+    t.drag(cur.card.0 + 120.0, cur.card.1 + 22.0, cur.card.0 + 60.0, cur.card.1 + 22.0, steps=3)
+    t.frame(ms=16.0)
+    t.type_text("next question")
+    t.frame(ms=16.0)
+    debug_assert(t.field_words() == "next question", "typing after card header drag keeps focus: " + t.field_words())
+  })
+
+  // 7. Multi-DPI scales (1.5x and 2.0x): dragging moves 1:1 in logical points and hit-rects stay in logical points.
+  for scale in [1.5, 2.0] {
+    t.set_window_beside_scale(panel, scale)
+    t.frame(ms=16.0)
+    let before = place_now()
+    t.in_window(panel, fn() {
+      t.drag(before.card.0 + 120.0, before.card.1 + 22.0, before.card.0 + 70.0, before.card.1 - 30.0, steps=4)
+      t.frame(ms=16.0)
+    })
+    let after = place_now()
+    let hr = t.window_hit_rects(panel)
+    debug_assert((after.card.0 - (before.card.0 - 50.0)).abs() < 0.5 && (after.card.1 - (before.card.1 - 52.0)).abs() < 0.5, "scale \{scale} moves 1:1 in logical points")
+    debug_assert(hr.length() == 1 && (hr[0].0 - after.card.0).abs() < 0.5 && (hr[0].1 - after.card.1).abs() < 0.5, "scale \{scale} hit-rect matches logical points")
+  }
+  debug_assert(!framed.contains(panel), "zero window_set_frame at 1.5x/2.0x")
+
+  // 8. cancel() resets held/grab so the next selection re-anchors automatically.
+  h.cancel()
+  debug_assert(h.held.is_none() && h.grab.is_none() && !h.dragging, "cancel clears drag state")
+  pick(100.0, 100.0)
+  let fresh = place_now()
+  debug_assert(!fresh.moved && !fresh.held && h.held.is_none(), "next selection is unmoved")
+  debug_assert((fresh.card.0 - 40.0).abs() < 0.5 && (fresh.card.1 - 168.0).abs() < 0.5, "next selection re-anchored to new target: (\{fresh.card.0}, \{fresh.card.1})")
+
+  native.window_set_frame = prev_set_frame
+  h.shutdown()
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask: animated hit-rects match drawn frame, mid-easing grab has zero vertical jump, mid-easing exit freezes top, hold_drag survives streaming + Off" {
+  ui::set_reduced_motion(Some(false))
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
+    h.locked = fn() { false }; h.revoked = fn() { false }
+    h.cursor = fn() { Some((520.0, 130.0)) }
+    h.full = fn() { (0.0, 0.0, 1200.0, 800.0) }
+    h.work_of = fn(_) { (0.0, 25.0, 1200.0, 775.0) }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
+  app.settle(); h.sync_from_core()
+  let pick = fn(bx : Double, by : Double) {
+    h.enter_selection()
+    for on in [false, true] {
+      h.read(on)
+      let raw = if on {
+        "{\"app\":{\"bundle_id\":\"app.charts\",\"name\":\"Charts\"},\"window\":{},\"target\":{\"bounds\":{\"x\":" + bx.to_string() + ",\"y\":" + by.to_string() + ",\"w\":300,\"h\":60}},\"siblings\":[]}"
+      } else {
+        "{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"Second\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":" + bx.to_string() + ",\"y\":" + by.to_string() + ",\"w\":300,\"h\":60}}"
+      }
+      h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: on, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw })
+      t.run_for(32.0)
+    }
+    if h.panel > 0 {
+      t.set_window_beside_size(h.panel, 1200.0, 800.0)
+      t.run_for(320.0)
+    }
+  }
+  let place_now = fn() -> comma_app::PointPlace {
+    h.place.untracked().unwrap_or(comma_app::PointPlace::{ card: (0.0, 0.0, 0.0), room: (0.0, 0.0), tallest: 0.0, work_y: (0.0, 0.0), moved: false, held: false })
+  }
+  // Find the panel's drawn card rect (main_panel_bg) inside the panel window.
+  let drawn_card = fn(panel_wid : Int) -> (Double, Double, Double, Double) {
+    let best = signals::ref_new((0.0, 0.0, 0.0, 0.0))
+    t.in_window(panel_wid, fn() {
+      for r in t.drawn_rects() {
+        if r.4 == comma_ui::colors().main_panel_bg && r.2 * r.3 > best.v.2 * best.v.3 {
+          best.v = (r.0, r.1, r.2, r.3)
+        }
+      }
+    })
+    best.v
+  }
+
+  // 1. Drag pill to mid-screen, submit, and verify intermediate expand frames keep window_hit_rects aligned with drawn frame.
+  pick(400.0, 100.0)
+  let panel = h.panel
+  let p0 = place_now()
+  t.in_window(panel, fn() {
+    t.drag(p0.card.0 + 20.0, p0.card.1 + 22.0, 300.0 + 20.0, 260.0 + 22.0, steps=4)
+    t.frame(ms=16.0)
+  })
+  t.in_window(panel, fn() {
+    t.type_text("Why?")
+    t.key(ui::key_enter)
+  })
+  let mut saw_mid_expand = false
+  for _ in 0..<18 {
+    t.frame(ms=16.0)
+    let hr = t.window_hit_rects(panel)
+    let dc = drawn_card(panel)
+    let sh = h.shown.unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(hr.length() == 1, "hit-rect always single rect during expand")
+    debug_assert((hr[0].0 - dc.0).abs() < 0.5 && (hr[0].1 - dc.1).abs() < 0.5 && (hr[0].2 - dc.2).abs() < 0.5 && (hr[0].3 - dc.3).abs() < 0.5, "hit-rect matches rendered drawn_card during expand")
+    debug_assert((hr[0].0 - sh.0).abs() < 0.5 && (hr[0].1 - sh.1).abs() < 0.5 && (hr[0].2 - sh.2).abs() < 0.5 && (hr[0].3 - sh.3).abs() < 0.5, "hit-rect matches host.shown during expand")
+    if h.fit > 100.0 && hr[0].3 > comma_app::point_input_height() + 5.0 && hr[0].3 < h.fit - 5.0 {
+      saw_mid_expand = true
+    }
+  }
+  debug_assert(saw_mid_expand, "hit-rects tracked intermediate height strictly smaller than final laid height during expand")
+  t.run_for(200.0)
+
+  // 2. Drag card near bottom (leaving room below its current height so a taller reply eases upward), then grab header
+  //    mid-easing and drag horizontally -> ZERO vertical jump to target_y; then keep holding still for ~250ms while
+  //    the reply finishes growing and assert both drawn_card and hit-rects stay strictly <= bottom limit (788).
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), draft_text: "Checking..." })
+  t.run_for(240.0)
+  let cur_exp = place_now()
+  let low_y = 500.0
+  t.in_window(panel, fn() {
+    t.drag(cur_exp.card.0 + 120.0, cur_exp.card.1 + 22.0, cur_exp.card.0 + 120.0, low_y + 22.0, steps=4)
+    t.frame(ms=16.0)
+  })
+  let reply_grow = "Finance approves on Thursday after reviewing the Q4 launch budget and confirming both the 40k ads cap and the 12k event cap.\n\nNo further sign-off is needed unless the venue or ad spend changes."
+  let start_y = h.shown.unwrap_or((0.0, 0.0, 0.0, 0.0)).1
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), draft_text: reply_grow })
+  let mut saw_mid_push = false
+  let mut mid_y = start_y
+  let seen_ys : Array[String] = []
+  for _ in 0..<6 {
+    t.frame(ms=16.0)
+    let hr = t.window_hit_rects(panel)
+    let dc = drawn_card(panel)
+    let target_y = place_now().card.1
+    seen_ys.push(dc.1.round().to_int().to_string() + "/" + target_y.round().to_int().to_string())
+    debug_assert(hr.length() == 1 && (hr[0].1 - dc.1).abs() < 0.5 && (hr[0].3 - dc.3).abs() < 0.5, "hit-rect tracks rendered drawn_card during upward push-up")
+    if !saw_mid_push && dc.1 < start_y - 2.0 && dc.1 > target_y + 6.0 {
+      saw_mid_push = true
+      mid_y = dc.1
+      break
+    }
+  }
+  let target_y = place_now().card.1
+  debug_assert(saw_mid_push && mid_y > target_y + 6.0, "upward push-up easing mid-flight: start=\{start_y}, mid=\{mid_y}, target=\{target_y}, seen=" + seen_ys.join(","))
+
+  // Grab header at current visible mid_y and drag horizontally +40px -> y MUST stay at mid_y (no jump to target_y!).
+  let mid_x = drawn_card(panel).0
+  t.in_window(panel, fn() {
+    t.hold_drag(mid_x + 120.0, mid_y + 22.0, mid_x + 160.0, mid_y + 22.0, steps=1)
+    t.frame(ms=16.0)
+  })
+  let after_horiz = drawn_card(panel)
+  debug_assert((after_horiz.0 - (mid_x + 40.0)).abs() < 1.0, "horizontal drag tracked x: \{after_horiz.0} vs \{mid_x + 40.0}")
+  debug_assert((after_horiz.1 - mid_y).abs() < 1.5, "mid-easing horizontal drag must NOT jump vertically: \{after_horiz.1} vs mid=\{mid_y} (target=\{target_y})")
+
+  // Keep holding the mouse button STILL with zero pointer events for 16 frames (256ms, incl. 160->176ms) while
+  // tall.shown finishes growing: bottom of both drawn_card and hit-rect must stay strictly <= 788.001, and
+  // host.grab / host.held / host.fit must remain untouched.
+  let bottom_limit = 788.0
+  let hold_grab = h.grab
+  let hold_held = h.held
+  let hold_fit = h.fit
+  let mut pushed_while_held = false
+  for step in 0..<16 {
+    t.frame(ms=16.0)
+    let hr = t.window_hit_rects(panel)
+    let dc = drawn_card(panel)
+    debug_assert(h.grab == hold_grab && h.held == hold_held && h.fit == hold_fit, "hold-still frame \{step} never mutates grab/held/fit")
+    debug_assert(hr.length() == 1, "hit-rect stays non-empty while holding still during growth")
+    debug_assert(dc.1 + dc.3 <= bottom_limit + 0.001, "drawn_card bottom <= 788.001 on hold-still frame \{step}: \{dc.1} + \{dc.3} = \{dc.1 + dc.3}")
+    debug_assert(hr[0].1 + hr[0].3 <= bottom_limit + 0.001, "hit-rect bottom <= 788.001 on hold-still frame \{step}: \{hr[0].1} + \{hr[0].3} = \{hr[0].1 + hr[0].3}")
+    debug_assert((hr[0].1 - dc.1).abs() < 0.05 && (hr[0].3 - dc.3).abs() < 0.05, "hit-rect matches drawn_card on hold-still frame \{step}")
+    if dc.1 < mid_y - 2.0 { pushed_while_held = true }
+  }
+  debug_assert(pushed_while_held, "holding still while reply grew pushed top upward to respect bottom margin")
+  // Release at steady state (256ms) and trigger shrink via `failed`: w.top must not ghost-drop downward.
+  let steady_top = drawn_card(panel).1
+  t.in_window(panel, fn() {
+    t.release(mid_x + 160.0, mid_y + 22.0)
+    t.frame(ms=16.0)
+  })
+  let after_steady_up = drawn_card(panel)
+  debug_assert((after_steady_up.1 - steady_top).abs() < 0.05 && after_steady_up.1 + after_steady_up.3 <= bottom_limit + 0.001, "steady-state release keeps top exact without ghost jump: \{after_steady_up.1} vs \{steady_top}")
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), draft_text: "", failed: true, awaiting: false })
+  for step in 0..<10 {
+    t.frame(ms=16.0)
+    let dc = drawn_card(panel)
+    let hr = t.window_hit_rects(panel)
+    debug_assert((dc.1 - steady_top).abs() < 0.05, "steady-state release + failed shrink has zero ghost drop on frame \{step}: \{dc.1} vs \{steady_top}")
+    debug_assert(dc.1 + dc.3 <= bottom_limit + 0.001 && hr.length() == 1 && hr[0].1 + hr[0].3 <= bottom_limit + 0.001, "shrink frame \{step} stays <= 788.001")
+  }
+  // Restore non-failed state for subsequent sections.
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), failed: false, awaiting: true, draft_text: "Checking..." })
+  t.run_for(240.0)
+
+  // 2b. Bottom-edge streaming growth (non-overflowing so 220ms grow easing runs) -> mid-easing horizontal drag ->
+  //     BOTH early 32ms Up release AND early 32ms Esc (Off) cancel: step frame-by-frame through 16..256ms
+  //     (incl. 32/48/64/96/160/176/256ms) and assert drawn_card and hit-rect stay strictly <= 788.001 and aligned.
+  for use_esc in [false, true] {
+    h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), draft_text: "Short." })
+    t.run_for(240.0)
+    let pre = place_now()
+    let pre_h = drawn_card(panel).3
+    let start_low = bottom_limit - pre_h - 10.0
+    t.in_window(panel, fn() {
+      t.drag(pre.card.0 + 120.0, pre.card.1 + 22.0, 260.0 + 120.0, start_low + 22.0, steps=3)
+      t.frame(ms=16.0)
+    })
+    h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), draft_text: reply_grow })
+    t.frame(ms=16.0)
+    let grab_dc = drawn_card(panel)
+    debug_assert(h.fit >= pre_h + 60.0, "reply grows card substantially: \{pre_h} -> \{h.fit}")
+    t.in_window(panel, fn() {
+      t.hold_drag(grab_dc.0 + 120.0, grab_dc.1 + 22.0, grab_dc.0 + 160.0, grab_dc.1 + 22.0, steps=1)
+      t.frame(ms=16.0)
+    })
+    // Frame at 32ms: still mid-growth and actively dragging before releasing via Up or Esc (Off).
+    let pre_rel = drawn_card(panel)
+    debug_assert(h.dragging && place_now().held, "dragging active right before early release/Esc (esc=\{use_esc})")
+    debug_assert(pre_rel.3 < h.fit - 5.0, "still mid-growth right before early release/Esc (esc=\{use_esc}): \{pre_rel.3} vs \{h.fit}")
+    debug_assert(pre_rel.1 + pre_rel.3 <= bottom_limit + 0.001, "32ms held frame bottom <= 788.001: \{pre_rel.1 + pre_rel.3}")
+    if use_esc {
+      t.in_window(panel, fn() {
+        t.key(ui::key_escape)
+      })
+      debug_assert(!h.dragging && !place_now().held, "Esc clears h.dragging BEFORE pointer release")
+      let esc_dc = drawn_card(panel)
+      let esc_hr = t.window_hit_rects(panel)
+      debug_assert(esc_hr.length() == 1 && esc_dc.1 + esc_dc.3 <= bottom_limit + 0.001 && esc_hr[0].1 + esc_hr[0].3 <= bottom_limit + 0.001, "Esc event-frame geometry stays <= 788.001 before release")
+      debug_assert((esc_hr[0].0 - esc_dc.0).abs() < 0.05 && (esc_hr[0].1 - esc_dc.1).abs() < 0.05 && (esc_hr[0].2 - esc_dc.2).abs() < 0.05 && (esc_hr[0].3 - esc_dc.3).abs() < 0.05, "Esc event-frame hit-rect matches drawn_card")
+      t.in_window(panel, fn() {
+        t.release(grab_dc.0 + 160.0, grab_dc.1 + 22.0)
+      })
+    } else {
+      t.in_window(panel, fn() {
+        t.release(grab_dc.0 + 160.0, grab_dc.1 + 22.0)
+      })
+      debug_assert(!h.dragging && !place_now().held, "Up release clears h.dragging immediately")
+      let up_dc = drawn_card(panel)
+      let up_hr = t.window_hit_rects(panel)
+      debug_assert(up_hr.length() == 1 && up_dc.1 + up_dc.3 <= bottom_limit + 0.001 && up_hr[0].1 + up_hr[0].3 <= bottom_limit + 0.001, "Up event-frame geometry stays <= 788.001")
+      debug_assert((up_hr[0].0 - up_dc.0).abs() < 0.05 && (up_hr[0].1 - up_dc.1).abs() < 0.05 && (up_hr[0].2 - up_dc.2).abs() < 0.05 && (up_hr[0].3 - up_dc.3).abs() < 0.05, "Up event-frame hit-rect matches drawn_card")
+    }
+    for step in 0..<16 {
+      t.frame(ms=16.0)
+      let dc = drawn_card(panel)
+      let hr = t.window_hit_rects(panel)
+      debug_assert(hr.length() == 1, "hit-rect single rect after early release/Esc (esc=\{use_esc}, step=\{step})")
+      debug_assert(dc.1 + dc.3 <= bottom_limit + 0.001, "drawn_card bottom <= 788.001 after early release/Esc (esc=\{use_esc}, step=\{step}): \{dc.1} + \{dc.3} = \{dc.1 + dc.3}")
+      debug_assert(hr[0].1 + hr[0].3 <= bottom_limit + 0.001, "hit-rect bottom <= 788.001 after early release/Esc (esc=\{use_esc}, step=\{step}): \{hr[0].1} + \{hr[0].3} = \{hr[0].1 + hr[0].3}")
+      debug_assert((hr[0].0 - dc.0).abs() < 0.05 && (hr[0].1 - dc.1).abs() < 0.05 && (hr[0].2 - dc.2).abs() < 0.05 && (hr[0].3 - dc.3).abs() < 0.05, "hit-rect matches drawn_card (esc=\{use_esc}, step=\{step})")
+    }
+  }
+
+  // 3. Trigger a fresh upward push-up easing (append a second reply near bottom), then cancel mid-easing -> top freezes and collapses in-place.
+  let c3 = place_now()
+  t.in_window(panel, fn() {
+    t.drag(c3.card.0 + 120.0, c3.card.1 + 22.0, c3.card.0 + 120.0, 500.0 + 22.0, steps=3)
+    t.frame(ms=16.0)
+  })
+  h.state.set(h.state.untracked().answered("ans-anim", reply_grow))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let leave_start = drawn_card(panel)
+  let leave_y = leave_start.1
+  let leave_x = leave_start.0
+  h.cancel()
+  debug_assert(h.going == panel && h.shown.is_none(), "leaving panel active and host.shown cleared")
+  for _ in 0..<8 {
+    t.frame(ms=16.0)
+    debug_assert(t.window_hit_rects(panel).length() == 1, "leaving never clears hit-rects to empty []")
+    let f = drawn_card(panel)
+    if f.2 > 0.0 {
+      debug_assert((f.0 - leave_x).abs() < 1.0 && (f.1 - leave_y).abs() < 1.5, "mid-easing exit freezes top in-place: (\{f.0},\{f.1}) vs (\{leave_x},\{leave_y})")
+    }
+  }
+  t.run_for(240.0)
+  debug_assert(h.going == 0 && t.window_hit_rects(panel).length() == 1, "leave completed and window_set_hit_rects never received empty []")
+
+  // 4. Reopen, hold_drag while streaming draft_text updates, test BOTH real view-path Esc during hold_drag AND DragIs::Off, then reopen.
+  pick(300.0, 120.0)
+  let p2 = h.panel
+  t.in_window(p2, fn() {
+    t.type_text("Stream?")
+    t.key(ui::key_enter)
+    t.run_for(320.0)
+  })
+  let s2 = drawn_card(p2)
+  t.in_window(p2, fn() {
+    t.hold_drag(s2.0 + 120.0, s2.1 + 22.0, s2.0 + 180.0, s2.1 + 72.0, steps=3)
+    t.frame(ms=16.0)
+  })
+  debug_assert(h.dragging && place_now().held, "hold_drag active")
+  for chunk in ["First chunk of the answer.", "First chunk of the answer. Second chunk grows taller.\n\nMore lines here.", "First chunk of the answer. Second chunk grows taller.\n\nMore lines here.\n\nThird chunk."] {
+    h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), draft_text: chunk })
+    t.frame(ms=16.0)
+    debug_assert(h.dragging && place_now().held, "streaming draft_text during hold_drag keeps held=true")
+  }
+  // Real view-path drag cancellation: first Esc cancels the active drag through Invar (delivering DragIs::Off to drag_by).
+  t.in_window(p2, fn() {
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+  })
+  debug_assert(h.panel == p2 && !h.dragging && !place_now().held && h.grab.is_none() && h.held.is_some(), "Esc mid-drag cancels active drag via real view path (DragIs::Off) and clamps held")
+  let clamped_after_esc = h.held
+  // Subsequent pointer motion/release from the already-cancelled press must not move the card.
+  t.in_window(p2, fn() {
+    t.hold_move(s2.0 + 260.0, s2.1 + 140.0)
+    t.release(s2.0 + 260.0, s2.1 + 140.0)
+    t.frame(ms=16.0)
+  })
+  debug_assert(h.held == clamped_after_esc && !h.dragging, "post-Esc pointer motion and release do not move cancelled drag")
+  // Second Esc (no drag active) closes the panel through real view path on_key_first.
+  t.in_window(p2, fn() {
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+  })
+  debug_assert(h.panel == 0 && !h.dragging && h.held.is_none() && h.grab.is_none() && h.shown.is_none(), "second Esc closes panel cleanly through real view path")
+  t.run_for(320.0)
+
+  // Reopen starts fresh unmoved with synced shown and non-empty hit-rect.
+  pick(180.0, 100.0)
+  debug_assert(h.held.is_none() && !place_now().moved && h.shown.is_some(), "reopened session starts unmoved with synced shown")
+  debug_assert(t.window_hit_rects(h.panel).length() == 1, "reopened panel has non-empty hit-rect")
+
+  h.shutdown()
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask: async cross-display selection locks panel window, work area, and hit-rects to selection display A (including Windows mixed-DPI overlapping logical coords and no hover warm-up)" {
+  ui::set_reduced_motion(Some(true))
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+    let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, platform, false))
+    app.on_step(fn() { b.sync() }); app.start()
+    b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+    let queue : Array[PointCmd] = []
+    let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+    let hosts : Array[PointAskHost] = []
+    // Display A (1x): [0, 1920) x [0, 1080), work (0, 25, 1920, 1015).
+    // Display B (2x to the right): physical x=2400 maps to overlapping logical x=1200 (inside [0, 1920)!).
+    let cursor_pos = signals::ref_new((400.0, 200.0))
+    let live_full = signals::ref_new((0.0, 0.0, 1920.0, 1080.0))
+    let live_work = signals::ref_new((0.0, 25.0, 1920.0, 1015.0))
+    let async_moves : Array[Int] = []
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.fill()
+      let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default_for(platform))
+      h.request_permissions = fn() { 0 }
+      h.locked = fn() { false }; h.revoked = fn() { false }
+      h.cursor = fn() { Some(cursor_pos.v) }
+      h.full = fn() { live_full.v }
+      h.full_of = fn(_) { (0.0, 0.0, 1920.0, 1080.0) }
+      h.work_of = fn(_) { (0.0, 25.0, 1920.0, 1015.0) }
+      h.work_at_cursor = fn() { live_work.v }
+      h.move_to_cursor = fn(wid) { async_moves.push(wid); true }
+      h.prepare_screenshot = fn(_, _, _) { () }
+      hosts.push(h)
+    })
+    t.set_windows_in_process(true); t.frame(ms=16.0)
+    let h = hosts[0]
+    b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+    debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
+    app.settle(); h.sync_from_core()
+
+    // 1. Cold enter_selection on Display A [0, 1920) and IMMEDIATELY select_region (skipping hover warm-up!).
+    h.enter_selection()
+    async_moves.clear()
+    h.select_region((200.0, 160.0, 260.0, 140.0))
+
+    // 2. While async region capture is in-flight, move mouse onto 2x Display B whose logical x=1200 overlaps [0, 1920)!
+    cursor_pos.v = (1200.0, 200.0)
+    live_full.v = (1920.0, 0.0, 1280.0, 720.0)
+    live_work.v = (1920.0, 0.0, 1280.0, 680.0)
+
+    // 3. Deliver region result -> ZERO async move_to_cursor calls; panel, work area, card, and hit-rects stay on Display A.
+    let region_raw = "{\"aborted\":false,\"protected\":false,\"screenshot_png_base64\":\"iVBORw0KGgo=\",\"screen_context\":{\"app\":{\"bundle_id\":\"com.apple.Notes\",\"name\":\"Notes\"},\"window\":{\"title\":\"Doc\"},\"target\":{\"role\":\"AXGroup\",\"bounds\":{\"x\":200,\"y\":160,\"w\":260,\"h\":140}},\"siblings\":[]}}"
+    h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: true, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw: region_raw })
+    t.run_for(48.0)
+
+    debug_assert(h.panel > 0, "panel opened")
+    debug_assert(async_moves.length() == 0, "zero move_to_cursor calls during async open_panel_for even with overlapping mixed-DPI coords: \{async_moves.length()}")
+    debug_assert(h.column.0 == 0.0 && h.column.2 == 1920.0, "panel window frame stays on Display A: (\{h.column.0}, \{h.column.2})")
+    debug_assert(h.work == (0.0, 25.0, 1920.0, 1015.0), "work area locked to Display A")
+    let p = h.place.untracked().unwrap_or(comma_app::PointPlace::{ card: (-1.0, -1.0, 0.0), room: (0.0, 0.0), tallest: 0.0, work_y: (0.0, 0.0), moved: false, held: false })
+    debug_assert(p.card.0 >= 12.0 && p.card.0 + p.card.2 <= 1920.0 - 12.0, "card x stays inside Display A: \{p.card.0}..\{p.card.0 + p.card.2}")
+    debug_assert(p.card.1 >= 25.0 && p.card.1 < 1080.0, "card y stays inside Display A: \{p.card.1}")
+    let hr = t.window_hit_rects(h.panel)
+    debug_assert(hr.length() == 1 && hr[0].0 >= 0.0 && hr[0].0 + hr[0].2 <= 1920.0 && hr[0].1 >= 0.0 && hr[0].1 + hr[0].3 <= 1080.0, "hit-rect stays inside Display A")
+
+    h.shutdown()
+    t.dispose()
+  }
+  ui::set_reduced_motion(None)
 }

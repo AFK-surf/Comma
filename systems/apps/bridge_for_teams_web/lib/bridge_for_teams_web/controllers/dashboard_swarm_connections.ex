@@ -156,6 +156,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
       "updated_at" => iso_timestamp(connect["updated_at"])
     }
     |> Map.merge(member_fields(connect))
+    |> Map.merge(audience_exemption_fields(connect))
   end
 
   # Whether a Feishu group message reaches this swarm: an active connect and
@@ -250,6 +251,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
             "bot_name" => text(connect["bot_username"]),
             "reads_all_group_messages" => connect["can_read_all_group_messages"] == true,
             "chats" => telegram_chats(org, project, connect),
+            "trusted_internal_chat_ids" => List.wrap(connect["trusted_internal_chat_ids"]),
             "updated_at" => iso_timestamp(connect["updated_at"])
           }
         end),
@@ -306,6 +308,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
             "updated_at" => iso_timestamp(connect["updated_at"])
           }
           |> Map.merge(member_fields(connect))
+          |> Map.merge(audience_exemption_fields(connect))
         end),
       "route" => feishu_route(connects, router),
       # The JSON for the batch import of the Lark Developer Console.
@@ -357,6 +360,14 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
       "updated_at" => iso_timestamp(connect["updated_at"])
     }
     |> Map.merge(member_fields(connect))
+    |> Map.merge(audience_exemption_fields(connect))
+  end
+
+  defp audience_exemption_fields(connect) do
+    %{
+      "trusted_internal_chat_ids" => List.wrap(connect["trusted_internal_chat_ids"]),
+      "trusted_external_user_ids" => List.wrap(connect["trusted_external_user_ids"])
+    }
   end
 
   # Whose people the connect's people are: `"organization"` (its workspace's
@@ -1110,6 +1121,45 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
       {:error, 422, "invalid_member_scope",
        gettext("Choose whether this workspace's people are your organization's or external."),
        %{"fields" => %{"member_scope" => ["organization", "external"]}}}
+
+  @doc """
+  Set `trusted_internal_chat_ids` and/or `trusted_external_user_ids` on a
+  Slack, Feishu, Lark or Telegram connect.
+  """
+  def update_audience_exemptions(org, user, project, role, provider, connect_id, params) do
+    exemptions = Map.take(params, ["trusted_internal_chat_ids", "trusted_external_user_ids"])
+
+    with :ok <- audience_exemption_provider(provider),
+         :ok <-
+           authorize_im(org, user, project, role, "integration.#{provider}.updated", %{
+             "connect_id_configured" => present?(connect_id)
+           }),
+         {:ok, connect} <- own_connect(org, project, provider, connect_id) do
+      case ProjectIMConnects.update_project_connect_audience_exemptions(
+             org.id,
+             project.id,
+             provider,
+             connect["connect_id"],
+             exemptions,
+             audit_opts(user)
+           ) do
+        {:ok, _connect} ->
+          {:ok, %{"notice" => gettext("Audience exemptions saved.")}}
+
+        {:error, {:bad_request, message}} ->
+          {:error, 400, "invalid_audience_exemptions", message, %{}}
+
+        {:error, reason} ->
+          im_error(reason)
+      end
+    end
+  end
+
+  defp audience_exemption_provider(provider) when provider in ~w(slack feishu lark telegram),
+    do: :ok
+
+  defp audience_exemption_provider(_provider),
+    do: {:error, 400, "unsupported_provider", gettext("Unsupported provider."), %{}}
 
   @doc """
   Set whose people a Slack, Feishu or Lark connect's people are:

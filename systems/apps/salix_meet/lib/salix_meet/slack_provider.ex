@@ -5252,7 +5252,7 @@ defmodule SalixMeet.SlackProvider do
 
     [
       "# " <> title,
-      SalixMeet.Outcome.text(state["reason_code"]) || "",
+      SalixMeet.Outcome.text(state["reason_code"], "en") || "",
       markdown_duration(summary),
       markdown_section("Attendees", summary["attendees"]),
       markdown_timeline(summary["timeline"]),
@@ -5430,7 +5430,7 @@ defmodule SalixMeet.SlackProvider do
       |> safe_runtime_text(:thread)
 
     lines =
-      ["Meeting Summary: " <> title, SalixMeet.Outcome.text(state["reason_code"])]
+      ["Meeting Summary: " <> title, SalixMeet.Outcome.text(state["reason_code"], "en")]
       |> Enum.reject(&is_nil/1)
 
     lines =
@@ -5776,7 +5776,7 @@ defmodule SalixMeet.SlackProvider do
 
   defp failed_text(%{"reason_code" => code} = state)
        when SalixMeet.Outcome.is_outcome(code),
-       do: ":x: " <> SalixMeet.Outcome.notice(state)
+       do: ":x: " <> SalixMeet.Outcome.notice(state, "en")
 
   defp failed_text(%{"error" => ""}), do: ":x: Meeting failed."
 

@@ -23,7 +23,8 @@ afterEach(() => {
 });
 
 const sizes = {
-  regular: { width: 154, height: 154 },
+  small: { width: 154, height: 154 },
+  medium: { width: 320, height: 154 },
   large: { width: 320, height: 154 },
 } as const;
 
@@ -34,7 +35,7 @@ const gradient = {
 } as unknown as CanvasGradient;
 
 /** One card's grid, and what the last frame of it drew. */
-function card(size: HomeWidgetSize = "regular", id = "asked", themeColor = "#b6b8bb") {
+function card(size: HomeWidgetSize = "small", id = "asked", themeColor = "#b6b8bb") {
   let discs: { x: number; y: number; across: number }[] = [];
   let boxes = 0;
   let inked: string | CanvasGradient = themeColor;
@@ -93,11 +94,12 @@ const nearest = (before: Lights, x: number, y: number) =>
   Math.min(...before.map((was) => Math.hypot(x - was.x, y - was.y)));
 
 describe("a widget being made", () => {
-  it.each(["regular", "large"] as const)(
+  it.each(["small", "large"] as const)(
     "draws along a %s grid's lines all the way round, and no light jumps",
     (size) => {
       const { lights } = card(size);
-      const { columns, scenes } = motionWidgetGrid[size];
+      const { columns, scenes } =
+        motionWidgetGrid[size === "small" ? "regular" : "large"];
       const { height, width } = sizes[size];
       let before = lights();
       expect(before).toHaveLength(2 * scenes[0].length);
@@ -167,7 +169,7 @@ describe("a widget being made", () => {
   it.each(["rgba(182, 184, 187, 0.64)", "color(srgb 0.71 0.72 0.73 / 0.64)"])(
     "lands cleanly with translucent or wide-gamut theme color %s",
     (themeColor) => {
-      const { drawn, lift, making, page } = card("regular", "translucent", themeColor);
+      const { drawn, lift, making, page } = card("small", "translucent", themeColor);
       clock.advanceFrames(24);
       making.land();
       for (

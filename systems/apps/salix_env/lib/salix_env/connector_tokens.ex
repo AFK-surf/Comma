@@ -17,6 +17,8 @@ defmodule SalixEnv.ConnectorTokens do
   alias SalixStore.{Keys, S3}
 
   @scope_local_file_read "local_file_read"
+  @token_hash_regex ~r/\A[0-9a-f]{64}\z/
+  @external_hash_registration_ttl_seconds 300
   # A scoped credential exists to serve short-lived attachment reads and must
   # not become a durable bearer capability; its lifetime is bounded even when
   # the caller asks for none.
@@ -33,6 +35,43 @@ defmodule SalixEnv.ConnectorTokens do
 
   def create_group_connector_token(_group_id, _tenant_id, _attrs),
     do: {:error, {:bad_request, "station attributes must be an object"}}
+
+  @doc "True when `token_hash` is a 64-character lowercase hex SHA-256 digest."
+  @spec valid_token_hash?(term()) :: boolean()
+  def valid_token_hash?(token_hash) when is_binary(token_hash),
+    do: byte_size(token_hash) == 64 and Regex.match?(@token_hash_regex, token_hash)
+
+  def valid_token_hash?(_token_hash), do: false
+
+  @doc """
+  Register a client-generated SHA-256 connector token hash without minting or
+  returning a plaintext token. The credential must complete its first
+  connection within 5 minutes (`admit_registration/1`).
+  """
+  @spec register_group_connector_token_hash(String.t(), String.t(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def register_group_connector_token_hash(group_id, tenant_id, token_hash, attrs \\ %{})
+
+  def register_group_connector_token_hash(group_id, tenant_id, token_hash, attrs)
+      when is_binary(token_hash) and is_map(attrs) do
+    if valid_token_hash?(token_hash) do
+      forced_attrs =
+        Map.put(attrs, "registration_expires_in_seconds", @external_hash_registration_ttl_seconds)
+
+      create_connector_token(
+        group_id,
+        tenant_id,
+        forced_attrs,
+        :user,
+        {:external_hash, token_hash}
+      )
+    else
+      {:error, :invalid_token_hash}
+    end
+  end
+
+  def register_group_connector_token_hash(_group_id, _tenant_id, _token_hash, _attrs),
+    do: {:error, :invalid_token_hash}
 
   @doc "Issue a credential for the existing Group Compute device. The caller authorizes Group access."
   def create_group_compute_connector_token(group_id, tenant_id) do
@@ -56,7 +95,7 @@ defmodule SalixEnv.ConnectorTokens do
     end
   end
 
-  defp create_connector_token(group_id, tenant_id, attrs, owner) do
+  defp create_connector_token(group_id, tenant_id, attrs, owner, token_mode \\ :mint) do
     with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
          {:ok, scope} <- connector_token_scope(attrs["scope"]),
          {:ok, expires_at} <- connector_token_expires_at(scope, attrs["expires_in_seconds"]),
@@ -66,8 +105,16 @@ defmodule SalixEnv.ConnectorTokens do
          {:ok, meta} <- prepare_mint_meta(owner, tenant_id, group_id, raw_meta),
          {:ok, device_id} <-
            credential_device(owner, group_id, tenant_id, meta, attrs["stable_device_id"]) do
-      raw = "salix_conn_" <> random_id()
-      token_hash = token_hash(raw)
+      {raw, token_hash} =
+        case token_mode do
+          :mint ->
+            minted = "salix_conn_" <> random_id()
+            {minted, token_hash(minted)}
+
+          {:external_hash, external_hash} ->
+            {nil, external_hash}
+        end
+
       now = now()
 
       connector_id =
@@ -116,7 +163,19 @@ defmodule SalixEnv.ConnectorTokens do
         case put_new(Keys.ctl_connector_token(token_hash), rec) do
           {:ok, _} ->
             if owner == :user, do: sweep_devices(rec)
-            {:ok, connector_token_response(rec, raw)}
+
+            case token_mode do
+              :mint ->
+                {:ok, connector_token_response(rec, raw)}
+
+              {:external_hash, _external_hash} ->
+                {:ok,
+                 %{
+                   "device_id" => device_id,
+                   "server" => PublicURL.connector_server_url(),
+                   "registration_expires_at" => registration_expires_at
+                 }}
+            end
 
           {:error, _} = token_error ->
             case Registry.rollback_connector_credential_reservation(

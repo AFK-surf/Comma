@@ -1172,7 +1172,7 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
   end
 
   defp enqueue_registration_command(allocation, insert) do
-    Repo.transaction(fn ->
+    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
       binding = Repo.get!(Compute.ProviderBinding, allocation.provider_binding_id)
       pool = Repo.get!(Compute.Pool, binding.pool_id)
 
@@ -1190,6 +1190,9 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
 
       case insert.() do
         {:ok, command, status} ->
+          if status in [:created, :reissued],
+            do: SalixStore.AgentVMMCommandWakeups.pending(registration.id)
+
           %{command: command, sequence_status: status}
 
         {:error, reason} ->

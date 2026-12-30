@@ -1,0 +1,128 @@
+import "bplist"
+import "comma_airdrop"
+import "fs_ops"
+import "tls"
+
+fn assert_discover(w : World, conn : tls::TlsConn) -> Result[Unit, String] {
+  let port = comma_airdrop::ConnPort::{
+    peer_cert_sha256: fn() { "" },
+    read: fn(max_bytes, timeout_ms) {
+      match tls::tls_read_bytes_result(w, conn, max_bytes, timeout_ms.to_int()) {
+        tls::TlsReadResult::Data(bytes) => Ok(bytes)
+        tls::TlsReadResult::Eof => Ok(Bytes::new(0))
+        tls::TlsReadResult::Timeout => Err(comma_airdrop::AirDropError::Timeout)
+        tls::TlsReadResult::Woken => Err(comma_airdrop::AirDropError::Cancelled)
+        tls::TlsReadResult::Error(e) => Err(comma_airdrop::AirDropError::Io(e))
+      }
+    },
+    write: fn(bytes) {
+      match tls::tls_write_bytes(w, conn, bytes) {
+        Ok(n) if n == bytes.length() => Ok(())
+        Ok(_) => Err(comma_airdrop::AirDropError::Io("incomplete TLS write"))
+        Err(e) => Err(comma_airdrop::AirDropError::Io(e))
+      }
+    },
+    close: fn() { tls::tls_close(w, conn) },
+  }
+  let request = "POST /Discover HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+  let _ = tls::tls_write(w, conn, request)?
+  let buffered = comma_airdrop::BufferedConn::new(port)
+  let resp = match buffered.read_response_head(2000L) {
+    Ok(resp) => resp
+    Err(e) => return Err(e.to_string())
+  }
+  if resp.status != 200 {
+    return Err("Discover status " + resp.status.to_string())
+  }
+  let body = match buffered.read_bounded_body(resp.framing, 1024, 2000L) {
+    Ok(body) => body
+    Err(e) => return Err(e.to_string())
+  }
+  if body.length() < 8 || body.slice(0, 8).to_string() != "bplist00" {
+    return Err("Discover response is missing the binary plist header")
+  }
+  match bplist::decode(body) {
+    Ok(plist) =>
+      if bplist::dict_get(plist, "ReceiverComputerName") is None ||
+          bplist::dict_get(plist, "ReceiverModelName") is None ||
+          bplist::dict_get(plist, "ReceiverMediaCapabilities") is None {
+        Err("Discover response is missing receiver metadata")
+      } else {
+        Ok(())
+      }
+    Err(_) => Err("Discover response is not a valid binary plist")
+  }
+}
+
+fn discover_with_first_connection_open(
+  w : World, port : Int, first : tls::TlsConn, cfg : tls::TlsConfig,
+) -> Result[Int64, String] {
+  assert_discover(w, first)?
+  let start = lan_mono_ms()
+  let second = tls::tls_connect_with(w, "127.0.0.1", port, cfg)?
+  let result = assert_discover(w, second)
+  let elapsed = lan_mono_ms() - start
+  tls::tls_close(w, second)
+  result?
+  // Verify the first connection was still usable after the second succeeded.
+  assert_discover(w, first)?
+  Ok(elapsed)
+}
+
+test "AirDrop macOS accepts a second certificate-free Discover while the first stays open" (w : World) {
+  if !airdrop_supported() {
+    return
+  }
+  let root = "/tmp/comma-airdrop-discover-" + os_random_hex(12)
+  let link = AirDropRxLink::new()
+  let ready : Channel[Result[Int, String]] = Channel::new(2)
+  let ended : Channel[Bool] = Channel::new(1)
+  let mut result : Result[Int64, String] = Err("AirDrop listener never became ready")
+  scope(w, fn(s : Scope) {
+    spawn(s, fn() {
+      run_airdrop_receive(w, 1, "Comma AirDrop Test", root + "/receive", root + "/identity", link, fn(ev) {
+        match ev {
+          NearbyEv::AirDropListening(_, port, _) => { let _ = ready.try_send(Ok(port)) }
+          NearbyEv::AirDropRxEnded(_, ok, error) => {
+            let _ = ready.try_send(Err(error))
+            let _ = ended.try_send(ok)
+          }
+          _ => ()
+        }
+      })
+    })
+    match ready.recv_timeout(9000L).unwrap_or(None) {
+      Some(Ok(port)) => {
+        // The ephemeral loopback listener has a self-signed certificate.
+        // This client neither loads nor sends a certificate of its own.
+        let cfg = tls::TlsConfig::{
+          verify_cert: false, connect_timeout_ms: 2000, read_timeout_ms: 2000,
+          write_timeout_ms: 2000, alpn: [],
+        }
+        match tls::tls_connect_with(w, "127.0.0.1", port, cfg) {
+          Ok(first) => {
+            result = discover_with_first_connection_open(w, port, first, cfg)
+            link.end()
+            let joined = ended.recv_timeout(2000L)
+            tls::tls_close(w, first)
+            if joined != Ok(Some(true)) && result is Ok(_) {
+              result = Err("AirDrop receiver did not join the keep-alive worker")
+            }
+          }
+          Err(e) => result = Err(e)
+        }
+      }
+      Some(Err(e)) => result = Err(e)
+      None => ()
+    }
+    link.end()
+  })
+  let _ = fs_ops::remove(root, true)
+  match result {
+    Ok(ms) => {
+      io_println(w, "AirDrop second Discover including TLS handshake: " + ms.to_string() + " ms")
+      assert(ms < 2000L)
+    }
+    Err(e) => panic(e)
+  }
+}

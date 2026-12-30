@@ -211,6 +211,34 @@
       }
     },
     {
+      "id": "gemini-helium",
+      "name": "Gemini Helium",
+      "family": "Gemini Helium",
+      "vendor": "google",
+      "release_date": null,
+      "efforts": [
+        "medium"
+      ],
+      "images": true,
+      "context_tokens": 1000000,
+      "max_tokens": 65536,
+      "routes": {
+        "google": {
+          "model": "gemini-helium",
+          "protocol": "chat_completions"
+        },
+        "cloudflare-ai-gateway": {
+          "model": "google-ai-studio/gemini-4-helium",
+          "protocol": "chat_completions"
+        }
+      },
+      "price": {
+        "input": 1.5,
+        "output": 7.5,
+        "cache_read": 0.075
+      }
+    },
+    {
       "id": "gemini-4-hydrogen",
       "name": "Gemini 4 Hydrogen",
       "family": "Gemini Hydrogen",

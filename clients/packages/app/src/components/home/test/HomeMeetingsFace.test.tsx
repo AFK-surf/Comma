@@ -68,7 +68,7 @@ describe.each([
 });
 
 describe("unconnected Meetings card face", () => {
-  it.each(["regular", "large"] as const)(
+  it.each(["small", "large"] as const)(
     "renders all 6 flipping calendar/meeting logos, Connect CTA, and zero nested buttons in %s size",
     (size) => {
       const onClick = vi.fn();

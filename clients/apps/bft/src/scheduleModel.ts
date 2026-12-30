@@ -324,12 +324,23 @@ export function mergeOrgPages(pages: readonly BftOrgSchedules[]): BftOrgSchedule
   let unavailable = [...first.unavailable];
   let loopsUnavailable = [...first.loops_unavailable];
   let swarms = [...first.swarms];
+  const missingByKey = new Map(
+    first.missing_presets.map((preset) => [`${preset.project}:${preset.key}`, preset])
+  );
 
   for (const page of later) {
+    const coveredProjects = new Set(page.swarms.map((swarm) => swarm.id));
+    if (page.page_of) coveredProjects.add(page.page_of);
+    for (const [key, preset] of missingByKey) {
+      if (coveredProjects.has(preset.project)) missingByKey.delete(key);
+    }
     for (const swarm of page.swarms) more.delete(swarm.id);
     for (const swarm of page.more) more.set(swarm.id, swarm);
     for (const row of page.schedules) {
       byKey.set(`${row.project}:${row.type}:${row.id}`, row);
+    }
+    for (const preset of page.missing_presets) {
+      missingByKey.set(`${preset.project}:${preset.key}`, preset);
     }
     unavailable = dedupeSwarms([...unavailable, ...page.unavailable]);
     loopsUnavailable = dedupeSwarms([...loopsUnavailable, ...page.loops_unavailable]);
@@ -353,6 +364,7 @@ export function mergeOrgPages(pages: readonly BftOrgSchedules[]): BftOrgSchedule
   return {
     ...first,
     schedules,
+    missing_presets: [...missingByKey.values()],
     swarms,
     unavailable,
     loops_unavailable: loopsUnavailable,

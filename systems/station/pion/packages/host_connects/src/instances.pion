@@ -3,6 +3,7 @@ import "host_runtime"
 import "json"
 import "os"
 import "rand"
+import "station_vmm"
 import "thread"
 import "websocket"
 
@@ -11,6 +12,221 @@ pub let INSTANCE_RESCAN_MIN_MS : Int64 = 20L
 pub let INSTANCE_RESCAN_MAX_MS : Int64 = 60000L
 pub let CREDENTIAL_RENEW_TIMEOUT_DEFAULT_MS : Int64 = 30000L
 let INSTANCE_GRACEFUL_STOP_WAIT_MS : Int64 = 1500L
+
+fn resolve_vmm_env_or(w : World, configured : String, env_key : String) -> String {
+  if configured != "" {
+    configured
+  } else {
+    match env_get(w, env_key) {
+      Some(v) => v.trim()
+      None => ""
+    }
+  }
+}
+
+fn resolve_vmm_host_config(w : World, cfg : ConnectorConfig) -> station_vmm::VmmHostConfig {
+  let reset_env = resolve_vmm_env_or(w, "", "COMMA_VMM_RESET_LEGACY_POOL")
+  let reset_flag = cfg.vmm_reset_legacy_pool || reset_env == "1" || reset_env == "true"
+  station_vmm::VmmHostConfig::{
+    pool_dir: resolve_vmm_env_or(w, cfg.vmm_pool_dir, "COMMA_VMM_POOL_DIR"),
+    registration_id: resolve_vmm_env_or(w, cfg.vmm_registration_id, "COMMA_VMM_REGISTRATION_ID"),
+    endpoint_mode: resolve_vmm_env_or(w, cfg.vmm_endpoint_mode, "COMMA_VMM_ENDPOINT_MODE"),
+    dom0_socket: resolve_vmm_env_or(w, cfg.vmm_dom0_socket, "COMMA_VMM_DOM0_SOCKET"),
+    carrier_lock: resolve_vmm_env_or(w, cfg.vmm_carrier_lock, "COMMA_VMM_CARRIER_LOCK"),
+    oci_helper: resolve_vmm_env_or(w, "", "COMMA_VMM_OCI_HELPER"),
+    reset_corrupt_or_legacy_pool: reset_flag,
+  }
+}
+
+pub fn build_vmm_register_message(
+  req_id : String,
+  registration_id : String,
+) -> host_runtime::ConnectorMessage {
+  let methods : Array[json::JsonValue] = [
+    json::JsonValue::JStr("vmm.exec"),
+    json::JsonValue::JStr("vmm.container.create"),
+    json::JsonValue::JStr("vmm.container.start"),
+    json::JsonValue::JStr("vmm.container.list"),
+    json::JsonValue::JStr("vmm.container.stop"),
+    json::JsonValue::JStr("vmm.container.delete"),
+    json::JsonValue::JStr("vmm.image.import"),
+    json::JsonValue::JStr("vmm.image_import"),
+    json::JsonValue::JStr("vmm.volume.create"),
+    json::JsonValue::JStr("vmm.volume.delete"),
+    json::JsonValue::JStr("vmm.process.tail"),
+    json::JsonValue::JStr("vmm.build_vm"),
+    json::JsonValue::JStr("vmm.stream_open"),
+    json::JsonValue::JStr("vmm.stream_close"),
+  ]
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req_id)),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr("vmm.register")),
+      json::field(
+        "params",
+        json::JsonValue::JObj([
+          json::field("registration_id", json::JsonValue::JStr(registration_id)),
+          json::field(
+            "capabilities",
+            json::JsonValue::JObj([
+              json::field("embedded", json::JsonValue::JBool(true)),
+              json::field("deny_all_sandbox", json::JsonValue::JBool(true)),
+              json::field("oci_images", json::JsonValue::JBool(true)),
+              json::field("build_vm", json::JsonValue::JBool(true)),
+              json::field("direct_image_import", json::JsonValue::JBool(true)),
+              json::field("methods", json::JsonValue::JArr(methods)),
+            ]),
+          ),
+        ]),
+      ),
+    ],
+    Option::None,
+  )
+}
+
+/// Production receive-loop entry point for incoming `"request"` frames.
+/// Enforces non-blocking admission on BOTH VMM data-plane (`vmm_ch`) and
+/// control-plane (`ctrl_ch`: `vmm.retire`/`vmm.phase` + `device_access`)
+/// so saturating either queue immediately releases `inflight` and returns busy
+/// without ever blocking the WebSocket receive loop or heartbeat.
+/// Returns `false` only if a target worker channel is closed (shutdown).
+pub fn dispatch_incoming_connector_request(
+  w : World,
+  shared : SharedConnectorState,
+  work_ch : Channel[WorkItem],
+  ctrl_ch : Channel[WorkItem],
+  vmm_ch : Channel[WorkItem],
+  active_gen : Int64,
+  msg : host_runtime::ConnectorMessage,
+) -> Bool {
+  let req_id = msg_get_str(msg, "id")
+  let method = msg_get_str(msg, "method")
+  let raw_params = match msg_get_field(msg, "params") {
+    Some(p) => p
+    None => json::JsonValue::JNull
+  }
+  let params_json = host_runtime::stringify_ecma_json(raw_params)
+  let now_ms = clock_now_ms(w)
+  let outcome = shared.inflight.with_lock(fn(tbl) {
+    tbl.bind(active_gen, req_id, method, raw_params, now_ms)
+  })
+  match outcome {
+    BindOutcome::Reply(reply_json) => {
+      shared.enqueue_outbound(active_gen, reply_json)
+      true
+    }
+    BindOutcome::Rebound => true
+    BindOutcome::Overload => {
+      let err_json = host_runtime::encode_message_json(
+        host_runtime::error_message(req_id, method + ": station request capacity exhausted"),
+      )
+      shared.enqueue_outbound(active_gen, err_json)
+      true
+    }
+    BindOutcome::Execute(op_key) => {
+      let pre_tunnel : Option[(LanTunnel, UInt64)] = if method == "lan_tcp_dial" {
+        match pre_reserve_lan_tcp_dial(
+          shared.scope_state,
+          shared.stream_session,
+          active_gen,
+          req_id,
+          raw_params,
+        ) {
+          LanTunnelPreReserve::Skip => None
+          LanTunnelPreReserve::Reserved(t, ep) => Some((t, ep))
+          LanTunnelPreReserve::Rejected(err_msg) => {
+            let err_json = host_runtime::encode_message_json(
+              host_runtime::error_message(req_id, "lan_tcp_dial: " + err_msg),
+            )
+            let done_ms = clock_now_ms(w)
+            let _ = shared.inflight.with_lock(fn(tbl) {
+              tbl.complete(op_key, active_gen, method, err_json, done_ms)
+            })
+            shared.enqueue_outbound(active_gen, err_json)
+            return true
+          }
+        }
+      } else {
+        None
+      }
+      let is_vmm_ctrl = station_vmm::is_vmm_control_method(method)
+      let is_vmm_data = station_vmm::is_vmm_method(method) && !is_vmm_ctrl
+      let is_device_ctrl = method == "device_access"
+      if is_vmm_data && !shared.stream_session.try_admit_vmm() {
+        let err_json = host_runtime::encode_message_json(
+          host_runtime::error_message(req_id, method + ": vmm capacity exhausted"),
+        )
+        let done_ms = clock_now_ms(w)
+        let _ = shared.inflight.with_lock(fn(tbl) {
+          tbl.complete(op_key, active_gen, method, err_json, done_ms)
+        })
+        shared.enqueue_outbound(active_gen, err_json)
+        return true
+      }
+      if is_vmm_ctrl && !shared.stream_session.try_admit_vmm_ctrl() {
+        let err_json = host_runtime::encode_message_json(
+          host_runtime::error_message(req_id, method + ": vmm control capacity exhausted"),
+        )
+        let done_ms = clock_now_ms(w)
+        let _ = shared.inflight.with_lock(fn(tbl) {
+          tbl.complete(op_key, active_gen, method, err_json, done_ms)
+        })
+        shared.enqueue_outbound(active_gen, err_json)
+        return true
+      }
+      if is_device_ctrl && !shared.stream_session.try_admit_ctrl() {
+        let err_json = host_runtime::encode_message_json(
+          host_runtime::error_message(req_id, method + ": control capacity exhausted"),
+        )
+        let done_ms = clock_now_ms(w)
+        let _ = shared.inflight.with_lock(fn(tbl) {
+          tbl.complete(op_key, active_gen, method, err_json, done_ms)
+        })
+        shared.enqueue_outbound(active_gen, err_json)
+        return true
+      }
+      let item = WorkItem::{
+        origin_gen: active_gen,
+        op_key: op_key,
+        req_id: req_id,
+        method: method,
+        params_json: params_json,
+        prereserved_tunnel: pre_tunnel,
+      }
+      let target_ch = if is_device_ctrl || is_vmm_ctrl {
+        ctrl_ch
+      } else if is_vmm_data {
+        vmm_ch
+      } else {
+        work_ch
+      }
+      if !target_ch.send(item) {
+        if is_vmm_data {
+          shared.stream_session.release_vmm_admission()
+        } else if is_vmm_ctrl {
+          shared.stream_session.release_vmm_ctrl_admission()
+        } else if is_device_ctrl {
+          shared.stream_session.release_ctrl_admission()
+        }
+        match pre_tunnel {
+          Some((t, _)) => release_prereserved_tunnel(shared.stream_session, t)
+          None => ()
+        }
+        let err_json = host_runtime::encode_message_json(
+          host_runtime::error_message(req_id, method + ": station worker pool unavailable"),
+        )
+        let done_ms = clock_now_ms(w)
+        let _ = shared.inflight.with_lock(fn(tbl) {
+          tbl.complete(op_key, active_gen, method, err_json, done_ms)
+        })
+        shared.enqueue_outbound(active_gen, err_json)
+        return false
+      }
+      true
+    }
+  }
+}
 
 fn is_valid_positive_port(raw : String) -> Bool {
   let s = raw.trim()
@@ -412,6 +628,42 @@ pub fn scan_regular_instance_files(w : World, dir_path : String) -> Result[Array
   Ok(out)
 }
 
+/// Pure classification of an `lstat` error on an enumerated `*.json` entry:
+/// only an explicit `NotFound` proves the file disappeared; any other error
+/// (permission denied, transient I/O, etc.) conservatively preserves the instance.
+fn lstat_error_preserves_instance(err : ioerr::IoError) -> Bool {
+  err.kind != ioerr::ErrorKind::NotFound
+}
+
+/// Scan `<instances_dir>` for regular `*.json` instance IDs that exist on disk,
+/// regardless of whether `read_to_string` or JSON parsing succeeds.
+fn scan_present_instance_ids(w : World, dir_path : String) -> Result[Map[String, Bool], String] {
+  let entries = match fs::read_dir(w, dir_path) {
+    Ok(e) => e
+    Err(e) => return Err("read instances dir: " + e.to_string())
+  }
+  let present : Map[String, Bool] = Map::new()
+  for entry in entries {
+    let id = match parse_instance_filename(entry.name) {
+      Some(v) => v
+      None => continue
+    }
+    let full = fs::join(dir_path, entry.name)
+    match fs::lstat(w, full) {
+      Ok(meta) =>
+      match meta.kind {
+        fs::FileKind::File => present.set(id, true)
+        _ => ()
+      }
+      Err(e) =>
+      if lstat_error_preserves_instance(e) {
+        present.set(id, true)
+      }
+    }
+  }
+  Ok(present)
+}
+
 pub struct TrackedInstanceSnapshot {
   pub id : String
   pub raw : String
@@ -628,6 +880,9 @@ pub fn commit_in_place_target(
         }
       }
       let next_scope = scope_for_access(tr.next_access)
+      if next_scope == SCOPE_LOCAL_FILE_READ {
+        scope_state.bump_revoke_epoch()
+      }
       let widened = if next_scope == "" && cur_snap.started_scoped { true } else { cur_snap.dynamically_widened }
       let updated = ScopeSnapshot::{
         ..cur_snap,
@@ -642,6 +897,9 @@ pub fn commit_in_place_target(
         Some(_) => {
           let wanted = tr.next_scope.trim()
           if (wanted == "" || wanted == SCOPE_LOCAL_FILE_READ) && tr.scope_changed {
+            if wanted == SCOPE_LOCAL_FILE_READ {
+              scope_state.bump_revoke_epoch()
+            }
             let widened = if wanted == "" && cur_snap.started_scoped { true } else { cur_snap.dynamically_widened }
             let next_acc = if wanted == "" { AccessLevel::Full } else { AccessLevel::Read }
             let updated = ScopeSnapshot::{
@@ -1042,13 +1300,17 @@ fn publish_metadata_frame(
   Ok(())
 }
 
-/// Enforce process teardown on scope downgrade for `snap`, then publish fresh `metadata`
+/// Enforce process teardown on scope downgrade for `initial_snap`, then publish fresh `metadata`
 /// when `force` is true (initial handshake / in-place scope change), when shared device
 /// state diverged from the last published `(scope, access)`, or when `task_models` changed.
+/// Re-checks `(scope_state, scope_revoke_epoch)` immediately before writing the wire frame so a
+/// concurrent sibling downgrade between capture/encode and send rebuilds the metadata frame for
+/// the latest scope rather than advertising stale `task_index` capabilities.
+/// Returns the `(ScopeSnapshot, revoke_epoch)` that was actually enforced/published.
 fn sync_published_scope(
   w : World,
   cfg : ConnectorConfig,
-  config_lock : Mutex[Unit],
+  scope_state : RuntimeScopeState,
   ws : WsConn,
   status : StatusTracker,
   proc_table : ProcessTable,
@@ -1056,58 +1318,93 @@ fn sync_published_scope(
   pub_state : PublishedScopeState,
   identity : StatusIdentity,
   peer_binary_streams : Bool,
-  snap : ScopeSnapshot,
+  initial_snap : ScopeSnapshot,
+  initial_revoke_epoch : Int64,
   force : Bool,
-) -> Result[Unit, String] {
-  sync_runtime_for_scope(
-    w,
-    cfg,
-    proc_table,
-    stream_session,
-    snap.device_mode,
-    snap.conn_scope,
-    snap.device_access,
-  )
-  let (tm_opt, tm_json) = if snap.conn_scope == SCOPE_LOCAL_FILE_READ {
-    (None, "")
-  } else {
-    let tm_val = compute_task_models_for_config(w, cfg, config_lock)
-    (Some(tm_val), host_runtime::stringify_ecma_json(tm_val))
+  task_index_available : Bool = false,
+  before_send_hook : Option[(Channel[Unit], Channel[Unit])] = None,
+) -> Result[(ScopeSnapshot, Int64), String] {
+  let mut cur_snap = initial_snap
+  let mut cur_revoke = initial_revoke_epoch
+  let mut tries = 0
+  while tries < 4 {
+    tries = tries + 1
+    sync_runtime_for_scope(
+      w,
+      cfg,
+      proc_table,
+      stream_session,
+      cur_snap.device_mode,
+      cur_snap.conn_scope,
+      cur_snap.device_access,
+    )
+    let (tm_opt, tm_json) = if cur_snap.conn_scope == SCOPE_LOCAL_FILE_READ {
+      (None, "")
+    } else {
+      let tm_val = compute_task_models_for_config(w, cfg, scope_state.config_lock)
+      (Some(tm_val), host_runtime::stringify_ecma_json(tm_val))
+    }
+    let models_diverged = pub_state.metadata_sent && tm_json != pub_state.last_task_models_json
+    let should_send = force ||
+    models_diverged ||
+    should_sync_shared_device_metadata(
+      cur_snap.device_mode,
+      pub_state.metadata_sent,
+      pub_state.last_scope,
+      pub_state.last_access,
+      cur_snap,
+    )
+    if !should_send {
+      let (latest_snap, latest_revoke) = scope_state.snapshot_with_revoke()
+      if latest_revoke != cur_revoke ||
+      latest_snap.conn_scope != cur_snap.conn_scope ||
+      latest_snap.device_access != cur_snap.device_access {
+        cur_snap = latest_snap
+        cur_revoke = latest_revoke
+        continue
+      }
+      return Ok((cur_snap, cur_revoke))
+    }
+    let meta_msg = build_metadata_message_for_config_with_runtimes(
+      w,
+      cfg,
+      cur_snap,
+      proc_table.runtime_inventory,
+      tm_opt,
+      task_index_available = task_index_available,
+    )
+    let meta_text = host_runtime::encode_message_json(meta_msg)
+    match before_send_hook {
+      Some((entered_ch, release_ch)) => {
+        let _ = entered_ch.try_send(())
+        let _ = release_ch.recv()
+      }
+      None => ()
+    }
+    let (latest_snap, latest_revoke) = scope_state.snapshot_with_revoke()
+    if latest_revoke != cur_revoke ||
+    latest_snap.conn_scope != cur_snap.conn_scope ||
+    latest_snap.device_access != cur_snap.device_access {
+      cur_snap = latest_snap
+      cur_revoke = latest_revoke
+      continue
+    }
+    publish_metadata_frame(
+      w,
+      ws,
+      status,
+      pub_state,
+      identity,
+      peer_binary_streams,
+      meta_text,
+      cur_snap.conn_scope,
+      Some(cur_snap.device_access),
+      Some(cur_snap.version),
+      Some(tm_json),
+    )?
+    return Ok((cur_snap, cur_revoke))
   }
-  let models_diverged = pub_state.metadata_sent && tm_json != pub_state.last_task_models_json
-  let should_send = force ||
-  models_diverged ||
-  should_sync_shared_device_metadata(
-    snap.device_mode,
-    pub_state.metadata_sent,
-    pub_state.last_scope,
-    pub_state.last_access,
-    snap,
-  )
-  if !should_send {
-    return Ok(())
-  }
-  let meta_msg = build_metadata_message_for_config_with_runtimes(
-    w,
-    cfg,
-    snap,
-    proc_table.runtime_inventory,
-    tm_opt,
-  )
-  let meta_text = host_runtime::encode_message_json(meta_msg)
-  publish_metadata_frame(
-    w,
-    ws,
-    status,
-    pub_state,
-    identity,
-    peer_binary_streams,
-    meta_text,
-    snap.conn_scope,
-    Some(snap.device_access),
-    Some(snap.version),
-    Some(tm_json),
-  )
+  Err("metadata scope changed concurrently during publish")
 }
 
 fn apply_pending_in_place_target(
@@ -1299,6 +1596,10 @@ fn run_managed_connector_instance(
     ""
   }
   let data_hub = acquire_station_data_hub(resolve_station_data_dir(live_cfg))
+  let mesh_enabled = live_cfg.device_mode && live_cfg.device_mesh
+  if mesh_enabled {
+    data_hub.acquire_mesh_instance()
+  }
   let acquired_tasks = match data_hub.acquire_tasks_runtime(w) {
     Ok(ok) => ok
     Err(_) => false
@@ -1307,6 +1608,11 @@ fn run_managed_connector_instance(
   let mut seen_config_epoch = data_hub.config_epoch.load()
   let host_id = resolve_profile_host_id(live_cfg)
   let mesh_turn = mesh_turn_state_with_admissions(data_hub.admissions, host_id)
+  let task_screen = match env_get(w, "SALIX_CONNECTOR_TASK_SCREEN") {
+    Some(v) => v == "1"
+    None => false
+  }
+  mesh_turn.set_bridge_sink(w, data_hub, task_screen, live_cfg.device_mode && live_cfg.device_mesh)
   let proc_table = process_table_new_with_station(
     control.local_stop,
     desktop_control,
@@ -1332,6 +1638,9 @@ fn run_managed_connector_instance(
       if acquired_tasks {
         data_hub.release_tasks_runtime()
       }
+      if mesh_enabled {
+        data_hub.release_mesh_instance()
+      }
       device_hub.unregister(hub_listener_id)
       io_eprintln(w, "comma-station instances: " + e)
       status.update_state(w, "stopped", empty_status_identity(), "internal", e, 0L, false, clock_now_ms(w) / 1000L)
@@ -1341,6 +1650,33 @@ fn run_managed_connector_instance(
   }
   let stream_session = stream_session_new(control.local_stop, outbound_queue, control.active_waker)
   stream_session.set_defer_tunnel_reads(true)
+  let vmm_cfg = resolve_vmm_host_config(w, live_cfg)
+  if vmm_cfg.pool_dir != "" {
+    match station_vmm::start_vmm_host_service(w, vmm_cfg) {
+      Ok(vmm_svc) => {
+        stream_session.set_vmm_service(Some(vmm_svc))
+        live_cfg = ConnectorConfig::{ ..live_cfg, vmm_ready: true }
+      }
+      Err(e) => {
+        io_eprintln(w, "comma-station vmm_host startup failed (vmm.* disabled): " + e)
+        live_cfg = ConnectorConfig::{ ..live_cfg, vmm_ready: false }
+      }
+    }
+  } else {
+    live_cfg = ConnectorConfig::{ ..live_cfg, vmm_ready: false }
+  }
+  let task_index_target = if data_hub.has_tasks_runtime() {
+    match resolve_task_index_scope(w, live_cfg, data_hub) {
+      Ok(pair) => {
+        let _ = data_hub.task_index_ensure_receiver(pair.1, pair.0)
+        Some(pair)
+      }
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+  let task_index_available = task_index_target is Some(_)
   let shared = SharedConnectorState::{
     stop: control.local_stop,
     inflight: Mutex::new(inflight_table_new(live_cfg.max_concurrent_requests)),
@@ -1350,12 +1686,35 @@ fn run_managed_connector_instance(
     proc_table: proc_table,
     req_cancels: control.req_cancels,
     stream_session: stream_session,
+    task_index_available: task_index_available,
   }
   let work_ch : Channel[WorkItem] = Channel::new(live_cfg.max_concurrent_requests)
   // Reuse S4a's shared worker pool sized to `max_concurrent_requests` (default 16).
   let pool = match start_worker_pool(w, live_cfg, shared, work_ch) {
     Ok(p) => p
     Err(e) => {
+      shared.stream_session.shutdown_vmm_service()
+      proc_table.meeting.shutdown()
+      data_hub.unregister_config_listener(cfg_listener_id)
+      if acquired_tasks {
+        data_hub.release_tasks_runtime()
+      }
+      if mesh_enabled {
+        data_hub.release_mesh_instance()
+      }
+      device_hub.unregister(hub_listener_id)
+      io_eprintln(w, "comma-station instances: " + e)
+      status.update_state(w, "stopped", empty_status_identity(), "internal", e, 0L, false, clock_now_ms(w) / 1000L)
+      control.finished.store(1)
+      return 1
+    }
+  }
+  let ctrl_ch : Channel[WorkItem] = Channel::new(16)
+  let ctrl_pool = match start_control_worker(w, live_cfg, shared, ctrl_ch) {
+    Ok(p) => p
+    Err(e) => {
+      shared.stream_session.shutdown_vmm_service()
+      stop_worker_pool(work_ch, pool)
       proc_table.meeting.shutdown()
       data_hub.unregister_config_listener(cfg_listener_id)
       if acquired_tasks {
@@ -1368,15 +1727,20 @@ fn run_managed_connector_instance(
       return 1
     }
   }
-  let ctrl_ch : Channel[WorkItem] = Channel::new(8)
-  let ctrl_pool = match start_control_worker(w, live_cfg, shared, ctrl_ch) {
+  let vmm_ch : Channel[WorkItem] = Channel::new(16)
+  let vmm_pool = match start_worker_pool_with_count(w, live_cfg, shared, vmm_ch, 4) {
     Ok(p) => p
     Err(e) => {
+      shared.stream_session.shutdown_vmm_service()
+      stop_worker_pool(ctrl_ch, ctrl_pool)
       stop_worker_pool(work_ch, pool)
       proc_table.meeting.shutdown()
       data_hub.unregister_config_listener(cfg_listener_id)
       if acquired_tasks {
         data_hub.release_tasks_runtime()
+      }
+      if mesh_enabled {
+        data_hub.release_mesh_instance()
       }
       device_hub.unregister(hub_listener_id)
       io_eprintln(w, "comma-station instances: " + e)
@@ -1388,12 +1752,17 @@ fn run_managed_connector_instance(
   let stream_pool = match start_stream_worker_pool(w, shared.stream_session) {
     Ok(p) => p
     Err(e) => {
+      shared.stream_session.shutdown_vmm_service()
+      stop_worker_pool(vmm_ch, vmm_pool)
       stop_worker_pool(ctrl_ch, ctrl_pool)
       stop_worker_pool(work_ch, pool)
       proc_table.meeting.shutdown()
       data_hub.unregister_config_listener(cfg_listener_id)
       if acquired_tasks {
         data_hub.release_tasks_runtime()
+      }
+      if mesh_enabled {
+        data_hub.release_mesh_instance()
       }
       device_hub.unregister(hub_listener_id)
       io_eprintln(w, "comma-station instances: " + e)
@@ -1403,7 +1772,6 @@ fn run_managed_connector_instance(
     }
   }
 
-  let mut conn_gen = 0L
   let mut renew_seq = 0L
   let mut relay_reg_seq = 0L
   let mut sent_task_hello_gen = 0L
@@ -1434,10 +1802,15 @@ fn run_managed_connector_instance(
     live_cfg = pre_cfg
     seen_wake_seq = pre_dial_seq
 
-    conn_gen = conn_gen + 1L
-    let active_gen = conn_gen
+    let active_gen = data_hub.next_connection_gen()
+    let mut relay_skey : Option[StationKey] = None
+    let mut relay_attached_bridge : Option[SalixMeshBridge] = None
+    let relay_unwritten = AtomicInt::new(0)
+    let relay_out_q : Mutex[Array[ImmBytes]] = Mutex::new([])
     let mut task_peer = ""
     let mut task_lease = 0
+    let mut share_peer = ""
+    let mut share_lease = 0
     shared.inflight.with_lock(fn(tbl) { tbl.set_active_generation(active_gen) })
     shared.proc_table.live_control.begin_connection(active_gen)
     shared.proc_table.computer_use.begin_connection(active_gen)
@@ -1590,7 +1963,56 @@ fn run_managed_connector_instance(
     let mut pending_renew_id = ""
     let mut pending_renew_deadline_ms = 0L
     let mut pending_relay_req_id = ""
+    let mut relay_registered_gen = 0L
+    let mut current_index_token = 0L
+    let mut index_sync_revoke_epoch = -1L
+    let mut index_sync : Option[SalixTaskIndexHandle] = None
     let mut identity = empty_status_identity()
+    let stop_index_sync = fn() {
+      current_index_token = 0L
+      index_sync_revoke_epoch = -1L
+      match index_sync {
+        Some(h) => {
+          h.stop_and_join()
+          index_sync = None
+        }
+        None => ()
+      }
+    }
+    let maybe_start_index_sync = fn(scoped : Bool, cur_revoke : Int64) {
+      if !scoped &&
+      relay_registered_gen == active_gen &&
+      index_sync is None &&
+      shared.task_index_available &&
+      data_hub.has_tasks_runtime() {
+        match task_index_target {
+          Some((ti_scope, ti_receiver_id)) => {
+            let tok = data_hub.next_task_index_token()
+            match start_salix_task_index_sync(
+              w,
+              data_hub,
+              ti_scope,
+              ti_receiver_id,
+              shared.outbound,
+              shared.active_waker,
+              active_gen,
+              tok,
+              cur_revoke,
+              shared.scope_state,
+              control.local_stop,
+            ) {
+              Ok(h) => {
+                current_index_token = tok
+                index_sync_revoke_epoch = cur_revoke
+                index_sync = Some(h)
+              }
+              Err(e) => io_eprintln(w, "comma-station task.index: " + e)
+            }
+          }
+          None => ()
+        }
+      }
+    }
     let activate_tasks = fn(scoped : Bool) {
       if is_connected && identity.run_id != "" && !scoped && sent_task_hello_gen != active_gen && data_hub.has_tasks_runtime() {
         let hello_peer = resolve_profile_host_id(live_cfg)
@@ -1641,21 +2063,15 @@ fn run_managed_connector_instance(
     }
     let gen_probe_stop = AtomicInt::new(0)
     if conn_err == "" && control.stop.load() == 0 {
-      let init_meta_snap = shared.scope_state.snapshot()
-      let init_scoped = init_meta_snap.conn_scope == SCOPE_LOCAL_FILE_READ
-      let init_can_auto_probe = !init_scoped && !init_meta_snap.dynamically_widened
-      let init_runtimes_json = if init_can_auto_probe {
-        host_runtime::stringify_ecma_json(
-          json::JsonValue::JArr(shared.proc_table.runtime_inventory.snapshot_json()),
-        )
-      } else {
-        ""
-      }
+      let (init_meta_snap, init_meta_revoke) = shared.scope_state.snapshot_with_revoke()
+      let init_runtimes_json = host_runtime::stringify_ecma_json(
+        json::JsonValue::JArr(shared.proc_table.runtime_inventory.snapshot_json()),
+      )
       seen_config_epoch = data_hub.config_epoch.load()
       match sync_published_scope(
         w,
         live_cfg,
-        shared.scope_state.config_lock,
+        shared.scope_state,
         ws,
         status,
         shared.proc_table,
@@ -1664,13 +2080,17 @@ fn run_managed_connector_instance(
         identity,
         peer_binary_streams,
         init_meta_snap,
+        init_meta_revoke,
         true,
+        task_index_available = shared.task_index_available,
+        before_send_hook = data_hub.task_index_meta_send_hook(),
       ) {
-        Ok(()) => {
+        Ok((sent_snap, _sent_revoke)) => {
           // 1:1 with Node `connector.ts:1047-1069,1353-1361`: after sending the initial metadata
           // frame on each full-scope connection generation (initial connect & reconnect), probe
           // runtimes asynchronously and publish a follow-up metadata frame ONLY if `agent_runtimes`
           // changed. Stale generations are cancelled on disconnect/reconnect/scope downgrade.
+          let init_can_auto_probe = sent_snap.conn_scope != SCOPE_LOCAL_FILE_READ && !sent_snap.dynamically_widened
           if init_can_auto_probe {
             let w_p = w
             let cfg_p = live_cfg
@@ -1684,7 +2104,7 @@ fn run_managed_connector_instance(
               if probe_connect_runtimes(w_p, cfg_p, shared_p.proc_table.runtime_inventory, gstop_p) &&
               gstop_p.load() == 0 &&
               shared_p.stop.load() == 0 {
-                let cur_snap = shared_p.scope_state.snapshot()
+                let (cur_snap, cur_revoke) = shared_p.scope_state.snapshot_with_revoke()
                 if cur_snap.conn_scope != SCOPE_LOCAL_FILE_READ && !cur_snap.dynamically_widened {
                   let next_rts = metadata_agent_runtimes_json(
                     w_p,
@@ -1705,6 +2125,7 @@ fn run_managed_connector_instance(
                       cur_snap.dynamically_widened,
                       Some(next_rts),
                       Some(tm_val),
+                      task_index_available = shared_p.task_index_available,
                     )
                     shared_p.enqueue_metadata_only(
                       gen_p,
@@ -1713,6 +2134,7 @@ fn run_managed_connector_instance(
                       cur_snap.device_access,
                       None,
                       Some(tm_json),
+                      metadata_revoke_epoch = Some(cur_revoke),
                     )
                   }
                 }
@@ -1737,10 +2159,38 @@ fn run_managed_connector_instance(
 
     while conn_err == "" && control.stop.load() == 0 {
       // 1. Drain outbound worker frames fenced to `active_gen` (strictly metadata before reply).
+      let mut stale_meta_dropped = false
       let batch = shared.drain_outbound()
       for item in batch {
-        if item.task_lease != 0 && (item.task_lease != task_lease || shared.scope_state.snapshot().conn_scope == SCOPE_LOCAL_FILE_READ) {
+        let (live_snap, live_revoke) = shared.scope_state.snapshot_with_revoke()
+        if index_sync is Some(_) && (live_snap.conn_scope == SCOPE_LOCAL_FILE_READ || live_revoke != index_sync_revoke_epoch) {
+          stop_index_sync()
+        }
+        if item.task_lease != 0 && (item.task_lease != task_lease || live_snap.conn_scope == SCOPE_LOCAL_FILE_READ) {
           continue
+        }
+        if item.index_token != 0L {
+          if should_drop_index_outbound_frame(
+            item.conn_gen,
+            item.index_token,
+            item.index_revoke_epoch,
+            active_gen,
+            current_index_token,
+            live_revoke,
+            live_snap.conn_scope,
+          ) {
+            continue
+          }
+          if item.index_deadline_us > 0L && clock_monotonic_us() >= item.index_deadline_us {
+            continue
+          }
+          let req_live = match index_sync {
+            Some(h) => h.is_req_active(item.index_req_id)
+            None => false
+          }
+          if !req_live {
+            continue
+          }
         }
         if item.conn_gen != active_gen {
           if live_cfg.device_mode && item.metadata_scope is Some(_) {
@@ -1755,27 +2205,40 @@ fn run_managed_connector_instance(
           continue
         }
         match item.metadata_scope {
-          Some(new_scope) =>
-          match publish_metadata_frame(
-            w,
-            ws,
-            status,
-            pub_state,
-            identity,
-            peer_binary_streams,
-            item.text,
-            new_scope,
-            item.metadata_access,
-            item.metadata_version,
-            item.metadata_task_models,
-          ) {
-            Ok(()) =>
-            if live_cfg.device_mode && item.metadata_version is Some(_) {
-              device_hub.notify_siblings(hub_listener_id)
+          Some(new_scope) => {
+            if new_scope == SCOPE_LOCAL_FILE_READ {
+              stop_index_sync()
             }
-            Err(e) => {
-              conn_err = "send frame failed: " + e
-              break
+            if should_drop_stale_metadata_frame(
+              new_scope,
+              item.metadata_revoke_epoch,
+              live_snap.conn_scope,
+              live_revoke,
+            ) {
+              stale_meta_dropped = true
+              continue
+            }
+            match publish_metadata_frame(
+              w,
+              ws,
+              status,
+              pub_state,
+              identity,
+              peer_binary_streams,
+              item.text,
+              new_scope,
+              item.metadata_access,
+              item.metadata_version,
+              item.metadata_task_models,
+            ) {
+              Ok(()) =>
+              if live_cfg.device_mode && item.metadata_version is Some(_) {
+                device_hub.notify_siblings(hub_listener_id)
+              }
+              Err(e) => {
+                conn_err = "send frame failed: " + e
+                break
+              }
             }
           }
           None =>
@@ -1796,6 +2259,25 @@ fn run_managed_connector_instance(
                 break
               }
             }
+          }
+        }
+      }
+      if conn_err != "" || control.stop.load() != 0 {
+        break
+      }
+
+      // 1b. Drain outbound `0x01` Salix relay frames for `active_gen`, releasing unwritten budget after write.
+      let relay_batch = relay_out_q.replace_with(fn(q) { ([], q) })
+      for rframe in relay_batch {
+        let raw = rframe.to_bytes()
+        let sz = raw.length()
+        let send_res = ws.send_binary(w, raw)
+        let _ = relay_unwritten.fetch_add(-sz)
+        match send_res {
+          Ok(()) => ()
+          Err(e) => {
+            conn_err = "send relay frame failed: " + e
+            break
           }
         }
       }
@@ -1857,12 +2339,16 @@ fn run_managed_connector_instance(
       //     without duplicating wire metadata frames.
       let cur_cfg_epoch = data_hub.config_epoch.load()
       let cfg_epoch_changed = cur_cfg_epoch != seen_config_epoch
-      if force_scope_sync || live_cfg.device_mode || cfg_epoch_changed {
+      let (cur_sync_snap, cur_sync_revoke) = shared.scope_state.snapshot_with_revoke()
+      let revoke_diverged = index_sync is Some(_) && cur_sync_revoke != index_sync_revoke_epoch
+      if force_scope_sync || stale_meta_dropped || revoke_diverged || live_cfg.device_mode || cfg_epoch_changed {
         seen_config_epoch = cur_cfg_epoch
-        let cur_sync_snap = shared.scope_state.snapshot()
-        if cur_sync_snap.conn_scope == SCOPE_LOCAL_FILE_READ {
-          gen_probe_stop.store(1)
-          if task_lease != 0 {
+        if cur_sync_snap.conn_scope == SCOPE_LOCAL_FILE_READ || revoke_diverged {
+          if cur_sync_snap.conn_scope == SCOPE_LOCAL_FILE_READ {
+            gen_probe_stop.store(1)
+          }
+          stop_index_sync()
+          if cur_sync_snap.conn_scope == SCOPE_LOCAL_FILE_READ && task_lease != 0 {
             if data_hub.posts.disconnect(task_peer, task_lease) {
               match data_hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
                 Some(rt) => { let _ = rt.cmd_ch.send(TasksRuntimeCmd::CancelPeer(task_peer)) }
@@ -1876,7 +2362,7 @@ fn run_managed_connector_instance(
         match sync_published_scope(
           w,
           live_cfg,
-          shared.scope_state.config_lock,
+          shared.scope_state,
           ws,
           status,
           shared.proc_table,
@@ -1885,9 +2371,24 @@ fn run_managed_connector_instance(
           identity,
           peer_binary_streams,
           cur_sync_snap,
-          force_scope_sync,
+          cur_sync_revoke,
+          force_scope_sync || stale_meta_dropped,
+          task_index_available = shared.task_index_available,
+          before_send_hook = data_hub.task_index_meta_send_hook(),
         ) {
-          Ok(()) => activate_tasks(cur_sync_snap.conn_scope == SCOPE_LOCAL_FILE_READ)
+          Ok((sent_snap, sent_revoke)) => {
+            let (post_snap, post_revoke) = shared.scope_state.snapshot_with_revoke()
+            if post_snap.conn_scope == SCOPE_LOCAL_FILE_READ || post_revoke != sent_revoke {
+              if post_snap.conn_scope == SCOPE_LOCAL_FILE_READ {
+                gen_probe_stop.store(1)
+              }
+              stop_index_sync()
+            } else {
+              let now_scoped = sent_snap.conn_scope == SCOPE_LOCAL_FILE_READ
+              activate_tasks(now_scoped)
+              maybe_start_index_sync(now_scoped, sent_revoke)
+            }
+          }
           Err(e) => conn_err = "send scope metadata failed: " + e
         }
       }
@@ -1979,6 +2480,14 @@ fn run_managed_connector_instance(
                     )
                   }
                 }
+                host_runtime::BinaryDecodeResult::Relay(peer, payload) => {
+                  match relay_attached_bridge {
+                    Some(bridge) => {
+                      let _ = bridge.incoming_raw_peer(peer, payload, active_gen)
+                    }
+                    None => ()
+                  }
+                }
                 _ => ()
               }
             }
@@ -2015,6 +2524,10 @@ fn run_managed_connector_instance(
                       )
                     }
                     let cur_scoped = shared.scope_state.snapshot().conn_scope == SCOPE_LOCAL_FILE_READ
+                    if takes_profiles_for_config(live_cfg) {
+                      share_peer = resolve_profile_host_id(live_cfg)
+                      share_lease = data_hub.shares.activate(share_peer, shared.outbound, shared.active_waker, active_gen)
+                    }
                     activate_tasks(cur_scoped)
                     // Pion station does not yet host the device-mesh listener or owner HTTP routes,
                     // so keep `relay_register` for station identity/lending while advertising
@@ -2023,16 +2536,24 @@ fn run_managed_connector_instance(
                     if relay_challenge != "" && identity.run_id != "" {
                       match data_hub.acquire_station_key(w) {
                         Ok(skey) => {
+                          relay_skey = Some(skey)
                           let payload = relay_challenge_message(identity.run_id, relay_challenge)
                           match skey.sign_base64(payload) {
                             Ok(sig) => {
                               relay_reg_seq = relay_reg_seq + 1L
                               let reg_id = "relay_" + relay_reg_seq.to_string()
+                              // KR3 gate: keep `mesh: false` by default; only advertise `mesh: true` when
+                              // `COMMA_STATION_MESH_EXPERIMENTAL=1` is explicitly set in the local environment.
+                              let mesh_asked = should_advertise_device_mesh(
+                                live_cfg.device_mode,
+                                live_cfg.device_mesh,
+                                env_get(w, "COMMA_STATION_MESH_EXPERIMENTAL"),
+                              )
                               let reg_msg = build_relay_register_message(
                                 reg_id,
                                 skey.endpoint_id,
                                 sig,
-                                false,
+                                mesh_asked,
                               )
                               match send_connector_msg(w, ws, reg_msg, peer_binary_streams) {
                                 Ok(()) => pending_relay_req_id = reg_id
@@ -2062,6 +2583,18 @@ fn run_managed_connector_instance(
                     if pending_relay_req_id != "" && msg_id == pending_relay_req_id {
                       pending_relay_req_id = ""
                       if mtype == "response" {
+                        relay_registered_gen = active_gen
+                        match relay_skey {
+                          Some(skey) => {
+                            let bridge = data_hub.acquire_mesh_bridge(skey.endpoint_id, task_screen)
+                            bridge.attach(
+                              active_gen,
+                              salix_relay_sender_new(relay_unwritten, relay_out_q, Some(shared.active_waker)),
+                            )
+                            relay_attached_bridge = Some(bridge)
+                          }
+                          None => ()
+                        }
                         match msg_get_field(msg, "result") {
                           Some(res_obj) => {
                             let mesh_seq_opt : Option[Double] = match json_get_field(res_obj, "mesh_seq") {
@@ -2087,6 +2620,33 @@ fn run_managed_connector_instance(
                           }
                           None => ()
                         }
+                        // Proactively register embedded VMM host once Ed25519 station identity is proven.
+                        if shared.scope_state.snapshot().conn_scope != SCOPE_LOCAL_FILE_READ {
+                          match shared.stream_session.vmm_service() {
+                            Some(vmm_svc) if vmm_svc.is_ready() => {
+                              let vmm_reg_id = if vmm_svc.registration_id != "" {
+                                vmm_svc.registration_id
+                              } else {
+                                identity.device_id
+                              }
+                              if vmm_reg_id != "" {
+                                relay_reg_seq = relay_reg_seq + 1L
+                                let vmm_req_id = "vmm_reg_" + relay_reg_seq.to_string()
+                                let vmm_msg = build_vmm_register_message(vmm_req_id, vmm_reg_id)
+                                match send_connector_msg(w, ws, vmm_msg, peer_binary_streams) {
+                                  Ok(()) => ()
+                                  Err(e) => {
+                                    conn_err = "send vmm.register failed: " + e
+                                    break
+                                  }
+                                }
+                              }
+                            }
+                            _ => ()
+                          }
+                        }
+                        let (reg_snap, reg_revoke) = shared.scope_state.snapshot_with_revoke()
+                        maybe_start_index_sync(reg_snap.conn_scope == SCOPE_LOCAL_FILE_READ, reg_revoke)
                       }
                     } else if pending_renew_id != "" && msg_id == pending_renew_id {
                       pending_renew_id = ""
@@ -2100,6 +2660,15 @@ fn run_managed_connector_instance(
                     } else {
                       if msg_id.starts_with("st-task-") {
                         data_hub.posts.complete(task_peer, task_lease, msg)
+                      } else if msg_id.starts_with("share_") {
+                        data_hub.shares.complete(share_peer, share_lease, msg)
+                      } else if msg_id.starts_with("index_") {
+                        match index_sync {
+                          Some(h) => {
+                            let _ = h.complete_reply(active_gen, current_index_token, index_sync_revoke_epoch, msg)
+                          }
+                          None => ()
+                        }
                       } else {
                         let _ = shared.proc_table.meeting.complete_outbound_reply(msg)
                       }
@@ -2113,80 +2682,9 @@ fn run_managed_connector_instance(
                       }
                     }
                   } else if mtype == "request" {
-                    let req_id = msg_get_str(msg, "id")
-                    let method = msg_get_str(msg, "method")
-                    let raw_params = match msg_get_field(msg, "params") {
-                      Some(p) => p
-                      None => json::JsonValue::JNull
-                    }
-                    let params_json = host_runtime::stringify_ecma_json(raw_params)
-                    let now_ms = clock_now_ms(w)
-                    let outcome = shared.inflight.with_lock(fn(tbl) {
-                      tbl.bind(active_gen, req_id, method, raw_params, now_ms)
-                    })
-                    match outcome {
-                      BindOutcome::Reply(reply_json) => {
-                        shared.enqueue_outbound(active_gen, reply_json)
-                      }
-                      BindOutcome::Rebound => ()
-                      BindOutcome::Overload => {
-                        let err_json = host_runtime::encode_message_json(
-                          host_runtime::error_message(req_id, method + ": station request capacity exhausted"),
-                        )
-                        shared.enqueue_outbound(active_gen, err_json)
-                      }
-                      BindOutcome::Execute(op_key) => {
-                        let pre_tunnel : Option[(LanTunnel, UInt64)] = if method == "lan_tcp_dial" {
-                          match pre_reserve_lan_tcp_dial(
-                            shared.scope_state,
-                            shared.stream_session,
-                            active_gen,
-                            req_id,
-                            raw_params,
-                          ) {
-                            LanTunnelPreReserve::Skip => None
-                            LanTunnelPreReserve::Reserved(t, ep) => Some((t, ep))
-                            LanTunnelPreReserve::Rejected(err_msg) => {
-                              let err_json = host_runtime::encode_message_json(
-                                host_runtime::error_message(req_id, "lan_tcp_dial: " + err_msg),
-                              )
-                              let done_ms = clock_now_ms(w)
-                              let _ = shared.inflight.with_lock(fn(tbl) {
-                                tbl.complete(op_key, active_gen, method, err_json, done_ms)
-                              })
-                              shared.enqueue_outbound(active_gen, err_json)
-                              continue
-                            }
-                          }
-                        } else {
-                          None
-                        }
-                        let item = WorkItem::{
-                          origin_gen: active_gen,
-                          op_key: op_key,
-                          req_id: req_id,
-                          method: method,
-                          params_json: params_json,
-                          prereserved_tunnel: pre_tunnel,
-                        }
-                        let target_ch = if method == "device_access" { ctrl_ch } else { work_ch }
-                        if !target_ch.send(item) {
-                          match pre_tunnel {
-                            Some((t, _)) => release_prereserved_tunnel(shared.stream_session, t)
-                            None => ()
-                          }
-                          let err_json = host_runtime::encode_message_json(
-                            host_runtime::error_message(req_id, method + ": station worker pool unavailable"),
-                          )
-                          let done_ms = clock_now_ms(w)
-                          let _ = shared.inflight.with_lock(fn(tbl) {
-                            tbl.complete(op_key, active_gen, method, err_json, done_ms)
-                          })
-                          shared.enqueue_outbound(active_gen, err_json)
-                          conn_err = "worker pool channel closed"
-                          break
-                        }
-                      }
+                    if !dispatch_incoming_connector_request(w, shared, work_ch, ctrl_ch, vmm_ch, active_gen, msg) {
+                      conn_err = "worker pool channel closed"
+                      break
                     }
                   }
                 }
@@ -2197,9 +2695,9 @@ fn run_managed_connector_instance(
       }
     }
 
-    // Cancel this generation's background connect runtime probe without blocking reconnect;
-    // finished probe threads are reaped on the next loop iteration and joined on teardown.
+    // Cancel this generation's background connect runtime probe and task.index sync without leaving orphan threads.
     gen_probe_stop.store(1)
+    stop_index_sync()
     reap_finished_bg_connect_probes(bg_connect_probes)
     // Cancel in-flight worker requests immediately on shutdown before flushing Close frame.
     if control.stop.load() != 0 {
@@ -2213,6 +2711,7 @@ fn run_managed_connector_instance(
     }
     shared.set_active_waker(None)
     let _ = data_hub.posts.disconnect(task_peer, task_lease)
+    let _ = data_hub.shares.disconnect(share_peer, share_lease)
     shared.proc_table.meeting.deactivate_connection(active_gen)
     shared.stream_session.close_generation(w, if conn_err == "" { "connection closed" } else { conn_err })
     ws.close(w, control.wakers, control.stop.load() != 0 && !immediate_redial)
@@ -2220,6 +2719,13 @@ fn run_managed_connector_instance(
     shared.proc_table.computer_use.end_connection(w)
     shared.proc_table.screen_device.end_connection(w)
     shared.proc_table.android_device.end_connection(w)
+    match relay_attached_bridge {
+      Some(bridge) => {
+        bridge.detach_route(active_gen)
+        relay_attached_bridge = None
+      }
+      None => ()
+    }
     shared.proc_table.mesh_turn.disconnect_generation(active_gen)
     if control.stop.load() != 0 || !live_cfg.reconnect {
       shared.proc_table.mesh_turn.ended()
@@ -2276,15 +2782,17 @@ fn run_managed_connector_instance(
     final_status,
     exit_code,
     fn() {
-      shared.inflight.with_lock(fn(tbl) { tbl.set_active_generation(conn_gen + 1L) })
+      shared.inflight.with_lock(fn(tbl) { tbl.set_active_generation(data_hub.next_connection_gen()) })
       shared.req_cancels.cancel_all()
       shared.proc_table.meeting.begin_shutdown()
       shared.stream_session.close_generation(w, "station shutdown")
       shared.proc_table.wake_waiters()
       let pool_timeout_ms = if workers_stuck { 50L } else { CONNECTION_DRAIN_TIMEOUT_MS }
       let _ = stop_stream_worker_pool_bounded(w, stream_pool, pool_timeout_ms)
+      stop_worker_pool(vmm_ch, vmm_pool)
       stop_worker_pool(ctrl_ch, ctrl_pool)
       stop_worker_pool(work_ch, pool)
+      shared.stream_session.shutdown_vmm_service()
       for bp in bg_connect_probes {
         bp.stop.store(1)
       }
@@ -2298,6 +2806,9 @@ fn run_managed_connector_instance(
   data_hub.unregister_config_listener(cfg_listener_id)
   if acquired_tasks {
     data_hub.release_tasks_runtime()
+  }
+  if mesh_enabled {
+    data_hub.release_mesh_instance()
   }
   device_hub.unregister(hub_listener_id)
   control.finished.store(1)
@@ -2350,17 +2861,58 @@ fn start_running_instance(
   }
 }
 
+/// Merge `scanned` IDs into `present_ids` (protecting against transient disappearance between
+/// `scan_present_instance_ids` and `scan_regular_instance_files`), record all seen IDs in
+/// `known_instance_ids`, and return IDs that are genuinely absent and not currently running.
+fn merge_present_and_find_removed_ids(
+  present_ids : Map[String, Bool],
+  scanned : Array[RawInstanceFile],
+  running_ids : Map[String, Bool],
+  known_instance_ids : Map[String, Bool],
+) -> Array[String] {
+  for raw in scanned {
+    present_ids.set(raw.id, true)
+  }
+  for id in present_ids.keys() {
+    known_instance_ids.set(id, true)
+  }
+  for id in running_ids.keys() {
+    known_instance_ids.set(id, true)
+  }
+  let removed_ids : Array[String] = []
+  for id in known_instance_ids.keys() {
+    if !(present_ids.get(id) is Some(true)) && !(running_ids.get(id) is Some(true)) {
+      removed_ids.push(id)
+    }
+  }
+  removed_ids
+}
+
 fn reconcile_instances_once(
   w : World,
   instances_dir : String,
   tuning : InstanceRuntimeTuning,
   running : Map[String, RunningInstance],
+  known_instance_ids : Map[String, Bool],
   device_hub : SharedDeviceScopeHub,
   desktop_control : DesktopControlHandle,
 ) -> Unit {
+  let present_ids = match scan_present_instance_ids(w, instances_dir) {
+    Ok(m) => m
+    Err(_) => return
+  }
   let scanned = match scan_regular_instance_files(w, instances_dir) {
     Ok(list) => list
     Err(_) => return
+  }
+  for raw in scanned {
+    present_ids.set(raw.id, true)
+  }
+  for id in present_ids.keys() {
+    known_instance_ids.set(id, true)
+  }
+  for id in running.keys() {
+    known_instance_ids.set(id, true)
   }
   let snapshots : Map[String, TrackedInstanceSnapshot] = Map::new()
   for id in running.keys() {
@@ -2382,15 +2934,23 @@ fn reconcile_instances_once(
   for act in actions {
     match act {
       ReconcileAction::Stop(id, still_exists) => {
+        let actually_exists = still_exists || (present_ids.get(id) is Some(true))
         match running.get(id) {
           Some(inst) => {
             running.remove(id)
-            stop_and_join_running(w, inst, !still_exists)
+            stop_and_join_running(w, inst, !actually_exists)
           }
           None => ()
         }
       }
       ReconcileAction::Start(id, raw, parsed) => {
+        if tuning.device_state_root != "" {
+          let sup_hub = acquire_station_data_hub(tuning.device_state_root)
+          let _ = sup_hub.task_index_ensure_receiver(
+            "salix:" + id,
+            station_store::TaskIndexReadScope::DesktopHost("salix:" + id),
+          )
+        }
         match start_running_instance(w, id, raw, parsed, tuning.renew_timeout_ms, device_hub, desktop_control) {
           Ok(inst) => running.set(id, inst)
           Err(e) => io_eprintln(w, "comma-station instances: " + e)
@@ -2438,6 +2998,21 @@ fn reconcile_instances_once(
       }
     }
   }
+  // Remove task_index receivers ONLY for previously seen instance configs whose files have
+  // genuinely disappeared from `<instances_dir>` and are no longer running (never on read failure,
+  // invalid JSON, or recovery between the two directory scans).
+  let running_ids : Map[String, Bool] = Map::new()
+  for id in running.keys() {
+    running_ids.set(id, true)
+  }
+  let removed_ids = merge_present_and_find_removed_ids(present_ids, scanned, running_ids, known_instance_ids)
+  for id in removed_ids {
+    let _ = known_instance_ids.remove(id)
+    if tuning.device_state_root != "" {
+      let sup_hub = acquire_station_data_hub(tuning.device_state_root)
+      let _ = sup_hub.task_index_remove_receiver("salix:" + id)
+    }
+  }
 }
 
 /// Handle to the background `<data>/connector/instances` supervisor owned by `host_main run`.
@@ -2468,6 +3043,8 @@ pub fn start_instance_supervisor_with_desktop_control(
   }
   let _ = fs::set_permissions(w, connector_dir, 448)
   let _ = fs::set_permissions(w, instances_dir, 448)
+  // P0-1: Mark this `<data_dir>` as shared with desktop instances BEFORE any own connector can start.
+  acquire_station_data_hub(data_dir).mark_shared_with_desktop()
 
   let base_tuning = resolve_instance_tuning(w)
   let tuning = InstanceRuntimeTuning::{
@@ -2493,8 +3070,9 @@ pub fn start_instance_supervisor_with_desktop_control(
   let dc_sup = desktop_control
   let sup_job = fn() {
     let running : Map[String, RunningInstance] = Map::new()
+    let known_instance_ids : Map[String, Bool] = Map::new()
     while stop_sup.load() == 0 {
-      reconcile_instances_once(w_sup, dir_sup, tuning_sup, running, hub_sup, dc_sup)
+      reconcile_instances_once(w_sup, dir_sup, tuning_sup, running, known_instance_ids, hub_sup, dc_sup)
       if stop_sup.load() != 0 {
         break
       }

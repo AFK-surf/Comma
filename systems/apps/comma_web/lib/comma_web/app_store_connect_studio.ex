@@ -280,7 +280,7 @@ defmodule CommaWeb.AppStoreConnectStudio do
           end
 
         category_rankings =
-          ok_or_nil(
+          studio_category_rankings(
             asc_client_mod().public_market(
               %{"action" => "category_rankings", "app_id" => app_id, "country" => country}
               |> maybe_put_str("genre_id", store_listing && store_listing["primary_genre_id"])
@@ -320,6 +320,31 @@ defmodule CommaWeb.AppStoreConnectStudio do
       end
     end)
   end
+
+  # Studio uses one limit for both devices and treats every missing rank as a miss.
+  defp studio_category_rankings({:ok, %{"limit" => limit} = result})
+       when is_integer(limit) and limit > 0 do
+    depth =
+      Enum.reduce_while(~w(iphone ipad), limit, fn device, depth ->
+        case result[device] do
+          %{"chart_size" => size, "in_top_limit" => found} = chart
+          when is_integer(size) and size > 0 and is_boolean(found) ->
+            cond do
+              Map.get(chart, "status", "ok") != "ok" -> {:halt, nil}
+              not found and is_nil(chart["rank"]) -> {:cont, min(depth, size)}
+              found and chart["rank"] in 1..size -> {:cont, depth}
+              true -> {:halt, nil}
+            end
+
+          _ ->
+            {:halt, nil}
+        end
+      end)
+
+    if depth, do: Map.put(result, "limit", depth)
+  end
+
+  defp studio_category_rankings(_), do: nil
 
   def update_metadata(user, session, workspace_id, body) when is_map(body) do
     with_connected_mutation(user, session, workspace_id, fn _ws, creds ->

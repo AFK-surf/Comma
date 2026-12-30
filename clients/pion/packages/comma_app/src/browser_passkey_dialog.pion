@@ -6,6 +6,7 @@ import "comma_tokens"
 import "comma_ui"
 import "qrcode"
 import "signals"
+import "ui"
 import "view"
 
 ///|
@@ -79,6 +80,38 @@ pub fn browser_passkey_words(p : BrowserPasskeyPrompt) -> (String, String, Strin
   (title, about, bluetooth)
 }
 
+fn browser_passkey_body_node(b : view::View, p : () -> BrowserPasskeyPrompt) -> Unit {
+  // (`flex flex-col items-center gap-3`: the 208 px code on a white tile, then the warning and the security key's note)
+  b.show(fn() { p().phase == BrowserPasskeyPhase::Scan }, fn(col : view::View) -> Unit {
+    let _ = col.gap(view::Live::Is(comma_ui::tw(3.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    col.show(fn() { p().bluetooth != BrowserPasskeyBluetooth::BluetoothUnsupported && p().qr != "" }, fn(fig : view::View) -> Unit {
+      // (`rounded-lg`: QRCodeCanvas draws its own quiet zone, `marginSize={4}`, white)
+      let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+      comma_ui::face(fig, fn() { comma_tokens::radius_lg }, fn() { 0xFFFFFFFFL })
+      qr_code_node(fig, fn() { p().qr }, 208.0, fn() { msg("browser_passkey_qr_label") }, margin=4, ec=qrcode::EcLevel::M)
+    })
+    col.show(fn() { browser_passkey_words(p()).2 != "" || p().security_key }, fn(notes : view::View) -> Unit {
+      // (`max-w-80` = 320pt balanced column under the 208px QR, `gap-md` between Bluetooth warning and security key note)
+      let _ = notes.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).max_width(view::Live::Is(Some(comma_ui::tw(80.0))))
+      notes.show(fn() { browser_passkey_words(p()).2 != "" }, fn(w : view::View) -> Unit {
+        // (`text-center text-xs text-warning-primary text-balance`, role alert)
+        let _ = w.says(view::Live::Is(Some(view::said(view::Role::Alert))))
+        let _ = words_node(w, fn() { browser_passkey_words(p()).2 }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true, balance=true).words_centered(view::Live::Is(true))
+      })
+      notes.show(fn() { p().security_key }, fn(w : view::View) -> Unit {
+        // (`text-center text-xs text-tertiary text-balance`)
+        let _ = words_node(w, fn() { msg("browser_passkey_security_key") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true, balance=true).words_centered(view::Live::Is(true))
+      })
+    })
+  })
+  // (`flex justify-center py-4`: LoadingIndicator named as the description)
+  b.show(fn() { p().phase == BrowserPasskeyPhase::Connecting || p().phase == BrowserPasskeyPhase::Phone }, fn(r : view::View) -> Unit {
+    let _ = r.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_ui::tw(4.0), 0.0, comma_ui::tw(4.0), 0.0)))
+    // (named as the description, which follows the phase and the locale)
+    loading_indicator_node(r, fn() { browser_passkey_words(p()).1 })
+  })
+}
+
 ///|
 /// The passkey dialog in `layer`, open while `port` has a prompt; `owner` the tab it belongs to. Closing it (its
 /// button, the scrim, Escape) tells `port.dismiss`; the host then takes the prompt away.
@@ -106,32 +139,63 @@ pub fn browser_passkey_dialog_node(owner : view::View, layer : comma_ui::Layer, 
   let p = fn() { shown.get() }
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   comma_ui::dialog_node(layer, open, fn() { browser_passkey_words(p()).0 }, description=fn() { browser_passkey_words(p()).1 }, owner~, body=fn(b : view::View) {
-    // (`flex flex-col items-center gap-3`: the 208 px code on a white tile, then the warning and the security key's note)
-    b.show(fn() { p().phase == BrowserPasskeyPhase::Scan }, fn(col : view::View) -> Unit {
-      let _ = col.gap(view::Live::Is(comma_ui::tw(3.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
-      col.show(fn() { p().bluetooth != BrowserPasskeyBluetooth::BluetoothUnsupported && p().qr != "" }, fn(fig : view::View) -> Unit {
-        // (`rounded-lg`: QRCodeCanvas draws its own quiet zone, `marginSize={4}`, white)
-        let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
-        comma_ui::face(fig, fn() { comma_tokens::radius_lg }, fn() { 0xFFFFFFFFL })
-        qr_code_node(fig, fn() { p().qr }, 208.0, fn() { msg("browser_passkey_qr_label") }, margin=4, ec=qrcode::EcLevel::M)
-      })
-      col.show(fn() { browser_passkey_words(p()).2 != "" }, fn(w : view::View) -> Unit {
-        // (`text-center text-sm text-warning-primary`, role alert)
-        let _ = w.says(view::Live::Is(Some(view::said(view::Role::Alert))))
-        let _ = words_node(w, fn() { browser_passkey_words(p()).2 }, comma_tokens::type_small, fn() { comma_ui::colors().text_warning_primary }, wrap=true).words_centered(view::Live::Is(true))
-      })
-      col.show(fn() { p().security_key }, fn(w : view::View) -> Unit {
-        // (`text-center text-sm text-tertiary`)
-        let _ = words_node(w, fn() { msg("browser_passkey_security_key") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true).words_centered(view::Live::Is(true))
-      })
-    })
-    // (`flex justify-center py-4`: LoadingIndicator named as the description)
-    b.show(fn() { p().phase == BrowserPasskeyPhase::Connecting || p().phase == BrowserPasskeyPhase::Phone }, fn(r : view::View) -> Unit {
-      let _ = r.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_ui::tw(4.0), 0.0, comma_ui::tw(4.0), 0.0)))
-      // (named as the description, which follows the phase and the locale)
-      loading_indicator_node(r, fn() { browser_passkey_words(p()).1 })
-    })
+    browser_passkey_body_node(b, p)
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { if p().phase == BrowserPasskeyPhase::Failed { msg("browser_passkey_close") } else { msg("settings_profile_cancel") } }, close)
+  })
+}
+
+///|
+/// Standalone window content for a browser popup's phone passkey prompt: fills the window directly (no scrim or nested
+/// dialog card) with the exact tokens of `comma_ui::dialog_node`, so the QR code sits in its own window above the popup.
+pub fn browser_passkey_window_node(root : view::View, port : BrowserPasskeyPort) -> Unit {
+  let first = signals::untracked(port.prompt)
+  let fallback = BrowserPasskeyPrompt::{ site: "", create: false, phase: BrowserPasskeyPhase::Connecting, qr: "", bluetooth: BrowserPasskeyBluetooth::BluetoothPending, security_key: false }
+  let shown = signals::signal(first.unwrap_or(fallback))
+  root.reacts(port.prompt, fn(p : Option[BrowserPasskeyPrompt]) {
+    match p {
+      Some(x) => shown.set(x)
+      None => ()
+    }
+  }, at_start=false)
+  let p = fn() { shown.get() }
+  let dismiss = fn() {
+    if signals::untracked(port.prompt) is Some(_) {
+      comma_ui::cause(fn() { (port.dismiss)() })
+    }
+  }
+  let _ = root
+  .fill()
+  .ground(view::Live::By(fn() { comma_ui::colors().bg_popup_primary }))
+  // (44pt top safe area for macOS inset traffic lights row, keeping scroll content below the window controls; padding is (left, top, right, bottom))
+  .padding(view::Live::Is((comma_tokens::space_xl, 44.0, comma_tokens::space_xl, comma_tokens::space_xl)))
+  .gap(view::Live::Is(comma_tokens::space_lg))
+  .moves_window(view::Live::Is(true))
+  .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=browser_passkey_words(p()).0)) }))
+  .on_key(fn(k : view::Key) -> Bool {
+    let apple_cancel = (ui::keys_system() == 0 || ui::keys_system() == 1) && k.code == ui::key_of_char('.') && k.mods == ui::mod_cmd
+    if k.code == ui::key_escape || apple_cancel {
+      dismiss()
+      true
+    } else {
+      false
+    }
+  })
+  let _ = root.box(fn(head : view::View) -> Unit {
+    let _ = head.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xxs))
+    let _ = words_node(head, fn() { browser_passkey_words(p()).0 }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true, balance=true)
+    head.show(fn() { browser_passkey_words(p()).1 != "" }, fn(d : view::View) -> Unit {
+      let _ = words_node(d, fn() { browser_passkey_words(p()).1 }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true, pretty=true)
+    })
+  })
+  let _ = root.box(fn(area : view::View) -> Unit {
+    let _ = area.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::menu_scroll(area, fn(scroll_body : view::View) -> Unit {
+      browser_passkey_body_node(scroll_body, p)
+    }, bleed=comma_tokens::space_xl)
+  })
+  let _ = root.box(fn(a : view::View) -> Unit {
+    let _ = a.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
+    let _ = comma_ui::dialog_action_node(a, fn() { if p().phase == BrowserPasskeyPhase::Failed { msg("browser_passkey_close") } else { msg("settings_profile_cancel") } }, dismiss)
   })
 }

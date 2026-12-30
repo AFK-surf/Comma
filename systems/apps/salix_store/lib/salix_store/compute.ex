@@ -3132,7 +3132,7 @@ defmodule SalixStore.Compute do
   @doc "Stop one exact Workload generation before its business owner becomes terminal."
   def stop_workload(workload_id, expected_revision, _reason)
       when is_binary(workload_id) and is_integer(expected_revision) do
-    case Repo.transaction(fn ->
+    case SalixStore.AgentVMMCommandWakeups.transaction(fn ->
            workload =
              Repo.one!(from(w in Workload, where: w.id == ^workload_id, lock: "FOR UPDATE"))
 
@@ -3832,7 +3832,7 @@ defmodule SalixStore.Compute do
              {:error, :invalid_desired_state},
          :ok <- if(is_nil(retention), do: :ok, else: validate_retention(retention)),
          true <- (is_nil(pool_id) or is_binary(pool_id)) || {:error, :invalid_pool} do
-      Repo.transaction(fn ->
+      SalixStore.AgentVMMCommandWakeups.transaction(fn ->
         environment = Repo.one!(from(e in Environment, where: e.id == ^id, lock: "FOR UPDATE"))
 
         if environment.revision != expected_revision or environment.desired_state == "revoked" do
@@ -4049,12 +4049,29 @@ defmodule SalixStore.Compute do
         FROM adopted
         WHERE status = 'succeeded'
         ORDER BY allocation_id
+      ),
+      ARRAY(
+        SELECT DISTINCT b.provider_ref
+        FROM agent_vmm_drained AS d
+        JOIN compute_provider_bindings AS b ON b.id = d.provider_binding_id
+        WHERE d.id IN (SELECT allocation_id FROM inserted)
+           OR d.id IN (SELECT allocation_id FROM adopted WHERE status = 'pending')
       )
     """
 
     try do
       case Repo.query!(sql, params).rows do
-        [[drained, agent_vmm_drained, adopted, inserted, 0, succeeded_allocation_ids]]
+        [
+          [
+            drained,
+            agent_vmm_drained,
+            adopted,
+            inserted,
+            0,
+            succeeded_allocation_ids,
+            registrations
+          ]
+        ]
         when agent_vmm_drained == adopted + inserted ->
           _settled_binding_ids =
             case succeeded_allocation_ids do
@@ -4078,9 +4095,11 @@ defmodule SalixStore.Compute do
                 List.flatten(rows)
             end
 
+          Enum.each(registrations, &SalixStore.AgentVMMCommandWakeups.pending/1)
+
           %{drained: drained, obligations_created: inserted, obligations_adopted: adopted}
 
-        [[drained, agent_vmm_drained, adopted, inserted, invalid, _succeeded_allocation_ids]] ->
+        [[drained, agent_vmm_drained, adopted, inserted, invalid, _succeeded_ids, _registrations]] ->
           Logger.error("release obligation write mismatch",
             drained: drained,
             agent_vmm_drained: agent_vmm_drained,
@@ -4130,11 +4149,11 @@ defmodule SalixStore.Compute do
              join: b in ProviderBinding,
              on: b.id == a.provider_binding_id,
              where: c.id == ^command_id,
-             select: {c, a, e.generation, b.provider, b.status}
+             select: {c, a, e.generation, b.provider, b.status, b.provider_ref}
            )
          ) do
       {%Command{} = command, %Allocation{} = allocation, environment_generation, "agent_vmm",
-       binding_status} ->
+       binding_status, registration_id} ->
         incarnation = release_incarnation(allocation.id, allocation.generation)
 
         cond do
@@ -4189,6 +4208,7 @@ defmodule SalixStore.Compute do
                 inc: [attempt_count: 1]
               )
 
+            SalixStore.AgentVMMCommandWakeups.pending(registration_id)
             {:ok, :reissued}
 
           true ->
@@ -4198,7 +4218,7 @@ defmodule SalixStore.Compute do
       nil ->
         {:error, :not_found}
 
-      {%Command{} = command, _allocation, _generation, _provider, _binding_status} ->
+      {%Command{} = command, _allocation, _generation, _provider, _binding_status, _ref} ->
         block_release_retry(command, "unsupported_provider", now)
     end
   rescue
@@ -4438,7 +4458,7 @@ defmodule SalixStore.Compute do
         )
       )
 
-    Repo.transaction(fn ->
+    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
       allocation =
         Repo.one!(from(a in Allocation, where: a.id == ^allocation_id, lock: "FOR UPDATE"))
 
@@ -4469,8 +4489,12 @@ defmodule SalixStore.Compute do
           row = release_command_row(allocation, now)
 
           case Repo.insert_all(Command, [row], on_conflict: :nothing) do
-            {1, _} -> :inserted
-            {0, _} -> :present
+            {1, _} ->
+              SalixStore.AgentVMMCommandWakeups.pending(binding.provider_ref)
+              :inserted
+
+            {0, _} ->
+              :present
           end
 
         {_provider, []} ->
@@ -4528,9 +4552,17 @@ defmodule SalixStore.Compute do
           end
 
           cond do
-            is_nil(existing_incarnation) -> :adopted
-            restored_cancelled? -> :restored
-            true -> :present
+            is_nil(existing_incarnation) ->
+              if status == "pending",
+                do: SalixStore.AgentVMMCommandWakeups.pending(binding.provider_ref)
+
+              :adopted
+
+            restored_cancelled? ->
+              :restored
+
+            true ->
+              :present
           end
 
         {_provider, [_command]} ->

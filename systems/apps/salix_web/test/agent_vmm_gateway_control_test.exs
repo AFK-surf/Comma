@@ -3,21 +3,12 @@ defmodule SalixWeb.AgentVMMGatewayControlTest do
 
   import Ecto.Query
 
-  alias SalixStore.{AgentVMM, AgentVMMGatewayControl, Compute, PersonalMeshProto, Repo}
-
-  @p256_order 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+  alias SalixStore.{AgentVMM, AgentVMMGatewayControl, Compute, Repo}
 
   @token String.duplicate("enroll-", 4)
   @connection_epoch "9223372036854775808"
 
   setup do
-    previous_signer = SystemsRuntime.get_env(:salix_store, :personal_mesh_registry_receipt_signer)
-    {_receipt_public, receipt_private} = keypair()
-
-    SystemsRuntime.put_env(:salix_store, :personal_mesh_registry_receipt_signer, fn payload ->
-      {"registry-key", sign(payload, receipt_private)}
-    end)
-
     Repo.query!("""
     DO $$
     BEGIN
@@ -83,10 +74,6 @@ defmodule SalixWeb.AgentVMMGatewayControlTest do
         provider: "agent_vmm",
         provider_ref: "registration"
       })
-
-    on_exit(fn ->
-      put_or_delete_env(:salix_store, :personal_mesh_registry_receipt_signer, previous_signer)
-    end)
 
     :ok
   end
@@ -1207,162 +1194,228 @@ defmodule SalixWeb.AgentVMMGatewayControlTest do
     assert Repo.get!(Compute.Command, retry["commandId"]).status == "admitted"
   end
 
-  test "registry mutations terminate at the gateway control API and return signed protobuf snapshots" do
-    {root_public_uncompressed, root_private} = keypair()
-    root_public = compress_public_key(root_public_uncompressed)
-    root_b64 = Base.encode64(root_public)
-    created_at = SystemsClock.utc_now()
-    expires_at = DateTime.add(created_at, 600, :second)
-    expires = DateTime.to_iso8601(expires_at)
+  test "retired PersonalMesh registry operations are rejected and retired tables fence writes" do
+    for op <-
+          ~w(registry_create registry_join registry_revoke registry_snapshot registry_endpoint registry_endpoints) do
+      assert :error == AgentVMMGatewayControl.operation(op)
+    end
 
-    descriptor_canonical =
-      PersonalMeshProto.personal_mesh_descriptor_signing_input(%{
-        mesh_id: "mesh",
-        genesis_device_id: "device",
-        genesis_root_public_key: root_public,
-        registry_audience: "registry-test",
-        policy_epoch: 1,
-        created_at: created_at
+    ts = ~U[2026-01-01 00:00:00Z]
+
+    assert_raise Postgrex.Error, ~r/table personal_meshes is retired/, fn ->
+      Repo.query!(
+        "INSERT INTO personal_meshes (id, descriptor, registry_audience, revision, policy_epoch, member_limit, created_at, updated_at) VALUES ('m1', decode('00', 'hex'), 'aud', 1, 1, 32, $1::timestamptz, $1::timestamptz)",
+        [ts]
+      )
+    end
+
+    assert_raise Postgrex.Error, ~r/table service_routes is retired/, fn ->
+      Repo.query!(
+        "INSERT INTO service_routes (id, tenant_id, export_id, import_id, route_class, state, generation, revision, expires_at, created_at, updated_at) VALUES ('r1', 't1', 'e1', 'i1', 'private', 'preparing', 1, 1, $1::timestamptz, $1::timestamptz, $1::timestamptz)",
+        [ts]
+      )
+    end
+
+    assert_raise Postgrex.Error, ~r/table agent_vmm_trust_anchors is retired/, fn ->
+      Repo.query!(
+        "INSERT INTO agent_vmm_trust_anchors (id, tenant_id, authority_id, public_key, key_revision, policy_revision, not_before, expires_at) VALUES ('a1', 't1', 'auth', decode('00', 'hex'), 1, 1, $1::timestamptz, $1::timestamptz)",
+        [ts]
+      )
+    end
+
+    # Seed real rows with triggers temporarily disabled, then re-enable and verify
+    # DELETE succeeds on existing rows (tenant erasure compatibility until contract DROP).
+    try do
+      Repo.query!("ALTER TABLE personal_meshes DISABLE TRIGGER personal_meshes_retired_write")
+
+      Repo.query!(
+        "ALTER TABLE agent_vmm_trust_anchors DISABLE TRIGGER agent_vmm_trust_anchors_retired_write"
+      )
+
+      Repo.query!(
+        "INSERT INTO personal_meshes (id, descriptor, registry_audience, revision, policy_epoch, member_limit, created_at, updated_at) VALUES ('m-del', decode('00', 'hex'), 'aud', 1, 1, 32, $1::timestamptz, $1::timestamptz)",
+        [ts]
+      )
+
+      Repo.query!(
+        "INSERT INTO agent_vmm_trust_anchors (id, tenant_id, authority_id, public_key, key_revision, policy_revision, not_before, expires_at) VALUES ('a-del', 't1', 'auth', decode('00', 'hex'), 1, 1, $1::timestamptz, $1::timestamptz)",
+        [ts]
+      )
+    after
+      Repo.query!("ALTER TABLE personal_meshes ENABLE TRIGGER personal_meshes_retired_write")
+
+      Repo.query!(
+        "ALTER TABLE agent_vmm_trust_anchors ENABLE TRIGGER agent_vmm_trust_anchors_retired_write"
+      )
+    end
+
+    assert {:ok, %{num_rows: 1}} = Repo.query("DELETE FROM personal_meshes WHERE id = 'm-del'")
+
+    assert {:ok, %{num_rows: 1}} =
+             Repo.query("DELETE FROM agent_vmm_trust_anchors WHERE id = 'a-del'")
+  end
+
+  test "observe_session does not bind workload A's OpenSession nonce onto newer workload B on the same allocation" do
+    {:ok, pool} =
+      Compute.create_pool(%{
+        id: "pool-dual",
+        tenant_id: "tenant",
+        name: "dual-pool",
+        region: "us-west",
+        provider_policy: %{"providers" => ["agent_vmm"]},
+        capabilities: ["runtime_exec"]
       })
 
-    canonical_membership = %{
-      mesh_id: "mesh",
-      device_id: "device",
-      root_public_key: root_public,
-      root_key_revision: 1,
-      permissions: [1, 2],
-      state: 2,
-      joined_at_revision: 1,
-      revoked_at_revision: nil,
-      operation_digest: <<>>,
-      signatures: []
-    }
-
-    operation_canonical =
-      PersonalMeshProto.registry_operation_signing_input(%{
-        operation_id: "genesis-operation",
-        kind: "genesis",
-        mesh_id: "mesh",
-        expected_revision: 0,
-        policy_epoch: 1,
-        issuer_device_id: "device",
-        issuer_root_key_revision: 1,
-        canonical_membership: canonical_membership,
-        invite_id: nil,
-        expires_at: expires_at,
-        nonce: <<>>
+    {:ok, env} =
+      Compute.create_environment(%{
+        id: "env-dual",
+        tenant_id: "tenant",
+        owner_type: "project",
+        owner_id: "project-dual",
+        pool_id: pool.id
       })
 
-    descriptor = %{
-      "meshId" => "mesh",
-      "genesisDeviceId" => "device",
-      "genesisRootPublicKey" => root_b64,
-      "registryAudience" => "registry-test",
-      "policyEpoch" => "1",
-      "createdAt" => DateTime.to_iso8601(created_at),
-      "genesisSignature" => Base.encode64(sign(descriptor_canonical, root_private))
-    }
-
-    operation = %{
-      "operationId" => "genesis-operation",
-      "kind" => "REGISTRY_OPERATION_KIND_GENESIS",
-      "meshId" => "mesh",
-      "policyEpoch" => "1",
-      "issuerDeviceId" => "device",
-      "issuerRootKeyRevision" => "1",
-      "membership" => %{
-        "meshId" => "mesh",
-        "deviceId" => "device",
-        "rootPublicKey" => root_b64,
-        "rootKeyRevision" => "1",
-        "permissions" => [
-          "MESH_PERMISSION_USE_SERVICES",
-          "MESH_PERMISSION_MANAGE_MEMBERS"
-        ],
-        "state" => "MESH_MEMBERSHIP_STATE_ACTIVE",
-        "joinedAtRevision" => "1"
-      },
-      "expiresAt" => expires,
-      "signature" => Base.encode64(sign(operation_canonical, root_private))
-    }
-
-    tampered_operation =
-      put_in(operation, ["membership", "permissions"], ["MESH_PERMISSION_MANAGE_MEMBERS"])
-
-    assert request("/v1/compute/registry/create", %{
-             "request_json_b64" =>
-               encode_json(%{"meshDescriptor" => descriptor, "genesis" => tampered_operation})
-           }).status == 422
-
-    response =
-      request("/v1/compute/registry/create", %{
-        "request_json_b64" =>
-          encode_json(%{"meshDescriptor" => descriptor, "genesis" => operation})
+    {:ok, binding} =
+      Compute.create_provider_binding(%{
+        id: "binding-dual",
+        pool_id: pool.id,
+        environment_id: env.id,
+        provider: "agent_vmm",
+        provider_ref: "registration"
       })
 
-    assert response.status == 200
+    t1 = ~U[2026-01-01 00:00:01.000000Z]
+    t2 = ~U[2026-01-01 00:00:02.000000Z]
 
-    assert response.resp_body
-           |> Jason.decode!()
-           |> Map.fetch!("response_b64")
-           |> Base.decode64!()
-           |> byte_size() > 64
-
-    snapshot =
-      request("/v1/compute/registry/snapshot", %{
-        "request_json_b64" => encode_json(%{"meshId" => "mesh", "minimumRevision" => "1"})
-      })
-
-    assert snapshot.status == 200
-
-    endpoint_canonical =
-      PersonalMeshProto.endpoint_observation_signing_input(%{
-        device_id: "device",
-        root_key_revision: 1,
-        endpoint_node_id: "iroh-node",
+    allocation =
+      Repo.insert!(%Compute.Allocation{
+        id: "alloc-dual",
+        environment_id: env.id,
+        provider_binding_id: binding.id,
+        status: "ready",
+        operation_outcome: "succeeded",
         generation: 1,
-        supported_alpns: ["agent-vmm/service-tunnel/1"],
-        feature_set: ["direct"],
-        observed_addresses_digest: <<>>,
-        expires_at: expires_at
+        revision: 1,
+        created_at: t1,
+        updated_at: t1
       })
 
-    observation = %{
-      "deviceId" => "device",
-      "rootKeyRevision" => "1",
-      "endpointNodeId" => Base.encode64("iroh-node"),
-      "endpointGeneration" => "1",
-      "supportedAlpns" => ["agent-vmm/service-tunnel/1"],
-      "featureSet" => ["direct"],
-      "expiresAt" => expires,
-      "deviceSignature" => Base.encode64(sign(endpoint_canonical, root_private))
+    workload_a =
+      Repo.insert!(%Compute.Workload{
+        id: "workload-a",
+        environment_id: env.id,
+        allocation_id: allocation.id,
+        kind: "shell",
+        desired_state: "ready",
+        observed_state: "pending",
+        generation: 1,
+        revision: 1,
+        capability_requirements: ["runtime_exec"],
+        created_at: t1,
+        updated_at: t1
+      })
+
+    workload_b =
+      Repo.insert!(%Compute.Workload{
+        id: "workload-b",
+        environment_id: env.id,
+        allocation_id: allocation.id,
+        kind: "shell",
+        desired_state: "ready",
+        observed_state: "pending",
+        generation: 1,
+        revision: 1,
+        capability_requirements: ["runtime_exec"],
+        created_at: t1,
+        updated_at: t1
+      })
+
+    {:ok, _} =
+      Compute.prepare_runtime_bootstrap(%{
+        id: "runtime:" <> workload_a.id,
+        workload_id: workload_a.id,
+        allocation_id: allocation.id,
+        generation: 1,
+        connection_epoch: @connection_epoch
+      })
+
+    {:ok, _} =
+      Compute.prepare_runtime_bootstrap(%{
+        id: "runtime:" <> workload_b.id,
+        workload_id: workload_b.id,
+        allocation_id: allocation.id,
+        generation: 1,
+        connection_epoch: @connection_epoch
+      })
+
+    Repo.update_all(
+      from(r in Compute.RuntimeInstance, where: r.id == ^("runtime:" <> workload_a.id)),
+      set: [updated_at: t1]
+    )
+
+    Repo.update_all(
+      from(r in Compute.RuntimeInstance, where: r.id == ^("runtime:" <> workload_b.id)),
+      set: [updated_at: t2]
+    )
+
+    hello = %{
+      "registrationId" => "registration",
+      "connectionEpoch" => @connection_epoch,
+      "inventoryWatermark" => "1",
+      "inventory" => []
     }
 
-    assert request("/v1/compute/registry/endpoint", %{
-             "request_json_b64" =>
-               encode_json(%{
-                 "meshId" => "mesh",
-                 "expectedRevision" => "1",
-                 "observation" => observation
-               })
-           }).status == 200
+    assert request("/v1/compute/connections/observe", %{"hello_b64" => encode_json(hello)}).status ==
+             200
 
-    endpoints =
-      request("/v1/compute/registry/endpoints", %{
-        "request_json_b64" => encode_json(%{"meshId" => "mesh", "expectedRevision" => "1"})
+    expires_ms =
+      DateTime.to_unix(DateTime.add(SystemsClock.utc_now(), 300, :second), :millisecond)
+
+    cmd_id = SystemsRuntime.Proc.uuid()
+
+    {:ok, _} =
+      Compute.enqueue_command(%{
+        id: cmd_id,
+        allocation_id: allocation.id,
+        workload_id: workload_a.id,
+        request_id: "open-session-dual-a",
+        kind: "runtime.open_session",
+        classification: "desired_state",
+        target_generation: 1,
+        target_revision: allocation.revision,
+        payload: %{
+          "command_json" => %{
+            "openSession" => %{
+              "allocationId" => allocation.id,
+              "allocationGeneration" => 1
+            }
+          }
+        },
+        deadline_at: DateTime.add(SystemsClock.utc_now(), 60, :second)
       })
 
-    assert endpoints.status == 200
+    Repo.update_all(from(c in Compute.Command, where: c.id == ^cmd_id),
+      set: [
+        status: "succeeded",
+        evidence: %{
+          "result" => %{
+            "sessionReady" => %{
+              "tunnelNonce" => "nonce-for-workload-a",
+              "expiresUnixMillis" => Integer.to_string(expires_ms)
+            }
+          }
+        }
+      ]
+    )
 
-    endpoint_projection =
-      endpoints.resp_body
-      |> Jason.decode!()
-      |> Map.fetch!("response_b64")
-      |> Base.decode64!()
-      |> Jason.decode!()
-
-    assert endpoint_projection["meshRevision"] == 1
-    assert endpoint_projection["observations"] == [observation]
+    assert {:error, :stale_session} =
+             AgentVMM.observe_session("registration", "gateway-a", %{
+               "allocationId" => allocation.id,
+               "allocationGeneration" => 1,
+               "connectionEpoch" => @connection_epoch,
+               "tunnelNonce" => "nonce-for-workload-a",
+               "expiresUnixMillis" => expires_ms
+             })
   end
 
   @control_operations %{
@@ -1372,13 +1425,7 @@ defmodule SalixWeb.AgentVMMGatewayControlTest do
     "/v1/compute/commands/claim" => :claim_command,
     "/v1/compute/commands/commit" => :commit_result,
     "/v1/compute/connections/disconnected" => :disconnected,
-    "/v1/compute/sessions/ready" => :observe_session,
-    "/v1/compute/registry/create" => :registry_create,
-    "/v1/compute/registry/join" => :registry_join,
-    "/v1/compute/registry/revoke" => :registry_revoke,
-    "/v1/compute/registry/snapshot" => :registry_snapshot,
-    "/v1/compute/registry/endpoint" => :registry_endpoint,
-    "/v1/compute/registry/endpoints" => :registry_endpoints
+    "/v1/compute/sessions/ready" => :observe_session
   }
 
   defp request(path, body) do
@@ -1471,27 +1518,4 @@ defmodule SalixWeb.AgentVMMGatewayControlTest do
       }
     }
   end
-
-  defp keypair, do: SystemsRuntime.Proc.generate_key(:ecdh, :secp256r1)
-
-  defp compress_public_key(<<4, x::binary-size(32), y::binary-size(32)>>) do
-    prefix = if rem(:binary.decode_unsigned(y), 2) == 0, do: 2, else: 3
-    <<prefix, x::binary>>
-  end
-
-  defp sign(payload, private) do
-    der = SystemsRuntime.Proc.sign(:ecdsa, :sha256, payload, [private, :secp256r1])
-    <<0x30, _size, 0x02, r_size, rest::binary>> = der
-    <<r::binary-size(^r_size), 0x02, s_size, s::binary-size(s_size)>> = rest
-    r = pad32(r)
-    s_value = :binary.decode_unsigned(s)
-    s_value = min(s_value, @p256_order - s_value)
-    r <> pad32(:binary.encode_unsigned(s_value))
-  end
-
-  defp pad32(<<0, rest::binary>>), do: pad32(rest)
-  defp pad32(value), do: :binary.copy(<<0>>, 32 - byte_size(value)) <> value
-
-  defp put_or_delete_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
-  defp put_or_delete_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 end

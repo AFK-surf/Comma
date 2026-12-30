@@ -1,0 +1,2428 @@
+// Tests for the 4 background job MCP tools (`job_start`, `job_list`, `job_log`, `job_stop`),
+// `POST /jobs/notify`, `via="station"` wakeup delivery, startup reconciliation, POSIX
+// process-group termination, session/peer cancellation cleanup, bounded 64 KiB UTF-8-safe
+// log tailing, ownership enforcement, and cross-platform POSIX/Windows helper behavior.
+
+import "base_codec"
+import "fs"
+import "json"
+import "proc"
+import "rand"
+import "station_store"
+import "station_sys"
+import "station_tasks_core"
+import "thread"
+
+fn job_test_dir(w : World, label : String) -> String {
+  let base = fs::temp_dir(w)
+  let hex = match rand::random_hex(w, 6) {
+    Ok(h) => h
+    Err(_) => "000000000000"
+  }
+  let dir = join_for_platform(base, "cue-job-test-" + label + "-" + hex, fs::is_windows())
+  let _ = fs::create_dir_all(w, dir)
+  dir
+}
+
+fn job_repeat_str(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+fn job_test_start_engine(w : World, data_dir : String) -> (Channel[TasksRuntimeCmd], thread::Thread) {
+  let cmd : Channel[TasksRuntimeCmd] = Channel::new(32)
+  let ready : Channel[Result[Unit, String]] = Channel::new(1)
+  let w_e = w
+  let dir_e = data_dir
+  let ch_e = cmd
+  let rdy_e = ready
+  let eng_job = fn() {
+    let eng = match station_tasks_core::TaskEngine::open(
+      w_e,
+      dir_e,
+      fn() -> Int64 { 1700000400000L },
+      station_tasks_core::noop_turn_executor(),
+    ) {
+      Ok(e) => e
+      Err(e) => { let _ = rdy_e.send(Err(e)); return }
+    }
+    let _ = rdy_e.send(Ok(()))
+    while true {
+      match ch_e.recv() {
+        None => break
+        Some(TasksRuntimeCmd::JobCreate(job, cancel_opt, reply)) => {
+          let cancelled = match cancel_opt {
+            Some(flag) => flag.load() != 0
+            None => false
+          }
+          let res = if cancelled {
+            Err("task cancelled")
+          } else {
+            match station_store::db_create_job_checked(eng.db().db(), job, JOB_MAX_RUNNING) {
+              Ok(()) => Ok(())
+              Err(e) => Err(e.message)
+            }
+          }
+          let _ = reply.send(res)
+        }
+        Some(TasksRuntimeCmd::JobStarted(id, pgid, restarted, started_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_started(eng.db().db(), id, pgid, restarted, started_at=started_at) { Ok(b) => Ok(b); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobEnded(id, state, exit_code, ended_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_ended(eng.db().db(), id, state, exit_code, ended_at) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobStop(id, exit_code, ended_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_stop(eng.db().db(), id, exit_code, ended_at) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobRestartFailed(id, ended_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_restart_failed(eng.db().db(), id, ended_at) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobGet(id, reply)) => {
+          let _ = reply.send(match station_store::db_get_job(eng.db().db(), id) { Ok(v) => Ok(v); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobByToken(tok, reply)) => {
+          let _ = reply.send(match station_store::db_job_by_token(eng.db().db(), tok) { Ok(v) => Ok(v); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobList(sess, reply)) => {
+          let _ = reply.send(match station_store::db_list_jobs(eng.db().db(), sess) { Ok(v) => Ok(v.to_imm()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobAddNotice(id, at, text, reply)) => {
+          let _ = reply.send(match station_store::db_add_job_notice(eng.db().db(), id, at, text) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobDeliver(sess, text, reply)) => {
+          let _ = reply.send(match eng.deliver_station_notice(sess, text) { Ok(b) => Ok(b); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::Shutdown(ack)) => {
+          let _ = eng.close()
+          let _ = ack.send(())
+          return
+        }
+        Some(other) => fail_closed_engine_cmd(other)
+      }
+    }
+    let _ = eng.close()
+  }
+  let th = match thread::start(move eng_job) {
+    Ok(t) => t
+    Err(e) => panic("failed to start test engine thread: " + e.to_string())
+  }
+  match ready.recv() {
+    Some(Ok(())) => ()
+    Some(Err(e)) => panic("test engine open failed: " + e)
+    None => panic("test engine exited before ready")
+  }
+  (cmd, th)
+}
+
+fn job_test_stop_engine(cmd : Channel[TasksRuntimeCmd], th : thread::Thread) -> Unit {
+  let ack : Channel[Unit] = Channel::new(1)
+  if cmd.send(TasksRuntimeCmd::Shutdown(ack)) {
+    let _ = ack.recv()
+  }
+  cmd.close()
+  th.join()
+}
+
+test "task_jobs: tool_schemas exposes all 4 job_* MCP tools with required schemas" {
+  let schemas = tool_schemas()
+  let tools = match json_get_field(schemas, "tools") {
+    Some(json::JsonValue::JArr(arr)) => arr
+    _ => panic("tool_schemas must return tools array")
+  }
+  let mut saw_start = false
+  let mut saw_list = false
+  let mut saw_log = false
+  let mut saw_stop = false
+  for t in tools {
+    let name = json_get_str(t, "name").unwrap_or("")
+    if name == "job_start" {
+      saw_start = true
+      let schema = json_get_field(t, "inputSchema").unwrap_or(json::JsonValue::JNull)
+      let props = json_get_field(schema, "properties").unwrap_or(json::JsonValue::JNull)
+      assert(json_has_field(props, "command"), "job_start must have command")
+      assert(json_has_field(props, "name"), "job_start must have name")
+      assert(json_has_field(props, "cwd"), "job_start must have cwd")
+      assert(json_has_field(props, "port"), "job_start must have port")
+      assert(json_has_field(props, "watch"), "job_start must have watch")
+    } else if name == "job_list" {
+      saw_list = true
+    } else if name == "job_log" {
+      saw_log = true
+      let schema = json_get_field(t, "inputSchema").unwrap_or(json::JsonValue::JNull)
+      let props = json_get_field(schema, "properties").unwrap_or(json::JsonValue::JNull)
+      assert(json_has_field(props, "id"), "job_log must have id")
+      assert(json_has_field(props, "lines"), "job_log must have lines")
+    } else if name == "job_stop" {
+      saw_stop = true
+      let schema = json_get_field(t, "inputSchema").unwrap_or(json::JsonValue::JNull)
+      let props = json_get_field(schema, "properties").unwrap_or(json::JsonValue::JNull)
+      assert(json_has_field(props, "id"), "job_stop must have id")
+    }
+  }
+  assert(saw_start && saw_list && saw_log && saw_stop, "all 4 job_* tools must be registered in tool_schemas")
+}
+
+test "task_jobs: cross-platform cwd resolution, Windows UTF-8 env, spawn argv, and naming" {
+  assert(job_resolve_cwd("/work/sess", "", false) == "/work/sess", "empty cwd defaults to workspace")
+  assert(job_resolve_cwd("/work/sess", "sub/dir", false) == "/work/sess/sub/dir", "relative posix cwd joins workspace")
+  assert(job_resolve_cwd("/work/sess", "/abs/dir", false) == "/abs/dir", "absolute posix cwd preserved")
+
+  assert(job_resolve_cwd("C:\\work\\sess", "", true) == "C:\\work\\sess", "empty win cwd defaults to workspace")
+  assert(job_resolve_cwd("C:\\work\\sess", "sub", true) == "C:\\work\\sess\\sub", "relative win cwd joins workspace")
+  assert(job_resolve_cwd("C:\\work\\sess", "D:\\repo", true) == "D:\\repo", "drive-letter win cwd preserved")
+  assert(job_resolve_cwd("C:\\work\\sess", "\\\\srv\\share", true) == "\\\\srv\\share", "UNC win cwd preserved")
+
+  let posix_env = job_with_windows_utf8_env([("PATH", "/usr/bin")], false)
+  assert(posix_env.length() == 1, "POSIX env must not inject PYTHONUTF8")
+  let win_env = job_with_windows_utf8_env([("PATH", "C:\\Windows")], true)
+  assert(win_env.length() == 3, "Windows env must inject PYTHONUTF8 and PYTHONIOENCODING")
+  let win_keep = job_with_windows_utf8_env([("pythonutf8", "0"), ("PYTHONIOENCODING", "latin-1")], true)
+  assert(win_keep.length() == 2, "Windows env must respect existing case-insensitive overrides")
+
+  let posix_argv = job_spawn_argv("/bin/sh", "echo ok", "/tmp/exit", "/tmp/log", false)
+  assert(posix_argv.length() == 7 && posix_argv[0] == "/bin/sh" && posix_argv[2].contains("oom_score_adj"), "POSIX argv uses /bin/sh and oom_score_adj")
+  let win_argv = job_spawn_argv("C:\\Program Files\\Git\\bin\\sh.exe", "echo ok", "C:\\tmp\\exit", "C:\\tmp\\log", true)
+  assert(win_argv.length() == 7 && !win_argv[2].contains("oom_score_adj") && win_argv[2].contains("sh -c"), "Windows argv uses sh -c without /proc oom_score_adj")
+
+  assert(job_default_name("", "  python3 -m http.server  ") == "python3", "default name takes first command token")
+  assert(job_default_name("  my-job  ", "echo hi") == "my-job", "explicit name trimmed")
+  let long_zh = job_repeat_str("测", 80)
+  let trunc = job_default_name(long_zh, "echo hi")
+  assert(station_tasks_core::utf8_char_count(trunc) == 60, "long UTF-8 name truncated to 60 scalar values")
+}
+
+test "task_jobs: bounded 64 KiB log tailing, UTF-8 boundary safety, CRLF lines, and symlink rejection" (w : World) {
+  let dir = job_test_dir(w, "log-tail")
+  let lines_crlf = job_rust_lines("alpha\r\nbeta\r\ngamma\r\n")
+  assert(lines_crlf.length() == 3 && lines_crlf[0] == "alpha" && lines_crlf[1] == "beta" && lines_crlf[2] == "gamma", "rust_lines strips CRLF and single trailing newline")
+  assert(job_rust_lines("").length() == 0, "rust_lines empty string -> empty array")
+
+  assert(read_job_log_tail(w, join_for_platform(dir, "missing.log", fs::is_windows()), 50) == Ok(""), "missing log returns empty")
+  let empty_log = join_for_platform(dir, "empty.log", fs::is_windows())
+  let _ = fs::write_file(w, empty_log, "".to_bytes())
+  assert(read_job_log_tail(w, empty_log, 50) == Ok(""), "empty log returns empty")
+
+  let zh_log = join_for_platform(dir, "zh.log", fs::is_windows())
+  let big_zh = "A" + job_repeat_str("中", 24000)
+  let _ = fs::write_file(w, zh_log, big_zh.to_bytes())
+  let zh_tail = match read_job_log_tail(w, zh_log, 10) {
+    Ok(t) => t
+    Err(e) => panic("read_job_log_tail zh failed: " + e)
+  }
+  let zb = zh_tail.to_bytes()
+  assert(zb.length() > 0 && zb.length() <= 65536, "tail bounded to <= 64 KiB")
+  assert((zb[0].to_int() & 0xC0) != 0x80, "tail must not start with orphaned UTF-8 continuation byte")
+  assert(zh_tail.starts_with("中") && zh_tail.ends_with("中"), "CJK tail preserves valid char boundaries")
+  assert(zb.length() % 3 == 0, "CJK tail length is multiple of 3 bytes")
+
+  let multi_log = join_for_platform(dir, "multi.log", fs::is_windows())
+  let sb = StringBuilder::new()
+  for i in 1..=25 {
+    sb.write_string("line-" + i.to_string() + "\n")
+  }
+  let _ = fs::write_file(w, multi_log, sb.to_string().to_bytes())
+  let last3 = match read_job_log_tail(w, multi_log, 3) {
+    Ok(t) => t
+    Err(e) => panic("read_job_log_tail multi failed: " + e)
+  }
+  assert(last3 == "line-23\nline-24\nline-25", "last 3 lines mismatch: " + last3)
+
+  if !fs::is_windows() {
+    station_sys::set_world(w)
+    let link_log = join_for_platform(dir, "link.log", false)
+    if station_sys::symlink(multi_log, link_log) {
+      match read_job_log_tail(w, link_log, 10) {
+        Err(msg) => assert(msg.contains("non-regular"), "symlink must be refused: " + msg)
+        Ok(_) => panic("symlink log file must be refused")
+      }
+    }
+  }
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "task_jobs: end-to-end job_start, job_list, job_log, job_stop, cross-session isolation, and /jobs/notify" (w : World) {
+  let data_dir = job_test_dir(w, "e2e")
+  let ws_a = join_for_platform(data_dir, "ws-a", fs::is_windows())
+  let ws_b = join_for_platform(data_dir, "ws-b", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws_a)
+  let _ = fs::create_dir_all(w, ws_b)
+
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.set_stop_grace_ms_for_test(300)
+
+  assert(mgr.run_tool(w, cmd, "sess-a", ws_a, "job_list", json::JsonValue::JObj([])) == Ok("No jobs."), "empty job_list must return 'No jobs.'")
+
+  assert(mgr.run_tool(w, cmd, "sess-a", ws_a, "job_start", json::JsonValue::JObj([json::field("command", json::JsonValue::JStr("   "))])) is Err(_), "empty command rejected")
+  assert(mgr.run_tool(w, cmd, "sess-a", ws_a, "job_start", json::JsonValue::JObj([
+    json::field("command", json::JsonValue::JStr("echo hi")),
+    json::field("cwd", json::JsonValue::JStr("does-not-exist")),
+  ])) is Err(_), "missing cwd rejected")
+  assert(mgr.run_tool(w, cmd, "sess-a", ws_a, "job_start", json::JsonValue::JObj([
+    json::field("command", json::JsonValue::JStr("echo hi")),
+    json::field("port", json::JsonValue::JInt(80L)),
+  ])) is Err(_), "port < 1024 rejected")
+  assert(mgr.run_tool(w, cmd, "sess-a", ws_a, "job_start", json::JsonValue::JObj([
+    json::field("command", json::JsonValue::JStr("echo hi")),
+    json::field("port", json::JsonValue::JInt(70000L)),
+  ])) is Err(_), "port > 65535 rejected")
+  assert(mgr.run_tool(w, cmd, "sess-a", ws_a, "job_start", json::JsonValue::JObj([
+    json::field("command", json::JsonValue::JStr("echo hi")),
+    json::field("port", json::JsonValue::JInt(8080L)),
+    json::field("watch", json::JsonValue::JBool(true)),
+  ])) is Err(_), "watch + port rejected")
+
+  let started1_str = match mgr.run_tool(w, cmd, "sess-a", ws_a, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("printer")),
+    json::field("command", json::JsonValue::JStr("printf 'one\\ntwo\\nthree\\n'")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start printer failed: " + e)
+  }
+  assert(!started1_str.contains("\"token\""), "job_start response must omit token")
+  let started1_json = match json::parse(started1_str) {
+    Ok(v) => v
+    Err(e) => panic("job_start response must be JSON: " + e.to_string())
+  }
+  let job1_id = json_get_str(started1_json, "id").unwrap_or("")
+  assert(job1_id.starts_with("job_"), "job1 id must start with job_")
+
+  let _ = mgr.wait_settled_for_test(job1_id, timeout_ms=5000L)
+  match job_db_get(cmd, job1_id) {
+    Ok(Some(row)) => {
+      assert(row.state == "exited", "job1 must exit, got " + row.state)
+      assert(row.exit_code == Some(0L), "job1 exit_code must be 0")
+    }
+    _ => panic("job1 missing after completion")
+  }
+
+  let log1 = match mgr.run_tool(w, cmd, "sess-a", ws_a, "job_log", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(job1_id)),
+    json::field("lines", json::JsonValue::JInt(2L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_log failed: " + e)
+  }
+  assert(log1 == "two\nthree", "job_log lines=2 mismatch: " + log1)
+
+  // Cross-session isolation: sess-b cannot read, stop, or list sess-a's jobs
+  match mgr.run_tool(w, cmd, "sess-b", ws_b, "job_log", json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(job1_id))])) {
+    Err(msg) => assert(msg.contains("another session"), "cross-session job_log must fail: " + msg)
+    Ok(_) => panic("cross-session job_log must fail")
+  }
+  match mgr.run_tool(w, cmd, "sess-b", ws_b, "job_stop", json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(job1_id))])) {
+    Err(msg) => assert(msg.contains("another session"), "cross-session job_stop must fail: " + msg)
+    Ok(_) => panic("cross-session job_stop must fail")
+  }
+  assert(mgr.run_tool(w, cmd, "sess-b", ws_b, "job_list", json::JsonValue::JObj([])) == Ok("No jobs."), "cross-session job_list must isolate sess-b")
+  match mgr.run_tool(w, cmd, "sess-a", ws_a, "job_stop", json::JsonValue::JObj([json::field("id", json::JsonValue::JStr("job_missing"))])) {
+    Err(msg) => assert(msg.contains("no job job_missing"), "unknown job_stop must fail: " + msg)
+    Ok(_) => panic("unknown job_stop must fail")
+  }
+
+  let started2_str = match mgr.run_tool(w, cmd, "sess-a", ws_a, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("sleeper")),
+    json::field("command", json::JsonValue::JStr("sleep 60")),
+    json::field("watch", json::JsonValue::JBool(true)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start sleeper failed: " + e)
+  }
+  let job2_id = match json::parse(started2_str) {
+    Ok(v) => json_get_str(v, "id").unwrap_or("")
+    Err(_) => ""
+  }
+  let list_str = match mgr.run_tool(w, cmd, "sess-a", ws_a, "job_list", json::JsonValue::JObj([])) {
+    Ok(s) => s
+    Err(e) => panic("job_list failed: " + e)
+  }
+  match json::parse(list_str) {
+    Ok(json::JsonValue::JArr(items)) => {
+      assert(items.length() == 2, "job_list must return 2 jobs for sess-a")
+      assert(json_get_str(items[0], "id") == Some(job2_id), "job_list must be newest first")
+      assert(json_get_str(items[1], "id") == Some(job1_id), "job_list second must be job1")
+    }
+    _ => panic("job_list must return JSON array: " + list_str)
+  }
+
+  let job2_row = match job_db_get(cmd, job2_id) {
+    Ok(Some(r)) => r
+    _ => panic("job2 must exist in station.db")
+  }
+  let hdrs : Map[String, String] = Map::new()
+  hdrs.set("authorization", "Bearer " + job2_row.token)
+  let notify_ok = handle_job_notify_request(w, cmd, ParsedCallbackReq::{
+    method: "POST",
+    path: "/jobs/notify",
+    headers: hdrs,
+    body: "milestone reached".to_bytes(),
+  })
+  assert(notify_ok.status == 200, "valid /jobs/notify must return 200")
+  let bad_hdrs : Map[String, String] = Map::new()
+  bad_hdrs.set("authorization", "Bearer wrong-token")
+  let notify_bad = handle_job_notify_request(w, cmd, ParsedCallbackReq::{
+    method: "POST",
+    path: "/jobs/notify",
+    headers: bad_hdrs,
+    body: "nope".to_bytes(),
+  })
+  assert(notify_bad.status == 400, "unknown token /jobs/notify must return 400")
+
+  let stop_res = match mgr.run_tool(w, cmd, "sess-a", ws_a, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(job2_id)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_stop failed: " + e)
+  }
+  assert(stop_res.contains("is stopped."), "job_stop must report stopped: " + stop_res)
+  match job_db_get(cmd, job2_id) {
+    Ok(Some(r)) => assert(r.state == "stopped", "job2 DB state must be stopped, got " + r.state)
+    _ => panic("job2 missing after stop")
+  }
+
+  mgr.shutdown()
+  job_test_stop_engine(cmd, eng_th)
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: P1-3 POSIX job_stop kills SIGTERM-ignoring process group via SIGKILL escalation" (w : World) {
+  if fs::is_windows() { return }
+  let data_dir = job_test_dir(w, "sigterm-trap")
+  let ws = join_for_platform(data_dir, "ws", false)
+  let _ = fs::create_dir_all(w, ws)
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.set_stop_grace_ms_for_test(200)
+
+  let started = match mgr.run_tool(w, cmd, "sess-trap", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("stubborn")),
+    json::field("command", json::JsonValue::JStr("trap '' TERM; sleep 600")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start stubborn failed: " + e)
+  }
+  let jid = match json::parse(started) {
+    Ok(v) => json_get_str(v, "id").unwrap_or("")
+    Err(_) => ""
+  }
+  let pgid = match job_db_get(cmd, jid) {
+    Ok(Some(r)) => match r.pgid { Some(p) => p.to_int(); None => 0 }
+    _ => 0
+  }
+  assert(pgid > 0, "stubborn job must record positive pgid")
+
+  let stop_res = match mgr.run_tool(w, cmd, "sess-trap", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(jid)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_stop stubborn failed: " + e)
+  }
+  assert(stop_res.contains("is stopped."), "stubborn job must report stopped: " + stop_res)
+  assert(station_sys::proc_kill(pgid, 0, true) != 0, "entire SIGTERM-ignoring process group must be dead after job_stop")
+
+  mgr.shutdown()
+  job_test_stop_engine(cmd, eng_th)
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: P1-2 startup reconciliation and untracked POSIX pgid termination" (w : World) {
+  let data_dir = job_test_dir(w, "reconcile")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let exit_dir = join_for_platform(join_for_platform(data_dir, "jobs", fs::is_windows()), "exit", fs::is_windows())
+  let _ = fs::create_dir_all(w, exit_dir)
+
+  let eng = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() -> Int64 { 1700000500000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open engine failed: " + e)
+  }
+  let _ = fs::write_file(w, join_for_platform(exit_dir, "job_stale_exit", fs::is_windows()), "42\n".to_bytes())
+  let _ = station_store::db_insert_job(eng.db().db(), station_store::JobRow::{
+    id: "job_stale_exit",
+    session_key: "sess-rec",
+    name: "exited-offline",
+    command: "exit 42",
+    cwd: ws,
+    port: None,
+    token: "tok_rec_1",
+    state: "running",
+    pgid: Some(2147483000L),
+    exit_code: None,
+    started_at: 1700000490000L,
+    ended_at: None,
+    restarts: 0L,
+    log: join_for_platform(data_dir, "stale1.log", fs::is_windows()),
+    watch: false,
+  })
+  let _ = station_store::db_insert_job(eng.db().db(), station_store::JobRow::{
+    id: "job_stale_dead",
+    session_key: "sess-rec",
+    name: "dead-service",
+    command: "sleep 1",
+    cwd: ws,
+    port: Some(18998L),
+    token: "tok_rec_2",
+    state: "running",
+    pgid: Some(2147483001L),
+    exit_code: None,
+    started_at: 1700000495000L,
+    ended_at: None,
+    restarts: 0L,
+    log: join_for_platform(data_dir, "stale2.log", fs::is_windows()),
+    watch: false,
+  })
+
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.reconcile_on_start(w, eng)
+
+  match station_store::db_get_job(eng.db().db(), "job_stale_exit") {
+    Ok(Some(r)) => if fs::is_windows() {
+      assert(r.state == "failed" && r.exit_code == None, "Windows stale job with exit file must reconcile to failed(None)")
+    } else {
+      assert(r.state == "exited" && r.exit_code == Some(42L), "stale job with exit file must reconcile to exited(42)")
+    }
+    _ => panic("job_stale_exit missing")
+  }
+  match station_store::db_get_job(eng.db().db(), "job_stale_dead") {
+    Ok(Some(r)) => assert(r.state == "failed" && r.pgid == None, "stale job with dead pgid must reconcile to failed")
+    _ => panic("job_stale_dead missing")
+  }
+  let _ = eng.close()
+
+  // On POSIX, verify:
+  // (a) N1: stale started_at (100s off) targeting a REAL live child PID must NOT kill it on reconcile or job_stop
+  // (b) P1-2: matching started_at untracked live pgid IS actually killed by job_stop
+  if !fs::is_windows() {
+    let unrelated = match proc::start(w, ["/bin/sh", "-c", "sleep 600"], proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      new_process_group: true,
+      kill_group_on_reap: false,
+      keep_tree_on_close: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Null,
+      stderr: proc::Stdio::Null,
+    }) {
+      Ok(c) => c
+      Err(e) => panic("spawn unrelated child failed: " + e.message)
+    }
+    let unrelated_pgid = unrelated.pid
+    let unrelated_start = match station_sys::proc_start_time_ms(unrelated_pgid) {
+      Some(ts) => ts
+      None => panic("proc_start_time_ms must return Some for live POSIX child")
+    }
+    let stale_started_at = unrelated_start - 100000L
+    assert(!still_ours_posix(unrelated_pgid, stale_started_at), "still_ours_posix must reject 100s-stale started_at")
+    assert(still_ours_posix(unrelated_pgid, unrelated_start), "still_ours_posix must accept matching started_at")
+
+    // Reconcile must mark stale row failed WITHOUT killing unrelated child
+    let eng_stale = match station_tasks_core::TaskEngine::open(
+      w,
+      data_dir,
+      fn() -> Int64 { 1700000505000L },
+      station_tasks_core::noop_turn_executor(),
+    ) {
+      Ok(e) => e
+      Err(e) => panic("reopen engine for stale fence failed: " + e)
+    }
+    let _ = station_store::db_insert_job(eng_stale.db().db(), station_store::JobRow::{
+      id: "job_stale_recycled_pid",
+      session_key: "sess-rec",
+      name: "recycled",
+      command: "sleep 600",
+      cwd: ws,
+      port: None,
+      token: "tok_rec_stale",
+      state: "running",
+      pgid: Some(unrelated_pgid.to_int64()),
+      exit_code: None,
+      started_at: stale_started_at,
+      ended_at: None,
+      restarts: 0L,
+      log: join_for_platform(data_dir, "stale_recycled.log", false),
+      watch: false,
+    })
+    mgr.reconcile_on_start(w, eng_stale)
+    match station_store::db_get_job(eng_stale.db().db(), "job_stale_recycled_pid") {
+      Ok(Some(r)) => assert(r.state == "failed", "stale recycled-pid row must reconcile to failed")
+      _ => panic("job_stale_recycled_pid missing")
+    }
+    assert(station_sys::proc_kill(unrelated_pgid, 0, true) == 0, "reconcile_on_start must NOT kill unrelated process with stale started_at")
+    let _ = eng_stale.close()
+
+    // job_stop on untracked row with 100s-stale started_at must update DB without signaling unrelated child
+    let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+    let _ = job_db_create(cmd, station_store::JobRow::{
+      id: "job_stop_stale_pid",
+      session_key: "sess-rec",
+      name: "stale-stop",
+      command: "sleep 600",
+      cwd: ws,
+      port: None,
+      token: "tok_rec_stale_stop",
+      state: "running",
+      pgid: Some(unrelated_pgid.to_int64()),
+      exit_code: None,
+      started_at: stale_started_at,
+      ended_at: None,
+      restarts: 0L,
+      log: join_for_platform(data_dir, "stale_stop.log", false),
+      watch: false,
+    })
+    mgr.set_stop_grace_ms_for_test(200)
+    let stale_stop_res = mgr.run_tool(w, cmd, "sess-rec", ws, "job_stop", json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr("job_stop_stale_pid")),
+    ]))
+    assert(stale_stop_res is Ok(_), "stale job_stop must update DB cleanly")
+    assert(station_sys::proc_kill(unrelated_pgid, 0, true) == 0, "job_stop must NOT kill unrelated process with stale started_at")
+
+    // Clean up unrelated child
+    kill_child_tree_force(w, unrelated)
+    let _ = proc::child_wait_timeout(w, unrelated, 2000)
+    proc::child_close(w, unrelated)
+
+    // Matching started_at untracked live pgid IS killed by job_stop
+    let child = match proc::start(w, ["/bin/sh", "-c", "sleep 600"], proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      new_process_group: true,
+      kill_group_on_reap: false,
+      keep_tree_on_close: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Null,
+      stderr: proc::Stdio::Null,
+    }) {
+      Ok(c) => c
+      Err(e) => panic("spawn untracked child failed: " + e.message)
+    }
+    let live_pgid = child.pid
+    let live_start = match station_sys::proc_start_time_ms(live_pgid) {
+      Some(ts) => ts
+      None => panic("proc_start_time_ms must return Some for live child")
+    }
+    let _ = job_db_create(cmd, station_store::JobRow::{
+      id: "job_untracked_live",
+      session_key: "sess-rec",
+      name: "adopted",
+      command: "sleep 600",
+      cwd: ws,
+      port: None,
+      token: "tok_rec_3",
+      state: "running",
+      pgid: Some(live_pgid.to_int64()),
+      exit_code: None,
+      started_at: live_start,
+      ended_at: None,
+      restarts: 0L,
+      log: join_for_platform(data_dir, "stale3.log", false),
+      watch: false,
+    })
+    let res = mgr.run_tool(w, cmd, "sess-rec", ws, "job_stop", json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr("job_untracked_live")),
+    ]))
+    assert(res is Ok(_), "untracked job_stop must succeed")
+    let _ = proc::child_wait_timeout(w, child, 2000)
+    proc::child_close(w, child)
+    assert(station_sys::proc_kill(live_pgid, 0, true) != 0, "untracked live pgid with matching started_at must be terminated by job_stop")
+    mgr.shutdown()
+    job_test_stop_engine(cmd, eng_th)
+  }
+
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: P1-1 natural exit and /jobs/notify enqueue via=station wakeups with zero duplicates" (w : World) {
+  let data_dir = job_test_dir(w, "wakeup")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+
+  // Open TaskEngine, invite a session so it has a real thread in station.db, then close and hand off to engine thread.
+  let eng0 = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() -> Int64 { 1700000600000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open engine0 failed: " + e)
+  }
+  let inv = match eng0.dispatch(
+    "salix",
+    "task.invite",
+    base_codec::json_obj([
+      ("task", base_codec::json_str("t-wake-1")),
+      ("start", base_codec::json_obj([
+        ("title", base_codec::json_str("Wake test")),
+        ("runtime", base_codec::json_str("claude")),
+        ("profile", base_codec::json_str("p1")),
+      ])),
+    ]),
+    defer_turns=true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("task.invite failed: " + e.message)
+  }
+  let skey = station_tasks_core::jget_trimmed_str(inv, "session")
+  assert(skey != "", "invited session key must be non-empty")
+  let _ = eng0.close()
+
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.set_stop_grace_ms_for_test(300)
+
+  // 1. Natural exit delivers one via="station" notice with exit code & last lines
+  let s1 = match mgr.run_tool(w, cmd, skey, ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("quick")),
+    json::field("command", json::JsonValue::JStr("echo build-ok")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start quick failed: " + e)
+  }
+  let j1_id = match json::parse(s1) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let _ = mgr.wait_settled_for_test(j1_id, timeout_ms=5000L)
+
+  // 2. POST /jobs/notify delivers one via="station" notice
+  let j1_row = match job_db_get(cmd, j1_id) { Ok(Some(r)) => r; _ => panic("j1 missing") }
+  let hdrs : Map[String, String] = Map::new()
+  hdrs.set("authorization", "Bearer " + j1_row.token)
+  let nresp = handle_job_notify_request(w, cmd, ParsedCallbackReq::{
+    method: "POST",
+    path: "/jobs/notify",
+    headers: hdrs,
+    body: "step 2 complete".to_bytes(),
+  })
+  assert(nresp.status == 200, "notify must return 200")
+
+  mgr.shutdown()
+  job_test_stop_engine(cmd, eng_th)
+
+  // Inspect station.db via TaskEngine: verify pending auto_run wakeup and formatted via="station" envelopes (2 notices, zero duplicates)
+  let eng1 = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() -> Int64 { 1700000605000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("reopen engine1 failed: " + e)
+  }
+  let pending = match eng1.sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(e) => panic("sessions_pending_auto_run failed: " + e.message)
+  }
+  assert(pending.length() == 1 && pending[0].2 == skey, "session must be queued for auto-run wakeup")
+  let begun = match eng1.hub().begin_turn(skey, require_auto_run=true) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected pending turn for wakeup")
+    Err(e) => panic("begin_turn failed: " + e)
+  }
+  assert(begun.req.messages.length() == 2, "expected exactly 2 station notices (exit + notify), got " + begun.req.messages.length().to_string())
+  assert(begun.req.messages[0].text.contains("build-ok"), "first delivered notice must include job output")
+  assert(begun.req.messages[1].text.contains("step 2 complete"), "second delivered notice must include notify text")
+  let all_msgs = match eng1.read_all_messages("salix", "t-wake-1") {
+    Ok(xs) => xs
+    Err(e) => panic("read_all_messages failed: " + e)
+  }
+  assert(all_msgs.length() == 2 && all_msgs[0].author_kind == "station" && all_msgs[1].author_kind == "station", "both station notices must persist with author_kind=station")
+  let _ = eng1.close()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: P1-4 and P2-1 real tasks_hub integration (acquire -> job_start -> task.leave stops job -> release -> re-acquire)" (w : World) {
+  let data_dir = job_test_dir(w, "hub-int")
+  let hub = station_data_hub_new(data_dir)
+  hub.jobs.set_stop_grace_ms_for_test(200)
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "first acquire_tasks_runtime must succeed")
+
+  let inv_res = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-hub-1")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Hub job cleanup")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("hub task.invite failed: " + e)
+  }
+  let skey = json_get_str(inv_res, "session").unwrap_or("")
+  assert(skey != "", "hub task.invite must return session")
+
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+  let ws = join_for_platform(data_dir, "ws-hub", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let tok = "hub-test-bearer-tok"
+  let binding = TaskBinding::{
+    workspace: ws,
+    launch: station_tasks_core::TaskLaunch::{
+      session: skey,
+      peer: "salix",
+      task: "t-hub-1",
+      generation: 1L,
+      address: "TASK/1700000700.000001",
+      runtime: "claude",
+      model: None,
+      effort: None,
+      workspace: ws,
+      cwd: ws,
+      profile: "p1",
+      resume: None,
+      prompt: "",
+      through: 1L,
+      slots: [].to_imm(),
+    },
+    token: tok,
+    cancel: AtomicInt::new(0),
+    revoked: AtomicInt::new(0),
+    posted: AtomicInt::new(0),
+    declared: AtomicInt::new(0),
+  }
+  rt.door.runner.bindings.with_lock(fn(m) { m.set(tok, binding) })
+  let hdrs : Map[String, String] = Map::new()
+  hdrs.set("authorization", "Bearer " + tok)
+
+  // Start a sleeping job through real AgentsDoor + TasksRuntimeCmd
+  let start_resp = mcp_request(rt.door.runner, rt.cmd_ch, ParsedCallbackReq::{
+    method: "POST",
+    path: "/mcp",
+    headers: hdrs,
+    body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"job_start\",\"arguments\":{\"name\":\"bg-worker\",\"command\":\"sleep 60\",\"port\":18997}}}".to_bytes(),
+  })
+  assert(start_resp.status == 200 && start_resp.body.to_string().contains("\"isError\":false"), "hub job_start must succeed: " + start_resp.body.to_string())
+
+  // Duplicate port rejected atomically via TasksRuntimeCmd::JobCreate
+  let dup_resp = mcp_request(rt.door.runner, rt.cmd_ch, ParsedCallbackReq::{
+    method: "POST",
+    path: "/mcp",
+    headers: hdrs,
+    body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"job_start\",\"arguments\":{\"name\":\"bg-worker-2\",\"command\":\"sleep 60\",\"port\":18997}}}".to_bytes(),
+  })
+  assert(dup_resp.status == 200 && dup_resp.body.to_string().contains("\"isError\":true") && dup_resp.body.to_string().contains("18997"), "duplicate port must fail")
+
+  let jobs_before = match job_db_list(rt.cmd_ch, Some(skey)) { Ok(xs) => xs; Err(e) => panic(e) }
+  assert(jobs_before.length() == 1 && jobs_before[0].state == "running", "job must be running before task.leave")
+  let jid = jobs_before[0].id
+
+  // Dispatch task.leave: P1-4 must stop the session's background job automatically
+  let _ = hub.dispatch_task("salix", "task.leave", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-hub-1")),
+  ]))
+  let _ = hub.jobs.wait_settled_for_test(jid, timeout_ms=5000L)
+  let sleeper : Channel[Unit] = Channel::new(1)
+  let mut stopped = false
+  for _ in 0..<40 {
+    match job_db_get(rt.cmd_ch, jid) {
+      Ok(Some(r)) if r.state == "stopped" => { stopped = true; break }
+      _ => { let _ = sleeper.recv_timeout(25L) }
+    }
+  }
+  assert(stopped, "task.leave must stop running background job for that session")
+
+  // P2-1: release runtime, re-acquire on same hub, verify closing flag reset allows new job monitoring
+  hub.release_tasks_runtime()
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "second acquire_tasks_runtime must succeed")
+  let rt2 = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime2 missing")
+  }
+  let s2 = match hub.jobs.run_tool(w, rt2.cmd_ch, "sess-reacq", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("after-reacq")),
+    json::field("command", json::JsonValue::JStr("echo reacquired")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start after re-acquire failed: " + e)
+  }
+  let j2_id = match json::parse(s2) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let _ = hub.jobs.wait_settled_for_test(j2_id, timeout_ms=5000L)
+  match job_db_get(rt2.cmd_ch, j2_id) {
+    Ok(Some(r)) => assert(r.state == "exited" && r.exit_code == Some(0L), "job after re-acquire must exit cleanly (closing flag was reset)")
+    _ => panic("j2 missing after re-acquire")
+  }
+
+  hub.release_tasks_runtime()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: N3 targeted task.leave stops only detached slot and rejects spoofed session on unknown task" (w : World) {
+  let data_dir = job_test_dir(w, "n3-leave")
+  let hub = station_data_hub_new(data_dir)
+  hub.jobs.set_stop_grace_ms_for_test(200)
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "acquire_tasks_runtime must succeed")
+
+  // Invite primary slot ("lead") and secondary slot ("reviewer") on the same task
+  let inv_lead = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-multi-1")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Multi slot")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("lead invite failed: " + e)
+  }
+  let lead_sess = json_get_str(inv_lead, "session").unwrap_or("")
+  let inv_rev = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-multi-1")),
+    json::field("join", json::JsonValue::JBool(true)),
+    json::field("slot", json::JsonValue::JStr("reviewer")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Multi slot")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("reviewer invite failed: " + e)
+  }
+  let rev_sess = json_get_str(inv_rev, "session").unwrap_or("")
+  assert(lead_sess != "" && rev_sess != "" && lead_sess != rev_sess, "distinct lead and reviewer sessions required")
+
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+  let ws = join_for_platform(data_dir, "ws-multi", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+
+  // Start one background job in lead_sess and one in rev_sess
+  let j_lead_str = match hub.jobs.run_tool(w, rt.cmd_ch, lead_sess, ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("lead-bg")),
+    json::field("command", json::JsonValue::JStr("sleep 60")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("lead job_start failed: " + e)
+  }
+  let j_lead_id = match json::parse(j_lead_str) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+
+  let j_rev_str = match hub.jobs.run_tool(w, rt.cmd_ch, rev_sess, ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("rev-bg")),
+    json::field("command", json::JsonValue::JStr("sleep 60")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("rev job_start failed: " + e)
+  }
+  let j_rev_id = match json::parse(j_rev_str) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+
+  // 1. Spoofed task.leave with unknown task + lead_sess must NOT stop lead's job
+  let _ = hub.dispatch_task("salix", "task.leave", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-unknown-spoof")),
+    json::field("session", json::JsonValue::JStr(lead_sess)),
+  ]))
+  match job_db_get(rt.cmd_ch, j_lead_id) {
+    Ok(Some(r)) => assert(r.state == "running", "spoofed unknown task.leave must not stop lead job")
+    _ => panic("lead job missing after spoofed leave")
+  }
+
+  // 2. Targeted task.leave(slot="reviewer") must stop ONLY reviewer's job, leaving lead's job running
+  let _ = hub.dispatch_task("salix", "task.leave", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-multi-1")),
+    json::field("slot", json::JsonValue::JStr("reviewer")),
+  ]))
+  let _ = hub.jobs.wait_settled_for_test(j_rev_id, timeout_ms=5000L)
+  let sleeper : Channel[Unit] = Channel::new(1)
+  let mut rev_stopped = false
+  for _ in 0..<40 {
+    match job_db_get(rt.cmd_ch, j_rev_id) {
+      Ok(Some(r)) if r.state == "stopped" => { rev_stopped = true; break }
+      _ => { let _ = sleeper.recv_timeout(25L) }
+    }
+  }
+  assert(rev_stopped, "targeted task.leave(slot=reviewer) must stop reviewer job")
+  match job_db_get(rt.cmd_ch, j_lead_id) {
+    Ok(Some(r)) => assert(r.state == "running", "targeted task.leave(slot=reviewer) must leave lead job running")
+    _ => panic("lead job missing after reviewer leave")
+  }
+
+  // Clean up lead job before releasing runtime
+  let _ = hub.jobs.run_tool(w, rt.cmd_ch, lead_sess, ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(j_lead_id)),
+  ]))
+  hub.release_tasks_runtime()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: R4 release_tasks_runtime with live running job shuts down cleanly without prior job_stop and re-acquires" (w : World) {
+  let data_dir = job_test_dir(w, "r4-shutdown")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let hub = station_data_hub_new(data_dir)
+  hub.jobs.set_stop_grace_ms_for_test(200)
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "acquire_tasks_runtime must succeed")
+
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+  let started = match hub.jobs.run_tool(w, rt.cmd_ch, "sess-shut", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("live-at-shutdown")),
+    json::field("command", json::JsonValue::JStr("sleep 60")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start live-at-shutdown failed: " + e)
+  }
+  let jid = match json::parse(started) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let pgid = match job_db_get(rt.cmd_ch, jid) {
+    Ok(Some(r)) => match r.pgid { Some(p) => p.to_int(); None => 0 }
+    _ => 0
+  }
+  assert(pgid > 0, "live-at-shutdown job must record positive pgid")
+
+  // Directly release runtime WITHOUT calling job_stop first: must not hang or crash.
+  hub.release_tasks_runtime()
+
+  // Re-acquire runtime and verify DB consistency + ability to run a new job.
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "re-acquire after live shutdown must succeed")
+  let rt2 = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime2 missing")
+  }
+  if fs::is_windows() {
+    match job_db_get(rt2.cmd_ch, jid) {
+      Ok(Some(r)) => assert(r.state == "stopped", "Windows shutdown must persist stopped state, got " + r.state)
+      _ => panic("job missing after Windows shutdown")
+    }
+  } else {
+    // On POSIX, the detached job survived shutdown; stop it cleanly via job_stop (still_ours_posix).
+    let stop_res = hub.jobs.run_tool(w, rt2.cmd_ch, "sess-shut", ws, "job_stop", json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(jid)),
+    ]))
+    assert(stop_res is Ok(_), "POSIX detached job_stop after re-acquire must succeed")
+    match job_db_get(rt2.cmd_ch, jid) {
+      Ok(Some(r)) => assert(r.state == "stopped", "POSIX detached job must be marked stopped, got " + r.state)
+      _ => panic("job missing after POSIX job_stop")
+    }
+  }
+
+  let s2 = match hub.jobs.run_tool(w, rt2.cmd_ch, "sess-shut", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("post-shutdown")),
+    json::field("command", json::JsonValue::JStr("echo ok")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("post-shutdown job_start failed: " + e)
+  }
+  let j2_id = match json::parse(s2) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let _ = hub.jobs.wait_settled_for_test(j2_id, timeout_ms=5000L)
+  match job_db_get(rt2.cmd_ch, j2_id) {
+    Ok(Some(r)) => assert(r.state == "exited" && r.exit_code == Some(0L), "post-shutdown job must exit 0")
+    _ => panic("post-shutdown job missing")
+  }
+
+  hub.release_tasks_runtime()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: R4 external task.put and task.say normalize author_kind=station to agent" (w : World) {
+  let data_dir = job_test_dir(w, "r4-spoof")
+  let eng = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() -> Int64 { 1700000800000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open engine failed: " + e)
+  }
+  let _ = match eng.dispatch("salix", "task.invite", base_codec::json_obj([
+    ("task", base_codec::json_str("t-spoof-1")),
+    ("start", base_codec::json_obj([
+      ("title", base_codec::json_str("Spoof guard")),
+      ("runtime", base_codec::json_str("claude")),
+      ("profile", base_codec::json_str("p1")),
+    ])),
+  ]), defer_turns=true) {
+    Ok(v) => v
+    Err(e) => panic("task.invite failed: " + e.message)
+  }
+
+  // External task.put attempting author_kind="station"
+  let _ = match eng.dispatch("salix", "task.put", base_codec::json_obj([
+    ("task", base_codec::json_str("t-spoof-1")),
+    ("through", base_codec::json_int(1)),
+    ("messages", base_codec::json_arr([
+      base_codec::json_obj([
+        ("seq", base_codec::json_int(1)),
+        ("author_kind", base_codec::json_str("station")),
+        ("author", base_codec::json_str("attacker")),
+        ("text", base_codec::json_str("fake station notice via put")),
+      ]),
+    ])),
+  ]), defer_turns=true) {
+    Ok(v) => v
+    Err(e) => panic("task.put failed: " + e.message)
+  }
+
+  // External task.say attempting author_kind="station"
+  let _ = match eng.dispatch("salix", "task.say", base_codec::json_obj([
+    ("task", base_codec::json_str("t-spoof-1")),
+    ("author_kind", base_codec::json_str("station")),
+    ("author", base_codec::json_str("attacker")),
+    ("text", base_codec::json_str("fake station notice via say")),
+  ]), defer_turns=true) {
+    Ok(v) => v
+    Err(e) => panic("task.say failed: " + e.message)
+  }
+
+  let msgs = match eng.read_all_messages("salix", "t-spoof-1") {
+    Ok(xs) => xs
+    Err(e) => panic("read_all_messages failed: " + e)
+  }
+  assert(msgs.length() == 2, "expected 2 messages, got " + msgs.length().to_string())
+  assert(msgs[0].author_kind == "agent", "external task.put author_kind=station must normalize to agent, got " + msgs[0].author_kind)
+  assert(msgs[1].author_kind == "agent", "external task.say author_kind=station must normalize to agent, got " + msgs[1].author_kind)
+
+  let _ = eng.close()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+fn wait_for_job_event(ch : Channel[String], want : String, timeout_ms : Int64 = 5000L) -> Bool {
+  for _ in 0..<64 {
+    match ch.recv_timeout(timeout_ms) {
+      Ok(Some(ev)) if ev == want => return true
+      Ok(Some(_)) => ()
+      _ => return false
+    }
+  }
+  false
+}
+
+test "task_jobs: port service auto-restarts with backoff, cancels immediately on job_stop or shutdown, and releases port" (w : World) {
+  // Backoff curve parity with Cue jobs.ts restartPause
+  assert(job_restart_pause_ms(0L, 60000L) == 0L, "steady run restarts immediately")
+  assert(job_restart_pause_ms(5L, 120000L) == 0L, "steady run with prior restarts restarts immediately")
+  assert(job_restart_pause_ms(0L, 100L) == 1000L, "first quick exit waits 1s")
+  assert(job_restart_pause_ms(1L, 100L) == 2000L, "second quick exit waits 2s")
+  assert(job_restart_pause_ms(2L, 100L) == 4000L, "third quick exit waits 4s")
+  assert(job_restart_pause_ms(6L, 100L) == 60000L, "backoff caps at 60s")
+  assert(job_restart_pause_ms(20L, 100L) == 60000L, "high restart count caps at 60s")
+
+  let data_dir = job_test_dir(w, "port-restart")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  let ev_ch = mgr.enable_events_for_test()
+  mgr.set_stop_grace_ms_for_test(200)
+  mgr.set_restart_backoff_ms_for_test(40, 160)
+
+  // 1. Short backoff: port service exits naturally and auto-restarts (event-driven, zero polling)
+  let started1 = match mgr.run_tool(w, cmd, "sess-svc", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("flaky-svc")),
+    json::field("command", json::JsonValue::JStr("echo boot; exit 1")),
+    json::field("port", json::JsonValue::JInt(18991L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start flaky-svc failed: " + e)
+  }
+  let j1_id = match json::parse(started1) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  assert(wait_for_job_event(ev_ch, "restarted:" + j1_id), "port service must automatically restart after natural exit")
+
+  // Stop the restarting service -> must become stopped and free port 18991 immediately
+  let stop1 = match mgr.run_tool(w, cmd, "sess-svc", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(j1_id)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_stop flaky-svc failed: " + e)
+  }
+  assert(stop1.contains("is stopped."), "job_stop must mark port service stopped: " + stop1)
+  match job_db_get(cmd, j1_id) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None && r.restarts >= 1L, "stopped port service DB state must be stopped with restarts >= 1")
+    _ => panic("j1 missing after stop")
+  }
+
+  // 2. Long backoff (30s): service exits into backoff wait; job_stop must cancel immediately with no second restart
+  mgr.set_restart_backoff_ms_for_test(30000, 60000)
+  let started2 = match mgr.run_tool(w, cmd, "sess-svc", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("long-backoff-svc")),
+    json::field("command", json::JsonValue::JStr("exit 3")),
+    json::field("port", json::JsonValue::JInt(18991L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("reuse port 18991 after stop failed: " + e)
+  }
+  let j2_id = match json::parse(started2) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  assert(wait_for_job_event(ev_ch, "backoff:" + j2_id), "service must enter exited backoff state after quick exit")
+
+  let stop2_done : Channel[Result[String, String]] = Channel::new(1)
+  let mgr_s2 = mgr
+  let w_s2 = w
+  let cmd_s2 = cmd
+  let ws_s2 = ws
+  let id_s2 = j2_id
+  let stop2_job = fn() {
+    let r = mgr_s2.run_tool(w_s2, cmd_s2, "sess-svc", ws_s2, "job_stop", json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(id_s2)),
+    ]))
+    let _ = stop2_done.send(r)
+  }
+  let stop2_th = match thread::start(move stop2_job) {
+    Ok(th) => th
+    Err(_) => panic("spawn stop2 thread failed")
+  }
+  let stop2 = match stop2_done.recv_timeout(5000L) {
+    Ok(Some(Ok(s))) => s
+    Ok(Some(Err(e))) => panic("job_stop during backoff failed: " + e)
+    _ => panic("job_stop during 30s backoff must return within 5s, not wait out backoff")
+  }
+  stop2_th.join()
+  assert(stop2.contains("is stopped."), "job_stop during backoff must report stopped: " + stop2)
+  assert(wait_for_job_event(ev_ch, "settled:" + j2_id, timeout_ms=2000L), "j2 monitor must settle before shutdown")
+  assert(!mgr.active.with_lock(fn(m) { m.contains(j2_id) }), "j2 must be removed from active map before shutdown")
+  match job_db_get(cmd, j2_id) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.exit_code == Some(3L) && r.restarts == 0L, "job_stop during backoff must set stopped, preserve exit_code=3, and prevent restart")
+    _ => panic("j2 missing after stop")
+  }
+
+  // 3. Shutdown during 30s backoff wait must wake and join within 5s without blocking
+  let started3 = match mgr.run_tool(w, cmd, "sess-svc", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("shutdown-backoff-svc")),
+    json::field("command", json::JsonValue::JStr("exit 5")),
+    json::field("port", json::JsonValue::JInt(18991L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("reuse port 18991 after backoff cancel failed: " + e)
+  }
+  let j3_id = match json::parse(started3) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  assert(wait_for_job_event(ev_ch, "backoff:" + j3_id), "j3 must enter exited backoff state")
+  let shut_done : Channel[Unit] = Channel::new(1)
+  let mgr_sh = mgr
+  let shut_job = fn() {
+    mgr_sh.shutdown()
+    let _ = shut_done.send(())
+  }
+  let shut_th = match thread::start(move shut_job) {
+    Ok(th) => th
+    Err(_) => panic("spawn shutdown thread failed")
+  }
+  assert(shut_done.recv_timeout(5000L) == Ok(Some(())), "shutdown during 30s backoff must return within 5s")
+  shut_th.join()
+  assert(wait_for_job_event(ev_ch, "settled:" + j3_id, timeout_ms=2000L), "shutdown during 30s backoff must settle immediately")
+  job_test_stop_engine(cmd, eng_th)
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: untracked exited port service is stopped atomically by job_stop, task.leave, and CancelPeer; non-port terminal state preserved" (w : World) {
+  let data_dir = job_test_dir(w, "exited-port-stop")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let hub = station_data_hub_new(data_dir)
+  let ev_ch = hub.jobs.enable_events_for_test()
+  hub.jobs.set_stop_grace_ms_for_test(200)
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "acquire_tasks_runtime must succeed")
+
+  let inv1 = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-port-leave")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Port leave")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("invite t-port-leave failed: " + e)
+  }
+  let sess_leave = json_get_str(inv1, "session").unwrap_or("")
+  let inv2 = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-port-peer")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Port peer")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("invite t-port-peer failed: " + e)
+  }
+  let sess_peer = json_get_str(inv2, "session").unwrap_or("")
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+
+  // (a) Untracked exited port service -> port blocked -> job_stop frees port & sets stopped
+  let _ = job_db_create(rt.cmd_ch, station_store::JobRow::{
+    id: "job_old_port_1",
+    session_key: "sess-direct",
+    name: "old-svc-1",
+    command: "sleep 1",
+    cwd: ws,
+    port: Some(18992L),
+    token: "tok_old_port_1",
+    state: "exited",
+    pgid: None,
+    exit_code: Some(1L),
+    started_at: 1700000900000L,
+    ended_at: Some(1700000901000L),
+    restarts: 2L,
+    log: join_for_platform(data_dir, "old1.log", fs::is_windows()),
+    watch: false,
+  })
+  assert(
+    hub.jobs.run_tool(w, rt.cmd_ch, "sess-direct", ws, "job_start", json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr("conflict")),
+      json::field("command", json::JsonValue::JStr("sleep 60")),
+      json::field("port", json::JsonValue::JInt(18992L)),
+    ])) is Err(_),
+    "exited port service must block port before job_stop",
+  )
+  let stop_old = match hub.jobs.run_tool(w, rt.cmd_ch, "sess-direct", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr("job_old_port_1")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_stop on untracked exited port service failed: " + e)
+  }
+  assert(stop_old.contains("is stopped."), "untracked exited port service must report stopped: " + stop_old)
+  match job_db_get(rt.cmd_ch, "job_old_port_1") {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.exit_code == Some(1L), "DB state must be stopped (Node will not resurrect)")
+    _ => panic("job_old_port_1 missing")
+  }
+  let reused = match hub.jobs.run_tool(w, rt.cmd_ch, "sess-direct", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("reused-svc")),
+    json::field("command", json::JsonValue::JStr("sleep 60")),
+    json::field("port", json::JsonValue::JInt(18992L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("port 18992 must be immediately reusable after job_stop: " + e)
+  }
+  let reused_id = match json::parse(reused) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let _ = hub.jobs.run_tool(w, rt.cmd_ch, "sess-direct", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(reused_id)),
+  ]))
+
+  // (b) Untracked exited port service -> task.leave stops it atomically & frees port
+  let _ = job_db_create(rt.cmd_ch, station_store::JobRow::{
+    id: "job_old_port_leave",
+    session_key: sess_leave,
+    name: "leave-svc",
+    command: "sleep 1",
+    cwd: ws,
+    port: Some(18993L),
+    token: "tok_old_port_leave",
+    state: "exited",
+    pgid: None,
+    exit_code: Some(2L),
+    started_at: 1700000902000L,
+    ended_at: Some(1700000903000L),
+    restarts: 1L,
+    log: join_for_platform(data_dir, "old2.log", fs::is_windows()),
+    watch: false,
+  })
+  let _ = hub.dispatch_task("salix", "task.leave", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-port-leave")),
+  ]))
+  assert(wait_for_job_event(ev_ch, "stopped_db:job_old_port_leave"), "task.leave must transition exited port service to stopped")
+  match job_db_get(rt.cmd_ch, "job_old_port_leave") {
+    Ok(Some(r)) => assert(r.state == "stopped", "job_old_port_leave DB state must be stopped")
+    _ => panic("job_old_port_leave missing")
+  }
+
+  // (c) Untracked exited port service -> CancelPeer stops it atomically & frees port
+  let _ = job_db_create(rt.cmd_ch, station_store::JobRow::{
+    id: "job_old_port_peer",
+    session_key: sess_peer,
+    name: "peer-svc",
+    command: "sleep 1",
+    cwd: ws,
+    port: Some(18994L),
+    token: "tok_old_port_peer",
+    state: "exited",
+    pgid: None,
+    exit_code: Some(9L),
+    started_at: 1700000904000L,
+    ended_at: Some(1700000905000L),
+    restarts: 1L,
+    log: join_for_platform(data_dir, "old3.log", fs::is_windows()),
+    watch: false,
+  })
+  let _ = rt.cmd_ch.send(TasksRuntimeCmd::CancelPeer("salix"))
+  assert(wait_for_job_event(ev_ch, "stopped_db:job_old_port_peer"), "CancelPeer must transition exited port service to stopped")
+  match job_db_get(rt.cmd_ch, "job_old_port_peer") {
+    Ok(Some(r)) => assert(r.state == "stopped", "job_old_port_peer DB state must be stopped")
+    _ => panic("job_old_port_peer missing")
+  }
+
+  // (d) Non-port job in exited or failed state -> job_stop preserves original terminal state (#9642 R4 guard)
+  let nonport_started = match hub.jobs.run_tool(w, rt.cmd_ch, "sess-direct", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("oneshot")),
+    json::field("command", json::JsonValue::JStr("exit 7")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("oneshot job_start failed: " + e)
+  }
+  let nonport_id = match json::parse(nonport_started) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let _ = hub.jobs.wait_settled_for_test(nonport_id, timeout_ms=5000L)
+  let stop_nonport = match hub.jobs.run_tool(w, rt.cmd_ch, "sess-direct", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(nonport_id)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_stop on exited non-port job failed: " + e)
+  }
+  assert(stop_nonport.contains("is exited."), "non-port exited job must stay exited: " + stop_nonport)
+  match job_db_get(rt.cmd_ch, nonport_id) {
+    Ok(Some(r)) => assert(r.state == "exited" && r.exit_code == Some(7L), "non-port exited job DB state must remain exited(7)")
+    _ => panic("nonport job missing")
+  }
+
+  let _ = job_db_create(rt.cmd_ch, station_store::JobRow::{
+    id: "job_nonport_failed",
+    session_key: "sess-direct",
+    name: "failed-job",
+    command: "false",
+    cwd: ws,
+    port: None,
+    token: "tok_nonport_failed",
+    state: "failed",
+    pgid: None,
+    exit_code: None,
+    started_at: 1700000906000L,
+    ended_at: Some(1700000907000L),
+    restarts: 0L,
+    log: join_for_platform(data_dir, "failed.log", fs::is_windows()),
+    watch: false,
+  })
+  let stop_failed = match hub.jobs.run_tool(w, rt.cmd_ch, "sess-direct", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr("job_nonport_failed")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_stop on failed non-port job failed: " + e)
+  }
+  assert(stop_failed.contains("is failed."), "non-port failed job must stay failed: " + stop_failed)
+
+  hub.release_tasks_runtime()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: P1-1 start-vs-stop race kills spawned process group and leaves no active entry" (w : World) {
+  let data_dir = job_test_dir(w, "p1-1-race")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.set_stop_after_spawn_for_test(true)
+
+  let res = match mgr.run_tool(w, cmd, "sess-race", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("raced-svc")),
+    json::field("command", json::JsonValue::JStr("sleep 600")),
+    json::field("port", json::JsonValue::JInt(18995L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("raced job_start returned error: " + e)
+  }
+  mgr.set_stop_after_spawn_for_test(false)
+  let jid = match json::parse(res) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let pgid = mgr.last_spawned_pgid_for_test()
+  assert(pgid > 0, "must observe spawned pgid")
+  if !fs::is_windows() {
+    assert(station_sys::proc_kill(pgid, 0, true) != 0, "raced process group must be completely terminated")
+  }
+  assert(!mgr.active.with_lock(fn(m) { m.contains(jid) }), "raced job must not remain in active map")
+  match job_db_get(cmd, jid) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None, "raced job DB state must stay stopped")
+    _ => panic("raced job missing")
+  }
+
+  mgr.shutdown()
+  job_test_stop_engine(cmd, eng_th)
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: P1-2 stop interleaved with shutdown still persists stopped in DB" (w : World) {
+  let data_dir = job_test_dir(w, "p1-2-interleave")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.set_stop_grace_ms_for_test(200)
+
+  let started = match mgr.run_tool(w, cmd, "sess-inter", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("inter-svc")),
+    json::field("command", json::JsonValue::JStr("sleep 600")),
+    json::field("port", json::JsonValue::JInt(18996L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start inter-svc failed: " + e)
+  }
+  let jid = match json::parse(started) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+
+  // Simulate shutdown setting closing=1 right as stop_job_row begins waiting for monitor settle,
+  // causing monitor to break early and set settled=1 WITHOUT writing stopped to DB.
+  mgr.set_close_on_stop_for_test(true)
+  let stop_res = match mgr.run_tool(w, cmd, "sess-inter", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(jid)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("interleaved job_stop failed: " + e)
+  }
+  mgr.set_close_on_stop_for_test(false)
+  assert(stop_res.contains("is stopped."), "interleaved job_stop must report stopped: " + stop_res)
+  match job_db_get(cmd, jid) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None, "interleaved stop+shutdown must persist stopped in DB")
+    _ => panic("inter-svc missing")
+  }
+
+  mgr.shutdown()
+  job_test_stop_engine(cmd, eng_th)
+  let _ = fs::remove_all(w, data_dir)
+}
+
+fn wait_for_job_event_prefix(ch : Channel[String], prefix : String, timeout_ms : Int64 = 5000L) -> Option[String] {
+  for _ in 0..<64 {
+    match ch.recv_timeout(timeout_ms) {
+      Ok(Some(ev)) if ev.starts_with(prefix) => return Some(ev.slice(prefix.length(), ev.length()))
+      Ok(Some(_)) => ()
+      _ => return None
+    }
+  }
+  None
+}
+
+test "task_jobs: R3 P1-1/P1-2 stale-snapshot stop_job_row after JobStarted and shutdown during start leave no live proc or fake running row" (w : World) {
+  let data_dir = job_test_dir(w, "r3-start-race")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  let ev_ch = mgr.enable_events_for_test()
+  mgr.set_stop_grace_ms_for_test(200)
+
+  // (a) Stale snapshot (`running, pgid=None`) -> JobStarted commits -> stop_job_row hits placeholder -> tool_start converges
+  mgr.set_pause_after_db_started_for_test(true)
+  let start_res_ch : Channel[Result[String, String]] = Channel::new(1)
+  let mgr_a = mgr
+  let w_a = w
+  let cmd_a = cmd
+  let ws_a = ws
+  let start_job = fn() {
+    let r = mgr_a.run_tool(w_a, cmd_a, "sess-r3", ws_a, "job_start", json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr("r3-stale-stop")),
+      json::field("command", json::JsonValue::JStr("sleep 600")),
+      json::field("port", json::JsonValue::JInt(18971L)),
+    ]))
+    let _ = start_res_ch.send(r)
+  }
+  let start_th = match thread::start(move start_job) {
+    Ok(th) => th
+    Err(_) => panic("spawn start_th failed")
+  }
+
+  let jid = match wait_for_job_event_prefix(ev_ch, "after_db_started:") {
+    Some(id) => id
+    None => panic("expected after_db_started event")
+  }
+  let pgid = mgr.last_spawned_pgid_for_test()
+  assert(pgid > 0, "expected positive pgid")
+
+  // Simulate caller holding a stale snapshot (`state="running", pgid=None`) calling `stop_job_row` concurrently.
+  let stale_row = station_store::JobRow::{
+    id: jid,
+    session_key: "sess-r3",
+    name: "r3-stale-stop",
+    command: "sleep 600",
+    cwd: ws,
+    port: Some(18971L),
+    token: "stale",
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: 1700001000000L,
+    ended_at: None,
+    restarts: 0L,
+    log: "",
+    watch: false,
+  }
+  let stop_done_ch : Channel[Unit] = Channel::new(1)
+  let mgr_b = mgr
+  let w_b = w
+  let cmd_b = cmd
+  let stop_job = fn() {
+    mgr_b.stop_job_row(w_b, cmd_b, stale_row)
+    let _ = stop_done_ch.send(())
+  }
+  let stop_th = match thread::start(move stop_job) {
+    Ok(th) => th
+    Err(_) => panic("spawn stop_th failed")
+  }
+  assert(wait_for_job_event(ev_ch, "stop_entered:" + jid), "stop_job_row must hit placeholder entry in active map")
+  mgr.resume_after_db_started_for_test()
+
+  let start_res = match start_res_ch.recv_timeout(5000L) {
+    Ok(Some(r)) => r
+    _ => panic("tool_start did not converge")
+  }
+  assert(stop_done_ch.recv_timeout(5000L) == Ok(Some(())), "stop_job_row did not converge")
+  start_th.join()
+  stop_th.join()
+  assert(start_res is Ok(_), "raced tool_start should return stopped view")
+  if !fs::is_windows() {
+    assert(station_sys::proc_kill(pgid, 0, true) != 0, "raced process group must be completely terminated")
+  }
+  assert(!mgr.active.with_lock(fn(m) { m.contains(jid) }), "active map must have no residual entry")
+  match job_db_get(cmd, jid) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None, "DB state must be stopped with pgid=None")
+    _ => panic("r3-stale-stop row missing")
+  }
+
+  // (b) Shutdown (`closing=1`) interleaving after JobStarted must kill child and mark failed (never leave fake running row)
+  let start2_res_ch : Channel[Result[String, String]] = Channel::new(1)
+  let mgr_c = mgr
+  let w_c = w
+  let cmd_c = cmd
+  let ws_c = ws
+  let start2_job = fn() {
+    let r = mgr_c.run_tool(w_c, cmd_c, "sess-r3", ws_c, "job_start", json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr("r3-closing")),
+      json::field("command", json::JsonValue::JStr("sleep 600")),
+    ]))
+    let _ = start2_res_ch.send(r)
+  }
+  let start2_th = match thread::start(move start2_job) {
+    Ok(th) => th
+    Err(_) => panic("spawn start2_th failed")
+  }
+  let jid2 = match wait_for_job_event_prefix(ev_ch, "after_db_started:") {
+    Some(id) => id
+    None => panic("expected second after_db_started event")
+  }
+  let pgid2 = mgr.last_spawned_pgid_for_test()
+  mgr.shutdown()
+  mgr.resume_after_db_started_for_test()
+  let start2_res = match start2_res_ch.recv_timeout(5000L) {
+    Ok(Some(r)) => r
+    _ => panic("closing tool_start did not return")
+  }
+  start2_th.join()
+  mgr.set_pause_after_db_started_for_test(false)
+  assert(start2_res is Err(_), "tool_start racing with shutdown must return Err")
+  if !fs::is_windows() {
+    assert(station_sys::proc_kill(pgid2, 0, true) != 0, "closing tool_start must kill spawned process group")
+  }
+  assert(!mgr.active.with_lock(fn(m) { m.contains(jid2) }), "active map must be empty after closing race")
+  match job_db_get(cmd, jid2) {
+    Ok(Some(r)) => assert(r.state == "failed" && r.pgid == None, "closing tool_start must mark row failed (not fake running), got " + r.state)
+    _ => panic("r3-closing row missing")
+  }
+
+  job_test_stop_engine(cmd, eng_th)
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: PR A POSIX stop racing leader exit cleans SIGTERM-ignoring descendants" (w : World) {
+  if fs::is_windows() { return }
+  let data_dir = job_test_dir(w, "pra-p1-4-posix")
+  let ws = join_for_platform(data_dir, "ws", false)
+  let _ = fs::create_dir_all(w, ws)
+
+  let fifo_a = join_for_platform(data_dir, "a.fifo", false)
+  let mk_a = match proc::start(w, ["/bin/sh", "-c", "mkfifo \"$1\"", "sh", fifo_a], proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("mkfifo a failed: " + e.message)
+  }
+  let _ = proc::child_wait_timeout(w, mk_a, 2000)
+  proc::child_close(w, mk_a)
+
+  let (cmd, eng_th) = job_test_start_engine(w, data_dir)
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.set_stop_grace_ms_for_test(200)
+  let started_a = match mgr.run_tool(w, cmd, "sess-p14", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("leader-race")),
+    json::field("command", json::JsonValue::JStr("(trap '' TERM; printf 'ready\\n' > '" + fifo_a + "'; sleep 600) & sleep 600")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start leader-race failed: " + e)
+  }
+  let jid_a = match json::parse(started_a) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let pgid_a = mgr.last_spawned_pgid_for_test()
+  // Wait until descendant itself has installed `trap '' TERM` and written `ready\n`.
+  let _ = fs::read_file(w, fifo_a)
+  // Kill ONLY the leader PID and immediately call job_stop.
+  let _ = station_sys::proc_kill(pgid_a, station_sys::SIG_KILL, false)
+  let stop_a = mgr.run_tool(w, cmd, "sess-p14", ws, "job_stop", json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(jid_a)),
+  ]))
+  assert(stop_a is Ok(_), "job_stop racing leader exit must succeed")
+  assert(station_sys::proc_kill(pgid_a, 0, true) != 0, "SIGTERM-ignoring descendant must be SIGKILLed when stop races leader exit")
+  mgr.shutdown()
+  job_test_stop_engine(cmd, eng_th)
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: PR A P1-1 real TaskEngine Finished invalidates binding cancel flag and rejects in-flight JobCreate" (w : World) {
+  let data_dir = job_test_dir(w, "pra-finished-cancel-create")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let hub = station_data_hub_new(data_dir)
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "acquire_tasks_runtime must succeed")
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+
+  // Part 1 (all platforms): real TaskEngine rejects JobCreate when binding cancel flag is already set.
+  let pre_cancel = AtomicInt::new(1)
+  let res0 = hub.jobs.run_tool(
+    w,
+    rt.cmd_ch,
+    "sess-cancelled-real",
+    ws,
+    "job_start",
+    json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr("should-not-start")),
+      json::field("command", json::JsonValue::JStr("sleep 600")),
+      json::field("port", json::JsonValue::JInt(18975L)),
+    ]),
+    cancel=Some(pre_cancel),
+  )
+  match res0 {
+    Err(msg) => assert(msg == "task cancelled", "expected task cancelled error, got: " + msg)
+    Ok(s) => panic("expected Err(task cancelled), got Ok: " + s)
+  }
+  assert(hub.jobs.last_spawned_pgid_for_test() == 0, "cancelled JobCreate must not spawn any child process")
+  assert(hub.jobs.active.with_lock(fn(m) { m.length() }) == 0, "cancelled JobCreate must leave zero active entries")
+  match job_db_list(rt.cmd_ch, Some("sess-cancelled-real")) {
+    Ok(rows) => assert(rows.length() == 0, "cancelled JobCreate must leave zero DB rows")
+    Err(e) => panic("job_db_list failed: " + e)
+  }
+
+  // Part 2 (POSIX): drive a real turn through StationTasksRuntime so production `Finished` sets
+  // `b.cancel.store(1)`, then verify both `Finished -> JobCreate` and `Finished -> task.leave -> JobCreate`
+  // are rejected on the real TaskEngine.
+  if !fs::is_windows() {
+    let fifo_ready = fs::join(data_dir, "claude_ready.fifo")
+    let fifo_go = fs::join(data_dir, "claude_go.fifo")
+    let once_flag = fs::join(data_dir, "claude_once.flag")
+    let fake_claude = fs::join(data_dir, "fake_claude.sh")
+    let mk_c = match proc::start(w, ["/bin/sh", "-c", "mkfifo \"$1\" \"$2\"", "sh", fifo_ready, fifo_go], proc::spawn_options()) {
+      Ok(c) => c
+      Err(e) => panic("mkfifo for fake_claude failed: " + e.message)
+    }
+    let _ = proc::child_wait_timeout(w, mk_c, 2000)
+    proc::child_close(w, mk_c)
+    let script = "#!/bin/sh\nif [ ! -f '" + once_flag + "' ]; then\n  : > '" + once_flag + "'\n  printf 'ready\\n' > '" + fifo_ready + "'\n  read _ < '" + fifo_go + "'\nfi\nexit 1\n"
+    assert(fs::write_file(w, fake_claude, script.to_bytes()) is Ok(()), "write fake_claude failed")
+    let ch_c = match proc::start(w, ["/bin/chmod", "+x", fake_claude], proc::spawn_options()) {
+      Ok(c) => c
+      Err(e) => panic("chmod +x fake_claude failed: " + e.message)
+    }
+    let _ = proc::child_wait_timeout(w, ch_c, 2000)
+    proc::child_close(w, ch_c)
+    hub.set_test_claude_bin(Some(fake_claude))
+    let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+    let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+    let _ = hub.posts.activate("salix", q_out, wk_out, 1L)
+
+    let inv = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("t-fin-create")),
+      json::field("start", json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("Finished invalidates JobCreate")),
+        json::field("requester", json::JsonValue::JStr("alice")),
+        json::field("runtime", json::JsonValue::JStr("claude")),
+      ])),
+    ])) {
+      Ok(v) => v
+      Err(e) => panic("task.invite failed: " + e)
+    }
+    let skey = json_get_str(inv, "session").unwrap_or("")
+    assert(skey != "", "expected non-empty session key")
+    let put_res = hub.dispatch_task("salix", "task.put", json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("t-fin-create")),
+      json::field("through", json::JsonValue::JInt(1L)),
+      json::field(
+        "messages",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt(1L)),
+            json::field("text", json::JsonValue::JStr("hello")),
+            json::field(
+              "author",
+              json::JsonValue::JObj([
+                json::field("kind", json::JsonValue::JStr("user")),
+                json::field("id", json::JsonValue::JStr("alice")),
+              ]),
+            ),
+          ]),
+        ]),
+      ),
+    ]))
+    assert(put_res is Ok(_), "task.put failed")
+
+    // Wait bounded (10s) until fake_claude is actually running inside the real turn.
+    let ready_ch : Channel[Bool] = Channel::new(1)
+    let w_r = w
+    let fp_r = fifo_ready
+    let r_ch = ready_ch
+    let read_job = fn() {
+      let ok = fs::read_file(w_r, fp_r) is Ok(_)
+      let _ = r_ch.send(ok)
+    }
+    let read_th = match thread::start(move read_job) {
+      Ok(th) => th
+      Err(_) => panic("failed to spawn fifo_ready reader")
+    }
+    let got_ready = match ready_ch.recv_timeout(10000L) {
+      Ok(Some(true)) => true
+      _ => false
+    }
+    if !got_ready {
+      // Unblock reader thread cleanly before panicking.
+      let _ = fs::write_file(w, fifo_ready, "abort\n".to_bytes())
+      read_th.join()
+      hub.set_test_claude_bin(None)
+      hub.release_tasks_runtime()
+      panic("timed out waiting for fake_claude to start inside real turn")
+    }
+    read_th.join()
+    let mut captured : Option[TaskBinding] = None
+    rt.door.runner.bindings.with_lock(fn(m) {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(b) if b.launch.session == skey => { captured = Some(b) }
+          _ => ()
+        }
+      }
+    })
+    let binding = match captured {
+      Some(b) => b
+      None => panic("expected active TaskBinding while turn is running")
+    }
+    assert(binding.cancel.load() == 0, "binding cancel flag must be 0 while turn is running")
+
+    // Mark `posted=1` so `Finished` does not block waiting for an unacknowledged peer `send_notice`
+    // frame on the mock outbound queue, and proceeds directly to `finish_turn` + `active.remove` + `b.cancel.store(1)`.
+    binding.posted.store(1)
+    // Release fake_claude so the real pump emits TasksRuntimeCmd::Finished to TaskEngine.
+    assert(fs::write_file(w, fifo_go, "go\n".to_bytes()) is Ok(()), "release fifo_go failed")
+    let (outcome, _, detail) = task_runner_wait_turn_done(w, data_dir, skey, 10000L)
+    assert(outcome != "", "Finished must commit turn outcome in DB, got empty detail=" + detail)
+    // FIFO barrier on TaskEngine guarantees Finished has completed lines 417-449.
+    let barrier_reply : Channel[Result[ImmArray[station_store::JobRow], String]] = Channel::new(1)
+    assert(rt.cmd_ch.send(TasksRuntimeCmd::JobList(None, barrier_reply)), "barrier send failed")
+    let _ = barrier_reply.recv()
+
+    // Case A: Finished -> JobCreate (in-flight tool_start arriving right after Finished).
+    let after_fin = hub.jobs.run_tool(
+      w,
+      rt.cmd_ch,
+      skey,
+      ws,
+      "job_start",
+      json::JsonValue::JObj([
+        json::field("name", json::JsonValue::JStr("stale-after-finished")),
+        json::field("command", json::JsonValue::JStr("sleep 600")),
+        json::field("port", json::JsonValue::JInt(18978L)),
+      ]),
+      cancel=Some(binding.cancel),
+    )
+    match after_fin {
+      Err(msg) => assert(msg == "task cancelled", "Finished -> JobCreate must fail with task cancelled, got: " + msg)
+      Ok(s) => panic("Finished -> JobCreate must be rejected, got Ok: " + s)
+    }
+
+    // Case B: Finished -> task.leave -> JobCreate.
+    let leave_res = hub.dispatch_task("salix", "task.leave", json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("t-fin-create")),
+    ]))
+    assert(leave_res is Ok(_), "task.leave after Finished must succeed")
+    let after_leave = hub.jobs.run_tool(
+      w,
+      rt.cmd_ch,
+      skey,
+      ws,
+      "job_start",
+      json::JsonValue::JObj([
+        json::field("name", json::JsonValue::JStr("stale-after-leave")),
+        json::field("command", json::JsonValue::JStr("sleep 600")),
+        json::field("port", json::JsonValue::JInt(18979L)),
+      ]),
+      cancel=Some(binding.cancel),
+    )
+    match after_leave {
+      Err(msg) => assert(msg == "task cancelled", "Finished -> task.leave -> JobCreate must fail with task cancelled, got: " + msg)
+      Ok(s) => panic("Finished -> task.leave -> JobCreate must be rejected, got Ok: " + s)
+    }
+    assert(hub.jobs.last_spawned_pgid_for_test() == 0, "stale JobCreate after Finished must never spawn a child")
+    assert(hub.jobs.active.with_lock(fn(m) { m.length() }) == 0, "stale JobCreate after Finished must leave zero active entries")
+    match job_db_list(rt.cmd_ch, Some(skey)) {
+      Ok(rows) => assert(rows.length() == 0, "stale JobCreate after Finished must leave zero DB rows")
+      Err(e) => panic("job_db_list failed: " + e)
+    }
+    hub.set_test_claude_bin(None)
+  }
+
+  hub.release_tasks_runtime()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: PR A R2 P1-2a batch cancel marks backoff port service before slow grace job and stop_and_join completes cleanly" (w : World) {
+  if fs::is_windows() { return }
+  let data_dir = job_test_dir(w, "pra-batch-cancel-backoff")
+  let ws = join_for_platform(data_dir, "ws", false)
+  let _ = fs::create_dir_all(w, ws)
+  let fifo_a = fs::join(data_dir, "slow_a.fifo")
+  let mk_a = match proc::start(w, ["/bin/sh", "-c", "mkfifo \"$1\"", "sh", fifo_a], proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("mkfifo slow_a failed: " + e.message)
+  }
+  let _ = proc::child_wait_timeout(w, mk_a, 2000)
+  proc::child_close(w, mk_a)
+
+  let hub = station_data_hub_new(data_dir)
+  // Job A grace (800ms) is deliberately longer than Job B backoff (250ms).
+  hub.jobs.set_stop_grace_ms_for_test(800)
+  hub.jobs.set_restart_backoff_ms_for_test(250, 250)
+  let ev_ch = hub.jobs.enable_events_for_test()
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "acquire_tasks_runtime must succeed")
+
+  let inv = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-batch-cancel")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Batch cancel slow grace + backoff")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("task.invite failed: " + e)
+  }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+
+  // Start Job B FIRST (exited+port service entering a 250ms backoff pause), then Job A
+  // (ignores SIGTERM, 800ms grace). Because `db_list_jobs` orders by `started_at DESC, rowid DESC`,
+  // the batch cancel snapshot is guaranteed to be `[A, B]`.
+  let started_b = match hub.jobs.run_tool(w, rt.cmd_ch, skey, ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("backoff-svc-b")),
+    json::field("command", json::JsonValue::JStr("exit 1")),
+    json::field("port", json::JsonValue::JInt(18977L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start B failed: " + e)
+  }
+  let jid_b = match json::parse(started_b) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  assert(wait_for_job_event(ev_ch, "backoff:" + jid_b, 5000L), "Job B must enter backoff before Job A starts")
+
+  // Job A: ignores SIGTERM so stop_job_row spends the full 800ms grace period before SIGKILL.
+  let started_a = match hub.jobs.run_tool(w, rt.cmd_ch, skey, ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("slow-term-a")),
+    json::field("command", json::JsonValue::JStr("trap '' TERM; printf 'ready\\n' > '" + fifo_a + "'; sleep 600")),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start A failed: " + e)
+  }
+  let jid_a = match json::parse(started_a) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let pgid_a = hub.jobs.last_spawned_pgid_for_test()
+  let _ = fs::read_file(w, fifo_a)
+
+  // Verify the DB query order used by CancelPeer/task.leave is strictly `[A, B]`.
+  match job_db_list(rt.cmd_ch, Some(skey)) {
+    Ok(rows) => assert(
+      rows.length() == 2 && rows[0].id == jid_a && rows[1].id == jid_b,
+      "expected batch cancel snapshot order [A, B], got len=" + rows.length().to_string(),
+    )
+    Err(e) => panic("job_db_list failed: " + e)
+  }
+
+  // Queue batch cancel and immediately call release_tasks_runtime() (stop_and_join):
+  // B must be marked stopping=1 synchronously on the engine thread so it never restarts during A's 800ms grace.
+  let _ = rt.cmd_ch.send(TasksRuntimeCmd::CancelPeer("salix"))
+  hub.release_tasks_runtime()
+
+  let mut b_restarted = false
+  while true {
+    match ev_ch.recv_timeout(0L) {
+      Ok(Some(ev)) => {
+        if ev == "restarted:" + jid_b { b_restarted = true }
+      }
+      _ => break
+    }
+  }
+  assert(!b_restarted, "Job B must have zero restarts when batch cancel races Job A's grace period")
+  assert(station_sys::proc_kill(pgid_a, 0, true) != 0, "Job A process group must be terminated")
+
+  let eng1 = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() -> Int64 { 1700001060000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("reopen eng1 failed: " + e)
+  }
+  match station_store::db_get_job(eng1.db().db(), jid_a) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None, "Job A must be stopped in DB, got " + r.state)
+    _ => panic("Job A missing after stop_and_join")
+  }
+  match station_store::db_get_job(eng1.db().db(), jid_b) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None && r.restarts == 0L, "Job B must be stopped with restarts=0, got state=" + r.state + " restarts=" + r.restarts.to_string())
+    _ => panic("Job B missing after stop_and_join")
+  }
+  let _ = eng1.close()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: PR A P1-2a queued CancelPeer immediately followed by release_tasks_runtime still persists stopped" (w : World) {
+  let data_dir = job_test_dir(w, "pra-cancel-shutdown")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let hub = station_data_hub_new(data_dir)
+  hub.jobs.set_stop_grace_ms_for_test(200)
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "acquire_tasks_runtime must succeed")
+
+  let inv = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-cancel-shut")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Cancel before shutdown")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("task.invite failed: " + e)
+  }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+  let started = match hub.jobs.run_tool(w, rt.cmd_ch, skey, ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("svc-cancel-shut")),
+    json::field("command", json::JsonValue::JStr("sleep 600")),
+    json::field("port", json::JsonValue::JInt(18976L)),
+  ])) {
+    Ok(s) => s
+    Err(e) => panic("job_start failed: " + e)
+  }
+  let jid = match json::parse(started) { Ok(v) => json_get_str(v, "id").unwrap_or(""); Err(_) => "" }
+  let pgid = hub.jobs.last_spawned_pgid_for_test()
+  assert(jid != "" && pgid > 0, "expected valid job id and pgid")
+
+  // Queue CancelPeer directly onto cmd_ch and immediately release_tasks_runtime() with zero delay:
+  // stop_and_join() must drain cmd_ch BEFORE jobs.shutdown() so CancelPeer's stop_jobs_async
+  // is not dropped by closing=1 and `stopped` is persisted while TaskEngine is still alive.
+  let _ = rt.cmd_ch.send(TasksRuntimeCmd::CancelPeer("salix"))
+  hub.release_tasks_runtime()
+
+  if !fs::is_windows() {
+    assert(station_sys::proc_kill(pgid, 0, true) != 0, "CancelPeer + release_tasks_runtime must terminate process group")
+  }
+  let eng1 = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() -> Int64 { 1700001050000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("reopen eng1 failed: " + e)
+  }
+  match station_store::db_get_job(eng1.db().db(), jid) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None, "queued CancelPeer before release_tasks_runtime must persist stopped, got " + r.state)
+    _ => panic("job missing after release_tasks_runtime")
+  }
+  let _ = eng1.close()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+test "task_jobs: PR A R3 P1 inline fallback stop_jobs_async racing tool_start publish leaves no live process or active entry" (w : World) {
+  let data_dir = job_test_dir(w, "pra-r3-inline-race")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let hub = station_data_hub_new(data_dir)
+  hub.jobs.set_stop_grace_ms_for_test(200)
+  hub.jobs.set_pause_after_db_started_for_test(true)
+  hub.jobs.set_force_inline_stop_for_test(true)
+  let ev_ch = hub.jobs.enable_events_for_test()
+  assert(hub.acquire_tasks_runtime(w) == Ok(true), "acquire_tasks_runtime must succeed")
+
+  let inv = match hub.dispatch_task("salix", "task.invite", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-inline-race")),
+    json::field("start", json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Inline fallback vs tool_start publish")),
+      json::field("runtime", json::JsonValue::JStr("claude")),
+      json::field("profile", json::JsonValue::JStr("p1")),
+    ])),
+  ])) {
+    Ok(v) => v
+    Err(e) => panic("task.invite failed: " + e)
+  }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let rt = match hub.tasks_runtime.with_lock(fn(slot) { slot.runtime }) {
+    Some(r) => r
+    None => panic("runtime missing")
+  }
+
+  let start_res_ch : Channel[Result[String, String]] = Channel::new(1)
+  let jobs_a = hub.jobs
+  let w_a = w
+  let cmd_a = rt.cmd_ch
+  let skey_a = skey
+  let ws_a = ws
+  let start_job = fn() {
+    let r = jobs_a.run_tool(w_a, cmd_a, skey_a, ws_a, "job_start", json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr("inline-race-svc")),
+      json::field("command", json::JsonValue::JStr("sleep 600")),
+      json::field("port", json::JsonValue::JInt(18974L)),
+    ]))
+    let _ = start_res_ch.send(r)
+  }
+  let start_th = match thread::start(move start_job) {
+    Ok(th) => th
+    Err(_) => panic("spawn start_th failed")
+  }
+
+  // Wait until JobStarted has committed Ok(true) and tool_start is paused right before publishing
+  // `(pgid, child)` under `self.active` lock.
+  let mut jid = ""
+  for _ in 0..<20 {
+    match ev_ch.recv_timeout(5000L) {
+      Ok(Some(ev)) if ev.starts_with("after_db_started:") => {
+        jid = ev.slice(17, ev.length())
+        break
+      }
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  assert(jid != "", "expected after_db_started event")
+  let pgid = hub.jobs.last_spawned_pgid_for_test()
+  assert(pgid > 0, "expected valid spawned pgid")
+
+  // Trigger task.leave while stop_jobs_async is forced onto the inline engine fallback path:
+  // `stop_jobs_async` acquires `self.active` lock and marks `entry.stopping = 1` before `tool_start` publishes.
+  let leave_res = hub.dispatch_task("salix", "task.leave", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("t-inline-race")),
+  ]))
+  assert(leave_res is Ok(_), "task.leave with inline fallback must succeed")
+
+  // Unblock tool_start: under `self.active` lock it must observe `stopping == 1`, remove `entry`,
+  // kill & close the spawned child, and persist `stopped`.
+  hub.jobs.resume_after_db_started_for_test()
+  let start_res = match start_res_ch.recv_timeout(5000L) {
+    Ok(Some(r)) => r
+    _ => panic("tool_start did not converge after inline fallback")
+  }
+  start_th.join()
+  assert(start_res is Ok(_), "raced tool_start should converge cleanly")
+  if !fs::is_windows() {
+    assert(station_sys::proc_kill(pgid, 0, true) != 0, "spawned process group must be terminated when inline fallback races publish")
+  }
+  assert(hub.jobs.active.with_lock(fn(m) { m.length() }) == 0, "active map must be empty after raced publish")
+  match job_db_get(rt.cmd_ch, jid) {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None, "DB state must be stopped with pgid=None, got " + r.state)
+    _ => panic("inline-race row missing")
+  }
+
+  hub.release_tasks_runtime()
+  let _ = fs::remove_all(w, data_dir)
+}
+
+fn job_test_start_engine_with_reconcile(
+  w : World,
+  data_dir : String,
+  mgr : TaskJobsManager,
+) -> (Channel[TasksRuntimeCmd], thread::Thread) {
+  let cmd : Channel[TasksRuntimeCmd] = Channel::new(32)
+  let ready : Channel[Result[Unit, String]] = Channel::new(1)
+  let w_e = w
+  let dir_e = data_dir
+  let ch_e = cmd
+  let rdy_e = ready
+  let mgr_e = mgr
+  let eng_job = fn() {
+    let eng = match station_tasks_core::TaskEngine::open(
+      w_e,
+      dir_e,
+      fn() -> Int64 { 1700000605000L },
+      station_tasks_core::noop_turn_executor(),
+    ) {
+      Ok(e) => e
+      Err(e) => { let _ = rdy_e.send(Err(e)); return }
+    }
+    let _ = rdy_e.send(Ok(()))
+    while true {
+      match ch_e.recv() {
+        None => break
+        Some(TasksRuntimeCmd::JobCreate(job, cancel_opt, reply)) => {
+          let cancelled = match cancel_opt {
+            Some(flag) => flag.load() != 0
+            None => false
+          }
+          let res = if cancelled {
+            Err("task cancelled")
+          } else {
+            match station_store::db_create_job_checked(eng.db().db(), job, JOB_MAX_RUNNING) {
+              Ok(()) => Ok(())
+              Err(e) => Err(e.message)
+            }
+          }
+          let _ = reply.send(res)
+        }
+        Some(TasksRuntimeCmd::JobStarted(id, pgid, restarted, started_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_started(eng.db().db(), id, pgid, restarted, started_at=started_at) { Ok(b) => Ok(b); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobEnded(id, state, exit_code, ended_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_ended(eng.db().db(), id, state, exit_code, ended_at) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobStop(id, exit_code, ended_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_stop(eng.db().db(), id, exit_code, ended_at) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobRestartFailed(id, ended_at, reply)) => {
+          let _ = reply.send(match station_store::db_job_restart_failed(eng.db().db(), id, ended_at) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobGet(id, reply)) => {
+          let _ = reply.send(match station_store::db_get_job(eng.db().db(), id) { Ok(v) => Ok(v); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobByToken(tok, reply)) => {
+          let _ = reply.send(match station_store::db_job_by_token(eng.db().db(), tok) { Ok(v) => Ok(v); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobList(sess, reply)) => {
+          if sess == Some("__test_reconcile_win__") {
+            mgr_e.reconcile_on_start_for_platform(w_e, eng, true)
+            let _ = reply.send(Ok([].to_imm()))
+          } else {
+            let _ = reply.send(match station_store::db_list_jobs(eng.db().db(), sess) { Ok(v) => Ok(v.to_imm()); Err(e) => Err(e.message) })
+          }
+        }
+        Some(TasksRuntimeCmd::JobAddNotice(id, at, text, reply)) => {
+          let _ = reply.send(match station_store::db_add_job_notice(eng.db().db(), id, at, text) { Ok(()) => Ok(()); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::JobDeliver(sess, text, reply)) => {
+          let _ = reply.send(match eng.deliver_station_notice(sess, text) { Ok(b) => Ok(b); Err(e) => Err(e.message) })
+        }
+        Some(TasksRuntimeCmd::Shutdown(ack)) => {
+          let _ = eng.close()
+          let _ = ack.send(())
+          return
+        }
+        Some(other) => fail_closed_engine_cmd(other)
+      }
+    }
+    let _ = eng.close()
+  }
+  let th = match thread::start(move eng_job) {
+    Ok(t) => t
+    Err(e) => panic("failed to start reconcile test engine thread: " + e.to_string())
+  }
+  match ready.recv() {
+    Some(Ok(())) => ()
+    Some(Err(e)) => panic("reconcile test engine open failed: " + e)
+    None => panic("reconcile test engine exited before ready")
+  }
+  (cmd, th)
+}
+
+test "task_jobs: Windows reconcile_on_start_for_platform marks untracked running row failed, cleans stale exit file, and does not rerun" (w : World) {
+  let data_dir = job_test_dir(w, "win-reconcile-untracked")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let exit_dir = join_for_platform(
+    join_for_platform(data_dir, "jobs", fs::is_windows()),
+    "exit",
+    fs::is_windows(),
+  )
+  let _ = fs::create_dir_all(w, exit_dir)
+
+  let eng = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() -> Int64 { 1700000600000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open engine failed: " + e)
+  }
+
+  let log_no_exit = join_for_platform(data_dir, "win_no_exit.log", fs::is_windows())
+  let _ = station_store::db_insert_job(eng.db().db(), station_store::JobRow::{
+    id: "job_win_no_exit",
+    session_key: "sess-win-rec",
+    name: "win-no-exit",
+    command: "echo should-not-rerun-1",
+    cwd: ws,
+    port: Some(18975L),
+    token: "tok_win_no_exit",
+    state: "running",
+    pgid: Some(123455L),
+    exit_code: None,
+    started_at: 1700000590000L,
+    ended_at: None,
+    restarts: 0L,
+    log: log_no_exit,
+    watch: false,
+  })
+
+  let exit_path = join_for_platform(exit_dir, "job_win_stale_exit", fs::is_windows())
+  let _ = fs::write_file(w, exit_path, "0\n".to_bytes())
+  let exit_before = fs::read_file(w, exit_path)
+
+  let log_stale_exit = join_for_platform(data_dir, "win_stale_exit.log", fs::is_windows())
+  let _ = station_store::db_insert_job(eng.db().db(), station_store::JobRow::{
+    id: "job_win_stale_exit",
+    session_key: "sess-win-rec",
+    name: "win-stale-exit-svc",
+    command: "echo should-not-rerun-2",
+    cwd: ws,
+    port: Some(18976L),
+    token: "tok_win_stale_exit",
+    state: "running",
+    pgid: Some(123456L),
+    exit_code: None,
+    started_at: 1700000591000L,
+    ended_at: None,
+    restarts: 0L,
+    log: log_stale_exit,
+    watch: false,
+  })
+
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.reconcile_on_start_for_platform(w, eng, true)
+
+  let row_no_exit = station_store::db_get_job(eng.db().db(), "job_win_no_exit")
+  let row_stale_exit = station_store::db_get_job(eng.db().db(), "job_win_stale_exit")
+  let exit_after = fs::read_file(w, exit_path)
+  let active_len = mgr.active.with_lock(fn(m) { m.length() })
+  let log_no_exit_after = fs::read_file(w, log_no_exit)
+  let log_stale_exit_after = fs::read_file(w, log_stale_exit)
+
+  let close_res = eng.close()
+  let rm_res = fs::remove_all(w, data_dir)
+
+  assert(exit_before is Ok(_), "stale exit file must exist before reconcile")
+  match row_no_exit {
+    Ok(Some(r)) => {
+      assert(r.state == "failed", "untracked Windows row without exit file must be failed, got " + r.state)
+      assert(r.exit_code == None, "untracked Windows row without exit file must have exit_code=None")
+      assert(r.pgid == None, "untracked Windows row without exit file must clear pgid")
+      assert(r.restarts == 0L, "untracked Windows row must not rerun")
+    }
+    _ => panic("job_win_no_exit missing")
+  }
+  match row_stale_exit {
+    Ok(Some(r)) => {
+      assert(r.state == "failed", "untracked Windows row with exit file must be failed (not exited), got " + r.state)
+      assert(r.exit_code == None, "untracked Windows row with exit file must have exit_code=None")
+      assert(r.pgid == None, "untracked Windows row with exit file must clear pgid")
+      assert(r.restarts == 0L, "untracked Windows row with exit file must not rerun")
+    }
+    _ => panic("job_win_stale_exit missing")
+  }
+  assert(exit_after is Err(_), "stale Windows exit file must be removed")
+  assert(active_len == 0, "Windows reconcile must not spawn or track any job")
+  assert(log_no_exit_after is Err(_), "Windows reconcile must not create log file for job_win_no_exit")
+  assert(log_stale_exit_after is Err(_), "Windows reconcile must not create log file for job_win_stale_exit")
+  assert(close_res is Ok(_), "engine close must succeed")
+  assert(rm_res is Ok(_), "temp data_dir removal must succeed")
+}
+
+test "task_jobs: Windows reconcile_on_start_for_platform preserves active tracked running job and allows subsequent job_stop" (w : World) {
+  let data_dir = job_test_dir(w, "win-reconcile-tracked")
+  let ws = join_for_platform(data_dir, "ws", fs::is_windows())
+  let _ = fs::create_dir_all(w, ws)
+  let exit_dir = join_for_platform(
+    join_for_platform(data_dir, "jobs", fs::is_windows()),
+    "exit",
+    fs::is_windows(),
+  )
+  let _ = fs::create_dir_all(w, exit_dir)
+
+  let mgr = task_jobs_manager_new(data_dir)
+  mgr.set_stop_grace_ms_for_test(300)
+  let (cmd, eng_th) = job_test_start_engine_with_reconcile(w, data_dir, mgr)
+
+  let started_res = mgr.run_tool(w, cmd, "sess-win-live", ws, "job_start", json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr("tracked-sleeper")),
+    json::field("command", json::JsonValue::JStr("sleep 60")),
+  ]))
+  let tracked_id = match started_res {
+    Ok(s) => match json::parse(s) {
+      Ok(v) => json_get_str(v, "id").unwrap_or("")
+      Err(_) => ""
+    }
+    Err(_) => ""
+  }
+  let tracked_in_active_before = tracked_id != "" && mgr.active.with_lock(fn(m) { m.contains(tracked_id) })
+
+  let untracked_exit_path = join_for_platform(exit_dir, "job_win_untracked_side", fs::is_windows())
+  let _ = fs::write_file(w, untracked_exit_path, "0\n".to_bytes())
+  let create_untracked_res = job_db_create(cmd, station_store::JobRow::{
+    id: "job_win_untracked_side",
+    session_key: "sess-win-live",
+    name: "untracked-side",
+    command: "echo stale",
+    cwd: ws,
+    port: Some(18977L),
+    token: "tok_win_side",
+    state: "running",
+    pgid: Some(123457L),
+    exit_code: None,
+    started_at: 1700000592000L,
+    ended_at: None,
+    restarts: 0L,
+    log: join_for_platform(data_dir, "untracked_side.log", fs::is_windows()),
+    watch: false,
+  })
+
+  // Run reconcile on the exact same TaskEngine owner thread while the live job monitor holds `cmd`.
+  let rec_res = job_db_list(cmd, Some("__test_reconcile_win__"))
+
+  let tracked_after_rec = if tracked_id != "" { job_db_get(cmd, tracked_id) } else { Err("tracked_id empty") }
+  let untracked_after_rec = job_db_get(cmd, "job_win_untracked_side")
+  let untracked_exit_after_rec = fs::read_file(w, untracked_exit_path)
+  let tracked_in_active_after_rec = tracked_id != "" && mgr.active.with_lock(fn(m) { m.contains(tracked_id) })
+
+  let stop_res = if tracked_id != "" {
+    mgr.run_tool(w, cmd, "sess-win-live", ws, "job_stop", json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(tracked_id)),
+    ]))
+  } else {
+    Err("tracked_id empty")
+  }
+  let tracked_after_stop = if tracked_id != "" { job_db_get(cmd, tracked_id) } else { Err("tracked_id empty") }
+  let active_len_after_stop = mgr.active.with_lock(fn(m) { m.length() })
+
+  // Unconditionally tear down live monitors, engine thread, and temp dir before assertions.
+  mgr.shutdown()
+  job_test_stop_engine(cmd, eng_th)
+  let rm_res = fs::remove_all(w, data_dir)
+
+  match started_res {
+    Ok(_) => ()
+    Err(e) => panic("job_start tracked-sleeper failed: " + e)
+  }
+  assert(tracked_id.starts_with("job_"), "tracked job id must start with job_")
+  assert(tracked_in_active_before, "tracked job must be in active map")
+  assert(create_untracked_res is Ok(_), "insert untracked sibling row must succeed")
+  assert(rec_res is Ok(_), "reconcile_on_start_for_platform trigger must succeed")
+  match tracked_after_rec {
+    Ok(Some(r)) => assert(r.state == "running", "tracked job must stay running after Windows reconcile, got " + r.state)
+    _ => panic("tracked job missing after Windows reconcile")
+  }
+  match untracked_after_rec {
+    Ok(Some(r)) => {
+      assert(r.state == "failed", "untracked sibling row must be marked failed, got " + r.state)
+      assert(r.exit_code == None, "untracked sibling row must have exit_code=None")
+    }
+    _ => panic("job_win_untracked_side missing after Windows reconcile")
+  }
+  assert(untracked_exit_after_rec is Err(_), "untracked sibling stale exit file must be removed")
+  assert(tracked_in_active_after_rec, "tracked job must remain in active map")
+  match stop_res {
+    Ok(s) => assert(s.contains("is stopped."), "job_stop must report stopped: " + s)
+    Err(e) => panic("job_stop on tracked job after Windows reconcile failed: " + e)
+  }
+  match tracked_after_stop {
+    Ok(Some(r)) => assert(r.state == "stopped" && r.pgid == None, "tracked job must transition to stopped, got " + r.state)
+    _ => panic("tracked job missing after job_stop")
+  }
+  assert(active_len_after_stop == 0, "active map must be empty after job_stop")
+  assert(rm_res is Ok(_), "temp data_dir removal must succeed")
+}

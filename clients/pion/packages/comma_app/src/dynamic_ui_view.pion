@@ -4,6 +4,7 @@
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "json"
@@ -124,12 +125,17 @@ pub enum DeclarativeParse {
   Unshowable(String)
 }
 
-///|
-/// Parses a widget's `payload_json` as a CIR v1 or legacy declarative view tree.
-pub fn parse_declarative_view(payload_json : String) -> DeclarativeParse {
-  if payload_json == "" {
-    return DeclarativeParse::NotDeclarative
-  }
+// Bounded FIFO memoization cache for pure `parse_declarative_view(payload_json)` calls
+// (eliminates 3x redundant JSON parse + CIR validation per widget mount).
+let duv_parse_cache_limit : Int = 128
+
+let duv_parse_cache_max_len : Int = 65536
+
+let duv_parse_cache : Map[String, DeclarativeParse] = Map::new()
+
+let duv_parse_cache_order : Array[String] = []
+
+fn parse_declarative_view_uncached(payload_json : String) -> DeclarativeParse {
   match json::parse(payload_json) {
     Ok(doc) => {
       if doc.get_str("format") == Some(CIR_FORMAT) {
@@ -158,6 +164,29 @@ pub fn parse_declarative_view(payload_json : String) -> DeclarativeParse {
     }
     Err(_) => DeclarativeParse::NotDeclarative
   }
+}
+
+///|
+/// Parses a widget's `payload_json` as a CIR v1 or legacy declarative view tree.
+pub fn parse_declarative_view(payload_json : String) -> DeclarativeParse {
+  if payload_json == "" {
+    return DeclarativeParse::NotDeclarative
+  }
+  if payload_json.length() > duv_parse_cache_max_len {
+    return parse_declarative_view_uncached(payload_json)
+  }
+  match duv_parse_cache.get(payload_json) {
+    Some(hit) => return hit
+    None => ()
+  }
+  let parsed = parse_declarative_view_uncached(payload_json)
+  if duv_parse_cache_order.length() >= duv_parse_cache_limit {
+    let oldest = duv_parse_cache_order.remove(0)
+    duv_parse_cache.remove(oldest)
+  }
+  duv_parse_cache.set(payload_json, parsed)
+  duv_parse_cache_order.push(payload_json)
+  parsed
 }
 
 // --- State helpers -----------------------------------------------------------------------------------------------
@@ -386,7 +415,8 @@ fn duv_is_truthy(v : Option[DuvVal]) -> Bool {
 /// full row and one to two cells high, its opened workspace, or a chat message. The host names it and a `when` reads it as `$size`; it is never in the state.
 #derive(Eq)
 pub enum ViewSize {
-  Regular
+  Small
+  Medium
   Large
   Expanded
   Chat
@@ -395,29 +425,96 @@ pub enum ViewSize {
 ///|
 /// Whether the size is a tile, whose height the host bounds.
 pub fn ViewSize::is_tile(self : ViewSize) -> Bool {
-  self is ViewSize::Regular || self is ViewSize::Large
+  self is ViewSize::Small || self is ViewSize::Medium || self is ViewSize::Large
 }
 
 fn ViewSize::name(self : ViewSize) -> String {
   match self {
-    ViewSize::Regular => "regular"
+    ViewSize::Small => "small"
+    ViewSize::Medium => "medium"
     ViewSize::Large => "large"
     ViewSize::Expanded => "expanded"
     ViewSize::Chat => "chat"
   }
 }
 
-// (a part between a tile's host and what it holds: `Regular` fills the host's box whatever it holds, `Large` asks for
-// the height of what it holds, and both take the spare room and give way to the host's bounds)
+// Small (1x1) tiles lock to their fixed square cell (`basis(0).grow(1)`).
+// Responsive `Medium` and `Large` tiles omit `basis(0)` (`flex: 1 1 auto`) so they take natural
+// content height inside auto-height hosts (`HomeGrid` `inner`) while still filling explicit
+// `height`/`min_height` hosts (docked previews, share posters, fixed-box tests).
 fn duv_tile_part(v : view::View, size : ViewSize) -> view::View {
-  if size is ViewSize::Regular {
+  if size is ViewSize::Small {
     let _ = v.basis(view::Live::Is(Some(0.0)))
   }
   v.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
 }
 
+///|
+/// Single source of truth for `$size` token matching across v5 `when` and CIR `eq`/`neq`.
+/// Normalizes legacy `"regular"` to `"small"`; when a payload declares no explicit `"medium"`
+/// branch, `"medium"` falls back to matching `"small"`/`"regular"` so legacy 2-size cards
+/// render cleanly instead of blanking out.
+pub fn duv_size_matches(actual : ViewSize, candidate : String, has_explicit_medium : Bool) -> Bool {
+  let norm = if candidate == "regular" { "small" } else { candidate }
+  if norm == actual.name() { return true }
+  (actual is ViewSize::Medium) && !has_explicit_medium && norm == "small"
+}
+
+///|
+/// Single source of truth for `Match.cases` size fallback order (viewTree.ts `MATCH_CASE_FALLBACK`).
+pub fn cir_match_case(cases : json::Json, size : ViewSize) -> Option[json::Json] {
+  let keys = match size {
+    ViewSize::Small => ["small", "regular", "default"]
+    ViewSize::Medium => ["medium", "regular", "small", "default", "large"]
+    ViewSize::Large => ["large", "default"]
+    ViewSize::Expanded => ["expanded", "default", "large"]
+    ViewSize::Chat => ["chat", "default", "expanded", "large"]
+  }
+  for k in keys {
+    match cases.get(k) {
+      Some(v) => return Some(v)
+      None => ()
+    }
+  }
+  None
+}
+
+fn duv_when_mentions_medium(when_opt : Option[String]) -> Bool {
+  let t = when_opt.unwrap_or("").trim()
+  if !t.starts_with("$size") || t.length() > 80 { return false }
+  let rest = t.slice(5, t.length()).to_string().trim()
+  let names = if rest.starts_with("!=") {
+    rest.slice(2, rest.length()).to_string()
+  } else if rest.starts_with("=") {
+    rest.slice(1, rest.length()).to_string()
+  } else {
+    return false
+  }
+  for name in names.split("|") {
+    if name.to_string().trim().to_string() == "medium" { return true }
+  }
+  false
+}
+
+// (whether a v5 view tree explicitly references `$size=...medium...` anywhere)
+fn duv_tree_has_medium(node : json::Json, depth : Int) -> Bool {
+  if depth > DUV_MAX_DEPTH { return false }
+  if duv_when_mentions_medium(node.get_str("when")) { return true }
+  for key in ["children", "items", "body", "tabs"] {
+    match node.get(key) {
+      Some(json::Json::Array(xs)) => {
+        for x in xs {
+          if duv_tree_has_medium(x, depth + 1) { return true }
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
 // (what a condition on `$size` comes to at `size`, None for one on the state)
-fn duv_size_when(when_opt : Option[String], size : ViewSize) -> Option[Bool] {
+fn duv_size_when(when_opt : Option[String], size : ViewSize, legacy_medium~ : Bool = false) -> Option[Bool] {
   let t = when_opt.unwrap_or("").trim()
   if !t.starts_with("$size") || t.length() > 80 {
     return None
@@ -432,7 +529,9 @@ fn duv_size_when(when_opt : Option[String], size : ViewSize) -> Option[Bool] {
   }
   let mut named = false
   for name in names.split("|") {
-    if name.to_string().trim() == size.name() { named = true }
+    if duv_size_matches(size, name.to_string().trim().to_string(), !legacy_medium) {
+      named = true
+    }
   }
   Some(named != unlike)
 }
@@ -440,8 +539,8 @@ fn duv_size_when(when_opt : Option[String], size : ViewSize) -> Option[Bool] {
 ///|
 /// Evaluates a `when` condition (`key`, `!key`, `key=val`, `key!=val`, `$size=large|expanded`, `$size!=regular`) against `st`
 /// where the view is drawn at `size`.
-pub fn duv_eval_when(when_opt : Option[String], st : Array[(String, DuvVal)], size~ : ViewSize = ViewSize::Chat) -> Bool {
-  match duv_size_when(when_opt, size) {
+pub fn duv_eval_when(when_opt : Option[String], st : Array[(String, DuvVal)], size~ : ViewSize = ViewSize::Chat, legacy_medium~ : Bool = false) -> Bool {
+  match duv_size_when(when_opt, size, legacy_medium~) {
     Some(holds) => return holds
     None => ()
   }
@@ -1046,7 +1145,13 @@ pub fn duv_chart_domain(values : Array[Double]) -> (Double, Double) {
     base = lo - (hi - lo) * 0.4
   }
   let top = if hi > base { hi } else { base + 1.0 }
-  (duv_sig12(base), duv_sig12(top))
+  let b = duv_sig12(base)
+  let mut t = duv_sig12(top)
+  if !(t > b) {
+    let eps = if b.abs() * 1.0e-9 > 1.0 { b.abs() * 1.0e-9 } else { 1.0 }
+    t = b + eps
+  }
+  (b, t)
 }
 
 ///|
@@ -1183,20 +1288,125 @@ fn duv_column_widths(least : Array[Double], worded : Array[Double], whole : Arra
 // (the latest point's soft halo: `size-4.5` across)
 let duv_halo_r : Double = 9.0
 
+// (strict full-string numeric cell classifier matching Web NUMERIC_CELL = /^[-+−]?[$€£¥]?\d[\d,. \u00A0\u202F]*(%|[a-zA-Z°]{0,4})$/
+// so ISO dates like `2026-12-30`, time ranges `10:00-10:30`, and ratios `7/7 passed` are never misclassified as figures)
+pub fn duv_is_numeric_cell(s : String) -> Bool {
+  let t = s.trim().to_string()
+  let n = t.length()
+  if n == 0 { return false }
+  let mut i = 0
+  let (cp0, w0) = cir_decode_utf8(t, i, n)
+  if cp0 == 45 || cp0 == 43 || cp0 == 0x2212 {
+    i = i + w0
+  }
+  if i < n {
+    let (cp1, w1) = cir_decode_utf8(t, i, n)
+    if cp1 == 36 || cp1 == 0x20AC || cp1 == 0x00A3 || cp1 == 0x00A5 {
+      i = i + w1
+    }
+  }
+  if i >= n { return false }
+  let (cpd, wd) = cir_decode_utf8(t, i, n)
+  if cpd < 48 || cpd > 57 { return false }
+  i = i + wd
+  while i < n {
+    let (cp, w) = cir_decode_utf8(t, i, n)
+    if (cp >= 48 && cp <= 57) || cp == 44 || cp == 46 || cp == 32 || cp == 0x00A0 || cp == 0x202F {
+      i = i + w
+    } else {
+      break
+    }
+  }
+  if i == n { return true }
+  let (cps, ws) = cir_decode_utf8(t, i, n)
+  if cps == 37 { return i + ws == n }
+  let mut u = 0
+  while i < n {
+    let (cp, w) = cir_decode_utf8(t, i, n)
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 0x00B0 {
+      i = i + w
+      u = u + 1
+    } else {
+      return false
+    }
+  }
+  u <= 4
+}
+
 // (a table cell that is a figure: a number, or text such as `42`, `$1,200`, `-3.5%`, `18 min`)
 fn duv_is_figure(v : Option[json::Json]) -> Bool {
   match v {
     Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => true
-    Some(json::Json::Str(s)) => {
-      let t = s.trim()
-      let mut i = 0
-      while i < t.length() && "+-−$€£¥".contains(t.slice(i, i + 1).to_string()) {
-        i = i + 1
-      }
-      i < t.length() && t.code_unit_at(i).to_int() >= 48 && t.code_unit_at(i).to_int() <= 57
-    }
+    Some(json::Json::Str(s)) => duv_is_numeric_cell(s)
     _ => false
   }
+}
+
+fn duv_table_col_is_numeric(body : Array[Array[json::Json]], col : Int, given_align : String) -> Bool {
+  if given_align == "right" { return true }
+  if body.length() == 0 { return false }
+  let mut saw = false
+  for cells in body {
+    if col >= cells.length() { continue }
+    let c = cells[col]
+    if c is json::Json::Null { continue }
+    let raw = match c.as_obj() { Some(_) => c.get("text"); None => Some(c) }
+    match raw {
+      None | Some(json::Json::Null) => continue
+      Some(json::Json::Str(s)) => {
+        let t = s.trim()
+        if t == "" || t == "—" || t == "-" { continue }
+        if !duv_is_figure(raw) { return false }
+        saw = true
+      }
+      Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => saw = true
+      _ => return false
+    }
+  }
+  saw
+}
+
+fn duv_table_col_is_status(body : Array[Array[json::Json]], col : Int, given_align : String) -> Bool {
+  if given_align == "center" { return true }
+  for cells in body {
+    if col >= cells.length() { continue }
+    let c = cells[col]
+    if c.as_obj() is Some(_) {
+      if c.get_str("badge").unwrap_or("") != "" { return true }
+      match duv_normalize_tone(c.get_str("tone")) {
+        Some(t) if t != "neutral" => return true
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+// (in a Small tile, contract wide tables to at most 2 columns: col 0 + highest-priority numeric or status column;
+// returns (visible original column indices, secondary priority: 2=numeric, 1=status, 0=text))
+pub fn duv_select_table_columns(col_count : Int, body : Array[Array[json::Json]], given_aligns : Array[String], size : ViewSize) -> (Array[Int], Int) {
+  let ga = fn(ci : Int) -> String { if ci < given_aligns.length() { given_aligns[ci] } else { "" } }
+  if !(size is ViewSize::Small) || col_count <= 2 {
+    let out : Array[Int] = []
+    for i in 0..<col_count { out.push(i) }
+    let prio = if col_count == 2 {
+      if duv_table_col_is_numeric(body, 1, ga(1)) { 2 } else if duv_table_col_is_status(body, 1, ga(1)) { 1 } else { 0 }
+    } else {
+      0
+    }
+    return (out, prio)
+  }
+  for ci in 1..<col_count {
+    if duv_table_col_is_numeric(body, ci, ga(ci)) {
+      return ([0, ci], 2)
+    }
+  }
+  for ci in 1..<col_count {
+    if duv_table_col_is_status(body, ci, ga(ci)) {
+      return ([0, ci], 1)
+    }
+  }
+  ([0, 1], 0)
 }
 
 // (a colour as SVG's `#rrggbb`, its alpha as an opacity: mermaid.pion svg_hex)
@@ -1396,7 +1606,8 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
     if dw > max_lab_disp { max_lab_disp = dw }
     if duv_can_wrap_label(l) { any_wrappable = true }
   }
-  let at_y = fn(v : Double) -> Double { plot_h - (v - base) / (top - base) * (plot_h - head_room) }
+  let y_span = if top > base { top - base } else { 1.0 }
+  let at_y = fn(v : Double) -> Double { plot_h - (v - base) / y_span * (plot_h - head_room) }
   let _ = duv_region(parent, comma_tokens::space_lg, fn(fig : view::View) -> Unit {
     if title is Some(_) || unit != "" {
       fig.box(fn(head : view::View) -> Unit {
@@ -1413,150 +1624,300 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
     fig.box(fn(holder : view::View) -> Unit {
       let _ = holder.min_width(view::Live::Is(Some(0.0)))
       let _ = holder.by_room(fn(r : view::View, room : view::Room) {
-        let w = room.width()
-        let gutter = if raw_gutter > w * 0.35 { w * 0.35 } else { raw_gutter }
-        if w <= gutter + comma_tokens::space_xl {
-          return
+        let gutter_of = fn(ww : Double) -> Double { if raw_gutter > ww * 0.35 { ww * 0.35 } else { raw_gutter } }
+        let x1_of = fn(ww : Double) -> Double { if is_line { ww - duv_halo_r } else { ww } }
+        let slot_of = fn(ww : Double) -> Double { (x1_of(ww) - gutter_of(ww)) / n.to_double() }
+        let bar_grid_of = fn(ww : Double) -> Bool { !is_line && n <= 8 && slot_of(ww) >= comma_ui::tw(9.0) }
+        let bar_two_line_of = fn(ww : Double) -> Bool {
+          bar_grid_of(ww) && any_wrappable && max_lab_disp.to_double() * comma_tokens::type_micro.size * 0.56 > slot_of(ww) - comma_tokens::space_xs
         }
-        let x0 = gutter
-        // (a line keeps its last point's halo inside; bars fill to the edge)
-        let x1 = if is_line { w - duv_halo_r } else { w }
-        let slot = (x1 - x0) / n.to_double()
-        let bar_grid = !is_line && n <= 8 && slot >= comma_ui::tw(9.0)
-        let bar_two_line = bar_grid && any_wrappable && max_lab_disp.to_double() * comma_tokens::type_micro.size * 0.56 > slot - comma_tokens::space_xs
-        let band_h = comma_tokens::space_sm + comma_tokens::type_micro.line * (if bar_two_line { 2.0 } else { 1.0 })
-        let _ = r.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(plot_h + band_h)))
-        let at_x = fn(i : Int) -> Double {
+        let visible_of = fn(ww : Double) -> Bool { ww > gutter_of(ww) + comma_tokens::space_xl }
+        let band_h_of = fn(ww : Double) -> Double {
+          comma_tokens::space_sm + comma_tokens::type_micro.line * (if bar_two_line_of(ww) { 2.0 } else { 1.0 })
+        }
+        let at_x_of = fn(ww : Double, i : Int) -> Double {
+          let x0 = gutter_of(ww)
+          let x1 = x1_of(ww)
           if is_line {
             if n == 1 { (x0 + x1) / 2.0 } else { x0 + i.to_double() / (n - 1).to_double() * (x1 - x0) }
           } else {
-            x0 + slot * (i.to_double() + 0.5)
+            x0 + slot_of(ww) * (i.to_double() + 0.5)
           }
         }
-        let groups = series_arr.length().to_double()
-        // (a bar a full pill, `w-7` at most, over half its slot; a group's bars `gap-xxs`)
-        let bar_w = duv_clamp(slot * 0.56 / groups, comma_tokens::space_sm, comma_ui::tw(7.0))
-        let doc = fn() -> String {
-          let cs = comma_ui::colors()
-          let face = duv_card_ground()
-          let accent = duv_hue_point(hue, cx)
-          let ink_c = if hue is Some(_) { duv_hue_ink(hue) } else { cs.text_primary }
-          let f = fn(d : Double) { duv_format_double((d * 100.0).round() / 100.0) }
-          let b = StringBuilder::new()
-          b.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + f(w) + " " + f(plot_h) + "\" fill=\"none\">")
-          b.write_string("<defs><linearGradient id=\"wash\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"" + duv_svg_hex(ink_c) + "\" stop-opacity=\"" + (if comma_ui::is_dark() { "0.14" } else { "0.09" }) + "\"/><stop offset=\"1\" stop-color=\"" + duv_svg_hex(ink_c) + "\" stop-opacity=\"0\"/></linearGradient></defs>")
-          // (the grid: faint dashes at the round values, the floor a quiet solid line)
-          for t in ticks {
-            let y = (at_y(t)).round() + 0.25
-            if t > base {
-              b.write_string("<line x1=\"" + f(x0) + "\" y1=\"" + f(y) + "\" x2=\"" + f(w) + "\" y2=\"" + f(y) + "\"" + duv_svg_paint("stroke", duv_ink(0.1)) + " stroke-width=\"0.75\" stroke-dasharray=\"2 3\"/>")
-            }
-          }
-          b.write_string("<line x1=\"" + f(x0) + "\" y1=\"" + f(plot_h - 0.5) + "\" x2=\"" + f(w) + "\" y2=\"" + f(plot_h - 0.5) + "\"" + duv_svg_paint("stroke", duv_ink(0.1)) + " stroke-width=\"1\"/>")
-          if is_line {
-            for si in 0..<series_arr.length() {
-              let si_ = series_arr.length() - 1 - si
-              let vals = series_arr[si_].1
-              let pts : Array[(Double, Double)] = []
-              for i, v in vals {
-                if i < n { pts.push((at_x(i), at_y(v))) }
-              }
-              if pts.length() > 0 {
-                let line = duv_monotone_path(pts)
-                let ink = ink_of(si_)
-                if si_ == 0 && pts.length() > 1 {
-                  b.write_string("<path d=\"" + line + " L" + f(pts[pts.length() - 1].0) + " " + f(plot_h) + " L" + f(pts[0].0) + " " + f(plot_h) + " Z\" fill=\"url(#wash)\"/>")
-                }
-                b.write_string("<path d=\"" + line + "\"" + duv_svg_paint("stroke", ink) + " stroke-width=\"" + (if si_ == 0 { "2.5" } else { "1.5" }) + "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
-                // (only the latest point is marked: a vermilion dot ringed in the face, a soft halo round it)
-                if si_ == 0 && last >= 0 && last < pts.length() {
-                  let p = pts[last]
-                  b.write_string("<circle cx=\"" + f(p.0) + "\" cy=\"" + f(p.1) + "\" r=\"" + f(duv_halo_r) + "\"" + duv_svg_paint("fill", comma_ui::alpha(accent, 0.18)) + "/>")
-                  b.write_string("<circle cx=\"" + f(p.0) + "\" cy=\"" + f(p.1) + "\" r=\"4.5\"" + duv_svg_paint("fill", accent) + duv_svg_paint("stroke", face) + " stroke-width=\"2\"/>")
-                }
-              }
-            }
-          } else {
-            let gap = comma_tokens::space_xxs
-            let group_w = bar_w * groups + gap * (groups - 1.0)
-            for i in 0..<n {
-              for si, s in series_arr {
-                let v = if i < s.1.length() { s.1[i] } else { base }
-                let y = at_y(if v < base { base } else { v })
-                let h = plot_h - y
-                // (a full pill, `spacing-sm` high at least; the peak solid in the ink, the rest drawn as outlines)
-                let hh = duv_max(h, comma_tokens::space_sm)
-                let x = at_x(i) - group_w / 2.0 + si.to_double() * (bar_w + gap)
-                let rr = (if hh < bar_w { hh } else { bar_w }) / 2.0
-                let solid = !single || i == peak
-                let paint = if solid { duv_svg_paint("fill", ink_of(si)) } else { " fill=\"none\"" + duv_svg_paint("stroke", duv_ink(if comma_ui::is_dark() { 0.3 } else { 0.22 })) + " stroke-width=\"1.25\"" }
-                let inset = if solid { 0.0 } else { 0.625 }
-                b.write_string("<rect x=\"" + f(x + inset) + "\" y=\"" + f(plot_h - hh + inset) + "\" width=\"" + f(bar_w - inset * 2.0) + "\" height=\"" + f(hh - inset * 2.0) + "\" rx=\"" + f(rr - inset) + "\"" + paint + "/>")
-              }
-            }
-          }
-          b.write_string("</svg>")
-          b.to_string()
-        }
-        r.box(fn(pv : view::View) -> Unit {
-          let _ = pv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(plot_h)))
-          let _ = ui_svg::svg_node(pv, view::Live::By(doc), width=w, height=plot_h, fit=ui_svg::SvgFit::Fill)
-        })
-        // (words laid over the plot where its geometry puts them, bounded so labels never collide)
-        let lab_w = comma_ui::tw(16.0)
-        let place = fn(left : Double, top_ : Double, width : Double, along : view::Along, words : String, ink : () -> Int64, role : comma_tokens::TypeRole, weight : Int, wrap : Bool, max_lines : Int, centered : Bool) {
-          r.box(fn(lv : view::View) -> Unit {
-            let _ = lv.over(view::Live::Is(true), edges=(Some(left), Some(top_), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(width))).lines_up(view::Live::Is(Some(along)))
-            let _ = duv_figure_node(lv, fn() { words }, role, ink, weight~, wrap~, max_lines~, centered~)
-          })
-        }
-        let quiet = fn() { comma_ui::colors().text_quaternary }
-        // (a label's box centred on its point, kept inside the plot: flush right at the right edge)
-        let clamp_lab = fn(cx : Double, bw : Double) -> (Double, view::Along) {
-          let left = cx - bw / 2.0
-          if left + bw > w { (w - bw, view::Along::End) } else if left < x0 { (x0, view::Along::Start) } else { (left, view::Along::Middle) }
-        }
-        for t in ticks {
-          let y = at_y(t) - comma_tokens::type_micro.line / 2.0
-          place(0.0, y, gutter - comma_tokens::space_sm, view::Along::End, figure(t), quiet, comma_tokens::type_micro, comma_tokens::weight_regular, false, 1, false)
-        }
-        if bar_grid {
-          let cell_w = slot - comma_tokens::space_xs
-          let cell_w_safe = if cell_w > 1.0 { cell_w } else { 1.0 }
-          for i in 0..<n {
-            let hot = single && i == peak
-            let left = x0 + slot * i.to_double() + comma_tokens::space_xxs
-            let wrap_lab = bar_two_line && duv_can_wrap_label(labels[i])
-            place(left, plot_h + comma_tokens::space_sm, cell_w_safe, view::Along::Middle, labels[i], fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, comma_tokens::type_micro, if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, wrap_lab, if wrap_lab { 2 } else { 1 }, true)
-          }
-        } else {
-          // (line charts or dense bar charts: stride by display width so adjacent and edge labels stay readable)
+        let stride_of = fn(ww : Double) -> Int {
+          let x0 = gutter_of(ww)
+          let x1 = x1_of(ww)
           let max_slots = if max_lab_disp > 12 { 3 } else if max_lab_disp > 7 { 4 } else { 5 }
           let min_gap = duv_clamp((max_lab_disp.to_double() * comma_tokens::type_micro.size * 0.65).ceil() + comma_tokens::space_md, comma_ui::tw(12.0), comma_ui::tw(28.0))
           let fit_room = ((x1 - x0) / min_gap).floor().to_int()
           let fit_cap = if fit_room < max_slots { fit_room } else { max_slots }
           let fit = if fit_cap < 2 && n >= 2 { 2 } else if fit_cap < 1 { 1 } else { fit_cap }
           let stride_raw = (n + fit - 1) / fit
-          let stride = if stride_raw < 1 { 1 } else { stride_raw }
-          let step_px = if is_line { if n <= 1 { x1 - x0 } else { stride.to_double() / (n - 1).to_double() * (x1 - x0) } } else { slot * stride.to_double() }
-          let box_w = if step_px * 0.72 - comma_tokens::space_xs > comma_ui::tw(4.0) { step_px * 0.72 - comma_tokens::space_xs } else { comma_ui::tw(4.0) }
-          for i in 0..<n {
-            let shown = if is_line { (n - 1 - i) % stride == 0 } else { i % stride == 0 }
-            if shown {
-              let cx = at_x(i)
-              let hot = (is_line && i == last) || (!is_line && single && i == peak)
-              let (left, along) = clamp_lab(cx, box_w)
-              let bw = if along == view::Along::Middle || n <= 1 { box_w } else { let edge_w = step_px * 0.64 - comma_tokens::space_xs; if edge_w > comma_ui::tw(4.0) { edge_w } else { comma_ui::tw(4.0) } }
-              let adj_left = if along == view::Along::End { w - bw } else { left }
-              place(adj_left, plot_h + comma_tokens::space_sm, bw, along, labels[i], fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, comma_tokens::type_micro, if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, false, 1, false)
-            }
-          }
+          if stride_raw < 1 { 1 } else { stride_raw }
         }
+        let groups = series_arr.length().to_double()
+        let _ = r.width(view::Live::By(fn() { Some(room.width()) }))
+          .height(view::Live::By(fn() {
+            let ww = room.width()
+            Some(if visible_of(ww) { plot_h + band_h_of(ww) } else { 0.0 })
+          }))
+          .clips(view::Live::By(fn() { !visible_of(room.width()) }))
+        // GPU-native plot layer: zero SVG rasterization, zero CPU Skia glyph-atlas uploads, zero node teardown on resize.
+        r.box(fn(pv : view::View) -> Unit {
+          let _ = pv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).points(view::Live::Is(false)).height(view::Live::Is(Some(plot_h)))
+            .laid_nowhere(view::Live::By(fn() { !visible_of(room.width()) }))
+          let primary_curve = pv.memo_by(fn() -> (Double, Array[(Double, Double)]) {
+            let ww = room.width()
+            if !is_line || !visible_of(ww) || series_arr.length() == 0 {
+              return (ww, [])
+            }
+            let vals = series_arr[0].1
+            let pts : Array[(Double, Double)] = []
+            for i, v in vals {
+              if i < n { pts.push((at_x_of(ww, i), at_y(v))) }
+            }
+            (ww, if pts.length() > 1 { duv_monotone_points(pts) } else { pts })
+          }, fn(a, b) { a.0 == b.0 && a.1.length() == b.1.length() })
+          if is_line {
+            // Layer 1 (bottom): GPU linear-gradient wash + GPU kind-0 mask rects above curve (0 Shapes, 0 Skia, 0 atlas).
+            pv.box(fn(wash : view::View) -> Unit {
+              let _ = wash.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+                .gradient(view::Live::By(fn() -> Option[paint::LinearGradient] {
+                  let (ww, curve) = primary_curve()
+                  if !visible_of(ww) || curve.length() <= 1 {
+                    return None
+                  }
+                  let cs = comma_ui::colors()
+                  let ink_c = if hue is Some(_) { duv_hue_ink(hue) } else { cs.text_primary }
+                  let top_a = if comma_ui::is_dark() { 0.14 } else { 0.09 }
+                  Some(paint::linear_gradient(from=comma_ui::alpha(ink_c, top_a), to=comma_ui::alpha(ink_c, 0.0), angle=180.0))
+                }))
+                .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                  let (ww, curve) = primary_curve()
+                  if !visible_of(ww) || curve.length() <= 1 {
+                    return []
+                  }
+                  duv_wash_mask_rects(curve, ww, plot_h, (cx.ground)())
+                }))
+            })
+            // Layer 2: dashed grid lines + solid floor axis above wash mask, below curve strokes.
+            pv.box(fn(grid_layer : view::View) -> Unit {
+              let _ = grid_layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+                .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                  let ww = room.width()
+                  if !visible_of(ww) {
+                    return []
+                  }
+                  let x0 = gutter_of(ww)
+                  let out : Array[paint::Rect] = []
+                  let grid_ink = duv_ink(0.1)
+                  for t in ticks {
+                    let y = (at_y(t)).round() + 0.25
+                    if t > base {
+                      for seg in duv_dashed_hline_rects(x0, ww, y, 0.75, 2.0, 3.0, grid_ink) {
+                        out.push(seg)
+                      }
+                    }
+                  }
+                  out.push(paint::rect(x0, plot_h - 1.0, ww - x0, 1.0, color=grid_ink))
+                  out
+                }))
+            })
+            // Layer 3: line curves (secondary back-to-front, then primary) strictly above wash & grid.
+            pv.box(fn(stroke_layer : view::View) -> Unit {
+              let _ = stroke_layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+                .lines(view::Live::By(fn() -> Array[paint::Line] {
+                  let ww = room.width()
+                  if !visible_of(ww) {
+                    return []
+                  }
+                  let out : Array[paint::Line] = []
+                  for si in 0..<series_arr.length() {
+                    let si_ = series_arr.length() - 1 - si
+                    if si_ == 0 {
+                      let (_, curve) = primary_curve()
+                      if curve.length() > 1 {
+                        out.push(paint::line(curve, width=2.5, color=ink_of(0)))
+                      }
+                    } else {
+                      let vals = series_arr[si_].1
+                      let pts : Array[(Double, Double)] = []
+                      for i, v in vals {
+                        if i < n { pts.push((at_x_of(ww, i), at_y(v))) }
+                      }
+                      if pts.length() > 1 {
+                        out.push(paint::line(duv_monotone_points(pts), width=1.5, color=ink_of(si_)))
+                      }
+                    }
+                  }
+                  out
+                }))
+            })
+            if series_arr.length() > 0 && last >= 0 && last < series_arr[0].1.length() && last < n {
+              pv.box(fn(marker : view::View) -> Unit {
+                let _ = marker.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+                  .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                    let ww = room.width()
+                    if !visible_of(ww) {
+                      return []
+                    }
+                    let px = at_x_of(ww, last)
+                    let py = at_y(series_arr[0].1[last])
+                    let accent = duv_hue_point(hue, cx)
+                    let face = (cx.ground)()
+                    [
+                      duv_circle_rect(px, py, duv_halo_r, comma_ui::alpha(accent, 0.18)),
+                      duv_circle_rect(px, py, 5.5, face),
+                      duv_circle_rect(px, py, 3.5, accent),
+                    ]
+                  }))
+              })
+            }
+          } else {
+            // Bar chart: outlined non-peak bars -> horizontal dashed grid & floor -> solid peak/multi-series bars
+            // (so dashed grid lines pass cleanly through outlined bars while keeping 0 Shapes, 0 Skia, 0 atlas).
+            let _ = pv.rects(view::Live::By(fn() -> Array[paint::Rect] {
+              let ww = room.width()
+              if !visible_of(ww) {
+                return []
+              }
+              let x0 = gutter_of(ww)
+              let out : Array[paint::Rect] = []
+              let slot = slot_of(ww)
+              let bar_w = duv_clamp(slot * 0.56 / groups, comma_tokens::space_sm, comma_ui::tw(7.0))
+              let gap = comma_tokens::space_xxs
+              let group_w = bar_w * groups + gap * (groups - 1.0)
+              let face = (cx.ground)()
+              let outline_col = comma_ui::mix(duv_ink(1.0), if comma_ui::is_dark() { 0.3 } else { 0.22 }, face)
+              let stroke_w = 1.25
+              if single {
+                for i in 0..<n {
+                  if i == peak {
+                    continue
+                  }
+                  let s = series_arr[0]
+                  let v = if i < s.1.length() { s.1[i] } else { base }
+                  let y = at_y(if v < base { base } else { v })
+                  let hh = duv_max(plot_h - y, comma_tokens::space_sm)
+                  let x = at_x_of(ww, i) - bar_w / 2.0
+                  out.push(duv_pill_rect(x, plot_h - hh, bar_w, hh, outline_col))
+                  if bar_w > stroke_w * 2.0 && hh > stroke_w * 2.0 {
+                    out.push(duv_pill_rect(x + stroke_w, plot_h - hh + stroke_w, bar_w - stroke_w * 2.0, hh - stroke_w * 2.0, face))
+                  }
+                }
+              }
+              let grid_ink = duv_ink(0.1)
+              for t in ticks {
+                let y = (at_y(t)).round() + 0.25
+                if t > base {
+                  for seg in duv_dashed_hline_rects(x0, ww, y, 0.75, 2.0, 3.0, grid_ink) {
+                    out.push(seg)
+                  }
+                }
+              }
+              out.push(paint::rect(x0, plot_h - 1.0, ww - x0, 1.0, color=grid_ink))
+              for i in 0..<n {
+                for si, s in series_arr {
+                  if single && i != peak {
+                    continue
+                  }
+                  let v = if i < s.1.length() { s.1[i] } else { base }
+                  let y = at_y(if v < base { base } else { v })
+                  let hh = duv_max(plot_h - y, comma_tokens::space_sm)
+                  let x = at_x_of(ww, i) - group_w / 2.0 + si.to_double() * (bar_w + gap)
+                  out.push(duv_pill_rect(x, plot_h - hh, bar_w, hh, ink_of(si)))
+                }
+              }
+              out
+            }))
+          }
+        })
+        // (words laid over the plot where its geometry puts them, bounded so labels never collide)
+        let lab_w = comma_ui::tw(16.0)
+        let quiet = fn() { comma_ui::colors().text_quaternary }
+        // (a label's box centred on its point, kept inside the plot: flush right at the right edge)
+        let clamp_lab = fn(ww : Double, cx_ : Double, bw : Double) -> (Double, view::Along) {
+          let x0 = gutter_of(ww)
+          let left = cx_ - bw / 2.0
+          if left + bw > ww { (ww - bw, view::Along::End) } else if left < x0 { (x0, view::Along::Start) } else { (left, view::Along::Middle) }
+        }
+        // Y-axis ticks: reactive width, zero teardown on resize.
+        for t in ticks {
+          let y = at_y(t) - comma_tokens::type_micro.line / 2.0
+          r.box(fn(lv : view::View) -> Unit {
+            let _ = lv.over(view::Live::Is(true), edges=(Some(0.0), Some(y), None, None)).points(view::Live::Is(false))
+              .width(view::Live::By(fn() { Some(duv_max(0.0, gutter_of(room.width()) - comma_tokens::space_sm)) }))
+              .lines_up(view::Live::Is(Some(view::Along::End)))
+              .laid_nowhere(view::Live::By(fn() { !visible_of(room.width()) }))
+            let _ = duv_figure_node(lv, fn() { figure(t) }, comma_tokens::type_micro, quiet, weight=comma_tokens::weight_regular, wrap=false, max_lines=1, centered=false)
+          })
+        }
+        // X-axis labels: rebuild only when discrete layout mode/stride changes; positions slide smoothly via offset.
+        r.box(fn(x_host : view::View) -> Unit {
+          let _ = x_host.over(view::Live::Is(true), edges=(Some(0.0), Some(plot_h + comma_tokens::space_sm), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+          x_host.switch_by(fn() -> (Bool, Bool, Bool, Int) {
+            let ww = room.width()
+            if !visible_of(ww) {
+              return (false, false, false, 0)
+            }
+            let bg = bar_grid_of(ww)
+            if bg { (true, true, bar_two_line_of(ww), 1) } else { (true, false, false, stride_of(ww)) }
+          }, fn(slot_v : view::View, mode : (Bool, Bool, Bool, Int)) -> Unit {
+            let _ = slot_v.fill()
+            let (vis, bar_grid, bar_two_line, stride) = mode
+            if !vis {
+              return
+            }
+            if bar_grid {
+              for i in 0..<n {
+                let hot = single && i == peak
+                let wrap_lab = bar_two_line && duv_can_wrap_label(labels[i])
+                slot_v.box(fn(lv : view::View) -> Unit {
+                  let _ = lv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false))
+                    .offset(view::Live::By(fn() {
+                      let ww = room.width()
+                      (gutter_of(ww) + slot_of(ww) * i.to_double() + comma_tokens::space_xxs, 0.0)
+                    }))
+                    .width(view::Live::By(fn() {
+                      let cw = slot_of(room.width()) - comma_tokens::space_xs
+                      Some(if cw > 1.0 { cw } else { 1.0 })
+                    }))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  let _ = duv_figure_node(lv, fn() { labels[i] }, comma_tokens::type_micro, fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, wrap=wrap_lab, max_lines=if wrap_lab { 2 } else { 1 }, centered=true)
+                })
+              }
+            } else {
+              for i in 0..<n {
+                let shown = if is_line { (n - 1 - i) % stride == 0 } else { i % stride == 0 }
+                if shown {
+                  let hot = (is_line && i == last) || (!is_line && single && i == peak)
+                  let pos = fn(ww : Double) -> (Double, Double, view::Along) {
+                    let x0 = gutter_of(ww)
+                    let x1 = x1_of(ww)
+                    let step_px = if is_line { if n <= 1 { x1 - x0 } else { stride.to_double() / (n - 1).to_double() * (x1 - x0) } } else { slot_of(ww) * stride.to_double() }
+                    let box_w = if step_px * 0.72 - comma_tokens::space_xs > comma_ui::tw(4.0) { step_px * 0.72 - comma_tokens::space_xs } else { comma_ui::tw(4.0) }
+                    let (left, along) = clamp_lab(ww, at_x_of(ww, i), box_w)
+                    let bw = if along == view::Along::Middle || n <= 1 { box_w } else { let edge_w = step_px * 0.64 - comma_tokens::space_xs; if edge_w > comma_ui::tw(4.0) { edge_w } else { comma_ui::tw(4.0) } }
+                    let adj_left = if along == view::Along::End { ww - bw } else { left }
+                    (adj_left, bw, along)
+                  }
+                  slot_v.box(fn(lv : view::View) -> Unit {
+                    let p = lv.memo_by(fn() { pos(room.width()) }, fn(a, b) { a.0 == b.0 && a.1 == b.1 && a.2 == b.2 })
+                    let _ = lv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false))
+                      .offset(view::Live::By(fn() { (p().0, 0.0) }))
+                      .width(view::Live::By(fn() { Some(p().1) }))
+                      .lines_up(view::Live::By(fn() { Some(p().2) }))
+                    let _ = duv_figure_node(lv, fn() { labels[i] }, comma_tokens::type_micro, fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, wrap=false, max_lines=1, centered=false)
+                  })
+                }
+              }
+            }
+          })
+        })
         // (the figure over the point that matters: a line's last, the bars' peak)
         let mark = if is_line { last } else if single { peak } else { -1 }
         if mark >= 0 && mark < first_vals.length() {
           let v = first_vals[mark]
-          let cx = at_x(mark)
           // (under a point its line falls into, clear of the line, where there is room and no other line:
           // DeclarativeUiView.tsx)
           let mut under = is_line && mark > 0 && first_vals[mark - 1] > v && plot_h - at_y(v) >= (plot_h - head_room) * 0.25
@@ -1569,8 +1930,18 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
           } else {
             at_y(v) - comma_tokens::type_mini.line - (if is_line { comma_tokens::space_sm } else { comma_tokens::space_xxs })
           }
-          let (left, along) = clamp_lab(cx, lab_w)
-          place(left, y, lab_w, along, figure(v), fn() { comma_ui::colors().text_primary }, comma_tokens::type_mini, comma_tokens::weight_semibold, false, 1, false)
+          r.box(fn(lv : view::View) -> Unit {
+            let p = lv.memo_by(fn() {
+              let ww = room.width()
+              clamp_lab(ww, at_x_of(ww, mark), lab_w)
+            }, fn(a, b) { a.0 == b.0 && a.1 == b.1 })
+            let _ = lv.over(view::Live::Is(true), edges=(Some(0.0), Some(y), None, None)).points(view::Live::Is(false))
+              .width(view::Live::Is(Some(lab_w)))
+              .offset(view::Live::By(fn() { (p().0, 0.0) }))
+              .lines_up(view::Live::By(fn() { Some(p().1) }))
+              .laid_nowhere(view::Live::By(fn() { !visible_of(room.width()) }))
+            let _ = duv_figure_node(lv, fn() { figure(v) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=false, max_lines=1, centered=false)
+          })
         }
       })
     })
@@ -1649,23 +2020,209 @@ fn duv_finger() -> Bool {
 // (cir_render.pion), whose handlers its actions run)
 struct DuvCx {
   size : ViewSize
+  legacy_medium : Bool
   compact : Bool
   fills : Bool
   level : Bool
   room : Double
   cap : Option[() -> Double]
+  lead_rail : Option[() -> Double]
   themed : Bool
+  ground : () -> Int64
   out : (Double, Double)
+  medium_side : Bool
+  clip_body : Option[(view::View, Double)]
   now : () -> Int64
   commit : (Array[(String, DuvVal)]) -> Unit
   propose : (String) -> Unit
   open_link : (String) -> Unit
   expand : Option[() -> Unit]
+  refresh : Option[() -> Unit]
   kept : DuvKept
   place : (json::Json) -> String
+  roll_refresh : signals::Ref[Bool]
+  roll_slots : signals::Ref[Array[String]]
   cir : Option[CirScope]
   media : (String) -> Option[comma_app_state::MediaState]
   load_media : (String) -> Unit
+  app : Option[comma_app_state::AppModel]
+}
+
+// (whether a node is a section heading/label that pairs with the block immediately following it in a Small tile)
+fn duv_is_heading_node(n : json::Json) -> Bool {
+  if n.get_str("type") != Some("text") { return false }
+  match n.get_str("role") {
+    Some("label") | Some("heading") => true
+    None | Some("caption") => n.get_bool("bold") == Some(true)
+    _ => false
+  }
+}
+
+fn duv_is_paired_block(n : json::Json) -> Bool {
+  match n.get_str("type") {
+    Some("chart") | Some("gauge") | Some("progress") | Some("media") | Some("kv") | Some("list") | Some("table") | Some("grid") | Some("inset") | Some("range_bar") | Some("svg") | Some("diff") | Some("compare") | Some("stack") | Some("row") => true
+    _ => false
+  }
+}
+
+fn duv_is_trend_visual(n : json::Json) -> Bool {
+  if n.get_str("type") == Some("gauge") { return true }
+  if n.get_str("type") == Some("chart") && n.get_str("chart") != Some("dots") {
+    let (labels, data) = duv_chart_data(n)
+    return labels.length() > 0 && data.length() > 0 && data[0].1.length() > 0
+  }
+  false
+}
+
+// (in a Medium tile, Metric + single trend visual (or Metric + heading + trend visual) lays out side by side)
+fn duv_medium_metric_visual(children : Array[json::Json], cx : DuvCx) -> Option[(json::Json, Array[json::Json])] {
+  if !(cx.size is ViewSize::Medium) { return None }
+  for c in children { if duv_waits_on_state(c, cx) { return None } }
+  if children.length() == 2 && children[0].get_str("type") == Some("metric") && duv_is_trend_visual(children[1]) {
+    return Some((children[0], [children[1]]))
+  }
+  if children.length() == 3 && children[0].get_str("type") == Some("metric") && duv_is_heading_node(children[1]) && duv_is_trend_visual(children[2]) {
+    return Some((children[0], [children[1], children[2]]))
+  }
+  None
+}
+
+// (in a Small tile, group each heading with its immediately following block so neither is ever orphaned or sliced alone)
+fn duv_group_small_parts(children : Array[json::Json], is_small : Bool) -> Array[Array[json::Json]] {
+  let out : Array[Array[json::Json]] = []
+  if !is_small {
+    for c in children { out.push([c]) }
+    return out
+  }
+  let mut i = 0
+  while i < children.length() {
+    if i + 1 < children.length() && duv_is_heading_node(children[i]) && duv_is_paired_block(children[i + 1]) {
+      out.push([children[i], children[i + 1]])
+      i += 2
+    } else {
+      out.push([children[i]])
+      i += 1
+    }
+  }
+  out
+}
+
+fn duv_small_chart_min_h(c : json::Json, state_vals~ : Array[(String, DuvVal)] = []) -> Double {
+  let has_title = match c.get_str("title") {
+    Some(t) => duv_interpolate(t, state_vals) != ""
+    None => false
+  }
+  let has_legend = match c.get("series") { Some(json::Json::Array(xs)) => xs.length() > 1; _ => false }
+  if has_title {
+    comma_ui::tw(if has_legend { 17.5 } else { 13.5 })
+  } else {
+    comma_ui::tw(if has_legend { 13.0 } else { 6.0 })
+  }
+}
+
+// Deduplicates `on_layout` clip-fit checks by relative offset `(y - by)` and dimensions `(h, bh, lh)`
+// so pure scroll/Space-switch translations never write redundant signals or trigger downstream work.
+fn duv_bind_clip_fit(node : view::View, clip_v : view::View, clip_sunk : Double, whole : signals::Signal[Bool], skip~ : Bool = false) -> Unit {
+  if skip {
+    return
+  }
+  let last = signals::ref_new((-1.0e9, -1.0, -1.0, -1.0))
+  let _ = node.on_layout(fn(_x : Double, y : Double, _w : Double, h : Double) {
+    let (_, by, _, bh) = clip_v.rect()
+    let (_, lh) = clip_v.laid_size()
+    let rel_y = y - by
+    let (ly, lh0, lbh, llh) = last.v
+    if (rel_y - ly).abs() < 0.01 && (h - lh0).abs() < 0.01 && (bh - lbh).abs() < 0.01 && (lh - llh).abs() < 0.01 {
+      return
+    }
+    last.v = (rel_y, h, bh, lh)
+    let scale = if lh > 0.0 { bh / lh } else { 1.0 }
+    let fits = rel_y + h <= bh - clip_sunk * scale + comma_tokens::border_width_0_5
+    if whole.untracked() != fits {
+      whole.set(fits)
+    }
+  })
+}
+
+fn duv_render_clipped_group(
+  parent : view::View,
+  group : Array[json::Json],
+  state : signals::Signal[Array[(String, DuvVal)]],
+  cx : DuvCx,
+  clip_v : view::View,
+  clip_sunk : Double,
+  holds_siblings : Int,
+  depth : Int,
+  keep_first~ : Bool = false,
+) -> Unit {
+  let regular = cx.size is ViewSize::Small
+  parent.box(fn(part : view::View) -> Unit {
+    let _ = part.min_width(view::Live::Is(Some(0.0)))
+    if group.length() == 2 {
+      let head = group[0]
+      let block = group[1]
+      let _ = part.gap(view::Live::Is(comma_tokens::space_xs))
+      if regular && block.get_str("type") == Some("chart") && block.get_str("chart") != Some("dots") {
+        let min_h = comma_tokens::type_mini.line + comma_tokens::space_xs + duv_small_chart_min_h(block, state_vals=signals::untracked(fn() { state.get() }))
+        let _ = part.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(min_h)))
+      }
+      let whole = signals::signal(true)
+      duv_bind_clip_fit(part, clip_v, clip_sunk, whole, skip=keep_first)
+      let stands = fn() -> Bool { keep_first || whole.get() }
+      let _ = part.alpha(view::Live::By(fn() { if stands() { 1.0 } else { 0.0 } })).presses(view::Live::By(stands)).hides(view::Live::By(fn() { !stands() }))
+      duv_render_node(part, head, state, DuvCx::{ ..cx, clip_body: None }, depth + 1)
+      duv_render_node(part, block, state, DuvCx::{ ..cx, clip_body: None }, depth + 1)
+      return
+    }
+    let c = group[0]
+    let c_kind = c.get_str("type").unwrap_or("")
+    if duv_waits_on_state(c, cx) {
+      let _ = part.laid_nowhere(view::Live::By(fn() { !duv_eval_when(c.get_str("when"), state.get(), size=cx.size, legacy_medium=cx.legacy_medium) }))
+    }
+    let self_clips = c_kind == "tabs" || (c_kind == "stack" && (c.get("cir") is Some(_) || duv_children(c, cx).length() > 1))
+    if self_clips {
+      let grow_self = c_kind == "tabs" || c.get("cir") is Some(_) || duv_may_hold_list(c, cx) || (!regular && duv_fills(c, fn(n : json::Json) -> Bool { duv_size_when(n.get_str("when"), cx.size, legacy_medium=cx.legacy_medium) != Some(false) }, cx))
+      if grow_self {
+        let _ = part.grow(view::Live::Is(1.0))
+      }
+      if c_kind == "tabs" || duv_may_hold_list(c, cx) {
+        duv_gives_way(part, fn() { true })
+      }
+      duv_render_node(part, c, state, cx, depth + 1)
+      return
+    }
+    let holds = if duv_may_hold_list(c, cx) { fn() -> Bool { duv_holds_list(c, state.get(), cx) } } else { fn() -> Bool { false } }
+    duv_gives_way(part, holds)
+    if !regular && holds_siblings > 1 {
+      let _ = part.min_height(view::Live::By(fn() {
+        match duv_part_flex(c, state.get(), cx) {
+          Some((mh, _)) => Some(mh)
+          None => if holds() { Some(0.0) } else { None }
+        }
+      }))
+      let _ = part.shrink(view::Live::By(fn() {
+        match duv_part_flex(c, state.get(), cx) {
+          Some((_, sh)) => sh
+          None => if holds() { 1.0 } else { 0.0 }
+        }
+      }))
+    }
+    if !regular && duv_fills(c, fn(n : json::Json) -> Bool { duv_size_when(n.get_str("when"), cx.size, legacy_medium=cx.legacy_medium) != Some(false) }, cx) {
+      let _ = part.grow(view::Live::By(fn() { if duv_fills_now(c, state.get(), cx) { 1.0 } else { 0.0 } }))
+    }
+    if !regular && c_kind == "grid" {
+      let _ = part.grow(view::Live::By(fn() { if duv_holds_inset(c, state.get(), cx) { 1.0 } else { 0.0 } }))
+        .max_height(view::Live::By(fn() { duv_wells_most(c, state.get(), cx) }))
+    }
+    if regular && c_kind == "chart" && c.get_str("chart") != Some("dots") {
+      let _ = part.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(duv_small_chart_min_h(c, state_vals=signals::untracked(fn() { state.get() })))))
+    }
+    let whole = signals::signal(true)
+    duv_bind_clip_fit(part, clip_v, clip_sunk, whole, skip=keep_first)
+    let stands = fn() -> Bool { keep_first || holds() || whole.get() }
+    let _ = part.alpha(view::Live::By(fn() { if stands() { 1.0 } else { 0.0 } })).presses(view::Live::By(stands)).hides(view::Live::By(fn() { !stands() }))
+    duv_render_node(part, c, state, cx, depth + 1)
+  })
 }
 
 // (the children a view of this size draws: where it is drawn never changes, so what a `$size` leaves out is no node)
@@ -1674,7 +2231,7 @@ fn duv_children(node : json::Json, cx : DuvCx) -> Array[json::Json] {
   match node.get("children") {
     Some(json::Json::Array(xs)) => {
       for c in xs {
-        if duv_size_when(c.get_str("when"), cx.size) != Some(false) { out.push(c) }
+        if duv_size_when(c.get_str("when"), cx.size, legacy_medium=cx.legacy_medium) != Some(false) { out.push(c) }
       }
     }
     _ => ()
@@ -1714,34 +2271,43 @@ fn duv_level_figures(shown : Array[json::Json], cx : DuvCx) -> Bool {
   true
 }
 
-// (whether one of several `parts` is a figure with a label)
-fn duv_labels_figure(parts : Array[json::Json], st : Array[(String, DuvVal)], cx : DuvCx) -> Bool {
+// (figure cap in a Small tile when a metric has label/delta/caption alongside a sibling: 24px for 3-line metrics, 30px for 2-line)
+fn duv_small_metric_cap(parts : Array[json::Json], st : Array[(String, DuvVal)], cx : DuvCx) -> Option[() -> Double] {
   let mut shown = 0
-  let mut labelled = false
+  let mut two_part = false
+  let mut three_part = false
   for c in parts {
-    if !duv_eval_when(c.get_str("when"), st, size=cx.size) { continue }
+    if !duv_eval_when(c.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { continue }
     shown += 1
-    if c.get_str("type") == Some("metric") && c.get_str("label").unwrap_or("") != "" { labelled = true }
+    if c.get_str("type") == Some("metric") {
+      let has_lab = c.get_str("label").unwrap_or("") != ""
+      let has_foot = c.get("delta") is Some(_) || c.get("caption") is Some(_)
+      if has_lab && has_foot { three_part = true }
+      if has_lab || has_foot { two_part = true }
+    }
   }
-  shown > 1 && labelled
+  if shown <= 1 { return None }
+  if three_part { Some(fn() -> Double { comma_tokens::type_title3.size }) }
+  else if two_part { Some(fn() -> Double { comma_tokens::type_scale_display_sm.size }) }
+  else { None }
 }
 
 // (those of them the state shows too)
 fn duv_seen_children(node : json::Json, st : Array[(String, DuvVal)], cx : DuvCx) -> Array[json::Json] {
   let out : Array[json::Json] = []
   for c in duv_children(node, cx) {
-    if duv_eval_when(c.get_str("when"), st, size=cx.size) { out.push(c) }
+    if duv_eval_when(c.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { out.push(c) }
   }
   out
 }
 
 // (whether the state says if `node` shows: a `when` that is not on `$size`)
 fn duv_waits_on_state(node : json::Json, cx : DuvCx) -> Bool {
-  node.get_str("when") is Some(_) && duv_size_when(node.get_str("when"), cx.size) is None
+  node.get_str("when") is Some(_) && duv_size_when(node.get_str("when"), cx.size, legacy_medium=cx.legacy_medium) is None
 }
 
-// (whether a list of several rows stands in it as `shows` says what shows: in a tile it gives way, and the list drops the
-// rows it has no room for; one row stands whole)
+// (whether a list or large-tile table of several rows stands in it as `shows` says what shows: in a tile it gives way,
+// and the list/table drops or paginates rows instead of getting cut; one row stands whole)
 fn duv_holds_rows(node : json::Json, shows : (json::Json) -> Bool, cx : DuvCx) -> Bool {
   if !shows(node) {
     return false
@@ -1755,7 +2321,38 @@ fn duv_holds_rows(node : json::Json, shows : (json::Json) -> Bool, cx : DuvCx) -
       }
       rows > 1
     }
+    Some("table") => {
+      if !cx.size.is_tile() { return false }
+      match node.get("rows") {
+        Some(json::Json::Array(xs)) =>
+          if cx.size is ViewSize::Large { xs.length() > 1 } else { xs.length() > 0 }
+        _ => false
+      }
+    }
+    Some("tabs") => {
+      match node.get("items") {
+        Some(json::Json::Array(xs)) => {
+          for tab in xs {
+            match tab.get("body") {
+              Some(json::Json::Array(body)) => {
+                for c in body { if duv_holds_rows(c, shows, cx) { return true } }
+              }
+              _ => ()
+            }
+          }
+          false
+        }
+        _ => false
+      }
+    }
     Some("inset") | Some("stack") => {
+      if node.get_bool("holds_rows") == Some(true) { return true }
+      match (cx.cir, cir_index(Some(node), "cir")) {
+        (Some(sc), Some(live)) if live >= 0 && live < sc.lives.length() => {
+          if cir_node_holds_rows(sc.host, sc.lives[live].0, 0) { return true }
+        }
+        _ => ()
+      }
       for c in duv_children(node, cx) {
         if duv_holds_rows(c, shows, cx) { return true }
       }
@@ -1767,12 +2364,84 @@ fn duv_holds_rows(node : json::Json, shows : (json::Json) -> Bool, cx : DuvCx) -
 
 // (whether one stands in it now)
 fn duv_holds_list(node : json::Json, st : Array[(String, DuvVal)], cx : DuvCx) -> Bool {
-  duv_holds_rows(node, fn(n : json::Json) -> Bool { duv_eval_when(n.get_str("when"), st, size=cx.size) }, cx)
+  duv_holds_rows(node, fn(n : json::Json) -> Bool { duv_eval_when(n.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) }, cx)
 }
 
 // (whether one can, in some state)
 fn duv_may_hold_list(node : json::Json, cx : DuvCx) -> Bool {
-  duv_holds_rows(node, fn(n : json::Json) -> Bool { duv_size_when(n.get_str("when"), cx.size) != Some(false) }, cx)
+  duv_holds_rows(node, fn(n : json::Json) -> Bool { duv_size_when(n.get_str("when"), cx.size, legacy_medium=cx.legacy_medium) != Some(false) }, cx)
+}
+
+// (whether a part takes the height a `Large` tile has left: a plot or a picture does, and what holds one hands it on, so
+// the room goes into the drawing and not between the parts. DeclarativeUiView.tsx `cirFills`)
+fn duv_fills(node : json::Json, shows : (json::Json) -> Bool, cx : DuvCx) -> Bool {
+  if !(cx.size is ViewSize::Large) || !shows(node) { return false }
+  if node.get_bool("fills") == Some(true) { return true }
+  match node.get_str("type") {
+    Some("chart") => node.get_str("chart") != Some("dots")
+    Some("media") => true
+    Some("stack") => {
+      for c in duv_children(node, cx) { if duv_fills(c, shows, cx) { return true } }
+      false
+    }
+    Some("tabs") => {
+      for tab in cir_list(node, "items") {
+        for c in cir_list(tab, "body") { if duv_fills(c, shows, cx) { return true } }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn duv_fills_now(node : json::Json, st : Array[(String, DuvVal)], cx : DuvCx) -> Bool {
+  duv_fills(node, fn(n : json::Json) -> Bool { duv_eval_when(n.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) }, cx)
+}
+
+// (whether rows come first of `parts` under a head: each brings room of its own over its words, so the head stands that
+// much closer. DeclarativeUiView.tsx `cirRowsFirst`)
+fn duv_rows_first(parts : Array[json::Json], st : Array[(String, DuvVal)], cx : DuvCx) -> Bool {
+  for c in parts {
+    if duv_eval_when(c.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) {
+      return c.get_str("type") == Some("list") || c.get_bool("rows_first") == Some(true)
+    }
+  }
+  false
+}
+
+// (whether a part is a button or a row of them, which a tile keeps at its foot. DeclarativeUiView.tsx `cirIsActions`)
+fn duv_is_actions(node : json::Json, cx : DuvCx) -> Bool {
+  match node.get_str("type") {
+    Some("button") => true
+    Some("row") => {
+      let kids = duv_children(node, cx)
+      for c in kids { if c.get_str("type") != Some("button") { return false } }
+      kids.length() > 0
+    }
+    _ => false
+  }
+}
+
+// (what a tile's rows are measured by: a list's row, its `py-xs`, `py-sm` or `py-md` round one line or two, under a rule
+// but for the first; a table's row under its rule, its head; and the paginator, `size-6` buttons under `pt-xs`)
+fn duv_row_pad(cx : DuvCx) -> Double {
+  if cx.size is ViewSize::Small || cx.size is ViewSize::Medium { comma_tokens::space_xs } else if cx.compact { comma_tokens::space_sm } else { comma_tokens::space_md }
+}
+
+fn duv_row_tall(cx : DuvCx, has_sub : Bool, first : Bool) -> Double {
+  comma_tokens::type_small.line + duv_row_pad(cx) * 2.0 + (if has_sub { comma_tokens::type_mini.line } else { 0.0 }) + (if first { 0.0 } else { comma_tokens::border_width_0_5 })
+}
+
+fn duv_table_row_tall() -> Double {
+  comma_tokens::border_width_0_5 + comma_tokens::type_small.line + comma_tokens::space_sm * 2.0
+}
+
+fn duv_table_head_tall() -> Double {
+  comma_tokens::type_mini.line + comma_tokens::space_sm
+}
+
+fn duv_paginator_tall() -> Double {
+  comma_tokens::space_xs + comma_ui::tw(6.0)
 }
 
 // (`v`, a part of a tile, gives way to the tile's height while `holds`: a list in it then drops rows)
@@ -1855,6 +2524,7 @@ fn duv_shows_action(action : Option[json::Json], cx : DuvCx) -> Bool {
   }
   match action {
     Some(act) if act.get_bool("expand") == Some(true) => cx.size.is_tile() && cx.expand is Some(_)
+    Some(act) if act.get_bool("refresh") == Some(true) => cx.refresh is Some(_)
     _ => true
   }
 }
@@ -1924,6 +2594,13 @@ fn duv_run_action(action : Option[json::Json], state : signals::Signal[Array[(St
         }
         _ => ()
       }
+      match cx.refresh {
+        Some(go) if act.get_bool("refresh") == Some(true) => {
+          go()
+          return
+        }
+        _ => ()
+      }
       match act.get_str("openUrl") {
         Some(url) if comma_app_state::dynamic_ui_link_ok(url) => (cx.open_link)(url)
         _ => ()
@@ -1954,6 +2631,269 @@ fn duv_span_start(lead : String) -> String {
 
 ///|
 /// Things of one kind in `parent`, a row each (DeclarativeUiView.tsx DeclarativeList): an icon or a dot in the row's
+fn duv_list_page_size(size : ViewSize, has_subtitles : Bool) -> Int {
+  match size {
+    ViewSize::Large => if has_subtitles { 4 } else { 6 }
+    ViewSize::Chat => 5
+    _ => 1000000
+  }
+}
+
+fn duv_table_page_size(size : ViewSize) -> Int {
+  match size {
+    ViewSize::Large => 4
+    ViewSize::Chat => 6
+    _ => 1000000
+  }
+}
+
+fn duv_clamp_page(raw : Int, total : Int) -> Int {
+  if total <= 1 || raw <= 0 { 0 } else if raw >= total { total - 1 } else { raw }
+}
+
+// (partition rows into consecutive `[start, end)` pages by cumulative height, reserving `pag_h` when total height
+// exceeds `avail`, so no row is dropped and the paginator never falls outside the tile)
+fn duv_height_pages(heights : Array[Double], avail : Double, pag_h : Double) -> Array[(Int, Int)] {
+  let n = heights.length()
+  if n == 0 { return [(0, 0)] }
+  let mut total_h = 0.0
+  for h in heights { total_h += h }
+  if total_h <= avail + comma_tokens::border_width_0_5 {
+    return [(0, n)]
+  }
+  let budget = if avail - pag_h > heights[0] { avail - pag_h } else { heights[0] }
+  let pages : Array[(Int, Int)] = []
+  let mut start = 0
+  while start < n {
+    let mut end = start
+    let mut used = 0.0
+    while end < n {
+      let h = heights[end]
+      if end > start && used + h > budget + comma_tokens::border_width_0_5 { break }
+      used += h
+      end += 1
+    }
+    pages.push((start, end))
+    start = end
+  }
+  pages
+}
+
+fn duv_kept_page(cx : DuvCx, node : json::Json, disambig~ : String = "") -> (signals::Signal[Int], String) {
+  let base = (cx.place)(node)
+  let key = if disambig != "" { base + "#" + disambig + "#page" } else { base + "#page" }
+  let init = match cx.kept.fold(key) {
+    Some(s) => {
+      let v = cir_parse_strict_dec_str(s).to_int()
+      if v > 0 { v } else { 0 }
+    }
+    None => 0
+  }
+  (signals::signal(init), key)
+}
+
+// (compact bottom paginator `‹ 1 / N ›`, local state only, shown automatically when rows exceed page size; `foot`: it
+// stands at the foot of `parent`, `mt-auto`, on one line from page to page)
+fn duv_paginator_node(parent : view::View, foot~ : Bool = false, page : signals::Signal[Int], total_pages : () -> Int, on_change? : (Int) -> Unit) -> Unit {
+  if foot {
+    parent.box(fn(rest : view::View) -> Unit { let _ = rest.grow(view::Live::Is(1.0)) })
+  }
+  let _ = parent.box(fn(pag_slot : view::View) -> Unit {
+  let _ = pag_slot.shrink(view::Live::Is(0.0))
+  pag_slot.switch_by(fn() { total_pages() > 1 }, fn(bar : view::View, show : Bool) -> Unit {
+    if !show { return }
+    let _ = bar.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
+    bar.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+      let nav_btn = fn(glyph : comma_icons::Icon, label : () -> String, delta : Int) {
+        let is_off = fn() -> Bool {
+          let tot = total_pages()
+          let cur = duv_clamp_page(page.get(), tot)
+          (delta < 0 && cur <= 0) || (delta > 0 && cur >= tot - 1)
+        }
+        let _ = comma_ui::plain_button_node(row, label, fn() {
+          let tot = total_pages()
+          let cur = duv_clamp_page(signals::untracked(fn() { page.get() }), tot)
+          let next = cur + delta
+          if next >= 0 && next < tot {
+            page.set(next)
+            match on_change { Some(f) => f(next); None => () }
+          }
+        }, fn(b : view::View) -> Unit {
+          let _ = b.width(view::Live::Is(Some(comma_ui::tw(6.0)))).height(view::Live::Is(Some(comma_ui::tw(6.0)))).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          // (`size-3.5`, `disabled:opacity-35`)
+          let _ = comma_ui::icon_node(b, glyph, comma_ui::tw(3.5), fn() {
+            let ink = comma_ui::colors().text_secondary
+            if is_off() { comma_ui::alpha(ink, 0.35) } else { ink }
+          })
+        }, disabled=is_off, radius=fn() { comma_tokens::radius_full }, hover_fill=fn() { duv_ink(0.06) })
+      }
+      nav_btn(comma_icons::outlined_chevron_left_small, fn() { msg("ui_previous_page") }, -1)
+      row.box(fn(count : view::View) -> Unit {
+        // (`min-w-10 text-center`)
+        let _ = count.min_width(view::Live::Is(Some(comma_ui::tw(10.0)))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = duv_figure_node(count, fn() {
+          let tot = total_pages()
+          let clamped = duv_clamp_page(page.get(), tot)
+          (clamped + 1).to_string() + " / " + tot.to_string()
+        }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+      })
+      nav_btn(comma_icons::outlined_chevron_right_small, fn() { msg("compute_next_page") }, 1)
+    })
+  })
+  })
+}
+
+fn duv_list_lead_scan_limit(size : ViewSize) -> Int {
+  match size {
+    ViewSize::Small => 3
+    ViewSize::Medium => 5
+    _ => 256
+  }
+}
+
+fn duv_clamp_lead_w(raw : Double, size : ViewSize, room : Double) -> Double {
+  if raw <= 0.0 { return 0.0 }
+  let min_lead = comma_ui::tw(10.0)
+  let is_small = size is ViewSize::Small
+  let hard_cap = if is_small { comma_ui::tw(18.0) } else { comma_ui::tw(24.0) }
+  let ratio = if is_small { 0.45 } else { 0.32 }
+  let room_cap = if room > 0.0 { (room * ratio).floor() } else { hard_cap }
+  let cap_hi = if hard_cap < room_cap { hard_cap } else { room_cap }
+  let max_lead = duv_max(min_lead, cap_hi)
+  let bounded = if raw < max_lead { raw } else { max_lead }
+  duv_max(min_lead, bounded)
+}
+
+fn duv_collect_list_leads(node : json::Json, st : Array[(String, DuvVal)], cx : DuvCx, out : Array[String]) -> Unit {
+  let items = match node.get("items") {
+    Some(json::Json::Array(xs)) => xs
+    _ => return
+  }
+  let scan_lim = duv_list_lead_scan_limit(cx.size)
+  let square = cx.size is ViewSize::Small
+  let mut taken = 0
+  for it in items {
+    if taken >= scan_lim { break }
+    if !duv_eval_when(it.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { continue }
+    taken += 1
+    match it.get_str("lead") {
+      Some(raw) => {
+        let said = duv_interpolate(raw, st).trim()
+        if said != "" {
+          out.push(if square { duv_span_start(said) } else { said })
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// (collects visible `lead` strings from all sibling `List` nodes in one alignment scope; traverses both ViewTree
+// nodes and CIR live stubs (`"cir": idx`), penetrates `stack`/`inset`/`tabs`/`collapse` (when open), and stops at
+// isolated width-splitting boundaries (`surface`/`grid`/`row`/`diff`/`compare`))
+fn duv_collect_scope_leads(nodes : Array[json::Json], st : Array[(String, DuvVal)], cx : DuvCx, out : Array[String], depth : Int) -> Unit {
+  if depth > 16 { return }
+  for n in nodes {
+    if !duv_eval_when(n.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { continue }
+    match (n.get_i64("cir"), cx.cir) {
+      (Some(live_idx), Some(sc)) => {
+        cir_collect_scope_leads(sc, live_idx.to_int(), cx, out, depth + 1)
+        continue
+      }
+      _ => ()
+    }
+    match n.get_str("type") {
+      Some("list") => duv_collect_list_leads(n, st, cx, out)
+      Some("surface") | Some("grid") | Some("row") | Some("diff") | Some("compare") => ()
+      Some("stack") | Some("inset") => duv_collect_scope_leads(duv_children(n, cx), st, cx, out, depth + 1)
+      Some("tabs") => {
+        match n.get("items") {
+          Some(json::Json::Array(tabs)) => {
+            for tab in tabs {
+              if !duv_eval_when(tab.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { continue }
+              match tab.get("body") {
+                Some(json::Json::Array(body_nodes)) => duv_collect_scope_leads(body_nodes, st, cx, out, depth + 1)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      Some("collapse") => {
+        let bind_key = n.get_str("bind")
+        let default_open = n.get_bool("open").unwrap_or(false)
+        let is_open = match bind_key {
+          Some(k) if !k.starts_with(CIR_SLOT) =>
+            match duv_state_get(st, k) {
+              Some(v) => duv_is_truthy(Some(v))
+              None => default_open
+            }
+          _ =>
+            match cx.kept.fold_of((cx.place)(n)) {
+              Some(was) => was == "open"
+              None => default_open
+            }
+        }
+        if is_open {
+          match n.get("body") {
+            Some(json::Json::Array(body_nodes)) => duv_collect_scope_leads(body_nodes, st, cx, out, depth + 1)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+// (true font-metric lead rail via Invar `view::View::tracks` + `TrackCell::Said`, cached behind `signals::memo`
+// so unrelated Slider/Diff/clock updates keep `tree_laid == 0`)
+fn duv_make_lead_rail(host : view::View, nodes : Array[json::Json], state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx, room : Double) -> () -> Double {
+  let leads_memo = signals::computed(fn(_was : Option[Array[String]]) -> Array[String] {
+    let raw : Array[String] = []
+    duv_collect_scope_leads(nodes, state.get(), cx, raw, 0)
+    let uniq : Array[String] = []
+    for s in raw {
+      if !uniq.contains(s) { uniq.push(s) }
+    }
+    uniq
+  })
+  let runs_look = view::RunsLook::{ link: 0L, pressed: 0L, code_ink: 0L, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None }
+  let lead_look = comma_ui::words_in(comma_tokens::type_mini, tabular=true)
+  let track_rows = fn() -> Array[Array[view::TrackCell]] {
+    let xs = leads_memo.get()
+    if xs.length() == 0 { return [] }
+    let rows : Array[Array[view::TrackCell]] = []
+    for s in xs {
+      rows.push([view::TrackCell::Said([text::span(s)], lead_look, runs_look)])
+    }
+    rows
+  }
+  let share = fn(ext : Array[Array[view::TrackExtent]], avail : Double) -> (Array[Double], Double) {
+    let mut wide = 0.0
+    for row in ext {
+      if row.length() > 0 {
+        let w = row[0].whole
+        if w > 0.0 {
+          let measured = w.ceil() + 1.0
+          if measured > wide { wide = measured }
+        }
+      }
+    }
+    let effective_room = if avail > 0.0 { avail } else { room }
+    let clamped = duv_clamp_lead_w(wide, cx.size, effective_room)
+    ([clamped], clamped)
+  }
+  let tracks = host.tracks(track_rows, fn() { room }, share)
+  let rail = signals::broadcast_computed(fn(_was : Option[Double]) -> Double {
+    let ws = (tracks.widths)().0
+    if ws.length() > 0 { ws[0] } else { 0.0 }
+  })
+  fn() { rail.get() }
+}
+
 /// tone, the title over a quiet line, and a short text, time or badge at its end, on 0.5 px rules. A row with an
 /// action is a button as wide as the list, lit under the hand.
 fn duv_list_node(parent : view::View, node : json::Json, state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx) -> Unit {
@@ -1961,33 +2901,80 @@ fn duv_list_node(parent : view::View, node : json::Json, state : signals::Signal
     Some(json::Json::Array(xs)) => xs
     _ => []
   }
-  let pad_y = if cx.size is ViewSize::Regular { comma_tokens::space_xs } else if cx.compact { comma_tokens::space_sm } else { comma_tokens::space_md }
+  let pad_y = duv_row_pad(cx)
   let line = comma_tokens::type_small.line
   let marker = node.get_str("marker")
   let close = cx.compact || cx.size.is_tile()
-  let row_body = fn(r : view::View, it : json::Json, idx : Int) {
+  let mut any_item_declares_lead = false
+  for it in items {
+    if it.get_str("lead") is Some(_) {
+      any_item_declares_lead = true
+      break
+    }
+  }
+  let list_has_lead = if any_item_declares_lead {
+    let scan_lim = duv_list_lead_scan_limit(cx.size)
+    let m = signals::broadcast_computed(fn(_was : Option[Bool]) -> Bool {
+      let st = state.get()
+      let mut taken = 0
+      for it in items {
+        if taken >= scan_lim { break }
+        if !duv_eval_when(it.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { continue }
+        taken += 1
+        match it.get_str("lead") {
+          Some(raw) if duv_interpolate(raw, st).trim() != "" => return true
+          _ => ()
+        }
+      }
+      false
+    })
+    Some(m)
+  } else {
+    None
+  }
+  // (one column for what leads the rows, as wide as the widest of them, so every title starts on one line: a face
+  // `size-5`, a glyph `size-4`, a dot with its margins; `LEAD_WIDTH`)
+  let slot = fn() -> Double {
+    let mut wide = 0.0
+    for it in items {
+      if !duv_eval_when(it.get_str("when"), state.get(), size=cx.size, legacy_medium=cx.legacy_medium) { continue }
+      wide = duv_max(wide, match duv_row_marks(it, marker).0 {
+        DuvLead::Face => comma_ui::tw(5.0)
+        DuvLead::Icon | DuvLead::Status => comma_ui::tw(4.0)
+        DuvLead::Dot => comma_ui::tw(1.5) + comma_tokens::space_xxs * 2.0
+        DuvLead::Bare => 0.0
+      })
+    }
+    wide
+  }
+  let row_body = fn(r : view::View, it : json::Json, idx : () -> Int, lead_w : () -> Double) {
     let tone = duv_tone_in(duv_part_tone(it), cx)
     let people = duv_people(it)
     let (leads, numbered, end_status, faces_last) = duv_row_marks(it, marker)
     // (beside a time the square has width for the title alone: the faces wait for a larger size)
-    let square = cx.size is ViewSize::Regular
+    let square = cx.size is ViewSize::Small
     let end_faces = faces_last && !(square && it.get_str("lead") is Some(_))
     if numbered {
       // (`size-5 rounded-full bg-[…_7%] text-micro font-medium text-secondary`)
       r.box(fn(n : view::View) -> Unit {
         let _ = n.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_ui::tw(5.0)))).height(view::Live::Is(Some(comma_ui::tw(5.0)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_ink(0.07) })).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-        let _ = duv_figure_node(n, fn() { (idx + 1).to_string() }, comma_tokens::type_micro, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        let _ = duv_figure_node(n, fn() { (idx() + 1).to_string() }, comma_tokens::type_micro, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
       })
     }
-    match it.get_str("lead") {
-      // (`min-w-10 text-xs text-tertiary tabular-nums`)
-      Some(lead) => {
-        let _ = r.box(fn(l : view::View) -> Unit {
-          let _ = l.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(comma_ui::tw(10.0)))).height(view::Live::Is(Some(line))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = duv_figure_node(l, fn() { let said = duv_interpolate(lead, state.get()); if square { duv_span_start(said) } else { said } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-        })
-      }
-      None => ()
+    if any_item_declares_lead {
+      // (zero-overhead when no visible row carries a lead; when any row does, every row in this list keeps the shared
+      // `lead_w` slot so mixed rows without a lead align their bar and title on the exact same vertical rail)
+      r.box(fn(l : view::View) -> Unit {
+        let _ = l.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(lead_w()) })).height(view::Live::Is(Some(line))).lies_along(view::Live::Is(view::Lies::Middle)).laid_nowhere(view::Live::By(fn() { lead_w() <= 0.0 }))
+        match it.get_str("lead") {
+          Some(lead) => {
+            let _ = l.box(fn(w : view::View) -> Unit {
+              let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true)).words(view::Live::By(fn() { let said = duv_interpolate(lead, state.get()); if square { duv_span_start(said) } else { said } }), look=comma_ui::words_in(comma_tokens::type_mini, tabular=true, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+          }
+          None => ()
+        }
+      })
     }
     if marker == Some("bar") {
       r.box(fn(b : view::View) -> Unit {
@@ -1995,13 +2982,19 @@ fn duv_list_node(parent : view::View, node : json::Json, state : signals::Signal
         let _ = b.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_ui::tw(0.75)))).fills_across(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if tone is Some(_) && tone != Some("neutral") { duv_tone_fill(tone) } else { duv_ink(0.2) } }))
       })
     }
-    if !(leads is DuvLead::Bare) {
+    if leads is DuvLead::Bare {
+      if !numbered {
+        r.box(fn(lead : view::View) -> Unit {
+          let _ = lead.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(slot()) })).laid_nowhere(view::Live::By(fn() { slot() == 0.0 }))
+        })
+      }
+    } else {
       r.box(fn(lead : view::View) -> Unit {
-        let _ = lead.shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(line))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = lead.shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(line))).min_width(view::Live::By(fn() { Some(slot()) })).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle)))
         match leads {
           DuvLead::Icon => duv_mark_node_with_media(lead, it.get_str("icon"), comma_ui::tw(4.0), tone, Some(cx.media), Some(cx.load_media))
           DuvLead::Status => duv_status_node(lead, it.get_str("status").unwrap_or(""))
-          DuvLead::Face => duv_faces_node(lead, people, state)
+          DuvLead::Face => duv_faces_node(lead, people, state, cx)
           // (`mx-xxs size-1.5 rounded-full`)
           _ => { let _ = lead.box(fn(dot : view::View) -> Unit {
             let _ = dot.width(view::Live::Is(Some(comma_ui::tw(1.5)))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).margin(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_glyph_ink(tone) }))
@@ -2020,22 +3013,29 @@ fn duv_list_node(parent : view::View, node : json::Json, state : signals::Signal
     })
     let meta = it.get_str("meta")
     let at = it.get_str("at")
-    let badge = it.get_str("badge")
-    if meta is Some(_) || at is Some(_) || badge is Some(_) || end_status || end_faces {
+    let item_icon = it.get_str("icon")
+    let item_status = it.get_str("status")
+    let show_end_status = end_status && !duv_redundant_status_mark(item_icon, item_status)
+    let raw_badge = it.get_str("badge")
+    let badge = match raw_badge {
+      Some(b) if !duv_redundant_status_badge(b, item_icon, item_status) => Some(b)
+      _ => None
+    }
+    if meta is Some(_) || at is Some(_) || badge is Some(_) || show_end_status || end_faces {
       r.box(fn(end : view::View) -> Unit {
         let _ = end.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(line))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
         if meta is Some(_) || at is Some(_) {
           let _ = duv_figure_node(end, fn() { match meta { Some(mt) => duv_interpolate(mt, state.get()); None => duv_since(at, (cx.now)()) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
         }
-        if end_faces { duv_faces_node(end, people, state) }
+        if end_faces { duv_faces_node(end, people, state, cx) }
         match badge {
-          Some(b) => duv_badge(end, fn() { duv_interpolate(b, state.get()) }, it, marked=end_status)
-          None => if end_status { duv_status_node(end, it.get_str("status").unwrap_or("")) }
+          Some(b) => duv_badge(end, fn() { duv_interpolate(b, state.get()) }, it, marked=show_end_status)
+          None => if show_end_status { duv_status_node(end, item_status.unwrap_or("")) }
         }
       })
     }
   }
-  let rows = fn(v : view::View, shown : Array[json::Json]) {
+  let rows = fn(v : view::View, shown : Array[json::Json], start_offset : () -> Int, lead_w : () -> Double) {
     let _ = v.min_width(view::Live::Is(Some(0.0)))
     for idx, it in shown {
       if idx > 0 {
@@ -2050,12 +3050,12 @@ fn duv_list_node(parent : view::View, node : json::Json, state : signals::Signal
         // (`rounded-sm`, its list `-mx-sm`, `hover:bg-[…_5%]`)
         let _ = comma_ui::plain_button_node(v, fn() { duv_interpolate(title, state.get()) }, fn() { duv_run_action(action, state, cx) }, fn(b : view::View) -> Unit {
           let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, pad_y, comma_tokens::space_sm, pad_y)))
-          row_body(b, it, idx)
+          row_body(b, it, fn() { start_offset() + idx }, lead_w)
         }, radius=fn() { comma_tokens::radius_sm }, hover_fill=fn() { duv_ink(0.05) }, inset_ring=true)
       } else {
         v.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, pad_y, comma_tokens::space_sm, pad_y)))
-          row_body(r, it, idx)
+          row_body(r, it, fn() { start_offset() + idx }, lead_w)
         })
       }
     }
@@ -2064,7 +3064,7 @@ fn duv_list_node(parent : view::View, node : json::Json, state : signals::Signal
     let st = state.get()
     let out : Array[Int] = []
     for i, it in items {
-      if duv_eval_when(it.get_str("when"), st, size=cx.size) { out.push(i) }
+      if duv_eval_when(it.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { out.push(i) }
     }
     out
   }
@@ -2073,45 +3073,200 @@ fn duv_list_node(parent : view::View, node : json::Json, state : signals::Signal
     for i in at { out.push(items[i]) }
     out
   }
+  let has_sub = fn(it : json::Json) -> Bool {
+    match it.get_str("subtitle") {
+      Some(s) => s.trim() != ""
+      None => false
+    }
+  }
+  let has_subs = {
+    let mut found = false
+    for it in items { if has_sub(it) { found = true } }
+    found
+  }
+  let is_large = cx.size is ViewSize::Large
+  let can_paginate = is_large || (cx.size is ViewSize::Chat)
+  let page_size = if can_paginate { duv_list_page_size(cx.size, has_subs) } else { items.length() + 1 }
+  let list_sig = {
+    let first_tag = if items.length() > 0 {
+      items[0].get_str("id").unwrap_or(items[0].get_str("title").unwrap_or(""))
+    } else {
+      ""
+    }
+    "list:" + items.length().to_string() + ":" + first_tag
+  }
+  let (page, page_key) = duv_kept_page(cx, node, disambig=list_sig)
+  let save_page = fn(next : Int) { cx.kept.set_fold(page_key, next.to_string()) }
+  let total_pages = fn() -> Int {
+    let n = shown().length()
+    if !can_paginate || n <= page_size { 1 } else { (n + page_size - 1) / page_size }
+  }
+  let paged_slice = fn() -> (Array[Int], Int) {
+    let all = shown()
+    if !can_paginate || all.length() <= page_size { return (all, 0) }
+    let tot = (all.length() + page_size - 1) / page_size
+    let clamped = duv_clamp_page(page.get(), tot)
+    let start = clamped * page_size
+    let end = if start + page_size < all.length() { start + page_size } else { all.length() }
+    let out : Array[Int] = []
+    for i in start..<end { out.push(all[i]) }
+    (out, start)
+  }
+  let may_paginate_chat = (cx.size is ViewSize::Chat) && items.length() > page_size
   parent.box(fn(v : view::View) -> Unit {
     let _ = v.min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((-comma_tokens::space_sm, 0.0, -comma_tokens::space_sm, 0.0)))
+    let lead_w : () -> Double = match list_has_lead {
+      Some(has_m) => {
+        let rail = match cx.lead_rail {
+          Some(r) => r
+          None => duv_make_lead_rail(v, [node], state, cx, cx.room)
+        }
+        fn() { if has_m.get() { rail() } else { 0.0 } }
+      }
+      None => fn() { 0.0 }
+    }
     if !cx.size.is_tile() || !duv_may_hold_list(node, cx) {
-      duv_remade(v, shown, fn(slot : view::View, at : Array[Int]) -> Unit { rows(slot, pick(at)) })
+      if may_paginate_chat {
+        v.box(fn(list_slot : view::View) -> Unit {
+          duv_remade(list_slot, fn() { paged_slice().0 }, fn(slot : view::View, at : Array[Int]) -> Unit {
+            rows(slot, pick(at), fn() { paged_slice().1 }, lead_w)
+          })
+        })
+        duv_paginator_node(v, page, total_pages, on_change=save_page)
+      } else {
+        duv_remade(v, shown, fn(slot : view::View, at : Array[Int]) -> Unit { rows(slot, pick(at), fn() { 0 }, lead_w) })
+      }
       return
     }
     // (in a tile each row's height is its lines': the list asks for all of them, gives way to what the tile has, and
-    // makes the rows that room holds whole; one row alone stands whole)
+    // makes the rows that room holds whole; when a Large tile overflows, dynamically partition by cumulative row height
+    // with paginator height reserved so no row is lost and the paginator stays inside the tile)
     let holds = fn() -> Bool { shown().length() > 1 }
-    let tall = fn(at : Int, first : Bool) -> Double {
-      line + pad_y * 2.0 + (if items[at].get_str("subtitle") is Some(_) { comma_tokens::type_mini.line } else { 0.0 }) + (if first { 0.0 } else { comma_tokens::border_width_0_5 })
-    }
+    let tall = fn(at : Int, first : Bool) -> Double { duv_row_tall(cx, has_sub(items[at]), first) }
     let asks = fn() -> Double {
       let mut h = 0.0
       for k, at in shown() { h += tall(at, k == 0) }
       h
     }
-    let _ = v.basis(view::Live::By(fn() { Some(asks()) })).clips(view::Live::Is(true))
+    let pag_h = duv_paginator_tall()
+    let _ = if is_large {
+      v.height(view::Live::By(fn() { Some(asks()) })).clips(view::Live::Is(true))
+    } else {
+      v.basis(view::Live::By(fn() { Some(asks()) })).clips(view::Live::Is(true))
+    }
     duv_gives_way(v, holds)
     let _ = v.by_room(fn(r : view::View, room : view::Room) {
-      let fits = fn() -> Array[Int] {
-        if !holds() { return shown() }
-        let has = room.height().unwrap_or(asks())
-        let out : Array[Int] = []
-        let mut h = 0.0
-        for k, at in shown() {
-          h += tall(at, k == 0)
-          if h > has + comma_tokens::border_width_0_5 { break }
-          out.push(at)
+      if !is_large {
+        let fits = fn() -> Array[Int] {
+          if !holds() { return shown() }
+          let has = room.height().unwrap_or(asks())
+          let out : Array[Int] = []
+          let mut h = 0.0
+          for k, at in shown() {
+            h += tall(at, k == 0)
+            if h > has + comma_tokens::border_width_0_5 { break }
+            out.push(at)
+          }
+          out
         }
-        out
+        r.box(fn(held : view::View) -> Unit {
+          let _ = held.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+          duv_remade(held, fits, fn(slot : view::View, at : Array[Int]) -> Unit { rows(slot, pick(at), fn() { 0 }, lead_w) })
+        })
+        return
       }
-      // (its rows stand over the room, so they never set it)
+      let tile_slice = fn() -> (Array[Int], Int, Int) {
+        let all = shown()
+        if all.length() <= 1 {
+          return (all, 1, 0)
+        }
+        let has = room.height().unwrap_or(asks())
+        let heights : Array[Double] = []
+        let mut total_h = 0.0
+        for k, at in all {
+          let h = tall(at, k == 0)
+          heights.push(h)
+          total_h += h
+        }
+        if total_h <= has + comma_tokens::border_width_0_5 {
+          return (all, 1, 0)
+        }
+        if has + comma_tokens::border_width_0_5 < heights[0] + pag_h {
+          let out : Array[Int] = []
+          let mut h = 0.0
+          for k, at in all {
+            h += heights[k]
+            if h > has + comma_tokens::border_width_0_5 { break }
+            out.push(at)
+          }
+          return (out, 1, 0)
+        }
+        let pages = duv_height_pages(heights, has, pag_h)
+        let tot = pages.length()
+        let clamped = duv_clamp_page(page.get(), tot)
+        let (start, end) = pages[clamped]
+        let out : Array[Int] = []
+        for i in start..<end { out.push(all[i]) }
+        (out, tot, start)
+      }
+      // Responsive Large tile: lay out rows in normal flow so natural content height propagates up to `face`
+      // when content fits within `max_height`, while `v`'s `shrink(1.0)` + `min_height(0.0)` still lets `face`'s
+      // `max_height` constrain `v` and trigger pagination when content overflows.
       r.box(fn(held : view::View) -> Unit {
-        let _ = held.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
-        duv_remade(held, fits, fn(slot : view::View, at : Array[Int]) -> Unit { rows(slot, pick(at)) })
+        let _ = held.fill().min_width(view::Live::Is(Some(0.0)))
+        held.box(fn(list_slot : view::View) -> Unit {
+          duv_remade(list_slot, fn() { tile_slice().0 }, fn(slot : view::View, at : Array[Int]) -> Unit {
+            rows(slot, pick(at), fn() { tile_slice().2 }, lead_w)
+          })
+        })
+        duv_paginator_node(held, foot=true, page, fn() { tile_slice().1 }, on_change=save_page)
       })
     }).grow(view::Live::Is(1.0))
   })
+}
+
+// (minimum height floor and natural-height proportional shrink for a Large tile List/Table sibling so short blocks
+// stay visible/paginatable while long blocks yield space without overflowing the part wrapper)
+fn duv_part_flex(node : json::Json, st : Array[(String, DuvVal)], cx : DuvCx) -> Option[(Double, Double)] {
+  if !(cx.size is ViewSize::Large) { return None }
+  let pag_h = duv_paginator_tall()
+  match node.get_str("type") {
+    Some("list") => {
+      let items = match node.get("items") { Some(json::Json::Array(xs)) => xs; _ => [] }
+      let shown : Array[json::Json] = []
+      for it in items {
+        if duv_eval_when(it.get_str("when"), st, size=cx.size, legacy_medium=cx.legacy_medium) { shown.push(it) }
+      }
+      if shown.length() <= 1 { return None }
+      let tall = fn(it : json::Json, first : Bool) -> Double {
+        duv_row_tall(cx, match it.get_str("subtitle") { Some(s) => s.trim() != ""; None => false }, first)
+      }
+      let mut full = 0.0
+      for k, it in shown { full += tall(it, k == 0) }
+      let floor_h = tall(shown[0], true) + pag_h
+      let min_h = if full < floor_h { full } else { floor_h }
+      let shrink = {
+        let s = full / 100.0
+        if s > 1.0 { s } else { 1.0 }
+      }
+      Some((min_h, shrink))
+    }
+    Some("table") => {
+      let rows = match node.get("rows") { Some(json::Json::Array(xs)) => xs; _ => [] }
+      if rows.length() <= 1 { return None }
+      let t_head_h = duv_table_head_tall()
+      let t_row_h = duv_table_row_tall()
+      let full = t_head_h + t_row_h * rows.length().to_double()
+      let floor_h = t_row_h + pag_h
+      let min_h = if full < floor_h { full } else { floor_h }
+      let shrink = {
+        let s = full / 100.0
+        if s > 1.0 { s } else { 1.0 }
+      }
+      Some((min_h, shrink))
+    }
+    _ => None
+  }
 }
 
 // (whether a grid is one of insets, which stand close and share the spare height of a tile)
@@ -2120,6 +3275,53 @@ fn duv_holds_inset(node : json::Json, st : Array[(String, DuvVal)], cx : DuvCx) 
     if c.get_str("type") == Some("inset") { return true }
   }
   false
+}
+
+// (the tallest a grid of wells grows where they hold figures alone, `WELL_MOST` a line, `tw(28)`: what one cell has under
+// its head, and the well's reach to its foot; None where they hold anything else)
+fn duv_wells_most(node : json::Json, st : Array[(String, DuvVal)], cx : DuvCx) -> Option[Double] {
+  let wells = duv_seen_children(node, st, cx)
+  for w in wells {
+    if w.get_str("type") != Some("inset") { return None }
+    for c in duv_children(w, cx) { if c.get_str("type") != Some("metric") { return None } }
+  }
+  if wells.length() == 0 { return None }
+  let cols = duv_num_field(node, "cols", 2.0)
+  let lines = (wells.length().to_double() / cols).ceil()
+  let gap = match node.get_str("gap") { Some(g) => duv_gap(Some(g)); None => comma_tokens::space_sm }
+  Some(lines * comma_ui::tw(28.0) + (lines - 1.0) * gap)
+}
+
+fn duv_redundant_brand_source(icon : Option[String], source : Option[String]) -> Bool {
+  match (duv_norm_key(icon), source) {
+    (Some(ic), Some(src)) => {
+      let norm = cir_ascii_lower(src.trim()).replace(" ", "").replace("-", "").replace("_", "")
+      match ic {
+        "github" => norm == "github"
+        "jira" => norm == "jira"
+        "linear" => norm == "linear"
+        "slack" => norm == "slack"
+        "notion" => norm == "notion"
+        "figma" => norm == "figma"
+        "stripe" => norm == "stripe"
+        "google" => norm == "google"
+        "gmail" => norm == "gmail"
+        "google-calendar" | "gcal" | "calendar-google" => norm == "googlecalendar" || norm == "gcal"
+        "google-drive" => norm == "googledrive" || norm == "drive"
+        "google-meet" => norm == "googlemeet" || norm == "meet"
+        "zoom" => norm == "zoom"
+        "microsoft-teams" => norm == "microsoftteams" || norm == "teams"
+        "outlook" => norm == "outlook"
+        "telegram" => norm == "telegram"
+        "wechat" => norm == "wechat" || norm == "微信"
+        "feishu" => norm == "feishu" || norm == "lark" || norm == "飞书"
+        "dropbox" => norm == "dropbox"
+        "hubspot" => norm == "hubspot"
+        _ => false
+      }
+    }
+    _ => false
+  }
 }
 
 fn duv_render_node(
@@ -2133,7 +3335,7 @@ fn duv_render_node(
     return
   }
   let when_opt = node.get_str("when")
-  match duv_size_when(when_opt, cx.size) {
+  match duv_size_when(when_opt, cx.size, legacy_medium=cx.legacy_medium) {
     Some(holds) => {
       if holds { duv_render_typed(parent, node, state, cx, depth) }
       return
@@ -2186,6 +3388,9 @@ fn duv_render_typed(
       if tile && duv_may_hold_list(node, cx) {
         duv_gives_way(v, fn() { duv_holds_list(node, state.get(), cx) })
       }
+      if cx.size is ViewSize::Large {
+        let _ = v.grow(view::Live::By(fn() { if duv_fills_now(node, state.get(), cx) { 1.0 } else { 0.0 } }))
+      }
       match node.get_str("align") {
         Some("start") => { let _ = v.lines_up(view::Live::Is(Some(view::Along::Start))) }
         Some("center") => { let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))) }
@@ -2196,7 +3401,19 @@ fn duv_render_typed(
         None | Some("stretch") => out_side
         _ => 0.0
       }
-      for c in duv_children(node, cx) { duv_render_node(v, c, state, DuvCx::{ ..cx, fills: false, out: (out, 0.0) }, depth + 1) }
+      let kids = duv_children(node, cx)
+      let child_cx = DuvCx::{ ..cx, fills: false, out: (out, 0.0) }
+      match cx.clip_body {
+        Some((cb, cs)) if tile => {
+          let groups = duv_group_small_parts(kids, cx.size is ViewSize::Small)
+          for g in groups {
+            duv_render_clipped_group(v, g, state, child_cx, cb, cs, 0, depth)
+          }
+        }
+        _ => {
+          for c in kids { duv_render_node(v, c, state, child_cx, depth + 1) }
+        }
+      }
     })
     return
   }
@@ -2218,7 +3435,26 @@ fn duv_render_typed(
         Some("end") => { let _ = v.lies_along(view::Live::Is(view::Lies::End)) }
         _ => ()
       }
-      for c in duv_children(node, cx) { duv_render_node(v, c, state, cx, depth + 1) }
+      let children = duv_children(node, cx)
+      let row_gap = duv_gap(node.get_str("gap"))
+      let st_now = signals::untracked(fn() { state.get() })
+      let mut visible_cols = 0
+      for c in children {
+        if duv_eval_when(c.get_str("when"), st_now, size=cx.size, legacy_medium=cx.legacy_medium) {
+          visible_cols += 1
+        }
+      }
+      let col_room = if visible_cols > 1 {
+        let raw = ((cx.room - row_gap * (visible_cols - 1).to_double()) / visible_cols.to_double()).floor()
+        if raw > 80.0 { raw } else { 80.0 }
+      } else {
+        cx.room
+      }
+      let row_base_cx = DuvCx::{ ..cx, room: col_room, lead_rail: None, medium_side: false, clip_body: None }
+      for c in children {
+        let col_rail = duv_make_lead_rail(v, [c], state, row_base_cx, col_room)
+        duv_render_node(v, c, state, DuvCx::{ ..row_base_cx, lead_rail: Some(col_rail) }, depth + 1)
+      }
     })
     return
   }
@@ -2254,14 +3490,20 @@ fn duv_render_typed(
     let same = fn() -> Double {
       let mut size = most()
       for x in figures {
-        if !duv_eval_when(x.get_str("when"), state.get(), size=cx.size) { continue }
+        if !duv_eval_when(x.get_str("when"), state.get(), size=cx.size, legacy_medium=cx.legacy_medium) { continue }
         let (value, unit) = duv_figure_words(x, state.get())
         size = duv_figure_size(value, unit, if insets { room - comma_tokens::space_md * 2.0 } else { room }, size)
       }
       size
     }
-    let inner = DuvCx::{ ..cx, fills: true, level: duv_level_figures(children, cx), room, cap: Some(same) }
+    // (what stands beside a gauge is centred on it: a ring has no first line to share)
+    let mut round = false
+    if !insets { for c in children { if c.get_str("type") == Some("gauge") { round = true } } }
+    let inner = DuvCx::{ ..cx, fills: !round, level: duv_level_figures(children, cx), room, cap: Some(same), medium_side: false, clip_body: None }
       let _ = v.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(gap))
+      if tile {
+        let _ = v.shrink(view::Live::Is(0.0))
+      }
       if insets {
         let _ = v.margin(view::Live::Is((-out_side, 0.0, -out_side, -out_foot)))
       }
@@ -2274,13 +3516,21 @@ fn duv_render_typed(
         let end = if start + cols < children.length() { start + cols } else { children.length() }
         v.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(col_gap))
+          if round {
+            let _ = r.lines_up(view::Live::Is(Some(view::Along::Middle)))
+          }
+          if tile {
+            let _ = r.shrink(view::Live::Is(0.0))
+          }
           if fills {
             let _ = r.grow(view::Live::Is(1.0))
           }
           for j in start..<end {
             r.box(fn(cell : view::View) -> Unit {
               let _ = cell.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              duv_render_node(cell, children[j], state, inner, depth + 1)
+              let cell_rail = duv_make_lead_rail(cell, [children[j]], state, inner, room)
+              let cell_cx = DuvCx::{ ..inner, lead_rail: Some(cell_rail) }
+              duv_render_node(cell, children[j], state, cell_cx, depth + 1)
             })
           }
           // (the last row's empty columns keep their room, as the grid's tracks do)
@@ -2303,7 +3553,7 @@ fn duv_render_typed(
       }
       let seen = fn() -> Array[Int] {
         let out : Array[Int] = []
-        for i, c in duv_children(node, cx) { if duv_eval_when(c.get_str("when"), state.get(), size=cx.size) { out.push(i) } }
+        for i, c in duv_children(node, cx) { if duv_eval_when(c.get_str("when"), state.get(), size=cx.size, legacy_medium=cx.legacy_medium) { out.push(i) } }
         out
       }
       let _ = v.min_width(view::Live::Is(Some(0.0))).laid_nowhere(view::Live::By(fn() { seen().length() == 0 }))
@@ -2332,10 +3582,15 @@ fn duv_render_typed(
       }
       let pad = if compact || tile { comma_tokens::space_xl } else { comma_tokens::space_2xl }
       let part_gap = if tile { comma_tokens::space_sm } else if compact { comma_tokens::space_lg } else { comma_tokens::space_xl }
-      let regular = cx.size is ViewSize::Regular
-      let body_gap = if tile && !regular { comma_tokens::space_lg } else { part_gap }
+      let regular = cx.size is ViewSize::Small
+      let short_tile = (cx.size is ViewSize::Small) || (cx.size is ViewSize::Medium)
+      let body_gap = if tile && !short_tile { comma_tokens::space_lg } else { part_gap }
       let tone = duv_tone_in(duv_part_tone(node), cx)
-      let foots = (node.get_str("source") is Some(_) || duv_observed_at(node.get_str("observedAt")) != "") && !regular
+      let raw_source = node.get_str("source")
+      let source = if duv_redundant_brand_source(node.get_str("icon"), raw_source) { None } else { raw_source }
+      let seen = duv_observed_at(node.get_str("observedAt"))
+      let tile_source_in_header = tile && !regular && source is Some(_)
+      let foots = if tile { seen != "" && cx.size is ViewSize::Large } else { (source is Some(_) || seen != "") && !regular }
       let _ = s.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(part_gap)).padding(view::Live::Is((pad, pad, pad, pad)))
       if tile {
         let _ = duv_tile_part(s, cx.size).clips(view::Live::Is(true))
@@ -2348,6 +3603,14 @@ fn duv_render_typed(
         shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
         insets=fn() { if comma_ui::is_dark() { [paint::inset_shadow(color=duv_ink(0.06), dy=comma_tokens::border_width_0_5)] } else { [] } },
       )
+      let surface_room = if depth > 0 {
+        let raw = (cx.room - pad * 2.0).floor()
+        if raw > 80.0 { raw } else { 80.0 }
+      } else {
+        cx.room
+      }
+      let inner = DuvCx::{ ..cx, compact, fills: false, room: surface_room, ground: duv_card_ground }
+      let children = duv_tile_parts(node, inner)
       let title = node.get_str("title")
       let subtitle = if tile { None } else { node.get_str("subtitle") }
       let meta = if regular { None } else { node.get_str("meta") }
@@ -2365,25 +3628,47 @@ fn duv_render_typed(
           Some(b) => duv_badge(right, fn() { duv_interpolate(b, state.get()) }, node)
           None => if status { duv_status_node(right, node.get_str("status").unwrap_or("")) }
         }
-        duv_faces_node(right, people, state)
+        duv_faces_node(right, people, state, cx)
       }
-      if tile && (marked || title is Some(_) || sided) {
-        // (its icon, its name in the author's own case and what stands by it, from the left: the host's menu has the
-        // corner)
-        s.box(fn(head : view::View) -> Unit {
-          let _ = head.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(4.0))))
-          if marked {
-            duv_mark_node_with_media(head, node.get_str("icon"), comma_ui::tw(4.0), tone, Some(cx.media), Some(cx.load_media))
-          }
-          match title {
-            Some(t) => { let _ = words_node(head, fn() { duv_interpolate(t, state.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_semibold, wrap=true, max_lines=1) }
-            None => ()
-          }
-          if sided {
-            head.box(fn(right : view::View) -> Unit {
-              let _ = right.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-              side(right)
-            })
+      if tile && (marked || title is Some(_) || tile_source_in_header || sided) {
+        // (its icon, its name in the author's own case, quiet source directly beneath on Large tiles, and what stands by
+        // it, from the left: the host's menu has the corner)
+        s.box(fn(head_wrap : view::View) -> Unit {
+          // (`mb-xs`, `mb-xxs` in the square, but over rows, which bring their own room)
+          let under = if regular { comma_tokens::space_xxs } else { comma_tokens::space_xs }
+          let _ = head_wrap.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs)).margin(view::Live::By(fn() { (0.0, 0.0, 0.0, if duv_rows_first(children, state.get(), inner) { 0.0 } else { under }) }))
+          head_wrap.box(fn(head : view::View) -> Unit {
+            let _ = head.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+              // (`h-4.5`, `h-4` in the square: one line high whatever stands in it, a badge or a face reaches 1 past it)
+              .height(view::Live::Is(Some(comma_ui::tw(if regular { 4.0 } else { 4.5 }))))
+            if marked {
+              duv_mark_node_with_media(head, node.get_str("icon"), comma_ui::tw(4.0), tone, Some(cx.media), Some(cx.load_media))
+            }
+            match title {
+              Some(t) => {
+                let role = if regular { comma_tokens::type_mini } else { comma_tokens::TypeRole::{ ..comma_tokens::type_small, line: comma_ui::tw(4.5) } }
+                let ink = fn() { if regular { comma_ui::colors().text_secondary } else { comma_ui::colors().text_primary } }
+                let _ = words_node(head, fn() { duv_interpolate(t, state.get()) }, role, ink, weight=comma_tokens::weight_semibold, wrap=true, max_lines=1)
+              }
+              None => ()
+            }
+            if sided {
+              head.box(fn(right : view::View) -> Unit {
+                let _ = right.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+                side(right)
+              })
+            }
+          })
+          if tile_source_in_header {
+            match source {
+              Some(src) => {
+                let _ = head_wrap.box(fn(sub : view::View) -> Unit {
+                  let _ = sub.min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((if marked { comma_ui::tw(6.0) } else { 0.0 }, 0.0, 0.0, 0.0)))
+                  let _ = words_node(sub, fn() { duv_interpolate(src, state.get()) }, comma_tokens::TypeRole::{ ..comma_tokens::type_micro, line: comma_ui::tw(3.5) }, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=1)
+                })
+              }
+              None => ()
+            }
           }
         })
       }
@@ -2418,10 +3703,8 @@ fn duv_render_typed(
           }
         })
       }
-      let inner = DuvCx::{ ..cx, compact, fills: false }
-      let children = duv_tile_parts(node, inner)
       // (a figure under a label of its own leaves the square's other part its room)
-      let cap = if regular && duv_labels_figure(children, signals::untracked(fn() { state.get() }), inner) { Some(fn() -> Double { comma_tokens::type_scale_display_sm.size }) } else { None }
+      let cap = if regular { duv_small_metric_cap(children, signals::untracked(fn() { state.get() }), inner) } else { None }
       // (sub-cards straight in the body stand out toward the edge, their words under the head's; the last of a tile with
       // no foot reaches down as far)
       let sunk = if tile && !foots { comma_tokens::space_md } else { 0.0 }
@@ -2431,66 +3714,84 @@ fn duv_render_typed(
           // (`-mx-md px-md`, `-mb-md pb-md`: a sub-card and a pressable row's ground reach past the words)
           let past = comma_tokens::space_md
           let _ = body.margin(view::Live::Is((-past, 0.0, -past, -sunk))).padding(view::Live::Is((past, 0.0, past, sunk)))
-          let _ = duv_tile_part(body, cx.size).clips(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between))
+          let _ = duv_tile_part(body, cx.size).clips(view::Live::Is(true))
+          // (the square sets its last part at its foot; a wider tile stacks its parts from the head, and what room is left
+          // goes to a drawing or stays under them)
+          if regular {
+            let _ = body.lies_along(view::Live::Is(view::Lies::Between))
+          }
         }
         if regular {
           // (`justify-end-safe` for one part alone: what is left of the room stands over it, and what has none is cut
           // at its foot)
           let parts = fn() -> Int {
             let mut k = 0
-            for c in children { if duv_eval_when(c.get_str("when"), state.get(), size=cx.size) { k += 1 } }
+            for c in children { if duv_eval_when(c.get_str("when"), state.get(), size=cx.size, legacy_medium=cx.legacy_medium) { k += 1 } }
             k
           }
           body.box(fn(rest : view::View) -> Unit {
             let _ = rest.grow(view::Live::Is(1.0)).margin(view::Live::Is((0.0, 0.0, 0.0, -body_gap))).laid_nowhere(view::Live::By(fn() { parts() > 1 }))
           })
         }
-        for i, c in children {
-          let last = i == children.length() - 1
-          let held = DuvCx::{ ..inner, cap, out: (comma_tokens::space_md, if last { sunk } else { 0.0 }) }
-          if !tile {
-            duv_render_node(body, c, state, held, depth + 1)
-            continue
-          }
-          // (what the tile has no room for goes whole, never cut across, and nothing in it is pressed, focused or read out;
-          // a list in it drops rows instead)
-          body.box(fn(part : view::View) -> Unit {
-            let _ = part.min_width(view::Live::Is(Some(0.0)))
-            if duv_waits_on_state(c, inner) {
-              let _ = part.laid_nowhere(view::Live::By(fn() { !duv_eval_when(c.get_str("when"), state.get(), size=cx.size) }))
-            }
-            let holds = if duv_may_hold_list(c, inner) { fn() -> Bool { duv_holds_list(c, state.get(), inner) } } else { fn() -> Bool { false } }
-            duv_gives_way(part, holds)
-            if !regular && c.get_str("type") == Some("grid") {
-              let _ = part.grow(view::Live::By(fn() { if duv_holds_inset(c, state.get(), inner) { 1.0 } else { 0.0 } }))
-            }
-            if regular && c.get_str("type") == Some("chart") && c.get_str("chart") != Some("dots") {
-              // (a chart takes the room left in the square, `min-h-9 flex-1`)
-              let _ = part.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(comma_ui::tw(9.0))))
-            }
-            let whole = signals::signal(true)
-            let _ = part.on_layout(fn(_x : Double, y : Double, _w : Double, h : Double) {
-              let (_, by, _, bh) = body.rect()
-              let (_, lh) = body.laid_size()
-              let scale = if lh > 0.0 { bh / lh } else { 1.0 }
-              whole.set(y + h <= by + bh - sunk * scale + comma_tokens::border_width_0_5)
+        let medium_split = duv_medium_metric_visual(children, inner)
+        match medium_split {
+          Some((left_node, right_nodes)) if tile => {
+            let split_gap = comma_tokens::space_xl
+            let left_room = ((cx.room - split_gap) * 0.46).floor()
+            let right_room = ((cx.room - split_gap) * 0.54).floor()
+            let right_is_gauge = right_nodes.length() == 1 && right_nodes[0].get_str("type") == Some("gauge")
+            body.box(fn(split : view::View) -> Unit {
+              let split_min_h = comma_ui::tw(22.0) // 88px intrinsic floor so right-side sparkline/gauge never collapses under natural-height Medium flow
+              let _ = split.row(view::Live::Is(true)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(split_min_h))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(split_gap))
+              split.box(fn(lhs : view::View) -> Unit {
+                let _ = lhs.shrink(view::Live::Is(0.0)).max_width(view::Live::Is(Some(cx.room * 0.48))).min_width(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+                let lrail = duv_make_lead_rail(lhs, [left_node], state, inner, left_room)
+                duv_render_node(lhs, left_node, state, DuvCx::{ ..inner, cap, room: left_room, lead_rail: Some(lrail), out: (0.0, 0.0), medium_side: false, clip_body: None }, depth + 1)
+              })
+              split.box(fn(rhs : view::View) -> Unit {
+                let _ = rhs.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(split_min_h))).gap(view::Live::Is(comma_tokens::space_xs))
+                if right_is_gauge {
+                  let _ = rhs.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                }
+                let rrail = duv_make_lead_rail(rhs, right_nodes, state, inner, right_room)
+                let rcx = DuvCx::{ ..inner, cap, room: right_room, lead_rail: Some(rrail), out: (0.0, 0.0), medium_side: true, clip_body: None }
+                for rn in right_nodes {
+                  duv_render_node(rhs, rn, state, rcx, depth + 1)
+                }
+              })
             })
-            let stands = fn() -> Bool { holds() || whole.get() }
-            let _ = part.alpha(view::Live::By(fn() { if stands() { 1.0 } else { 0.0 } })).presses(view::Live::By(stands)).hides(view::Live::By(fn() { !stands() }))
-            duv_render_node(part, c, state, held, depth + 1)
-          })
+          }
+          _ => {
+            let scope_rail = duv_make_lead_rail(body, children, state, inner, surface_room)
+            let mut holds_siblings = 0
+            if !regular {
+              for c in children {
+                if duv_may_hold_list(c, inner) { holds_siblings += 1 }
+              }
+            }
+            let groups = duv_group_small_parts(children, tile && regular)
+            for gi, group in groups {
+              let last = gi == groups.length() - 1
+              let held = DuvCx::{ ..inner, cap, lead_rail: Some(scope_rail), out: (comma_tokens::space_md, if last { sunk } else { 0.0 }), clip_body: if tile { Some((body, sunk)) } else { None } }
+              if !tile {
+                for c in group { duv_render_node(body, c, state, held, depth + 1) }
+                continue
+              }
+              // Responsive Medium/Large tiles stack naturally from the top so action buttons (e.g. "Update now")
+              // sit directly beneath body copy by `body_gap` with zero dead whitespace.
+              duv_render_clipped_group(body, group, state, held, body, sunk, holds_siblings, depth, keep_first=(gi == 0))
+            }
+          }
         }
       })
-      // (the foot: its source, and when it was seen in the viewer's time, `formatObservedAt`)
-      let source = node.get_str("source")
-      let seen = duv_observed_at(node.get_str("observedAt"))
+      // (the foot: its source on non-tiles, and when it was seen in the viewer's time, `formatObservedAt`)
       if foots {
         s.box(fn(foot : view::View) -> Unit {
           let _ = foot.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
           let quiet = fn() { comma_ui::colors().text_quaternary }
           match source {
-            Some(src) => { let _ = words_node(foot, fn() { duv_interpolate(src, state.get()) }, comma_tokens::type_mini, quiet, wrap=true) }
-            None => { let _ = foot.box(fn(_g : view::View) -> Unit { () }) }
+            Some(src) if !tile => { let _ = words_node(foot, fn() { duv_interpolate(src, state.get()) }, comma_tokens::type_mini, quiet, wrap=true) }
+            _ => { let _ = foot.box(fn(_g : view::View) -> Unit { () }) }
           }
           if seen != "" {
             let _ = duv_figure_node(foot, fn() { seen }, comma_tokens::type_mini, quiet)
@@ -2521,7 +3822,8 @@ fn duv_render_typed(
       Some(_) => cx.cap
       None => if tile { Some(fn() -> Double { comma_tokens::type_title2.size }) } else { None }
     }
-    let inner = DuvCx::{ ..cx, fills: children.length() == 1 && children[0].get_str("type") == Some("metric"), room: cx.room - pad_x * 2.0, cap }
+    let g0 = cx.ground
+    let inner = DuvCx::{ ..cx, fills: children.length() == 1 && children[0].get_str("type") == Some("metric"), room: cx.room - pad_x * 2.0, cap, medium_side: false, clip_body: None, ground: fn() { comma_ui::mix(comma_ui::colors().text_primary, 0.05, g0()) } }
     parent.box(fn(v : view::View) -> Unit {
       let _ = v.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(gap)).padding(view::Live::Is((pad_x, pad_y, pad_x, pad_y))).margin(view::Live::Is((-out_side, 0.0, -out_side, -out_foot)))
         .radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { duv_ink(0.05) }))
@@ -2608,26 +3910,70 @@ fn duv_render_typed(
         let _ = m.grow(view::Live::Is(1.0))
       }
       match label {
-        Some(l) => { let _ = words_node(m, fn() { duv_interpolate(l, state.get()) }, if tile { comma_tokens::type_mini } else { comma_tokens::type_small }, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=if tile { 1 } else { 2 }) }
+        Some(l) => {
+          let label_role = if cx.size is ViewSize::Small { comma_tokens::TypeRole::{ ..comma_tokens::type_mini, line: 14.0 } } else if tile { comma_tokens::type_mini } else { comma_tokens::type_small }
+          let _ = words_node(m, fn() { duv_interpolate(l, state.get()) }, label_role, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=if tile { 1 } else { 2 }).shrink(view::Live::Is(0.0))
+        }
         None => ()
       }
-      let words = fn() -> (String, String) { duv_figure_words(node, state.get()) }
-      let size = fn() -> Double {
-        let (value, unit) = words()
+      // (where not even the least type has room for both, the figure stays whole and its unit goes)
+      let words = fn() -> (String, String) {
+        let (value, unit) = duv_figure_words(node, state.get())
+        let both = comma_tokens::type_regular.size * duv_text_ems(value) + comma_tokens::space_xs + comma_tokens::type_small.size * duv_text_ems(unit)
+        (value, if tile && both > cx.room { "" } else { unit })
+      }
+      let figure_px_for = fn(v : String, u : String) -> Double {
         let most = match cx.cap {
           Some(c) => c()
           None => if tile { comma_tokens::type_title1.size } else { comma_tokens::type_scale_display_sm.size }
         }
-        duv_figure_size(value, unit, cx.room, most)
+        duv_figure_size(v, u, cx.room, most)
       }
-      m.switch_by(size, fn(val_row : view::View, px : Double) -> Unit {
-        let _ = val_row.row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-        let _ = duv_figure_node(val_row, fn() { words().0 }, duv_figure_role(px), fn() { comma_ui::colors().text_primary }, weight=if tile { comma_tokens::weight_medium } else { comma_tokens::weight_semibold }, max_lines=if tile { 1 } else { 0 }, wrap=!tile)
+      let slot_base = (cx.place)(node)
+      let val_slot = if slot_base != "" { slot_base + ":v" } else { "" }
+      let delta_slot = if slot_base != "" { slot_base + ":d" } else { "" }
+      let delta_ink_slot = if slot_base != "" { slot_base + ":i" } else { "" }
+      if val_slot != "" { cx.roll_slots.v.push(val_slot) }
+      if delta_slot != "" { cx.roll_slots.v.push(delta_slot) }
+      if delta_ink_slot != "" { cx.roll_slots.v.push(delta_ink_slot) }
+      let val_from = if cx.roll_refresh.v && val_slot != "" { cx.kept.metric_get(val_slot) } else { None }
+      let init_words = signals::untracked(words)
+      let val_display = signals::signal(init_words.0)
+      let val_look_for = fn(shown_v : String) -> view::WordsLook {
+        let px = figure_px_for(shown_v, signals::untracked(words).1)
+        view::WordsLook::{ ..comma_ui::words_in(duv_figure_role(px), weight=if tile { comma_tokens::weight_medium } else { comma_tokens::weight_semibold }, wrap=!tile, max_lines=if tile { 1 } else { 0 }), tabular: Some(true) }
+      }
+      let val_trail = comma_ui::RollingTrail::new()
+      m.box(fn(val_row : view::View) -> Unit {
+        // (a tile with less room than its lines cuts them at its foot, and never presses one into another)
+        let _ = val_row.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = comma_ui::rolling_number_node(
+          val_row,
+          fn() { words().0 },
+          signals::untracked(fn() { val_look_for(init_words.0) }),
+          fn() { comma_ui::colors().text_primary },
+          initial_from=val_from,
+          animate_live=false,
+          look_for=Some(val_look_for),
+          trail=Some(val_trail),
+          on_display=fn(shown_v : String, _pend : Bool) { val_display.set(shown_v) },
+          on_commit=fn(v : String) { if val_slot != "" { cx.kept.metric_set(val_slot, v) } },
+        )
         if node.get_str("unit") is Some(_) {
-          val_row.box(fn(u : view::View) -> Unit {
-            let _ = u.shrink(view::Live::Is(0.0)).laid_nowhere(view::Live::By(fn() { words().1 == "" }))
-            let _ = words_node(u, fn() { words().1 }, if px > comma_tokens::type_title2.size { comma_tokens::type_regular } else { comma_tokens::type_small }, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
-          })
+          val_row.switch_by(
+            fn() -> Bool {
+              figure_px_for(val_display.get(), words().1) > comma_tokens::type_title2.size
+            },
+            fn(u_slot : view::View, large : Bool) -> Unit {
+              u_slot.box(fn(u : view::View) -> Unit {
+                let _ = u
+                  .shrink(view::Live::Is(0.0))
+                  .laid_nowhere(view::Live::By(fn() { words().1 == "" }))
+                  .drawn_off(view::Live::By(fn() { (val_trail.shift_x(u), 0.0) }), exact=true)
+                let _ = words_node(u, fn() { words().1 }, if large { comma_tokens::type_regular } else { comma_tokens::type_small }, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+              })
+            },
+          )
         }
       })
       let delta_words = match delta {
@@ -2637,7 +3983,8 @@ fn duv_render_typed(
       if delta_words is Some(_) || caption is Some(_) {
         m.box(fn(foot : view::View) -> Unit {
           // (`flex-wrap gap-x-sm gap-y-xxs`: the caption goes under the pill where both do not fit a line)
-          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+          let foot_pt = if cx.size is ViewSize::Small { 0.0 } else { comma_tokens::space_xxs }
+          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, foot_pt, 0.0, 0.0)))
           if !tile {
             let _ = foot.wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
           }
@@ -2646,14 +3993,41 @@ fn duv_render_typed(
               let dir = dj.get_str("direction").unwrap_or("up")
               let good = dj.get_bool("good").unwrap_or(dir != "down")
               let prefix = if dir == "down" { "↓ " } else if dir == "up" { "↑ " } else { "" }
+              let ink_tag = if dir == "flat" { "flat" } else if good { "good" } else { "bad" }
+              let delta_from = if cx.roll_refresh.v && delta_slot != "" { cx.kept.metric_get(delta_slot) } else { None }
+              let delta_ink_from = if cx.roll_refresh.v && delta_ink_slot != "" { cx.kept.metric_get(delta_ink_slot) } else { None }
+              let shown_ink_tag = signals::signal(ink_tag)
               let ink = fn() {
                 let cs = comma_ui::colors()
-                if dir == "flat" { cs.text_tertiary } else if good { cs.text_success_primary } else { cs.text_error_primary }
+                let tag = shown_ink_tag.get()
+                if tag == "flat" { cs.text_tertiary } else if tag == "good" { cs.text_success_primary } else { cs.text_error_primary }
               }
               // (`rounded-full px-sm py-xxs bg-[color-mix(…_10%)]`)
               let _ = foot.box(fn(pill : view::View) -> Unit {
                 let _ = pill.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::alpha(ink(), 0.1) }))
-                let _ = duv_figure_node(pill, fn() { prefix + duv_interpolate(dv, state.get()) }, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium)
+                let delta_look = view::WordsLook::{ ..comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium), tabular: Some(true) }
+                let _ = comma_ui::rolling_number_node(
+                  pill,
+                  fn() { prefix + duv_interpolate(dv, state.get()) },
+                  delta_look,
+                  ink,
+                  initial_from=delta_from,
+                  animate_live=false,
+                  on_display=fn(_v : String, pend : Bool) {
+                    if pend {
+                      match delta_ink_from {
+                        Some(old_tag) => shown_ink_tag.set(old_tag)
+                        None => shown_ink_tag.set(ink_tag)
+                      }
+                    } else {
+                      shown_ink_tag.set(ink_tag)
+                    }
+                  },
+                  on_commit=fn(v : String) {
+                    if delta_slot != "" { cx.kept.metric_set(delta_slot, v) }
+                    if delta_ink_slot != "" { cx.kept.metric_set(delta_ink_slot, ink_tag) }
+                  },
+                )
               })
             }
             _ => ()
@@ -2757,34 +4131,50 @@ fn duv_render_typed(
       Some(json::Json::Array(xs)) => xs
       _ => []
     }
-    // (a column of figures lines up on the right unless the author aligns it: DeclarativeUiView.tsx)
-    let aligns : Array[String] = []
-    for ci in 0..<cols.length() {
+    let body : Array[Array[json::Json]] = []
+    for row in rows {
+      match row {
+        json::Json::Array(cells) => body.push(cells)
+        _ => ()
+      }
+    }
+    let mut raw_n = cols.length()
+    for cells in body {
+      if cells.length() > raw_n { raw_n = cells.length() }
+    }
+    if raw_n == 0 {
+      return
+    }
+    let given_aligns : Array[String] = []
+    for ci in 0..<raw_n {
       let given = match node.get("align") {
         Some(json::Json::Array(xs)) if ci < xs.length() => match xs[ci] { json::Json::Str(a) => a; _ => "" }
         _ => ""
       }
+      given_aligns.push(given)
+    }
+    let (vis_cols, sec_prio) = duv_select_table_columns(raw_n, body, given_aligns, cx.size)
+    let n = vis_cols.length()
+    if n == 0 {
+      return
+    }
+    let small_two_col = cx.size is ViewSize::Small && n == 2
+    let preserve_sec = small_two_col && sec_prio > 0
+    // (a column of figures lines up on the right unless the author aligns it: DeclarativeUiView.tsx)
+    let aligns : Array[String] = []
+    for vi in 0..<n {
+      let orig_ci = vis_cols[vi]
+      let given = if orig_ci < given_aligns.length() { given_aligns[orig_ci] } else { "" }
       if given != "" {
         aligns.push(given)
-      } else if ci == 0 || rows.length() == 0 {
+      } else if orig_ci == 0 || body.length() == 0 {
         aligns.push("left")
       } else {
-        let mut all_num = true
-        for row in rows {
-          match row {
-            json::Json::Array(cells) if ci < cells.length() => {
-              let c = cells[ci]
-              let raw = match c.as_obj() { Some(_) => c.get("text"); None => Some(c) }
-              if !duv_is_figure(raw) { all_num = false }
-            }
-            _ => all_num = false
-          }
-        }
-        aligns.push(if all_num { "right" } else { "left" })
+        aligns.push(if duv_table_col_is_numeric(body, orig_ci, given) { "right" } else { "left" })
       }
     }
-    let place = fn(cell : view::View, ci : Int) {
-      let a = if ci < aligns.length() { aligns[ci] } else { "left" }
+    let place = fn(cell : view::View, vi : Int) {
+      let a = if vi < aligns.length() { aligns[vi] } else { "left" }
       if a == "right" {
         let _ = cell.lines_up(view::Live::Is(Some(view::Along::End)))
       } else if a == "center" {
@@ -2803,22 +4193,9 @@ fn duv_render_typed(
           }
       }
     }
-    let body : Array[Array[json::Json]] = []
-    for row in rows {
-      match row {
-        json::Json::Array(cells) => body.push(cells)
-        _ => ()
-      }
-    }
-    let mut n = cols.length()
-    for cells in body {
-      if cells.length() > n { n = cells.length() }
-    }
-    if n == 0 {
-      return
-    }
-    let head_words = fn(ci : Int) -> String {
-      if ci < cols.length() { match cols[ci] { json::Json::Str(s) => duv_interpolate(s, state.get()); _ => "" } } else { "" }
+    let head_words = fn(vi : Int) -> String {
+      let orig_ci = vis_cols[vi]
+      if orig_ci < cols.length() { match cols[orig_ci] { json::Json::Str(s) => duv_interpolate(s, state.get()); _ => "" } } else { "" }
     }
     // (every cell measured as it is drawn: the head's row, the body's, then a row of badges for each of the body's)
     let runs_look = view::RunsLook::{ link: 0L, pressed: 0L, code_ink: 0L, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None }
@@ -2832,13 +4209,15 @@ fn duv_render_typed(
     let track_rows = fn() -> Array[Array[view::TrackCell]] {
       let out : Array[Array[view::TrackCell]] = []
       let head : Array[view::TrackCell] = []
-      for ci in 0..<n {
-        head.push(said(head_words(ci), comma_tokens::type_mini, comma_tokens::weight_medium, false))
+      for vi in 0..<n {
+        head.push(said(head_words(vi), comma_tokens::type_mini, comma_tokens::weight_medium, false))
       }
       out.push(head)
       for cells in body {
         let line : Array[view::TrackCell] = []
-        for c in cells {
+        for vi in 0..<n {
+          let orig_ci = vis_cols[vi]
+          let c = if orig_ci < cells.length() { cells[orig_ci] } else { json::Json::Null }
           let mono = c.get_bool("mono").unwrap_or(false)
           line.push(said(cell_words(c), if mono { comma_tokens::type_mini } else { comma_tokens::type_small }, comma_tokens::weight_regular, mono))
         }
@@ -2846,29 +4225,33 @@ fn duv_render_typed(
       }
       for cells in body {
         let line : Array[view::TrackCell] = []
-        for c in cells {
+        for vi in 0..<n {
+          let orig_ci = vis_cols[vi]
+          let c = if orig_ci < cells.length() { cells[orig_ci] } else { json::Json::Null }
           line.push(said(duv_interpolate(c.get_str("badge").unwrap_or(""), state.get()), comma_tokens::type_mini, comma_tokens::weight_medium, false))
         }
         out.push(line)
       }
       out
     }
-    let gaps = comma_tokens::space_lg * (n - 1).to_double()
+    let col_gap = if small_two_col { comma_tokens::space_md } else { comma_tokens::space_lg }
+    let gaps = col_gap * (n - 1).to_double()
     let share = fn(ext : Array[Array[view::TrackExtent]], room : Double) -> (Array[Double], Double) {
       let least : Array[Double] = []
       let worded : Array[Double] = []
       let whole : Array[Double] = []
-      for ci in 0..<n {
-        let mut lo = ext[0][ci].least
+      for vi in 0..<n {
+        let orig_ci = vis_cols[vi]
+        let mut lo = ext[0][vi].least
         let mut mid = lo
-        let mut hi = ext[0][ci].whole
+        let mut hi = ext[0][vi].whole
         for ri, cells in body {
-          if ci < cells.length() {
-            let e = ext[1 + ri][ci]
+          if orig_ci < cells.length() {
+            let e = ext[1 + ri][vi]
             // (a badge beside its words, `gap-sm`, `px-2` in it)
-            let badge = ext[1 + body.length() + ri][ci].whole
+            let badge = ext[1 + body.length() + ri][vi].whole
             let more = if badge > 0.0 { comma_tokens::space_sm + badge + 2.0 * comma_ui::tw(2.0) } else { 0.0 }
-            let c = cells[ci]
+            let c = cells[orig_ci]
             if duv_is_figure(match c.as_obj() { Some(_) => c.get("text"); None => Some(c) }) { lo = duv_max(lo, e.least) }
             mid = duv_max(mid, e.least + more)
             hi = duv_max(hi, e.whole + more)
@@ -2878,66 +4261,147 @@ fn duv_render_typed(
         worded.push(mid.ceil())
         whole.push(hi.ceil())
       }
+      if small_two_col && room > 0.0 {
+        let avail = duv_max(0.0, room - gaps)
+        let w1_want = whole[1] + 2.0
+        let w1 = if preserve_sec {
+          let max_sec = duv_max(0.0, avail - 28.0)
+          if w1_want <= max_sec { w1_want } else { max_sec }
+        } else {
+          avail * 0.5
+        }
+        let w0 = duv_max(0.0, avail - w1)
+        return ([w0, w1], w0 + w1 + gaps)
+      }
       let widths = if room < 0.0 { whole } else { duv_column_widths(least, worded, whole, room - gaps) }
       (widths, duv_sum(widths) + gaps)
+    }
+    let is_tile_t = cx.size.is_tile()
+    let is_large_t = cx.size is ViewSize::Large
+    let can_paginate_t = is_large_t || (cx.size is ViewSize::Chat)
+    let t_page_size = duv_table_page_size(cx.size)
+    let col0 = if cols.length() > 0 { match cols[0] { json::Json::Str(s) => s; _ => "" } } else { "" }
+    let table_sig = "table:" + body.length().to_string() + ":" + col0
+    let (t_page, t_page_key) = duv_kept_page(cx, node, disambig=table_sig)
+    let save_t_page = fn(next : Int) { cx.kept.set_fold(t_page_key, next.to_string()) }
+    let t_head_h = duv_table_head_tall()
+    let t_row_h = duv_table_row_tall()
+    let t_pag_h = duv_paginator_tall()
+    let t_total_ask = t_head_h + t_row_h * body.length().to_double()
+    let render_table_slice = fn(host : view::View, tracks : view::Tracks, across : view::Scroll, slice : () -> (Int, Int, Int, Bool)) {
+      let _ = host.box(fn(sx : view::View) -> Unit {
+        let _ = sx.min_width(view::Live::Is(Some(0.0))).shrink(view::Live::Is(0.0)).scrolls(across, fn(inner : view::View) {
+          let _ = inner.box(fn(tb : view::View) -> Unit {
+            let _ = tb.width(view::Live::By(fn() { Some((tracks.widths)().1) })).shrink(view::Live::Is(0.0))
+            let cell_box = fn(line : view::View, vi : Int, fill : (view::View) -> Unit) {
+              let _ = line.box(fn(cell : view::View) -> Unit {
+                let _ = cell.width(view::Live::By(fn() { Some((tracks.widths)().0[vi]) })).shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
+                place(cell, vi)
+                fill(cell)
+              })
+            }
+            tb.box(fn(hr : view::View) -> Unit {
+              let _ = hr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(col_gap)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm))).laid_nowhere(view::Live::By(fn() { slice().3 }))
+              for vi in 0..<n {
+                cell_box(hr, vi, fn(cell : view::View) {
+                  // Single-line truncated in tiles so header height strictly matches t_head_h.
+                  let _ = words_node(cell, fn() { head_words(vi) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, wrap=!is_tile_t, max_lines=if is_tile_t { 1 } else { 0 })
+                })
+              }
+            })
+            tb.switch_by(fn() { let (s, e, _, h) = slice(); (s * 10000 + e) * 2 + (if h { 1 } else { 0 }) }, fn(rows_host : view::View, _key : Int) -> Unit {
+              let (start, end, _, hide_h) = signals::untracked(slice)
+              for ri in start..<end {
+                let cells = body[ri]
+                if !hide_h || ri > start { duv_hairline(rows_host) }
+                let _ = rows_host.box(fn(dr : view::View) -> Unit {
+                  let _ = dr.row(view::Live::Is(true)).gap(view::Live::Is(col_gap)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+                  for vi in 0..<n {
+                    let orig_ci = vis_cols[vi]
+                    let cell_j = if orig_ci < cells.length() { cells[orig_ci] } else { json::Json::Null }
+                    cell_box(dr, vi, fn(cell : view::View) {
+                      let tone = duv_normalize_tone(cell_j.get_str("tone"))
+                      let words = fn() { cell_words(cell_j) }
+                      let ink = fn() {
+                        if tone is Some(_) && tone != Some("neutral") { duv_tone_ink(tone, false) } else if vi == 0 { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary }
+                      }
+                      let mono = cell_j.get_bool("mono").unwrap_or(false)
+                      let badge = cell_j.get_str("badge")
+                      // (its words, then its badge; single-line truncated in tiles to keep exact t_row_h)
+                      let _ = cell.box(fn(line : view::View) -> Unit {
+                        let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+                        if !is_tile_t {
+                          let _ = line.wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+                        }
+                        if mono {
+                          let _ = duv_figure_node(line, words, comma_tokens::type_mini, ink, mono=true, wrap=!is_tile_t)
+                        } else {
+                          let _ = words_node(line, words, comma_tokens::type_small, ink, wrap=!is_tile_t, max_lines=if is_tile_t { 1 } else { 0 })
+                        }
+                        match badge {
+                          Some(b) => { let _ = comma_ui::badge_node(line, fn() { duv_interpolate(b, state.get()) }, tone=duv_badge_tone(tone)) }
+                          None => ()
+                        }
+                      })
+                    })
+                  }
+                })
+              }
+            })
+          })
+        }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+      })
+      if can_paginate_t {
+        duv_paginator_node(host, foot=is_large_t, t_page, fn() { slice().2 }, on_change=save_t_page)
+      }
     }
     parent.box(fn(t : view::View) -> Unit {
       let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(None), within=true)
       let tracks = t.tracks(track_rows, fn() { match t.laid_size_told() { Some((w, _)) => w; None => -1.0 } }, share)
       let across = cx.kept.across_of((cx.place)(node))
-      let _ = t.box(fn(sx : view::View) -> Unit {
-        let _ = sx.min_width(view::Live::Is(Some(0.0))).scrolls(across, fn(inner : view::View) {
-          let _ = inner.box(fn(tb : view::View) -> Unit {
-            let _ = tb.width(view::Live::By(fn() { Some((tracks.widths)().1) })).shrink(view::Live::Is(0.0))
-            let cell_box = fn(line : view::View, ci : Int, fill : (view::View) -> Unit) {
-              let _ = line.box(fn(cell : view::View) -> Unit {
-                let _ = cell.width(view::Live::By(fn() { Some((tracks.widths)().0[ci]) })).shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
-                place(cell, ci)
-                fill(cell)
-              })
+      if (is_large_t && body.length() > 1) || (is_tile_t && !is_large_t && body.length() > 0) {
+        let _ = t.basis(view::Live::Is(Some(t_total_ask))).clips(view::Live::Is(true))
+        duv_gives_way(t, fn() { true })
+        let _ = t.by_room(fn(r : view::View, room : view::Room) {
+          let slice = fn() -> (Int, Int, Int, Bool) {
+            let has = room.height().unwrap_or(t_total_ask)
+            if t_total_ask <= has + comma_tokens::border_width_0_5 {
+              return (0, body.length(), 1, false)
             }
-            tb.box(fn(hr : view::View) -> Unit {
-              let _ = hr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
-              for ci in 0..<n {
-                cell_box(hr, ci, fn(cell : view::View) {
-                  // (`wrap-normal`: a head goes on to a next line between its words, never inside one)
-                  let _ = words_node(cell, fn() { head_words(ci) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, wrap=true)
-                })
-              }
-            })
-            for cells in body {
-              duv_hairline(tb)
-              let _ = tb.box(fn(dr : view::View) -> Unit {
-                let _ = dr.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
-                for ci, cell_j in cells {
-                  cell_box(dr, ci, fn(cell : view::View) {
-                    let tone = cell_j.get_str("tone")
-                    let words = fn() { cell_words(cell_j) }
-                    let ink = fn() {
-                      if tone is Some(_) && tone != Some("neutral") { duv_tone_ink(tone, false) } else if ci == 0 { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary }
-                    }
-                    let mono = cell_j.get_bool("mono").unwrap_or(false)
-                    let badge = cell_j.get_str("badge")
-                    // (its words, then its badge)
-                    let _ = cell.box(fn(line : view::View) -> Unit {
-                      let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).min_width(view::Live::Is(Some(0.0)))
-                      if mono {
-                        let _ = duv_figure_node(line, words, comma_tokens::type_mini, ink, mono=true, wrap=true)
-                      } else {
-                        let _ = words_node(line, words, comma_tokens::type_small, ink, wrap=true)
-                      }
-                      match badge {
-                        Some(b) => { let _ = comma_ui::badge_node(line, fn() { duv_interpolate(b, state.get()) }, tone=duv_badge_tone(tone)) }
-                        None => ()
-                      }
-                    })
-                  })
-                }
-              })
+            if !is_large_t {
+              let fit = if has > t_head_h { ((has - t_head_h) / t_row_h).to_int() } else { 0 }
+              let end = if fit > body.length() { body.length() } else if fit < 0 { 0 } else { fit }
+              return (0, end, 1, false)
             }
+            // Drop header first when room cannot hold head + first row + paginator; never drop paginator or rows.
+            let hide_header = has + comma_tokens::border_width_0_5 < t_head_h + t_row_h + t_pag_h
+            let body_avail = if hide_header { has } else { has - t_head_h }
+            let heights : Array[Double] = []
+            for ri in 0..<body.length() {
+              heights.push(if hide_header && ri == 0 { t_row_h - comma_tokens::border_width_0_5 } else { t_row_h })
+            }
+            let pages = duv_height_pages(heights, body_avail, t_pag_h)
+            let tot = pages.length()
+            let clamped = duv_clamp_page(t_page.get(), tot)
+            let (s, e) = pages[clamped]
+            (s, e, tot, hide_header)
+          }
+          r.box(fn(held : view::View) -> Unit {
+            let _ = held.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), if is_large_t { Some(0.0) } else { None }))
+            render_table_slice(held, tracks, across, slice)
           })
-        }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
-      })
+        }).grow(view::Live::Is(1.0))
+      } else {
+        let slice = fn() -> (Int, Int, Int, Bool) {
+          if !can_paginate_t || body.length() <= t_page_size { return (0, body.length(), 1, false) }
+          let tot = (body.length() + t_page_size - 1) / t_page_size
+          let clamped = duv_clamp_page(t_page.get(), tot)
+          let start = clamped * t_page_size
+          let end = if start + t_page_size < body.length() { start + t_page_size } else { body.length() }
+          (start, end, tot, false)
+        }
+        render_table_slice(t, tracks, across, slice)
+      }
     })
     return
   }
@@ -2957,17 +4421,21 @@ fn duv_render_typed(
       ids.push(it.get_str("id").unwrap_or(""))
     }
     let bind_key = node.get_str("bind")
+    let is_cir_own_tabs = match bind_key {
+      Some(k) => k.starts_with(CIR_SLOT)
+      None => false
+    }
     let active_default = node.get_str("active").unwrap_or(ids[0])
     // (tabs with no key in the state are the person's to turn until the view goes, a new version of it or not)
     let tabs_key = (cx.place)(node)
     let mut init_idx = 0
     let start_id = match bind_key {
-      Some(k) =>
+      Some(k) if !is_cir_own_tabs =>
         match duv_state_get(signals::untracked(fn() { state.get() }), k) {
           Some(DuvVal::VStr(s)) => s
           _ => active_default
         }
-      None => match cx.kept.fold(tabs_key) { Some(id) if ids.contains(id) => id; _ => active_default }
+      _ => match cx.kept.fold(tabs_key) { Some(id) if ids.contains(id) => id; _ => active_default }
     }
     for i in 0..<ids.length() {
       if ids[i] == start_id {
@@ -2976,10 +4444,22 @@ fn duv_render_typed(
       }
     }
     let chosen = signals::signal(init_idx)
+    let tabs_holds = tile && duv_may_hold_list(node, cx)
+    let tabs_fill = duv_fills(node, fn(n : json::Json) -> Bool { duv_size_when(n.get_str("when"), cx.size, legacy_medium=cx.legacy_medium) != Some(false) }, cx)
+    let turned = fn() -> Int {
+      let idx = chosen.get()
+      if idx >= 0 && idx < items.length() { idx } else { 0 }
+    }
     parent.box(fn(v : view::View) -> Unit {
-      let _ = v.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_lg))
+      let _ = v.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(if tile { comma_tokens::space_sm } else { comma_tokens::space_lg }))
+      if tabs_fill || tile {
+        let _ = v.grow(view::Live::Is(1.0))
+      }
+      if tabs_holds || tile {
+        duv_gives_way(v, fn() { true })
+      }
       match bind_key {
-        Some(k) =>
+        Some(k) if !is_cir_own_tabs =>
           duv_two_way(
             v,
             chosen,
@@ -3003,23 +4483,63 @@ fn duv_render_typed(
               }
             },
           )
+        Some(k) => v.reacts(fn() { chosen.get() }, fn(idx : Int) {
+          if idx >= 0 && idx < ids.length() {
+            cx.kept.set_fold(tabs_key, ids[idx])
+            commit(duv_state_set(signals::untracked(fn() { state.get() }), k, DuvVal::VStr(ids[idx])))
+          }
+        }, at_start=false)
         None => v.reacts(fn() { chosen.get() }, fn(idx : Int) {
           if idx >= 0 && idx < ids.length() { cx.kept.set_fold(tabs_key, ids[idx]) }
         }, at_start=false)
       }
       v.box(fn(bar : view::View) -> Unit {
-        let _ = bar.row(view::Live::Is(true))
+        let _ = bar.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+        if tile {
+          // (`mb-xs` but over rows: the bar heads its panel as the title heads the body)
+          let _ = bar.margin(view::Live::By(fn() { (0.0, 0.0, 0.0, if duv_rows_first(cir_list(items[turned()], "body"), state.get(), cx) { 0.0 } else { comma_tokens::space_xs }) }))
+        }
+        match cx.clip_body {
+          Some((cb, cs)) if tile => {
+            let bar_whole = signals::signal(true)
+            duv_bind_clip_fit(bar, cb, cs, bar_whole)
+            let _ = bar.alpha(view::Live::By(fn() { if bar_whole.get() { 1.0 } else { 0.0 } })).presses(view::Live::By(fn() { bar_whole.get() })).hides(view::Live::By(fn() { !bar_whole.get() }))
+          }
+          _ => ()
+        }
         // (its labels in the state as it is: the control is made again when one of them changes)
-        duv_remade(bar, fn() { duv_labels(labels, state.get()) }, fn(slot : view::View, shown : Array[String]) -> Unit {
+        let id = node.get_str("id")
+        duv_remade(bar, fn() { (duv_labels(labels, state.get()), id.unwrap_or(msg("ui_tabs"))) }, fn(slot : view::View, group : (Array[String], String)) -> Unit {
           let _ = slot.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          let _ = comma_ui::segmented_button_group_node(slot, shown, chosen, label=node.get_str("id").unwrap_or("tabs"))
+          let _ = comma_ui::segmented_button_group_node(slot, group.0, chosen, label=group.1, single_line=true, compact=cx.size.is_tile())
         })
       })
       v.switch_by(fn() { chosen.get() }, fn(panel : view::View, idx : Int) -> Unit {
         let safe_idx = if idx >= 0 && idx < items.length() { idx } else { 0 }
-        let _ = panel.gap(view::Live::Is(comma_tokens::space_lg))
+        let _ = panel.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_lg))
+        if tabs_fill || tile {
+          let _ = panel.grow(view::Live::Is(1.0))
+        }
+        if tabs_holds || tile {
+          duv_gives_way(panel, fn() { true })
+        }
+        if tile {
+          let _ = panel.clips(view::Live::Is(true))
+        }
         match items[safe_idx].get("body") {
-          Some(json::Json::Array(xs)) => { for c in xs { duv_render_node(panel, c, state, cx, depth + 1) } }
+          Some(json::Json::Array(xs)) => {
+            match cx.clip_body {
+              Some((cb, cs)) if tile => {
+                let groups = duv_group_small_parts(xs, cx.size is ViewSize::Small)
+                for g in groups {
+                  duv_render_clipped_group(panel, g, state, cx, cb, cs, 0, depth)
+                }
+              }
+              _ => {
+                for c in xs { duv_render_node(panel, c, state, cx, depth + 1) }
+              }
+            }
+          }
           _ => ()
         }
       })
@@ -3030,18 +4550,22 @@ fn duv_render_typed(
     let title = node.get_str("title").unwrap_or("")
     let bind_key = node.get_str("bind")
     let fold_key = (cx.place)(node)
+    let is_cir_own_bind = match bind_key {
+      Some(k) => k.starts_with(CIR_SLOT)
+      None => false
+    }
     // (a bound key the state does not hold yet opens as `open` says, as viewTree's readers do)
     let init_open = match bind_key {
-      Some(k) =>
+      Some(k) if !is_cir_own_bind =>
         match duv_state_get(signals::untracked(fn() { state.get() }), k) {
           Some(v) => duv_is_truthy(Some(v))
           None => node.get_bool("open").unwrap_or(false)
         }
-      None => match cx.kept.fold(fold_key) { Some(was) => was == "open"; None => node.get_bool("open").unwrap_or(false) }
+      _ => match cx.kept.fold(fold_key) { Some(was) => was == "open"; None => node.get_bool("open").unwrap_or(false) }
     }
     let open = signals::signal(init_open)
     match bind_key {
-      Some(k) =>
+      Some(k) if !is_cir_own_bind => {
         duv_two_way(
           parent,
           open,
@@ -3052,8 +4576,15 @@ fn duv_render_typed(
               None => None
             }
           },
-          fn(b : Bool) { commit(duv_state_set(signals::untracked(fn() { state.get() }), k, DuvVal::VBool(b))) },
+          fn(b : Bool) {
+            commit(duv_state_set(signals::untracked(fn() { state.get() }), k, DuvVal::VBool(b)))
+          },
         )
+      }
+      Some(k) => parent.reacts(fn() { open.get() }, fn(b : Bool) {
+        cx.kept.set_fold(fold_key, if b { "open" } else { "closed" })
+        commit(duv_state_set(signals::untracked(fn() { state.get() }), k, DuvVal::VBool(b)))
+      }, at_start=false)
       None => parent.reacts(fn() { open.get() }, fn(b : Bool) { cx.kept.set_fold(fold_key, if b { "open" } else { "closed" }) }, at_start=false)
     }
     let body_of = fn(body : view::View) -> Unit {
@@ -3266,7 +4797,7 @@ fn duv_render_typed(
       // (its labels in the state as it is: the control is made again when one of them changes)
       duv_remade(r, fn() { duv_labels(templates, state.get()) }, fn(slot : view::View, labels : Array[String]) -> Unit {
         let _ = slot.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = comma_ui::segmented_button_group_node(slot, labels, chosen, label=match label { Some(l) => signals::untracked(fn() { duv_interpolate(l, state.get()) }); None => bind }, pill=true)
+        let _ = comma_ui::segmented_button_group_node(slot, labels, chosen, label=match label { Some(l) => signals::untracked(fn() { duv_interpolate(l, state.get()) }); None => bind }, pill=true, single_line=true, compact=cx.size.is_tile())
       })
     })
     return
@@ -3357,62 +4888,82 @@ fn duv_render_typed(
       rb.box(fn(holder : view::View) -> Unit {
         let _ = holder.min_width(view::Live::Is(Some(0.0)))
         let _ = holder.by_room(fn(r : view::View, room : view::Room) {
-          let w = room.width()
           let x0 = if labelled { label_w + comma_tokens::space_md } else { 0.0 }
-          let span_w = w - x0
-          if span_w <= comma_tokens::space_xl {
-            return
-          }
-          let _ = r.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(lanes_h + ticks_h)))
-          let at = fn(v : Double) -> Double { x0 + (duv_clamp(v, min_v, max_v) - min_v) / (max_v - min_v) * span_w }
-          let lay = fn(left : Double, top : Double, width : Double, height : Double, corner : Double, ground : () -> Int64) {
-            r.box(fn(b : view::View) -> Unit {
-              let _ = b.over(view::Live::Is(true), edges=(Some(left), Some(top), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(width))).height(view::Live::Is(Some(height))).radius(view::Live::Is(corner)).ground(view::Live::By(ground))
-            })
-          }
-          // (the rules at the ticks, behind the lanes)
           let nt = ticks.length()
-          for k in 0..<nt {
-            let x = if nt == 1 { x0 } else { x0 + k.to_double() / (nt - 1).to_double() * span_w }
-            lay(x - comma_tokens::border_width_0_5 / 2.0, 0.0, comma_tokens::border_width_0_5, lanes_h, 0.0, fn() { duv_ink(if comma_ui::is_dark() { 0.1 } else { 0.1 }) })
-          }
-          // (the accent's band through every lane)
-          for rg in ranges {
-            if rg.get_str("tone") == Some("brand") {
-              let a = at(duv_num_field(rg, "start", min_v))
-              let b = at(duv_num_field(rg, "end", min_v))
-              if b > a {
-                lay(a, -comma_tokens::space_xs, b - a, lanes_h + comma_tokens::space_xs * 2.0, comma_tokens::radius_xs, fn() { comma_ui::alpha(duv_accent_in(cx), if comma_ui::is_dark() { 0.16 } else { 0.1 }) })
+          let v_span = if max_v > min_v { max_v - min_v } else { 1.0 }
+          let _ = r.width(view::Live::By(fn() { Some(room.width()) }))
+            .height(view::Live::By(fn() {
+              let span_w = room.width() - x0
+              Some(if span_w > comma_tokens::space_xl { lanes_h + ticks_h } else { 0.0 })
+            }))
+            .clips(view::Live::By(fn() { room.width() - x0 <= comma_tokens::space_xl }))
+            .rects(view::Live::By(fn() -> Array[paint::Rect] {
+              let span_w = room.width() - x0
+              if span_w <= comma_tokens::space_xl {
+                return []
               }
-            }
-          }
-          for idx, rg in ranges {
-            let top = idx.to_double() * (row_h + row_gap)
-            let a = at(duv_num_field(rg, "start", min_v))
-            let b0 = at(duv_num_field(rg, "end", min_v))
-            let b = if b0 < a { a } else { b0 }
-            let tone = rg.get_str("tone")
-            let rl = rg.get_str("label").unwrap_or("")
-            if labelled {
+              let at = fn(v : Double) -> Double { x0 + (duv_clamp(v, min_v, max_v) - min_v) / v_span * span_w }
+              let out : Array[paint::Rect] = []
+              // (the rules at the ticks, behind the lanes)
+              let rule_ink = duv_ink(0.1)
+              for k in 0..<nt {
+                let x = if nt == 1 { x0 } else { x0 + k.to_double() / (nt - 1).to_double() * span_w }
+                out.push(paint::rect(x - comma_tokens::border_width_0_5 / 2.0, 0.0, comma_tokens::border_width_0_5, lanes_h, color=rule_ink))
+              }
+              // (the accent's band through every lane)
+              let band_ink = comma_ui::alpha(duv_accent_in(cx), if comma_ui::is_dark() { 0.16 } else { 0.1 })
+              let band_r = comma_tokens::radius_xs
+              for rg in ranges {
+                if rg.get_str("tone") == Some("brand") {
+                  let a = at(duv_num_field(rg, "start", min_v))
+                  let b = at(duv_num_field(rg, "end", min_v))
+                  if b > a {
+                    out.push(paint::rect(a, -comma_tokens::space_xs, b - a, lanes_h + comma_tokens::space_xs * 2.0, color=band_ink, corners=(band_r, band_r, band_r, band_r)))
+                  }
+                }
+              }
+              let track_ink = duv_ink(if comma_ui::is_dark() { 0.06 } else { 0.05 })
+              for idx, rg in ranges {
+                let top = idx.to_double() * (row_h + row_gap)
+                let a = at(duv_num_field(rg, "start", min_v))
+                let b0 = at(duv_num_field(rg, "end", min_v))
+                let b = if b0 < a { a } else { b0 }
+                let tone = rg.get_str("tone")
+                let ty = top + (row_h - track_h) / 2.0
+                out.push(duv_pill_rect(x0, ty, span_w, track_h, track_ink))
+                if b > a {
+                  let wd = if b - a < track_h { track_h } else { b - a }
+                  let left = if a + wd > x0 + span_w { duv_max(x0, x0 + span_w - wd) } else { a }
+                  out.push(duv_pill_rect(left, ty, wd, track_h, duv_tone_fill(duv_tone_in(tone, cx))))
+                }
+              }
+              out
+            }))
+          if labelled {
+            for idx, rg in ranges {
+              let top = idx.to_double() * (row_h + row_gap)
+              let tone = rg.get_str("tone")
+              let rl = rg.get_str("label").unwrap_or("")
               r.box(fn(lc : view::View) -> Unit {
                 let _ = lc.over(view::Live::Is(true), edges=(Some(0.0), Some(top), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(label_w)))
+                  .laid_nowhere(view::Live::By(fn() { room.width() - x0 <= comma_tokens::space_xl }))
                 let _ = words_node(lc, fn() { duv_interpolate(rl, state.get()) }, comma_tokens::type_mini, fn() { if tone == Some("brand") { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }, weight=if tone == Some("brand") { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
               })
-            }
-            let ty = top + (row_h - track_h) / 2.0
-            lay(x0, ty, span_w, track_h, comma_tokens::radius_full, fn() { duv_ink(if comma_ui::is_dark() { 0.06 } else { 0.05 }) })
-            if b > a {
-              let wd = if b - a < track_h { track_h } else { b - a }
-              lay(a, ty, wd, track_h, comma_tokens::radius_full, fn() { duv_tone_fill(duv_tone_in(tone, cx)) })
             }
           }
           // (the ticks under the rules: the first and the last flush with the ends)
           let tick_w = comma_ui::tw(10.0)
           for k, t in ticks {
-            let x = if nt == 1 { x0 } else { x0 + k.to_double() / (nt - 1).to_double() * span_w }
-            let (left, along) = if k == 0 { (x, view::Along::Start) } else if k == nt - 1 { (x - tick_w, view::Along::End) } else { (x - tick_w / 2.0, view::Along::Middle) }
+            let along = if k == 0 { view::Along::Start } else if k == nt - 1 { view::Along::End } else { view::Along::Middle }
             r.box(fn(tv : view::View) -> Unit {
-              let _ = tv.over(view::Live::Is(true), edges=(Some(left), Some(lanes_h + comma_tokens::space_sm), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(tick_w))).lines_up(view::Live::Is(Some(along)))
+              let _ = tv.over(view::Live::Is(true), edges=(Some(0.0), Some(lanes_h + comma_tokens::space_sm), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(tick_w))).lines_up(view::Live::Is(Some(along)))
+                .offset(view::Live::By(fn() {
+                  let span_w = duv_max(0.0, room.width() - x0)
+                  let x = if nt == 1 { x0 } else { x0 + k.to_double() / (nt - 1).to_double() * span_w }
+                  let left = if k == 0 { x } else if k == nt - 1 { x - tick_w } else { x - tick_w / 2.0 }
+                  (left, 0.0)
+                }))
+                .laid_nowhere(view::Live::By(fn() { room.width() - x0 <= comma_tokens::space_xl }))
               let _ = duv_figure_node(tv, fn() { t }, comma_tokens::type_micro, fn() { comma_ui::colors().text_quaternary })
             })
           }
@@ -3447,40 +4998,46 @@ fn duv_render_typed(
         stage.box(fn(holder : view::View) -> Unit {
           let _ = holder.min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
           let _ = holder.by_room(fn(r : view::View, room : view::Room) {
-            let room_w = room.width()
             let fit_h = shown_h / vh
-            let sc = if room_w > 0.0 && vw * fit_h > room_w { room_w / vw } else { fit_h }
-            let dw = vw * sc
-            let dh = vh * sc
-            let _ = r.width(view::Live::Is(Some(dw))).height(view::Live::Is(Some(dh)))
-            let _ = ui_svg::svg_node(r, view::Live::By(fn() { if cir { cir_svg_xml(node, themed=cx.themed) } else { duv_svg_doc(node, themed=cx.themed) } }), width=dw, height=dh, fit=ui_svg::SvgFit::Fill)
-            // (a label at its own `size` (viewBox units, 10 unless said, as the React svg's fontSize) scaled with the
-            // drawing; its box as wide as its words (0.62 em a letter) about its anchor; the y is its baseline, four
-            // fifths of its size under the top of its words)
-            for t in texts {
-              let words = t.get_str("text").unwrap_or("")
-              let anchor = t.get_str("anchor").unwrap_or("start")
-              let size = duv_clamp(duv_num_field(t, "size", 10.0), 6.0, 48.0) * sc
-              let role = role_of(size, (size * 1.3).ceil())
-              let label_w = (words.length().to_double() * size * 0.62).ceil() + comma_tokens::space_sm
-              let px = (duv_num_field(t, "x", 0.0) - x0) * sc
-              let py = (duv_num_field(t, "y", 0.0) - y0) * sc - (role.line - size) / 2.0 - size * 0.8
-              let left = if anchor == "middle" { px - label_w / 2.0 } else if anchor == "end" { px - label_w } else { px }
-              let tone = t.get_str("tone")
-              r.box(fn(lv : view::View) -> Unit {
-                let _ = lv.over(view::Live::Is(true), edges=(Some(left), Some(py), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(label_w)))
-                .lines_up(view::Live::Is(Some(if anchor == "middle" { view::Along::Middle } else if anchor == "end" { view::Along::End } else { view::Along::Start })))
-                let _ = duv_figure_node(lv, fn() { words }, role, fn() {
-                  match cir_paint(t.get_str("fill"), t.get_str("darkFill"), cx.themed) {
-                    Some(ink) => return ink
-                    None => ()
-                  }
-                  match tone {
-                    Some("muted") => comma_ui::colors().text_tertiary
-                    Some(_) => duv_tone_ink(tone, false)
-                    None => comma_ui::colors().text_secondary
-                  }
-                })
+            let sc_of = fn() -> Double {
+              let room_w = room.width()
+              if room_w > 0.0 && vw * fit_h > room_w { room_w / vw } else { fit_h }
+            }
+            let _ = r.width(view::Live::By(fn() { Some(vw * sc_of()) })).height(view::Live::By(fn() { Some(vh * sc_of()) }))
+            let _ = ui_svg::svg_node(r, view::Live::By(fn() { if cir { cir_svg_xml(node, themed=cx.themed) } else { duv_svg_doc(node, themed=cx.themed) } }), fit=ui_svg::SvgFit::Fill).fill()
+            // (labels laid out once at reference scale `fit_h` inside a GPU-scaled overlay so font size, box width,
+            // and baseline stay 1:1 locked with the SVG artwork across any width drag with zero rebuilds)
+            if texts.length() > 0 {
+              r.box(fn(text_layer : view::View) -> Unit {
+                let _ = text_layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false))
+                  .width(view::Live::Is(Some(vw * fit_h))).height(view::Live::Is(Some(vh * fit_h)))
+                  .scale(view::Live::By(fn() { sc_of() / fit_h }), about=view::Pivot::At(0.0, 0.0))
+                for t in texts {
+                  let words = t.get_str("text").unwrap_or("")
+                  let anchor = t.get_str("anchor").unwrap_or("start")
+                  let size_fit = duv_clamp(duv_num_field(t, "size", 10.0), 6.0, 48.0) * fit_h
+                  let role = role_of(size_fit, (size_fit * 1.3).ceil())
+                  let label_w = (duv_text_ems(words) * size_fit).ceil() + comma_tokens::space_sm
+                  let px = (duv_num_field(t, "x", 0.0) - x0) * fit_h
+                  let py = (duv_num_field(t, "y", 0.0) - y0) * fit_h - (role.line - size_fit) / 2.0 - size_fit * 0.8
+                  let left = if anchor == "middle" { px - label_w / 2.0 } else if anchor == "end" { px - label_w } else { px }
+                  let tone = t.get_str("tone")
+                  text_layer.box(fn(lv : view::View) -> Unit {
+                    let _ = lv.over(view::Live::Is(true), edges=(Some(left), Some(py), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(label_w)))
+                      .lines_up(view::Live::Is(Some(if anchor == "middle" { view::Along::Middle } else if anchor == "end" { view::Along::End } else { view::Along::Start })))
+                    let _ = duv_figure_node(lv, fn() { words }, role, fn() {
+                      match cir_paint(t.get_str("fill"), t.get_str("darkFill"), cx.themed) {
+                        Some(ink) => return ink
+                        None => ()
+                      }
+                      match tone {
+                        Some("muted") => comma_ui::colors().text_tertiary
+                        Some(_) => duv_tone_ink(tone, false)
+                        None => comma_ui::colors().text_secondary
+                      }
+                    })
+                  })
+                }
               })
             }
           })
@@ -3547,6 +5104,7 @@ fn declarative_ui_view_node(
   size~ : ViewSize = ViewSize::Chat,
   themed~ : Bool = false,
   expand? : () -> Unit,
+  refresh? : () -> Unit,
   widget_id~ : () -> String = fn() { "" },
   static_preview~ : Bool = false,
 ) -> Unit {
@@ -3654,7 +5212,7 @@ fn declarative_ui_view_node(
     } else if size is ViewSize::Chat {
       proposal.set(words)
     } else {
-      let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words)))
+      let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words, msg("chat_ui_continue_original"))))
     }
   }
   let open_link = fn(url : String) {
@@ -3674,7 +5232,25 @@ fn declarative_ui_view_node(
   let load_media = fn(key : String) {
     let _ = m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
   }
-  let cx = DuvCx::{ size, compact: size.is_tile(), fills: false, level: false, room: duv_view_room(size), cap: None, themed, out: (0.0, 0.0), now: fn() { if static_preview { frozen_now } else { m.clock.get() } }, commit: static_commit, propose, open_link, expand, kept, place: duv_places(view_root), cir: None, media, load_media }
+  let roll_refresh = signals::ref_new(!static_preview && kept.last_payload != "" && kept.last_payload != w.payload_json)
+  let roll_slots : signals::Ref[Array[String]] = signals::ref_new([])
+  kept.last_payload = w.payload_json
+  let refresh_cb : Option[() -> Unit] = match refresh {
+    Some(go) => Some(go)
+    None =>
+      if !static_preview && widget_id() != "" {
+        Some(fn() {
+          let wid = widget_id()
+          if wid != "" && !signals::untracked(fn() { m.home_widget_refreshing(wid) }) {
+            let _ = m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefresh(wid, "")))
+          }
+        })
+      } else {
+        None
+      }
+  }
+  let legacy_medium = (size is ViewSize::Medium) && !duv_tree_has_medium(view_root, 0)
+  let cx = DuvCx::{ size, legacy_medium, compact: size.is_tile(), fills: false, level: false, room: duv_view_room(size), cap: None, lead_rail: None, themed, ground: fn() { if size.is_tile() { duv_card_ground() } else { comma_ui::colors().main_panel_bg } }, out: (0.0, 0.0), medium_side: false, clip_body: None, now: fn() { if static_preview { frozen_now } else { m.clock.get() } }, commit: static_commit, propose, open_link, expand, refresh: refresh_cb, kept, place: duv_places(view_root), roll_refresh, roll_slots, cir: None, media, load_media, app: Some(m) }
   // (a generated card in the chat is a widget at `max-w-110`, never stretched across a wide column; a tile takes
   // its host's bounds; its workspace is as wide as the host's)
   parent.box(fn(host : view::View) -> Unit {
@@ -3684,6 +5260,14 @@ fn declarative_ui_view_node(
     } else if size.is_tile() {
       let _ = duv_tile_part(host, size)
     }
-    duv_render_node(host, view_root, state, cx, 0)
+    let root_cx = if view_root.get_str("type") == Some("surface") {
+      cx
+    } else {
+      let rail = duv_make_lead_rail(host, [view_root], state, cx, cx.room)
+      DuvCx::{ ..cx, lead_rail: Some(rail) }
+    }
+    duv_render_node(host, view_root, state, root_cx, 0)
   })
+  roll_refresh.v = false
+  kept.metric_prune(roll_slots.v)
 }

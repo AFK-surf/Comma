@@ -21,8 +21,7 @@ defmodule SalixStore.AgentVMM.Worker do
     * Salix runs typed runtime operations in a Host session through
       `session_call/5`. The caller connects to the worker's socket itself: no
       operation passes through this server.
-    * `open_iroh_tunnel/3` hands the caller a socket that carries one outbound
-      iroh service tunnel.
+    * Salix signals committed pending commands to the worker that holds the Host.
 
   A Host is connected to one node, and a session is usable only there. Every
   worker joins the `:pg` group of its instance id, and `session_call/5` runs
@@ -129,39 +128,10 @@ defmodule SalixStore.AgentVMM.Worker do
     end
   end
 
-  @doc """
-  Dial the iroh endpoint `endpoint_addr` (its `EndpointAddr` as a JSON map)
-  through this node's worker.
-
-  Returns a connected, passive, binary-mode raw socket owned by the caller.
-  It carries the one `agent-vmm/service-tunnel/1` stream of the tunnel, for at
-  most an hour.
-  """
-  @spec open_iroh_tunnel(map(), pos_integer(), GenServer.server()) ::
-          {:ok, :gen_tcp.socket()} | {:error, term()}
-  def open_iroh_tunnel(endpoint_addr, timeout_ms, server \\ __MODULE__)
-      when is_map(endpoint_addr) and is_integer(timeout_ms) and timeout_ms > 0 do
-    with {:ok, path, token} <- endpoint(server),
-         {:ok, socket} <- connect(path) do
-      request = Jason.encode!(%{token: token, op: "iroh_tunnel", endpoint_addr: endpoint_addr})
-
-      with :ok <- :gen_tcp.send(socket, request),
-           {:ok, reply} <- :gen_tcp.recv(socket, 0, timeout_ms),
-           {:ok, %{"type" => "ready"}} <- Jason.decode(reply),
-           :ok <- :inet.setopts(socket, packet: :raw) do
-        {:ok, socket}
-      else
-        other ->
-          :gen_tcp.close(socket)
-          {:error, tunnel_error(other)}
-      end
-    end
+  @doc false
+  def wake_commands(instance_id, registration_id) do
+    Enum.each(members(instance_id), fn pid -> send(pid, {:command_pending, registration_id}) end)
   end
-
-  defp tunnel_error({:ok, %{"body" => %{"error" => reason}}}) when is_binary(reason),
-    do: {:tunnel_refused, reason}
-
-  defp tunnel_error(_other), do: :gateway_unavailable
 
   defp members(instance_id) do
     :pg.get_members(@pg_scope, {:agent_vmm_worker, instance_id})
@@ -276,6 +246,21 @@ defmodule SalixStore.AgentVMM.Worker do
 
   def handle_info({:EXIT, port, _reason}, %{port: port} = state),
     do: {:noreply, state |> stopped() |> schedule_start()}
+
+  def handle_info({:command_pending, registration_id}, %{port: port} = state)
+      when is_port(port) do
+    Port.command(
+      port,
+      Jason.encode!(%{type: "command_pending", registration_id: registration_id}),
+      [
+        :nosuspend
+      ]
+    )
+
+    {:noreply, state}
+  rescue
+    ArgumentError -> {:noreply, state}
+  end
 
   def handle_info(:start, %{port: nil} = state), do: {:noreply, start_or_retry(state)}
   def handle_info(_message, state), do: {:noreply, state}

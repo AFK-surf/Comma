@@ -153,6 +153,9 @@ defmodule SalixVerifiedKernel.Provider.Error do
     thinking_sig =
       provider == "anthropic" and status == 400 and not over and thinking_signature_invalid?(body)
 
+    model_not_found =
+      status == 400 and not over and not thinking_sig and model_not_found_body?(body)
+
     category =
       cond do
         over -> "context_overflow"
@@ -172,7 +175,41 @@ defmodule SalixVerifiedKernel.Provider.Error do
       |> Map.put("status", status)
       |> Map.put("body", preview(body))
 
-    if thinking_sig, do: Map.put(err, "reason", "thinking_signature_invalid"), else: err
+    err = if thinking_sig, do: Map.put(err, "reason", "thinking_signature_invalid"), else: err
+    if model_not_found, do: Map.put(err, "failure_class", "model_not_found"), else: err
+  end
+
+  defp model_not_found_body?(%{} = payload) do
+    nested = payload["error"] || payload[:error]
+
+    model_not_found_fields?(payload) or
+      (is_map(nested) and model_not_found_fields?(nested))
+  end
+
+  defp model_not_found_body?(body) when is_binary(body) do
+    case JSON.decode(body) do
+      {:ok, %{} = decoded} -> model_not_found_body?(decoded)
+      _ -> false
+    end
+  end
+
+  defp model_not_found_body?(_), do: false
+
+  defp model_not_found_fields?(%{} = map) do
+    Enum.any?(
+      [
+        map["failure_class"] || map[:failure_class],
+        map["code"] || map[:code],
+        map["type"] || map[:type]
+      ],
+      fn
+        value when is_binary(value) ->
+          value |> String.trim() |> String.downcase() == "model_not_found"
+
+        _ ->
+          false
+      end
+    )
   end
 
   def http(provider, status, body), do: {:error, http_error(provider, status, body)}

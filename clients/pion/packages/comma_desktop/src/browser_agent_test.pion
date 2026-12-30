@@ -145,6 +145,7 @@ fn BaRig::open(self : BaRig, url : String) -> (Int, Int) {
   let v = self.ok(id, "open-tab")
   let target = v.get("target").unwrap_or(json::Json::null())
   debug_assert(target.get_str("tabId") == Some(tab.to_string()) && target.get_str("url") == Some(url), "the target: " + comma_protocol::encode(v))
+  debug_assert(signals::untracked(fn() { self.b.model.right_sidebar_open.get() }) && self.b.model.sidebar_view().active() == "page:\{tab}", "open-tab expands the right sidebar to the opened tab")
   (tab, vid)
 }
 
@@ -314,10 +315,9 @@ test "browser agent: open-tab fails with its first load's error; navigate ends o
   debug_assert(r.ok(nav, "navigate").get_str("snapshot") == Some("- link \"Buy\" [e1]"), "the receipt")
   // (visible only while the sidebar shows it)
   browser_front[0] = tab
-  let hidden = r.ok(r.call("list-targets", "{}"), "hidden").get_array("targets").unwrap_or([])
-  r.b.model.right_sidebar_open.set(true)
-  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectBrowserTab(tab)))
   let shown = r.ok(r.call("list-targets", "{}"), "shown").get_array("targets").unwrap_or([])
+  r.b.model.right_sidebar_open.set(false)
+  let hidden = r.ok(r.call("list-targets", "{}"), "hidden").get_array("targets").unwrap_or([])
   let vis = fn(xs : Array[json::Json]) -> Option[Bool] {
     for x in xs {
       if x.get_str("tabId") == Some(ts) {
@@ -558,5 +558,34 @@ test "browser agent: the main window closed: what is pending is answered so, no 
   debug_assert(browser_view_of(tab3) is Some(_), "not closed yet")
   r.t.set_window_state(0, false, false, put_away=true)
   debug_assert(said(shut, "shut") == "The browser tab owner window closed before the tab closed.", "a tab closing")
+  r.t.dispose()
+}
+
+test "browser agent: open-tab on mail/still.fail URL opens a real browser tab and expands the right sidebar" {
+  let r = ba_rig()
+  debug_assert(!signals::untracked(fn() { r.b.model.right_sidebar_open.get() }), "sidebar starts closed")
+  let (tab, _) = r.open("https://mail.google.com/")
+  debug_assert(signals::untracked(fn() { r.b.model.right_sidebar_open.get() }) && r.b.model.sidebar_view().active() == "page:\{tab}", "sidebar expanded to the real browser tab")
+  debug_assert(signals::untracked(fn() { r.b.model.sidebar.tabs.get() }).length() == 0, "not hijacked into a Link tab")
+  r.t.dispose()
+}
+
+test "browser agent: failed open-tab leaves closed sidebar, active tab, and history stream untouched" {
+  let r = ba_rig()
+  let (t1, _) = r.open("https://shop.example/one")
+  let (_t2, _) = r.open("https://shop.example/two")
+  // Select first tab, collapse sidebar, and mark a history stream active.
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectBrowserTab(t1)))
+  r.b.act(comma_app_state::AppAction::ToggleRightSidebar)
+  r.b.model.more.history_stream_active.set(true)
+  debug_assert(!signals::untracked(fn() { r.b.model.right_sidebar_open.get() }) && signals::untracked(fn() { r.b.model.ui.browser_at.get() }) == t1, "precondition: closed on t1")
+  let saved_files = browser_agent_files.copy()
+  browser_agent_files.clear()
+  let err1 = r.ok(r.call("open-tab", "{\"url\":\"https://shop.example/fail\"}"), "no download host")
+  debug_assert(err1.get_str("error") == Some("browser_operation_failed"), "fails closed without download host")
+  debug_assert(!signals::untracked(fn() { r.b.model.right_sidebar_open.get() }), "closed sidebar stays closed")
+  debug_assert(signals::untracked(fn() { r.b.model.ui.browser_at.get() }) == t1 && signals::untracked(fn() { r.b.model.ui.browser_tabs.get() }).length() == 2, "existing tabs and active tab untouched")
+  debug_assert(signals::untracked(fn() { r.b.model.more.history_stream_active.get() }), "history stream untouched")
+  for f in saved_files { browser_agent_files.push(f) }
   r.t.dispose()
 }

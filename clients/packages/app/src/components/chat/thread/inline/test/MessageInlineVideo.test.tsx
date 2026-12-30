@@ -6,6 +6,10 @@ import {
   MediaMenuContext,
   type MediaMenuSource,
 } from "../../../../file-preview/useMediaContextMenu";
+import {
+  ThreadWhiteboardOpenContext,
+  type ThreadWhiteboardOpenTarget,
+} from "../../threadContexts";
 import { MessageInlineVideo } from "../MessageInlineVideo";
 
 afterEach(() => vi.restoreAllMocks());
@@ -133,4 +137,39 @@ it("reads the bytes a part at a time where the host cannot stream, and resolves 
     { source: fileSource, offset: 0, length: chatAttachmentDownloadMaxBytes },
   ]);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("forwards the rendered <video> element when opening in Whiteboard without reading video bytes", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "fileStream"
+        ? { status: "ready", url: "comma-file://stream/clip" }
+        : undefined,
+  });
+  const opened: ThreadWhiteboardOpenTarget[] = [];
+  render(
+    core.wrap(
+      <ThreadWhiteboardOpenContext.Provider value={(target) => opened.push(target)}>
+        <MessageInlineVideo
+          active
+          fromAgent
+          mediaType="video/mp4"
+          onUnavailable={vi.fn()}
+          position={0}
+          source={attachment}
+          testId="inline-video"
+        />
+      </ThreadWhiteboardOpenContext.Provider>
+    )
+  );
+
+  const video = await screen.findByLabelText("original.mp4", { selector: "video" });
+  const wbBtn = await screen.findByRole("button", { name: /whiteboard/i });
+  fireEvent.click(wbBtn);
+
+  expect(opened).toHaveLength(1);
+  expect(opened[0]?.kind).toBe("video");
+  expect(opened[0]?.video).toBe(video);
+  expect(core.sentTo("files.read")).toEqual([]);
+  expect(core.sentTo("files.readRange")).toEqual([]);
 });

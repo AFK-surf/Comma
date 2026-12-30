@@ -24,6 +24,7 @@ defmodule SalixIM.Application do
   defp children do
     [
       SalixIM.ProviderIdentityScanLimiter,
+      SalixIM.Provider.Slack.AudiencePlacement,
       SalixIM.SlackUserProfileCache,
       SalixIM.ChatPresence.InstallationCache,
       SalixIM.Provider.Feishu.API,

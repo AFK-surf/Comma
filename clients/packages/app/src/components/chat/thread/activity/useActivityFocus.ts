@@ -23,11 +23,13 @@ import {
 import {
   CHAT_MEDIA_KINDS,
   generatedMediaKindOf,
+  hasAssistantMediaAfterMessage,
   NO_GENERATORS,
   type DelegatedMedia,
 } from "./chatMediaGeneration";
 
 const NO_IDS: readonly string[] = [];
+const NO_TASKS: readonly ChatCreatedTask[] = [];
 const NO_WORKERS: ReadonlyMap<string, ActivityFocusWorker | null> = new Map();
 
 /**
@@ -145,6 +147,7 @@ function useTaskTitles(
           ...(summary.image_generation === true && !summary.mini_app
             ? { imageGeneration: true }
             : {}),
+          ...(summary.mini_app ? { miniApp: true } : {}),
           ...(summary.title ? { title: summary.title } : {}),
         });
     }
@@ -223,26 +226,35 @@ const WRAP_UP_GRACE_MS = 60_000;
 const NO_DELEGATED_MEDIA: DelegatedMedia = {
   generators: NO_GENERATORS,
   handingOff: new Set(),
+  handingOffTasks: NO_GENERATORS,
+};
+
+type DelegatedHandoff = {
+  readonly id: string;
+  readonly key: string;
+  readonly kind: ChatMediaKind;
+  readonly status: "in_progress" | "needs_review";
 };
 
 /**
- * The media that this turn's Tasks make for the chat. A Task says so with the
- * tool its Worker runs now; one made for an image says it from its start
+ * The media that this chat's delegated Tasks make. A Task says so with the tool
+ * its Worker runs now; one made for an image says it from its start
  * (`imageGeneration`). What a Task made stays awaited through its handoff: a
- * short while after its tool ends, and until the Router, awake, delivers it.
+ * short while after its tool ends, and while the Router is actively consuming
+ * that Task's report.
  */
 export function useDelegatedMediaGeneration({
+  conversationKey,
   createdTasks,
   enabled,
-  groupId,
   messages,
   participantStatus,
   activityFocus,
 }: {
+  conversationKey?: string | undefined;
   createdTasks: readonly ChatCreatedTask[];
   enabled: boolean;
-  groupId: string;
-  messages: readonly ChatMessage[];
+  messages?: readonly ChatMessage[] | undefined;
   participantStatus: ChatParticipantStatus | undefined;
   activityFocus: ActivityFocus | undefined;
 }): DelegatedMedia {
@@ -251,92 +263,216 @@ export function useDelegatedMediaGeneration({
     () => focusTasks?.map((task) => task.conversationId) ?? NO_IDS,
     [focusTasks]
   );
-  const { summaries } = useTaskSummariesState(groupId, focusIds);
-  const turnKey = useMemo(
-    () => (enabled ? focusTurnKey(messages) : undefined),
-    [enabled, messages]
-  );
 
-  // What each Task was seen making in a turn: a tool that ended says nothing. A
-  // render only adds, so one that React throws away takes nothing from the next.
-  const [made] = useState(() => new Set<string>());
-  useEffect(() => {
-    for (const key of made) if (!key.startsWith(`${turnKey} `)) made.delete(key);
-  }, [made, turnKey]);
+  // Fill any remaining taskWorkers feed slots (up to MAX_FOCUS_TASK_FEEDS) with
+  // still-running non-imageGeneration createdTasks outside activityFocus so
+  // earlier-turn video/audio tasks keep live Worker tool updates during Router
+  // thinking/following/waiting without altering ActivityLine's displayed focus.
+  const extraFeedTasks = useMemo(() => {
+    if (!enabled) return NO_TASKS;
+    const room = MAX_FOCUS_TASK_FEEDS - focusIds.length;
+    if (room <= 0) return NO_TASKS;
+    const focused = new Set(focusIds);
+    const candidates = createdTasks.filter(
+      (task) =>
+        task.statusBucket === "in_progress" &&
+        !focused.has(task.conversationId) &&
+        !task.miniApp &&
+        !task.imageGeneration &&
+        Boolean(task.groupId)
+    );
+    return candidates.length > 0 ? candidates.slice(-room) : NO_TASKS;
+  }, [createdTasks, enabled, focusIds]);
+  const extraWorkers = useGroupedTaskParticipantFeeds(extraFeedTasks);
 
-  const { generators, handoffs } = useMemo(() => {
+  // What each Task was seen making: a tool that ended says nothing. A render
+  // only adds, so one that React throws away takes nothing from the next.
+  const scope = conversationKey ?? "";
+  const [scoped, setScoped] = useState(() => ({
+    expired: new Set<string>(),
+    made: new Set<string>(),
+    scope,
+  }));
+  const current =
+    scoped.scope === scope
+      ? scoped
+      : { expired: new Set<string>(), made: new Set<string>(), scope };
+  if (current !== scoped) setScoped(current);
+  const { expired, made } = current;
+
+  const routerWorkingIds =
+    participantStatus?.state === "active" && participantStatus.loopWake !== true
+      ? participantStatus.workingConversationIds
+      : undefined;
+
+  const { generators, handoffs, alive } = useMemo(() => {
     const making: Partial<Record<ChatMediaKind, string[]>> = {};
-    const ended: string[] = [];
-    const turnOf = new Map(
-      createdTasks.map((task) => [task.conversationId, task.requestTurnKey])
+    const ended: DelegatedHandoff[] = [];
+    const kept = new Set<string>();
+    const messageIdByTask = new Map(
+      createdTasks.map((task) => [task.conversationId, task.messageId])
     );
     const follow = (
       task: ActivityFocusTaskRef,
-      worker?: ActivityFocusTask["worker"]
+      worker?: ActivityFocusTask["worker"] | null
     ) => {
       const id = task.conversationId;
-      if (summaries.get(id)?.mini_app) return;
+      if (task.miniApp) return;
       const running = worker?.active
         ? generatedMediaKindOf(worker.toolName)
         : undefined;
       for (const kind of CHAT_MEDIA_KINDS) {
         const key = `${kind}:${id}`;
         const meant = kind === "image" && task.imageGeneration === true;
-        if (running === kind || (meant && task.statusBucket === "in_progress")) {
-          made.add(`${turnKey} ${key}`);
+        if (
+          running === kind ||
+          (meant &&
+            task.statusBucket === "in_progress" &&
+            (made.has(key) ||
+              !hasAssistantMediaAfterMessage(
+                messages,
+                messageIdByTask.get(id),
+                "image"
+              )))
+        ) {
+          made.add(key);
+          kept.add(key);
           const keys = (making[kind] ??= []);
           if (!keys.includes(`task:${id}`)) keys.push(`task:${id}`);
         } else if (
-          made.has(`${turnKey} ${key}`) &&
+          made.has(key) &&
           (task.statusBucket === "in_progress" ||
             task.statusBucket === "needs_review") &&
-          !ended.some((handoff) => handoff.startsWith(`${key}:`))
+          !ended.some((handoff) => handoff.kind === kind && handoff.id === id)
         ) {
-          ended.push(`${key}:${task.statusBucket}`);
+          kept.add(key);
+          // Do not reopen a fresh needs_review timer after in_progress wrap-up already expired.
+          if (
+            task.statusBucket === "needs_review" &&
+            expired.has(`${key}:in_progress`) &&
+            routerWorkingIds?.includes(id) !== true
+          ) {
+            continue;
+          }
+          ended.push({
+            id,
+            key: `${key}:${task.statusBucket}`,
+            kind,
+            status: task.statusBucket,
+          });
         }
       }
     };
     // The focus knows the Worker, so it speaks first for a Task both name.
     for (const task of focusTasks ?? []) {
-      const taskTurn = turnOf.get(task.conversationId);
-      if (turnKey && taskTurn && taskTurn !== turnKey) continue;
       follow(task, task.worker);
     }
     const focused = new Set(focusIds);
     for (const task of enabled ? createdTasks : []) {
       if (focused.has(task.conversationId)) continue;
-      if (turnKey && task.requestTurnKey !== turnKey) continue;
-      follow(task);
+      follow(task, extraWorkers.get(task.conversationId));
     }
     return {
       generators: Object.keys(making).length > 0 ? making : NO_GENERATORS,
       handoffs: ended,
+      alive: kept,
     };
-  }, [createdTasks, enabled, focusIds, focusTasks, made, summaries, turnKey]);
+  }, [
+    createdTasks,
+    enabled,
+    expired,
+    extraWorkers,
+    focusIds,
+    focusTasks,
+    made,
+    messages,
+    routerWorkingIds,
+  ]);
 
-  const handoffKey =
-    handoffs.length > 0 ? `${turnKey ?? ""} ${handoffs.join(" ")}` : "";
-  const [expiredKey, setExpiredKey] = useState("");
+  // Prune finished/dropped tasks only while enabled so temporary surface pauses
+  // (e.g. opening Settings or collapsing FloatingRouterChat) preserve `made`.
   useEffect(() => {
-    if (!handoffKey) {
-      setExpiredKey("");
-      return undefined;
+    if (!enabled) return;
+    for (const key of made) if (!alive.has(key)) made.delete(key);
+    let droppedExpired = false;
+    for (const key of expired) {
+      const taskKey = key.slice(0, key.lastIndexOf(":"));
+      if (!alive.has(taskKey)) droppedExpired = true;
     }
-    const grace = handoffKey.includes(":in_progress")
-      ? WRAP_UP_GRACE_MS
-      : DELIVERY_GRACE_MS;
-    return uiClock.after(grace, () => setExpiredKey(handoffKey));
-  }, [handoffKey]);
-  const held = handoffKey !== expiredKey || participantStatus?.state === "active";
+    if (droppedExpired) {
+      setScoped((prev) => {
+        if (prev.scope !== scope) return prev;
+        const nextExpired = new Set<string>();
+        for (const key of prev.expired) {
+          const taskKey = key.slice(0, key.lastIndexOf(":"));
+          if (alive.has(taskKey)) nextExpired.add(key);
+        }
+        return { ...prev, expired: nextExpired };
+      });
+    }
+  }, [alive, enabled, expired, made, scope]);
 
-  return useMemo(() => {
-    if (generators === NO_GENERATORS && !handoffKey) return NO_DELEGATED_MEDIA;
-    const handingOff = new Set<ChatMediaKind>();
-    for (const kind of CHAT_MEDIA_KINDS) {
-      if (held && handoffKey.split(" ").some((part) => part.startsWith(`${kind}:`))) {
-        handingOff.add(kind);
+  const [timers] = useState(() => new Map<string, () => void>());
+  useEffect(
+    () => () => {
+      for (const cancel of timers.values()) cancel();
+      timers.clear();
+    },
+    [timers]
+  );
+
+  const pendingHandoffs = useMemo(
+    () => handoffs.filter((handoff) => !expired.has(handoff.key)),
+    [expired, handoffs]
+  );
+  useEffect(() => {
+    if (!enabled) return;
+    const activeKeys = new Set(pendingHandoffs.map((h) => `${scope}\0${h.key}`));
+    for (const [timerKey, cancel] of timers) {
+      if (!activeKeys.has(timerKey)) {
+        cancel();
+        timers.delete(timerKey);
       }
     }
-    return { generators, handingOff };
-  }, [generators, handoffKey, held]);
+    for (const handoff of pendingHandoffs) {
+      const timerKey = `${scope}\0${handoff.key}`;
+      if (timers.has(timerKey)) continue;
+      const grace =
+        handoff.status === "in_progress" ? WRAP_UP_GRACE_MS : DELIVERY_GRACE_MS;
+      timers.set(
+        timerKey,
+        uiClock.after(grace, () => {
+          timers.delete(timerKey);
+          setScoped((prev) => {
+            if (prev.scope !== scope || prev.expired.has(handoff.key)) return prev;
+            const nextExpired = new Set(prev.expired);
+            nextExpired.add(handoff.key);
+            return { ...prev, expired: nextExpired };
+          });
+        })
+      );
+    }
+  }, [enabled, pendingHandoffs, scope, timers]);
+
+  return useMemo(() => {
+    const handingOff = new Set<ChatMediaKind>();
+    let handingOffTasks: Partial<Record<ChatMediaKind, string[]>> | undefined;
+    for (const handoff of handoffs) {
+      const held =
+        !expired.has(handoff.key) || routerWorkingIds?.includes(handoff.id) === true;
+      if (!held) continue;
+      handingOff.add(handoff.kind);
+      const list = ((handingOffTasks ??= {})[handoff.kind] ??= []);
+      const taskKey = `task:${handoff.id}`;
+      if (!list.includes(taskKey)) list.push(taskKey);
+    }
+    if (generators === NO_GENERATORS && handingOff.size === 0) {
+      return NO_DELEGATED_MEDIA;
+    }
+    return {
+      generators,
+      handingOff,
+      handingOffTasks: handingOffTasks ?? NO_GENERATORS,
+    };
+  }, [expired, generators, handoffs, routerWorkingIds]);
 }

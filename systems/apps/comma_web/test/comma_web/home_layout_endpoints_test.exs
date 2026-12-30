@@ -240,7 +240,7 @@ defmodule CommaWeb.HomeLayoutEndpointsTest do
     seed_keys1 =
       layout1["widgets"] |> Enum.map(& &1["seed_key"]) |> Enum.reject(&is_nil/1) |> Enum.sort()
 
-    assert seed_keys1 == ["default:next_holiday", "default:weather"]
+    assert seed_keys1 == ["builtin:meetings", "default:next_holiday", "default:weather"]
 
     # Reload is strictly idempotent with identical revision
     conn2 =
@@ -312,7 +312,7 @@ defmodule CommaWeb.HomeLayoutEndpointsTest do
     seed_keys1 =
       snap1["widgets"] |> Enum.map(& &1["seed_key"]) |> Enum.reject(&is_nil/1) |> Enum.sort()
 
-    assert seed_keys1 == ["default:next_holiday", "default:weather"]
+    assert seed_keys1 == ["builtin:meetings", "default:next_holiday", "default:weather"]
     assert is_integer(snap1["defaults_seeded_at"])
     weather1 = Enum.find(snap1["widgets"], &(&1["seed_key"] == "default:weather"))
     assert weather1["state_json"]["temperature"] == 21
@@ -467,5 +467,215 @@ defmodule CommaWeb.HomeLayoutEndpointsTest do
 
     assert conn_patch_after_undo.status == 200
     assert Jason.decode!(conn_patch_after_undo.resp_body)["widget"]["title"] == "Owned Monitor v2"
+  end
+
+  test "a competing edit between refresh read and write returns a conflict" do
+    ws = unique_workspace()
+    group = ws["default_group_id"]
+    holiday = Comma.HomeOnboarding.Holidays.build_widget_spec(%{country: "US"}, ~D[2026-01-01])
+    {:ok, [card]} = HomeWidgets.seed_widgets(group, [holiday])
+    owner = self()
+    key = {__MODULE__, owner}
+
+    # Interleave a real edit after the first read, before the refresh can save its snapshot.
+    handler = fn _, _, meta, _ ->
+      if self() == owner and meta.source == "home_widgets" do
+        :telemetry.detach(key)
+        HomeWidgets.update(group, card["id"], %{"title" => "My holiday"})
+      end
+    end
+
+    :ok = :telemetry.attach(key, [:salix_store, :repo, :query], handler, nil)
+
+    try do
+      response = HomeLayoutEndpoints.refresh_widget(conn(:post, "/"), %{}, ws, card["id"])
+      assert response.status == 409
+      assert Jason.decode!(response.resp_body)["error"] == "conflict"
+      assert {:ok, %{"title" => "My holiday"}} = HomeWidgets.get(group, card["id"])
+      refute CommaWeb.HomeWidgetRefresh.inflight?(group, card["id"])
+    after
+      :telemetry.detach(key)
+    end
+  end
+
+  test "reorder and record writes return the viewer's localized card" do
+    ws = unique_workspace()
+    group = ws["default_group_id"]
+    user = %{"id" => "viewer", "locale" => "zh-CN"}
+    [app] = Comma.HomeOnboarding.plugin_specs("feishu")
+    {:ok, [card]} = HomeWidgets.seed_widgets(group, [app])
+    item = Map.take(card, ["id", "space_id"]) |> Map.put("sort_order", 7)
+
+    reordered =
+      HomeLayoutEndpoints.reorder_widgets(conn(:post, "/"), ws, %{"items" => [item]}, user)
+
+    assert reordered.status == 200
+    [moved] = Jason.decode!(reordered.resp_body)["widgets"]
+
+    saved =
+      HomeLayoutEndpoints.upsert_widget_records(conn(:post, "/"), user, ws, card["id"], %{
+        "records" => %{"q1" => "done"}
+      })
+
+    assert saved.status == 200
+
+    for widget <- [moved, Jason.decode!(saved.resp_body)["widget"]] do
+      assert widget["title"] == "飞书"
+      assert widget["ui_payload"]["view"]["subtitle"] == "未读消息和待审批事项"
+      assert widget["workspace_id"] == ws["id"]
+    end
+
+    assert {:ok, %{"title" => "Feishu", "view_rev" => 1}} = HomeWidgets.get(group, card["id"])
+  end
+
+  test "PATCH and stale PATCH project the same card without storing the viewer language" do
+    ws = unique_workspace()
+    group = ws["default_group_id"]
+    user = %{"locale" => "zh-CN"}
+    [app] = Comma.HomeOnboarding.plugin_specs("feishu")
+    {:ok, [card]} = HomeWidgets.seed_widgets(group, [app])
+    patch = %{"sort_order" => 7, "expected_revision" => card["revision"]}
+
+    for {status, field} <- [{200, "widget"}, {409, "latest"}] do
+      response =
+        conn(:patch, "/")
+        |> put_req_header("accept-language", "en-US")
+        |> HomeLayoutEndpoints.update_widget(ws, card["id"], patch, user)
+
+      assert response.status == status
+      widget = Jason.decode!(response.resp_body)[field]
+      assert widget["title"] == "飞书"
+      assert widget["ui_payload"]["view"]["subtitle"] == "未读消息和待审批事项"
+      assert widget["workspace_id"] == ws["id"]
+      assert widget["view_rev"] == 1
+    end
+
+    {:ok, widgets} = HomeWidgets.list(group)
+    stored = Enum.find(widgets, &(&1["id"] == card["id"]))
+    assert stored["view_rev"] == 1
+    assert stored["title"] == "Feishu"
+    assert stored["ui_payload"] == card["ui_payload"]
+  end
+
+  defmodule LocaleSwitchAdapter do
+    # Advance only when Plug writes a frame, so the account changes between events.
+    defdelegate send_chunked(state, status, headers), to: Plug.Adapters.Test.Conn
+    defdelegate get_http_protocol(state), to: Plug.Adapters.Test.Conn
+
+    def chunk(%{locales: [locale | rest]} = state, body) do
+      {:ok, _} = Comma.Accounts.update_user(state.user_id, %{"locale" => locale})
+      send(self(), {:home_layout_changed, state.event})
+      Plug.Adapters.Test.Conn.chunk(%{state | locales: rest}, body)
+    end
+
+    def chunk(%{locales: []} = state, body) do
+      send(self(), {SalixWeb.EventStream, :draining})
+      Plug.Adapters.Test.Conn.chunk(state, body)
+    end
+  end
+
+  test "one Home stream follows English, Chinese and English without rewriting the card" do
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Comma.Repo, shared: true)
+    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
+    ws = unique_workspace()
+    group = ws["default_group_id"]
+    {:ok, user} = Comma.Accounts.create_user(%{"email" => "stream-#{group}@comma.test"})
+    {:ok, user} = Comma.Accounts.update_user(user["id"], %{"locale" => "en"})
+    [app] = Comma.HomeOnboarding.plugin_specs("feishu")
+    {:ok, [card]} = HomeWidgets.seed_widgets(group, [app])
+    base = conn(:get, "/") |> put_req_header("cf-ipcountry", "US")
+    {_, state} = base.adapter
+
+    state =
+      Map.merge(state, %{
+        user_id: user["id"],
+        locales: ["en", "zh-CN", "en"],
+        event: %{"widget" => card, "widgets" => [card]}
+      })
+
+    stream = %{base | adapter: {LocaleSwitchAdapter, state}}
+    frames = HomeLayoutEndpoints.events(stream, user, %{}, ws).resp_body
+
+    [first, chinese, last] =
+      for [_, data] <- Regex.scan(~r/event: layout_changed\ndata: (.+)\n\n/, frames),
+          do: Jason.decode!(data)
+
+    assert first == last
+
+    for widget <- [first["widget"], hd(first["widgets"])] do
+      assert widget["title"] == "Feishu"
+      assert widget["ui_payload"] == card["ui_payload"]
+      view = widget["ui_payload"]["view"]
+      assert view["subtitle"] == "Unread messages & pending approvals"
+      [_, button] = view["children"]
+      assert button["label"] == "Update now"
+      assert button["action"] == %{"refresh" => true}
+    end
+
+    for widget <- [chinese["widget"], hd(chinese["widgets"])] do
+      assert widget["title"] == "飞书"
+      view = widget["ui_payload"]["view"]
+      assert view["subtitle"] == "未读消息和待审批事项"
+      [body, button] = view["children"]
+      assert body["text"] =~ "未读的飞书消息"
+      assert button["label"] == "立即更新"
+      assert button["action"] == %{"refresh" => true}
+    end
+
+    assert {:ok, stored} = HomeWidgets.get(group, card["id"])
+
+    assert Map.take(stored, ~w(title ui_payload view_rev)) ==
+             Map.take(card, ~w(title ui_payload view_rev))
+  end
+
+  test "account locale wins for GET, snapshot, both incremental shapes and manual refresh" do
+    ws = unique_workspace()
+    group = ws["default_group_id"]
+    user = %{"id" => "viewer", "locale" => "zh-CN"}
+
+    base =
+      conn(:get, "/")
+      |> put_req_header("cf-ipcountry", "US")
+      |> put_req_header("accept-language", "en-US")
+
+    [app] = Comma.HomeOnboarding.plugin_specs("feishu")
+    holiday = Comma.HomeOnboarding.Holidays.build_widget_spec(%{country: "US"}, ~D[2026-01-01])
+    {:ok, seeded} = HomeWidgets.seed_widgets(group, [app, holiday])
+    card = Enum.find(seeded, &(&1["seed_key"] == "app:feishu"))
+    calendar = Enum.find(seeded, &(&1["seed_key"] == "default:next_holiday"))
+    layout = HomeLayoutEndpoints.get_layout(base, ws, user).resp_body |> Jason.decode!()
+    assert Enum.any?(layout["widgets"], &(&1["title"] == "飞书"))
+
+    assert Enum.any?(
+             layout["widgets"],
+             &(&1["seed_key"] == "builtin:meetings" and &1["title"] == "会议")
+           )
+
+    send(self(), {:home_layout_changed, %{"widget" => card, "widgets" => [card]}})
+    send(self(), {SalixWeb.EventStream, :draining})
+    frames = HomeLayoutEndpoints.events(base, user, %{}, ws).resp_body
+
+    [snapshot, change] =
+      for [_, data] <- Regex.scan(~r/data: (.+)\n\n/, frames), do: Jason.decode!(data)
+
+    assert Enum.any?(snapshot["widgets"], &(&1["title"] == "飞书"))
+    assert change["widget"]["title"] == "飞书"
+    assert hd(change["widgets"])["title"] == "飞书"
+
+    body =
+      HomeLayoutEndpoints.refresh_widget(base, user, ws, calendar["id"]).resp_body
+      |> Jason.decode!()
+
+    assert body["widget"]["title"] =~ ~r/\p{Han}/u
+    assert body["widget"]["state_json"]["country"] == "US"
+    assert is_integer(body["widget"]["state_json"]["_refreshed_at"])
+    {:ok, stored} = HomeWidgets.list(group)
+
+    for original <- [calendar, card] do
+      current = Enum.find(stored, &(&1["id"] == original["id"]))
+      assert current["title"] == original["title"]
+      assert current["ui_payload"] == original["ui_payload"]
+      assert current["view_rev"] == 1
+    end
   end
 end

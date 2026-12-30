@@ -139,7 +139,6 @@ if [ -d "$bundle/Contents/Resources" ]; then
     check_exec "$res/node/bin/node" "comma-station bundled node"
     check_file_nonempty "$res/station/main.js" "comma-station main.js"
     check_exec "$res/native/darwin/$arch/synch" "synch ($arch)"
-    check_exec "$res/native/darwin/$arch/opendropkit" "opendropkit ($arch)"
     check_exec "$res/native/macos/CommaSleepGuard" "CommaSleepGuard daemon"
     # The notch's helper and Proactivity's (src/helpers_host.pion looks for them in the package alone on macOS).
     notch="$res/native/darwin/$arch/NotchHost"

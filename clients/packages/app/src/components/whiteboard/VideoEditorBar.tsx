@@ -18,12 +18,11 @@ import {
   ArrowRedoIcon,
   ArrowsRepeatIcon,
   ArrowUndoIcon,
-  CrossLargeIcon,
   PauseIcon,
   PlayIcon,
   ResetIcon,
+  VolumeHighIcon,
   VolumeOffIcon,
-  VolumeUpIcon,
 } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -45,7 +44,6 @@ import {
   type RefObject,
 } from "react";
 import {
-  formatVideoTime,
   MIN_VIDEO_TRIM_MS,
   WHITEBOARD_VIDEO_SPEEDS,
   type WhiteboardVideoPlaybackRate,
@@ -235,6 +233,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
   const handleStartRef = useRef<HTMLDivElement | null>(null);
   const handleEndRef = useRef<HTMLDivElement | null>(null);
   const currentLabelRef = useRef<HTMLSpanElement | null>(null);
+  const totalLabelRef = useRef<HTMLSpanElement | null>(null);
   const [trackW, setTrackW] = useState(() =>
     Math.max(0, Math.min(barWidth, VIDEO_EDITOR_BAR_MAX_W) - 28)
   );
@@ -292,6 +291,11 @@ export const VideoEditorBar = memo(function VideoEditorBar({
     if (handleEndRef.current) {
       handleEndRef.current.style.transform = `translate3d(${(fe - 1) * 100}%, 0, 0)`;
     }
+    const tot = totalLabelRef.current;
+    if (tot) {
+      const text = formatPlayheadTime(Math.max(0, e - s));
+      if (tot.textContent !== text) tot.textContent = text;
+    }
   };
 
   const applyPlayhead = (ms: number) => {
@@ -313,7 +317,8 @@ export const VideoEditorBar = memo(function VideoEditorBar({
     }
     const cur = currentLabelRef.current;
     if (cur) {
-      const text = formatVideoTime(Math.max(0, ms - s));
+      const activeStart = dragRef.current ? dragRef.current.startMs : s;
+      const text = formatPlayheadTime(Math.max(0, ms - activeStart));
       if (cur.textContent !== text) cur.textContent = text;
     }
   };
@@ -459,11 +464,12 @@ export const VideoEditorBar = memo(function VideoEditorBar({
   });
 
   // Layout tiers by bar width: never wrap, never overlap
-  const showTitle = barWidth >= 480;
-  const splitLabel = barWidth >= 560;
-  // Below 420px the 4px button gaps leave no room for the total time and dividers
-  const showTotal = barWidth >= 420;
-  const showDividers = barWidth >= 420;
+  const showTitle = barWidth >= (isTrimmed ? 680 : 580);
+  const splitLabel = barWidth >= (isTrimmed ? 520 : 480);
+  const resetLabel = barWidth >= 520;
+  // Below 460px keep elapsed time only so narrow bars never crowd
+  const showTotal = barWidth >= 460;
+  const showDividers = barWidth >= 440;
   const symmetric = barWidth >= 360;
 
   const ticks = computeRulerTicks(durationMs, trackW);
@@ -506,7 +512,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
       {showTitle ? (
         <>
           <span
-            className="max-w-[140px] min-w-0 truncate text-sm font-medium text-primary"
+            className="max-w-[108px] min-w-0 truncate text-sm font-medium text-primary"
             data-testid="whiteboard-video-editor-title"
           >
             {title}
@@ -535,7 +541,11 @@ export const VideoEditorBar = memo(function VideoEditorBar({
           {showDividers ? <BarDivider /> : null}
           {splitLabel ? (
             <Tooltip
-              content={messages.whiteboard_video_split()}
+              content={
+                canSplit
+                  ? messages.whiteboard_video_split()
+                  : messages.whiteboard_video_split_hint()
+              }
               placement="top"
               shortcut="S"
             >
@@ -556,7 +566,11 @@ export const VideoEditorBar = memo(function VideoEditorBar({
             </Tooltip>
           ) : (
             <BarIconButton
-              label={messages.whiteboard_video_split()}
+              label={
+                canSplit
+                  ? messages.whiteboard_video_split()
+                  : messages.whiteboard_video_split_hint()
+              }
               icon={<VideoSplitIcon />}
               shortcut="S"
               isDisabled={isBusy || !canSplit}
@@ -565,13 +579,32 @@ export const VideoEditorBar = memo(function VideoEditorBar({
             />
           )}
           {isTrimmed ? (
-            <BarIconButton
-              label={messages.whiteboard_video_reset_trim()}
-              icon={<ResetIcon />}
-              isDisabled={isBusy}
-              testId="whiteboard-video-reset-trim"
-              onPress={onResetTrim}
-            />
+            resetLabel ? (
+              <Tooltip content={messages.whiteboard_video_reset_trim()} placement="top">
+                <Button
+                  hierarchy="tertiary-gray"
+                  size="medium"
+                  isDisabled={isBusy}
+                  aria-label={messages.whiteboard_video_reset_trim()}
+                  className={cx(
+                    "shrink-0 rounded-md px-sm text-secondary hover:text-primary",
+                    whiteboardToolbarButtonFocusClasses
+                  )}
+                  data-testid="whiteboard-video-reset-trim"
+                  onPress={onResetTrim}
+                >
+                  {messages.whiteboard_video_reset()}
+                </Button>
+              </Tooltip>
+            ) : (
+              <BarIconButton
+                label={messages.whiteboard_video_reset_trim()}
+                icon={<ResetIcon />}
+                isDisabled={isBusy}
+                testId="whiteboard-video-reset-trim"
+                onPress={onResetTrim}
+              />
+            )
           ) : null}
         </>
       ) : null}
@@ -579,14 +612,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
   );
 
   const center = (
-    <div className="flex items-center justify-self-center gap-xs">
-      <span
-        ref={currentLabelRef}
-        className="w-[38px] text-end text-xs font-medium text-primary tabular-nums"
-        data-testid="whiteboard-video-time-current"
-      >
-        {formatVideoTime(Math.max(0, currentTimeMs - startMs))}
-      </span>
+    <div className="flex items-center justify-self-center gap-sm">
       <Tooltip content={playLabel} placement="top" shortcut="Space">
         <Button
           hierarchy="tertiary-gray"
@@ -604,14 +630,29 @@ export const VideoEditorBar = memo(function VideoEditorBar({
           onPress={onTogglePlay}
         />
       </Tooltip>
-      {showTotal ? (
+      <div className="flex items-center gap-xs">
         <span
-          className="w-[38px] text-start text-xs font-medium text-tertiary tabular-nums"
-          data-testid="whiteboard-video-time-total"
+          ref={currentLabelRef}
+          className="text-xs font-medium text-primary tabular-nums"
+          data-testid="whiteboard-video-time-current"
         >
-          {formatVideoTime(effectiveDuration)}
+          {formatPlayheadTime(Math.max(0, currentTimeMs - startMs))}
         </span>
-      ) : null}
+        {showTotal ? (
+          <>
+            <span aria-hidden className="text-xs text-quaternary">
+              /
+            </span>
+            <span
+              ref={totalLabelRef}
+              className="text-xs font-medium text-tertiary tabular-nums"
+              data-testid="whiteboard-video-time-total"
+            >
+              {formatPlayheadTime(effectiveDuration)}
+            </span>
+          </>
+        ) : null}
+      </div>
     </div>
   );
 
@@ -680,7 +721,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
       />
       <BarIconButton
         label={muteLabel}
-        icon={muted ? <VolumeOffIcon /> : <VolumeUpIcon />}
+        icon={muted ? <VolumeOffIcon /> : <VolumeHighIcon />}
         shortcut="M"
         active={muted}
         isDisabled={isBusy}
@@ -688,13 +729,25 @@ export const VideoEditorBar = memo(function VideoEditorBar({
         onPress={onToggleMute}
       />
       {showDividers ? <BarDivider /> : null}
-      <BarIconButton
-        label={messages.whiteboard_video_editor_close()}
-        icon={<CrossLargeIcon />}
+      <Tooltip
+        content={messages.whiteboard_video_editor_close()}
+        placement="top"
         shortcut="Esc"
-        testId="whiteboard-video-editor-close"
-        onPress={onClose}
-      />
+      >
+        <Button
+          hierarchy="primary"
+          size="medium"
+          aria-label={messages.whiteboard_video_done()}
+          data-testid="whiteboard-video-editor-close"
+          className={cx(
+            "shrink-0 rounded-md bg-fg-primary px-md text-xs font-medium text-[color:var(--color-bg-primary)] hover:opacity-90",
+            whiteboardToolbarButtonFocusClasses
+          )}
+          onPress={onClose}
+        >
+          {messages.whiteboard_video_done()}
+        </Button>
+      </Tooltip>
     </div>
   );
 
@@ -835,7 +888,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
                 >
                   <button
                     type="button"
-                    aria-label="Trim start"
+                    aria-label={messages.video_trim_start()}
                     data-testid="whiteboard-trim-handle-start"
                     className={cx(
                       "pointer-events-auto absolute inset-y-0 left-0 flex cursor-ew-resize touch-none items-center justify-center rounded-s-lg outline-none",
@@ -854,7 +907,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
                 >
                   <button
                     type="button"
-                    aria-label="Trim end"
+                    aria-label={messages.video_trim_end()}
                     data-testid="whiteboard-trim-handle-end"
                     className={cx(
                       "pointer-events-auto absolute inset-y-0 right-0 flex cursor-ew-resize touch-none items-center justify-center rounded-e-lg outline-none",

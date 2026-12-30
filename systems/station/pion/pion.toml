@@ -14,6 +14,8 @@ members = [
   "packages/agent_supervisor",
   "packages/station_tasks_core",
   "packages/station_cli",
+  "packages/station_mesh",
+  "packages/station_vmm",
   "store_s2b_probe",
 ]
 default-members = [
@@ -30,10 +32,12 @@ default-members = [
   "packages/agent_supervisor",
   "packages/station_tasks_core",
   "packages/station_cli",
+  "packages/station_mesh",
+  "packages/station_vmm",
 ]
 
 [native]
-allow_deps = ["crypto_accel", "comma_tls"]
+allow_deps = ["crypto_accel", "comma_tls", "netwatch", "tcp", "fs_ops", "udp"]
 
 [workspace.dependencies]
 net = { std = true }
@@ -47,14 +51,14 @@ rand = { std = true }
 regex = { std = true }
 dial = { std = true }
 tls = { std = true }
-udp = { std = true }
+udp = { git = "https://github.com/AFK-surf/pion-native.git", rev = "51ba77aed6add8ead27c76680767fd9c550e59b3", subdir = "packages/udp" }
 thread = { std = true }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
-flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.17", subdir = "packages/flate" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.3", subdir = "packages/base64" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.18", subdir = "packages/flate" }
 zstd = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "zstd-v0.3.2", subdir = "packages/zstd" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.8", subdir = "packages/crypto" }
-crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.17", subdir = "packages/crypto_accel" }
-websocket = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "websocket-v0.3.2", subdir = "packages/websocket" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.12", subdir = "packages/crypto" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.21", subdir = "packages/crypto_accel" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "websocket-v0.3.3", subdir = "packages/websocket" }
 base_codec = { path = "packages/base_codec" }
 station_fs_ops = { path = "packages/station_fs_ops" }
 host_shim = { path = "packages/host_shim" }
@@ -65,4 +69,27 @@ station_sys = { path = "packages/station_sys" }
 agent_supervisor = { path = "packages/agent_supervisor" }
 station_tasks_core = { path = "packages/station_tasks_core" }
 station_cli = { path = "packages/station_cli" }
+station_mesh = { path = "packages/station_mesh" }
+station_vmm = { path = "packages/station_vmm" }
 comma_tls = { path = "../../../clients/pion/packages/comma_tls" }
+comma_mesh = { path = "../../../clients/pion/packages/comma_mesh" }
+iroh_endpoint = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_endpoint-v0.3.18", subdir = "packages/iroh_endpoint" }
+quic = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "quic-v0.3.37", subdir = "packages/quic" }
+iroh_relay = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_relay-v0.1.2", subdir = "packages/iroh_relay" }
+mdns = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mdns-v0.2.1", subdir = "packages/mdns" }
+mainline_dht = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mainline_dht-v0.1.4", subdir = "packages/mainline_dht" }
+stun = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "stun-v0.1.4", subdir = "packages/stun" }
+disco = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "disco-v0.1.4", subdir = "packages/disco" }
+portmapper = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "portmapper-v0.1.2", subdir = "packages/portmapper" }
+asn1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "asn1-v0.1.3", subdir = "packages/asn1" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.15", subdir = "packages/tls13" }
+dns = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dns-v0.2.1", subdir = "packages/dns" }
+hpke = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "hpke-v0.2.1", subdir = "packages/hpke" }
+mlkem_core = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mlkem_core-v0.2.1", subdir = "packages/mlkem_core" }
+mlkem768 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mlkem768-v0.2.1", subdir = "packages/mlkem768" }
+mlkem1024 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mlkem1024-v0.1.2", subdir = "packages/mlkem1024" }
+mldsa87 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mldsa87-v0.1.2", subdir = "packages/mldsa87" }
+sha3 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "sha3-v0.2.1", subdir = "packages/sha3" }
+webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "webpki_roots-v0.1.0", subdir = "packages/webpki_roots" }
+netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "netaddr-v0.1.4", subdir = "packages/netaddr" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.7", subdir = "packages/url" }

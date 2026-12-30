@@ -9,7 +9,8 @@ import "ui"
 import "view"
 
 fn cir_test_size(name : String) -> ViewSize {
-  if name == "regular" { ViewSize::Regular }
+  if name == "small" || name == "regular" { ViewSize::Small }
+  else if name == "medium" { ViewSize::Medium }
   else if name == "large" { ViewSize::Large }
   else if name == "expanded" { ViewSize::Expanded }
   else { ViewSize::Chat }
@@ -532,4 +533,20 @@ test "CIR v1 adversarial bytecode fuzz: 10,000 iterations, 0 panic, bounded fuel
     total_fuel = total_fuel + res.fuel_used
   }
   debug_assert(total_fuel >= 10000, "all 10,000 adversarial evals completed without panic")
+}
+
+test "v5 refresh action compiles to CIR refresh op and sets outcome.refresh" {
+  let v5_refresh = match json::parse("{\"version\":5,\"summary\":\"gh\",\"view\":{\"type\":\"surface\",\"title\":\"GitHub\",\"children\":[{\"type\":\"button\",\"label\":\"Update now\",\"action\":{\"refresh\":true}}]}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir = v5_to_cir(v5_refresh)
+  debug_assert(cir_validate(cir) is Ok(_), "v5 refresh compiles to valid CIR")
+  let env = CirEnv::{
+    size: ViewSize::Large,
+    now_ms: 1798500000000L,
+    state: [],
+    item: json::Json::Null,
+    index: 0,
+    event_value: json::Json::Null,
+  }
+  let out = cir_run_handler(cir, 0, env)
+  debug_assert(out.refresh && !out.expand && out.request is None && !out.state_changed, "CIR refresh handler triggers refresh only")
 }

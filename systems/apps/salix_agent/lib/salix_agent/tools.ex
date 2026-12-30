@@ -3921,12 +3921,19 @@ defmodule SalixAgent.Tools do
     query = arg(args, "query")
     if query == "", do: raise("web.search: missing query")
 
-    case SalixAgent.Tools.Web.search(query) do
+    opts =
+      for key <- [:limit, :include_domains, :exclude_domains, :start_published_date],
+          name = Atom.to_string(key),
+          Map.has_key?(args, name) or Map.has_key?(args, key) do
+        {key, Map.get(args, name, args[key])}
+      end
+
+    case SalixAgent.Tools.Web.search(query, opts) do
       {:ok, results} ->
         results
         |> Enum.map(fn r ->
-          text = r["text"] || ""
-          "### #{r["title"]}\n#{r["url"]}\n#{String.slice(text, 0, 1200)}"
+          date = if r["publishedDate"], do: "Published: #{r["publishedDate"]}\n", else: ""
+          "### #{r["title"]}\n#{r["url"]}\n#{date}#{r["text"]}"
         end)
         |> Enum.join("\n\n")
 

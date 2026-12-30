@@ -63,7 +63,7 @@ test "P2-111 Drive preview: its left edge dragged 120 to the left makes it 560 w
   // (no wider than the most the sidebar takes, nor narrower than its least)
   t.drag(again.0 - 2.0, 450.0, 0.0, 450.0)
   t.run_shown(200.0)
-  debug_assert(m.sidebar_width.get() <= comma_app_state::chat_sidebar_max_width && list() > 0.0, "kept within its most: \{m.sidebar_width.get()}")
+  debug_assert(m.sidebar_width.get() <= m.max_sidebar_width() && list() > 0.0, "kept within its most: \{m.sidebar_width.get()}")
   t.dispose()
 }
 

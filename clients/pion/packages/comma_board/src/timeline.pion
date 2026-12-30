@@ -78,6 +78,45 @@ pub enum TrimPart {
 }
 
 ///|
+/// Resolves which part of the filmstrip a pointer at `x` (within `[0, track_w]`) hits.
+/// Trim handles sit flush inside `[start, end]`, so their hit zones extend `outer_slop` outward
+/// (easy to grab from the dimmed side) and only `inner_slop` inward (leaving the kept interior
+/// free for playhead scrubbing even on short clips). Locked clips always scrub.
+pub fn hit_trim_part(
+  x : Double,
+  track_w : Double,
+  start_ms : Int,
+  end_ms : Int,
+  duration_ms : Int,
+  locked : Bool,
+  handle_w~ : Double = 10.0,
+  outer_slop~ : Double = 6.0,
+  inner_slop~ : Double = 2.0,
+) -> TrimPart {
+  if locked || duration_ms <= 0 || !(track_w > handle_w * 2.0) || !is_finite(x) || !is_finite(track_w) {
+    return TrimPart::TrimHead
+  }
+  let dur = duration_ms.to_double()
+  let sf = clamp_or_lo(start_ms.to_double() / dur, 0.0, 1.0)
+  let ef = clamp_or_lo(end_ms.to_double() / dur, sf, 1.0)
+  let lx = clamp_or_lo(sf * track_w, 0.0, track_w - handle_w * 2.0)
+  let rx = clamp_or_lo(ef * track_w - handle_w, lx + handle_w, track_w - handle_w)
+  let in_hit = x >= lx - outer_slop && x <= lx + handle_w + inner_slop
+  let out_hit = x >= rx - inner_slop && x <= rx + handle_w + outer_slop
+  if in_hit && out_hit {
+    let din = (x - (lx + handle_w * 0.5)).abs()
+    let dout = (x - (rx + handle_w * 0.5)).abs()
+    if din <= dout { TrimPart::TrimIn } else { TrimPart::TrimOut }
+  } else if in_hit {
+    TrimPart::TrimIn
+  } else if out_hit {
+    TrimPart::TrimOut
+  } else {
+    TrimPart::TrimHead
+  }
+}
+
+///|
 /// The clip's `(start, end, playhead)` (ms) as the held `part` is at `frac` of a clip of `duration_ms`, from the
 /// trim `[cur_start_ms, cur_end_ms]`: the in handle within `[0, end - min_span]`, the out one within
 /// `[start + min_span, duration]` (the playhead on the handle held), the playhead within the trim. A clip of no length

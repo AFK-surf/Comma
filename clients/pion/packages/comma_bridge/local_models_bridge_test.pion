@@ -58,6 +58,39 @@ test "local models bridge refresh set_endpoint disable and async local connector
   }
   debug_assert(loaded_models == ["qwen2.5-coder:32b", "llama3.3:70b"], "discovered models list preserved read-only")
 
+  // Saving/disabling a local model refreshes station profiles for the active computer
+  r.b.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_local", true)]), true))
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_local")))
+  r.b.local_models_loaded(comma_app_state::LocalModelsFeed::{
+    available: true,
+    loading: false,
+    saving: false,
+    error: "",
+    action_error: "",
+    runtimes: ImmArray::new(),
+  }, ws="ws_1", refresh_profiles=true)
+  debug_assert(r.app.host.core.station_profiles_here("st_local") is Some(_), "refresh_profiles triggers ReadStationProfiles for active computer")
+
+  // Cross-workspace LocalModelsLoaded must not clobber the active workspace's local_models feed
+  r.b.local_models_loaded(comma_app_state::LocalModelsFeed::{
+    available: true,
+    loading: false,
+    saving: false,
+    error: "WRONG_WS",
+    action_error: "",
+    runtimes: ImmArray::new(),
+  }, ws="ws_other", refresh_profiles=true)
+  debug_assert(signals::untracked(fn() { r.b.model.local_models.get().error }) == "", "other workspace feed ignored for active workspace UI")
+
+  // Empty local-model-* profile must not synthesize a ghost model="" run
+  let empty_local = comma_core::StationProfilesView::{
+    loading: false,
+    failed: "",
+    profiles: [comma_protocol::StationProfile::{ id: "local-model-codex", name: "Local", runtimes: ["codex"], model: None, models: [], efforts: [] }],
+  }
+  debug_assert(computer_runs("st_local", Some(empty_local)).runs.length() == 0, "empty local-model-* yields 0 runs")
+
   // Async local connector scope (P1-098)
   let scope_calls : Array[(String, String)] = []
   r.b.on_local_connector_scope_async(fn(ws : String, sc : String) { scope_calls.push((ws, sc)) })

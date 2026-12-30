@@ -37,12 +37,13 @@ defmodule Comma.HomeOnboarding.Holidays do
   }
 
   @doc "Returns the nearest upcoming (or today's) holiday for `country_code` as of `today`."
-  @spec next_holiday(String.t() | nil, Date.t()) :: holiday()
-  def next_holiday(country_code, %Date{} = today) do
+  @spec next_holiday(String.t() | nil, Date.t(), String.t()) :: holiday()
+  def next_holiday(country_code, %Date{} = today, locale \\ "en") do
     country = normalize_country(country_code)
 
     candidates =
-      (holidays_for_year(country, today.year) ++ holidays_for_year(country, today.year + 1))
+      (holidays_for_year(country, today.year, locale) ++
+         holidays_for_year(country, today.year + 1, locale))
       |> Enum.filter(fn {_name, date} -> Date.compare(date, today) in [:eq, :gt] end)
       |> Enum.sort_by(fn {_name, date} -> Date.to_erl(date) end)
 
@@ -77,11 +78,11 @@ defmodule Comma.HomeOnboarding.Holidays do
   def build_widget_spec(geo, %Date{} = today) when is_map(geo) do
     country = Map.get(geo, :country) || Map.get(geo, "country") || "US"
     locale = Map.get(geo, :locale) || Map.get(geo, "locale") || "en"
-    holiday = next_holiday(country, today)
+    holiday = next_holiday(country, today, locale)
 
-    value_text = format_countdown(holiday.days_left, locale)
+    value_text = format_countdown(holiday.days_left, Comma.Locale.zh?(locale))
     date_iso = Date.to_iso8601(holiday.date)
-    subtitle = format_subtitle(holiday.days_left, date_iso, locale)
+    subtitle = format_subtitle(holiday.days_left, date_iso, Comma.Locale.zh?(locale))
 
     view = %{
       "type" => "surface",
@@ -120,23 +121,47 @@ defmodule Comma.HomeOnboarding.Holidays do
     }
   end
 
+  # Prior releases stored local names even when the viewer used English.
+  @legacy_names ~w(和平紀念日 清明節 國慶日 農曆春節 端午節 中秋節 元日 成人の日 建国記念の日 天皇誕生日 昭和の日 憲法記念日 みどりの日 こどもの日 海の日 山の日 敬老の日 スポーツの日 文化の日 勤労感謝の日 Neujahr Weihnachten Noël) ++
+                  [
+                    "Tag der Arbeit",
+                    "Tag der Deutschen Einheit",
+                    "Jour de l'an",
+                    "Fête du Travail",
+                    "Fête nationale"
+                  ]
+
+  @doc "Recognizes a previous default title even after a date or country change."
+  def known_name?(name) do
+    # Any year with lunar dates includes the complete set of festival names.
+    name in @legacy_names or
+      Enum.any?(~w(CN HK TW SG US JP GB DE FR), fn country ->
+        Enum.any?(calendar(country, 2026), fn {en, zh, _} -> name == en or name == zh end)
+      end)
+  end
+
   @doc "Returns all holidays for a given country code and calendar year."
-  @spec holidays_for_year(String.t(), integer()) :: [{String.t(), Date.t()}]
-  def holidays_for_year("CN", year) do
+  @spec holidays_for_year(String.t(), integer(), String.t()) :: [{String.t(), Date.t()}]
+  def holidays_for_year(country, year, locale \\ "en") do
+    zh? = Comma.Locale.zh?(locale)
+    for {en, zh, date} <- calendar(country, year), do: {if(zh?, do: zh, else: en), date}
+  end
+
+  defp calendar("CN", year) do
     fixed = [
-      {"元旦", Date.new!(year, 1, 1)},
-      {"清明节", Date.new!(year, 4, qingming_day(year))},
-      {"劳动节", Date.new!(year, 5, 1)},
-      {"国庆节", Date.new!(year, 10, 1)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Qingming Festival", "清明节", Date.new!(year, 4, qingming_day(year))},
+      {"Labor Day", "劳动节", Date.new!(year, 5, 1)},
+      {"National Day", "国庆节", Date.new!(year, 10, 1)}
     ]
 
     lunar =
       case Map.get(@lunar_table, year) do
         {{cny_m, cny_d}, {db_m, db_d}, {ma_m, ma_d}} ->
           [
-            {"春节", Date.new!(year, cny_m, cny_d)},
-            {"端午节", Date.new!(year, db_m, db_d)},
-            {"中秋节", Date.new!(year, ma_m, ma_d)}
+            {"Spring Festival", "春节", Date.new!(year, cny_m, cny_d)},
+            {"Dragon Boat Festival", "端午节", Date.new!(year, db_m, db_d)},
+            {"Mid-Autumn Festival", "中秋节", Date.new!(year, ma_m, ma_d)}
           ]
 
         nil ->
@@ -146,23 +171,23 @@ defmodule Comma.HomeOnboarding.Holidays do
     fixed ++ lunar
   end
 
-  def holidays_for_year("HK", year) do
+  defp calendar("HK", year) do
     fixed = [
-      {"New Year's Day", Date.new!(year, 1, 1)},
-      {"Ching Ming Festival", Date.new!(year, 4, qingming_day(year))},
-      {"Labour Day", Date.new!(year, 5, 1)},
-      {"HKSAR Establishment Day", Date.new!(year, 7, 1)},
-      {"National Day", Date.new!(year, 10, 1)},
-      {"Christmas Day", Date.new!(year, 12, 25)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Ching Ming Festival", "清明节", Date.new!(year, 4, qingming_day(year))},
+      {"Labour Day", "劳动节", Date.new!(year, 5, 1)},
+      {"HKSAR Establishment Day", "香港特别行政区成立纪念日", Date.new!(year, 7, 1)},
+      {"National Day", "国庆节", Date.new!(year, 10, 1)},
+      {"Christmas Day", "圣诞节", Date.new!(year, 12, 25)}
     ]
 
     lunar =
       case Map.get(@lunar_table, year) do
         {{cny_m, cny_d}, {db_m, db_d}, {ma_m, ma_d}} ->
           [
-            {"Lunar New Year", Date.new!(year, cny_m, cny_d)},
-            {"Tuen Ng Festival", Date.new!(year, db_m, db_d)},
-            {"Mid-Autumn Festival", Date.new!(year, ma_m, ma_d)}
+            {"Lunar New Year", "农历新年", Date.new!(year, cny_m, cny_d)},
+            {"Tuen Ng Festival", "端午节", Date.new!(year, db_m, db_d)},
+            {"Mid-Autumn Festival", "中秋节", Date.new!(year, ma_m, ma_d)}
           ]
 
         nil ->
@@ -172,21 +197,21 @@ defmodule Comma.HomeOnboarding.Holidays do
     fixed ++ lunar
   end
 
-  def holidays_for_year("TW", year) do
+  defp calendar("TW", year) do
     fixed = [
-      {"元旦", Date.new!(year, 1, 1)},
-      {"和平紀念日", Date.new!(year, 2, 28)},
-      {"清明節", Date.new!(year, 4, qingming_day(year))},
-      {"國慶日", Date.new!(year, 10, 10)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Peace Memorial Day", "和平纪念日", Date.new!(year, 2, 28)},
+      {"Qingming Festival", "清明节", Date.new!(year, 4, qingming_day(year))},
+      {"National Day", "国庆日", Date.new!(year, 10, 10)}
     ]
 
     lunar =
       case Map.get(@lunar_table, year) do
         {{cny_m, cny_d}, {db_m, db_d}, {ma_m, ma_d}} ->
           [
-            {"農曆春節", Date.new!(year, cny_m, cny_d)},
-            {"端午節", Date.new!(year, db_m, db_d)},
-            {"中秋節", Date.new!(year, ma_m, ma_d)}
+            {"Lunar New Year", "春节", Date.new!(year, cny_m, cny_d)},
+            {"Dragon Boat Festival", "端午节", Date.new!(year, db_m, db_d)},
+            {"Mid-Autumn Festival", "中秋节", Date.new!(year, ma_m, ma_d)}
           ]
 
         nil ->
@@ -196,89 +221,89 @@ defmodule Comma.HomeOnboarding.Holidays do
     fixed ++ lunar
   end
 
-  def holidays_for_year("SG", year) do
+  defp calendar("SG", year) do
     fixed = [
-      {"New Year's Day", Date.new!(year, 1, 1)},
-      {"Labour Day", Date.new!(year, 5, 1)},
-      {"National Day", Date.new!(year, 8, 9)},
-      {"Christmas Day", Date.new!(year, 12, 25)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Labour Day", "劳动节", Date.new!(year, 5, 1)},
+      {"National Day", "国庆节", Date.new!(year, 8, 9)},
+      {"Christmas Day", "圣诞节", Date.new!(year, 12, 25)}
     ]
 
     lunar =
       case Map.get(@lunar_table, year) do
-        {{cny_m, cny_d}, _, _} -> [{"Chinese New Year", Date.new!(year, cny_m, cny_d)}]
+        {{cny_m, cny_d}, _, _} -> [{"Chinese New Year", "春节", Date.new!(year, cny_m, cny_d)}]
         nil -> []
       end
 
     fixed ++ lunar
   end
 
-  def holidays_for_year("US", year) do
+  defp calendar("US", year) do
     [
-      {"New Year's Day", Date.new!(year, 1, 1)},
-      {"Martin Luther King Jr. Day", nth_weekday(year, 1, 1, 3)},
-      {"Memorial Day", last_weekday(year, 5, 1)},
-      {"Juneteenth", Date.new!(year, 6, 19)},
-      {"Independence Day", Date.new!(year, 7, 4)},
-      {"Labor Day", nth_weekday(year, 9, 1, 1)},
-      {"Thanksgiving", nth_weekday(year, 11, 4, 4)},
-      {"Christmas Day", Date.new!(year, 12, 25)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Martin Luther King Jr. Day", "马丁·路德·金纪念日", nth_weekday(year, 1, 1, 3)},
+      {"Memorial Day", "阵亡将士纪念日", last_weekday(year, 5, 1)},
+      {"Juneteenth", "六月节", Date.new!(year, 6, 19)},
+      {"Independence Day", "独立日", Date.new!(year, 7, 4)},
+      {"Labor Day", "美国劳工节", nth_weekday(year, 9, 1, 1)},
+      {"Thanksgiving", "感恩节", nth_weekday(year, 11, 4, 4)},
+      {"Christmas Day", "圣诞节", Date.new!(year, 12, 25)}
     ]
   end
 
-  def holidays_for_year("JP", year) do
+  defp calendar("JP", year) do
     [
-      {"元日", Date.new!(year, 1, 1)},
-      {"成人の日", nth_weekday(year, 1, 1, 2)},
-      {"建国記念の日", Date.new!(year, 2, 11)},
-      {"天皇誕生日", Date.new!(year, 2, 23)},
-      {"昭和の日", Date.new!(year, 4, 29)},
-      {"憲法記念日", Date.new!(year, 5, 3)},
-      {"みどりの日", Date.new!(year, 5, 4)},
-      {"こどもの日", Date.new!(year, 5, 5)},
-      {"海の日", nth_weekday(year, 7, 1, 3)},
-      {"山の日", Date.new!(year, 8, 11)},
-      {"敬老の日", nth_weekday(year, 9, 1, 3)},
-      {"スポーツの日", nth_weekday(year, 10, 1, 2)},
-      {"文化の日", Date.new!(year, 11, 3)},
-      {"勤労感謝の日", Date.new!(year, 11, 23)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Coming of Age Day", "成人节", nth_weekday(year, 1, 1, 2)},
+      {"National Foundation Day", "建国纪念日", Date.new!(year, 2, 11)},
+      {"Emperor's Birthday", "天皇诞生日", Date.new!(year, 2, 23)},
+      {"Showa Day", "昭和日", Date.new!(year, 4, 29)},
+      {"Constitution Memorial Day", "宪法纪念日", Date.new!(year, 5, 3)},
+      {"Greenery Day", "绿之日", Date.new!(year, 5, 4)},
+      {"Children's Day", "儿童节", Date.new!(year, 5, 5)},
+      {"Marine Day", "海之日", nth_weekday(year, 7, 1, 3)},
+      {"Mountain Day", "山之日", Date.new!(year, 8, 11)},
+      {"Respect for the Aged Day", "敬老日", nth_weekday(year, 9, 1, 3)},
+      {"Sports Day", "体育日", nth_weekday(year, 10, 1, 2)},
+      {"Culture Day", "文化日", Date.new!(year, 11, 3)},
+      {"Labor Thanksgiving Day", "勤劳感谢日", Date.new!(year, 11, 23)}
     ]
   end
 
-  def holidays_for_year("GB", year) do
+  defp calendar("GB", year) do
     [
-      {"New Year's Day", Date.new!(year, 1, 1)},
-      {"Early May Bank Holiday", nth_weekday(year, 5, 1, 1)},
-      {"Spring Bank Holiday", last_weekday(year, 5, 1)},
-      {"Summer Bank Holiday", last_weekday(year, 8, 1)},
-      {"Christmas Day", Date.new!(year, 12, 25)},
-      {"Boxing Day", Date.new!(year, 12, 26)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Early May Bank Holiday", "五月初银行假日", nth_weekday(year, 5, 1, 1)},
+      {"Spring Bank Holiday", "春季银行假日", last_weekday(year, 5, 1)},
+      {"Summer Bank Holiday", "夏季银行假日", last_weekday(year, 8, 1)},
+      {"Christmas Day", "圣诞节", Date.new!(year, 12, 25)},
+      {"Boxing Day", "节礼日", Date.new!(year, 12, 26)}
     ]
   end
 
-  def holidays_for_year("DE", year) do
+  defp calendar("DE", year) do
     [
-      {"Neujahr", Date.new!(year, 1, 1)},
-      {"Tag der Arbeit", Date.new!(year, 5, 1)},
-      {"Tag der Deutschen Einheit", Date.new!(year, 10, 3)},
-      {"Weihnachten", Date.new!(year, 12, 25)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Labour Day", "劳动节", Date.new!(year, 5, 1)},
+      {"German Unity Day", "德国统一日", Date.new!(year, 10, 3)},
+      {"Christmas Day", "圣诞节", Date.new!(year, 12, 25)}
     ]
   end
 
-  def holidays_for_year("FR", year) do
+  defp calendar("FR", year) do
     [
-      {"Jour de l'an", Date.new!(year, 1, 1)},
-      {"Fête du Travail", Date.new!(year, 5, 1)},
-      {"Fête nationale", Date.new!(year, 7, 14)},
-      {"Noël", Date.new!(year, 12, 25)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Labour Day", "劳动节", Date.new!(year, 5, 1)},
+      {"Bastille Day", "法国国庆日", Date.new!(year, 7, 14)},
+      {"Christmas Day", "圣诞节", Date.new!(year, 12, 25)}
     ]
   end
 
-  def holidays_for_year(_other, year) do
+  defp calendar(_other, year) do
     [
-      {"New Year's Day", Date.new!(year, 1, 1)},
-      {"Labour Day", Date.new!(year, 5, 1)},
-      {"Christmas Day", Date.new!(year, 12, 25)}
+      {"New Year's Day", "元旦", Date.new!(year, 1, 1)},
+      {"Labour Day", "劳动节", Date.new!(year, 5, 1)},
+      {"Christmas Day", "圣诞节", Date.new!(year, 12, 25)}
     ]
   end
 
@@ -302,14 +327,14 @@ defmodule Comma.HomeOnboarding.Holidays do
     Date.add(last, -offset)
   end
 
-  defp format_countdown(0, "zh"), do: "今天"
-  defp format_countdown(days, "zh"), do: "#{days} 天"
+  defp format_countdown(0, true), do: "今天"
+  defp format_countdown(days, true), do: "#{days} 天"
   defp format_countdown(0, _), do: "Today"
   defp format_countdown(1, _), do: "1 day"
   defp format_countdown(days, _), do: "#{days} days"
 
-  defp format_subtitle(0, date_iso, "zh"), do: "#{date_iso} · 节日快乐"
-  defp format_subtitle(_days, date_iso, "zh"), do: "#{date_iso} · 下一个节日"
+  defp format_subtitle(0, date_iso, true), do: "#{date_iso} · 节日快乐"
+  defp format_subtitle(_days, date_iso, true), do: "#{date_iso} · 下一个节日"
   defp format_subtitle(0, date_iso, _), do: "#{date_iso} · Today"
   defp format_subtitle(_days, date_iso, _), do: "#{date_iso} · Next holiday"
 

@@ -26,6 +26,8 @@ defmodule SalixLlm.SiteProxy do
   returns `{:ok, usage}` on clean completion or `{:error, reason, usage}`
   after a partial stream — the caller decides whether to emit `[DONE]`
   (willow: only on success) and bills whatever usage was observed. A stream
+  that ends before the provider said the answer is complete is
+  `{:error, {:stream_error, :incomplete}, usage}`. A stream
   that goes quiet is abandoned by `SalixLlm.StreamWatchdog` and reported as
   `{:error, {:stream_idle_timeout, meta}, usage}`.
   """
@@ -39,7 +41,9 @@ defmodule SalixLlm.SiteProxy do
           optional(:messages) => [map()],
           optional(:max_tokens) => integer(),
           optional(:temperature) => number() | nil,
-          optional(:top_p) => number() | nil
+          optional(:top_p) => number() | nil,
+          # Responses only: whether the provider keeps the answer.
+          optional(:store) => boolean()
         }
 
   @receive_timeout 300_000
@@ -51,6 +55,10 @@ defmodule SalixLlm.SiteProxy do
   @body :site_proxy_body
   @usage :site_proxy_usage
 
+  @doc """
+  One answer. With `opts[:fail_on_error]`, a 200 answer that reports a failure
+  is `{:error, {:failed_answer, error, usage}}`, with the usage it reported.
+  """
   @spec complete(map() | keyword() | nil, req(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def complete(llm_opts, req, opts \\ []) do
@@ -80,6 +88,10 @@ defmodule SalixLlm.SiteProxy do
     end
   end
 
+  @doc """
+  One stream. `opts[:interrupt]` is a message that ends it early, with
+  `{:error, :interrupted, usage}` (`SalixLlm.StreamWatchdog`).
+  """
   @spec stream(map() | keyword() | nil, req(), (map() -> any()), keyword()) ::
           {:ok, map() | nil} | {:error, term(), map() | nil}
   def stream(llm_opts, req, on_chunk, opts \\ []) when is_function(on_chunk, 1) do
@@ -98,7 +110,7 @@ defmodule SalixLlm.SiteProxy do
           {:ok, map() | nil, map()} | {:error, term(), map() | nil, map()}
   def stream_served(llm_opts, req, on_chunk, opts \\ []) when is_function(on_chunk, 1) do
     call = fn llm_opts ->
-      case do_stream(llm_opts, req, on_chunk) do
+      case do_stream(llm_opts, req, on_chunk, opts) do
         {:ok, usage} -> {:ok, %{@usage => usage}}
         other -> other
       end
@@ -157,7 +169,12 @@ defmodule SalixLlm.SiteProxy do
            retry: Keyword.get(opts, :retry, :transient)
          ) do
       {:ok, %{status: 200, body: resp}} ->
-        {:ok, decode_response(cfg.protocol, SalixLlm.Http.normalize(resp))}
+        answer = SalixLlm.Http.normalize(resp)
+        error = opts[:fail_on_error] && answer_error(answer)
+
+        if error,
+          do: {:error, {:failed_answer, error, answer_usage(cfg.protocol, answer["usage"])}},
+          else: {:ok, decode_response(cfg.protocol, answer)}
 
       {:ok, %{status: status, body: resp}} ->
         {:error, {:http, status, resp}}
@@ -167,6 +184,13 @@ defmodule SalixLlm.SiteProxy do
     end
   end
 
+  defp answer_error(%{"error" => %{} = error}), do: error
+  defp answer_error(%{"status" => "failed"}), do: %{"message" => "the answer failed"}
+  defp answer_error(_answer), do: nil
+
+  defp answer_usage("anthropic", usage), do: anthropic_usage(usage)
+  defp answer_usage(_protocol, usage), do: normalize_usage(usage)
+
   defp receive_timeout(opts) do
     case Keyword.get(opts, :receive_timeout, @receive_timeout) do
       timeout when is_integer(timeout) and timeout > 0 -> timeout
@@ -174,12 +198,21 @@ defmodule SalixLlm.SiteProxy do
     end
   end
 
-  defp do_stream(llm_opts, req, on_chunk) do
+  defp do_stream(llm_opts, req, on_chunk, opts) do
     cfg = ProviderConfig.resolve(llm_opts)
     {url, body, headers} = marshal(cfg, req, true)
 
     decoder = stream_decoder(cfg.protocol)
-    init = %{buffer: "", usage: nil, decoder: decoder, on_chunk: on_chunk, meta: %{}, error: nil}
+
+    init = %{
+      buffer: "",
+      usage: nil,
+      decoder: decoder,
+      on_chunk: on_chunk,
+      meta: %{},
+      error: nil,
+      done?: false
+    }
 
     into = fn {:data, data}, {req_, resp} ->
       resp =
@@ -187,7 +220,9 @@ defmodule SalixLlm.SiteProxy do
           st = Req.Response.get_private(resp, :site_proxy, init)
           Req.Response.put_private(resp, :site_proxy, consume(st, data))
         else
-          resp
+          refusal = Req.Response.get_private(resp, :site_proxy_refusal, "")
+          refusal = SalixLlm.Http.add_refusal(refusal, data)
+          Req.Response.put_private(resp, :site_proxy_refusal, refusal)
         end
 
       {:cont, {req_, resp}}
@@ -196,39 +231,51 @@ defmodule SalixLlm.SiteProxy do
     # `SalixLlm.StreamWatchdog` abandons a stream that stops producing events;
     # that surfaces as `{:error, {:stream_idle_timeout, _}, usage}` below, with
     # whatever usage the stream had reported before it went quiet.
-    case SalixLlm.Http.post(cfg, url,
-           json: body,
-           headers: headers,
-           receive_timeout: @receive_timeout,
-           retry: false,
-           into: into
-         ) do
+    post_opts =
+      [
+        json: body,
+        headers: headers,
+        receive_timeout: @receive_timeout,
+        retry: false,
+        into: into
+      ] ++ Keyword.take(opts, [:interrupt])
+
+    case SalixLlm.Http.post(cfg, url, post_opts) do
       {:ok, %{status: 200} = resp} ->
-        st = Req.Response.get_private(resp, :site_proxy, init)
+        st = finish_state(resp, init)
 
         # Every provider can fail *after* the 200 and the first chunks, by
-        # emitting an error event on the open stream. That is a failed request:
+        # emitting an error event on the open stream or by closing it before
+        # the answer ends. That is a failed request:
         # the caller must skip `[DONE]` so clients see the truncation.
-        case st.error do
-          nil -> {:ok, st.usage}
-          error -> {:error, {:stream_error, error}, st.usage}
+        cond do
+          st.error -> {:error, {:stream_error, st.error}, st.usage}
+          st.done? -> {:ok, st.usage}
+          true -> {:error, {:stream_error, :incomplete}, st.usage}
         end
 
-      {:ok, %{status: status, body: resp_body}} ->
-        {:error, {:http, status, resp_body}, nil}
+      {:ok, %{status: status} = resp} ->
+        body = Req.Response.get_private(resp, :site_proxy_refusal, resp.body)
+        {:error, {:http, status, body}, nil}
 
       {:error, reason, partial} ->
-        {:error, reason, partial_usage(partial, init)}
+        case partial_state(partial, init) do
+          # The connection broke after the whole answer had arrived.
+          %{done?: true, error: nil} = st -> {:ok, st.usage}
+          st -> {:error, reason, st.usage}
+        end
     end
   end
 
   # A stream that fails after it started — a stall, a dropped connection — has
   # often already reported usage: Anthropic sends the input and cache counters
   # on `message_start`. The contract is to bill what was observed.
-  defp partial_usage(%Req.Response{status: 200} = resp, init),
-    do: Req.Response.get_private(resp, :site_proxy, init).usage
+  defp partial_state(%Req.Response{status: 200} = resp, init), do: finish_state(resp, init)
+  defp partial_state(_partial, init), do: init
 
-  defp partial_usage(_partial, _init), do: nil
+  # The last event may come with no line end after it.
+  defp finish_state(resp, init),
+    do: resp |> Req.Response.get_private(:site_proxy, init) |> consume("\n")
 
   # ---- request marshaling (willow marshalRequest) ----
 
@@ -312,6 +359,7 @@ defmodule SalixLlm.SiteProxy do
       |> put_present("max_output_tokens", effective_max_tokens(cfg, req, nil))
       |> put_present("temperature", req[:temperature])
       |> put_present("top_p", req[:top_p])
+      |> put_present("store", req[:store])
 
     body = if stream?, do: Map.put(body, "stream", true), else: body
 
@@ -525,11 +573,20 @@ defmodule SalixLlm.SiteProxy do
         %{
           "index" => 0,
           "message" => %{"role" => "assistant", "content" => text},
-          "finish_reason" => "stop"
+          "finish_reason" => responses_finish(resp)
         }
       ]
     }
     |> put_usage(normalize_usage(resp["usage"]))
+  end
+
+  # `status: "incomplete"` ends an answer early; the reason says why.
+  defp responses_finish(resp) do
+    case get_in(resp, ["incomplete_details", "reason"]) do
+      "max_output_tokens" -> "length"
+      "content_filter" -> "content_filter"
+      _ -> "stop"
+    end
   end
 
   @doc false
@@ -582,18 +639,38 @@ defmodule SalixLlm.SiteProxy do
           case event_error(event) do
             nil ->
               {chunks, acc} = acc.decoder.(event, acc)
-              Enum.each(chunks, acc.on_chunk)
-              acc
+              # After a failure only the usage still counts.
+              if is_nil(acc.error), do: Enum.each(chunks, acc.on_chunk)
+              %{acc | done?: acc.done? or ends_answer?(event)}
 
             error ->
-              %{acc | error: acc.error || error}
+              %{acc | error: acc.error || error, usage: failure_usage(event) || acc.usage}
           end
 
         :error ->
-          acc
+          %{acc | done?: acc.done? or String.trim(line) == "data: [DONE]"}
       end
     end)
   end
+
+  # What says that the answer is complete, in each protocol. A chat stream
+  # may also say it with `[DONE]`.
+  defp ends_answer?(%{"type" => type})
+       when type in ~w(message_stop response.completed response.incomplete),
+       do: true
+
+  defp ends_answer?(%{"type" => "message_delta", "delta" => %{"stop_reason" => reason}}),
+    do: not is_nil(reason)
+
+  defp ends_answer?(%{"choices" => choices}) when is_list(choices),
+    do: Enum.any?(choices, &match?(%{"finish_reason" => reason} when is_binary(reason), &1))
+
+  defp ends_answer?(_event), do: false
+
+  # A failure may carry the usage of the answer up to it.
+  defp failure_usage(%{"response" => %{"usage" => usage}}), do: normalize_usage(usage)
+  defp failure_usage(%{"usage" => usage}), do: normalize_usage(usage)
+  defp failure_usage(_event), do: nil
 
   # Mid-stream provider failures: Anthropic `{"type":"error"}`, Responses
   # `response.failed`, chat-completions chunks carrying an `error` object.
@@ -724,14 +801,22 @@ defmodule SalixLlm.SiteProxy do
     {[], %{st | meta: Map.put(st.meta, :id, get_in(event, ["response", "id"]) || "")}}
   end
 
-  defp decode_responses_event(%{"type" => "response.completed"} = event, st) do
+  # Both events end an answer and carry its usage.
+  defp decode_responses_event(%{"type" => type} = event, st)
+       when type in ["response.completed", "response.incomplete"] do
     usage = normalize_usage(get_in(event, ["response", "usage"]))
 
     chunk =
       %{
         "id" => st.meta[:id] || "",
         "object" => "chat.completion.chunk",
-        "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"}]
+        "choices" => [
+          %{
+            "index" => 0,
+            "delta" => %{},
+            "finish_reason" => responses_finish(event["response"] || %{})
+          }
+        ]
       }
       |> put_usage(usage)
 

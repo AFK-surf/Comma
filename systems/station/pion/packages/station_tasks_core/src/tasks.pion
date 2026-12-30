@@ -13,6 +13,7 @@
 // - Zero swallowed SQLite errors; `close()` is idempotent and releases owned tokens + OS guard.
 
 import "base_codec"
+import "fs"
 import "sql_db"
 import "station_store"
 
@@ -45,6 +46,8 @@ pub struct TaskEngine {
   db : TaskDb
   hub : SessionHub
   clock : () -> Int64
+  world : Option[World]
+  archive_dir : String
 }
 
 /// Opens the SQLite-backed TaskEngine in standby mode without touching live running turns.
@@ -59,8 +62,17 @@ pub fn TaskEngine::open(
   owner_guard : Option[OwnerGuard] = None,
 ) -> Result[TaskEngine, String] {
   let db = TaskDb::open(w, data_dir, busy_timeout_ms=busy_timeout_ms, owner_guard=owner_guard)?
-  let hub = SessionHub::new(db, clock, executor, max_pending=max_pending)
-  Ok(TaskEngine::{ db, hub, clock })
+  let archive_dir = fs::join(data_dir, "archive")
+  let w_idx = w
+  let dir_idx = archive_dir
+  let idx_fn = fn(d : sql_db::Db, skey : String) -> Result[Unit, String] {
+    match station_store::db_index_tasks_for_session_in_tx(w_idx, d, dir_idx, skey) {
+      Ok(()) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  }
+  let hub = SessionHub::new(db, clock, executor, max_pending=max_pending, index_session_in_tx=Some(idx_fn))
+  Ok(TaskEngine::{ db, hub, clock, world: Some(w), archive_dir })
 }
 
 pub fn TaskEngine::open_with_db(
@@ -70,7 +82,7 @@ pub fn TaskEngine::open_with_db(
   max_pending : Int = DEFAULT_MAX_PENDING,
 ) -> Result[TaskEngine, String] {
   let hub = SessionHub::new(db, clock, executor, max_pending=max_pending)
-  Ok(TaskEngine::{ db, hub, clock })
+  Ok(TaskEngine::{ db, hub, clock, world: None, archive_dir: "" })
 }
 
 pub fn TaskEngine::open_memory(
@@ -89,6 +101,60 @@ pub fn TaskEngine::hub(self : TaskEngine) -> SessionHub {
 
 pub fn TaskEngine::db(self : TaskEngine) -> TaskDb {
   self.db
+}
+
+pub fn TaskEngine::clock_now(self : TaskEngine) -> Int64 {
+  (self.clock)()
+}
+
+/// Returns the remote host/station name for a session if it belongs to `tasks_elsewhere`,
+/// or `None` for local ember sessions.
+pub fn TaskEngine::session_host(self : TaskEngine, session_key : String) -> Option[String] {
+  if self.db.is_closed() {
+    return None
+  }
+  let mut host : Option[String] = None
+  let _ = self.db.db().each_row_args(
+    "SELECT te.station FROM task_session_slots ts JOIN tasks_elsewhere te ON te.thread = ts.thread WHERE ts.session = ? LIMIT 1",
+    [sql_db::SqlArg::Str(session_key)],
+    fn(cur : sql_db::RowCursor) {
+      let s = cur.str(0)
+      if s != "" {
+        host = Some(s)
+      }
+    },
+  )
+  host
+}
+
+fn TaskEngine::index_task_in_tx(
+  self : TaskEngine,
+  d : sql_db::Db,
+  thread_id : Int64,
+) -> Result[Unit, String] {
+  match self.world {
+    Some(w) =>
+    match station_store::db_index_task_in_tx(w, d, self.archive_dir, thread_id) {
+      Ok(()) => Ok(())
+      Err(e) => Err(e.message)
+    }
+    None => Ok(())
+  }
+}
+
+fn TaskEngine::index_session_tasks_in_tx(
+  self : TaskEngine,
+  d : sql_db::Db,
+  session_key : String,
+) -> Result[Unit, String] {
+  match self.world {
+    Some(w) =>
+    match station_store::db_index_tasks_for_session_in_tx(w, d, self.archive_dir, session_key) {
+      Ok(()) => Ok(())
+      Err(e) => Err(e.message)
+    }
+    None => Ok(())
+  }
 }
 
 /// Explicitly acquires turn ownership and recovers any stale turns left by a dead process.
@@ -357,6 +423,7 @@ pub fn TaskEngine::dispatch(
   before_invite_commit : Option[(String, Bool) -> Result[Option[String], String]] = None,
   defer_turns : Bool = false,
   on_empty : (Int64) -> Unit = fn(_) { () },
+  on_removed : (Array[String]) -> Unit = fn(_) { () },
 ) -> Result[base_codec::Json, TaskError] {
   if self.db.is_closed() {
     return Err(task_err("closed", "task engine is closed"))
@@ -370,7 +437,7 @@ pub fn TaskEngine::dispatch(
   } else if method == "task.history" {
     self.task_history(peer, params)
   } else if method == "task.leave" {
-    self.task_leave(peer, params, on_empty = on_empty)
+    self.task_leave(peer, params, on_empty = on_empty, on_removed = on_removed)
   } else if method == "task.read" {
     self.task_read_for_peer(peer, params)
   } else if method == "task.say" {
@@ -660,7 +727,12 @@ pub fn TaskEngine::task_invite(
         Ok(v) => v
         Err(msg) => return Err(task_err("invalid_params",msg))
       }
-      None => compatibility_profile(effective_req)
+      None => {
+        if effective_req.runtime != "" && !is_supported_task_runtime(effective_req.runtime) {
+          return Err(task_err("invalid_params", "unsupported runtime"))
+        }
+        compatibility_profile(effective_req)
+      }
     }
     let effective_runtime = match local {
       Some(adm) => adm.runtime
@@ -977,6 +1049,9 @@ fn parse_put_messages(params : base_codec::Json, now : Int64) -> Result[Array[Pu
         }
       }
       _ => ()
+    }
+    if author_kind == "station" {
+      author_kind = "agent"
     }
     let at = jget_int64(item, "at").unwrap_or(now)
     let declared = jget_str(item, "declared")
@@ -1498,7 +1573,10 @@ pub fn TaskEngine::task_say(
     _ => peer
   }
   let author_kind = match jget_str(params, "author_kind") {
-    Some(s) if s.trim().to_string() != "" => s.trim().to_string()
+    Some(s) if s.trim().to_string() != "" => {
+      let trimmed = s.trim().to_string()
+      if trimmed == "station" { "agent" } else { trimmed }
+    }
     _ => "person"
   }
   let auto_run = jget_bool(params, "auto_run").unwrap_or(false)
@@ -1661,14 +1739,21 @@ pub fn TaskEngine::task_say(
     }
 
     let assigned_seq = next_entry_n(d, thread_id)?
+    let client_opt = jget_str(params, "client")
+    let attachments_opt : Option[String] = match base_codec::json_get(params, "attachments") {
+      Some(v) => Some(base_codec::json_stringify(v))
+      None => None
+    }
     match d.run_args(
-      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL)",
+      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL)",
       [
         sql_db::SqlArg::I64(thread_id),
         sql_db::SqlArg::I64(assigned_seq),
         sql_db::SqlArg::Str(author_kind),
         sql_db::SqlArg::Str(author),
         sql_db::SqlArg::Str(text),
+        sql_opt_str(attachments_opt),
+        sql_opt_str(client_opt),
         sql_db::SqlArg::I64(now),
       ],
     ) {
@@ -1735,6 +1820,137 @@ pub fn TaskEngine::task_say(
   Ok(base_codec::json_obj([("seq", base_codec::json_int64(seq))]))
 }
 
+fn TaskEngine::commit_assistant_reply_in_tx(
+  self : TaskEngine,
+  d : sql_db::Db,
+  now : Int64,
+  req : TurnRequest,
+  text : String,
+  declared : Option[String],
+  milestones : Array[String],
+  remote_seq : Option[Int64] = None,
+  attachments : Option[String] = None,
+  answered : Option[Int64] = None,
+) -> Result[(Int64, Int64, String), String] {
+  let mut active = false
+  match d.each_row_args(
+    "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
+    [sql_db::SqlArg::Str(req.session_key)],
+    fn(cur : sql_db::RowCursor) {
+      if cur.str(0) == "running" && cur.raw_i64(1) == req.generation {
+        active = true
+      }
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  if !active {
+    return Err("stale generation")
+  }
+  match d.run_args(
+    "UPDATE pion_turn_sessions SET turn_phase = 'running', updated_at = ? WHERE session_key = ?",
+    [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(req.session_key)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  let thread_id = if req.peer == "" {
+    match find_local_ember_thread(d, req.task) {
+      Ok((tid, _, _)) => tid
+      Err(_) => return Err("unknown task")
+    }
+  } else {
+    match find_task_thread(d, req.peer, req.task) {
+      Ok(Some((tid, _, _))) => tid
+      Ok(None) => return Err("unknown task")
+      Err(e) => return Err(e.message)
+    }
+  }
+  let seq = match next_entry_n(d, thread_id) {
+    Ok(n) => n
+    Err(e) => return Err(e.message)
+  }
+  let ts = match remote_seq {
+    Some(n) => n.to_string() + ".000000"
+    None =>
+    if req.peer == "" {
+      match next_unique_entry_ts(d, thread_id, now) {
+        Ok(v) => v
+        Err(e) => return Err(e.message)
+      }
+    } else {
+      "reply:" + seq.to_string()
+    }
+  }
+  match answered {
+    Some(n) => {
+      match d.run_args("UPDATE task_session_slots SET answered=MAX(answered,?) WHERE thread=? AND session=?", [sql_db::SqlArg::I64(n), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(req.session_key)]) {
+        Err(e) => return Err(e.message)
+        Ok(_) => ()
+      }
+      match clear_arrivals(d,thread_id,n,Some(req.slot)) {
+        Err(e) => return Err(e.message)
+        Ok(_) => ()
+      }
+      mark_inflight_deliveries_done(d, req.session_key, Some(req.generation), now)?
+    }
+    None => ()
+  }
+  // Salix can echo the message in task.put before delivering the ACK.
+  if remote_seq is Some(_) {
+    match task_row_exists(d, "SELECT 1 FROM entries WHERE thread=? AND ts=?", [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)]) {
+      Ok(true) => {
+        match d.run_args(
+          "INSERT INTO pion_turn_entry_meta(thread,n,host_seq,author_session) SELECT thread,n,?,? FROM entries WHERE thread=? AND ts=? ON CONFLICT(thread,n) DO UPDATE SET author_session=excluded.author_session",
+          [sql_opt_i64(remote_seq), sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)],
+        ) {
+          Err(e) => return Err(e.message)
+          Ok(_) => return Ok((thread_id, seq, ts))
+        }
+      }
+      Err(e) => return Err(e.message)
+      _ => ()
+    }
+  }
+  let ms_arg = if milestones.length() > 0 {
+    sql_db::SqlArg::Str(encode_str_list(milestones))
+  } else {
+    sql_db::SqlArg::Null
+  }
+  match d.run_args(
+    "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, ?, 'agent', ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL)",
+    [
+      sql_db::SqlArg::I64(thread_id),
+      sql_db::SqlArg::I64(seq),
+      sql_db::SqlArg::Str(ts),
+      sql_db::SqlArg::Str(if remote_seq is Some(_) || req.peer == "" { req.session_key } else { req.slot }),
+      sql_db::SqlArg::Str(text),
+      sql_opt_str(attachments),
+      sql_opt_str(declared),
+      sql_db::SqlArg::I64(now),
+      ms_arg,
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  match d.run_args(
+    "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
+    [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts), sql_db::SqlArg::I64(seq)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  match d.run_args(
+    "INSERT INTO pion_turn_entry_meta (thread, n, host_seq, author_session) VALUES (?, ?, NULL, ?)",
+    [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(req.session_key)],
+  ) {
+    Ok(_) => Ok((thread_id, seq, ts))
+    Err(e) => Err(e.message)
+  }
+}
+
 fn TaskEngine::commit_assistant_reply(
   self : TaskEngine,
   req : TurnRequest,
@@ -1747,123 +1963,19 @@ fn TaskEngine::commit_assistant_reply(
 ) -> Result[(Int64, String), String] {
   let now = (self.clock)()
   self.db.tx(fn(d : sql_db::Db) -> Result[(Int64, String), String] {
-    let mut active = false
-    match d.each_row_args(
-      "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
-      [sql_db::SqlArg::Str(req.session_key)],
-      fn(cur : sql_db::RowCursor) {
-        if cur.str(0) == "running" && cur.raw_i64(1) == req.generation {
-          active = true
-        }
-      },
-    ) {
-      Ok(_) => ()
-      Err(e) => return Err(e.message)
-    }
-    if !active {
-      return Err("stale generation")
-    }
-    match d.run_args(
-      "UPDATE pion_turn_sessions SET turn_phase = 'running', updated_at = ? WHERE session_key = ?",
-      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(req.session_key)],
-    ) {
-      Ok(_) => ()
-      Err(e) => return Err(e.message)
-    }
-    let thread_id = if req.peer == "" {
-      match find_local_ember_thread(d, req.task) {
-        Ok((tid, _, _)) => tid
-        Err(_) => return Err("unknown task")
-      }
-    } else {
-      match find_task_thread(d, req.peer, req.task) {
-        Ok(Some((tid, _, _))) => tid
-        Ok(None) => return Err("unknown task")
-        Err(e) => return Err(e.message)
-      }
-    }
-    let seq = match next_entry_n(d, thread_id) {
-      Ok(n) => n
-      Err(e) => return Err(e.message)
-    }
-    let ts = match remote_seq {
-      Some(n) => n.to_string() + ".000000"
-      None =>
-      if req.peer == "" {
-        match next_unique_entry_ts(d, thread_id, now) {
-          Ok(v) => v
-          Err(e) => return Err(e.message)
-        }
-      } else {
-        "reply:" + seq.to_string()
-      }
-    }
-    match answered {
-      Some(n) => {
-        match d.run_args("UPDATE task_session_slots SET answered=MAX(answered,?) WHERE thread=? AND session=?", [sql_db::SqlArg::I64(n), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(req.session_key)]) {
-          Err(e) => return Err(e.message)
-          Ok(_) => ()
-        }
-        match clear_arrivals(d,thread_id,n,Some(req.slot)) {
-          Err(e) => return Err(e.message)
-          Ok(_) => ()
-        }
-        mark_inflight_deliveries_done(d, req.session_key, Some(req.generation), now)?
-      }
-      None => ()
-    }
-    // Salix can echo the message in task.put before delivering the ACK.
-    if remote_seq is Some(_) {
-      match task_row_exists(d, "SELECT 1 FROM entries WHERE thread=? AND ts=?", [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)]) {
-        Ok(true) => {
-          match d.run_args(
-            "INSERT INTO pion_turn_entry_meta(thread,n,host_seq,author_session) SELECT thread,n,?,? FROM entries WHERE thread=? AND ts=? ON CONFLICT(thread,n) DO UPDATE SET author_session=excluded.author_session",
-            [sql_opt_i64(remote_seq), sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)],
-          ) {
-            Err(e) => return Err(e.message)
-            Ok(_) => return Ok((seq, ts))
-          }
-        }
-        Err(e) => return Err(e.message)
-        _ => ()
-      }
-    }
-    let ms_arg = if milestones.length() > 0 {
-      sql_db::SqlArg::Str(encode_str_list(milestones))
-    } else {
-      sql_db::SqlArg::Null
-    }
-    match d.run_args(
-      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, ?, 'agent', ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL)",
-      [
-        sql_db::SqlArg::I64(thread_id),
-        sql_db::SqlArg::I64(seq),
-        sql_db::SqlArg::Str(ts),
-        sql_db::SqlArg::Str(if remote_seq is Some(_) || req.peer == "" { req.session_key } else { req.slot }),
-        sql_db::SqlArg::Str(text),
-        sql_opt_str(attachments),
-        sql_opt_str(declared),
-        sql_db::SqlArg::I64(now),
-        ms_arg,
-      ],
-    ) {
-      Ok(_) => ()
-      Err(e) => return Err(e.message)
-    }
-    match d.run_args(
-      "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
-      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts), sql_db::SqlArg::I64(seq)],
-    ) {
-      Ok(_) => ()
-      Err(e) => return Err(e.message)
-    }
-    match d.run_args(
-      "INSERT INTO pion_turn_entry_meta (thread, n, host_seq, author_session) VALUES (?, ?, NULL, ?)",
-      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(req.session_key)],
-    ) {
-      Ok(_) => Ok((seq, ts))
-      Err(e) => Err(e.message)
-    }
+    let (thread_id, seq, ts) = self.commit_assistant_reply_in_tx(
+      d,
+      now,
+      req,
+      text,
+      declared,
+      milestones,
+      remote_seq = remote_seq,
+      attachments = attachments,
+      answered = answered,
+    )?
+    self.index_task_in_tx(d, thread_id)?
+    Ok((seq, ts))
   })
 }
 
@@ -2239,6 +2351,7 @@ pub fn TaskEngine::task_leave(
   peer : String,
   params : base_codec::Json,
   on_empty : (Int64) -> Unit = fn(_) { () },
+  on_removed : (Array[String]) -> Unit = fn(_) { () },
 ) -> Result[base_codec::Json, TaskError] {
   let task = jget_trimmed_str(params, "task")
   if task == "" {
@@ -2255,7 +2368,7 @@ pub fn TaskEngine::task_leave(
 
   let mut kept = false
   let mut empty_thread : Option[Int64] = None
-  let (to_cancel, removed) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Array[(String, Int64, String)], Bool), TaskError] {
+  let (to_cancel, removed, removed_sessions) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Array[(String, Int64, String)], Bool, Array[String]), TaskError] {
     let revoke = fn(slot : String) -> Result[Unit, TaskError] {
       task_write(d, "INSERT OR IGNORE INTO task_revoked_claims(station,task,slot,claim_token,revoked_at) VALUES(?,?,?,?,?)", [
         sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task), sql_db::SqlArg::Str(slot),
@@ -2266,7 +2379,7 @@ pub fn TaskEngine::task_leave(
       Some((id, _, _)) => id
       None => {
         if claim_token != "" && target_slot != "" { revoke(target_slot)? }
-        return Ok(([], false))
+        return Ok(([], false, []))
       }
     }
     let mut matched = false
@@ -2317,8 +2430,10 @@ pub fn TaskEngine::task_leave(
     }
     if !matched && claim_token != "" && target_slot != "" { revoke(target_slot)? }
     let cancels : Array[(String, Int64, String)] = []
+    let removed_skeys : Array[String] = []
     for sl in leaving {
       detach_slot(d,tid,sl,now,cancels)?
+      removed_skeys.push(sl.session_key)
     }
     if !is_fenced {
       match d.run_args(
@@ -2333,13 +2448,16 @@ pub fn TaskEngine::task_leave(
       drop_arrivals(d, tid)?
       empty_thread = Some(tid)
     }
-    Ok((cancels, leaving.length() > 0))
+    Ok((cancels, leaving.length() > 0, removed_skeys))
   })?
 
-  // Cancel transfers only after the leave transaction commits.
+  // Cancel transfers and notify caller of actually detached sessions only after commit.
   match empty_thread {
     Some(tid) => on_empty(tid)
     None => ()
+  }
+  if removed_sessions.length() > 0 {
+    on_removed(removed_sessions)
   }
   for item in to_cancel {
     let (skey, old_gen, old_tok) = item
@@ -2562,4 +2680,106 @@ fn detach_slot(d : sql_db::Db, tid : Int64, sl : SlotInfo, now : Int64, cancels 
     Err(e) => return Err(task_err("storage_error", e.message))
   }
   Ok(())
+}
+
+/// Enqueue a `via="station"` notice into `session_key`'s thread (`entries` + `deliveries` +
+/// `pion_turn_delivery_meta(auto_run=1)`) in a single transaction so `TaskRunner` wakes the session.
+/// Returns `Ok(false)` when the session has no active thread or is stopped.
+pub fn TaskEngine::deliver_station_notice(
+  self : TaskEngine,
+  session_key : String,
+  text : String,
+) -> Result[Bool, TaskError] {
+  if session_key == "" || text == "" {
+    return Ok(false)
+  }
+  let now = (self.clock)()
+  self.db.tx_task(fn(d : sql_db::Db) -> Result[Bool, TaskError] {
+    let mut thread_id = 0L
+    match d.each_row_args(
+      "SELECT ts.thread FROM thread_sessions ts JOIN sessions s ON s.key = ts.session LEFT JOIN pion_turn_sessions ps ON ps.session_key = ts.session WHERE ts.session = ? AND IFNULL(ps.state, 'idle') != 'stopped' ORDER BY ts.joined_at ASC, ts.rowid ASC LIMIT 1",
+      [sql_db::SqlArg::Str(session_key)],
+      fn(cur : sql_db::RowCursor) {
+        thread_id = cur.raw_i64(0)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    if thread_id <= 0L {
+      return Ok(false)
+    }
+    let assigned_seq = next_entry_n(d, thread_id)?
+    match d.run_args(
+      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, NULL, 'station', 'station', ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(assigned_seq),
+        sql_db::SqlArg::Str(text),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, ?, NULL)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(assigned_seq),
+        sql_db::SqlArg::Str(session_key),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, 1) ON CONFLICT(session_key, thread, n) DO UPDATE SET in_flight_gen = NULL, auto_run = 1",
+      [
+        sql_db::SqlArg::Str(session_key),
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(assigned_seq),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match self.index_task_in_tx(d, thread_id) {
+      Ok(()) => Ok(true)
+      Err(e) => Err(task_err("storage_error", e))
+    }
+  })
+}
+
+/// Lists distinct session keys bound to `peer` in `tasks_elsewhere` / `thread_sessions` / `task_sessions`.
+pub fn TaskEngine::sessions_for_peer(self : TaskEngine, peer : String) -> Array[String] {
+  let out : Array[String] = []
+  let _ = self.db.db().each_row_args(
+    "SELECT DISTINCT ts.session FROM thread_sessions ts JOIN tasks_elsewhere te ON te.thread = ts.thread WHERE te.station = ?1 UNION SELECT DISTINCT session FROM task_sessions WHERE station = ?1",
+    [sql_db::SqlArg::Str(peer)],
+    fn(cur : sql_db::RowCursor) { out.push(cur.str(0)) },
+  )
+  out
+}
+
+/// Lists all jobs (optionally filtered by session) on the `TaskEngine` owner thread.
+pub fn TaskEngine::list_jobs(self : TaskEngine, session : Option[String]) -> Result[Array[station_store::JobRow], String] {
+  match station_store::db_list_jobs(self.db.db(), session) {
+    Ok(xs) => Ok(xs)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Marks a job ended on the `TaskEngine` owner thread (used by startup reconciliation).
+pub fn TaskEngine::mark_job_ended(
+  self : TaskEngine,
+  id : String,
+  state : String,
+  exit_code : Option[Int64],
+  ended_at : Int64,
+) -> Result[Unit, String] {
+  match station_store::db_job_ended(self.db.db(), id, state, exit_code, ended_at) {
+    Ok(()) => Ok(())
+    Err(e) => Err(e.message)
+  }
 }

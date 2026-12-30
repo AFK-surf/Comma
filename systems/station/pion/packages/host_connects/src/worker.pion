@@ -3,6 +3,7 @@ import "host_runtime"
 import "json"
 import "os"
 import "rand"
+import "station_vmm"
 import "thread"
 
 /// List all methods implemented by the binary. Scope and runtime availability
@@ -15,6 +16,7 @@ pub fn build_metadata_message_full(
   dynamically_widened : Bool,
   agent_runtimes : Option[Array[json::JsonValue]],
   task_models : Option[json::JsonValue],
+  task_index_available : Bool = false,
 ) -> host_runtime::ConnectorMessage {
   let scoped = conn_scope == SCOPE_LOCAL_FILE_READ
   let boundary = if scoped {
@@ -80,6 +82,28 @@ pub fn build_metadata_message_full(
     json::JsonValue::JStr("task.pull_request"),
     json::JsonValue::JStr("task.login_answer"),
   ]
+  if !scoped && cfg.vmm_ready {
+    implemented.push(json::JsonValue::JStr("vmm.register"))
+    implemented.push(json::JsonValue::JStr("vmm.phase"))
+    implemented.push(json::JsonValue::JStr("vmm.record_boot"))
+    implemented.push(json::JsonValue::JStr("vmm.retire"))
+    implemented.push(json::JsonValue::JStr("vmm.reconcile"))
+    implemented.push(json::JsonValue::JStr("vmm.observations"))
+    implemented.push(json::JsonValue::JStr("vmm.exec"))
+    implemented.push(json::JsonValue::JStr("vmm.container.create"))
+    implemented.push(json::JsonValue::JStr("vmm.container.start"))
+    implemented.push(json::JsonValue::JStr("vmm.container.list"))
+    implemented.push(json::JsonValue::JStr("vmm.container.stop"))
+    implemented.push(json::JsonValue::JStr("vmm.container.delete"))
+    implemented.push(json::JsonValue::JStr("vmm.image.import"))
+    implemented.push(json::JsonValue::JStr("vmm.image_import"))
+    implemented.push(json::JsonValue::JStr("vmm.volume.create"))
+    implemented.push(json::JsonValue::JStr("vmm.volume.delete"))
+    implemented.push(json::JsonValue::JStr("vmm.process.tail"))
+    implemented.push(json::JsonValue::JStr("vmm.build_vm"))
+    implemented.push(json::JsonValue::JStr("vmm.stream_open"))
+    implemented.push(json::JsonValue::JStr("vmm.stream_close"))
+  }
   let caps : Array[json::JsonField] = [
     json::field("scope", json::JsonValue::JStr(conn_scope)),
     json::field("engine", json::JsonValue::JStr("pion")),
@@ -118,11 +142,17 @@ pub fn build_metadata_message_full(
       caps.push(json::field("tasks", json::JsonValue::JInt(2L)))
       caps.push(json::field("multi_session_tasks", json::JsonValue::JBool(true)))
     }
+    if cfg.vmm_ready {
+      caps.push(json::field("vmm_embedded", json::JsonValue::JBool(true)))
+    }
     let tm_val = match task_models {
       Some(v) => v
       None => json::JsonValue::JObj([])
     }
     caps.push(json::field("task_models", tm_val))
+    if task_index_available {
+      caps.push(json::field("task_index", json::JsonValue::JInt(1L)))
+    }
   }
   if device_mode {
     caps.push(json::field("device_access", json::JsonValue::JBool(true)))
@@ -153,6 +183,7 @@ pub fn build_metadata_message_for_config_with_runtimes(
   snap : ScopeSnapshot,
   inventory : RuntimeInventoryState,
   task_models : Option[json::JsonValue],
+  task_index_available : Bool = false,
 ) -> host_runtime::ConnectorMessage {
   let scoped = snap.conn_scope == SCOPE_LOCAL_FILE_READ
   let include_runtimes = (!scoped && !snap.dynamically_widened) || (scoped && snap.device_mode)
@@ -169,6 +200,7 @@ pub fn build_metadata_message_for_config_with_runtimes(
     snap.dynamically_widened,
     rts,
     task_models,
+    task_index_available = task_index_available,
   )
 }
 
@@ -227,12 +259,17 @@ fn msg_get_i64(msg : host_runtime::ConnectorMessage, key : String) -> Int64 {
 /// Send-safe pre-encoded outbound text or `0x02` binary frame fenced to `conn_gen`.
 pub struct OutboundFrame {
   pub task_lease : Int
+  pub index_token : Int64
+  pub index_revoke_epoch : Int64
+  pub index_req_id : String
+  pub index_deadline_us : Int64
   pub conn_gen : Int64
   pub text : String
   pub binary : Option[ImmBytes]
   pub metadata_scope : Option[String]
   pub metadata_access : Option[AccessLevel]
   pub metadata_version : Option[Int64]
+  pub metadata_revoke_epoch : Option[Int64]
   pub metadata_task_models : Option[String]
 }
 
@@ -258,6 +295,7 @@ struct SharedConnectorState {
   proc_table : ProcessTable
   req_cancels : RequestCancelRegistry
   stream_session : StreamSession
+  task_index_available : Bool
 }
 
 fn SharedConnectorState::wake_active(self : SharedConnectorState) -> Unit {
@@ -295,7 +333,44 @@ fn enqueue_text_frame(outbound : Mutex[Array[OutboundFrame]], waker : Mutex[Opti
         metadata_scope: None,
         metadata_access: None,
         metadata_version: None,
+        metadata_revoke_epoch: None,
         task_lease,
+        index_token: 0L,
+        index_revoke_epoch: 0L,
+        index_req_id: "",
+        index_deadline_us: 0L,
+        metadata_task_models: None,
+      },
+    )
+  })
+  wake_outbound_queue(waker)
+}
+
+fn enqueue_index_text_frame(
+  outbound : Mutex[Array[OutboundFrame]],
+  waker : Mutex[Option[WsWaker]],
+  conn_gen : Int64,
+  index_token : Int64,
+  index_revoke_epoch : Int64,
+  index_req_id : String,
+  index_deadline_us : Int64,
+  text : String,
+) -> Unit {
+  outbound.with_lock(fn(q) {
+    q.push(
+      OutboundFrame::{
+        conn_gen: conn_gen,
+        text: text,
+        binary: None,
+        metadata_scope: None,
+        metadata_access: None,
+        metadata_version: None,
+        metadata_revoke_epoch: None,
+        task_lease: 0,
+        index_token: index_token,
+        index_revoke_epoch: index_revoke_epoch,
+        index_req_id: index_req_id,
+        index_deadline_us: index_deadline_us,
         metadata_task_models: None,
       },
     )
@@ -312,6 +387,7 @@ fn SharedConnectorState::enqueue_metadata_only(
   metadata_access : AccessLevel,
   metadata_version : Option[Int64],
   metadata_task_models : Option[String],
+  metadata_revoke_epoch : Option[Int64] = None,
 ) -> Unit {
   self.outbound.with_lock(fn(q) {
     q.push(
@@ -322,7 +398,12 @@ fn SharedConnectorState::enqueue_metadata_only(
         metadata_scope: Some(metadata_scope),
         metadata_access: Some(metadata_access),
         metadata_version: metadata_version,
+        metadata_revoke_epoch: metadata_revoke_epoch,
         task_lease: 0,
+        index_token: 0L,
+        index_revoke_epoch: 0L,
+        index_req_id: "",
+        index_deadline_us: 0L,
         metadata_task_models: metadata_task_models,
       },
     )
@@ -341,6 +422,7 @@ fn SharedConnectorState::enqueue_metadata_then_reply(
   metadata_version : Option[Int64],
   metadata_task_models : Option[String],
   reply_text : String,
+  metadata_revoke_epoch : Option[Int64] = None,
 ) -> Unit {
   self.outbound.with_lock(fn(q) {
     q.push(
@@ -351,7 +433,12 @@ fn SharedConnectorState::enqueue_metadata_then_reply(
         metadata_scope: Some(metadata_scope),
         metadata_access: Some(metadata_access),
         metadata_version: metadata_version,
+        metadata_revoke_epoch: metadata_revoke_epoch,
         task_lease: 0,
+        index_token: 0L,
+        index_revoke_epoch: 0L,
+        index_req_id: "",
+        index_deadline_us: 0L,
         metadata_task_models: metadata_task_models,
       },
     )
@@ -363,7 +450,12 @@ fn SharedConnectorState::enqueue_metadata_then_reply(
         metadata_scope: None,
         metadata_access: None,
         metadata_version: None,
+        metadata_revoke_epoch: None,
         task_lease: 0,
+        index_token: 0L,
+        index_revoke_epoch: 0L,
+        index_req_id: "",
+        index_deadline_us: 0L,
         metadata_task_models: None,
       },
     )
@@ -426,7 +518,8 @@ pub fn decide_auth_retry(
     return AuthRetryAction::Stop
   }
   let sleep_ms = compute_jittered_backoff(cur_backoff_ms, min_backoff_ms, max_backoff_ms, rand_0_400)
-  let next_base = if min_backoff_ms * 2L <= max_backoff_ms { min_backoff_ms * 2L } else { max_backoff_ms }
+  let base = if cur_backoff_ms > min_backoff_ms { cur_backoff_ms } else { min_backoff_ms }
+  let next_base = if base * 2L <= max_backoff_ms { base * 2L } else { max_backoff_ms }
   AuthRetryAction::Retry(sleep_ms, next_base)
 }
 
@@ -566,6 +659,7 @@ fn run_worker_loop(
                   snap,
                   shared_copy.proc_table.runtime_inventory,
                   tm_opt,
+                  task_index_available = shared_copy.task_index_available,
                 )
                 let meta_json = host_runtime::encode_message_json(meta_msg)
                 shared_copy.enqueue_metadata_then_reply(
@@ -580,7 +674,7 @@ fn run_worker_loop(
               }
               None =>
               if outcome.force_metadata_refresh {
-                let snap = shared_copy.scope_state.snapshot()
+                let (snap, snap_revoke) = shared_copy.scope_state.snapshot_with_revoke()
                 let (tm_opt, tm_json) = if snap.conn_scope == SCOPE_LOCAL_FILE_READ {
                   (None, "")
                 } else {
@@ -593,6 +687,7 @@ fn run_worker_loop(
                   snap,
                   shared_copy.proc_table.runtime_inventory,
                   tm_opt,
+                  task_index_available = shared_copy.task_index_available,
                 )
                 let meta_json = host_runtime::encode_message_json(meta_msg)
                 shared_copy.enqueue_metadata_then_reply(
@@ -603,6 +698,7 @@ fn run_worker_loop(
                   None,
                   Some(tm_json),
                   out.reply_json,
+                  metadata_revoke_epoch = Some(snap_revoke),
                 )
               } else {
                 shared_copy.enqueue_outbound(out.deliver_gen, out.reply_json)
@@ -637,6 +733,13 @@ fn run_worker_loop(
         }
         if released_gate != "" {
           let _ = fs::write_file(w_copy, released_gate + ".done", "true".to_bytes())
+        }
+        if station_vmm::is_vmm_control_method(item.method) {
+          shared_copy.stream_session.release_vmm_ctrl_admission()
+        } else if station_vmm::is_vmm_method(item.method) {
+          shared_copy.stream_session.release_vmm_admission()
+        } else if item.method == "device_access" {
+          shared_copy.stream_session.release_ctrl_admission()
         }
       }
     }

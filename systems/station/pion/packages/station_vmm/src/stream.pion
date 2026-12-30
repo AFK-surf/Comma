@@ -1,0 +1,494 @@
+// Bidirectional credit-flow-controlled VMM stream registry for embedded
+// `station_vmm` hosts. Bounded concurrency (`VMM_STREAM_MAX_CONCURRENT = 8`),
+// strict peer/local credit window enforcement, reusable O(1) wake channel
+// (zero per-wait channel allocation/leak), generation+instance-scoped removal,
+// and direct `dom0` / `carrier.sock` (`OpenVsock(8180/8183)`) stream setup.
+
+import "json"
+
+pub let VMM_STREAM_DEFAULT_CREDIT : Int = 262144
+pub let VMM_STREAM_MAX_CREDIT : Int = 1048576
+pub let VMM_STREAM_MAX_CONCURRENT : Int = 8
+
+pub struct VmmStreamChunk {
+  pub data : ImmBytes
+  pub eof : Bool
+}
+
+struct VmmStreamInner {
+  mut peer_send_credit : Int
+  mut local_send_credit : Int
+  max_credit : Int
+  mut local_eof : Bool
+  mut peer_eof : Bool
+  mut closed : Bool
+  mut close_reason : String
+  inbox : Array[VmmStreamChunk]
+  mut inbox_head : Int
+}
+
+pub struct VmmStream {
+  pub id : String
+  pub conn_gen : Int64
+  pub instance_id : Int64
+  pub registration_id : String
+  pub kind : String
+  pub cancel_flag : AtomicInt
+  wake_ch : Channel[Unit]
+  inner : Mutex[VmmStreamInner]
+}
+
+fn signal_wake(ch : Channel[Unit]) -> Unit {
+  let _ = ch.try_send(())
+}
+
+fn vmm_stream_new(
+  id : String,
+  conn_gen : Int64,
+  instance_id : Int64,
+  registration_id : String,
+  kind : String,
+  peer_initial_credit : Int,
+  local_initial_credit : Int,
+) -> VmmStream {
+  let bounded_peer = if peer_initial_credit > 0 && peer_initial_credit <= VMM_STREAM_MAX_CREDIT {
+    peer_initial_credit
+  } else {
+    VMM_STREAM_DEFAULT_CREDIT
+  }
+  let bounded_local = if local_initial_credit >= 0 && local_initial_credit <= VMM_STREAM_MAX_CREDIT {
+    local_initial_credit
+  } else {
+    VMM_STREAM_DEFAULT_CREDIT
+  }
+  VmmStream::{
+    id: id,
+    conn_gen: conn_gen,
+    instance_id: instance_id,
+    registration_id: registration_id,
+    kind: kind,
+    cancel_flag: AtomicInt::new(0),
+    wake_ch: Channel::new(1),
+    inner: Mutex::new(
+      VmmStreamInner::{
+        peer_send_credit: bounded_peer,
+        local_send_credit: bounded_local,
+        max_credit: VMM_STREAM_MAX_CREDIT,
+        local_eof: false,
+        peer_eof: false,
+        closed: false,
+        close_reason: "",
+        inbox: [],
+        inbox_head: 0,
+      },
+    ),
+  }
+}
+
+pub fn VmmStream::is_closed(self : VmmStream) -> Bool {
+  self.inner.with_lock(fn(st) { st.closed })
+}
+
+pub fn VmmStream::is_peer_eof(self : VmmStream) -> Bool {
+  self.inner.with_lock(fn(st) { st.peer_eof })
+}
+
+pub fn VmmStream::is_local_eof(self : VmmStream) -> Bool {
+  self.inner.with_lock(fn(st) { st.local_eof })
+}
+
+pub fn VmmStream::has_pending_inbox(self : VmmStream) -> Bool {
+  self.inner.with_lock(fn(st) { st.inbox_head < st.inbox.length() })
+}
+
+pub fn VmmStream::close_reason(self : VmmStream) -> String {
+  self.inner.with_lock(fn(st) { st.close_reason })
+}
+
+pub fn VmmStream::peer_send_credit(self : VmmStream) -> Int {
+  self.inner.with_lock(fn(st) { st.peer_send_credit })
+}
+
+pub fn VmmStream::local_send_credit(self : VmmStream) -> Int {
+  self.inner.with_lock(fn(st) { st.local_send_credit })
+}
+
+pub fn VmmStream::close(self : VmmStream, reason : String) -> Unit {
+  self.cancel_flag.store(1)
+  self.inner.with_lock(fn(st) {
+    if !st.closed {
+      st.closed = true
+      st.close_reason = reason
+    }
+  })
+  signal_wake(self.wake_ch)
+}
+
+/// Accept an inbound `vmm` data frame from Cloud, strictly enforcing
+/// `peer_send_credit`. Fails closed and closes the stream if the peer
+/// exceeds its granted credit window. Note: `eof == true` only marks
+/// `st.peer_eof = true` and queues the chunk; terminal `st.closed` is
+/// driven by the pump AFTER all popped/queued bytes and write-half `SHUT_WR`
+/// are flushed so no pending remainder is ever dropped on reverse EOF.
+pub fn VmmStream::on_peer_data(self : VmmStream, data : Bytes, eof : Bool) -> Result[Int, String] {
+  let imm = data.to_imm()
+  let size = imm.length()
+  let mut violated = false
+  let res = self.inner.with_lock(fn(st) {
+    if st.closed {
+      return Err("stream_closed")
+    }
+    if st.peer_eof {
+      st.closed = true
+      st.close_reason = "vmm_peer_eof_violation"
+      violated = true
+      return Err("vmm_peer_eof_violation")
+    }
+    if size > st.peer_send_credit {
+      st.closed = true
+      st.close_reason = "vmm_credit_exceeded"
+      violated = true
+      return Err("vmm_credit_exceeded")
+    }
+    st.peer_send_credit = st.peer_send_credit - size
+    st.inbox.push(VmmStreamChunk::{ data: imm, eof: eof })
+    if eof {
+      st.peer_eof = true
+    }
+    Ok(st.peer_send_credit)
+  })
+  if violated {
+    self.cancel_flag.store(1)
+  }
+  signal_wake(self.wake_ch)
+  res
+}
+
+/// Accept an inbound `vmm_credit` grant from Cloud, expanding `local_send_credit`.
+/// Fails closed if `credit <= 0` or overflows `max_credit` (overflow-safe subtraction).
+pub fn VmmStream::on_peer_credit(self : VmmStream, credit : Int) -> Result[Int, String] {
+  let mut violated = false
+  let res = self.inner.with_lock(fn(st) {
+    if st.closed {
+      return Err("stream_closed")
+    }
+    if credit <= 0 || credit > st.max_credit - st.local_send_credit {
+      st.closed = true
+      st.close_reason = "invalid_vmm_credit"
+      violated = true
+      return Err("invalid_vmm_credit")
+    }
+    st.local_send_credit = st.local_send_credit + credit
+    Ok(st.local_send_credit)
+  })
+  if violated {
+    self.cancel_flag.store(1)
+  }
+  signal_wake(self.wake_ch)
+  res
+}
+
+/// Non-blocking debit of `local_send_credit` before emitting an outbound `vmm`
+/// data frame to Cloud. Returns `Err("credit_exhausted")` when backpressured.
+pub fn VmmStream::try_consume_local_credit(self : VmmStream, bytes_len : Int) -> Result[Int, String] {
+  self.try_consume_local_credit_with_eof(bytes_len, false)
+}
+
+/// Non-blocking debit of `local_send_credit` with optional local half-close (`eof`).
+/// Does NOT prematurely set `st.closed = true` when `st.peer_eof` is already set,
+/// because the pump may still be draining an in-flight popped chunk to `dom0`.
+pub fn VmmStream::try_consume_local_credit_with_eof(
+  self : VmmStream,
+  bytes_len : Int,
+  eof : Bool,
+) -> Result[Int, String] {
+  let res = self.inner.with_lock(fn(st) {
+    if st.closed {
+      return Err("stream_closed")
+    }
+    if st.local_eof {
+      return Err("local_eof")
+    }
+    if bytes_len < 0 {
+      return Err("invalid_bytes_len")
+    }
+    if bytes_len > st.local_send_credit {
+      return Err("credit_exhausted")
+    }
+    st.local_send_credit = st.local_send_credit - bytes_len
+    if eof {
+      st.local_eof = true
+    }
+    Ok(st.local_send_credit)
+  })
+  if eof {
+    signal_wake(self.wake_ch)
+  }
+  res
+}
+
+/// Replenish `peer_send_credit` after draining `consumed_bytes` from `inbox`,
+/// returning the exact grant delta to emit in a `vmm_credit` frame to Cloud.
+pub fn VmmStream::replenish_peer_credit(self : VmmStream, consumed_bytes : Int) -> Result[Int, String] {
+  self.inner.with_lock(fn(st) {
+    if st.closed {
+      return Err("stream_closed")
+    }
+    if consumed_bytes <= 0 {
+      return Err("invalid_credit_delta")
+    }
+    let headroom = st.max_credit - st.peer_send_credit
+    let grant = if consumed_bytes <= headroom { consumed_bytes } else { headroom }
+    if grant <= 0 {
+      return Err("peer_credit_at_max")
+    }
+    st.peer_send_credit = st.peer_send_credit + grant
+    Ok(grant)
+  })
+}
+
+/// Pop the oldest queued inbound chunk in O(1) amortized FIFO order via read cursor.
+pub fn VmmStream::pop_inbox(self : VmmStream) -> Option[VmmStreamChunk] {
+  self.inner.with_lock(fn(st) {
+    if st.inbox_head >= st.inbox.length() {
+      None
+    } else {
+      let head = st.inbox[st.inbox_head]
+      st.inbox_head = st.inbox_head + 1
+      if st.inbox_head >= st.inbox.length() {
+        st.inbox.clear()
+        st.inbox_head = 0
+      } else if st.inbox_head >= 64 && st.inbox_head * 2 >= st.inbox.length() {
+        let rem = st.inbox.length() - st.inbox_head
+        let mut i = 0
+        while i < rem {
+          st.inbox[i] = st.inbox[st.inbox_head + i]
+          i = i + 1
+        }
+        while st.inbox.length() > rem {
+          let _ = st.inbox.pop()
+        }
+        st.inbox_head = 0
+      }
+      Some(head)
+    }
+  })
+}
+
+/// Wait up to `timeout_ms` on the stream's single reusable wake channel (woken by
+/// inbound data, credit grant, or close — zero per-wait channel allocation).
+pub fn VmmStream::wait_event(self : VmmStream, timeout_ms : Int64) -> Unit {
+  let _ = self.wake_ch.recv_timeout(timeout_ms)
+}
+
+pub struct VmmStreamRegistry {
+  next_instance : AtomicInt
+  streams : Mutex[Map[String, VmmStream]]
+}
+
+pub fn vmm_stream_registry_new() -> VmmStreamRegistry {
+  VmmStreamRegistry::{
+    next_instance: AtomicInt::new(1),
+    streams: Mutex::new(Map::new()),
+  }
+}
+
+pub fn VmmStreamRegistry::active_count(self : VmmStreamRegistry) -> Int {
+  self.streams.with_lock(fn(m) { m.length() })
+}
+
+pub fn VmmStreamRegistry::get(self : VmmStreamRegistry, id : String) -> Option[VmmStream] {
+  self.streams.with_lock(fn(m) { m.get(id) })
+}
+
+pub fn VmmStreamRegistry::open(
+  self : VmmStreamRegistry,
+  id : String,
+  conn_gen : Int64,
+  registration_id : String,
+  kind : String,
+  peer_initial_credit : Int,
+  local_initial_credit : Int,
+) -> Result[VmmStream, String] {
+  if id == "" {
+    return Err("vmm.stream_open requires stream id")
+  }
+  if kind == "" {
+    return Err("vmm.stream_open requires kind")
+  }
+  let inst_id = self.next_instance.fetch_add(1).to_int64()
+  self.streams.with_lock(fn(m) {
+    match m.get(id) {
+      Some(_) => return Err("vmm stream id conflict")
+      None => ()
+    }
+    if m.length() >= VMM_STREAM_MAX_CONCURRENT {
+      return Err("vmm stream capacity exhausted")
+    }
+    let s = vmm_stream_new(
+      id,
+      conn_gen,
+      inst_id,
+      registration_id,
+      kind,
+      peer_initial_credit,
+      local_initial_credit,
+    )
+    m.set(id, s)
+    Ok(s)
+  })
+}
+
+pub fn VmmStreamRegistry::close(self : VmmStreamRegistry, id : String, reason : String) -> Bool {
+  let removed = self.streams.with_lock(fn(m) {
+    match m.get(id) {
+      Some(s) => {
+        let _ = m.remove(id)
+        Some(s)
+      }
+      None => None
+    }
+  })
+  match removed {
+    Some(s) => {
+      s.close(reason)
+      true
+    }
+    None => false
+  }
+}
+
+/// Remove and close ONLY if the registered entry matches `(conn_gen, instance_id)`,
+/// preventing an exiting pump from a previous connection generation from clobbering
+/// a newly opened stream that reused the same `id` on a newer generation.
+pub fn VmmStreamRegistry::close_instance(
+  self : VmmStreamRegistry,
+  id : String,
+  conn_gen : Int64,
+  instance_id : Int64,
+  reason : String,
+) -> Bool {
+  let removed = self.streams.with_lock(fn(m) {
+    match m.get(id) {
+      Some(s) if s.conn_gen == conn_gen && s.instance_id == instance_id => {
+        let _ = m.remove(id)
+        Some(s)
+      }
+      _ => None
+    }
+  })
+  match removed {
+    Some(s) => {
+      s.close(reason)
+      true
+    }
+    None => false
+  }
+}
+
+/// Close and remove only if the registered entry belongs to `conn_gen`.
+pub fn VmmStreamRegistry::close_for_gen(
+  self : VmmStreamRegistry,
+  id : String,
+  conn_gen : Int64,
+  reason : String,
+) -> Bool {
+  let removed = self.streams.with_lock(fn(m) {
+    match m.get(id) {
+      Some(s) if s.conn_gen == conn_gen => {
+        let _ = m.remove(id)
+        Some(s)
+      }
+      _ => None
+    }
+  })
+  match removed {
+    Some(s) => {
+      s.close(reason)
+      true
+    }
+    None => false
+  }
+}
+
+pub fn VmmStreamRegistry::close_all(self : VmmStreamRegistry, reason : String) -> Int {
+  self.streams.with_lock(fn(m) {
+    let keys = m.keys()
+    let mut count = 0
+    for k in keys {
+      match m.get(k) {
+        Some(s) => {
+          s.close(reason)
+          count = count + 1
+        }
+        None => ()
+      }
+    }
+    m.clear()
+    count
+  })
+}
+
+/// Validate `vmm.stream_open` parameters BEFORE reserving slots or dialing `dom0`.
+/// Strictly requires valid `boot` and `request` object for `exec` (`StreamExec`)
+/// and `logs` (`StreamLogs`); rejects unknown `kind` values fail-closed.
+pub fn validate_dom0_stream_params(
+  kind : String,
+  params : json::JsonValue,
+) -> Result[(Int, Option[String]), String] {
+  let requested_port = match json::obj_get(params, "port") {
+    Some(v) => json::as_int(v).unwrap_or(0L).to_int()
+    None => 0
+  }
+  if kind == "exec" || kind == "logs" {
+    if requested_port != 0 && requested_port != DOM0_CONTROL_PORT {
+      return Err("vmm.stream_open " + kind + " requires dom0 control port 8180")
+    }
+    let boot_obj = match json::obj_get(params, "boot") {
+      Some(b) => {
+        let _ = parse_boot(b)?
+        b
+      }
+      None => return Err("vmm.stream_open " + kind + " requires boot identity")
+    }
+    let req_obj = match json::obj_get(params, "request") {
+      Some(json::JsonValue::JObj(fields)) => json::JsonValue::JObj(fields)
+      _ => return Err("vmm.stream_open " + kind + " requires request object")
+    }
+    let variant = if kind == "logs" { "StreamLogs" } else { "StreamExec" }
+    let hs_req = json::stringify(
+      json::JsonValue::JObj([
+        json::field(
+          variant,
+          json::JsonValue::JObj([
+            json::field("boot", boot_obj),
+            json::field("request", req_obj),
+          ]),
+        ),
+      ]),
+    )
+    return Ok((DOM0_CONTROL_PORT, Some(hs_req)))
+  }
+  if kind == "guest" {
+    if requested_port != 0 && requested_port != DOM0_GUEST_PORT {
+      return Err("vmm.stream_open guest requires port 8183")
+    }
+    return Ok((DOM0_GUEST_PORT, None))
+  }
+  Err("unsupported vmm.stream_open kind: " + kind)
+}
+
+/// Open a direct `dom0` (port `8180`) or Guest RPC (port `8183`) stream connection
+/// via `VmmHostService`, enforcing mandatory `StreamExec` / `StreamLogs` handshake
+/// for `exec`/`logs` streams, and return a `Mutex[Dom0StreamConn]`.
+pub fn open_dom0_stream_for_params(
+  w : World,
+  svc : VmmHostService,
+  kind : String,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+  cancel_opt : Option[AtomicInt] = None,
+) -> Result[Dom0StreamConn, String] {
+  let (port, hs_req_opt) = validate_dom0_stream_params(kind, params)?
+  svc.open_dom0_stream_mutex(w, port, 10000L, hs_req_opt, stop_opt, cancel_opt)
+}

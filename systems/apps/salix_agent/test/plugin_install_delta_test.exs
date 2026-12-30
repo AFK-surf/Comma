@@ -171,4 +171,56 @@ defmodule SalixAgent.PluginInstallDeltaTest do
       assert tx_payload == direct_payload
     end
   end
+
+  describe "ContextProviders tool disclosure delta for newly listed Router IM tools" do
+    test "delivers full manual and schema when an existing session lacks the 2 newly disclosed Slack write tools" do
+      alias SalixAgent.ToolDisclosure
+
+      newly_listed = ~w(
+        im_api.slack.reply_message
+        im_api.slack.post_channel_message
+      )
+
+      im_entries =
+        Enum.map(newly_listed, fn name ->
+          %{
+            "name" => name,
+            "summary" => "Summary for #{name}.",
+            "manual" => "Full manual for #{name}.",
+            "input_schema" => %{
+              "type" => "object",
+              "properties" => %{"view" => %{"type" => "object"}}
+            }
+          }
+        end)
+
+      ctx = TestSupport.with_plugin_projection(%{runtime_kind: :internal})
+      before_disclosure = ToolDisclosure.materialize_prepared("router", :internal, ctx, [], [])
+
+      after_disclosure =
+        ToolDisclosure.materialize_prepared("router", :internal, ctx, im_entries, [])
+
+      session = adopt_baseline(%{tool_disclosure: before_disclosure})
+
+      assert {:delta, delta} =
+               ContextProviders.prepare_activation_delta(session, %{
+                 tool_disclosure: after_disclosure
+               })
+
+      assert [message] = ContextProviders.model_messages(delta)
+
+      for name <- newly_listed do
+        assert message.content =~ name
+        assert message.content =~ "Full manual for #{name}."
+        assert message.content =~ ~s("view")
+      end
+
+      adopted = session_with_state(ContextProviders.adopted_provider_state(delta))
+
+      assert :none =
+               ContextProviders.prepare_activation_delta(adopted, %{
+                 tool_disclosure: after_disclosure
+               })
+    end
+  end
 end

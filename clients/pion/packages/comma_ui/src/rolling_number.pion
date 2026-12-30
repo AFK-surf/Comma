@@ -1,0 +1,1191 @@
+// NumberFlow-style per-digit rolling number with a 2s post-refresh delay.
+// Shared 1:1 with Web `clients/packages/app/src/components/chat/dynamic-ui/rollingNumberModel.ts`
+// and `RollingNumber.tsx`.
+//
+// Performance invariants:
+// - Idle (99.9% of time): renders a single plain `View::words` node with 0 timers,
+//   0 `Eased` animations, 0 visibility watches, 0 frame callbacks, and 0 extra reel nodes.
+// - Rolling: mounts clipped GPU-composited reels (`clips(true)` + `fades` +
+//   `drawn_off(..., exact=true)` + `alpha`) ONLY on changed digits, coalescing
+//   unchanged runs into single static nodes (`tree_laid == 0` on every animation
+//   frame), then collapses immediately back to a single plain text node on settle.
+
+import "comma_tokens"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Default delay before starting a digit roll after a widget data refresh (ms).
+pub let rolling_number_delay_ms : Double = 2000.0
+
+///|
+/// Base duration of each rolling digit column (ms).
+pub let rolling_number_duration_ms : Double = 480.0
+
+///|
+/// Right-to-left stagger between consecutive changed digit columns (ms).
+pub let rolling_number_stagger_ms : Double = 28.0
+
+///|
+/// Cap on stagger delay so multi-digit transitions stay crisp (~480-564ms total).
+pub let rolling_number_max_stagger_ms : Double = 84.0
+
+///|
+/// Causal 2-beat horizontal shift timings so width changes glide smoothly with
+/// zero blank gap and zero glyph overlap (`words_over` safe):
+/// - Width increase (`dw < 0`): trailing digits + unit glide right over `0..135ms`,
+///   and entering-only digits rise cleanly into the opened lane (`105..480ms`;
+///   opacity crosses 0.12 only after `grow_e` exceeds 99.6% so glyphs never collide).
+/// - Width decrease (`dw > 0`): leaving-only digits roll out and fade completely
+///   to `alpha == 0` by ~82ms (`0..180ms`), then trailing digits + unit glide
+///   left over `85..460ms` to close the vacated space with zero final-frame jump.
+pub let rolling_grow_shift_ms : Double = 135.0
+pub let rolling_enter_only_delay_ms : Double = 105.0
+pub let rolling_enter_only_duration_ms : Double = 375.0
+pub let rolling_leave_only_duration_ms : Double = 180.0
+pub let rolling_shrink_shift_delay_ms : Double = 85.0
+pub let rolling_shrink_shift_ms : Double = 375.0
+
+let rolling_number_max_affix : Int = 16
+let rolling_number_max_digits : Int = 18
+
+///|
+/// Smooth spring-like deceleration curve matching Web `evaluateRollingEase`.
+pub let rolling_number_ease : comma_tokens::Bezier = comma_tokens::Bezier::{
+  x1: 0.22,
+  y1: 1.0,
+  x2: 0.36,
+  y2: 1.0,
+}
+
+///|
+/// Parsed components of a single formatted numeric metric value.
+#derive(Eq)
+pub struct ParsedRollingNumber {
+  pub raw : String
+  pub prefix : String
+  pub sign : String
+  pub sign_raw : String
+  pub sign_after_currency : Bool
+  pub currency : String
+  pub int_digits : String
+  pub frac_digits : String
+  pub has_commas : Bool
+  pub suffix : String
+}
+
+///|
+/// One visual column in a rolling transition: either coalesced static text or a
+/// changed digit/symbol slot with its stagger delay.
+#derive(Eq)
+pub enum RollingColumn {
+  Static(String)
+  Roll(String, String, Double)
+}
+
+///|
+/// Full column-aligned transition plan between two compatible numeric strings.
+#derive(Eq)
+pub struct RollingPlan {
+  pub from : String
+  pub to : String
+  pub direction : Int
+  pub columns : Array[RollingColumn]
+  pub total_duration_ms : Double
+}
+
+fn rn_is_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn rn_is_upper(b : Int) -> Bool {
+  b >= 65 && b <= 90
+}
+
+fn rn_is_letter(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn rn_has_forbidden(raw : String) -> Bool {
+  if raw.contains(":") || raw.contains("~") || raw.contains("/") || raw.contains("->") || raw.contains("→") || raw.contains("–") || raw.contains("—") {
+    return true
+  }
+  false
+}
+
+///|
+/// Strips a trailing currency designator matching `viewDraw.ts:isCurrencySign`
+/// (`(?:[A-Z]{1,3})?[$€£¥₩₹]`) plus optional trailing ASCII spaces.
+fn rn_strip_currency_end(s : String) -> (String, String) {
+  let mut end = s.length()
+  while end > 0 && s.code_unit_at(end - 1).to_int() == 32 {
+    end -= 1
+  }
+  if end == 0 {
+    return (s, "")
+  }
+  let trimmed = s.slice(0, end)
+  let currencies = ["$", "€", "£", "¥", "₹", "₩"]
+  let mut sym_len = 0
+  for cur in currencies {
+    if trimmed.ends_with(cur) {
+      sym_len = cur.length()
+      break
+    }
+  }
+  if sym_len == 0 {
+    return (s, "")
+  }
+  let sym_start = end - sym_len
+  let mut letter_start = sym_start
+  while letter_start > 0 && rn_is_letter(s.code_unit_at(letter_start - 1).to_int()) {
+    letter_start -= 1
+  }
+  let letter_len = sym_start - letter_start
+  if letter_len > 3 {
+    return (s, "")
+  }
+  for i in letter_start..<sym_start {
+    if !rn_is_upper(s.code_unit_at(i).to_int()) {
+      return (s, "")
+    }
+  }
+  (s.slice(0, letter_start), s.slice(letter_start, s.length()))
+}
+
+fn rn_strip_sign_end(s : String) -> (String, String, String) {
+  if s.ends_with("+") {
+    return (s.slice(0, s.length() - 1), "+", "+")
+  }
+  if s.ends_with("-") {
+    return (s.slice(0, s.length() - 1), "-", "-")
+  }
+  if s.ends_with("−") {
+    let mlen = "−".length()
+    return (s.slice(0, s.length() - mlen), "-", "−")
+  }
+  (s, "", "")
+}
+
+fn rn_allowed_prefix(prefix : String) -> Bool {
+  let p = prefix.trim().to_string()
+  p == "" || p == "↑" || p == "↓" || p == "▲" || p == "▼" || p == "≈" || p == "<" || p == ">" || p == "≤" || p == "≥"
+}
+
+fn rn_all_zero(int_digits : String, frac_digits : String) -> Bool {
+  for i in 0..<int_digits.length() {
+    if int_digits.code_unit_at(i).to_int() != 48 {
+      return false
+    }
+  }
+  for i in 0..<frac_digits.length() {
+    if frac_digits.code_unit_at(i).to_int() != 48 {
+      return false
+    }
+  }
+  true
+}
+
+fn rn_strip_leading_zeros(digits : String) -> String {
+  let mut i = 0
+  let n = digits.length()
+  while i < n && digits.code_unit_at(i).to_int() == 48 {
+    i += 1
+  }
+  digits.slice(i, n)
+}
+
+///|
+/// Exact decimal string comparison between two parsed numbers with zero Float64 rounding.
+/// Returns `-1` when `a < b`, `0` when `a == b`, and `1` when `a > b`.
+pub fn rolling_number_compare(a : ParsedRollingNumber, b : ParsedRollingNumber) -> Int {
+  let a_zero = rn_all_zero(a.int_digits, a.frac_digits)
+  let b_zero = rn_all_zero(b.int_digits, b.frac_digits)
+  if a_zero && b_zero {
+    return 0
+  }
+  let a_neg = a.sign == "-" && !a_zero
+  let b_neg = b.sign == "-" && !b_zero
+  if a_neg != b_neg {
+    return if a_neg { -1 } else { 1 }
+  }
+  let ai = rn_strip_leading_zeros(a.int_digits)
+  let bi = rn_strip_leading_zeros(b.int_digits)
+  let mut mag_cmp = 0
+  if ai.length() != bi.length() {
+    mag_cmp = if ai.length() < bi.length() { -1 } else { 1 }
+  } else {
+    for i in 0..<ai.length() {
+      let ca = ai.code_unit_at(i).to_int()
+      let cb = bi.code_unit_at(i).to_int()
+      if ca != cb {
+        mag_cmp = if ca < cb { -1 } else { 1 }
+        break
+      }
+    }
+  }
+  if mag_cmp == 0 {
+    let af = a.frac_digits.length()
+    let bf = b.frac_digits.length()
+    let max_f = if af > bf { af } else { bf }
+    for j in 0..<max_f {
+      let ca = if j < af { a.frac_digits.code_unit_at(j).to_int() } else { 48 }
+      let cb = if j < bf { b.frac_digits.code_unit_at(j).to_int() } else { 48 }
+      if ca != cb {
+        mag_cmp = if ca < cb { -1 } else { 1 }
+        break
+      }
+    }
+  }
+  if mag_cmp == 0 {
+    0
+  } else if a_neg {
+    -mag_cmp
+  } else {
+    mag_cmp
+  }
+}
+
+fn rn_char_count(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    let b = s.code_unit_at(i).to_int()
+    if b < 0x80 {
+      i += 1
+    } else if b < 0xE0 {
+      i += 2
+    } else if b < 0xF0 {
+      i += 3
+    } else {
+      i += 4
+    }
+    count += 1
+  }
+  count
+}
+
+///|
+/// Parses a single formatted numeric metric value into prefix, sign, currency,
+/// digits, grouping, and suffix. Returns `None` for non-numeric, multi-number,
+/// time, range, identifier, formula, or malformed inputs.
+pub fn rolling_number_parse(raw : String) -> Option[ParsedRollingNumber] {
+  let n = raw.length()
+  if n == 0 || rn_has_forbidden(raw) {
+    return None
+  }
+  let mut first_digit = -1
+  for i in 0..<n {
+    if rn_is_digit(raw.code_unit_at(i).to_int()) {
+      first_digit = i
+      break
+    }
+  }
+  if first_digit < 0 {
+    return None
+  }
+
+  // Scan integer portion (digits and valid 3-digit comma groups).
+  let mut i = first_digit
+  let mut int_digits = ""
+  let mut has_commas = false
+  let mut group_len = 0
+  let mut first_group_len = -1
+  while i < n {
+    let b = raw.code_unit_at(i).to_int()
+    if rn_is_digit(b) {
+      int_digits = int_digits + raw.slice(i, i + 1)
+      group_len += 1
+      i += 1
+    } else if b == 44 {
+      // ','
+      if group_len == 0 {
+        return None
+      }
+      if first_group_len < 0 {
+        if group_len > 3 {
+          return None
+        }
+        first_group_len = group_len
+      } else if group_len != 3 {
+        return None
+      }
+      if i + 1 >= n || !rn_is_digit(raw.code_unit_at(i + 1).to_int()) {
+        return None
+      }
+      has_commas = true
+      group_len = 0
+      i += 1
+    } else {
+      break
+    }
+  }
+  if has_commas && group_len != 3 {
+    return None
+  }
+  if int_digits.length() == 0 {
+    return None
+  }
+
+  // Scan optional fractional portion.
+  let mut frac_digits = ""
+  if i < n && raw.code_unit_at(i).to_int() == 46 && i + 1 < n && rn_is_digit(raw.code_unit_at(i + 1).to_int()) {
+    i += 1
+    while i < n && rn_is_digit(raw.code_unit_at(i).to_int()) {
+      frac_digits = frac_digits + raw.slice(i, i + 1)
+      i += 1
+    }
+  }
+  if int_digits.length() + frac_digits.length() > rolling_number_max_digits {
+    return None
+  }
+
+  let suffix = raw.slice(i, n)
+  if rn_char_count(suffix) > rolling_number_max_affix {
+    return None
+  }
+  if suffix.starts_with(".") || suffix.starts_with(",") {
+    return None
+  }
+  for k in 0..<suffix.length() {
+    if rn_is_digit(suffix.code_unit_at(k).to_int()) {
+      return None
+    }
+  }
+
+  // Split leading region before first_digit into prefix + optional sign + optional currency.
+  let head = raw.slice(0, first_digit)
+  let mut prefix = ""
+  let mut currency = ""
+  let mut sign = ""
+  let mut sign_raw = ""
+  let mut sign_after_currency = false
+
+  let (after_cur1, cur1) = rn_strip_currency_end(head)
+  if cur1 != "" {
+    currency = cur1
+    let (after_sign1, s1, sr1) = rn_strip_sign_end(after_cur1)
+    sign = s1
+    sign_raw = sr1
+    prefix = after_sign1
+  } else {
+    let (after_sign2, s2, sr2) = rn_strip_sign_end(head)
+    sign = s2
+    sign_raw = sr2
+    if sign != "" {
+      let (after_cur2, cur2) = rn_strip_currency_end(after_sign2)
+      if cur2 != "" {
+        currency = cur2
+        sign_after_currency = true
+        prefix = after_cur2
+      } else {
+        prefix = after_sign2
+      }
+    } else {
+      prefix = head
+    }
+  }
+
+  if rn_char_count(prefix) > rolling_number_max_affix {
+    return None
+  }
+  if !rn_allowed_prefix(prefix) {
+    return None
+  }
+
+  Some(ParsedRollingNumber::{
+    raw,
+    prefix,
+    sign,
+    sign_raw,
+    sign_after_currency,
+    currency,
+    int_digits,
+    frac_digits,
+    has_commas,
+    suffix,
+  })
+}
+
+///|
+/// Computes a column-aligned rolling transition plan from `from_raw` to `to_raw`.
+/// Returns `None` when values are equal, unparseable, or structurally incompatible
+/// (e.g. currency, direction prefix, or unit changed) so callers snap silently.
+pub fn rolling_number_diff(from_raw : String, to_raw : String) -> Option[RollingPlan] {
+  if from_raw == to_raw {
+    return None
+  }
+  let a = match rolling_number_parse(from_raw) {
+    Some(p) => p
+    None => return None
+  }
+  let b = match rolling_number_parse(to_raw) {
+    Some(p) => p
+    None => return None
+  }
+  if a.prefix != b.prefix || a.currency != b.currency || a.suffix != b.suffix {
+    return None
+  }
+  if a.sign_raw != "" && b.sign_raw != "" && a.sign_after_currency != b.sign_after_currency {
+    return None
+  }
+  let cmp = rolling_number_compare(a, b)
+  let direction = if cmp > 0 { -1 } else { 1 }
+
+  // Collect raw columns while coalescing adjacent static runs.
+  let raw_cols : Array[(Bool, String, String)] = []
+  let push_static = fn(txt : String) {
+    if txt.length() == 0 {
+      return
+    }
+    let len = raw_cols.length()
+    if len > 0 && !raw_cols[len - 1].0 {
+      let prev = raw_cols[len - 1]
+      raw_cols[len - 1] = (false, prev.1 + txt, "")
+    } else {
+      raw_cols.push((false, txt, ""))
+    }
+  }
+  let push_roll = fn(from_s : String, to_s : String) {
+    if from_s == to_s {
+      push_static(to_s)
+    } else {
+      raw_cols.push((true, from_s, to_s))
+    }
+  }
+
+  push_static(a.prefix)
+  let sign_after = if b.sign_raw != "" { b.sign_after_currency } else { a.sign_after_currency }
+  if sign_after {
+    push_static(a.currency)
+    push_roll(a.sign_raw, b.sign_raw)
+  } else {
+    push_roll(a.sign_raw, b.sign_raw)
+    push_static(a.currency)
+  }
+
+  // Right-aligned integer digits with thousands separators.
+  let a_ilen = a.int_digits.length()
+  let b_ilen = b.int_digits.length()
+  let max_int = if a_ilen > b_ilen { a_ilen } else { b_ilen }
+  let mut pos = max_int - 1
+  while pos >= 0 {
+    let a_idx = a_ilen - 1 - pos
+    let b_idx = b_ilen - 1 - pos
+    let da = if a_idx >= 0 { a.int_digits.slice(a_idx, a_idx + 1) } else { "" }
+    let db = if b_idx >= 0 { b.int_digits.slice(b_idx, b_idx + 1) } else { "" }
+    push_roll(da, db)
+    if pos > 0 && pos % 3 == 0 {
+      let a_comma = a.has_commas && a_ilen > pos
+      let b_comma = b.has_commas && b_ilen > pos
+      if a_comma && b_comma {
+        push_static(",")
+      } else if !a_comma && b_comma {
+        push_roll("", ",")
+      } else if a_comma && !b_comma {
+        push_roll(",", "")
+      }
+    }
+    pos -= 1
+  }
+
+  // Left-aligned fractional digits.
+  let a_flen = a.frac_digits.length()
+  let b_flen = b.frac_digits.length()
+  if a_flen > 0 || b_flen > 0 {
+    let a_dot = if a_flen > 0 { "." } else { "" }
+    let b_dot = if b_flen > 0 { "." } else { "" }
+    push_roll(a_dot, b_dot)
+    let max_frac = if a_flen > b_flen { a_flen } else { b_flen }
+    for j in 0..<max_frac {
+      let da = if j < a_flen { a.frac_digits.slice(j, j + 1) } else { "" }
+      let db = if j < b_flen { b.frac_digits.slice(j, j + 1) } else { "" }
+      push_roll(da, db)
+    }
+  }
+
+  push_static(a.suffix)
+
+  let mut roll_total = 0
+  for c in raw_cols {
+    if c.0 {
+      roll_total += 1
+    }
+  }
+  if roll_total == 0 {
+    return None
+  }
+
+  let columns : Array[RollingColumn] = []
+  let mut seen_roll = 0
+  let mut max_delay = 0.0
+  let mut has_entering_only = false
+  let mut has_leaving_only = false
+  for c in raw_cols {
+    if !c.0 {
+      columns.push(RollingColumn::Static(c.1))
+    } else {
+      let right_idx = roll_total - 1 - seen_roll
+      seen_roll += 1
+      let raw_delay = right_idx.to_double() * rolling_number_stagger_ms
+      let delay = if raw_delay > rolling_number_max_stagger_ms { rolling_number_max_stagger_ms } else { raw_delay }
+      if delay > max_delay {
+        max_delay = delay
+      }
+      if c.1 == "" && c.2 != "" {
+        has_entering_only = true
+      } else if c.1 != "" && c.2 == "" {
+        has_leaving_only = true
+      }
+      columns.push(RollingColumn::Roll(c.1, c.2, delay))
+    }
+  }
+
+  let mut total_duration_ms = rolling_number_duration_ms + max_delay
+  if has_entering_only {
+    let enter_end = rolling_enter_only_delay_ms + rolling_enter_only_duration_ms
+    if enter_end > total_duration_ms {
+      total_duration_ms = enter_end
+    }
+  }
+  if has_leaving_only {
+    let shrink_end = rolling_shrink_shift_delay_ms + rolling_shrink_shift_ms
+    if shrink_end > total_duration_ms {
+      total_duration_ms = shrink_end
+    }
+  }
+
+  Some(RollingPlan::{
+    from: from_raw,
+    to: to_raw,
+    direction,
+    columns,
+    total_duration_ms,
+  })
+}
+
+fn rn_smoothstep(edge0 : Double, edge1 : Double, x : Double) -> Double {
+  if x <= edge0 {
+    0.0
+  } else if x >= edge1 {
+    1.0
+  } else {
+    let t = (x - edge0) / (edge1 - edge0)
+    t * t * (3.0 - 2.0 * t)
+  }
+}
+
+///|
+/// Opacity of the outgoing digit as eased progress `p` moves from 0 to 1.
+pub fn rolling_exit_alpha(p : Double) -> Double {
+  1.0 - rn_smoothstep(0.48, 0.92, p)
+}
+
+///|
+/// Opacity of the incoming digit as eased progress `p` moves from 0 to 1.
+pub fn rolling_enter_alpha(p : Double) -> Double {
+  rn_smoothstep(0.06, 0.48, p)
+}
+
+///|
+/// Opacity of a leaving-only digit/separator (`to == ""`) as it rolls out over
+/// `rolling_leave_only_duration_ms` so it reaches `alpha == 0` (~100ms) right
+/// before trailing digits begin gliding left (`110ms`).
+pub fn rolling_solo_exit_alpha(p : Double) -> Double {
+  1.0 - rn_smoothstep(0.20, 0.92, p)
+}
+
+///|
+/// Computes per-column horizontal GPU translateX offsets and the trailing-sibling
+/// shift for a rolling transition laid out at the final (`to`) geometry.
+///
+/// Invariants:
+/// - At `grow_p == 0 && shrink_p == 0`: every column present in `from` starts
+///   at its exact `from` X-coordinate, and `tail_shift == W_from - W_to`.
+/// - At `grow_p == 1 && shrink_p == 1`: every shift is `0.0`, so collapsing
+///   back to settled static text has zero final-frame jump.
+/// - Entering-only columns (`from == ""`, `to != ""`) keep their final relative
+///   spacing so adjacent entering digits (e.g. `1`, `2`, `,` in `$980 -> $12,480`)
+///   never stack or collide with gliding digits.
+pub fn rolling_number_shifts(
+  plan : RollingPlan,
+  from_widths : Array[Double],
+  to_widths : Array[Double],
+  grow_p : Double,
+  shrink_p : Double,
+) -> (Array[Double], Double) {
+  let n = plan.columns.length()
+  let col_shifts : Array[Double] = []
+  let mut acc_all = 0.0
+  let mut acc_shrink = 0.0
+  for i in 0..<n {
+    let is_entering_only = match plan.columns[i] {
+      RollingColumn::Roll(from_s, to_s, _) => from_s == "" && to_s != ""
+      _ => false
+    }
+    col_shifts.push(if is_entering_only { acc_shrink } else { acc_all })
+    let wf = if i < from_widths.length() { from_widths[i] } else { 0.0 }
+    let wt = if i < to_widths.length() { to_widths[i] } else { 0.0 }
+    let dw = wf - wt
+    if dw > 0.0 {
+      let rem = dw * (1.0 - shrink_p)
+      acc_all = acc_all + rem
+      acc_shrink = acc_shrink + rem
+    } else if dw < 0.0 {
+      let rem = dw * (1.0 - grow_p)
+      acc_all = acc_all + rem
+    }
+  }
+  (col_shifts, acc_all)
+}
+
+fn rn_tracking_pt(look : view::WordsLook) -> Double {
+  match look.tracking {
+    view::Spacing::Ems(v) => look.size * v
+    view::Spacing::Points(v) => v
+    view::Spacing::ScaledPoints(v) => v
+  }
+}
+
+fn rn_measure_width(s : String, look : view::WordsLook) -> Double {
+  if s == "" {
+    0.0
+  } else {
+    ui::measure_text_width(
+      s,
+      look.size,
+      weight=look.weight,
+      tracking=rn_tracking_pt(look),
+      style_bits=hostapi::style_tabular,
+    )
+  }
+}
+
+///|
+/// Reactive GPU horizontal-shift channel linking a `rolling_number_node` to a
+/// trailing sibling (e.g. a metric unit like `star`, `jobs`, or `USD`) so the
+/// sibling glides horizontally in lockstep with zero layout reflow (`laid == 0`).
+pub struct RollingTrail {
+  rev : signals::Signal[Int]
+  shift_fn : signals::Ref[Option[(view::View) -> Double]]
+}
+
+pub fn RollingTrail::new() -> RollingTrail {
+  RollingTrail::{
+    rev: signals::signal(0),
+    shift_fn: signals::ref_new(None),
+  }
+}
+
+fn RollingTrail::set_fn(self : RollingTrail, f : Option[(view::View) -> Double]) -> Unit {
+  self.shift_fn.v = f
+  let cur = signals::untracked(fn() { self.rev.get() })
+  self.rev.set(cur + 1)
+}
+
+pub fn RollingTrail::shift_x(self : RollingTrail, v : view::View) -> Double {
+  let _ = self.rev.get()
+  match self.shift_fn.v {
+    Some(f) => f(v)
+    None => 0.0
+  }
+}
+
+///|
+/// Renders a formatted metric number in `parent` with a NumberFlow-style per-digit
+/// roll triggered `delay_ms` (default 2000ms) after data changes.
+///
+/// - `words`: reactive text getter.
+/// - `look`: default `view::WordsLook` (tabular digits enforced automatically).
+/// - `ink`: reactive color getter.
+/// - `delay_ms`: post-refresh wait before rolling (default 2000ms).
+/// - `initial_from`: optional previous value carried across a widget payload rebuild
+///   (`DuvKept`); when present and compatible, holds `initial_from` for `delay_ms`
+///   then rolls to the initial value of `words()`.
+/// - `animate_live`: whether in-place changes to `words()` while mounted also trigger
+///   the delayed roll (true for standalone callers; false for declarative widgets
+///   where in-place changes come from user interactions and must snap with 0ms lag).
+/// - `look_for`: optional function computing a `WordsLook` from the currently displayed
+///   value so typography size stays frozen during the 2s pending wait and updates
+///   atomically when the roll starts.
+/// - `on_display`: optional callback `(displayed_text, is_pending)` fired whenever
+///   the displayed value or pending status changes (for syncing unit size / delta ink).
+/// - `on_commit`: optional callback invoked ONLY when a value is settled/committed
+///   (on snap or roll settle, never prematurely at roll start).
+pub fn rolling_number_node(
+  parent : view::View,
+  words : () -> String,
+  look : view::WordsLook,
+  ink : () -> Int64,
+  delay_ms~ : Double = rolling_number_delay_ms,
+  initial_from~ : Option[String] = None,
+  animate_live~ : Bool = true,
+  look_for~ : Option[(String) -> view::WordsLook] = None,
+  trail~ : Option[RollingTrail] = None,
+  on_display~ : (String, Bool) -> Unit = fn(_s : String, _p : Bool) { () },
+  on_commit~ : (String) -> Unit = fn(_s : String) { () },
+) -> view::View {
+  let resolve_look = fn(text : String) -> view::WordsLook {
+    let base = match look_for {
+      Some(f) => f(text)
+      None => look
+    }
+    view::WordsLook::{ ..base, tabular: Some(true) }
+  }
+  parent.box(fn(host : view::View) -> Unit {
+    let init_target = signals::untracked(words)
+    let init_look = signals::untracked(fn() { resolve_look(init_target) })
+    if init_look.wrap || init_look.max_lines > 0 {
+      let _ = host.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+    let is_hidden = fn() -> Bool { host.shown_nowhere() || host.is_spare_hidden() }
+    let reduced = signals::untracked(fn() { ui::reduced_motion() })
+    let init_pending : Option[(String, String)] = match initial_from {
+      Some(prev) if !reduced && !is_hidden() && prev != init_target && rolling_number_diff(prev, init_target) is Some(_) => Some((prev, init_target))
+      _ => None
+    }
+    let init_shown = match init_pending {
+      Some((prev, _)) => prev
+      None => init_target
+    }
+    let shown = signals::signal(init_shown)
+    let active_plan : signals::Signal[Option[RollingPlan]] = signals::signal(None)
+    let pending_target : signals::Ref[Option[String]] = signals::ref_new(match init_pending {
+      Some((_, target)) => Some(target)
+      None => None
+    })
+    let queued : signals::Ref[Option[(String, Double)]] = signals::ref_new(None)
+    let latest_target : signals::Ref[String] = signals::ref_new(init_target)
+    let generation : signals::Ref[Int] = signals::ref_new(0)
+    let cancel_timer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let cancel_vis : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let vis_attached : signals::Ref[Bool] = signals::ref_new(false)
+
+    let clear_timer = fn() {
+      (cancel_timer.v)()
+      cancel_timer.v = fn() { () }
+    }
+    let clear_vis = fn() {
+      if vis_attached.v {
+        vis_attached.v = false
+        (cancel_vis.v)()
+        cancel_vis.v = fn() { () }
+      }
+    }
+    let clear_trail = fn() {
+      match trail {
+        Some(tr) => tr.set_fn(None)
+        None => ()
+      }
+    }
+    let _ = host.owns(fn() {
+      clear_timer()
+      clear_vis()
+      clear_trail()
+      queued.v = None
+    })
+
+    let snap_to = fn(next_v : String) {
+      generation.v = generation.v + 1
+      clear_timer()
+      clear_vis()
+      clear_trail()
+      pending_target.v = None
+      queued.v = None
+      latest_target.v = next_v
+      shown.set(next_v)
+      active_plan.set(None)
+      on_display(next_v, false)
+      on_commit(next_v)
+    }
+
+    let ensure_vis_watch = fn() {
+      if !vis_attached.v {
+        vis_attached.v = true
+        cancel_vis.v = host.on_visibility(fn(visible : Bool, _part : Option[(Double, Double, Double, Double)]) {
+          if !visible && (pending_target.v is Some(_) || signals::untracked(fn() { active_plan.get() }) is Some(_)) {
+            snap_to(latest_target.v)
+          }
+        })
+      }
+    }
+
+    // Use a Ref indirection so settle callback can recursively schedule queued rolls.
+    let schedule_ref : signals::Ref[(String, String, Double) -> Unit] = signals::ref_new(fn(_a : String, _b : String, _w : Double) { () })
+    let schedule_roll = fn(from_val : String, to_val : String, wait_ms : Double) {
+      if is_hidden() || signals::untracked(fn() { ui::reduced_motion() }) {
+        snap_to(to_val)
+        return
+      }
+      generation.v = generation.v + 1
+      let gen = generation.v
+      clear_timer()
+      pending_target.v = Some(to_val)
+      latest_target.v = to_val
+      shown.set(from_val)
+      active_plan.set(None)
+      on_display(from_val, true)
+      ensure_vis_watch()
+      let wait = if wait_ms > 0.0 { wait_ms } else { 0.0 }
+      cancel_timer.v = host.at_moment(host.cause_at() + wait, fn() {
+        if generation.v != gen {
+          return
+        }
+        cancel_timer.v = fn() { () }
+        if is_hidden() || signals::untracked(fn() { ui::reduced_motion() }) {
+          snap_to(latest_target.v)
+          return
+        }
+        match rolling_number_diff(from_val, to_val) {
+          None => snap_to(latest_target.v)
+          Some(plan) => {
+            pending_target.v = None
+            on_display(to_val, false)
+            active_plan.set(Some(plan))
+            cancel_timer.v = host.at_moment(host.cause_at() + plan.total_duration_ms, fn() {
+              if generation.v != gen {
+                return
+              }
+              cancel_timer.v = fn() { () }
+              on_commit(to_val)
+              let next_q = queued.v
+              queued.v = None
+              match next_q {
+                Some((q_target, due_at)) if q_target != to_val => {
+                  if is_hidden() || signals::untracked(fn() { ui::reduced_motion() }) {
+                    snap_to(q_target)
+                  } else {
+                    match rolling_number_diff(to_val, q_target) {
+                      Some(_) => {
+                        let rem = due_at - host.cause_at()
+                        (schedule_ref.v)(to_val, q_target, if rem > 0.0 { rem } else { 0.0 })
+                      }
+                      None => snap_to(q_target)
+                    }
+                  }
+                }
+                _ => {
+                  shown.set(to_val)
+                  active_plan.set(None)
+                  clear_vis()
+                }
+              }
+            })
+          }
+        }
+      })
+    }
+    schedule_ref.v = schedule_roll
+
+    match init_pending {
+      Some((prev, target)) => schedule_roll(prev, target, delay_ms)
+      None => {
+        on_display(init_target, false)
+        on_commit(init_target)
+      }
+    }
+
+    host.reacts(words, fn(next : String) -> Unit {
+      let cur_plan = signals::untracked(fn() { active_plan.get() })
+      let cur_shown = signals::untracked(fn() { shown.get() })
+      let cur_target = match pending_target.v {
+        Some(t) => t
+        None => match cur_plan {
+          Some(p) => match queued.v {
+            Some((qt, _)) => qt
+            None => p.to
+          }
+          None => cur_shown
+        }
+      }
+      if next == cur_target {
+        return
+      }
+      latest_target.v = next
+      // While rolling A -> B: never hard-teleport mid-animation on a fresh external value C.
+      // Let A -> B finish naturally, then wait remaining delay and roll B -> C.
+      match cur_plan {
+        Some(p) => {
+          if !animate_live || is_hidden() || signals::untracked(fn() { ui::reduced_motion() }) {
+            snap_to(next)
+            return
+          }
+          if next == p.to {
+            queued.v = None
+          } else {
+            let wait = if delay_ms > 0.0 { delay_ms } else { 0.0 }
+            queued.v = Some((next, host.cause_at() + wait))
+          }
+          return
+        }
+        None => ()
+      }
+      let from_val = cur_shown
+      if next == from_val {
+        snap_to(next)
+        return
+      }
+      if !animate_live || is_hidden() || signals::untracked(fn() { ui::reduced_motion() }) {
+        snap_to(next)
+        return
+      }
+      match rolling_number_diff(from_val, next) {
+        Some(_) => schedule_roll(from_val, next, delay_ms)
+        None => snap_to(next)
+      }
+    }, at_start=false)
+
+    // If reduced-motion is enabled while a delay or roll is in flight, snap cleanly.
+    host.reacts(fn() { ui::reduced_motion() }, fn(on : Bool) -> Unit {
+      if on && (pending_target.v is Some(_) || signals::untracked(fn() { active_plan.get() }) is Some(_)) {
+        snap_to(latest_target.v)
+      }
+    }, at_start=false)
+
+    host.switch_by(
+      fn() -> (Option[RollingPlan], Double) {
+        let p = active_plan.get()
+        let key_txt = match p {
+          Some(plan) => plan.to
+          None => shown.get()
+        }
+        (p, resolve_look(key_txt).size)
+      },
+      fn(slot : view::View, key : (Option[RollingPlan], Double)) -> Unit {
+        match key.0 {
+          None => {
+            // Idle & Pending: single plain text node — 0 extra reel nodes, 0 animations.
+            let tab_look = signals::untracked(fn() { resolve_look(shown.get()) })
+            let _ = slot.words(view::Live::By(fn() { shown.get() }), look=tab_look).ink(view::Live::By(ink))
+          }
+          Some(plan) => {
+            // Rolling: laid out once at final (`to`) geometry; every animation frame updates
+            // ONLY GPU `drawn_off` (vertical roll + continuous horizontal shift) & `alpha`
+            // (`laid == 0 && tree_laid == 0`). Leaving-only columns occupy 0 in-flow width
+            // so there is never a blank gap or final-frame jump on settle.
+            let base_look = signals::untracked(fn() { resolve_look(plan.to) })
+            let tab_look = view::WordsLook::{ ..base_look, wrap: false, max_lines: 0 }
+            let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+            let travel = tab_look.line
+            let raw_fade = (tab_look.line - tab_look.size * 0.74) * 0.48
+            let fade_px = if raw_fade > 2.0 { raw_fade } else { 2.0 }
+            let dir = plan.direction.to_double()
+
+            // Measure column widths once at roll start & build per-column Eased curves.
+            let n_cols = plan.columns.length()
+            let col_eased : Array[Option[Eased]] = []
+            let col_from_w : Array[Double] = []
+            let col_dw : Array[Double] = []
+            let mut has_grow = false
+            let mut has_shrink = false
+            for col in plan.columns {
+              match col {
+                RollingColumn::Static(txt) => {
+                  let w = rn_measure_width(txt, tab_look)
+                  col_eased.push(None)
+                  col_from_w.push(w)
+                  col_dw.push(0.0)
+                }
+                RollingColumn::Roll(from_s, to_s, delay) => {
+                  let e = Eased::new(0.0)
+                  if from_s == "" && to_s != "" {
+                    e.go(slot, 1.0, rolling_enter_only_duration_ms, rolling_number_ease, delay=rolling_enter_only_delay_ms)
+                  } else if from_s != "" && to_s == "" {
+                    e.go(slot, 1.0, rolling_leave_only_duration_ms, rolling_number_ease, delay=0.0)
+                  } else {
+                    e.go(slot, 1.0, rolling_number_duration_ms, rolling_number_ease, delay=delay)
+                  }
+                  let wf = rn_measure_width(from_s, tab_look)
+                  let wt = rn_measure_width(to_s, tab_look)
+                  let dw = wf - wt
+                  if dw > 0.01 {
+                    has_shrink = true
+                  } else if dw < -0.01 {
+                    has_grow = true
+                  }
+                  col_eased.push(Some(e))
+                  col_from_w.push(wf)
+                  col_dw.push(dw)
+                }
+              }
+            }
+            let has_width_shift = has_grow || has_shrink
+
+            let grow_e : Option[Eased] = if has_grow {
+              let ge = Eased::new(0.0)
+              ge.go(slot, 1.0, rolling_grow_shift_ms, rolling_number_ease, delay=0.0)
+              Some(ge)
+            } else {
+              None
+            }
+            let shrink_e : Option[Eased] = if has_shrink {
+              let se = Eased::new(0.0)
+              se.go(slot, 1.0, rolling_shrink_shift_ms, rolling_number_ease, delay=rolling_shrink_shift_delay_ms)
+              Some(se)
+            } else {
+              None
+            }
+
+            let make_shift_fn = fn(shrink_sum : Double, grow_sum : Double) -> Option[(view::View) -> Double] {
+              if shrink_sum.abs() <= 0.01 && grow_sum.abs() <= 0.01 {
+                return None
+              }
+              Some(fn(v : view::View) -> Double {
+                let mut dx = 0.0
+                if grow_sum.abs() > 0.01 {
+                  match grow_e {
+                    Some(ge) => dx = dx + grow_sum * (1.0 - ge.shown(v))
+                    None => ()
+                  }
+                }
+                if shrink_sum.abs() > 0.01 {
+                  match shrink_e {
+                    Some(se) => dx = dx + shrink_sum * (1.0 - se.shown(v))
+                    None => ()
+                  }
+                }
+                dx
+              })
+            }
+
+            let mut shrink_acc = 0.0
+            let mut grow_acc = 0.0
+
+            for i in 0..<n_cols {
+              let col = plan.columns[i]
+              let is_entering_only = match col {
+                RollingColumn::Roll(from_s, to_s, _) => from_s == "" && to_s != ""
+                _ => false
+              }
+              let col_shift = if has_width_shift {
+                let g = if is_entering_only { 0.0 } else { grow_acc }
+                make_shift_fn(shrink_acc, g)
+              } else {
+                None
+              }
+
+              match col {
+                RollingColumn::Static(txt) => {
+                  let _ = slot.box(fn(st : view::View) -> Unit {
+                    let _ = st.words(view::Live::Is(txt), look=tab_look).ink(view::Live::By(ink))
+                    match col_shift {
+                      Some(sf) => {
+                        let _ = st.drawn_off(view::Live::By(fn() { (sf(st), 0.0) }), exact=true)
+                      }
+                      None => ()
+                    }
+                  })
+                }
+                RollingColumn::Roll(from_s, to_s, _delay) => {
+                  let e = match col_eased[i] {
+                    Some(ev) => ev
+                    None => Eased::new(1.0)
+                  }
+                  if to_s != "" {
+                    let _ = slot.box(fn(reel : view::View) -> Unit {
+                      let _ = reel
+                        .clips(view::Live::Is(true))
+                        .fades(view::Live::Is((0.0, fade_px, 0.0, fade_px)))
+                      match col_shift {
+                        Some(sf) => {
+                          let _ = reel.drawn_off(view::Live::By(fn() { (sf(reel), 0.0) }), exact=true)
+                        }
+                        None => ()
+                      }
+                      // Incoming glyph is in-flow so it locks exact tabular width & baseline with 0 relayout.
+                      let _ = reel.box(fn(in_v : view::View) -> Unit {
+                        let _ = in_v
+                          .words(view::Live::Is(to_s), look=tab_look)
+                          .ink(view::Live::By(ink))
+                          .drawn_off(view::Live::By(fn() {
+                            let p = e.shown(in_v)
+                            (0.0, dir * travel * (1.0 - p))
+                          }), exact=true)
+                          .alpha(view::Live::By(fn() { rolling_enter_alpha(e.shown(in_v)) }))
+                      })
+                      if from_s != "" {
+                        let _ = reel.box(fn(out_v : view::View) -> Unit {
+                          let _ = out_v
+                            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                            .points(view::Live::Is(false))
+                            .hides(view::Live::Is(true))
+                            .words(view::Live::Is(from_s), look=tab_look)
+                            .ink(view::Live::By(ink))
+                            .drawn_off(view::Live::By(fn() {
+                              let p = e.shown(out_v)
+                              (0.0, -dir * travel * p)
+                            }), exact=true)
+                            .alpha(view::Live::By(fn() { rolling_exit_alpha(e.shown(out_v)) }))
+                        })
+                      }
+                    })
+                  } else if from_s != "" {
+                    // Leaving-only glyph (e.g. "1" in -US$120 -> -US$45): 0 in-flow width anchor
+                    // so downstream digits & unit glide smoothly into its space with zero gap.
+                    let leave_w = col_from_w[i].ceil() + 1.0
+                    let _ = slot.box(fn(anchor : view::View) -> Unit {
+                      let _ = anchor
+                        .width(view::Live::Is(Some(0.0)))
+                        .height(view::Live::Is(Some(tab_look.line)))
+                      let _ = anchor.box(fn(reel : view::View) -> Unit {
+                        let _ = reel
+                          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                          .width(view::Live::Is(Some(leave_w)))
+                          .height(view::Live::Is(Some(tab_look.line)))
+                          .clips(view::Live::Is(true))
+                          .fades(view::Live::Is((0.0, fade_px, 0.0, fade_px)))
+                          .points(view::Live::Is(false))
+                          .hides(view::Live::Is(true))
+                        match col_shift {
+                          Some(sf) => {
+                            let _ = reel.drawn_off(view::Live::By(fn() { (sf(reel), 0.0) }), exact=true)
+                          }
+                          None => ()
+                        }
+                        let _ = reel.box(fn(out_v : view::View) -> Unit {
+                          let _ = out_v
+                            .hides(view::Live::Is(true))
+                            .words(view::Live::Is(from_s), look=tab_look)
+                            .ink(view::Live::By(ink))
+                            .drawn_off(view::Live::By(fn() {
+                              let p = e.shown(out_v)
+                              (0.0, -dir * travel * p)
+                            }), exact=true)
+                            .alpha(view::Live::By(fn() { rolling_solo_exit_alpha(e.shown(out_v)) }))
+                        })
+                      })
+                    })
+                  }
+                }
+              }
+
+              let dw = col_dw[i]
+              if dw > 0.01 {
+                shrink_acc = shrink_acc + dw
+              } else if dw < -0.01 {
+                grow_acc = grow_acc + dw
+              }
+            }
+
+            // Publish trailing shift to optional sibling (e.g. metric unit `star`/`jobs`/`USD`).
+            match trail {
+              Some(tr) => {
+                let tail_fn = if has_width_shift {
+                  make_shift_fn(shrink_acc, grow_acc)
+                } else {
+                  None
+                }
+                tr.set_fn(tail_fn)
+                let _ = slot.owns(fn() { tr.set_fn(None) })
+              }
+              None => ()
+            }
+          }
+        }
+      },
+    )
+  })
+}

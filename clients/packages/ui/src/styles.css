@@ -1,4 +1,3 @@
-@import "./components/compute-disk/ComputeDiskUsage.css";
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
 @plugin "tailwindcss-animate";

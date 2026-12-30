@@ -633,6 +633,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def connect_project_stillfail(conn, %{"org" => slug, "id" => id} = params),
     do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.connect(&1, &2, &3, &4, params))
 
+  def attach_project_stillfail(conn, %{"org" => slug, "id" => id} = params),
+    do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.attach(&1, &2, &3, &4, params))
+
   def reuse_project_stillfail(conn, %{"org" => slug, "id" => id} = params),
     do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.reuse(&1, &2, &3, &4, params))
 
@@ -643,11 +646,22 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def disconnect_project_stillfail(conn, %{"org" => slug, "id" => id}),
     do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.disconnect/4)
 
-  def disconnect_project_stillfail_station(conn, %{
-        "org" => slug,
-        "id" => id,
-        "device_id" => device_id
-      }),
+  def cancel_pending_project_stillfail_station(
+        conn,
+        %{"org" => slug, "id" => id, "device_id" => device_id}
+      ),
+      do:
+        swarm_action(
+          conn,
+          slug,
+          id,
+          &DashboardSwarmStillfail.cancel_pending(&1, &2, &3, &4, device_id)
+        )
+
+  def disconnect_project_stillfail_station(
+        conn,
+        %{"org" => slug, "id" => id, "device_id" => device_id}
+      ),
       do:
         swarm_action(
           conn,
@@ -943,6 +957,26 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
           slug,
           id,
           &DashboardSwarmConnections.update_member_scope(
+            &1,
+            &2,
+            &3,
+            &4,
+            provider,
+            connect,
+            params
+          )
+        )
+
+  def update_project_connect_audience_exemptions(
+        conn,
+        %{"org" => slug, "id" => id, "provider" => provider, "connect_id" => connect} = params
+      ),
+      do:
+        swarm_action(
+          conn,
+          slug,
+          id,
+          &DashboardSwarmConnections.update_audience_exemptions(
             &1,
             &2,
             &3,
@@ -1331,6 +1365,19 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def pause_project_loop(conn, params), do: manage_project_loop(conn, params, :pause)
   def resume_project_loop(conn, params), do: manage_project_loop(conn, params, :resume)
   def end_project_loop(conn, params), do: manage_project_loop(conn, params, :end)
+
+  def restore_project_loop_preset(conn, %{
+        "org" => slug,
+        "id" => id,
+        "preset_key" => preset_key
+      }),
+      do:
+        swarm_action(
+          conn,
+          slug,
+          id,
+          &DashboardSwarmLoops.restore_preset(&1, &2, &3, &4, preset_key)
+        )
 
   defp manage_project_loop(conn, %{"org" => slug, "id" => id, "loop_id" => loop}, action),
     do:

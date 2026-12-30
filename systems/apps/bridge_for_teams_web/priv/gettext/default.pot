@@ -3982,3 +3982,239 @@ msgstr ""
 #, elixir-autogen
 msgid "Slack channel join is temporarily unavailable. Retry shortly."
 msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "That built-in schedule does not exist."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "This built-in schedule is already present."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "This built-in schedule is currently being created. Try again in a moment."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "Built-in reflection schedules are currently disabled."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "This Agent Swarm is not eligible for this built-in schedule."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "Could not verify billing status. Try again in a moment."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "An active plan is required to restore this built-in schedule."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen
+msgid "Could not restore the built-in schedule."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
+msgid "%{runtime} (station default)"
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
+msgid "%{runtime} (workspace or station default)"
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "A Google Colab account is already connected to this swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Active or unconfirmed Google Colab VMs are still running. Stop them first, or reconnect the same Google account if authorization expired."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_member_im_policy.ex
+msgid "App permission check is temporarily unavailable."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Audience exemptions saved."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Authorization is already in progress. Retry shortly."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Buy more seats before inviting another member."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Connection state changed concurrently. Refresh the connection status and try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Could not provision Slack app. Retry shortly or use manual setup."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Google Colab authorization is temporarily unavailable. Retry shortly."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Loop intervals must be between 5 minutes and 24 hours."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Loops repeat on an interval or cron schedule and cannot run once."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Only organization owners and admins can initialize the default Swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
+msgid "Only organization owners can change Single Sign-On settings."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Pick a valid time zone."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_member_im_policy.ex
+msgid "Provider must be feishu or lark."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Salix did not answer. Try again in a moment."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Set a valid schedule."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Sign in with %{email} to reconnect this Google Colab account, or disconnect it first to switch accounts."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Sign in with the connected Google account to reconnect Google Colab, or disconnect it first to switch accounts."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack app %{app_id} was created, but connecting it failed. Open that app in Slack and finish setup manually instead of retrying."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack did not respond in time while creating the app. Check api.slack.com/apps before retrying so you do not create a duplicate app."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack did not respond in time. Retry shortly."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack rate-limited app creation. Retry in %{seconds} seconds."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack rejected the generated app manifest. Retry or use manual setup."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Strict Swarm governance requires an organization owner to create a Swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Team Swarm"
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "The Slack configuration token is invalid or expired. Generate a new token and retry."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "The pending Monoid connection was cancelled."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This Google Colab account is currently disconnecting. Retry shortly."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "This Loop is not driven by a timed schedule."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "This Monoid station is already connected."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "This Slack account cannot create an app in that workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This account is already connected. Refresh the connection status and try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This authorization attempt was cancelled or superseded. Start again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This connection or account was not found. Refresh and try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "This connection token was already registered. Try connecting again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This swarm has been archived."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
+msgid "This swarm's active Router changed. Re-read status and retry."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Unable to allocate a unique slug for the team's default Swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Unable to initialize the team's default Swarm right now."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Unable to initialize the team's default Swarm with the organization name."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Unsupported provider."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
+msgid "Workspace or station default"
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "You must hold an admin role on the source Agent Swarm (under strict governance, and for CXO or privacy Swarms, its owner must approve) to reuse its Monoid workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "binding_id is required to disconnect a Google Colab account."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "replace_device_id must be a station id string."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "token_hash must be a 64-character lowercase hexadecimal SHA-256 digest."
+msgstr ""

@@ -2,7 +2,9 @@
 // useUsageBillingCategory.tsx, AppSettingsRoute.tsx, avatarImage.ts): prices by the locale, the plans' actions and
 // badge, the packs, the allowance meter, the errors' words, a name's limits and the avatar's picture.
 
-let pb_pro : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20_000_000L, period: "month", package_code: "pro", package_version: "1" }
+import "json"
+
+let pb_pro : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20_000_000L, period: "month", package_code: "pro", package_version: "1", sale_multiplier: None }
 
 let pb_max : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120_000_000L, package_code: "max" }
 
@@ -50,6 +52,29 @@ test "billing words: prices by the locale, the plan rows' details and actions (P
   set_locale(comma_i18n::Locale::En)
 }
 
+test "Usage & billing says the effective multiplier from the sale plan" {
+  for entry in [
+    ("{\"llm:*\":\"0.8\"}", "0.8"),
+    ("{\"llm:*\":\"1\"}", "1"),
+    ("{}", "1"),
+  ] {
+    let (policy, expected) = entry
+    let v = json::parse("{\"plan_key\":\"pro-monthly\",\"name\":\"Comma Pro\",\"mode\":\"subscription\",\"currency\":\"usd\",\"amount_minor\":10000,\"grant_credits\":100000000,\"package_code\":\"comma_pro\",\"package_version\":\"2027-01-monthly\",\"billing_period\":\"month\",\"credit_multipliers\":" + policy + "}").unwrap_or(json::Json::Null)
+    let decoded = match comma_protocol::decode_billing_plan(v, "$") {
+      Ok(plan) => plan
+      Err(_) => panic("expected a valid sale plan")
+    }
+    let pro = comma_app_state::BillingPlanRow::{
+      ..pb_pro, key: decoded.plan_key, name: decoded.name, amount_minor: decoded.amount_minor,
+      credits: decoded.grant_credits, package_code: decoded.package_code, package_version: decoded.package_version,
+      sale_multiplier: decoded.sale_multiplier,
+    }
+    let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, plans: [pro] })
+    debug_assert(shows(t, "$100.00 / month + tax · 100,000 credits / month · Flagship models at " + expected + "×"), joined(drawn_words(t)))
+  }
+}
+
+///|
 test "display credits: raw micro-credits as a person reads them, the vectors every client shares" {
   let vectors : Array[(Int64, String)] = [
     (0L, "0"), (1L, "<1"), (420L, "<1"), (999L, "<1"), (1_000L, "1"), (1_999L, "1"), (59_636_846L, "59,636"),

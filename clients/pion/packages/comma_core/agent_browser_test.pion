@@ -1,6 +1,8 @@
 // Remote Agent Browser in `comma_core` (`agent_browser.pion`): discovery, tabs read, navigate + tabs re-read,
 // busy disconnected vs busy live takeover refusal, and close refreshing session browser.
 
+let AB_VALID_JPEG : String = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+
 fn ab_binding_json(status : String, control : String, updated_at : String) -> String {
   "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"" + status + "\",\"control\":\"" + control + "\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"" + updated_at + "\"}"
 }
@@ -14,7 +16,7 @@ test "core: agent browser opens tabs, navigates while controlling and re-reads t
   )
   debug_assert(h.core.session_browser() is Some(_), "ready binding stored")
 
-  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
   debug_assert(
     h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Blank\",\"url\":\"about:blank\"}]}"),
     "tabs read succeeded",
@@ -57,7 +59,7 @@ test "core: agent browser distinguishes busy disconnected tabs read from busy li
   let _ = h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[" + ab_binding_json("ready", "agent", "2026-12-09T10:00:00Z") + "]}")
 
   // Busy on tabs read -> disconnected + error = busy
-  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
   debug_assert(
     h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 409, "{\"error\":\"browser_outcome_pending\"}"),
     "tabs read returned browser_outcome_pending",
@@ -85,7 +87,7 @@ test "core: agent browser reconnect refreshes session discovery and browser_not_
   h.cmd(CoreCmd::WatchSessionBrowser("w_1", "c_1", "p_1"))
   let _ = h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[" + ab_binding_json("ready", "agent", "2026-12-09T10:00:00Z") + "]}")
 
-  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
   debug_assert(
     h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 409, "{\"error\":\"browser_not_ready\"}"),
     "tabs read returned browser_not_ready",
@@ -100,7 +102,7 @@ test "core: agent browser reconnect refreshes session discovery and browser_not_
   debug_assert(h.core.session_browser() is None, "session discovery cleared")
 
   // Reopen, fail with transient error, reconnect refreshes session browser, then close getting browser_not_found closes cleanly
-  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
   let _ = h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 502, "{\"error\":\"upstream\"}")
   h.cmd(CoreCmd::BrowserViewReconnect)
   debug_assert(
@@ -127,7 +129,7 @@ test "core: stale command 409 from previous browser view does not close newly op
   let path_a = "/v1/comma/workspaces/w_1/browsers/ag_a/s_a"
   let path_b = "/v1/comma/workspaces/w_1/browsers/ag_b/s_b"
 
-  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_a", "s_a", "v_1"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_a", "s_a", "v_1", "c_1", "p_1"))
   debug_assert(
     h.respond("POST", path_a, 200, "{\"agent_id\":\"ag_a\",\"session_id\":\"s_a\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"A\",\"url\":\"https://a.example\"}]}"),
     "view A tabs loaded",
@@ -135,7 +137,7 @@ test "core: stale command 409 from previous browser view does not close newly op
 
   // Start command on view A, then switch to view B before A's command fails with 409.
   h.cmd(CoreCmd::BrowserViewCommand("take_control"))
-  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_b", "s_b", "v_1"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_b", "s_b", "v_1", "c_1", "p_1"))
   debug_assert(
     h.respond("POST", path_b, 200, "{\"agent_id\":\"ag_b\",\"session_id\":\"s_b\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:01Z\",\"tabs\":[{\"tab_id\":\"t2\",\"title\":\"B\",\"url\":\"https://b.example\"}]}"),
     "view B tabs loaded",
@@ -159,7 +161,7 @@ test "core: input returning browser_not_ready while controlling marks browser vi
   let h = signed_in_host()
   let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
 
-  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
   debug_assert(
     h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Ex\",\"url\":\"https://example.com\"}]}"),
     "tabs loaded",
@@ -178,4 +180,697 @@ test "core: input returning browser_not_ready while controlling marks browser vi
   let (gone_seq, gone_key) = h.core.gone_browser_view()
   debug_assert(gone_seq == 1 && gone_key == "w_1:ag_1:s_1", "gone_browser_view bumped on input 409")
   debug_assert(h.core.browser_view() is None, "view closed on input 409")
+}
+
+test "core: agent browser P0-1 select_tab and reconnect clear old frame, reject mismatched tab_id frames, and preserve preferred/active tab" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  // Initial tabs response includes active_tab_id = "t2": core picks "t2" instead of blindly falling back to tabs[0].
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"active_tab_id\":\"t2\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "tabs answered",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t2", "picks active_tab_id t2: " + v.tab)
+    None => debug_assert(false, "view open")
+  }
+  let stream_t2 = path + "/events?tab_id=t2&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t2, 200, ""), "stream t2 accepted")
+
+  // Mismatched frame with tab_id="t1" while on tab "t2" is rejected.
+  let ver_before_bad = h.core.version_agent_browser()
+  debug_assert(
+    h.stream_push(stream_t2, "data: {\"browser\":" + ab_binding_json("ready", "agent", "2026-12-29T10:00:01Z") + ",\"can_control\":false,\"frame\":{\"data\":\"QUFB\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "mismatched frame pushed",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.frame is None, "mismatched tab_id frame rejected")
+    None => debug_assert(false, "view open")
+  }
+  debug_assert(h.core.version_agent_browser() > ver_before_bad, "status changed from connecting to agent")
+
+  // Matching frame with valid JPEG for t2 is accepted with tab_id recorded.
+  debug_assert(
+    h.stream_push(stream_t2, "data: {\"browser\":" + ab_binding_json("ready", "agent", "2026-12-29T10:00:02Z") + ",\"can_control\":false,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t2\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "matching frame pushed",
+  )
+  match h.core.browser_view() {
+    Some(v) => match v.frame {
+      Some(f) => debug_assert(f.tab_id == "t2" && f.data == AB_VALID_JPEG, "matching frame stored with tab_id")
+      None => debug_assert(false, "matching frame must be stored")
+    }
+    None => debug_assert(false, "view open")
+  }
+
+  // Selecting tab t1 immediately clears frame before any t1 frame arrives.
+  h.cmd(CoreCmd::BrowserViewSelectTab("t1"))
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t1" && v.frame is None, "select_tab immediately clears stale frame")
+    None => debug_assert(false, "view open")
+  }
+
+  // Reconnect clears frame and preserves preferred tab t1 even if server returns active_tab_id=t2.
+  let stream_t1 = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t1, 200, ""), "stream t1 accepted")
+  debug_assert(
+    h.stream_push(stream_t1, "data: {\"browser\":" + ab_binding_json("ready", "agent", "2026-12-29T10:00:03Z") + ",\"can_control\":false,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "t1 frame pushed",
+  )
+  h.cmd(CoreCmd::BrowserViewReconnect)
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.frame is None, "reconnect immediately clears frame")
+    None => debug_assert(false, "view open")
+  }
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:04Z\",\"active_tab_id\":\"t2\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "reconnect tabs answered",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t1", "reconnect preserves user's previously selected tab t1")
+    None => debug_assert(false, "view open")
+  }
+}
+
+test "core: agent browser P0-2 receives optional dialog event and sends dialog command" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"}]}"),
+    "tabs answered",
+  )
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":null,\"dialog\":{\"id\":\"d1\",\"type\":\"prompt\",\"message\":\"Enter code\",\"default_prompt\":\"1234\"}}\n\n"),
+    "dialog event pushed",
+  )
+  match h.core.browser_view() {
+    Some(v) => match v.dialog {
+      Some(d) => debug_assert(d.id == "d1" && d.kind == "prompt" && d.message == "Enter code" && d.default_prompt == "1234", "dialog parsed with id")
+      None => debug_assert(false, "dialog must be present")
+    }
+    None => debug_assert(false, "view open")
+  }
+  // Empty prompt Some("") must still encode "prompt_text":"" and "dialog_id":"d1" over independent LiveReq::BrowserDialog (dialog_pending=true).
+  h.cmd(CoreCmd::BrowserViewDialog("accept", Some(""), "t1", "d1"))
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.dialog_pending, "dialog command sets dialog_pending=true while in flight")
+    None => debug_assert(false, "view open")
+  }
+  let body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(
+    body.contains("\"operation\":\"dialog\"") && body.contains("\"action\":\"accept\"") && body.contains("\"prompt_text\":\"\"") && body.contains("\"dialog_id\":\"d1\"") && body.contains("\"tab_id\":\"t1\""),
+    "dialog command preserves empty prompt_text + dialog_id: " + body,
+  )
+  // Before d1's response returns, dialog d2 arrives over SSE -> late d1 response must NOT clear d2!
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:02Z") + ",\"can_control\":true,\"frame\":null,\"dialog\":{\"id\":\"d2\",\"type\":\"alert\",\"message\":\"Second\"}}\n\n"),
+    "dialog d2 pushed while d1 in flight",
+  )
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:02Z")), "late d1 dialog answered")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(!v.dialog_pending && v.dialog == Some(comma_protocol::BrowserViewDialog::{ id: "d2", kind: "alert", message: "Second", default_prompt: "" }), "late d1 response must not clear newer d2")
+    None => debug_assert(false, "view open")
+  }
+  // Dismiss d2 cleanly.
+  h.cmd(CoreCmd::BrowserViewDialog("accept", None, "t1", "d2"))
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:03Z")), "d2 answered")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(!v.dialog_pending && v.dialog is None && v.controlling, "d2 cleared cleanly")
+    None => debug_assert(false, "view open")
+  }
+
+  // Push valid matching frame, send click + queued text; click returns accepted:true WITH a new prompt dialog ->
+  // must stop drain immediately, restore queued text into restored_text without blindly sending it, and defer release events until dialog closes!
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:04Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "valid frame pushed",
+  )
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(10.0, 20.0, "left", 1, 1, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("unsent-secret")))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"accepted\":true,\"dialog\":{\"id\":\"d3\",\"type\":\"prompt\",\"message\":\"OTP\"}}"),
+    "click triggered prompt dialog",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(
+      v.controlling && v.dialog == Some(comma_protocol::BrowserViewDialog::{ id: "d3", kind: "prompt", message: "OTP", default_prompt: "" }) && v.restored_text == "unsent-secret" && v.restored_text_seq == 1,
+      "queued text restored instead of blindly replayed across dialog",
+    )
+    None => debug_assert(false, "view open")
+  }
+  debug_assert(h.find("POST", path) is None, "drain stopped; unsent-secret was NOT posted to server")
+
+  // MouseReleased arriving while d3 is open is deferred and flushed once d3 is dismissed!
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseReleased(10.0, 20.0, "left", 1, 0, 0)))
+  debug_assert(h.find("POST", path) is None, "MouseReleased deferred while dialog open")
+  h.cmd(CoreCmd::BrowserViewDialog("dismiss", None, "t1", "d3"))
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:05Z")), "d3 dismissed")
+  let flushed_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(flushed_body.contains("\"mouseReleased\""), "deferred MouseReleased flushed after dialog dismissed: " + flushed_body)
+}
+
+test "core: agent browser P1-4/5/7/8/9/11 rejects truncated JPEG, coalesces MouseMoved/MouseWheel (clamped <=4000), preserves user text + releases on full queue, enforces monotonic control POST, and invalidates late take_control on disconnect" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "tabs answered",
+  )
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+
+  // Truncated JPEG (/9j/ and /9j/4AAQ) must NOT set b.frame and must keep non-navigate inputs blocked!
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:05Z") + ",\"can_control\":true,\"frame\":{\"data\":\"/9j/\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "3-byte truncated JPEG pushed",
+  )
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:05Z") + ",\"can_control\":true,\"frame\":{\"data\":\"/9j/4AAQ\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "6-byte truncated JPEG pushed",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.frame is None, "truncated JPEG frames rejected as None")
+    None => debug_assert(false, "view open")
+  }
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("blocked-without-frame")))
+  debug_assert(h.find("POST", path) is None, "non-navigate input blocked when no valid JPEG frame")
+
+  // Deliver a complete valid matching JPEG frame for t1.
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:05Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "valid frame SSE",
+  )
+  let v_after_first = h.core.version_agent_browser()
+  // Duplicate idle SSE event with identical state and no frame must NOT bump version.
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:06Z") + ",\"can_control\":true,\"frame\":null}\n\n"),
+    "idle duplicate SSE",
+  )
+  debug_assert(h.core.version_agent_browser() == v_after_first, "idle SSE without changes does not bump")
+
+  // Stale older updated_at SSE must NOT regress status or controlling.
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "agent", "2026-12-29T10:00:01Z") + ",\"can_control\":false,\"frame\":null}\n\n"),
+    "stale SSE",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.status == "human" && v.controlling, "stale SSE does not regress status/controlling")
+    None => debug_assert(false, "view open")
+  }
+
+  // Late control POST with older updated_at clears pending but must NOT overwrite newer SSE control_version/controlling.
+  h.cmd(CoreCmd::BrowserViewCommand("return_control"))
+  debug_assert(
+    h.respond("POST", path, 200, ab_binding_json("ready", "agent", "2026-12-29T10:00:01Z")),
+    "stale return_control answered",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(!v.pending && v.controlling && v.status == "human", "stale control POST does not regress newer SSE version")
+    None => debug_assert(false, "view open")
+  }
+
+  // Navigate sends observe:false.
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Navigate("https://example.com/next")))
+  let nav_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(nav_body.contains("\"operation\":\"navigate\"") && nav_body.contains("\"observe\":false"), "navigate includes observe:false: " + nav_body)
+
+  // While navigate is in flight, queue MouseMoved (coalesced in place) and two +3000 MouseWheel (clamped to <= 4000!).
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseMoved(10.0, 20.0, "none", 1, 0, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseMoved(30.0, 40.0, "none", 1, 0, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseMoved(50.0, 60.0, "none", 1, 0, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseWheel(50.0, 60.0, 0.0, 3000.0, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseWheel(50.0, 60.0, 0.0, 3000.0, 0)))
+  // Complete navigate + post-navigate tabs refresh -> drains coalesced MouseMoved(50,60), then clamped MouseWheel(0,4000).
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:07Z")), "navigate answered")
+  debug_assert(h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:07Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Next\",\"url\":\"https://example.com/next\"}]}"), "post-nav tabs answered")
+  let move_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(move_body.contains("\"mouseMoved\"") && move_body.contains("50") && move_body.contains("60"), "coalesced to latest MouseMoved: " + move_body)
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:08Z")), "move answered")
+  let wheel_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(wheel_body.contains("\"mouseWheel\"") && wheel_body.contains("4000") && !wheel_body.contains("6000"), "coalesced MouseWheel clamped to 4000: " + wheel_body)
+
+  // Fill queue to non-release cap (25) with user Text while wheel is in flight; MouseReleased and Meta KeyUp must arrive WITHOUT dropping any Text!
+  for i in 0..<25 {
+    h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("t" + i.to_string())))
+  }
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("overflow")))
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.error == Some("queueFull"), "non-release cap (25) sets queueFull")
+    None => debug_assert(false, "view open")
+  }
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseReleased(50.0, 60.0, "left", 1, 0, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::KeyUp("Meta", "MetaLeft", 91, 0)))
+  // Drain all queued items and confirm all 25 Text items + MouseReleased + Meta KeyUp are delivered.
+  let mut text_count = 0
+  let mut saw_mouse_up = false
+  let mut saw_meta_up = false
+  for _ in 0..<40 {
+    match h.find("POST", path) {
+      Some(q) => {
+        let body = q.req.body.unwrap_or("")
+        if body.contains("\"type\":\"text\"") {
+          text_count = text_count + 1
+        }
+        if body.contains("\"mouseReleased\"") {
+          saw_mouse_up = true
+        }
+        if body.contains("\"keyUp\"") && body.contains("\"Meta\"") {
+          saw_meta_up = true
+        }
+        let _ = h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:09Z"))
+      }
+      None => break
+    }
+  }
+  debug_assert(text_count == 25 && saw_mouse_up && saw_meta_up, "all 25 Text kept and MouseReleased + Meta KeyUp delivered: text=" + text_count.to_string())
+
+  // Semantic decode error in SSE stream while take_control is in flight:
+  // disconnect bumps target and clears stream_connected so late take_control MUST NOT flip disconnected back to human!
+  h.cmd(CoreCmd::BrowserViewCommand("take_control"))
+  debug_assert(h.stream_push(stream, "data: {\"not_a_browser_event\":true}\n\n"), "semantic-bad SSE pushed")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.status == "disconnected" && v.error == Some("stream") && !v.controlling && v.frame is None, "semantic SSE decode error marks disconnected and clears frame")
+    None => debug_assert(false, "view open")
+  }
+  debug_assert(
+    h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:99Z")),
+    "late take_control answered after disconnect",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.status == "disconnected" && !v.controlling && v.frame is None, "late take_control after disconnect must NOT restore human/controlling")
+    None => debug_assert(false, "view open")
+  }
+}
+
+test "core: agent browser P1 #9 select_tab and return_control drain in-flight input and queued releases strictly serially (no concurrent POSTs)" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "tabs answered",
+  )
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "valid frame pushed",
+  )
+  // Put MousePressed in flight, queue Text + KeyUp("Shift"), then request SelectTab("t2").
+  // Must NOT send concurrent POSTs; drops Text, finishes MousePressed, sends KeyUp on t1, THEN switches to t2!
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(10.0, 20.0, "left", 1, 1, 0)))
+  let sent_before_select = h.sent.length()
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("drop-on-tab-switch")))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::KeyUp("Shift", "ShiftLeft", 16, 0)))
+  h.cmd(CoreCmd::BrowserViewSelectTab("t2"))
+  // Zero extra POSTs were sent while MousePressed is still in flight (strictly 1 POST in flight)!
+  debug_assert(h.sent.length() == sent_before_select, "strictly 1 POST in flight (no concurrent claim storm)")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t1", "still on t1 while draining release")
+    None => debug_assert(false, "view open")
+  }
+  // Finish MousePressed -> drains KeyUp("Shift") on t1.
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:02Z")), "MousePressed answered")
+  let rel_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(rel_body.contains("\"tab_id\":\"t1\"") && rel_body.contains("\"keyUp\"") && rel_body.contains("\"Shift\""), "KeyUp drained serially on t1: " + rel_body)
+  // Finish KeyUp -> automatically switches to t2!
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:03Z")), "KeyUp answered")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t2" && v.frame is None, "switched to t2 after serial release drained")
+    None => debug_assert(false, "view open")
+  }
+
+  // Same strict serial drain for return_control!
+  let stream_t2 = path + "/events?tab_id=t2&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t2, 200, ""), "stream t2 accepted")
+  debug_assert(
+    h.stream_push(stream_t2, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:04Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t2\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "t2 frame pushed",
+  )
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(10.0, 20.0, "left", 1, 1, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseReleased(10.0, 20.0, "left", 1, 0, 0)))
+  h.cmd(CoreCmd::BrowserViewCommand("return_control"))
+  // MousePressed is in flight; return_control waits until MouseReleased drains!
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:05Z")), "t2 MousePressed answered")
+  let up_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(up_body.contains("\"mouseReleased\""), "MouseReleased sent before return_control: " + up_body)
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:06Z")), "t2 MouseReleased answered")
+  let ret_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(ret_body.contains("\"operation\":\"return_control\""), "return_control sent after release drained: " + ret_body)
+}
+
+test "core: agent browser P1 #6 SSE dialog truncates queued text and navigate->tabs flushes pending dialog without deadlock" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"}]}"),
+    "tabs answered",
+  )
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "valid frame pushed",
+  )
+  // Start Navigate (which enters navigate -> tabs drain loop) and queue Text("sse-saved").
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Navigate("https://example.com/pay")))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("sse-saved")))
+  // Navigate POST returns Ok -> core issues post-navigate tabs POST (draining is still true!).
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:02Z")), "navigate answered")
+  // While tabs POST is in flight, SSE opens dialog d_nav -> must truncate queued Text("sse-saved") into restored_text!
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:03Z") + ",\"can_control\":true,\"frame\":null,\"dialog\":{\"id\":\"d_nav\",\"type\":\"confirm\",\"message\":\"Leave?\"}}\n\n"),
+    "SSE dialog pushed during post-nav tabs",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(
+      v.restored_text == "sse-saved" && v.restored_binding == "w_1:ag_1:s_1" && v.restored_tab == "t1" && v.restored_text_seq == 1,
+      "SSE dialog truncated queued text and scoped restored_text",
+    )
+    None => debug_assert(false, "view open")
+  }
+  // User clicks Accept while post-nav tabs is still in flight -> queued as pending_dialog_cmd.
+  h.cmd(CoreCmd::BrowserViewDialog("accept", None, "t1", "d_nav"))
+  // Post-nav tabs answers -> browser_view_drain_next MUST flush pending_dialog_cmd (never deadlock dialog_pending!).
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:03Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Pay\",\"url\":\"https://example.com/pay\"}]}"),
+    "post-nav tabs answered",
+  )
+  let dlg_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(dlg_body.contains("\"operation\":\"dialog\"") && dlg_body.contains("\"dialog_id\":\"d_nav\""), "pending dialog flushed on navigate->tabs drain exit: " + dlg_body)
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:04Z")), "d_nav answered")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(!v.dialog_pending && v.dialog is None, "dialog_pending cleared cleanly with no deadlock")
+    None => debug_assert(false, "view open")
+  }
+  // Reopening another view clears restored_text so it never leaks to another browser.
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_2", "s_2", "v_2", "c_2", "p_2"))
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.restored_text == "" && v.restored_binding == "" && v.restored_tab == "", "open_browser_view clears restored_text")
+    None => debug_assert(false, "view 2 open")
+  }
+}
+
+test "core: agent browser R4 unified scheduler handles navigate->tabs + SelectTab + SSE dialog confirm without hanging pending_transition" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "tabs answered",
+  )
+  let stream_t1 = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t1, 200, ""), "stream t1 accepted")
+  debug_assert(
+    h.stream_push(stream_t1, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "t1 frame pushed",
+  )
+  // 1. Navigate in flight -> post-nav tabs in flight.
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Navigate("https://one.example/go")))
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:02Z")), "nav answered")
+  // 2. User clicks SelectTab("t2") while post-nav tabs is in flight (no releases queued).
+  h.cmd(CoreCmd::BrowserViewSelectTab("t2"))
+  // 3. SSE opens dialog d_race and user clicks Accept while post-nav tabs is still in flight!
+  debug_assert(
+    h.stream_push(stream_t1, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:03Z") + ",\"can_control\":true,\"frame\":null,\"dialog\":{\"id\":\"d_race\",\"type\":\"confirm\",\"message\":\"Sure?\"}}\n\n"),
+    "SSE dialog pushed",
+  )
+  h.cmd(CoreCmd::BrowserViewDialog("accept", None, "t1", "d_race"))
+  // 4. Post-nav tabs answers -> Priority 1 flushes dialog d_race first.
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:03Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example/go\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "post-nav tabs answered",
+  )
+  let dlg_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(dlg_body.contains("\"operation\":\"dialog\"") && dlg_body.contains("\"dialog_id\":\"d_race\""), "dialog flushed first: " + dlg_body)
+  // 5. Dialog answers -> advance_browser_view executes Priority 4 SelectTab("t2")!
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:04Z")), "d_race answered")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t2" && !v.pending && !v.dialog_pending, "switched to t2 cleanly with no hanging pending_transition")
+    None => debug_assert(false, "view open")
+  }
+  // 6. On t2 after valid frame arrives, subsequent input works (not dropped by stale transition).
+  let stream_t2 = path + "/events?tab_id=t2&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t2, 200, ""), "stream t2 accepted")
+  debug_assert(
+    h.stream_push(stream_t2, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:05Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t2\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "t2 frame pushed",
+  )
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("works-on-t2")))
+  let t2_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(t2_body.contains("\"tab_id\":\"t2\"") && t2_body.contains("works-on-t2"), "subsequent t2 input accepted: " + t2_body)
+}
+
+test "core: agent browser R4 per-tab deferred_releases survive switching t1->t2->t1 during dialog and replay when t1 dialog closes" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "tabs answered",
+  )
+  let stream_t1 = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t1, 200, ""), "stream t1 accepted")
+  debug_assert(
+    h.stream_push(stream_t1, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "t1 frame pushed",
+  )
+  // In-flight MouseReleased on t1 gets accepted:false with dialog -> recorded in deferred_releases["t1"]!
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseReleased(10.0, 20.0, "left", 1, 0, 0)))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"accepted\":false,\"dialog\":{\"id\":\"d_t1\",\"type\":\"alert\",\"message\":\"Wait\"}}"),
+    "in-flight MouseReleased rejected by dialog",
+  )
+  // Switch t1 -> t2 (while t1 dialog is open), then switch back t2 -> t1!
+  h.cmd(CoreCmd::BrowserViewSelectTab("t2"))
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t2", "switched to t2")
+    None => debug_assert(false, "view open")
+  }
+  h.cmd(CoreCmd::BrowserViewSelectTab("t1"))
+  let stream_t1b = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t1b, 200, ""), "stream t1 reopened")
+  // t1 reconnects with dialog still open, then dialog closes over SSE -> deferred MouseReleased replays to t1!
+  debug_assert(
+    h.stream_push(stream_t1b, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:02Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}},\"dialog\":{\"id\":\"d_t1\",\"type\":\"alert\",\"message\":\"Wait\"}}\n\n"),
+    "t1 dialog still open",
+  )
+  debug_assert(
+    h.stream_push(stream_t1b, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:03Z") + ",\"can_control\":true,\"frame\":null,\"dialog\":null}\n\n"),
+    "t1 dialog cleared over SSE",
+  )
+  let replay_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(replay_body.contains("\"tab_id\":\"t1\"") && replay_body.contains("\"mouseReleased\""), "t1 deferred MouseReleased replayed after returning from t2: " + replay_body)
+}
+
+test "core: agent browser R4 interleaving SelectTab/ReturnControl with in-flight input + open dialog stays strictly single-POST and blocks new inputs during ReturnControl" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "tabs answered",
+  )
+  let stream_t1 = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t1, 200, ""), "stream t1 accepted")
+  debug_assert(
+    h.stream_push(stream_t1, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "t1 frame pushed",
+  )
+  // Input in flight + SSE opens dialog -> click SelectTab("t2") -> upgrade to ReturnControl -> try SelectTab("t2") again (rejected!).
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(10.0, 20.0, "left", 1, 1, 0)))
+  let sent_1 = h.sent.length()
+  debug_assert(
+    h.stream_push(stream_t1, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:02Z") + ",\"can_control\":true,\"frame\":null,\"dialog\":{\"id\":\"d_int\",\"type\":\"alert\",\"message\":\"Stop\"}}\n\n"),
+    "dialog opened while input in flight",
+  )
+  h.cmd(CoreCmd::BrowserViewSelectTab("t2"))
+  h.cmd(CoreCmd::BrowserViewCommand("return_control"))
+  h.cmd(CoreCmd::BrowserViewSelectTab("t2"))
+  // Still ZERO concurrent POSTs!
+  debug_assert(h.sent.length() == sent_1, "zero concurrent POSTs while MousePressed is in flight")
+  // Complete MousePressed -> advance_browser_view fires return_control (NOT SelectTab)!
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:03Z")), "MousePressed answered")
+  let sent_2 = h.sent.length()
+  debug_assert(sent_2 == sent_1 + 1, "exactly one return_control POST emitted serially")
+  let ret_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(ret_body.contains("\"operation\":\"return_control\""), "ReturnControl won over SelectTab: " + ret_body)
+  // New ordinary input while return_control is in flight MUST be rejected!
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("must-not-send-during-return")))
+  debug_assert(h.sent.length() == sent_2, "no input sent while return_control is in flight")
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "agent", "2026-12-29T10:00:04Z")), "return_control answered")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(!v.controlling && !v.pending && v.tab == "t1", "returned control cleanly on t1")
+    None => debug_assert(false, "view open")
+  }
+}
+
+test "core: agent browser R5 losing control restores queued text and later take_control never replays stale text" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"}]}"),
+    "tabs answered",
+  )
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "frame pushed",
+  )
+  // Input A in flight + Text B queued -> SSE revokes control (can_control=false) -> A returns Ok -> re-take_control.
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(10.0, 20.0, "left", 1, 1, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("stale-text-B")))
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "agent", "2026-12-29T10:00:02Z") + ",\"can_control\":false,\"frame\":null}\n\n"),
+    "control lost SSE",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(!v.controlling && v.restored_text == "stale-text-B" && v.restored_text_seq == 1, "B restored to draft immediately on control loss")
+    None => debug_assert(false, "view open")
+  }
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "agent", "2026-12-29T10:00:02Z")), "A answered")
+  h.cmd(CoreCmd::BrowserViewCommand("take_control"))
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:03Z")), "re-took control")
+  // Verify stale-text-B was NEVER posted!
+  for req in h.sent {
+    debug_assert(!req.req.body.unwrap_or("").contains("stale-text-B"), "stale-text-B must never be replayed after re-taking control")
+  }
+}
+
+test "core: agent browser R5 deferred release on t1 survives return_control on t2 and prepends before new MousePressed on dialog-free t1 snapshot" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"},{\"tab_id\":\"t2\",\"title\":\"Two\",\"url\":\"https://two.example\"}]}"),
+    "tabs answered",
+  )
+  let stream_t1 = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t1, 200, ""), "stream t1 accepted")
+  debug_assert(
+    h.stream_push(stream_t1, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}},\"dialog\":{\"id\":\"d1\",\"type\":\"alert\",\"message\":\"Wait\"}}\n\n"),
+    "t1 dialog open",
+  )
+  // MouseReleased on t1 while dialog open -> deferred in t1 bucket.
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseReleased(10.0, 20.0, "left", 1, 0, 0)))
+  // Switch to t2 and return_control on t2 -> must NOT clear t1's deferred bucket!
+  h.cmd(CoreCmd::BrowserViewSelectTab("t2"))
+  let stream_t2 = path + "/events?tab_id=t2&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t2, 200, ""), "stream t2 accepted")
+  debug_assert(
+    h.stream_push(stream_t2, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:02Z") + ",\"can_control\":true,\"frame\":null}\n\n"),
+    "t2 connected",
+  )
+  h.cmd(CoreCmd::BrowserViewCommand("return_control"))
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "agent", "2026-12-29T10:00:03Z")), "return_control on t2 answered")
+  // Switch back to t1: first SSE snapshot already has can_control=true & dialog=null (no dialog-close edge!).
+  h.cmd(CoreCmd::BrowserViewSelectTab("t1"))
+  let stream_t1b = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream_t1b, 200, ""), "stream t1 reopened")
+  debug_assert(
+    h.stream_push(stream_t1b, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:04Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}},\"dialog\":null}\n\n"),
+    "t1 dialog-free snapshot pushed",
+  )
+  // Immediately send a new MousePressed -> old MouseReleased MUST be sent FIRST, followed by new MousePressed!
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(50.0, 60.0, "left", 1, 1, 0)))
+  let first_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(first_body.contains("\"mouseReleased\""), "old deferred MouseReleased sent BEFORE new MousePressed: " + first_body)
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:05Z")), "MouseReleased answered")
+  let second_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(second_body.contains("\"mousePressed\""), "new MousePressed sent AFTER old MouseReleased: " + second_body)
+}
+
+test "core: agent browser R5 duplicate Reconnect while input in flight serializes behind input and coalesces into one tabs POST" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"}]}"),
+    "tabs answered",
+  )
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "frame pushed",
+  )
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(10.0, 20.0, "left", 1, 1, 0)))
+  let sent_before = h.sent.length()
+  // Click Reconnect twice while MousePressed is in flight -> zero concurrent tabs POST!
+  h.cmd(CoreCmd::BrowserViewReconnect)
+  h.cmd(CoreCmd::BrowserViewReconnect)
+  debug_assert(h.sent.length() == sent_before, "no concurrent tabs POST while input is in flight")
+  // Complete MousePressed -> emits exactly ONE tabs POST!
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:02Z")), "MousePressed answered")
+  debug_assert(h.sent.length() == sent_before + 1, "coalesced into exactly one tabs POST")
+  let tabs_body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+  debug_assert(tabs_body.contains("\"operation\":\"tabs\""), "tabs POST emitted after in-flight input finished: " + tabs_body)
+}
+
+test "core: agent browser R6 duplicate Reconnect while tabs is in flight coalesces without resending tabs and opens stream on response" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.pending, "pending is true while initial tabs POST is in flight")
+    None => debug_assert(false, "view open")
+  }
+  let sent_after_open = h.sent.length()
+  // Reconnect while tabs POST is already in flight MUST coalesce without sending a 2nd tabs POST or bumping target.
+  h.cmd(CoreCmd::BrowserViewReconnect)
+  debug_assert(h.sent.length() == sent_after_open, "no duplicate tabs POST while tabs_in_flight")
+  // First tabs POST answers -> opens SSE stream cleanly and clears pending.
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"}]}"),
+    "initial tabs answered",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t1" && !v.pending && v.status == "connecting", "tabs cleared pending and started connecting")
+    None => debug_assert(false, "view open")
+  }
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream opened normally after coalesced reconnect")
+}
+
+test "core: agent browser R6 non-gone input error (409) restores queued text B once and later take_control never replays B" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-29T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"One\",\"url\":\"https://one.example\"}]}"),
+    "tabs answered",
+  )
+  let stream = path + "/events?tab_id=t1&viewer_id=v_1"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  debug_assert(
+    h.stream_push(stream, "data: {\"browser\":" + ab_binding_json("ready", "human", "2026-12-29T10:00:01Z") + ",\"can_control\":true,\"frame\":{\"data\":\"" + AB_VALID_JPEG + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":1280,\"deviceHeight\":720}}}\n\n"),
+    "frame pushed",
+  )
+  // Input A in flight + Text B queued -> A fails with 409 browser_control_required before SSE arrives.
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MousePressed(10.0, 20.0, "left", 1, 1, 0)))
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text("unsent-B-after-409")))
+  debug_assert(
+    h.respond("POST", path, 409, "{\"code\":\"browser_control_required\",\"message\":\"control required\"}"),
+    "A answered with 409",
+  )
+  match h.core.browser_view() {
+    Some(v) => debug_assert(
+      !v.controlling && v.error == Some("input") && v.restored_text == "unsent-B-after-409" && v.restored_text_seq == 1,
+      "queued text B restored once on 409 input error",
+    )
+    None => debug_assert(false, "view open")
+  }
+  // Re-taking control must NOT replay B!
+  h.cmd(CoreCmd::BrowserViewCommand("take_control"))
+  debug_assert(h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-29T10:00:02Z")), "re-took control")
+  for req in h.sent {
+    debug_assert(!req.req.body.unwrap_or("").contains("unsent-B-after-409"), "B must never be replayed after take_control")
+  }
 }

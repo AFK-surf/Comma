@@ -114,11 +114,11 @@ fn task_pieces(parts : Array[comma_app_state::Part], at : Int) -> Array[SaidPiec
 // (toolCommands.tsx: the built-in skills shown as tools, each by its own name and icon)
 fn tool_mention(skill : String) -> Option[(String, String)] {
   match skill {
-    "computer-use" => Some(("Computer use", "WindowCursorIcon"))
-    "browser-use" => Some(("Browser use", "WindowAppIcon"))
-    "new-task" => Some(("New task", "ListChecksIcon"))
-    "mini-app-builder" => Some(("New app", "SquareGridCircleIcon"))
-    "new-widget" => Some(("New widget", "SquareGridCircleIcon"))
+    "computer-use" => Some((msg("chat_command_computer_use_label"), "WindowCursorIcon"))
+    "browser-use" => Some((msg("chat_command_browser_use_label"), "WindowAppIcon"))
+    "new-task" => Some((msg("chat_command_new_task_label"), "ListChecksIcon"))
+    "mini-app-builder" => Some((msg("chat_command_new_app_label"), "SquareGridCircleIcon"))
+    "new-widget" => Some((msg("chat_command_new_widget_label"), "SquareGridCircleIcon"))
     _ => None
   }
 }

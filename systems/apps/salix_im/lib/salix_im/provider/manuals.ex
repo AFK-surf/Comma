@@ -1399,6 +1399,13 @@ defmodule SalixIM.Provider.Manuals do
           "maxLength" => 500,
           "description" =>
             "Optional stop condition in the user's words, only when the user stated one, such as PR #12 is merged. The Worker says in its report when it holds; then complete the Task."
+        },
+        "target_widget_id" => %{
+          "type" => ["string", "null"],
+          "minLength" => 1,
+          "maxLength" => 64,
+          "description" =>
+            "HomeWidget ID (\"hwg_...\") in this workspace to bind this Loop to in place, or null to explicitly create a standalone Loop card. Required when creating or restarting a Loop Task from a Home widget reply."
         }
       }
     }

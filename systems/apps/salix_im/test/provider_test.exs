@@ -5977,7 +5977,7 @@ defmodule SalixIM.ProviderTest do
       assert length(MockSlack.requests("chat.update")) == updates_before_over
       assert length(MockSlack.requests("chat.postMessage")) == posts_before_over
 
-      # 3. send_dm with view renders blocks and falls back to generated text; recipient mismatch refuses without posting
+      # 3. send_dm with single and multi-section view renders classic blocks and falls back to generated text; recipient mismatch refuses without posting
       assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
                call(agent_id, "slack", "slack.send_dm", connect_id, %{
                  "user_id" => "U1",
@@ -5991,6 +5991,21 @@ defmodule SalixIM.ProviderTest do
 
       assert [%{"type" => "section", "text" => %{"text" => "*DM status update*"}}] =
                Jason.decode!(dm_req.params["blocks"])
+
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.send_dm", connect_id, %{
+                 "user_id" => "U1",
+                 "recipient" => "Lin Chen",
+                 "text" => "Incident #42 DM briefing",
+                 "view" => view
+               })
+
+      dm_multi_req = MockSlack.last_request("chat.postMessage")
+      assert dm_multi_req.params["channel"] == "D7"
+      assert dm_multi_req.params["text"] == "Incident #42 DM briefing"
+      dm_multi_blocks = Jason.decode!(dm_multi_req.params["blocks"])
+      assert Enum.map(dm_multi_blocks, & &1["type"]) == ["header", "context", "table", "section"]
+      assert hd(dm_multi_blocks)["text"]["text"] == "Incident #42"
 
       posts_before_mismatch = length(MockSlack.requests("chat.postMessage"))
 
@@ -6175,6 +6190,23 @@ defmodule SalixIM.ProviderTest do
       assert {:ok, %{"apis" => apis}} = SalixIM.Provider.Manuals.manual("slack")
       api_by_name = Map.new(apis, &{&1["name"], &1})
 
+      ops_by_name =
+        SalixIM.Provider.OperationRegistry.manual_api_entries("slack")
+        |> Map.new(&{&1["name"], &1})
+
+      for op_name <- ~w(slack.post_channel_message slack.reply_message slack.send_dm) do
+        op = Map.fetch!(ops_by_name, op_name)
+        assert is_map(op["parameters"]["view"])
+        assert is_map(op["parameters"]["state"])
+
+        if op_name in ~w(slack.post_channel_message slack.reply_message) do
+          assert is_map(op["parameters"]["question"])
+        end
+
+        [first_sentence] = Regex.run(~r/\A.+?[.!?](?=\s|\z)/su, op["description"])
+        assert String.length(first_sentence) <= 100
+      end
+
       cases = [
         {"slack.post_channel_message", "im_api.slack.post_channel_message", ["channel"],
          %{"connect_id" => "sl1", "channel" => "C9"}, %{"connect_id" => "sl1"}},
@@ -6191,6 +6223,11 @@ defmodule SalixIM.ProviderTest do
 
       sample_view = %{"type" => "text", "text" => "Hello {who}"}
       sample_state = %{"who" => "team"}
+
+      sample_question = %{
+        "type" => "options",
+        "options" => [%{"label" => "Approve", "recommended" => true}, %{"label" => "Hold"}]
+      }
 
       for {api_name, tool_name, expected_required, valid_base, missing_target} <- cases do
         api = Map.fetch!(api_by_name, api_name)
@@ -6225,6 +6262,24 @@ defmodule SalixIM.ProviderTest do
                    valid_base |> Map.put("text", "Summary") |> Map.put("view", sample_view),
                    schema
                  )
+
+        if api_name in ~w(slack.post_channel_message slack.reply_message) do
+          assert schema["properties"]["question"]["type"] == "object"
+
+          assert :ok =
+                   SalixAgent.Tools.validate_schema(
+                     valid_base
+                     |> Map.put("view", sample_view)
+                     |> Map.put("question", sample_question),
+                     schema
+                   )
+
+          assert {:error, _} =
+                   SalixAgent.Tools.validate_schema(
+                     valid_base |> Map.put("view", sample_view) |> Map.put("question", "not-obj"),
+                     schema
+                   )
+        end
 
         # Missing target/recipient still rejected by schema validation
         assert {:error, _} =

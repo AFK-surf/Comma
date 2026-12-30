@@ -23,6 +23,16 @@ defmodule Salix.Control do
     )
   end
 
+  @doc "Report live built-in preset cadences for a group (rolling-upgrade capability check)."
+  def preset_reflection_status(group_id, cadences) do
+    SalixCluster.PresetReflectionCoordinator.status(group_id, cadences)
+  end
+
+  @doc "Single-point coordinator for seeding or restoring a built-in preset reflection Loop."
+  def coordinate_preset_reflection_loop(attrs) when is_map(attrs) do
+    SalixCluster.PresetReflectionCoordinator.coordinate(attrs)
+  end
+
   defdelegate list_tenants, to: Tenants, as: :list
   defdelegate get_tenant(id), to: Tenants, as: :get
   defdelegate create_tenant(attrs), to: Tenants, as: :create

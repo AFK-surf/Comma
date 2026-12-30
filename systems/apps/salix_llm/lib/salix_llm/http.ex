@@ -461,6 +461,18 @@ defmodule SalixLlm.Http do
 
   defp observe(observer, _body), do: {:error, {:invalid_before_send, observer}}
 
+  @max_refusal_bytes 64 * 1024
+
+  @doc """
+  Adds a chunk to the body of a refused stream, up to 64 KiB in all. Req leaves
+  the body of every status to the `into:` function.
+  """
+  @spec add_refusal(binary(), binary()) :: binary()
+  def add_refusal(body, data) do
+    room = max(@max_refusal_bytes - byte_size(body), 0)
+    body <> binary_part(data, 0, min(byte_size(data), room))
+  end
+
   def normalize(body), do: Kernel.call(:normalize, decompress(body))
 
   defp decompress(<<0x1F, 0x8B, _::binary>> = gz), do: :zlib.gunzip(gz)

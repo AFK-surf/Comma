@@ -946,4 +946,1776 @@ defmodule SalixIM.TaskLoopTest do
     assert Enum.map(cold_msgs, & &1["message_id"]) == Enum.map(hot_msgs, & &1["message_id"])
     assert SalixIM.TaskWorkerWatch.pending_loop_wake?(record, cold_msgs, worker_participant_id)
   end
+
+  test "loop request validates optional target_widget_id and forwards it to TaskLoops" do
+    now = SystemsClock.system_time(:millisecond)
+
+    assert {:ok, parsed} =
+             TaskLoop.request(
+               %{
+                 "cadence" => %{"every_minutes" => 15},
+                 "target_widget_id" => "  hwg_weather_1  "
+               },
+               now: now
+             )
+
+    assert parsed["target_widget_id"] == "hwg_weather_1"
+
+    assert {:error, "loop.target_widget_id must not be empty"} =
+             TaskLoop.request(
+               %{"cadence" => %{"every_minutes" => 15}, "target_widget_id" => "   "},
+               now: now
+             )
+
+    assert {:error, "loop.target_widget_id is over 64 bytes"} =
+             TaskLoop.request(
+               %{
+                 "cadence" => %{"every_minutes" => 15},
+                 "target_widget_id" => String.duplicate("w", 65)
+               },
+               now: now
+             )
+
+    assert {:error, "loop.target_widget_id must be text"} =
+             TaskLoop.request(
+               %{"cadence" => %{"every_minutes" => 15}, "target_widget_id" => 123},
+               now: now
+             )
+  end
+
+  test "TaskLoop.request_keys matches Manuals loop schema properties for task.create and task.update" do
+    assert {:ok, %{"apis" => apis}} = SalixIM.Provider.Manuals.manual("internal")
+    expected = MapSet.new(TaskLoop.request_keys())
+
+    for api_name <- ["internal.task.create", "internal.task.update"] do
+      spec = Enum.find(apis, &(&1["name"] == api_name))
+      assert is_map(spec), "missing manual for #{api_name}"
+
+      loop_schema = get_in(spec, ["input_schema", "properties", "loop"])
+      assert is_map(loop_schema)
+      assert MapSet.new(Map.keys(loop_schema["properties"])) == expected
+      assert get_in(loop_schema, ["properties", "target_widget_id", "type"]) == ["string", "null"]
+    end
+  end
+
+  test "end-to-end Router internal.task.create & task.update: disambiguation, atomic bind, source_refs sealing into Worker trusted_origin, standalone null, and restart inherit/detach",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+
+    {:ok, w1} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Shanghai Weather"
+      })
+
+    {:ok, w2} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "PR Radar"
+      })
+
+    router_session = SalixStore.Ids.new_session_id()
+
+    call_router = fn api, params, tool_ctx ->
+      SalixIM.Provider.call_api(ctx.router, "internal", api, %{
+        "connect_id" => "internal",
+        "tool_call_id" => "tc_" <> SalixStore.Ids.new_message_id(),
+        "tool_context" => Map.merge(%{"session_id" => router_session}, tool_ctx),
+        "params" => params
+      })
+    end
+
+    reply_origin = fn msg_id, sent_at ->
+      %{
+        "provider" => "internal",
+        "source_actor_type" => "user",
+        "source_message_id" => msg_id,
+        "source_sent_at_ms" => sent_at
+      }
+    end
+
+    build_router_tool_ctx = fn target_ids, msg_id, sent_at ->
+      origin = reply_origin.(msg_id, sent_at)
+
+      %{
+        agent_id: ctx.router,
+        session_id: router_session,
+        group_id: ctx.group_id,
+        role: "router",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true,
+        acting: {:person, origin, msg_id},
+        source_message_ids: [msg_id],
+        trusted_origins: [origin],
+        target_widget_id: if(length(target_ids) == 1, do: hd(target_ids)),
+        target_widget_ids: target_ids
+      }
+      |> SalixAgent.Tools.ImRouter.provider_tool_context()
+    end
+
+    t0 = SystemsClock.system_time(:millisecond)
+
+    # 1. Reply-card turn with NO hwg_ in content and omitted loop.target_widget_id -> rejected with disambiguation error
+    ctx_w1 = build_router_tool_ctx.([w1["id"]], "msg_w1_1", t0)
+
+    assert {:error, disambig_msg} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Refresh this card every 15 minutes",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{"cadence" => %{"every_minutes" => 15}}
+               },
+               ctx_w1
+             )
+
+    assert disambig_msg =~ w1["id"]
+    assert disambig_msg =~ "Shanghai Weather"
+    assert disambig_msg =~ "null"
+
+    # 2. Retry with explicit loop.target_widget_id: w1["id"] -> atomic bind + source_refs + ConversationSource seals Worker trusted_origin
+    assert {:ok, created_bound} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Refresh this card every 15 minutes",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w1["id"]
+                 }
+               },
+               ctx_w1
+             )
+
+    bound_task_id = created_bound["conversation_id"]
+    assert get_in(task(ctx, bound_task_id), ["source_refs", "home_widget_id"]) == w1["id"]
+
+    assert {:ok, %{"loop_id" => l1_id, "source_loop_task_id" => ^bound_task_id}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w1["id"])
+
+    assert is_binary(l1_id) and l1_id != ""
+
+    # ConversationSource.materialize seals target_widget_id into Worker trusted_origin
+    expected_worker = task(ctx, bound_task_id)["task_worker_agent_id"]
+    settle_receive({:delivered, delivered_worker, %{trusted_origin: sealed_origin}})
+    assert delivered_worker == expected_worker
+    assert sealed_origin["conversation_id"] == bound_task_id
+    assert sealed_origin["target_widget_id"] == w1["id"]
+
+    # 3. Retry with explicit loop.target_widget_id: nil -> standalone Loop Task, w1 untouched
+    assert {:ok, created_standalone} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Also run a separate digest every 30 minutes",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{"cadence" => %{"every_minutes" => 30}, "target_widget_id" => nil}
+               },
+               ctx_w1
+             )
+
+    standalone_task_id = created_standalone["conversation_id"]
+    refute get_in(task(ctx, standalone_task_id), ["source_refs", "home_widget_id"])
+    assert {:ok, %{"loop_id" => ^l1_id}} = SalixStore.HomeWidgets.get(ctx.group_id, w1["id"])
+
+    # 4. Batched multi-card turn -> disambiguation lists BOTH cards (including bound source_loop_task_id)
+    ctx_multi = build_router_tool_ctx.([w1["id"], w2["id"]], "msg_multi_1", t0 + 1_000)
+
+    assert {:error, multi_msg} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Monitor these cards every hour",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{"cadence" => %{"every_minutes" => 60}}
+               },
+               ctx_multi
+             )
+
+    assert multi_msg =~ w1["id"]
+    assert multi_msg =~ bound_task_id
+    assert multi_msg =~ w2["id"]
+    assert multi_msg =~ "PR Radar"
+
+    # 5. Non-loop task.create with single active candidate writes source_refs["home_widget_id"]
+    ctx_w2 = build_router_tool_ctx.([w2["id"]], "msg_w2_1", t0 + 2_000)
+
+    assert {:ok, created_non_loop} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Update the PR Radar card once",
+                 "runs_on" => %{"kind" => "salix"}
+               },
+               ctx_w2
+             )
+
+    assert get_in(task(ctx, created_non_loop["conversation_id"]), [
+             "source_refs",
+             "home_widget_id"
+           ]) == w2["id"]
+
+    # 6. own_work: true with loop.target_widget_id is rejected
+    assert {:error, own_work_err} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Internal check",
+                 "runs_on" => %{"kind" => "salix"},
+                 "own_work" => true,
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 60},
+                   "target_widget_id" => w2["id"]
+                 }
+               },
+               ctx_w2
+             )
+
+    assert own_work_err =~ "not allowed on own_work"
+
+    # 7. task.update restarting ended Loop:
+    router_session_for = fn conv_id ->
+      {:ok, %{"participants" => parts}} =
+        Conversations.list_group_conversation_participants(ctx.group_id, conv_id)
+
+      Enum.find(parts, &(&1["agent_id"] == ctx.router))["payload"]["session_id"]
+    end
+
+    # (a) Omitting target_widget_id auto-inherits Task's widget w1 and migrates w1.loop_id
+    assert {:ok, ended_l1} = SalixAgent.Loops.end_loop(l1_id, "max_runs")
+    t_restart_1 = ended_l1["ended_at"] + 5_000
+    bound_router_ses = router_session_for.(bound_task_id)
+
+    ctx_plain =
+      build_router_tool_ctx.([], "msg_restart_1", t_restart_1)
+      |> Map.put("session_id", bound_router_ses)
+
+    assert {:ok, %{"updated" => true}} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => bound_task_id,
+                 "command" => "Resume every 20 minutes",
+                 "loop" => %{"cadence" => %{"every_minutes" => 20}}
+               },
+               ctx_plain
+             )
+
+    assert {:ok, %{"loop_id" => l1_restarted_id}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w1["id"])
+
+    assert l1_restarted_id != l1_id
+
+    # (b) Explicit target_widget_id: nil detaches: clears w1.loop_id, clears source_refs["home_widget_id"],
+    #     and subsequent Worker Tools.Loops.create stays standalone without rebinding w1
+    assert {:ok, ended_l1_r} = SalixAgent.Loops.end_loop(l1_restarted_id, "max_runs")
+    t_restart_2 = ended_l1_r["ended_at"] + 5_000
+
+    ctx_detach =
+      build_router_tool_ctx.([], "msg_restart_2", t_restart_2)
+      |> Map.put("session_id", bound_router_ses)
+
+    assert {:ok, %{"updated" => true}} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => bound_task_id,
+                 "command" => "Run standalone every 45 minutes",
+                 "loop" => %{"cadence" => %{"every_minutes" => 45}, "target_widget_id" => nil}
+               },
+               ctx_detach
+             )
+
+    {:ok, [detached_loop]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [bound_task_id])
+    refute Map.has_key?(detached_loop["config"], "owned_by_widget_id")
+    assert {:ok, %{"loop_id" => nil}} = SalixStore.HomeWidgets.get(ctx.group_id, w1["id"])
+    refute get_in(task(ctx, bound_task_id), ["source_refs", "home_widget_id"])
+
+    # Seed worker binary and activate detached Loop via real Tools.Loops.create -> stays standalone
+    {:ok, ev} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        expected_worker,
+        "/loops/detach.elf",
+        <<0x7F, ?E, ?L, ?F, 1, 1>>
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(
+        expected_worker,
+        "detach:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{},
+        [ev]
+      )
+
+    {:ok, %{"tenant_id" => tenant_id}} = SalixAgent.AgentControl.get_record(expected_worker)
+
+    worker_detach_ctx = %{
+      agent_id: expected_worker,
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: ctx.group_id,
+      tenant_id: tenant_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: bound_task_id,
+      task_conversation_id: bound_task_id
+    }
+
+    activated_detached =
+      Jason.decode!(
+        SalixAgent.Tools.Loops.create(%{"path" => "/loops/detach.elf"}, worker_detach_ctx)
+      )
+
+    assert activated_detached["loop_id"] == detached_loop["id"]
+    refute Map.has_key?(activated_detached["config"], "owned_by_widget_id")
+    assert {:ok, %{"loop_id" => nil}} = SalixStore.HomeWidgets.get(ctx.group_id, w1["id"])
+
+    # (c) Restarting an unbound ended Loop during a widget-reply turn returns disambiguation error
+    {:ok, [standalone_loop]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [standalone_task_id])
+    assert {:ok, ended_standalone} = SalixAgent.Loops.end_loop(standalone_loop["id"], "max_runs")
+    t_restart_3 = ended_standalone["ended_at"] + 5_000
+
+    ctx_w2_restart =
+      build_router_tool_ctx.([w2["id"]], "msg_restart_3", t_restart_3)
+      |> Map.put("session_id", router_session_for.(standalone_task_id))
+
+    assert {:error, restart_disambig} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => standalone_task_id,
+                 "command" => "Restart every 30 minutes",
+                 "loop" => %{"cadence" => %{"every_minutes" => 30}}
+               },
+               ctx_w2_restart
+             )
+
+    assert restart_disambig =~ w2["id"]
+    assert restart_disambig =~ "null"
+  end
+
+  test "R3 restart closure, pending conflict, policy symmetry, scheduled/child non-inheritance, and InternalSession->RoundConfig->ImRouter chain",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+
+    {:ok, w1} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Card One"
+      })
+
+    {:ok, w2} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Card Two"
+      })
+
+    {:ok, w_x} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Card X"
+      })
+
+    router_session = SalixStore.Ids.new_session_id()
+
+    call_router = fn api, params, tool_ctx ->
+      SalixIM.Provider.call_api(ctx.router, "internal", api, %{
+        "connect_id" => "internal",
+        "tool_call_id" => "tc_" <> SalixStore.Ids.new_message_id(),
+        "tool_context" => Map.merge(%{"session_id" => router_session}, tool_ctx),
+        "params" => params
+      })
+    end
+
+    router_session_for = fn conv_id ->
+      {:ok, %{"participants" => parts}} =
+        Conversations.list_group_conversation_participants(ctx.group_id, conv_id)
+
+      Enum.find(parts, &(&1["agent_id"] == ctx.router))["payload"]["session_id"]
+    end
+
+    # 1. TRUE end-to-end chain (NO manual target_widget_ids!):
+    #    InternalSession user message with attached home_widget quote -> RoundConfig -> ImRouter.provider_tool_context -> internal.task.create
+    t0 = SystemsClock.system_time(:millisecond)
+    msg_id = "msg_e2e_real_1"
+
+    human_origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "source_message_id" => msg_id,
+      "source_sent_at_ms" => t0
+    }
+
+    internal_session =
+      SalixAgent.InternalSession.new(ctx.router, router_session)
+      |> SalixAgent.InternalSession.apply_events([
+        %{
+          "type" => "delivery",
+          "message_id" => 1,
+          "from_queue" => true,
+          "role" => "user",
+          "content" =>
+            "Attached text from home_widget:\n> target_widget_id: #{w1["id"]}\n\nKeep this updated every 15 minutes",
+          "source_message_id" => msg_id,
+          "trusted_origin" => human_origin,
+          "created_at" => t0
+        }
+      ])
+
+    e2e_ctx =
+      %{
+        agent_id: ctx.router,
+        session_id: router_session,
+        group_id: ctx.group_id,
+        role: "router",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true,
+        acting: {:person, human_origin, msg_id},
+        source_message_ids: [msg_id],
+        trusted_origins: [human_origin]
+      }
+      |> SalixAgent.RoundConfig.put_activation_target_widget_ids(
+        internal_session,
+        [msg_id],
+        role: "router"
+      )
+      |> SalixAgent.Tools.ImRouter.provider_tool_context()
+
+    assert e2e_ctx["target_widget_id"] == w1["id"]
+    assert e2e_ctx["target_widget_ids"] == [w1["id"]]
+
+    assert {:error, e2e_disambig} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Keep this updated every 15 minutes",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{"cadence" => %{"every_minutes" => 15}}
+               },
+               e2e_ctx
+             )
+
+    assert e2e_disambig =~ w1["id"]
+
+    assert {:ok, %{"conversation_id" => task_a}} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Keep this updated every 15 minutes",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w1["id"]
+                 }
+               },
+               e2e_ctx
+             )
+
+    task_a_ses = router_session_for.(task_a)
+    {:ok, %{"loop_id" => l_a1}} = SalixStore.HomeWidgets.get(ctx.group_id, w1["id"])
+    assert is_binary(l_a1)
+
+    # 2. Pending Loop retry conflict: mismatched target_widget_id OR cadence returns error (NOT fake updated: true)
+    assert {:error, _pending_conflict_target} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_a,
+                 "command" => "Rebind while still pending",
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w2["id"]
+                 }
+               },
+               Map.put(e2e_ctx, "session_id", task_a_ses)
+             )
+
+    assert {:error, _pending_conflict_cadence} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_a,
+                 "command" => "Change cadence while still pending",
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 30},
+                   "target_widget_id" => w1["id"]
+                 }
+               },
+               Map.put(e2e_ctx, "session_id", task_a_ses)
+             )
+
+    # 3. Cross-widget rebind via task.update(target_widget_id: w2): clears w1.loop_id, binds w2, updates source_refs
+    assert {:ok, ended_a1} = SalixAgent.Loops.end_loop(l_a1, "max_runs")
+
+    restart_ctx = fn ses, target_ids, msg_id_arg, ts ->
+      origin = %{
+        "provider" => "internal",
+        "source_actor_type" => "user",
+        "source_message_id" => msg_id_arg,
+        "source_sent_at_ms" => ts
+      }
+
+      %{
+        agent_id: ctx.router,
+        session_id: ses,
+        group_id: ctx.group_id,
+        role: "router",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true,
+        acting: {:person, origin, msg_id_arg},
+        source_message_ids: [msg_id_arg],
+        trusted_origins: [origin],
+        target_widget_id: if(length(target_ids) == 1, do: hd(target_ids)),
+        target_widget_ids: target_ids
+      }
+      |> SalixAgent.Tools.ImRouter.provider_tool_context()
+      |> Map.put("session_id", ses)
+    end
+
+    assert {:ok, %{"updated" => true}} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_a,
+                 "command" => "Move monitor to Card Two",
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 20},
+                   "target_widget_id" => w2["id"]
+                 }
+               },
+               restart_ctx.(task_a_ses, [], "msg_rebind_1", ended_a1["ended_at"] + 5_000)
+             )
+
+    assert {:ok, %{"loop_id" => nil}} = SalixStore.HomeWidgets.get(ctx.group_id, w1["id"])
+    assert {:ok, %{"loop_id" => l_a2}} = SalixStore.HomeWidgets.get(ctx.group_id, w2["id"])
+    assert is_binary(l_a2) and l_a2 != l_a1
+    assert get_in(task(ctx, task_a), ["source_refs", "home_widget_id"]) == w2["id"]
+
+    # 4. Turn pointing at Card X while restarting Task A (bound to w2) omitting target_widget_id -> disambiguates (does NOT silently pick w2!)
+    assert {:ok, ended_a2} = SalixAgent.Loops.end_loop(l_a2, "max_runs")
+
+    assert {:error, turn_x_disambig} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_a,
+                 "command" => "Restart every 20m",
+                 "loop" => %{"cadence" => %{"every_minutes" => 20}}
+               },
+               restart_ctx.(task_a_ses, [w_x["id"]], "msg_turn_x", ended_a2["ended_at"] + 5_000)
+             )
+
+    assert turn_x_disambig =~ w_x["id"]
+
+    # 5. Rebound-away guard: w2 gets bound to Task B -> plain restart of Task A omitting target_widget_id detaches cleanly, NEVER steals w2 or kills Task B!
+    assert {:ok, %{"conversation_id" => task_b}} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Take over Card Two",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w2["id"]
+                 }
+               },
+               %{"session_id" => router_session}
+             )
+
+    assert {:ok, %{"loop_id" => l_b1, "source_loop_task_id" => ^task_b}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w2["id"])
+
+    assert {:ok, %{"updated" => true}} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_a,
+                 "command" => "Resume Task A independently",
+                 "loop" => %{"cadence" => %{"every_minutes" => 25}}
+               },
+               restart_ctx.(task_a_ses, [], "msg_rebound_away", ended_a2["ended_at"] + 10_000)
+             )
+
+    assert {:ok, %{"loop_id" => ^l_b1, "source_loop_task_id" => ^task_b}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w2["id"])
+
+    assert {:ok, %{"status" => "pending"}} = SalixStore.Loops.get(l_b1)
+    refute get_in(task(ctx, task_a), ["source_refs", "home_widget_id"])
+
+    # 6. Delete widget -> Loop ends -> task.update omitting target_widget_id auto-detaches AND Worker loop.create activates cleanly!
+    {:ok, w_del} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Soon Deleted Card"
+      })
+
+    assert {:ok, %{"conversation_id" => task_del}} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Watch soon-deleted card",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w_del["id"]
+                 }
+               },
+               %{"session_id" => router_session}
+             )
+
+    {:ok, %{"loop_id" => l_del_1}} = SalixStore.HomeWidgets.get(ctx.group_id, w_del["id"])
+    assert {:ok, _} = SalixStore.HomeWidgets.delete_with_meta(ctx.group_id, w_del["id"])
+    assert {:ok, ended_del} = SalixAgent.Loops.end_loop(l_del_1, "widget_archived")
+
+    assert {:ok, %{"updated" => true}} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_del,
+                 "command" => "Continue monitoring as standalone",
+                 "loop" => %{"cadence" => %{"every_minutes" => 30}}
+               },
+               restart_ctx.(
+                 router_session_for.(task_del),
+                 [],
+                 "msg_del_restart",
+                 ended_del["ended_at"] + 5_000
+               )
+             )
+
+    refute get_in(task(ctx, task_del), ["source_refs", "home_widget_id"])
+    {:ok, [del_restarted_loop]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_del])
+    refute Map.has_key?(del_restarted_loop["config"], "owned_by_widget_id")
+
+    del_worker = task(ctx, task_del)["task_worker_agent_id"]
+    {:ok, %{"tenant_id" => del_tenant}} = SalixAgent.AgentControl.get_record(del_worker)
+
+    {:ok, ev_del} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        del_worker,
+        "/loops/del_restart.elf",
+        <<0x7F, ?E, ?L, ?F, 1, 1>>
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(
+        del_worker,
+        "del_restart:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{},
+        [ev_del]
+      )
+
+    del_activated =
+      Jason.decode!(
+        SalixAgent.Tools.Loops.create(
+          %{"path" => "/loops/del_restart.elf"},
+          %{
+            agent_id: del_worker,
+            session_id: SalixStore.Ids.new_session_id(),
+            group_id: ctx.group_id,
+            tenant_id: del_tenant,
+            role: "worker",
+            guest_policy: :ordinary,
+            collaboration_policy: :ordinary,
+            home_spaces_enabled: true,
+            conversation_id: task_del,
+            task_conversation_id: task_del
+          }
+        )
+      )
+
+    assert del_activated["status"] == "active"
+
+    # 7. Policy symmetry: collaboration_policy: "restricted" and guest_policy: "restricted" reject explicit loop.target_widget_id on BOTH task.create and task.update
+    for policy_ctx <- [
+          %{"collaboration_policy" => "restricted"},
+          %{"guest_policy" => "restricted"}
+        ] do
+      assert {:error, err_create} =
+               call_router.(
+                 "internal.task.create",
+                 %{
+                   "content" => "Restricted bind",
+                   "runs_on" => %{"kind" => "salix"},
+                   "loop" => %{
+                     "cadence" => %{"every_minutes" => 15},
+                     "target_widget_id" => w_x["id"]
+                   }
+                 },
+                 policy_ctx
+               )
+
+      assert err_create =~ "not allowed"
+
+      assert {:error, err_update} =
+               call_router.(
+                 "internal.task.update",
+                 %{
+                   "conversation_id" => task_a,
+                   "command" => "Restricted rebind",
+                   "loop" => %{
+                     "cadence" => %{"every_minutes" => 15},
+                     "target_widget_id" => w_x["id"]
+                   }
+                 },
+                 Map.merge(
+                   restart_ctx.(
+                     task_a_ses,
+                     [],
+                     "msg_restricted_upd",
+                     ended_a2["ended_at"] + 20_000
+                   ),
+                   policy_ctx
+                 )
+               )
+
+      assert err_update =~ "not allowed"
+    end
+
+    # 8. Scheduled Task (schedule != nil) and child Task (parent_task_id != nil) do NOT inherit source_refs["home_widget_id"]
+    ctx_wx = %{
+      "target_widget_id" => w_x["id"],
+      "target_widget_ids" => [w_x["id"]]
+    }
+
+    assert {:ok, %{"conversation_id" => sched_task_id}} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Scheduled reminder task",
+                 "runs_on" => %{"kind" => "salix"},
+                 "schedule" => %{"interval_minutes" => 60}
+               },
+               ctx_wx
+             )
+
+    refute get_in(task(ctx, sched_task_id), ["source_refs", "home_widget_id"])
+
+    assert {:ok, %{"conversation_id" => child_task_id}} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Child subtask",
+                 "runs_on" => %{"kind" => "salix"},
+                 "parent_task_id" => task_a
+               },
+               ctx_wx
+             )
+
+    refute get_in(task(ctx, child_task_id), ["source_refs", "home_widget_id"])
+
+    # 9. Task Loop wake propagates payload.loop_incarnation into Worker trusted_origin["loop_incarnation"]
+    {:ok, %{"participants" => del_parts}} =
+      Conversations.list_group_conversation_participants(ctx.group_id, task_del)
+
+    del_worker_ses =
+      Enum.find(del_parts, &(&1["agent_id"] == del_worker))["payload"]["session_id"]
+
+    assert {:ok, :created} =
+             ConversationServer.task_loop_wake(
+               ctx.group_id,
+               task_del,
+               %{
+                 "group_id" => ctx.group_id,
+                 "conversation_id" => task_del,
+                 "loop_id" => del_restarted_loop["id"],
+                 "agent_id" => del_worker,
+                 "session_id" => del_worker_ses
+               },
+               %{content: "Incarnation wake check", loop_incarnation: 7},
+               "loop:#{del_restarted_loop["id"]}:inc7"
+             )
+
+    settle_receive({:delivered, ^del_worker, %{trusted_origin: %{"loop_incarnation" => 7}}})
+
+    # 10. Card taken over by an active Schedule after its old Loop ended -> restarting old Task omitting target_widget_id auto-detaches cleanly
+    {:ok, w_sched_takeover} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Schedule Takeover Card"
+      })
+
+    assert {:ok, %{"conversation_id" => task_takeover}} =
+             call_router.(
+               "internal.task.create",
+               %{
+                 "content" => "Monitor before schedule takeover",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w_sched_takeover["id"]
+                 }
+               },
+               %{"session_id" => router_session}
+             )
+
+    {:ok, %{"loop_id" => l_to_1}} =
+      SalixStore.HomeWidgets.get(ctx.group_id, w_sched_takeover["id"])
+
+    assert {:ok, ended_to_1} = SalixAgent.Loops.end_loop(l_to_1, "max_runs")
+
+    # Direct non-Internal ConversationServer.restart_task_loop without detach_widget or target_widget_id preserves source_refs["home_widget_id"]
+    assert {:ok, _} =
+             ConversationServer.restart_task_loop(
+               ctx.group_id,
+               task_takeover,
+               %{"cadence" => %{"every_minutes" => 20}},
+               "Direct restart keeping ref",
+               ctx.router,
+               "direct-restart-keep-ref",
+               ended_to_1["ended_at"] + 5_000
+             )
+
+    assert get_in(task(ctx, task_takeover), ["source_refs", "home_widget_id"]) ==
+             w_sched_takeover["id"]
+
+    # Now bind an active Schedule to w_sched_takeover; restarting task_takeover via Internal omitting target_widget_id auto-detaches instead of failing :already_bound
+    sched_now = SystemsClock.system_time(:millisecond)
+    sched_to_id = "sch1_to_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _} =
+      SalixStore.Schedules.create(
+        %{
+          "id" => sched_to_id,
+          "receiver" => "agent",
+          "agent_id" => ctx.router,
+          "session_id" => router_session,
+          "prompt" => "active schedule takeover",
+          "interval_minutes" => 30,
+          "status" => "active",
+          "payload" => %{"agent_group_id" => ctx.group_id},
+          "created_at" => sched_now,
+          "updated_at" => sched_now
+        },
+        sched_now + 60_000
+      )
+
+    {:ok, _} =
+      SalixStore.HomeWidgets.update(ctx.group_id, w_sched_takeover["id"], %{
+        "schedule_id" => sched_to_id
+      })
+
+    assert {:ok, %{"updated" => true}} =
+             call_router.(
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_takeover,
+                 "command" => "Restart independently after schedule takeover",
+                 "loop" => %{"cadence" => %{"every_minutes" => 25}}
+               },
+               restart_ctx.(
+                 router_session_for.(task_takeover),
+                 [],
+                 "msg_sched_takeover_restart",
+                 ended_to_1["ended_at"] + 15_000
+               )
+             )
+
+    refute get_in(task(ctx, task_takeover), ["source_refs", "home_widget_id"])
+    {:ok, [detached_to_loop]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_takeover])
+    refute Map.has_key?(detached_to_loop["config"], "owned_by_widget_id")
+
+    assert {:ok, %{"schedule_id" => ^sched_to_id, "loop_id" => nil}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w_sched_takeover["id"])
+  end
+
+  defmodule InlineCmftDispatcher do
+    @moduledoc false
+    def maybe_dispatch_staged_delivery(_agent_id, _entry, _opts),
+      do: {:cmft_forward, fn -> {:ok, %{"ok" => true}} end}
+  end
+
+  defmodule FailingPlacement do
+    @moduledoc false
+    @behaviour SalixIM.ConversationPlacement
+
+    @impl true
+    def ensure_started(group_id, conversation_id, opts) do
+      case SystemsRuntime.PersistentTerm.get({__MODULE__, :hook}, nil) do
+        fun when is_function(fun, 3) ->
+          fun.(group_id, conversation_id, opts)
+
+        _ ->
+          SalixIM.ConversationPlacement.LocalFleet.ensure_started(group_id, conversation_id, opts)
+      end
+    end
+
+    @impl true
+    def ensure_group_started(group_id, opts),
+      do: SalixIM.ConversationPlacement.LocalFleet.ensure_group_started(group_id, opts)
+
+    @impl true
+    def notify_group_conversation_mutation_if_running(group_id, mutation),
+      do:
+        SalixIM.ConversationPlacement.LocalFleet.notify_group_conversation_mutation_if_running(
+          group_id,
+          mutation
+        )
+
+    @impl true
+    def owner?(group_id, conversation_id),
+      do: SalixIM.ConversationPlacement.LocalFleet.owner?(group_id, conversation_id)
+  end
+
+  defp call_router_api(router, router_session, api, params, tool_ctx) do
+    SalixIM.Provider.call_api(router, "internal", api, %{
+      "connect_id" => "internal",
+      "tool_call_id" => "tc_" <> SalixStore.Ids.new_message_id(),
+      "tool_context" => Map.merge(%{"session_id" => router_session}, tool_ctx),
+      "params" => params
+    })
+  end
+
+  defp router_session_for(group_id, router, conv_id) do
+    {:ok, %{"participants" => parts}} =
+      Conversations.list_group_conversation_participants(group_id, conv_id)
+
+    Enum.find(parts, &(&1["agent_id"] == router))["payload"]["session_id"]
+  end
+
+  defp build_restart_ctx(ctx, ses, target_ids, msg_id_arg, ts) do
+    origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "source_message_id" => msg_id_arg,
+      "source_sent_at_ms" => ts
+    }
+
+    %{
+      agent_id: ctx.router,
+      session_id: ses,
+      group_id: ctx.group_id,
+      role: "router",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:person, origin, msg_id_arg},
+      source_message_ids: [msg_id_arg],
+      trusted_origins: [origin],
+      target_widget_id: if(length(target_ids) == 1, do: hd(target_ids)),
+      target_widget_ids: target_ids
+    }
+    |> SalixAgent.Tools.ImRouter.provider_tool_context()
+    |> Map.put("session_id", ses)
+  end
+
+  test "store-arbitrated restart preserves unstamped pin, transfers shared owner, fences pending retries, and keeps card on restricted turn",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+    router_session = SalixStore.Ids.new_session_id()
+
+    # 1a: Unstamped card (pinned to independent Loop via loop_id) omitting target_widget_id on restart migrates while staying unstamped
+    {:ok, w_unstamped} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Unstamped Pin Card"
+      })
+
+    assert {:ok, %{"conversation_id" => task_indep}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.create",
+               %{
+                 "content" => "Independent loop later pinned",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{"cadence" => %{"every_minutes" => 15}}
+               },
+               %{}
+             )
+
+    {:ok, [l_indep_1]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_indep])
+    refute Map.has_key?(l_indep_1["config"], "owned_by_widget_id")
+
+    {:ok, _} =
+      SalixStore.HomeWidgets.update(ctx.group_id, w_unstamped["id"], %{
+        "loop_id" => l_indep_1["id"]
+      })
+
+    assert {:ok, ended_indep_1} = SalixAgent.Loops.end_loop(l_indep_1["id"], "max_runs")
+
+    assert {:ok, %{"updated" => true}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_indep,
+                 "command" => "Resume independent loop",
+                 "loop" => %{"cadence" => %{"every_minutes" => 20}}
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_indep),
+                 [],
+                 "msg_unstamped_restart",
+                 ended_indep_1["ended_at"] + 5_000
+               )
+             )
+
+    {:ok, [l_indep_2]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_indep])
+    assert l_indep_2["id"] != l_indep_1["id"]
+    refute Map.has_key?(l_indep_2["config"], "owned_by_widget_id")
+
+    assert {:ok, %{"loop_id" => l_indep_2_bound}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w_unstamped["id"])
+
+    assert l_indep_2_bound == l_indep_2["id"]
+
+    # 1b: Shared card primary deleted -> secondary migrates AND receives owned_by_widget_id + source_refs["home_widget_id"]
+    {:ok, w_pri} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Primary Shared"
+      })
+
+    {:ok, w_sec} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Secondary Shared"
+      })
+
+    assert {:ok, %{"conversation_id" => task_shared}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.create",
+               %{
+                 "content" => "Shared monitor loop",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w_pri["id"]
+                 }
+               },
+               %{}
+             )
+
+    {:ok, %{"loop_id" => l_sh_1}} = SalixStore.HomeWidgets.get(ctx.group_id, w_pri["id"])
+    {:ok, _} = SalixStore.HomeWidgets.update(ctx.group_id, w_sec["id"], %{"loop_id" => l_sh_1})
+    assert {:ok, _} = SalixStore.HomeWidgets.delete_with_meta(ctx.group_id, w_pri["id"])
+    assert {:ok, ended_sh_1} = SalixAgent.Loops.end_loop(l_sh_1, "max_runs")
+
+    assert {:ok, %{"updated" => true}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_shared,
+                 "command" => "Continue shared monitor",
+                 "loop" => %{"cadence" => %{"every_minutes" => 25}}
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_shared),
+                 [],
+                 "msg_shared_restart",
+                 ended_sh_1["ended_at"] + 5_000
+               )
+             )
+
+    {:ok, [l_sh_2]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_shared])
+    assert l_sh_2["id"] != l_sh_1
+    assert l_sh_2["config"]["owned_by_widget_id"] == w_sec["id"]
+
+    assert {:ok, %{"loop_id" => l_sh_2_id}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w_sec["id"])
+
+    assert l_sh_2_id == l_sh_2["id"]
+    assert get_in(task(ctx, task_shared), ["source_refs", "home_widget_id"]) == w_sec["id"]
+
+    # 1c: idempotent omitted retry on pending Loop succeeds, while explicit null / other widget / changed `until` conflict
+    assert {:ok, %{"updated" => true}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_shared,
+                 "command" => "Continue shared monitor (idempotent retry)",
+                 "loop" => %{"cadence" => %{"every_minutes" => 25}}
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_shared),
+                 [],
+                 "msg_pending_idempotent_omit",
+                 ended_sh_1["ended_at"] + 5_500
+               )
+             )
+
+    {:ok, [l_sh_2_retry]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_shared])
+    assert l_sh_2_retry["id"] == l_sh_2["id"]
+    assert l_sh_2_retry["config"]["owned_by_widget_id"] == w_sec["id"]
+
+    assert {:error, detach_conflict_err} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_shared,
+                 "command" => "Detach while still pending",
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 25},
+                   "target_widget_id" => nil
+                 }
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_shared),
+                 [],
+                 "msg_pending_detach_conflict",
+                 ended_sh_1["ended_at"] + 5_600
+               )
+             )
+
+    assert detach_conflict_err =~ "conflict" or detach_conflict_err =~ "already"
+
+    assert {:error, rebind_conflict_err} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_shared,
+                 "command" => "Rebind to another widget while still pending",
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 25},
+                   "target_widget_id" => w_unstamped["id"]
+                 }
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_shared),
+                 [],
+                 "msg_pending_rebind_conflict",
+                 ended_sh_1["ended_at"] + 5_700
+               )
+             )
+
+    assert rebind_conflict_err =~ "conflict" or rebind_conflict_err =~ "already"
+
+    assert {:error, stop_conflict_err} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_shared,
+                 "command" => "Change stop condition while pending",
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 25},
+                   "until" => "when all checks pass"
+                 }
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_shared),
+                 [],
+                 "msg_pending_stop_conflict",
+                 ended_sh_1["ended_at"] + 6_000
+               )
+             )
+
+    assert stop_conflict_err =~ "conflict" or stop_conflict_err =~ "already"
+
+    # 1d: Restricted turn omitting target_widget_id on restart does NOT detach or break card
+    assert {:ok, ended_sh_2} = SalixAgent.Loops.end_loop(l_sh_2["id"], "max_runs")
+
+    restricted_restart_ctx =
+      build_restart_ctx(
+        ctx,
+        router_session_for(ctx.group_id, ctx.router, task_shared),
+        [],
+        "msg_restricted_keep",
+        ended_sh_2["ended_at"] + 5_000
+      )
+      |> Map.put("guest_policy", "restricted")
+
+    assert {:ok, %{"updated" => true}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_shared,
+                 "command" => "Restricted resume keeping existing widget",
+                 "loop" => %{"cadence" => %{"every_minutes" => 30}}
+               },
+               restricted_restart_ctx
+             )
+
+    {:ok, [l_sh_3]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_shared])
+    assert l_sh_3["id"] != l_sh_2["id"]
+    assert l_sh_3["config"]["owned_by_widget_id"] == w_sec["id"]
+
+    assert {:ok, %{"loop_id" => l_sh_3_id}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w_sec["id"])
+
+    assert l_sh_3_id == l_sh_3["id"]
+  end
+
+  test "actor-serialized restart rejections (stale timestamp and deactivated worker) commit no new Loop row",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+    router_session = SalixStore.Ids.new_session_id()
+
+    {:ok, w_actor} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Actor Guard Card"
+      })
+
+    assert {:ok, %{"conversation_id" => task_id}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.create",
+               %{
+                 "content" => "Actor guard monitor",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w_actor["id"]
+                 }
+               },
+               %{}
+             )
+
+    {:ok, [l1]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_id])
+    assert {:ok, ended_l1} = SalixAgent.Loops.end_loop(l1["id"], "max_runs")
+
+    # 1. human_at <= ended_at fails restart_allowed inside ConversationActor before request_loop runs
+    assert {:error, _stale_restart_err} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_id,
+                 "command" => "Stale restart timestamp",
+                 "loop" => %{"cadence" => %{"every_minutes" => 35}}
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_id),
+                 [],
+                 "msg_actor_reject_stale",
+                 ended_l1["ended_at"] - 1_000
+               )
+             )
+
+    {:ok, [still_ended_1]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_id])
+    assert still_ended_1["id"] == l1["id"]
+    assert still_ended_1["status"] == "ended"
+
+    # 2. Deactivated Worker participant fails inside Actor without committing a new Loop row
+    {:ok, %{"participants" => parts}} =
+      Conversations.list_group_conversation_participants(ctx.group_id, task_id)
+
+    worker_ptp = Enum.find(parts, &(&1["role_label"] == "worker"))
+
+    assert {:ok, _} =
+             ConversationServer.deactivate_group_conversation_participant(
+               ctx.group_id,
+               task_id,
+               worker_ptp["participant_id"]
+             )
+
+    assert {:error, _missing_worker_err} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_id,
+                 "command" => "Restart with no active worker",
+                 "loop" => %{"cadence" => %{"every_minutes" => 35}}
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_id),
+                 [],
+                 "msg_actor_reject_worker",
+                 ended_l1["ended_at"] + 10_000
+               )
+             )
+
+    {:ok, [still_ended_2]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_id])
+    assert still_ended_2["id"] == l1["id"]
+    assert still_ended_2["status"] == "ended"
+  end
+
+  test "TaskConversationInput preserves pending Loop on create_task failures (timeout, commit_indeterminate, rejection) and idempotent retry reuses it",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    prev_placement = SystemsRuntime.get_env(:salix_im, :conversation_placement)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+    SystemsRuntime.put_env(:salix_im, :conversation_placement, FailingPlacement)
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({FailingPlacement, :hook})
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+      restore(:salix_im, :conversation_placement, prev_placement)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+
+    make_tci_attrs = fn req_id, widget_id ->
+      %{
+        "content" => "Create loop task for #{req_id}",
+        "client_request_id" => req_id,
+        "schedule" => %{"schedule_id" => nil, "command" => "Create loop task for #{req_id}"},
+        "loop" => %{
+          "cadence" => %{"every_minutes" => 15},
+          "target_widget_id" => widget_id
+        },
+        "initial_message_attrs" => %{
+          "kind" => "message",
+          "actor_type" => "agent",
+          "agent_id" => ctx.router,
+          "content" => "Create loop task for #{req_id}",
+          "metadata" => %{"message_type" => "task_command"},
+          "client_request_id" => "delegate-" <> req_id
+        }
+      }
+    end
+
+    for {label, err_reason} <- [
+          {"timeout", {:owner_unreachable, "owner", :timeout}},
+          {"indeterminate", :commit_indeterminate},
+          {"rejection", :invalid_conversation_create_request}
+        ] do
+      {:ok, widget} =
+        SalixStore.HomeWidgets.create(ctx.group_id, %{
+          "space_id" => sp["id"],
+          "kind" => "custom_ui",
+          "title" => "TCI #{label} Card"
+        })
+
+      req_id = "tci-#{label}-1"
+
+      {:ok, conv_id} =
+        ConversationServer.reserve_task_conversation_id(ctx.group_id, ctx.router, ctx.worker, %{
+          "client_request_id" => req_id
+        })
+
+      SystemsRuntime.PersistentTerm.put({FailingPlacement, :hook}, fn gid, cid, opts ->
+        if cid == conv_id do
+          {:error, err_reason}
+        else
+          SalixIM.ConversationPlacement.LocalFleet.ensure_started(gid, cid, opts)
+        end
+      end)
+
+      assert {:error, ^err_reason} =
+               SalixIM.TaskConversationInput.create_with_id(
+                 ctx.group_id,
+                 conv_id,
+                 ctx.router,
+                 ctx.worker,
+                 make_tci_attrs.(req_id, widget["id"])
+               )
+
+      {:ok, [pending_loop]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [conv_id])
+      assert pending_loop["status"] == "pending"
+
+      assert {:ok, %{"loop_id" => bound_loop_id}} =
+               SalixStore.HomeWidgets.get(ctx.group_id, widget["id"])
+
+      assert bound_loop_id == pending_loop["id"]
+
+      # Idempotent retry on the same conversation_id succeeds and reuses the exact same pending Loop
+      SystemsRuntime.PersistentTerm.erase({FailingPlacement, :hook})
+
+      assert {:ok, %{"conversation_id" => ^conv_id}} =
+               SalixIM.TaskConversationInput.create_with_id(
+                 ctx.group_id,
+                 conv_id,
+                 ctx.router,
+                 ctx.worker,
+                 make_tci_attrs.(req_id, widget["id"])
+               )
+
+      {:ok, [reused_loop]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [conv_id])
+      assert reused_loop["id"] == pending_loop["id"]
+    end
+  end
+
+  test "worker child internal.task.create does not inherit parent source_refs home_widget_id",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+    router_session = SalixStore.Ids.new_session_id()
+
+    {:ok, w_parent} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Parent Widget Card"
+      })
+
+    assert {:ok, %{"conversation_id" => parent_task_id}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.create",
+               %{
+                 "content" => "Parent task bound to widget",
+                 "runs_on" => %{"kind" => "salix"}
+               },
+               %{
+                 "target_widget_id" => w_parent["id"],
+                 "target_widget_ids" => [w_parent["id"]]
+               }
+             )
+
+    assert get_in(task(ctx, parent_task_id), ["source_refs", "home_widget_id"]) == w_parent["id"]
+
+    parent_worker = task(ctx, parent_task_id)["task_worker_agent_id"]
+
+    {:ok, %{"participants" => parent_parts}} =
+      Conversations.list_group_conversation_participants(ctx.group_id, parent_task_id)
+
+    parent_worker_ses =
+      Enum.find(parent_parts, &(&1["agent_id"] == parent_worker))["payload"]["session_id"]
+
+    assert {:ok, %{"conversation_id" => worker_child_id}} =
+             SalixIM.Provider.call_api(parent_worker, "internal", "internal.task.create", %{
+               "connect_id" => "internal",
+               "tool_call_id" => "tc_worker_child_" <> SalixStore.Ids.new_message_id(),
+               "tool_context" => %{
+                 "session_id" => parent_worker_ses,
+                 "task_conversation_id" => parent_task_id,
+                 "target_widget_id" => w_parent["id"],
+                 "target_widget_ids" => [w_parent["id"]]
+               },
+               "params" => %{
+                 "content" => "Subtask spawned by worker",
+                 "runs_on" => %{"kind" => "salix"}
+               }
+             })
+
+    refute get_in(task(ctx, worker_child_id), ["source_refs", "home_widget_id"])
+  end
+
+  test "ConversationDelivery.materialize_agent (string and list blocks) flows through ExternalToolCall to Internal disambiguation",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    prev_cmft = SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher)
+    prev_im_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+      restore(:salix_agent, :cmft_inbound_dispatcher, prev_cmft)
+      restore(:salix_agent, :im_provider_mod, prev_im_provider)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+
+    {:ok, w_ext} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "External Delivery Card"
+      })
+
+    ext_session = SalixStore.Ids.new_session_id()
+    ext_now = SystemsClock.system_time(:millisecond)
+
+    delivery_rec = %{
+      "agent_group_id" => ctx.group_id,
+      "conversation_id" => SalixStore.Ids.new_conversation_id(),
+      "conversation_kind" => "user_chat",
+      "participant_id" => SalixStore.Ids.new_participant_id(),
+      "participant_agent_id" => ctx.router,
+      "participant_role_label" => "router",
+      "participant_payload" => %{"session_id" => ext_session},
+      "source_actor_type" => "user",
+      "source_participant_id" => SalixStore.Ids.new_participant_id(),
+      "message_id" => SalixStore.Ids.new_message_id(),
+      "message_seq" => 1,
+      "message_created_at" => ext_now,
+      "message_content" =>
+        "Attached text from home_widget:\n> target_widget_id: #{w_ext["id"]}\n\nRefresh this card every 20 minutes",
+      "message_metadata" => %{}
+    }
+
+    assert {:ok, materialized_agent, materialized_payload, materialized_opts} =
+             SalixIM.ConversationDelivery.materialize_agent(delivery_rec)
+
+    assert materialized_agent == ctx.router
+    assert materialized_payload.trusted_origin["target_widget_id"] == w_ext["id"]
+    assert materialized_payload.trusted_origin["target_widget_ids"] == [w_ext["id"]]
+
+    source_msg_id = Keyword.fetch!(materialized_opts, :source_message_id)
+
+    SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, InlineCmftDispatcher)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
+
+    assert {:ok, :committed, []} =
+             SalixAgent.AgentActor.SessionDelivery.stage(
+               ctx.router,
+               %{
+                 source_message_id: source_msg_id,
+                 payload: Map.merge(materialized_payload, %{kind: "user", role: "user"})
+               },
+               cmft_check: true
+             )
+
+    assert {:ok, %{error: true, content: ext_disambig_err}} =
+             SalixAgent.ExternalToolCall.execute(
+               ctx.router,
+               ext_session,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "content" => "Refresh this card every 20 minutes",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{"cadence" => %{"every_minutes" => 20}}
+               },
+               role: "router",
+               source_message_ids: [source_msg_id],
+               requester_source_message_ids: [source_msg_id],
+               origins: %{source_msg_id => materialized_payload.trusted_origin}
+             )
+
+    assert ext_disambig_err =~ w_ext["id"]
+    assert ext_disambig_err =~ "External Delivery Card"
+    assert ext_disambig_err =~ "null"
+
+    # List-block message_content (e.g., attachments + multi-block human reply) also seals target_widget_ids in ConversationDelivery
+    list_delivery_rec = %{
+      delivery_rec
+      | "message_id" => SalixStore.Ids.new_message_id(),
+        "message_seq" => 2,
+        "message_content" => [
+          %{
+            "type" => "text",
+            "text" => "Attached text from home_widget:\n> target_widget_id: #{w_ext["id"]}"
+          },
+          %{"type" => "text", "text" => "Refresh this card every 20 minutes"}
+        ]
+    }
+
+    assert {:ok, list_agent, list_payload, _list_opts} =
+             SalixIM.ConversationDelivery.materialize_agent(list_delivery_rec)
+
+    assert list_agent == ctx.router
+    assert list_payload.trusted_origin["target_widget_id"] == w_ext["id"]
+    assert list_payload.trusted_origin["target_widget_ids"] == [w_ext["id"]]
+  end
+
+  test "pure message validation rejects malformed serialized block strings before mutating Loops on task.create and task.update; non-loop single-widget tasks seal content_only write mode",
+       ctx do
+    prev_task_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      restore(:salix_im, :task_loops_mod, prev_task_loops)
+    end)
+
+    {:ok, [sp]} = SalixStore.HomeSpaces.list(ctx.group_id)
+    router_session = SalixStore.Ids.new_session_id()
+
+    {:ok, w_bad_create} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Bad Create Guard"
+      })
+
+    malformed_blocks = Jason.encode!([%{"type" => "text", "text" => "bad serialized block"}])
+
+    # 1. task.create with loop + target_widget_id rejects malformed initial command BEFORE creating a pending Loop
+    {:ok, loops_before_create} = SalixStore.Loops.list_by_agent(ctx.worker)
+
+    assert {:error, create_err} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.create",
+               %{
+                 "content" => malformed_blocks,
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w_bad_create["id"]
+                 }
+               },
+               %{}
+             )
+
+    assert create_err =~ "JSON-encoded content block array"
+
+    {:ok, loops_after_create} = SalixStore.Loops.list_by_agent(ctx.worker)
+    assert length(loops_after_create) == length(loops_before_create)
+
+    assert {:ok, %{"loop_id" => nil}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w_bad_create["id"])
+
+    # 2. task.update restart rejects malformed command BEFORE creating/restarting a Loop or mutating Task/Widget
+    {:ok, w_bad_restart} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Bad Restart Guard"
+      })
+
+    assert {:ok, %{"conversation_id" => task_id}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.create",
+               %{
+                 "content" => "Monitor card cleanly",
+                 "runs_on" => %{"kind" => "salix"},
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 15},
+                   "target_widget_id" => w_bad_restart["id"]
+                 }
+               },
+               %{}
+             )
+
+    # Loop Task MUST NOT stamp home_widget_write_mode
+    created_task = task(ctx, task_id)
+    assert get_in(created_task, ["source_refs", "home_widget_id"]) == w_bad_restart["id"]
+    refute get_in(created_task, ["source_refs", "home_widget_write_mode"])
+
+    {:ok, [loop_row]} = SalixStore.Loops.list_by_tasks(ctx.group_id, [task_id])
+    loop_id = loop_row["id"]
+    {:ok, _} = SalixAgent.Loops.end_loop(loop_id, "max_runs")
+    assert {:ok, :ended} = ended(ctx, task_id, "max_runs", %{})
+    assert task(ctx, task_id)["status"] == "completed"
+    {:ok, ended_before} = SalixStore.Loops.get(loop_id)
+    now_ack = SystemsClock.system_time(:millisecond)
+
+    {1, _} =
+      SalixStore.Repo.insert_all("agent_loop_acks", [
+        %{loop_id: loop_id, event_id: "evt_preserve_1", acked_at: now_ack}
+      ])
+
+    assert SalixStore.Loops.acked?(loop_id, "evt_preserve_1")
+
+    later_ts = (ended_before["ended_at"] || SystemsClock.system_time(:millisecond)) + 10_000
+
+    assert {:error, restart_err} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.update",
+               %{
+                 "conversation_id" => task_id,
+                 "command" => malformed_blocks,
+                 "loop" => %{
+                   "cadence" => %{"every_minutes" => 30},
+                   "target_widget_id" => w_bad_restart["id"]
+                 }
+               },
+               build_restart_ctx(
+                 ctx,
+                 router_session_for(ctx.group_id, ctx.router, task_id),
+                 [],
+                 "msg_bad_restart_blocks",
+                 later_ts
+               )
+             )
+
+    assert restart_err =~ "JSON-encoded content block array"
+
+    {:ok, ended_after} = SalixStore.Loops.get(loop_id)
+
+    assert Map.delete(ended_after, "task_settle_pending") ==
+             Map.delete(ended_before, "task_settle_pending")
+
+    assert SalixStore.Loops.acked?(loop_id, "evt_preserve_1")
+    assert task(ctx, task_id)["status"] == "completed"
+
+    assert {:ok, %{"loop_id" => ^loop_id}} =
+             SalixStore.HomeWidgets.get(ctx.group_id, w_bad_restart["id"])
+
+    # 3. Non-loop single-widget task seals home_widget_write_mode: "content_only" on source_refs
+    {:ok, w_content_only} =
+      SalixStore.HomeWidgets.create(ctx.group_id, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "One-Shot Edit Card"
+      })
+
+    assert {:ok, %{"conversation_id" => edit_task_id}} =
+             call_router_api(
+               ctx.router,
+               router_session,
+               "internal.task.create",
+               %{
+                 "content" => "Polish the title on this card",
+                 "runs_on" => %{"kind" => "salix"}
+               },
+               %{
+                 "target_widget_id" => w_content_only["id"],
+                 "target_widget_ids" => [w_content_only["id"]]
+               }
+             )
+
+    edit_task = task(ctx, edit_task_id)
+    assert get_in(edit_task, ["source_refs", "home_widget_id"]) == w_content_only["id"]
+    assert get_in(edit_task, ["source_refs", "home_widget_write_mode"]) == "content_only"
+  end
 end

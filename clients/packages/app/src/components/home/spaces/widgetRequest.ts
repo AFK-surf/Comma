@@ -177,7 +177,7 @@ export const widgetReplyAttachedText = ({
   if (cleanTitle) lines.push(`widget_title: ${cleanTitle}`);
   if (cleanKind) lines.push(`widget_kind: ${cleanKind}`);
   if (cleanSubtitle) lines.push(`widget_subtitle: ${cleanSubtitle}`);
-  if (size === "large") lines.push("widget_size: large");
+  if (size === "medium" || size === "large") lines.push(`widget_size: ${size}`);
   return {
     source: "home_widget",
     text: lines.join("\n"),
@@ -213,8 +213,11 @@ export function parseHomeWidgetReplyAttachedText(attached: {
     } else if (line.startsWith("widget_subtitle:")) {
       subtitle = line.slice("widget_subtitle:".length).trim();
     } else if (line.startsWith("widget_size:")) {
-      if (line.slice("widget_size:".length).trim() === "large") {
-        size = "large";
+      const parsedSize = line.slice("widget_size:".length).trim();
+      if (parsedSize === "medium" || parsedSize === "large") {
+        size = parsedSize;
+      } else if (parsedSize === "small" || parsedSize === "regular") {
+        size = "small";
       }
     }
   }

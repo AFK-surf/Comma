@@ -1,12 +1,33 @@
 #include "qcc_protocol.hpp"
+#include "qcc_input_plan.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <iterator>
 
 namespace comma::qcc {
 
 namespace {
+
+enum class ActionKind { kClick, kDoubleClick, kRightClick, kDrag, kScroll, kType, kKey, kWait };
+struct ActionSpec {
+  std::string_view name;
+  ActionKind kind;
+};
+
+// The handshake and the dispatcher use the same action table.
+constexpr ActionSpec kActions[] = {
+    {"click", ActionKind::kClick},
+    {"double_click", ActionKind::kDoubleClick},
+    {"right_click", ActionKind::kRightClick},
+    {"drag", ActionKind::kDrag},
+    {"scroll", ActionKind::kScroll},
+    {"type", ActionKind::kType},
+    {"key", ActionKind::kKey},
+    {"wait", ActionKind::kWait},
+};
+constexpr bool kSupportsZoomRect = false;
 
 std::string to_lower_ascii(std::string_view s) {
   std::string out;
@@ -28,6 +49,47 @@ bool is_non_blank(std::string_view s) {
     if (!std::isspace(c)) return true;
   }
   return false;
+}
+
+bool read_coord(const JsonValue* field, double& coord) {
+  if (!field) return false;
+  const auto value = field->as_finite_double();
+  if (!value || std::abs(*value) > kMaxCoordAbs) return false;
+  coord = *value;
+  return true;
+}
+
+bool point_in_crop_and_displays(
+    double x,
+    double y,
+    const std::vector<Rect>& displays,
+    const std::optional<Rect>& crop_rect) {
+  if (!std::isfinite(x) || !std::isfinite(y)) return false;
+  if (displays.empty() || !is_point_in_any_display(x, y, displays)) {
+    return false;
+  }
+  if (!crop_rect.has_value() || !is_point_in_rect_half_open(x, y, *crop_rect)) {
+    return false;
+  }
+  return true;
+}
+
+bool has_window_identity(
+    const std::vector<WindowIdentity>& visible_windows, int64_t window_id, int64_t pid) {
+  for (const auto& w : visible_windows) {
+    if (w.window_id == window_id && w.pid == pid) return true;
+  }
+  return false;
+}
+
+// EnumWindows enumerates top-level windows top-to-bottom in Z-order.
+// Returns the first visible window from the observed frame whose half-open bounds contain (x, y).
+const WindowIdentity* find_observed_window_at_point(
+    const std::vector<WindowIdentity>& visible_windows, double x, double y) {
+  for (const auto& w : visible_windows) {
+    if (is_point_in_rect_half_open(x, y, w.bounds_pt)) return &w;
+  }
+  return nullptr;
 }
 
 std::optional<JsonValue> extract_id(const JsonValue& msg) {
@@ -246,7 +308,8 @@ JsonValue SessionHandler::make_act_receipt(
     std::optional<int64_t> post_action_ts_ms,
     int64_t elapsed_ms,
     const std::optional<FrameSnapshot>& next_frame,
-    bool include_next_frame_field) {
+    bool include_next_frame_field,
+    size_t cleanup_unreleased) {
   JsonObject out;
   if (id) out["id"] = *id;
   out["ok"] = true;
@@ -270,6 +333,9 @@ JsonValue SessionHandler::make_act_receipt(
     out["post_action_ts_ms"] = nullptr;
   }
   out["elapsed_ms"] = elapsed_ms < 0 ? int64_t{0} : elapsed_ms;
+  if (cleanup_unreleased > 0) {
+    out["cleanup_unreleased"] = static_cast<int64_t>(cleanup_unreleased);
+  }
   if (include_next_frame_field) {
     if (next_frame) {
       out["next_frame"] = make_frame_object(*next_frame);
@@ -363,6 +429,10 @@ DispatchResult SessionHandler::handle_handshake_line(std::string_view raw_line) 
   ack["session_id"] = session_id;
   ack["watchdog_ms"] = watchdog_ms;
   ack["ax_mode"] = negotiated_ax_mode;
+  ack["platform"] = "windows";
+  JsonArray actions;
+  for (const auto& spec : kActions) actions.emplace_back(spec.name);
+  ack["capabilities"] = JsonObject{{"actions", std::move(actions)}, {"zoom_rect", kSupportsZoomRect}};
 
   auto gen = leases_.acquire(session_id);
   if (!gen) {
@@ -516,9 +586,28 @@ std::optional<FrameSnapshot> SessionHandler::capture_meeting_bounds(
         last_frame_seq_ = frame->frame_seq;
         last_geom_gen_ = frame->geom_gen;
         last_observation_epoch_ = obs_before;
+        if (frame->crop_width_pt > 0.0 && frame->crop_height_pt > 0.0) {
+          last_crop_rect_ = Rect{
+              frame->crop_origin_pt.x,
+              frame->crop_origin_pt.y,
+              frame->crop_width_pt,
+              frame->crop_height_pt,
+          };
+        } else {
+          last_crop_rect_ = std::nullopt;
+        }
+        last_visible_windows_ = frame->visible_windows;
         if (frame->active_window) {
           last_active_window_id_ = frame->active_window->window_id;
           last_active_window_pid_ = frame->active_window->pid;
+          if (!has_window_identity(last_visible_windows_, frame->active_window->window_id,
+                                   frame->active_window->pid)) {
+            WindowIdentity aw{};
+            aw.window_id = frame->active_window->window_id;
+            aw.pid = frame->active_window->pid;
+            aw.bounds_pt = frame->active_window->bounds_pt;
+            last_visible_windows_.push_back(aw);
+          }
         } else {
           last_active_window_id_ = std::nullopt;
           last_active_window_pid_ = std::nullopt;
@@ -549,8 +638,7 @@ DispatchResult SessionHandler::handle_frame_req(const JsonValue& msg, const std:
     return {make_error(id, "screen_locked", "screen is locked or on secure desktop"), false};
   }
 
-  // PR 1B does not implement zoom_rect yet; reject explicitly instead of silently ignoring.
-  if (const auto* zr = msg.get("zoom_rect"); zr && !zr->is_null()) {
+  if (const auto* zr = msg.get("zoom_rect"); !kSupportsZoomRect && zr && !zr->is_null()) {
     return {make_error(id, "unsupported_action", "zoom_rect is not supported in Windows QCC PR 1B"), false};
   }
 
@@ -649,7 +737,8 @@ bool SessionHandler::verify_target_matches(
     int64_t last_ggen,
     uint64_t last_obs_epoch,
     const std::optional<int64_t>& last_awid,
-    const std::optional<int64_t>& last_apid) const {
+    const std::optional<int64_t>& last_apid,
+    std::optional<ActiveWindowInfo>* out_cur_win) const {
   if (observation_epoch_.load() != last_obs_epoch) return false;
   if (last_fseq == 0 || exp_fseq_val != last_fseq) return false;
   if (exp_ggen_val != last_ggen || exp_ggen_val != backend_.current_geom_gen()) return false;
@@ -657,11 +746,13 @@ bool SessionHandler::verify_target_matches(
   auto cur_win = backend_.current_active_window();
   if (!cur_win.has_value() || cur_win->window_id != exp_awid_val) return false;
   if (last_apid.has_value() && cur_win->pid != last_apid.value()) return false;
+  if (out_cur_win) *out_cur_win = std::move(cur_win);
   return true;
 }
 
 DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optional<JsonValue>& id) {
   WorkScopeGuard work_guard(active_work_count_);
+  last_cleanup_unreleased_.store(0);
 
   const int64_t start_ms = backend_.now_ms();
   auto elapsed = [&]() -> int64_t {
@@ -720,43 +811,48 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
   }
   const std::string action_type = to_lower_ascii(*type_val->as_string());
 
-  // PR 2 actions return canonical act_receipt with outcome="rejected", reason="unsupported_action".
-  if (action_type == "batch" || action_type == "drag" || action_type == "scroll" ||
-      action_type == "type" || action_type == "open_app" || action_type == "open_url" ||
-      action_type == "system" || action_type == "point") {
+  const auto* spec = std::ranges::find(kActions, action_type, &ActionSpec::name);
+  if (spec == std::end(kActions)) {
     return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
                              std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
             false};
   }
 
-  const bool is_click = (action_type == "click" || action_type == "double_click" || action_type == "right_click");
-  const bool is_key = (action_type == "key");
-  const bool is_wait = (action_type == "wait");
-  if (!is_click && !is_key && !is_wait) {
-    return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
-                             std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
-            false};
-  }
+  const auto kind = spec->kind;
+  const bool is_click = kind == ActionKind::kClick || kind == ActionKind::kDoubleClick ||
+                        kind == ActionKind::kRightClick;
+  const bool is_key = kind == ActionKind::kKey;
+  const bool is_type = kind == ActionKind::kType;
+  const bool is_scroll = kind == ActionKind::kScroll;
+  const bool is_drag = kind == ActionKind::kDrag;
+  const bool is_wait = kind == ActionKind::kWait;
 
   // Validate action-specific parameters before stale/UIPI checks.
   double click_x = 0.0;
   double click_y = 0.0;
   std::string key_combo;
   int key_repeat = 1;
+  bool has_type_point = false;
+  double type_x = 0.0;
+  double type_y = 0.0;
+  bool type_submit = false;
+  std::vector<std::vector<PlannedInputOp>> type_chunks;
+  double scroll_x = 0.0;
+  double scroll_y = 0.0;
+  double scroll_dx = 0.0;
+  double scroll_dy = 0.0;
+  double drag_x = 0.0;
+  double drag_y = 0.0;
+  double drag_x2 = 0.0;
+  double drag_y2 = 0.0;
   int64_t wait_ms = 0;
 
   if (is_click) {
-    const auto* vx = action->get("x");
-    const auto* vy = action->get("y");
-    auto x = vx ? vx->as_finite_double() : std::nullopt;
-    auto y = vy ? vy->as_finite_double() : std::nullopt;
-    if (!x || !y) {
+    if (!read_coord(action->get("x"), click_x) || !read_coord(action->get("y"), click_y)) {
       return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
                                std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
               false};
     }
-    click_x = *x;
-    click_y = *y;
   } else if (is_key) {
     const auto* vk = action->get("key");
     if (!vk || !vk->is_string() || !is_non_blank(*vk->as_string())) {
@@ -774,8 +870,55 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
       }
       key_repeat = static_cast<int>(*r);
     }
+  } else if (is_type) {
+    const auto* vt = action->get("text");
+    if (!vt || !vt->is_string()) {
+      return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    auto raw_text = vt->as_string();
+    if (!raw_text || !plan_type_text_chunks(*raw_text, kTypeChunkMaxUnits, type_chunks)) {
+      return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    const auto* vx = action->get("x");
+    const auto* vy = action->get("y");
+    if (vx || vy) {
+      if (!read_coord(vx, type_x) || !read_coord(vy, type_y)) {
+        return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
+                                 std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+                false};
+      }
+      has_type_point = true;
+    }
+    if (const auto* vs = action->get("submit"); vs != nullptr) {
+      // Explicit null or non-boolean submit is rejected per Salix Protocol.
+      auto b = vs->as_bool();
+      if (!b) {
+        return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
+                                 std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+                false};
+      }
+      type_submit = *b;
+    }
+  } else if (is_scroll) {
+    if (!read_coord(action->get("x"), scroll_x) || !read_coord(action->get("y"), scroll_y) ||
+        !read_coord(action->get("dx"), scroll_dx) || !read_coord(action->get("dy"), scroll_dy)) {
+      return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+  } else if (is_drag) {
+    if (!read_coord(action->get("x"), drag_x) || !read_coord(action->get("y"), drag_y) ||
+        !read_coord(action->get("x2"), drag_x2) || !read_coord(action->get("y2"), drag_y2)) {
+      return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
   } else if (is_wait) {
-    // PR 1B supports pure ms wait (0..2000ms); wait.until is PR 2.
+    // Pure ms wait (0..2000ms); wait.until is not yet implemented on Windows.
     if (action->get("until") != nullptr || action->get("timeout_ms") != nullptr || action->get("text") != nullptr) {
       return {make_act_receipt(id, action_id, "rejected", "unsupported_action",
                                std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
@@ -802,6 +945,8 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
   uint64_t last_fseq = 0;
   int64_t last_ggen = 0;
   uint64_t last_obs_epoch = 0;
+  std::optional<Rect> last_crop_rect;
+  std::vector<WindowIdentity> last_visible_windows;
   std::optional<int64_t> last_awid;
   std::optional<int64_t> last_apid;
   {
@@ -809,6 +954,8 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
     last_fseq = last_frame_seq_;
     last_ggen = last_geom_gen_;
     last_obs_epoch = last_observation_epoch_;
+    last_crop_rect = last_crop_rect_;
+    last_visible_windows = last_visible_windows_;
     last_awid = last_active_window_id_;
     last_apid = last_active_window_pid_;
   }
@@ -822,15 +969,113 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
   const int64_t exp_ggen_val = exp_ggen.value();
   const int64_t exp_awid_val = exp_awid.value();
 
+  std::optional<ActiveWindowInfo> cur_win;
   if (!verify_target_matches(exp_fseq_val, exp_ggen_val, exp_awid_val,
-                             last_fseq, last_ggen, last_obs_epoch, last_awid, last_apid)) {
+                             last_fseq, last_ggen, last_obs_epoch, last_awid, last_apid, &cur_win)) {
     return {make_act_receipt(id, action_id, "rejected", "stale_target",
                              std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
             false};
   }
 
+  // 4b. Pre-input coordinate bounds check (half-open [left, right) x [top, bottom) across live monitors
+  //     and observed frame crop_rect), drag intermediate point pre-check, and observed Z-order + live hit-test.
+  const bool is_pointer_action = is_click || is_scroll || is_drag || (is_type && has_type_point);
+  int64_t target_win_id = exp_awid_val;
+  int64_t target_win_pid = cur_win ? cur_win->pid : (last_apid ? *last_apid : 0);
+  Rect target_win_bounds = cur_win ? cur_win->bounds_pt : Rect{};
+  bool target_no_activate = false;
+  std::vector<Point> drag_points;
+
+  if (is_pointer_action) {
+    const std::vector<Rect> displays = backend_.display_rects();
+    if (displays.empty()) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+
+    double ptr_x = 0.0;
+    double ptr_y = 0.0;
+    if (is_click) {
+      ptr_x = click_x;
+      ptr_y = click_y;
+    } else if (is_scroll) {
+      ptr_x = scroll_x;
+      ptr_y = scroll_y;
+    } else if (is_drag) {
+      ptr_x = drag_x;
+      ptr_y = drag_y;
+    } else {
+      ptr_x = type_x;
+      ptr_y = type_y;
+    }
+
+    if (!point_in_crop_and_displays(ptr_x, ptr_y, displays, last_crop_rect)) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (is_drag) {
+      if (!point_in_crop_and_displays(drag_x2, drag_y2, displays, last_crop_rect)) {
+        return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                                 std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+                false};
+      }
+      drag_points = plan_drag_points(drag_x, drag_y, drag_x2, drag_y2, kDragInterpolationSteps);
+      for (const auto& pt : drag_points) {
+        if (!is_point_in_any_display(pt.x, pt.y, displays)) {
+          return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                                   std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+                  false};
+        }
+      }
+    }
+
+    // Lock the original target window at (ptr_x, ptr_y) using top-down Z-order in the observed frame.
+    const WindowIdentity* obs_win = find_observed_window_at_point(last_visible_windows, ptr_x, ptr_y);
+    if (!obs_win) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+
+    // Live hit-test at target point: must match the exact observed window (hwnd, pid) with no UIPI block.
+    auto hit = backend_.window_at_point(ptr_x, ptr_y);
+    if (!hit.has_value()) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (hit->uipi_blocked || backend_.is_uipi_blocked(hit->window_id)) {
+      return {make_act_receipt(id, action_id, "rejected", "permission_denied",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (hit->window_id != obs_win->window_id || hit->pid != obs_win->pid ||
+        !rects_equal_exact(hit->bounds_pt, obs_win->bounds_pt)) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    target_win_id = obs_win->window_id;
+    target_win_pid = obs_win->pid;
+    target_win_bounds = obs_win->bounds_pt;
+    target_no_activate = hit->no_activate;
+
+    if (is_drag) {
+      auto hit_end = backend_.window_at_point(drag_x2, drag_y2);
+      if (hit_end.has_value() && (hit_end->uipi_blocked || backend_.is_uipi_blocked(hit_end->window_id))) {
+        return {make_act_receipt(id, action_id, "rejected", "permission_denied",
+                                 std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+                false};
+      }
+    }
+  }
+
   // 5. UIPI / integrity level guard before any input injection.
-  if ((is_click || is_key) && backend_.is_uipi_blocked(exp_awid)) {
+  if ((is_click || is_key || is_type || is_scroll || is_drag) &&
+      (backend_.is_uipi_blocked(target_win_id) ||
+       (target_win_id != exp_awid_val && is_key && backend_.is_uipi_blocked(exp_awid)))) {
     return {make_act_receipt(id, action_id, "rejected", "permission_denied",
                              std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
             false};
@@ -849,19 +1094,38 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
                                std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
               false};
     }
+    auto live_hit = backend_.window_at_point(click_x, click_y);
+    if (!live_hit.has_value() || live_hit->window_id != target_win_id || live_hit->pid != target_win_pid ||
+        !rects_equal_exact(live_hit->bounds_pt, target_win_bounds)) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (live_hit->uipi_blocked || backend_.is_uipi_blocked(live_hit->window_id)) {
+      return {make_act_receipt(id, action_id, "rejected", "permission_denied",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (is_action_aborted_in_memory(action_id, abort_reason)) {
+      return {make_act_receipt(id, action_id, "rejected", abort_reason,
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
     if (observation_epoch_.load() != last_obs_epoch) {
       return {make_act_receipt(id, action_id, "rejected", "stale_target",
                                std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
               false};
     }
-    MouseButton btn = (action_type == "right_click") ? MouseButton::kRight : MouseButton::kLeft;
-    int clicks = (action_type == "double_click") ? 2 : 1;
+    MouseButton btn = (kind == ActionKind::kRightClick) ? MouseButton::kRight : MouseButton::kLeft;
+    int clicks = (kind == ActionKind::kDoubleClick) ? 2 : 1;
     InputResult res = backend_.execute_click(click_x, click_y, btn, clicks);
     if (!res.ok) {
       std::string reason = res.error_code.empty() ? "input_failed" : res.error_code;
       if (res.partial) {
+        last_cleanup_unreleased_.store(res.cleanup_unreleased);
         return {make_act_receipt(id, action_id, "unknown", reason,
-                                 std::nullopt, backend_.now_ms(), elapsed(), std::nullopt, include_next_frame),
+                                 std::nullopt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, res.cleanup_unreleased),
                 false};
       }
       return {make_act_receipt(id, action_id, "rejected", reason,
@@ -873,42 +1137,34 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
     DispatchGuard guard(in_action_dispatch_);
     int completed = 0;
     for (int i = 0; i < key_repeat; ++i) {
-      // Re-verify abort conditions AND target window/PID/geom_gen before EVERY key iteration.
-      if (i == 0) {
-        if (is_action_aborted(action_id, abort_reason)) {
-          return {make_act_receipt(id, action_id, "rejected", abort_reason,
+      // Re-verify abort conditions (incl. blocking is_screen_locked()), THEN re-verify target window/PID/geom_gen,
+      // THEN final pure in-memory abort & observation_epoch check before EVERY key iteration.
+      const bool had_side_effect = (completed > 0);
+      auto abort_key = [&](std::string_view reason) -> DispatchResult {
+        if (!had_side_effect) {
+          return {make_act_receipt(id, action_id, "rejected", reason,
                                    std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
                   false};
         }
-        if (observation_epoch_.load() != last_obs_epoch) {
-          return {make_act_receipt(id, action_id, "rejected", "stale_target",
-                                   std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
-                  false};
-        }
-      } else {
-        if (is_action_aborted_in_memory(action_id, abort_reason)) {
-          return {make_act_receipt(id, action_id, "unknown", abort_reason,
-                                   std::nullopt, backend_.now_ms(), elapsed(), std::nullopt, include_next_frame),
-                  false};
-        }
-        if (!verify_target_matches(exp_fseq_val, exp_ggen_val, exp_awid_val,
-                                   last_fseq, last_ggen, last_obs_epoch, last_awid, last_apid)) {
-          return {make_act_receipt(id, action_id, "unknown", "stale_target",
-                                   std::nullopt, backend_.now_ms(), elapsed(), std::nullopt, include_next_frame),
-                  false};
-        }
-        // Final gate after current_active_window() inside loop: is_action_aborted() ends with
-        // pure in-memory re-check after is_screen_locked(), followed only by observation_epoch_.
-        if (is_action_aborted(action_id, abort_reason)) {
-          return {make_act_receipt(id, action_id, "unknown", abort_reason,
-                                   std::nullopt, backend_.now_ms(), elapsed(), std::nullopt, include_next_frame),
-                  false};
-        }
-        if (observation_epoch_.load() != last_obs_epoch) {
-          return {make_act_receipt(id, action_id, "unknown", "stale_target",
-                                   std::nullopt, backend_.now_ms(), elapsed(), std::nullopt, include_next_frame),
-                  false};
-        }
+        return {make_act_receipt(id, action_id, "unknown", reason,
+                                 std::nullopt, backend_.now_ms(), elapsed(), std::nullopt, include_next_frame),
+                false};
+      };
+      if (is_action_aborted(action_id, abort_reason)) {
+        return abort_key(abort_reason);
+      }
+      if (!verify_target_matches(exp_fseq_val, exp_ggen_val, exp_awid_val,
+                                 last_fseq, last_ggen, last_obs_epoch, last_awid, last_apid)) {
+        return abort_key("stale_target");
+      }
+      if (backend_.is_uipi_blocked(exp_awid)) {
+        return abort_key("permission_denied");
+      }
+      if (is_action_aborted_in_memory(action_id, abort_reason)) {
+        return abort_key(abort_reason);
+      }
+      if (observation_epoch_.load() != last_obs_epoch) {
+        return abort_key("stale_target");
       }
       InputResult res = backend_.execute_key(key_combo);
       if (!res.ok) {
@@ -918,12 +1174,491 @@ DispatchResult SessionHandler::handle_act(const JsonValue& msg, const std::optio
                                    std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
                   false};
         }
+        last_cleanup_unreleased_.store(res.cleanup_unreleased);
         return {make_act_receipt(id, action_id, "unknown", reason,
-                                 std::nullopt, backend_.now_ms(), elapsed(), std::nullopt, include_next_frame),
+                                 std::nullopt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, res.cleanup_unreleased),
                 false};
       }
       ++completed;
     }
+  } else if (is_type) {
+    DispatchGuard guard(in_action_dispatch_);
+    bool any_sent = false;
+    int64_t bound_win_id = target_win_id;
+    int64_t bound_win_pid = target_win_pid;
+    int64_t bound_geom_gen = last_ggen;
+
+    auto abort_type = [&](std::string_view reason, size_t unreleased = 0) -> DispatchResult {
+      if (!any_sent) {
+        return {make_act_receipt(id, action_id, "rejected", reason,
+                                 std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+                false};
+      }
+      last_cleanup_unreleased_.store(unreleased);
+      return {make_act_receipt(id, action_id, "unknown", reason,
+                               cursor_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                               include_next_frame, unreleased),
+              false};
+    };
+
+    auto verify_bound_type_target = [&](std::string& fail_reason) -> bool {
+      auto fg = backend_.current_active_window();
+      if (!fg.has_value() || fg->window_id != bound_win_id || fg->pid != bound_win_pid) {
+        fail_reason = "stale_target";
+        return false;
+      }
+      if (backend_.is_uipi_blocked(bound_win_id)) {
+        fail_reason = "permission_denied";
+        return false;
+      }
+      if (!has_type_point) {
+        if (backend_.current_geom_gen() != last_ggen) {
+          fail_reason = "stale_target";
+          return false;
+        }
+      } else {
+        if (backend_.current_geom_gen() != bound_geom_gen) {
+          fail_reason = "stale_target";
+          return false;
+        }
+        auto live_hit = backend_.window_at_point(type_x, type_y);
+        if (live_hit.has_value()) {
+          if (live_hit->uipi_blocked || backend_.is_uipi_blocked(live_hit->window_id)) {
+            fail_reason = "permission_denied";
+            return false;
+          }
+          if (live_hit->window_id != bound_win_id || live_hit->pid != bound_win_pid) {
+            fail_reason = "stale_target";
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    if (has_type_point) {
+      if (is_action_aborted(action_id, abort_reason)) {
+        return abort_type(abort_reason);
+      }
+      // Re-verify hit target & bounds after potentially blocking is_screen_locked().
+      auto live_hit = backend_.window_at_point(type_x, type_y);
+      if (!live_hit.has_value() || live_hit->window_id != target_win_id || live_hit->pid != target_win_pid ||
+          !rects_equal_exact(live_hit->bounds_pt, target_win_bounds)) {
+        return abort_type("stale_target");
+      }
+      if (live_hit->uipi_blocked || backend_.is_uipi_blocked(live_hit->window_id)) {
+        return abort_type("permission_denied");
+      }
+      if (is_action_aborted_in_memory(action_id, abort_reason)) {
+        return abort_type(abort_reason);
+      }
+      if (observation_epoch_.load() != last_obs_epoch) {
+        return abort_type("stale_target");
+      }
+      InputResult click_res = backend_.execute_click(type_x, type_y, MouseButton::kLeft, 1);
+      if (!click_res.ok) {
+        std::string reason = click_res.error_code.empty() ? "input_failed" : click_res.error_code;
+        if (click_res.partial) {
+          any_sent = true;
+          return abort_type(reason, click_res.cleanup_unreleased);
+        }
+        return abort_type(reason);
+      }
+      any_sent = true;
+      cursor_pt = Point{type_x, type_y};
+
+      // After clicking (x, y), confirm live foreground focus actually landed on the clicked window.
+      // If clicking a WS_EX_NOACTIVATE floating window kept focus on old window A or focus escaped,
+      // abort immediately with outcome="unknown", reason="stale_target" (0 characters typed, 0 submit).
+      const bool clicked_other_activatable = (!target_no_activate && target_win_id != exp_awid_val);
+      const int64_t settle_deadline =
+          clicked_other_activatable ? (backend_.now_ms() + kFocusSettleTimeoutMs) : backend_.now_ms();
+      bool focus_confirmed = false;
+      while (true) {
+        if (is_action_aborted(action_id, abort_reason)) {
+          return abort_type(abort_reason);
+        }
+        auto fg = backend_.current_active_window();
+        if (fg.has_value() && fg->window_id == target_win_id && fg->pid == target_win_pid) {
+          if (target_no_activate) {
+            return abort_type("stale_target");
+          }
+          if (backend_.is_uipi_blocked(target_win_id)) {
+            return abort_type("permission_denied");
+          }
+          bound_geom_gen = backend_.current_geom_gen();
+          focus_confirmed = true;
+          break;
+        }
+        // Fail fast if focus escaped to a third unrelated window or target is WS_EX_NOACTIVATE.
+        if (target_no_activate || !clicked_other_activatable ||
+            (fg.has_value() && fg->window_id != exp_awid_val)) {
+          break;
+        }
+        const int64_t now = backend_.now_ms();
+        if (now >= settle_deadline) break;
+        backend_.sleep_ms(std::min<int64_t>(settle_deadline - now, 5));
+      }
+      if (!focus_confirmed) {
+        return abort_type("stale_target");
+      }
+    }
+
+    // Gate helper run before EVERY chunk and before submit:
+    // 1) is_action_aborted (incl. potentially blocking is_screen_locked())
+    // 2) re-verify bound target window identity AFTER is_screen_locked() returns
+    // 3) final pure in-memory abort + observation_epoch check
+    auto run_pre_send_gate = [&](std::string& out_reason) -> bool {
+      if (is_action_aborted(action_id, out_reason)) {
+        return false;
+      }
+      if (!verify_bound_type_target(out_reason)) {
+        return false;
+      }
+      if (is_action_aborted_in_memory(action_id, out_reason)) {
+        return false;
+      }
+      if (observation_epoch_.load() != last_obs_epoch) {
+        out_reason = "stale_target";
+        return false;
+      }
+      return true;
+    };
+
+    for (size_t i = 0; i < type_chunks.size(); ++i) {
+      std::string gate_reason;
+      if (!run_pre_send_gate(gate_reason)) {
+        return abort_type(gate_reason);
+      }
+      InputResult res = backend_.execute_type_chunk(type_chunks[i]);
+      if (!res.ok) {
+        std::string reason = res.error_code.empty() ? "input_failed" : res.error_code;
+        if (!any_sent && !res.partial) {
+          return abort_type(reason);
+        }
+        any_sent = true;
+        return abort_type(reason, res.cleanup_unreleased);
+      }
+      any_sent = true;
+    }
+
+    if (type_submit) {
+      std::string gate_reason;
+      if (!run_pre_send_gate(gate_reason)) {
+        return abort_type(gate_reason);
+      }
+      InputResult sub_res = backend_.execute_key("return");
+      if (!sub_res.ok) {
+        std::string reason = sub_res.error_code.empty() ? "input_failed" : sub_res.error_code;
+        return abort_type(reason, sub_res.cleanup_unreleased);
+      }
+    }
+  } else if (is_scroll) {
+    DispatchGuard guard(in_action_dispatch_);
+    if (is_action_aborted(action_id, abort_reason)) {
+      return {make_act_receipt(id, action_id, "rejected", abort_reason,
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    // Re-verify live window & bounds at scroll point after potentially blocking is_screen_locked().
+    auto live_hit = backend_.window_at_point(scroll_x, scroll_y);
+    if (!live_hit.has_value() || live_hit->window_id != target_win_id || live_hit->pid != target_win_pid ||
+        !rects_equal_exact(live_hit->bounds_pt, target_win_bounds)) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (live_hit->uipi_blocked || backend_.is_uipi_blocked(live_hit->window_id)) {
+      return {make_act_receipt(id, action_id, "rejected", "permission_denied",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (is_action_aborted_in_memory(action_id, abort_reason)) {
+      return {make_act_receipt(id, action_id, "rejected", abort_reason,
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (observation_epoch_.load() != last_obs_epoch) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    InputResult res = backend_.execute_scroll(scroll_x, scroll_y, scroll_dx, scroll_dy);
+    if (!res.ok) {
+      std::string reason = res.error_code.empty() ? "input_failed" : res.error_code;
+      if (res.partial) {
+        last_cleanup_unreleased_.store(res.cleanup_unreleased);
+        return {make_act_receipt(id, action_id, "unknown", reason,
+                                 std::nullopt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, res.cleanup_unreleased),
+                false};
+      }
+      return {make_act_receipt(id, action_id, "rejected", reason,
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    cursor_pt = Point{scroll_x, scroll_y};
+  } else if (is_drag) {
+    DispatchGuard guard(in_action_dispatch_);
+    if (is_action_aborted(action_id, abort_reason)) {
+      return {make_act_receipt(id, action_id, "rejected", abort_reason,
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    // Re-verify live window & bounds at drag start after potentially blocking is_screen_locked()
+    // (pre-press only; never freeze bounds after LEFTDOWN so dragging a window itself remains valid).
+    auto live_hit = backend_.window_at_point(drag_x, drag_y);
+    if (!live_hit.has_value() || live_hit->window_id != target_win_id || live_hit->pid != target_win_pid ||
+        !rects_equal_exact(live_hit->bounds_pt, target_win_bounds)) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (live_hit->uipi_blocked || backend_.is_uipi_blocked(live_hit->window_id)) {
+      return {make_act_receipt(id, action_id, "rejected", "permission_denied",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (is_action_aborted_in_memory(action_id, abort_reason)) {
+      return {make_act_receipt(id, action_id, "rejected", abort_reason,
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+    if (observation_epoch_.load() != last_obs_epoch) {
+      return {make_act_receipt(id, action_id, "rejected", "stale_target",
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+
+    InputResult start_res = backend_.execute_drag_step(DragStepKind::kStartDown, drag_x, drag_y);
+    if (!start_res.ok) {
+      std::string reason = start_res.error_code.empty() ? "input_failed" : start_res.error_code;
+      if (start_res.partial) {
+        last_cleanup_unreleased_.store(start_res.cleanup_unreleased);
+        return {make_act_receipt(id, action_id, "unknown", reason,
+                                 std::nullopt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, start_res.cleanup_unreleased),
+                false};
+      }
+      return {make_act_receipt(id, action_id, "rejected", reason,
+                               std::nullopt, std::nullopt, elapsed(), std::nullopt, include_next_frame),
+              false};
+    }
+
+    // Shared, allocation-free, noexcept left-button release guard used by BOTH normal end and
+    // abort/failure cleanup. Only disarms once SendInput confirms release (ok && events_sent >= 1).
+    struct DragReleaseGuard {
+      HostBackend& backend;
+      Point& last_pt;
+      bool armed = true;
+      bool exhausted = false;
+      size_t unreleased = 0;
+      const char* error_code = "permission_denied";
+
+      bool release_at(const Point& pt) noexcept {
+        if (!armed) return true;
+        for (int attempt = 0; attempt < kMaxDragReleaseAttempts; ++attempt) {
+          try {
+            InputResult res = backend.execute_drag_step(DragStepKind::kReleaseUp, pt.x, pt.y);
+            if (res.ok && res.events_sent >= 1) {
+              armed = false;
+              exhausted = false;
+              unreleased = 0;
+              return true;
+            }
+            if (res.error_code == "input_failed") {
+              error_code = "input_failed";
+            }
+          } catch (...) {
+          }
+        }
+        exhausted = true;
+        unreleased = 1;
+        return false;
+      }
+
+      ~DragReleaseGuard() noexcept {
+        if (armed && !exhausted) {
+          (void)release_at(last_pt);
+        }
+      }
+    };
+    Point last_pt{drag_x, drag_y};
+    DragReleaseGuard release_guard{backend_, last_pt, true, false, 0, "permission_denied"};
+
+    bool drag_target_activated = (target_win_id == exp_awid_val);
+
+    // For cross-window drag onto an activatable target window B, allow only a brief initial
+    // activation settle window where old foreground A is tolerated; once B activates, lock
+    // foreground strictly to B for all subsequent moves and final release.
+    if (!drag_target_activated && !target_no_activate) {
+      const int64_t settle_deadline = backend_.now_ms() + kFocusSettleTimeoutMs;
+      while (true) {
+        if (is_action_aborted(action_id, abort_reason)) {
+          (void)release_guard.release_at(last_pt);
+          last_cleanup_unreleased_.store(release_guard.unreleased);
+          return {make_act_receipt(id, action_id, "unknown", abort_reason,
+                                   last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                   include_next_frame, release_guard.unreleased),
+                  false};
+        }
+        if (!backend_.is_window_alive(target_win_id, target_win_pid)) {
+          (void)release_guard.release_at(last_pt);
+          last_cleanup_unreleased_.store(release_guard.unreleased);
+          return {make_act_receipt(id, action_id, "unknown", "stale_target",
+                                   last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                   include_next_frame, release_guard.unreleased),
+                  false};
+        }
+        if (backend_.is_uipi_blocked(target_win_id)) {
+          (void)release_guard.release_at(last_pt);
+          last_cleanup_unreleased_.store(release_guard.unreleased);
+          return {make_act_receipt(id, action_id, "unknown", "permission_denied",
+                                   last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                   include_next_frame, release_guard.unreleased),
+                  false};
+        }
+        auto fg = backend_.current_active_window();
+        if (!fg.has_value()) break;
+        if (backend_.is_uipi_blocked(fg->window_id)) {
+          (void)release_guard.release_at(last_pt);
+          last_cleanup_unreleased_.store(release_guard.unreleased);
+          return {make_act_receipt(id, action_id, "unknown", "permission_denied",
+                                   last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                   include_next_frame, release_guard.unreleased),
+                  false};
+        }
+        if (fg->window_id == target_win_id && fg->pid == target_win_pid) {
+          drag_target_activated = true;
+          break;
+        }
+        if (fg->window_id != exp_awid_val) {
+          break;  // Focus escaped to a third unrelated window.
+        }
+        const int64_t now = backend_.now_ms();
+        if (now >= settle_deadline) break;
+        backend_.sleep_ms(std::min<int64_t>(settle_deadline - now, 5));
+      }
+      if (!drag_target_activated) {
+        (void)release_guard.release_at(last_pt);
+        last_cleanup_unreleased_.store(release_guard.unreleased);
+        return {make_act_receipt(id, action_id, "unknown", "stale_target",
+                                 last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, release_guard.unreleased),
+                false};
+      }
+    }
+
+    auto verify_drag_target_alive = [&](std::string& fail_reason) -> bool {
+      if (!backend_.is_window_alive(target_win_id, target_win_pid)) {
+        fail_reason = "stale_target";
+        return false;
+      }
+      if (backend_.is_uipi_blocked(target_win_id)) {
+        fail_reason = "permission_denied";
+        return false;
+      }
+      auto fg = backend_.current_active_window();
+      if (!fg.has_value()) {
+        fail_reason = "stale_target";
+        return false;
+      }
+      if (backend_.is_uipi_blocked(fg->window_id)) {
+        fail_reason = "permission_denied";
+        return false;
+      }
+      if (drag_target_activated) {
+        if (fg->window_id != target_win_id || fg->pid != target_win_pid) {
+          fail_reason = "stale_target";
+          return false;
+        }
+      } else if (fg->window_id == target_win_id && fg->pid == target_win_pid) {
+        drag_target_activated = true;
+      } else if (fg->window_id != exp_awid_val) {
+        fail_reason = "stale_target";
+        return false;
+      }
+      return true;
+    };
+
+    for (size_t i = 0; i < drag_points.size(); ++i) {
+      if (is_action_aborted(action_id, abort_reason)) {
+        (void)release_guard.release_at(last_pt);
+        last_cleanup_unreleased_.store(release_guard.unreleased);
+        return {make_act_receipt(id, action_id, "unknown", abort_reason,
+                                 last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, release_guard.unreleased),
+                false};
+      }
+      std::string drag_target_err;
+      if (!verify_drag_target_alive(drag_target_err)) {
+        (void)release_guard.release_at(last_pt);
+        last_cleanup_unreleased_.store(release_guard.unreleased);
+        return {make_act_receipt(id, action_id, "unknown", drag_target_err,
+                                 last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, release_guard.unreleased),
+                false};
+      }
+      if (is_action_aborted_in_memory(action_id, abort_reason)) {
+        (void)release_guard.release_at(last_pt);
+        last_cleanup_unreleased_.store(release_guard.unreleased);
+        return {make_act_receipt(id, action_id, "unknown", abort_reason,
+                                 last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, release_guard.unreleased),
+                false};
+      }
+      const Point& pt = drag_points[i];
+      InputResult mv_res = backend_.execute_drag_step(DragStepKind::kMove, pt.x, pt.y);
+      if (!mv_res.ok) {
+        (void)release_guard.release_at(last_pt);
+        last_cleanup_unreleased_.store(release_guard.unreleased);
+        std::string reason = mv_res.error_code.empty() ? "input_failed" : mv_res.error_code;
+        return {make_act_receipt(id, action_id, "unknown", reason,
+                                 last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                                 include_next_frame, release_guard.unreleased),
+                false};
+      }
+      last_pt = pt;
+      if (i + 1 < drag_points.size()) {
+        backend_.sleep_ms(kDragStepDelayMs);
+      }
+    }
+
+    if (is_action_aborted(action_id, abort_reason)) {
+      (void)release_guard.release_at(last_pt);
+      last_cleanup_unreleased_.store(release_guard.unreleased);
+      return {make_act_receipt(id, action_id, "unknown", abort_reason,
+                               last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                               include_next_frame, release_guard.unreleased),
+              false};
+    }
+    std::string final_target_err;
+    if (!verify_drag_target_alive(final_target_err)) {
+      (void)release_guard.release_at(last_pt);
+      last_cleanup_unreleased_.store(release_guard.unreleased);
+      return {make_act_receipt(id, action_id, "unknown", final_target_err,
+                               last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                               include_next_frame, release_guard.unreleased),
+              false};
+    }
+    if (is_action_aborted_in_memory(action_id, abort_reason)) {
+      (void)release_guard.release_at(last_pt);
+      last_cleanup_unreleased_.store(release_guard.unreleased);
+      return {make_act_receipt(id, action_id, "unknown", abort_reason,
+                               last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                               include_next_frame, release_guard.unreleased),
+              false};
+    }
+
+    if (!release_guard.release_at(Point{drag_x2, drag_y2})) {
+      last_cleanup_unreleased_.store(release_guard.unreleased);
+      return {make_act_receipt(id, action_id, "unknown", release_guard.error_code,
+                               last_pt, backend_.now_ms(), elapsed(), std::nullopt,
+                               include_next_frame, release_guard.unreleased),
+              false};
+    }
+    cursor_pt = Point{drag_x2, drag_y2};
   } else if (is_wait) {
     const int64_t target_end = backend_.now_ms() + wait_ms;
     while (backend_.now_ms() < target_end) {

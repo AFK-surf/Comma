@@ -81,6 +81,16 @@ export const PackageMultiplier = S.Struct({
   override_revision: S.Finite,
   override_updated_at: optionalText,
   override_updated_by_command_id: optionalText,
+  surface: optionalText,
+  package_name: optionalText,
+  billing_period: optionalText,
+  amount_minor: S.optional(S.NullOr(S.Finite)),
+  currency: optionalText,
+  grant_credits: S.optional(S.NullOr(S.Finite)),
+  stripe_synced: S.optional(S.Boolean),
+  provider_price_id: optionalText,
+  purchasable: S.optional(S.Boolean),
+  purchasable_editable: S.optional(S.Boolean),
 });
 export type PackageMultiplier = typeof PackageMultiplier.Type;
 export const PackageMultipliers = S.Struct({ data: S.Array(PackageMultiplier) });

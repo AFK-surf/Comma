@@ -1058,9 +1058,12 @@ fn meeting_bar(parent : view::View, f : Frame, at : RecorderAt) -> Unit {
                       let (ws, tid) = signals::untracked(shown_task)
                       let cur_ws = signals::untracked(fn() { m.ui.workspace_id.get() })
                       if ws != "" && tid != "" && ws == cur_ws {
+                        let bg = wants_background_tab(m)
                         let tv = signals::untracked(fn() { m.tasks_view.get() })
-                        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(tv, None, Some(tid))))
-                        meet(comma_app_state::MeetingEvent::Acknowledge)
+                        click_open_route(m, comma_app_state::Route::Tasks(tv, None, Some(tid)))
+                        if !bg {
+                          meet(comma_app_state::MeetingEvent::Acknowledge)
+                        }
                       }
                     }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
                   })
@@ -2119,7 +2122,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                   if cid != "" {
                     upcoming_button(a, fn() { msg("personal_meeting_bot_view_task") }, fn() {
                       let tv = signals::untracked(fn() { m.tasks_view.get() })
-                      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(tv, None, Some(cid))))
+                      click_open_route(m, comma_app_state::Route::Tasks(tv, None, Some(cid)))
                     }, high=session_high, leading=ic("ArrowUpRightIcon"))
                   }
                   upcoming_button(a, fn() { msg("personal_meeting_bot_leave_action") }, fn() {
@@ -2454,7 +2457,7 @@ fn cloud_meeting_card(parent : view::View, f : Frame, bot : comma_app_state::Per
       let cid = bot.conversation_id
       Some(fn() {
         let tv = signals::untracked(fn() { m.tasks_view.get() })
-        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(tv, None, Some(cid))))
+        click_open_route(m, comma_app_state::Route::Tasks(tv, None, Some(cid)))
       })
     } else {
       None

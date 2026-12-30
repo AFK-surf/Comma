@@ -44,10 +44,7 @@ import {
 } from "../chat-sidebar/ChatSidebarContext";
 import { animateSuggestionAcceptance } from "../chat/suggestions/suggestionAcceptanceMotion";
 import { useMiniAppHomeDraft } from "./miniAppHomeDraft";
-import {
-  NEW_APP_COMMAND_DRAFT,
-  NEW_APP_COMMAND_LABEL,
-} from "../chat/composer/toolCommands";
+import { NEW_APP_COMMAND_DRAFT } from "../chat/composer/toolCommands";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { findActiveRouterComposerEditor } from "../router-floating/useSyncRouterCreatedTasks";
 import { useMiniAppIcon, useMiniAppImage } from "./miniAppIcon";
@@ -334,6 +331,7 @@ function ViewButton({
  * across it once and leaves the caret at its end, so the viewer finishes the sentence and sends it. Nothing is sent.
  */
 function useNewApp() {
+  const messages = useCommaMessages();
   const navigate = useNavigate();
   const draft = useMiniAppHomeDraft();
   const routerFloating = useOptionalRouterChatFloatingActions();
@@ -355,13 +353,17 @@ function useNewApp() {
           editor.focus();
           // The composer may write the draft into the editor after this frame, which would leave the caret before it:
           // the caret goes to the end once the New app command pill (or fallback slash text) is there.
-          whenShowing(editor, [NEW_APP_COMMAND_LABEL, prompt.trimEnd()], () => {
-            const selection = editor.ownerDocument.getSelection();
-            selection?.selectAllChildren(editor);
-            selection?.collapseToEnd();
-            // The composer's acceptance wave, once: the command just arrived in it. It ends on the first key.
-            animateSuggestionAcceptance(editor);
-          });
+          whenShowing(
+            editor,
+            [messages.chat_command_new_app_label(), prompt.trimEnd()],
+            () => {
+              const selection = editor.ownerDocument.getSelection();
+              selection?.selectAllChildren(editor);
+              selection?.collapseToEnd();
+              // The composer's acceptance wave, once: the command just arrived in it. It ends on the first key.
+              animateSuggestionAcceptance(editor);
+            }
+          );
         })
       );
   };

@@ -114,7 +114,8 @@ pub fn build_task_instructions(
   sb.write_string(" to post visible replies. Arguments: to, text, files, milestones, kind, done, need.\n")
   sb.write_string("- Omit kind for progress updates; otherwise use \"all_done\" with done, or \"need_human\" with need. Task posts do not accept cards.\n")
   sb.write_string("- chat_state records a turn state without posting: kind (\"all_done\", \"need_human\", or \"waiting\"), done (for all_done), need and about (for need_human; about must be the ts returned by your chat_post question), or seconds (10..3600) and for (for waiting).\n")
-  sb.write_string("- login runs an interactive CLI login command for a person when a CLI requires interactive sign-in.\n\n")
+  sb.write_string("- login runs an interactive CLI login command for a person when a CLI requires interactive sign-in.\n")
+  sb.write_string("- job_start, job_list, job_log, and job_stop manage background jobs that outlive a turn.\n\n")
   sb.write_string("Files and presentation:\n")
   sb.write_string("- files=[absolute local paths] attaches up to 10 local files with chat_post. Correct missing paths or duplicate attachment names before posting; write example paths as code.\n")
   if workspace != "" {

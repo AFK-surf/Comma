@@ -1,0 +1,375 @@
+// Cross-platform regression tests for Windows `.cmd` shim unwrapping (`win_unshim.pion`)
+// and BatBadBut (CVE-2024-24576) fail-closed preservation in `station_sys`.
+
+import "fs"
+import "host_shim"
+import "station_sys"
+
+fn unshim_write_file(w : World, path : String, content : String) -> Unit {
+  match fs::write_file(w, path, content.to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic("failed to write " + path + ": " + e.to_string())
+  }
+}
+
+fn unshim_has_arg(args : Array[String], needle : String) -> Bool {
+  for i in 0..<args.length() {
+    if args[i] == needle {
+      return true
+    }
+  }
+  false
+}
+
+test "parse_win_cmd_shim_text: accepts transparent forwarding and strict npm shims, rejects unsafe/extra/oversized/traversal" {
+  // 1. Single-line forwarding shim (with @echo off + exit /b).
+  let fwd = "@echo off\r\n\"C:\\Tools\\codex.exe\" %*\r\nexit /b %errorlevel%\r\n"
+  match parse_win_cmd_shim_text(fwd) {
+    Some(WinCmdShimAction::Forward(t)) => assert(t == "C:\\Tools\\codex.exe", "forward target mismatch: " + t)
+    _ => panic("expected Forward action")
+  }
+
+  // 2. Relative %~dp0 forwarding shim.
+  match parse_win_cmd_shim_text("\"%~dp0\\bin\\codex.exe\" %*") {
+    Some(WinCmdShimAction::Forward(t)) => assert(t == "%~dp0\\bin\\codex.exe", "%~dp0 forward mismatch")
+    _ => panic("expected Forward action for %~dp0")
+  }
+
+  // 3. Standard npm cmd-shim.
+  let npm_shim =
+  "@ECHO off\r\n" +
+  "GOTO start\r\n" +
+  ":find_dp0\r\n" +
+  "SET dp0=%~dp0\r\n" +
+  "EXIT /b\r\n" +
+  ":start\r\n" +
+  "SETLOCAL\r\n" +
+  "CALL :find_dp0\r\n" +
+  "IF EXIST \"%dp0%\\node.exe\" (\r\n" +
+  "  SET \"_prog=%dp0%\\node.exe\"\r\n" +
+  ") ELSE (\r\n" +
+  "  SET \"_prog=node\"\r\n" +
+  "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n" +
+  ")\r\n" +
+  "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n"
+  match parse_win_cmd_shim_text(npm_shim) {
+    Some(WinCmdShimAction::NpmScript(rel)) => {
+      assert(rel == "node_modules\\@openai\\codex\\bin\\codex.js", "npm rel mismatch: " + rel)
+    }
+    _ => panic("expected NpmScript action")
+  }
+
+  // 4. Reject oversized (> 16 KiB) text.
+  let sb = StringBuilder::new()
+  for _ in 0..<(WIN_UNSHIM_MAX_BYTES + 1) {
+    sb.write_byte(97 as Byte)
+  }
+  assert(parse_win_cmd_shim_text(sb.to_string()) is None, ">16 KiB shim must be rejected")
+
+  // 5. Reject extra commands before/after or chained on the same line (both forward & npm shims).
+  assert(
+    parse_win_cmd_shim_text("@echo off\r\nset FOO=1\r\n\"C:\\Tools\\codex.exe\" %*\r\n") is None,
+    "extra set command rejected",
+  )
+  assert(parse_win_cmd_shim_text("\"C:\\Tools\\codex.exe\" %* & echo pwn\r\n") is None, "trailing command rejected")
+  assert(parse_win_cmd_shim_text("\"C:\\Tools\\codex.exe\" --extra %*\r\n") is None, "extra arg rejected")
+  assert(parse_win_cmd_shim_text(npm_shim + "echo extra\r\n") is None, "extra line after npm shim rejected")
+  assert(
+    parse_win_cmd_shim_text("@ECHO off\r\nSET CUSTOM_INIT=1\r\n" + npm_shim) is None,
+    "npm shim with extra SET CUSTOM_INIT=1 before invocation must be rejected",
+  )
+  assert(
+    parse_win_cmd_shim_text("@ECHO off\r\necho init\r\n\"%_prog%\" \"%dp0%\\cli.js\" %*\r\n") is None,
+    "npm shim with extra echo init before invocation must be rejected",
+  )
+  assert(
+    parse_win_cmd_shim_text("echo init & \"%_prog%\" \"%dp0%\\cli.js\" %*\r\n") is None,
+    "npm shim with custom command prefix on invocation line must be rejected",
+  )
+  assert(
+    parse_win_cmd_shim_text("\"%_prog%\" \"%dp0%\\cli.js\" %* & calc.exe") is None,
+    "trailing command on npm shim rejected",
+  )
+
+  // 6. Reject path traversal (越界) and arbitrary %VAR% expansion.
+  assert(parse_win_cmd_shim_text("\"%_prog%\" \"%dp0%\\..\\escape\\cli.js\" %*") is None, "npm .. traversal rejected")
+  assert(parse_win_cmd_shim_text("\"%~dp0\\..\\escape.exe\" %*") is None, "forward %~dp0 .. traversal rejected")
+  assert(parse_win_cmd_shim_text("\"C:\\Tools\\..\\escape.exe\" %*") is None, "absolute .. traversal rejected")
+  assert(parse_win_cmd_shim_text("\"%COMSPEC%\" %*") is None, "%VAR% target rejected")
+  assert(parse_win_cmd_shim_text("\"C:\\Tools\\codex.exe\" %*\x00") is None, "NUL byte rejected")
+}
+
+test "unshim_win_cmd_path: chained hops <=4 succeed, >4 hops/cycles/>16 KiB/traversal/extra-init/symlinks rejected" (w : World) {
+  station_sys::set_world(w)
+  let dir = make_test_dir(w, "win-unshim-hops")
+  let is_win = fs::is_windows()
+
+  let real_exe = fs::join(dir, "codex-real.exe")
+  unshim_write_file(w, real_exe, "native-exe-stub")
+
+  // 4-hop chain: h1.cmd -> h2.cmd -> h3.cmd -> h4.cmd -> codex-real.exe (succeeds)
+  let h4 = fs::join(dir, "h4.cmd")
+  let h3 = fs::join(dir, "h3.cmd")
+  let h2 = fs::join(dir, "h2.cmd")
+  let h1 = fs::join(dir, "h1.cmd")
+  unshim_write_file(w, h4, "@echo off\r\n\"" + real_exe + "\" %*\r\n")
+  unshim_write_file(w, h3, "@echo off\r\n\"" + h4 + "\" %*\r\n")
+  unshim_write_file(w, h2, "@echo off\r\n\"" + h3 + "\" %*\r\n")
+  unshim_write_file(w, h1, "@echo off\r\n\"" + h2 + "\" %*\r\n")
+
+  match unshim_win_cmd_path(w, is_win, h1, []) {
+    Some((prog, prefix)) => {
+      assert(prog == real_exe, "4-hop chain must resolve to codex-real.exe, got: " + prog)
+      assert(prefix.length() == 0, "direct forward has no prefix args")
+    }
+    None => panic("expected 4-hop chain to succeed")
+  }
+
+  // 5-hop chain: h0.cmd -> h1.cmd -> ... -> codex-real.exe (>4 hops -> None)
+  let h0 = fs::join(dir, "h0.cmd")
+  unshim_write_file(w, h0, "@echo off\r\n\"" + h1 + "\" %*\r\n")
+  assert(unshim_win_cmd_path(w, is_win, h0, []) is None, "5-hop chain (>4) must return None")
+
+  // Cycle: cyc_a.cmd -> cyc_b.cmd -> cyc_a.cmd -> None
+  let cyc_a = fs::join(dir, "cyc_a.cmd")
+  let cyc_b = fs::join(dir, "cyc_b.cmd")
+  unshim_write_file(w, cyc_a, "\"" + cyc_b + "\" %*\r\n")
+  unshim_write_file(w, cyc_b, "\"" + cyc_a + "\" %*\r\n")
+  assert(unshim_win_cmd_path(w, is_win, cyc_a, []) is None, "cycle must return None")
+
+  // >16 KiB .cmd file on disk -> None
+  let big_cmd = fs::join(dir, "big.cmd")
+  let sb = StringBuilder::new()
+  sb.write_string("@echo off\r\n")
+  for _ in 0..<(WIN_UNSHIM_MAX_BYTES + 32) {
+    sb.write_byte(32 as Byte)
+  }
+  sb.write_string("\r\n\"" + real_exe + "\" %*\r\n")
+  unshim_write_file(w, big_cmd, sb.to_string())
+  assert(unshim_win_cmd_path(w, is_win, big_cmd, []) is None, ">16 KiB file on disk must return None")
+
+  // Extra command .cmd on disk -> None
+  let extra_cmd = fs::join(dir, "extra.cmd")
+  unshim_write_file(w, extra_cmd, "@echo off\r\nset DEBUG=1\r\n\"" + real_exe + "\" %*\r\n")
+  assert(unshim_win_cmd_path(w, is_win, extra_cmd, []) is None, "extra command .cmd must return None")
+
+  // Path traversal .cmd on disk -> None
+  let sub = fs::join(dir, "sub")
+  let _ = fs::create_dir_all(w, sub)
+  let trav_cmd = fs::join(sub, "trav.cmd")
+  unshim_write_file(w, trav_cmd, "\"%~dp0\\..\\codex-real.exe\" %*\r\n")
+  assert(unshim_win_cmd_path(w, is_win, trav_cmd, []) is None, "traversal .cmd must return None")
+
+  // Missing target .exe -> None
+  let missing_cmd = fs::join(dir, "missing.cmd")
+  unshim_write_file(w, missing_cmd, "\"" + fs::join(dir, "does-not-exist.exe") + "\" %*\r\n")
+  assert(unshim_win_cmd_path(w, is_win, missing_cmd, []) is None, "missing target .exe must return None")
+
+  // npm .cmd shim pointing to existing script + native node.exe on PATH -> (node.exe, [script])
+  let npm_dir = fs::join(dir, "npm")
+  let mod_bin = fs::join(fs::join(fs::join(npm_dir, "node_modules"), "codex"), "bin")
+  let node_bin_dir = fs::join(dir, "nodebin")
+  let _ = fs::create_dir_all(w, mod_bin)
+  let _ = fs::create_dir_all(w, node_bin_dir)
+  let cli_js = fs::join(mod_bin, "codex.js")
+  unshim_write_file(w, cli_js, "console.log('ok')\n")
+  let fake_node = fs::join(node_bin_dir, "node.exe")
+  unshim_write_file(w, fake_node, "node-exe-stub")
+  let npm_cmd = fs::join(npm_dir, "codex.cmd")
+  unshim_write_file(
+    w,
+    npm_cmd,
+    "@ECHO off\r\n" +
+    "GOTO start\r\n" +
+    ":find_dp0\r\n" +
+    "SET dp0=%~dp0\r\n" +
+    "EXIT /b\r\n" +
+    ":start\r\n" +
+    "SETLOCAL\r\n" +
+    "CALL :find_dp0\r\n" +
+    "IF EXIST \"%dp0%\\node.exe\" (\r\n" +
+    "  SET \"_prog=%dp0%\\node.exe\"\r\n" +
+    ") ELSE (\r\n" +
+    "  SET \"_prog=node\"\r\n" +
+    "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n" +
+    ")\r\n" +
+    "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\codex\\bin\\codex.js\" %*\r\n",
+  )
+  match unshim_win_cmd_path(w, is_win, npm_cmd, [("Path", node_bin_dir)]) {
+    Some((prog, prefix)) => {
+      assert(prog == fake_node, "npm shim must resolve node.exe from PATH, got: " + prog)
+      assert(prefix.length() == 1 && prefix[0] == cli_js, "npm shim must prepend cli.js path")
+    }
+    None => panic("expected npm .cmd shim to unwrap when node.exe and script exist")
+  }
+
+  // P1-2 regression 1: npm-style .cmd with extra custom command (SET CUSTOM_INIT=1 / echo init) is rejected and falls back.
+  let npm_custom_cmd = fs::join(npm_dir, "codex_custom.cmd")
+  unshim_write_file(
+    w,
+    npm_custom_cmd,
+    "@ECHO off\r\n" +
+    "SET CUSTOM_INIT=1\r\n" +
+    "echo init\r\n" +
+    "\"%_prog%\"  \"%dp0%\\node_modules\\codex\\bin\\codex.js\" %*\r\n",
+  )
+  assert(
+    unshim_win_cmd_path(w, is_win, npm_custom_cmd, [("Path", node_bin_dir)]) is None,
+    "npm-style .cmd with SET CUSTOM_INIT=1 / echo init must be rejected",
+  )
+  let (fb_prog, _) = resolve_win_cmd_launch_for_windows(
+    w,
+    npm_custom_cmd,
+    ["app-server", "-c", "model=\"org/model'v1%beta\""],
+    [("Path", node_bin_dir)],
+  )
+  assert(fb_prog == npm_custom_cmd, "rejected npm-style .cmd must fall back unchanged")
+
+  // P1-2 regression 2: symlink .cmd or .cmd pointing to a symlink target is rejected and falls back.
+  let link_cmd = fs::join(dir, "symlink_shim.cmd")
+  let link_exe = fs::join(dir, "symlink_target.exe")
+  let fwd_to_link_cmd = fs::join(dir, "fwd_to_symlink.cmd")
+  let cmd_sym_ok = fs::symlink_file(w, h4, link_cmd).is_ok()
+  let exe_sym_ok = fs::symlink_file(w, real_exe, link_exe).is_ok()
+  if cmd_sym_ok {
+    assert(unshim_win_cmd_path(w, is_win, link_cmd, []) is None, "symlink .cmd must be rejected")
+    let (sp, _) = resolve_win_cmd_launch_for_windows(w, link_cmd, ["app-server"], [])
+    assert(sp == link_cmd, "symlink .cmd must fall back unchanged")
+  }
+  if exe_sym_ok {
+    unshim_write_file(w, fwd_to_link_cmd, "@echo off\r\n\"" + link_exe + "\" %*\r\n")
+    assert(
+      unshim_win_cmd_path(w, is_win, fwd_to_link_cmd, []) is None,
+      ".cmd forwarding to symlink target .exe must be rejected",
+    )
+    let (sp2, _) = resolve_win_cmd_launch_for_windows(w, fwd_to_link_cmd, ["app-server"], [])
+    assert(sp2 == fwd_to_link_cmd, ".cmd forwarding to symlink target must fall back unchanged")
+  }
+  // On POSIX, symlink creation always succeeds; assert we actually exercised both symlink checks.
+  if !is_win {
+    assert(cmd_sym_ok && exe_sym_ok, "expected symlink creation to succeed on POSIX")
+  }
+
+  // Bare "codex" resolved via Windows PATHEXT -> codex.cmd -> codex-real.exe
+  let win_bin = fs::join(dir, "winbin")
+  let _ = fs::create_dir_all(w, win_bin)
+  let win_codex_cmd = fs::join(win_bin, "codex.cmd")
+  unshim_write_file(w, win_codex_cmd, "@echo off\r\n\"" + real_exe + "\" %*\r\n")
+  let (resolved_prog, resolved_args) = resolve_win_cmd_launch_for_windows(
+    w,
+    "codex",
+    ["app-server", "-c", "model=\"org/model'v1%beta\""],
+    [("PATH", win_bin), ("PATHEXT", ".COM;.EXE;.BAT;.CMD")],
+  )
+  assert(resolved_prog == real_exe, "bare codex on win32 must unwrap via PATHEXT to real_exe, got: " + resolved_prog)
+  assert(unshim_has_arg(resolved_args, "model=\"org/model'v1%beta\""), "special chars preserved after PATHEXT unshim")
+
+  cleanup_test_dir(w, dir)
+}
+
+test "resolve_win_cmd_launch: non-Windows production entrypoint never rewrites explicit .cmd; Windows helper preserves quote/percent URL & model argv while non-unshimmable .cmd stays rejected" (w : World) {
+  station_sys::set_world(w)
+  let dir = make_test_dir(w, "codex-unshim-roundtrip")
+  let home = fs::join(dir, "codex-home")
+  let _ = fs::create_dir_all(w, home)
+
+  let url_arg = "model_providers.api.base_url=\"https://proxy.example.com/v1/a'b%20c\""
+  let model_arg = "model=\"org/model'v1%beta\""
+  let special_extra = ["-c", url_arg, "-c", model_arg]
+
+  // 1. Transparent forwarding .cmd -> native .exe
+  let native_exe = fs::join(dir, "fake_codex.exe")
+  if fs::is_windows() {
+    unshim_write_file(w, native_exe, "native-exe-stub")
+  } else {
+    let py = "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]), flush=True)\n"
+    assert(station_sys::write_file_mode(native_exe, py.to_bytes(), mode = 493), "write executable fake_codex.exe")
+  }
+  let shim_cmd = fs::join(dir, "codex.cmd")
+  unshim_write_file(w, shim_cmd, "@echo off\r\n\"" + native_exe + "\" %*\r\n")
+
+  // P1-1 regression: on non-Windows hosts, production resolve_win_cmd_launch and build_codex_launch
+  // MUST leave an explicit .cmd program path completely untouched.
+  if !fs::is_windows() {
+    let (prod_prog, prod_args) = resolve_win_cmd_launch(shim_cmd, special_extra, [])
+    assert(prod_prog == shim_cmd, "non-Windows production resolve_win_cmd_launch must not rewrite explicit .cmd")
+    assert(prod_args.length() == special_extra.length(), "non-Windows production args must remain unchanged")
+    let opts_posix = OpenOptions::{
+      ..default_open_options("codex-posix-noop", RuntimeKind::Codex, dir, home, "http://127.0.0.1:6100/mcp", "tok"),
+      program: shim_cmd,
+      extra_args: special_extra,
+    }
+    let spec_posix = match build_codex_launch(opts_posix, test_inherited_env([])) {
+      Ok(s) => s
+      Err(e) => panic("build_codex_launch failed: " + e)
+    }
+    assert(
+      spec_posix.program == shim_cmd,
+      "non-Windows build_codex_launch must keep explicit .cmd untouched, got: " + spec_posix.program,
+    )
+  }
+
+  // 2. Windows unwrapping (production build_codex_launch on Windows; explicit Windows helper on POSIX)
+  // unwraps transparent .cmd to native .exe and preserves exact quote/percent URL & model argv.
+  let opts_ok = OpenOptions::{
+    ..default_open_options("codex-unshim-1", RuntimeKind::Codex, dir, home, "http://127.0.0.1:6100/mcp", "tok"),
+    program: shim_cmd,
+    extra_args: special_extra,
+  }
+  let base_spec = match build_codex_launch(opts_ok, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => panic("build_codex_launch failed: " + e)
+  }
+  let (unshimmed_prog, unshimmed_args) = if fs::is_windows() {
+    (base_spec.program, base_spec.args)
+  } else {
+    resolve_win_cmd_launch_for_windows(w, base_spec.program, base_spec.args, [])
+  }
+  assert(unshimmed_prog == native_exe, "Windows unshim must unwrap transparent .cmd to native .exe, got: " + unshimmed_prog)
+  assert(unshim_has_arg(unshimmed_args, url_arg), "custom URL with ' and % preserved verbatim")
+  assert(unshim_has_arg(unshimmed_args, model_arg), "model with ' and % preserved verbatim")
+
+  // On POSIX, also verify live process spawn receives exact argv when launched with the unshimmed spec.
+  if !fs::is_windows() {
+    let sup = Supervisor::new(19300L)
+    let spawn_spec = LaunchSpec::{ ..base_spec, program: unshimmed_prog, args: unshimmed_args }
+    let ev_id = match sup.start_process(spawn_spec) {
+      Ok(id) => id
+      Err(e) => panic("start_process failed: " + supervisor_error_message(e))
+    }
+    let _ = sup.wait_exit(ev_id, 5000L)
+    let items = sup.take_stdout_items(ev_id)
+    assert(items.length() >= 1, "expected argv dump from spawned fake_codex.exe")
+    match items[0] {
+      host_shim::LineItem::Line(line) => {
+        assert(line.contains("https://proxy.example.com/v1/a'b%20c"), "spawned argv missing URL: " + line)
+        assert(line.contains("org/model'v1%beta"), "spawned argv missing model: " + line)
+      }
+      _ => panic("unexpected line item from fake_codex.exe")
+    }
+    sup.close(ev_id)
+  }
+
+  // 3. Non-unshimmable custom .cmd stays .cmd and is STILL rejected by station_sys win_batch_arg_is_unsafe.
+  let custom_cmd = fs::join(dir, "custom_codex.cmd")
+  unshim_write_file(w, custom_cmd, "@echo off\r\nset CUSTOM_WRAPPER=1\r\n\"" + native_exe + "\" %*\r\n")
+  let opts_bad = OpenOptions::{
+    ..default_open_options("codex-unshim-2", RuntimeKind::Codex, dir, home, "http://127.0.0.1:6100/mcp", "tok"),
+    program: custom_cmd,
+    extra_args: special_extra,
+  }
+  let spec_bad = match build_codex_launch(opts_bad, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => panic("build_codex_launch should still build spec for custom .cmd: " + e)
+  }
+  let (bad_prog, bad_args) = resolve_win_cmd_launch_for_windows(w, spec_bad.program, spec_bad.args, [])
+  assert(bad_prog == custom_cmd, "non-unshimmable custom .cmd must stay intact")
+  match station_sys::win_build_batch_cmdline(bad_prog, bad_args) {
+    Ok(cmdline) => {
+      panic("expected win_batch_arg_is_unsafe to reject custom .cmd with quote/percent args, got: " + cmdline)
+    }
+    Err(msg) => assert(msg.contains("unsafe"), "expected unsafe batch argument error, got: " + msg)
+  }
+
+  cleanup_test_dir(w, dir)
+}

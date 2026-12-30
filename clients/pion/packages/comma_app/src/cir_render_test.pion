@@ -1,6 +1,8 @@
 // What a CIR view draws (cir_render.pion): an older card just as it is drawn itself, and what only a CIR view has.
 
 import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
 import "comma_ui"
 import "json"
 import "signals"
@@ -51,7 +53,7 @@ test "CIR view: an older card lowered through v5_to_cir is drawn just as it is i
     t.dispose()
     (words, drawn, then)
   }
-  for place in [(ViewSize::Regular, 154.0, 154.0), (ViewSize::Large, 320.0, 320.0), (ViewSize::Expanded, 440.0, 0.0), (ViewSize::Chat, 440.0, 0.0)] {
+  for place in [(ViewSize::Small, 154.0, 154.0), (ViewSize::Large, 320.0, 320.0), (ViewSize::Expanded, 440.0, 0.0), (ViewSize::Chat, 440.0, 0.0)] {
     let own = drive(cr_older, place)
     let cir = drive(lowered, place)
     debug_assert(cir.0 == own.0, "\{place.0.name()}, its words:\n\{cir.0}\n\{own.0}")
@@ -163,4 +165,873 @@ test "CIR view: eighty rows whose tone follows the state change at once" {
   debug_assert(du_press(t, "Turn"), "a press")
   debug_assert(shows(t, "Mark 0 1") && shows(t, "Mark 79 1") && t.drawn_text() != was, "then")
   t.dispose()
+}
+
+test "CIR view: dynamic Item icon, status, people objects, and 12-row auto-paginator ‹ 1 / 3 ›" {
+  debug_assert(duv_has_mark(Some("git-pr")) && duv_has_mark(Some("git-merge")) && duv_has_mark(Some("git-commit")) && duv_has_mark(Some("git-branch")) && duv_has_mark(Some("circle-dot")) && duv_has_mark(Some("file-text")) && duv_has_mark(Some("users")) && duv_has_mark(Some("message-square")) && duv_has_mark(Some("check-circle")) && duv_has_mark(Some("alert-circle")) && duv_has_mark(Some("jira")), "generic glyphs and jira brand")
+  debug_assert(duv_normalize_tone(Some("positive")) == Some("success") && duv_normalize_tone(Some("danger")) == Some("error") && duv_normalize_tone(Some("accent")) == Some("brand"), "tone aliases")
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"PRs\",\"clock\":\"none\",\"consts\":[],\"data\":{\"prs\":[{\"title\":\"PR 1\",\"icon\":\"git-pr\",\"status\":\"active\",\"people\":[{\"name\":\"Lin\"}]},{\"title\":\"PR 2\",\"icon\":\"git-merge\",\"status\":\"done\",\"people\":[{\"name\":\"Mei\"},{\"name\":\"Alex\"},{\"name\":\"Sam\"},{\"name\":\"Kai\"}]},{\"title\":\"PR 3\",\"icon\":\"git-commit\",\"status\":\"waiting\",\"people\":[\"Sam\"]},{\"title\":\"PR 4\",\"icon\":\"git-branch\",\"status\":\"done\",\"people\":[\"Kai\"]},{\"title\":\"PR 5\",\"icon\":\"git-pr\",\"status\":\"active\",\"people\":[\"Lin\"]},{\"title\":\"PR 6\",\"icon\":\"git-pr\",\"status\":\"done\",\"people\":[\"Mei\"]},{\"title\":\"PR 7\",\"icon\":\"git-pr\",\"status\":\"done\",\"people\":[\"Alex\"]},{\"title\":\"PR 8\",\"icon\":\"git-pr\",\"status\":\"done\",\"people\":[\"Sam\"]},{\"title\":\"PR 9\",\"icon\":\"git-pr\",\"status\":\"done\",\"people\":[\"Kai\"]},{\"title\":\"PR 10\",\"icon\":\"git-pr\",\"status\":\"done\",\"people\":[\"Lin\"]},{\"title\":\"PR 11\",\"icon\":\"git-pr\",\"status\":\"done\",\"people\":[\"Mei\"]},{\"title\":\"PR 12\",\"icon\":\"git-pr\",\"status\":\"done\",\"people\":[\"Alex\"]}]},\"state\":{},\"exprs\":[[\"data\",\"prs\"],[\"get\",[\"item\"],\"title\"],[\"get\",[\"item\"],\"icon\"],[\"get\",[\"item\"],\"status\"],[\"get\",[\"item\"],\"people\"]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"icon\":\"github\",\"title\":\"Open PRs\"},\"children\":[1]},{\"type\":\"List\",\"each\":{\"listExpr\":0,\"templateNode\":2}},{\"type\":\"Item\",\"props\":{\"title\":{\"$expr\":1},\"subtitle\":\"#pr · repo\",\"icon\":{\"$expr\":2},\"status\":{\"$expr\":3},\"people\":{\"$expr\":4}}}],\"root\":0}", ViewSize::Large, 328.0, 328.0)
+  debug_assert(shows(t, "PR 1") && shows(t, "PR 4") && !shows(t, "PR 5"), "page 1 rows: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "1 / 3") && shows(t, "+2"), "paginator and +N badge: \{joined(drawn_words(t))}")
+  debug_assert(du_press(t, "Next page"), "next page press")
+  debug_assert(shows(t, "2 / 3") && shows(t, "PR 5") && !shows(t, "PR 1"), "page 2 rows: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "CIR view: 5 tabs stay on a single non-wrapping row at 328px" {
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Tabs\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"icon\":\"calendar\",\"title\":\"狗花和猫\"},\"children\":[1]},{\"type\":\"Tabs\",\"props\":{\"active\":\"wed\"},\"children\":[2,3,4,5,6]},{\"type\":\"Tab\",\"props\":{\"id\":\"wed\",\"label\":\"周三\"},\"children\":[]},{\"type\":\"Tab\",\"props\":{\"id\":\"thu\",\"label\":\"周四\"},\"children\":[]},{\"type\":\"Tab\",\"props\":{\"id\":\"fri\",\"label\":\"周五\"},\"children\":[]},{\"type\":\"Tab\",\"props\":{\"id\":\"sat\",\"label\":\"周六\"},\"children\":[]},{\"type\":\"Tab\",\"props\":{\"id\":\"sun\",\"label\":\"周日\"},\"children\":[]}],\"root\":0}", ViewSize::Large, 328.0, 328.0)
+  let ys : Array[Double] = []
+  for label in ["周三", "周四", "周五", "周六", "周日"] {
+    for d in t.words() { if d.0 == label { ys.push(d.2); break } }
+  }
+  debug_assert(ys.length() == 5, "all 5 tabs drawn: \{ys.length()}")
+  let mut spread = 0.0
+  for y in ys {
+    let diff = if y > ys[0] { y - ys[0] } else { ys[0] - y }
+    if diff > spread { spread = diff }
+  }
+  debug_assert(spread < 4.0, "tabs must stay on one line, spread=\{spread}")
+  t.dispose()
+}
+
+test "CIR view R2: numbered list continues across pages, filter shrinks without sticking, row press stays on page 2" {
+  // 1. Numbered list page 2 starts at 6
+  let t1 = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1]},{\"type\":\"List\",\"props\":{\"marker\":\"number\"},\"children\":[2,3,4,5,6,7,8,9,10,11,12,13]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R9\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R11\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R12\"}}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(du_press(t1, "Next page"), "next page")
+  debug_assert(shows(t1, "R6") && shows(t1, "6") && !shows(t1, "R1"), "numbered page 2 continues at 6: \{joined(drawn_words(t1))}")
+  t1.dispose()
+
+  // 2. Filtering shrinks list from 20 -> 6 rows; Previous page reaches page 1 cleanly
+  let t2 = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{\"k\":{\"type\":\"number\",\"init\":0,\"persist\":true}},\"exprs\":[[\"eq\",[\"state\",\"k\"],0],[\"const\",0]],\"handlers\":[[[\"set\",\"k\",1]]],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2]},{\"type\":\"Button\",\"props\":{\"label\":\"Filter\"},\"onPress\":0},{\"type\":\"List\",\"children\":[3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R7\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R8\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R9\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R10\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R11\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R12\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R13\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R14\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R15\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R16\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R17\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R18\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R19\"},\"when\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R20\"},\"when\":0}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  for _i in 0..<3 { let _ = du_press(t2, "Next page") }
+  debug_assert(du_press(t2, "Filter"), "filter")
+  debug_assert(du_press(t2, "Previous page"), "prev after shrink")
+  debug_assert(shows(t2, "R1") && shows(t2, "1 / 2"), "reached page 1 after filter shrink: \{joined(drawn_words(t2))}")
+  t2.dispose()
+
+  // 3. Pressing a row on page 2 that updates state stays on page 2 (persisted in cx.kept)
+  let t3 = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{\"k\":{\"type\":\"number\",\"init\":0,\"persist\":true}},\"exprs\":[[\"if\",[\"eq\",[\"state\",\"k\"],0],\"todo\",\"done\"],[\"const\",0]],\"handlers\":[[[\"set\",\"k\",1]]],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1]},{\"type\":\"List\",\"children\":[2,3,4,5,6,7,8,9,10,11,12,13]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R2\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R3\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R4\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R5\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R6\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R7\",\"status\":{\"$expr\":0}},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R8\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R9\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R10\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R11\",\"status\":\"todo\"},\"onPress\":0},{\"type\":\"Item\",\"props\":{\"title\":\"R12\",\"status\":\"todo\"},\"onPress\":0}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(du_press(t3, "Next page"), "go to page 2")
+  debug_assert(du_press(t3, "R7"), "press row on page 2")
+  debug_assert(shows(t3, "R7") && !shows(t3, "R1"), "stay on page 2 after state mutation: \{joined(drawn_words(t3))}")
+  t3.dispose()
+}
+
+test "CIR view R2: uneven mixed-height lists, large table under metrics, regular table & expanded list" {
+  // Uneven mixed-height rows (first 4 plain, next 8 with subtitles) under 0, 1, and 2 metrics: paginator stays <= 320px
+  let payloads = [
+    "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1]},{\"type\":\"List\",\"children\":[2,3,4,5,6,7,8,9,10,11,12,13]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R5\",\"subtitle\":\"sub5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R6\",\"subtitle\":\"sub6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R7\",\"subtitle\":\"sub7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R8\",\"subtitle\":\"sub8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R9\",\"subtitle\":\"sub9\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R10\",\"subtitle\":\"sub10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R11\",\"subtitle\":\"sub11\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R12\",\"subtitle\":\"sub12\"}}],\"root\":0}",
+    "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2]},{\"type\":\"Metric\",\"props\":{\"label\":\"M0\",\"value\":0,\"caption\":\"c\"}},{\"type\":\"List\",\"children\":[3,4,5,6,7,8,9,10,11,12,13,14]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R5\",\"subtitle\":\"sub5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R6\",\"subtitle\":\"sub6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R7\",\"subtitle\":\"sub7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R8\",\"subtitle\":\"sub8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R9\",\"subtitle\":\"sub9\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R10\",\"subtitle\":\"sub10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R11\",\"subtitle\":\"sub11\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R12\",\"subtitle\":\"sub12\"}}],\"root\":0}",
+    "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"M0\",\"value\":0,\"caption\":\"c\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"M1\",\"value\":1,\"caption\":\"c\"}},{\"type\":\"List\",\"children\":[4,5,6,7,8,9,10,11,12,13,14,15]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R5\",\"subtitle\":\"sub5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R6\",\"subtitle\":\"sub6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R7\",\"subtitle\":\"sub7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R8\",\"subtitle\":\"sub8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R9\",\"subtitle\":\"sub9\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R10\",\"subtitle\":\"sub10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R11\",\"subtitle\":\"sub11\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R12\",\"subtitle\":\"sub12\"}}],\"root\":0}",
+  ]
+  for idx, p in payloads {
+    let t = cr_open(cr_model(), p, ViewSize::Large, 320.0, 320.0)
+    debug_assert(du_press(t, "Next page"), "uneven[\{idx}] next")
+    let low = match t.query(view::Role::Button, label="Previous page") { Some(b) => b.rect.1 + b.rect.3; None => 999.0 }
+    debug_assert(low <= 320.5, "uneven[\{idx}] pager inside 320px tile: \{low}")
+    debug_assert(du_press(t, "Previous page") && shows(t, "R1"), "uneven[\{idx}] back to p1")
+    t.dispose()
+  }
+
+  // Large table under 2 metrics: paginator stays inside 320px tile
+  let tt = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"M\",\"value\":1,\"caption\":\"c\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"N\",\"value\":1,\"caption\":\"c\"}},{\"type\":\"Table\",\"props\":{\"columns\":[\"A\",\"B\"],\"rows\":[[\"a0\",0],[\"a1\",1],[\"a2\",2],[\"a3\",3],[\"a4\",4],[\"a5\",5],[\"a6\",6],[\"a7\",7],[\"a8\",8]]}}],\"root\":0}", ViewSize::Large, 320.0, 320.0)
+  let tlow = match tt.query(view::Role::Button, label="Next page") { Some(b) => b.rect.1 + b.rect.3; None => 0.0 }
+  debug_assert(tlow > 0.0 && tlow <= 320.5, "large table pager inside 320px tile: \{tlow}")
+  tt.dispose()
+
+  // Regular 154x154 table does not paginate
+  let tr = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1]},{\"type\":\"Table\",\"props\":{\"columns\":[\"A\",\"B\"],\"rows\":[[\"a0\",0],[\"a1\",1],[\"a2\",2],[\"a3\",3],[\"a4\",4]]}}],\"root\":0}", ViewSize::Small, 154.0, 154.0)
+  debug_assert(!shows(tr, "1 / 2"), "regular table must not show paginator")
+  tr.dispose()
+
+  // Expanded 13-row list does not paginate
+  let te = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1]},{\"type\":\"List\",\"children\":[2,3,4,5,6,7,8,9,10,11,12,13,14]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R9\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R11\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R12\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R13\"}}],\"root\":0}", ViewSize::Expanded, 440.0, 0.0)
+  debug_assert(shows(te, "R13") && !shows(te, "1 / 2"), "expanded list must not paginate")
+  te.dispose()
+}
+
+test "CIR view R2: people anti-injection, signed CAS media loading, casing & Jira brand logo" {
+  // 1. Signed CAS media URL validation parity
+  let cas_path = "/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc-123"
+  debug_assert(cir_is_safe_media_src(cas_path), "signed CAS UI path allowed")
+  debug_assert(!cir_is_safe_media_src("/v1/comma/cas/ui/v1.abc.png?sig=1"), "query rejected")
+  debug_assert(!cir_is_safe_media_src("cas:abc:def"), "second colon rejected")
+  debug_assert(duv_media_key(cas_path) == Some("ui-cas:" + cas_path), "CAS path routes via ui-cas: key")
+  debug_assert(duv_media_key("https://example.com/a.png") == Some(web_picture_key("https://example.com/a.png")), "https routes via web_picture_key")
+  debug_assert(duv_brand(Some(" Jira ")) == Some("JiraProviderLogo"), "Jira uses brand logo with trim+lower")
+  debug_assert(duv_normalize_tone(Some(" Success ")) == Some("success"), "tone trim+lower")
+  debug_assert(duv_status_tone(Some(" Done ")) == Some("success"), "status trim+lower")
+  debug_assert(duv_icon(Some(" git-pr ")) is Some(_), "icon trim+lower")
+
+  // 2. Anti-template-injection: `{secret}` in people name and src MUST stay literal and never interpolate state
+  let m = cr_model()
+  let fx = effects_of(m)
+  let t = cr_open(m, "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{\"secret\":{\"type\":\"string\",\"init\":\"LEAKED_TOKEN\",\"persist\":true}},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2]},{\"type\":\"List\",\"children\":[3]},{\"type\":\"Media\",\"props\":{\"src\":\"/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc-123\",\"alt\":\"Chart\",\"width\":320,\"height\":160}},{\"type\":\"Item\",\"props\":{\"title\":\"R\",\"people\":[\"{secret}\",{\"name\":\"{secret}\",\"src\":\"https://example.com/{secret}.png\"}]}}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  let mut img_labels = ""
+  for i in t.all(view::Role::Image) { img_labels = img_labels + i.label + "|" }
+  debug_assert(img_labels.contains("{secret}") && !img_labels.contains("LEAKED_TOKEN"), "people name stays literal: \{img_labels}")
+  // Verify Media requested ui-cas: key and avatar did NOT request interpolated secret URL
+  let cas_key = "ui-cas:" + cas_path
+  let leaked_key = web_picture_key("https://example.com/LEAKED_TOKEN.png")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(cas_key))), "Media must request signed CAS path via ui-cas: key")
+  debug_assert(!fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(leaked_key))), "people[].src must never interpolate state into network request")
+  t.dispose()
+}
+
+test "CIR view R3: strict semantic-pair badge dedup, UTF-16 safety, single-line long-title table, and multi-list pagination keys" {
+  // 1. Strict semantic-pair badge dedup: keep non-status icons & mismatched pairs, suppress exact status duplicates
+  debug_assert(!duv_redundant_status_badge("Failed", Some("github"), None), "github + Failed kept")
+  debug_assert(!duv_redundant_status_badge("Draft", Some("git-pull-request"), None), "git-pull-request + Draft kept")
+  debug_assert(!duv_redundant_status_badge("Error", Some("file-text"), Some("active")), "file-text + active + Error kept")
+  debug_assert(!duv_redundant_status_badge("Done", Some("unknown-icon-xyz"), None), "unrendered icon must not hide badge")
+  debug_assert(!duv_redundant_status_badge("已合并 ✅", Some("git-merge"), None), "UTF-16 non-ASCII badge safe & kept")
+  debug_assert(duv_redundant_status_badge("Merged", Some("git-merge"), None), "git-merge + Merged suppressed")
+  debug_assert(duv_redundant_status_badge("Ready", Some("check-circle"), None), "check-circle + Ready suppressed")
+  debug_assert(duv_redundant_status_badge("Blocked", Some("alert-circle"), None), "alert-circle + Blocked suppressed")
+  debug_assert(duv_redundant_status_badge("Completed", None, Some("done")), "status=done + Completed suppressed")
+  debug_assert(duv_redundant_status_mark(Some(" Git-Merge "), Some(" DONE ")), "trimmed/cased icon+status mark dedup")
+
+  // 2. 8-row long-title <Table> in 320x320 Large tile: single-line cells, paginator <= 320px, zero dropped rows
+  let long_table = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1]},{\"type\":\"Table\",\"props\":{\"columns\":[\"Very Long Task Name Column\",\"Status\"],\"rows\":[[\"r0 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"],[\"r1 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"],[\"r2 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"],[\"r3 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"],[\"r4 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"],[\"r5 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"],[\"r6 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"],[\"r7 — Extremely long title that would otherwise wrap across three lines inside a 320px tile\",\"Active\"]]}}],\"root\":0}"
+  let tt = cr_open(cr_model(), long_table, ViewSize::Large, 320.0, 320.0)
+  let seen : Array[Bool] = [false, false, false, false, false, false, false, false]
+  let mut steps = 0
+  while steps < 10 {
+    let words = joined(drawn_words(tt))
+    for i in 0..<8 {
+      if words.contains("r\{i} —") { seen[i] = true }
+    }
+    let next_btn = tt.query(view::Role::Button, label="Next page")
+    match next_btn {
+      Some(b) => {
+        debug_assert(b.rect.1 + b.rect.3 <= 320.5, "long-title table pager inside 320px: \{b.rect.1 + b.rect.3}")
+        if !du_press(tt, "Next page") { break }
+      }
+      None => break
+    }
+    steps += 1
+  }
+  for i in 0..<8 {
+    debug_assert(seen[i], "long-title table row r\{i} must not be dropped across pages")
+  }
+  tt.dispose()
+
+  // 3. Regular 154x154 table renders no paginator and keeps all drawn text inside 154px height
+  let reg_table = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1]},{\"type\":\"Table\",\"props\":{\"columns\":[\"Task\",\"S\"],\"rows\":[[\"a0 long title\",\"ok\"],[\"a1 long title\",\"ok\"],[\"a2 long title\",\"ok\"],[\"a3 long title\",\"ok\"],[\"a4 long title\",\"ok\"]]}}],\"root\":0}"
+  let tr = cr_open(cr_model(), reg_table, ViewSize::Small, 154.0, 154.0)
+  debug_assert(tr.query(view::Role::Button, label="Next page") is None, "regular table has no paginator")
+  tr.dispose()
+
+  // 4. Two static lists in one card keep independent pagination keys
+  let two_lists = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2]},{\"type\":\"List\",\"children\":[3,4,5,6,7,8,9,10]},{\"type\":\"List\",\"children\":[11,12,13,14,15,16,17,18]},{\"type\":\"Item\",\"props\":{\"title\":\"A1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"A2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"A3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"A4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"A5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"A6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"A7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"A8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B8\"}}],\"root\":0}"
+  let t2l = cr_open(cr_model(), two_lists, ViewSize::Chat, 440.0, 0.0)
+  debug_assert(shows(t2l, "A1") && shows(t2l, "B1"), "both lists start on page 1")
+  let nexts = t2l.all(view::Role::Button, label="Next page")
+  debug_assert(nexts.length() == 2, "two independent paginators: \{nexts.length()}")
+  debug_assert(du_press(t2l, "Next page"), "press first list next page")
+  debug_assert(shows(t2l, "A7") && !shows(t2l, "A1"), "first list advanced to page 2")
+  debug_assert(shows(t2l, "B1") && !shows(t2l, "B7"), "second list stayed on page 1")
+  t2l.dispose()
+}
+
+test "CIR view R4: Tabs nested 12-row CIR list pagination, 262px boundary list, Regular table fit=0, and waiting badge dedup" {
+  // 1. status=waiting keeps Blocked and Review badges
+  debug_assert(!duv_redundant_status_badge("Blocked", None, Some("waiting")), "waiting + Blocked kept")
+  debug_assert(!duv_redundant_status_badge("Review", None, Some("waiting")), "waiting + Review kept")
+  debug_assert(duv_redundant_status_badge("Pending", None, Some("waiting")), "waiting + Pending suppressed")
+
+  // 2. 320x320 CIR <Tabs> containing a 12-row CIR <List>: paginator stays inside 320px and paginates all 12 rows
+  let tabs_list = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Tabs\"},\"children\":[1]},{\"type\":\"Tabs\",\"props\":{\"active\":\"a\"},\"children\":[2,3]},{\"type\":\"Tab\",\"props\":{\"id\":\"a\",\"label\":\"All\"},\"children\":[4]},{\"type\":\"Tab\",\"props\":{\"id\":\"b\",\"label\":\"Other\"},\"children\":[]},{\"type\":\"List\",\"children\":[5,6,7,8,9,10,11,12,13,14,15,16]},{\"type\":\"Item\",\"props\":{\"title\":\"T0\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T9\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"T11\"}}],\"root\":0}"
+  let ttabs = cr_open(cr_model(), tabs_list, ViewSize::Large, 320.0, 320.0)
+  debug_assert(ttabs.query(view::Role::RadioGroup, label="Tabs") is Some(_), "English default tabs name")
+  set_locale(comma_i18n::Locale::ZhCn)
+  ttabs.run_for(300.0)
+  debug_assert(ttabs.query(view::Role::RadioGroup, label="选项卡") is Some(_), "Chinese default tabs name")
+  debug_assert(du_press(ttabs, "下一页") && du_press(ttabs, "上一页"), "Chinese page controls")
+  set_locale(comma_i18n::Locale::En)
+  ttabs.run_for(300.0)
+  debug_assert(du_press(ttabs, "Next page") && du_press(ttabs, "Previous page"), "English page controls")
+  let seen_tabs : Array[Bool] = [false, false, false, false, false, false, false, false, false, false, false, false]
+  let mut tab_steps = 0
+  let mut saw_pager = false
+  while tab_steps < 12 {
+    let words = drawn_words(ttabs)
+    for i in 0..<12 {
+      if words.contains("T\{i}") { seen_tabs[i] = true }
+    }
+    match ttabs.query(view::Role::Button, label="Next page") {
+      Some(b) => {
+        saw_pager = true
+        debug_assert(b.rect.1 + b.rect.3 <= 320.5, "CIR Tabs list pager inside 320px: \{b.rect.1 + b.rect.3}")
+        if !du_press(ttabs, "Next page") { break }
+      }
+      None => break
+    }
+    tab_steps += 1
+  }
+  debug_assert(saw_pager, "CIR Tabs 12-row list must show paginator")
+  for i in 0..<12 {
+    debug_assert(seen_tabs[i], "CIR Tabs list row T\{i} reachable across pages")
+  }
+  ttabs.dispose()
+
+  // 3. 262px boundary height 12-row CIR <List>: paginates cleanly without dumping all 12 rows
+  let list12 = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Boundary\"},\"children\":[1]},{\"type\":\"List\",\"children\":[2,3,4,5,6,7,8,9,10,11,12,13]},{\"type\":\"Item\",\"props\":{\"title\":\"B0\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B3\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B6\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B9\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B11\"}}],\"root\":0}"
+  let tb = cr_open(cr_model(), list12, ViewSize::Large, 320.0, 262.0)
+  match tb.query(view::Role::Button, label="Next page") {
+    Some(b) => debug_assert(b.rect.1 + b.rect.3 <= 262.5, "262px boundary pager inside tile: \{b.rect.1 + b.rect.3}")
+    None => debug_assert(false, "262px boundary 12-row list must paginate")
+  }
+  debug_assert(!shows(tb, "B11"), "262px boundary must not dump all 12 rows on page 1")
+  tb.dispose()
+
+  // 4. Regular 1x1 table with insufficient room for 1 body row renders 0 body rows (fit=0)
+  let tight_reg = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Tight\"},\"children\":[1,2]},{\"type\":\"Metric\",\"props\":{\"label\":\"Count\",\"value\":42}},{\"type\":\"Table\",\"props\":{\"columns\":[\"K\",\"V\"],\"rows\":[[\"RowZero\",\"1\"],[\"RowOne\",\"2\"]]}}],\"root\":0}"
+  let treg = cr_open(cr_model(), tight_reg, ViewSize::Small, 154.0, 154.0)
+  debug_assert(!shows(treg, "RowZero"), "Regular 1x1 table with < 1 row room must fit 0 rows")
+  treg.dispose()
+}
+
+fn r5_table_node_json(prefix : String, rows : Int) -> String {
+  let mut rs = "["
+  for i in 0..<rows {
+    if i > 0 { rs = rs + "," }
+    rs = rs + "[\"" + prefix + i.to_string() + "\",\"" + i.to_string() + "\"]"
+  }
+  rs = rs + "]"
+  "{\"type\":\"Table\",\"props\":{\"columns\":[\"Name\",\"Val\"],\"rows\":" + rs + "}}"
+}
+
+fn r5_list_nodes_json(prefix : String, count : Int, start_idx : Int) -> String {
+  let mut ch = "["
+  for i in 0..<count {
+    if i > 0 { ch = ch + "," }
+    ch = ch + (start_idx + 1 + i).to_string()
+  }
+  ch = ch + "]"
+  let mut out = "{\"type\":\"List\",\"children\":" + ch + "}"
+  for i in 0..<count {
+    out = out + ",{\"type\":\"Item\",\"props\":{\"title\":\"" + prefix + i.to_string() + "\"}}"
+  }
+  out
+}
+
+fn r5_check_mixed_tile(label : String, payload : String, prefix_a : String, count_a : Int, prefix_b : String, count_b : Int) -> Unit {
+  let t = cr_open(cr_model(), payload, ViewSize::Large, 320.0, 320.0)
+  let seen_a : Array[Bool] = []
+  for _ in 0..<count_a { seen_a.push(false) }
+  let seen_b : Array[Bool] = []
+  for _ in 0..<count_b { seen_b.push(false) }
+
+  let record_and_check = fn() -> Unit {
+    let words = drawn_words(t)
+    let pagers : Array[(Double, Double, Double, Double)] = []
+    for b in t.all(view::Role::Button, label="Next page") { pagers.push(b.rect) }
+    for b in t.all(view::Role::Button, label="Previous page") { pagers.push(b.rect) }
+    for p in pagers {
+      debug_assert(p.1 + p.3 <= 320.5, "\{label}: pager bottom \{p.1 + p.3} > 320.5")
+    }
+    for i in 0..<count_a {
+      let tok = prefix_a + i.to_string()
+      if words.contains(tok) {
+        seen_a[i] = true
+        match ux_word_rect(t, tok) {
+          Some(r) => {
+            for p in pagers {
+              let overlaps_y = r.1 < p.1 + p.3 - 1.0 && r.1 + r.3 > p.1 + 1.0
+              debug_assert(!overlaps_y, "\{label}: row \{tok} overlaps pager vertically")
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    for i in 0..<count_b {
+      let tok = prefix_b + i.to_string()
+      if words.contains(tok) {
+        seen_b[i] = true
+        match ux_word_rect(t, tok) {
+          Some(r) => {
+            for p in pagers {
+              let overlaps_y = r.1 < p.1 + p.3 - 1.0 && r.1 + r.3 > p.1 + 1.0
+              debug_assert(!overlaps_y, "\{label}: row \{tok} overlaps pager vertically")
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+
+  record_and_check()
+  // Walk each paginator independently by clicking its Next page button until all rows are seen or no change
+  let mut pager_idx = 0
+  while pager_idx < 2 {
+    let mut step = 0
+    while step < 25 {
+      let nexts = t.all(view::Role::Button, label="Next page")
+      if pager_idx >= nexts.length() { break }
+      let before = joined(drawn_words(t))
+      let b = nexts[pager_idx]
+      t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
+      t.run_for(120.0)
+      record_and_check()
+      let after = joined(drawn_words(t))
+      if after == before { break }
+      step += 1
+    }
+    pager_idx += 1
+  }
+
+  for i in 0..<count_a {
+    debug_assert(seen_a[i], "\{label}: row \{prefix_a}\{i} must be visible or reachable via pagination")
+  }
+  for i in 0..<count_b {
+    debug_assert(seen_b[i], "\{label}: row \{prefix_b}\{i} must be visible or reachable via pagination")
+  }
+  t.dispose()
+}
+
+test "CIR view R5: mixed-layout pagination regression matrix (Table+List, List+Table, List+List, Metric+mixed)" {
+  // 1. Table(1/2/3) + List(12) and List(12) + Table(1/2/3)
+  for t_rows in [1, 2, 3] {
+    let tl = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"TL\"},\"children\":[1,2]}," + r5_table_node_json("TR", t_rows) + "," + r5_list_nodes_json("LR", 12, 2) + "],\"root\":0}"
+    r5_check_mixed_tile("Table(\{t_rows})+List(12)", tl, "TR", t_rows, "LR", 12)
+
+    let table_idx = 1 + 1 + 12
+    let lt = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"LT\"},\"children\":[1," + table_idx.to_string() + "]}," + r5_list_nodes_json("LR", 12, 1) + "," + r5_table_node_json("TR", t_rows) + "],\"root\":0}"
+    r5_check_mixed_tile("List(12)+Table(\{t_rows})", lt, "LR", 12, "TR", t_rows)
+  }
+
+  // 2. List(2/3) + List(5/8/12/20) in both short+long and long+short orders
+  let pairs = [(2, 5), (2, 8), (2, 12), (3, 20), (12, 2), (20, 3)]
+  for pair in pairs {
+    let a = pair.0
+    let b = pair.1
+    let second_idx = 1 + 1 + a
+    let ll = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"LL\"},\"children\":[1," + second_idx.to_string() + "]}," + r5_list_nodes_json("LA", a, 1) + "," + r5_list_nodes_json("LB", b, second_idx) + "],\"root\":0}"
+    r5_check_mixed_tile("List(\{a})+List(\{b})", ll, "LA", a, "LB", b)
+  }
+
+  // 3. Metric + mixed siblings: Metric + Table(2) + List(12) and Metric + List(2) + List(8)
+  let mtl = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"MTL\"},\"children\":[1,2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"KPI\",\"value\":99}}," + r5_table_node_json("MT", 2) + "," + r5_list_nodes_json("ML", 12, 3) + "],\"root\":0}"
+  r5_check_mixed_tile("Metric+Table(2)+List(12)", mtl, "MT", 2, "ML", 12)
+
+  let mll = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"MLL\"},\"children\":[1,2,5]},{\"type\":\"Metric\",\"props\":{\"label\":\"KPI\",\"value\":99}}," + r5_list_nodes_json("MA", 2, 2) + "," + r5_list_nodes_json("MB", 8, 5) + "],\"root\":0}"
+  r5_check_mixed_tile("Metric+List(2)+List(8)", mll, "MA", 2, "MB", 8)
+}
+
+test "CIR view R6: tight single-table drops header first, preserves paginator and all rows inside 320px, and clears stale focus on fixed-size container" {
+  // 1. 1 Metric (with caption) + 2 Text blocks + 9-row Table
+  let c1 = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2,3,4]},{\"type\":\"Metric\",\"props\":{\"label\":\"M\",\"value\":42,\"caption\":\"cap\"}},{\"type\":\"Text\",\"props\":{\"text\":\"First summary line.\"}},{\"type\":\"Text\",\"props\":{\"text\":\"Second summary line.\"}}," + r5_table_node_json("R1T", 9) + "],\"root\":0}"
+  r5_check_mixed_tile("R6: 1Metric(cap)+2Text+Table(9)", c1, "R1T", 9, "UNUSED", 0)
+
+  // 2. 2 Metrics + 1 Text line + 9-row Table
+  let c2 = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2,3,4]},{\"type\":\"Metric\",\"props\":{\"label\":\"M1\",\"value\":1}},{\"type\":\"Metric\",\"props\":{\"label\":\"M2\",\"value\":2}},{\"type\":\"Text\",\"props\":{\"text\":\"Context line above table.\"}}," + r5_table_node_json("R2T", 9) + "],\"root\":0}"
+  r5_check_mixed_tile("R6: 2Metrics+1Text+Table(9)", c2, "R2T", 9, "UNUSED", 0)
+
+  // 3. 2x2 Metrics (with captions) + 9-row Table
+  let c3 = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,6]},{\"type\":\"Grid\",\"props\":{\"columns\":2},\"children\":[2,3,4,5]},{\"type\":\"Metric\",\"props\":{\"label\":\"A\",\"value\":1,\"caption\":\"c\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"B\",\"value\":2,\"caption\":\"c\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"C\",\"value\":3,\"caption\":\"c\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"D\",\"value\":4,\"caption\":\"c\"}}," + r5_table_node_json("R3T", 9) + "],\"root\":0}"
+  r5_check_mixed_tile("R6: 2x2Metrics(cap)+Table(9)", c3, "R3T", 9, "UNUSED", 0)
+
+  // 4. 2 Metrics (with captions) + 9-row Table
+  let c4 = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"M\",\"value\":1,\"caption\":\"c\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"N\",\"value\":2,\"caption\":\"c\"}}," + r5_table_node_json("R4T", 9) + "],\"root\":0}"
+  r5_check_mixed_tile("R6: 2Metrics(cap)+Table(9)", c4, "R4T", 9, "UNUSED", 0)
+
+  // 5. 2 Metrics (with captions) + 2-row Table
+  let c5 = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"T\"},\"children\":[1,2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"M\",\"value\":1,\"caption\":\"c\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"N\",\"value\":2,\"caption\":\"c\"}}," + r5_table_node_json("R5T", 2) + "],\"root\":0}"
+  r5_check_mixed_tile("R6: 2Metrics(cap)+Table(2)", c5, "R5T", 2, "UNUSED", 0)
+
+  // 6. Fixed-size 300x90 container: removing Original, waiting 1000ms, then mounting Later does not steal focus
+  let phase = signals::signal(0)
+  let host_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      root.box(fn(host : view::View) -> Unit {
+        host_ref.v = Some(host)
+        let _ = host.width(view::Live::Is(Some(300.0))).height(view::Live::Is(Some(90.0)))
+        duv_remade(host, fn() { phase.get() }, fn(slot : view::View, p : Int) -> Unit {
+          if p == 0 {
+            let _ = comma_ui::plain_button_node(slot, fn() { "Original" }, fn() { () }, fn(b : view::View) -> Unit {
+              let _ = words_node(b, fn() { "Original" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+            })
+          } else if p == 2 {
+            let _ = comma_ui::plain_button_node(slot, fn() { "Later" }, fn() { () }, fn(b : view::View) -> Unit {
+              let _ = words_node(b, fn() { "Later" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+            })
+          }
+        })
+      })
+    },
+    w=300.0, h=90.0, theme=comma_ui::ui_theme, platform=0,
+  )
+  t.run_for(100.0)
+  match host_ref.v {
+    Some(h) => {
+      let stops = duv_stops(h, view::Role::Button)
+      debug_assert(stops.length() == 1 && stops[0].1 == "Original", "Original button mounted")
+      let _ = h.tree.focus_to(Some(stops[0].0), visible=true, show_in_sight=false)
+      t.run_for(50.0)
+      debug_assert(match duv_focus_in(h) { Some(f) => f.label == "Original"; None => false }, "Original starts focused")
+    }
+    None => debug_assert(false, "host mounted")
+  }
+  phase.set(1)
+  t.run_for(1000.0)
+  phase.set(2)
+  t.run_for(100.0)
+  match host_ref.v {
+    Some(h) => debug_assert(duv_focus_in(h) is None, "Later must not steal stale pending focus on fixed-size container after 1000ms")
+    None => debug_assert(false, "host mounted")
+  }
+  t.dispose()
+}
+
+test "CIR view R9: rows start on one line whatever leads them, and room goes to a drawing, never between the parts" {
+  // (an icon, a face, a dot and nothing at all lead four rows: their titles share an edge)
+  let t = cr_open(comma_app_state::AppModel::new(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Head\"},\"children\":[1]},{\"type\":\"List\",\"children\":[2,3,4,5]},{\"type\":\"Item\",\"props\":{\"title\":\"One\",\"icon\":\"git-pr\"}},{\"type\":\"Item\",\"props\":{\"title\":\"Two\",\"people\":[\"Mia Chen\"]}},{\"type\":\"Item\",\"props\":{\"title\":\"Three\",\"tone\":\"info\"}},{\"type\":\"Item\",\"props\":{\"title\":\"Four\"}}],\"root\":0}", ViewSize::Large, 320.0, 320.0)
+  let mut edge = -1.0
+  for title in ["One", "Two", "Three", "Four"] {
+    match ux_word_rect(t, title) {
+      Some(r) => {
+        if edge < 0.0 { edge = r.0 }
+        debug_assert((r.0 - edge).abs() <= 0.5, "\{title} starts at \{r.0}, the first at \{edge}")
+      }
+      None => debug_assert(false, "\{title} is drawn")
+    }
+  }
+  t.dispose()
+
+  // (three plain rows stand whole in a tile one cell high)
+  let t = cr_open(comma_app_state::AppModel::new(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Head\"},\"children\":[1]},{\"type\":\"List\",\"children\":[2,3,4]},{\"type\":\"Item\",\"props\":{\"title\":\"One\"}},{\"type\":\"Item\",\"props\":{\"title\":\"Two\"}},{\"type\":\"Item\",\"props\":{\"title\":\"Three\"}}],\"root\":0}", ViewSize::Large, 320.0, 154.0)
+  debug_assert(t.query(view::Role::Button, label="Next page") is None && shows(t, "Three"), "three rows need no pages in one cell")
+  t.dispose()
+
+  // (the plot takes what the figure leaves: its last label stands on the tile's padding)
+  let t = cr_open(comma_app_state::AppModel::new(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Head\"},\"children\":[1,2]},{\"type\":\"Metric\",\"props\":{\"label\":\"Load\",\"value\":7}},{\"type\":\"Chart\",\"props\":{\"chart\":\"line\",\"labels\":[\"Mon\",\"Tue\",\"Wed\"],\"values\":[1,3,2]}}],\"root\":0}", ViewSize::Large, 320.0, 320.0)
+  match ux_word_rect(t, "Wed") {
+    Some(r) => debug_assert((r.1 + r.3 - (320.0 - comma_tokens::space_xl)).abs() <= 1.0, "the plot's foot at \{r.1 + r.3}")
+    None => debug_assert(false, "the plot is named")
+  }
+  t.dispose()
+
+  // (the pages of a list of uneven rows are turned at one place)
+  let t = cr_open(comma_app_state::AppModel::new(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Head\"},\"children\":[1]},{\"type\":\"List\",\"children\":[2,3,4,5,6,7,8,9,10,11,12,13,14,15]},{\"type\":\"Item\",\"props\":{\"title\":\"R1\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R2\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R3\",\"subtitle\":\"s\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R4\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R5\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R6\",\"subtitle\":\"s\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R7\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R8\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R9\",\"subtitle\":\"s\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R10\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R11\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R12\",\"subtitle\":\"s\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R13\"}},{\"type\":\"Item\",\"props\":{\"title\":\"R14\"}}],\"root\":0}", ViewSize::Large, 320.0, 320.0)
+  let mut foot = -1.0
+  for _ in 0..<3 {
+    match t.query(view::Role::Button, label="Next page") {
+      Some(b) => {
+        let at = b.rect.1 + b.rect.3
+        if foot < 0.0 { foot = at }
+        debug_assert((at - foot).abs() <= 0.5 && at <= 320.0 - comma_tokens::space_xl + 0.5, "the pages are turned at \{at}, first at \{foot}")
+      }
+      None => debug_assert(false, "it has pages")
+    }
+    let _ = du_press(t, "Next page")
+  }
+  t.dispose()
+
+  // (a figure is never cut for its unit's sake)
+  let small = cr_open(comma_app_state::AppModel::new(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Head\"},\"children\":[1]},{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[2,3]},{\"type\":\"Inset\",\"children\":[4]},{\"type\":\"Inset\",\"children\":[5]},{\"type\":\"Metric\",\"props\":{\"label\":\"A\",\"value\":2140,\"unit\":\"users\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"B\",\"value\":1873,\"unit\":\"users\"}}],\"root\":0}", ViewSize::Small, 154.0, 154.0)
+  debug_assert(shows(small, "2,140") && !shows(small, "users"), "the square keeps the figure")
+  small.dispose()
+  let wide = cr_open(comma_app_state::AppModel::new(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Head\"},\"children\":[1]},{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[2,3]},{\"type\":\"Inset\",\"children\":[4]},{\"type\":\"Inset\",\"children\":[5]},{\"type\":\"Metric\",\"props\":{\"label\":\"A\",\"value\":2140,\"unit\":\"users\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"B\",\"value\":1873,\"unit\":\"users\"}}],\"root\":0}", ViewSize::Large, 320.0, 154.0)
+  debug_assert(shows(wide, "2,140") && shows(wide, "users"), "a wider tile says its unit too")
+  wide.dispose()
+
+  // (a tab's figures keep their lines apart in a tile too low for them, as in one with room)
+  let mut apart = 0.0
+  for h in [320.0, 154.0] {
+    let t = cr_open(comma_app_state::AppModel::new(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Head\"},\"children\":[1]},{\"type\":\"Tabs\",\"children\":[2,3]},{\"type\":\"Tab\",\"props\":{\"id\":\"a\",\"label\":\"One\"},\"children\":[4,7]},{\"type\":\"Tab\",\"props\":{\"id\":\"b\",\"label\":\"Two\"},\"children\":[8]},{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[5,6]},{\"type\":\"Metric\",\"props\":{\"label\":\"Visitors\",\"value\":48210}},{\"type\":\"Metric\",\"props\":{\"label\":\"Bounce\",\"value\":\"38%\"}},{\"type\":\"Chart\",\"props\":{\"chart\":\"bar\",\"labels\":[\"Mon\",\"Tue\"],\"values\":[1,2]}},{\"type\":\"List\",\"children\":[9,10]},{\"type\":\"Item\",\"props\":{\"title\":\"A\"}},{\"type\":\"Item\",\"props\":{\"title\":\"B\"}}],\"root\":0}", ViewSize::Large, 320.0, h)
+    match (ux_word_rect(t, "Visitors"), ux_word_rect(t, "48,210")) {
+      (Some(l), Some(f)) => {
+        if apart == 0.0 { apart = f.1 - l.1 }
+        debug_assert((f.1 - l.1 - apart).abs() <= 0.5, "the figure is \{f.1 - l.1} under its label, \{apart} with room")
+      }
+      _ => debug_assert(false, "the figure and its label are drawn")
+    }
+    t.dispose()
+  }
+}
+
+test "CIR view PR 3C: Medium Metric+Chart side-by-side, Small grouped clipping, and Small wide-table contraction" {
+  // 0. Pure column priority selection unit checks
+  let lat_rows : Array[Array[json::Json]] = [
+    [json::Json::Str("checkout-api"), json::Json::Str("Kai"), json::Json::Str("182 ms"), json::Json::Str("0.02%")],
+    [json::Json::Str("search"), json::Json::Str("Mia"), json::Json::Str("96 ms"), json::Json::Str("0.11%")],
+  ]
+  let (sm_cols, sm_prio) = duv_select_table_columns(4, lat_rows, ["", "", "", ""], ViewSize::Small)
+  debug_assert(sm_cols == [0, 2] && sm_prio == 2, "Small wide table selects primary text + first numeric column")
+  let (md_cols, _) = duv_select_table_columns(4, lat_rows, ["", "", "", ""], ViewSize::Medium)
+  debug_assert(md_cols == [0, 1, 2, 3], "Medium table keeps all 4 columns")
+
+  let status_rows : Array[Array[json::Json]] = [
+    [json::Json::Str("checkout-api"), json::Json::Str("Kai"), json::Json::Str("us-east"), json::Json::obj([("text", json::Json::Str("Degraded")), ("tone", json::Json::Str("warning"))])],
+  ]
+  let (st_cols, st_prio) = duv_select_table_columns(4, status_rows, ["", "", "", ""], ViewSize::Small)
+  debug_assert(st_cols == [0, 3] && st_prio == 1, "Small table without numeric column selects first status/toned column")
+
+  // 1. Medium Weight card (Metric + Line Chart) renders side-by-side with chart fully visible
+  let weight_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Weight\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Weight\"},\"children\":[1,2]},{\"type\":\"Metric\",\"props\":{\"value\":\"71.4\",\"unit\":\"kg\",\"delta\":{\"value\":\"0.6 kg\",\"direction\":\"down\",\"good\":true}}},{\"type\":\"Chart\",\"props\":{\"chart\":\"line\",\"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"],\"values\":[72.0,71.8,71.9,71.6,71.6,71.5,71.4]}}],\"root\":0}"
+  let weight_med = cr_open(comma_app_state::AppModel::new(), weight_doc, ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(weight_med, "71.4") && shows(weight_med, "Mon") && shows(weight_med, "Sun"), "Medium Weight shows both metric and chart labels")
+  match (ux_word_rect(weight_med, "71.4"), ux_word_rect(weight_med, "Mon"), ux_word_rect(weight_med, "Sun")) {
+    (Some(vr), Some(mr), Some(sr)) => {
+      debug_assert(mr.0 >= vr.0 + vr.2 - 1.0, "Chart starts to the right of Metric (mon=\{mr.0}, val_right=\{vr.0 + vr.2})")
+      debug_assert(sr.1 + sr.3 <= 154.0 - comma_tokens::space_xl + 1.0, "Chart bottom stays inside Medium card")
+      debug_assert(sr.0 + sr.2 <= 320.0 - comma_tokens::space_xl + 1.0, "Chart right stays inside Medium card")
+    }
+    _ => debug_assert(false, "Medium Weight metric and chart labels have rects")
+  }
+  weight_med.dispose()
+
+  // 1b. Small Weight card still fits both Metric and title-less sparkline vertically
+  let weight_sm = cr_open(comma_app_state::AppModel::new(), weight_doc, ViewSize::Small, 154.0, 154.0)
+  debug_assert(shows(weight_sm, "71.4") && shows(weight_sm, "Mon") && shows(weight_sm, "Sun"), "Small Weight keeps sparkline visible")
+  weight_sm.dispose()
+
+  // 1c. Medium Metric + Gauge renders side-by-side inside 320x154
+  let gauge_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Battery\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Battery\"},\"children\":[1,2]},{\"type\":\"Metric\",\"props\":{\"label\":\"Range\",\"value\":\"318\",\"unit\":\"km\",\"caption\":\"Full at 18:40\"}},{\"type\":\"Gauge\",\"props\":{\"value\":72,\"max\":100,\"valueText\":\"72%\",\"label\":\"Charge\"}}],\"root\":0}"
+  let gauge_med = cr_open(comma_app_state::AppModel::new(), gauge_doc, ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(gauge_med, "318") && shows(gauge_med, "72%"), "Medium Metric+Gauge shows both")
+  match (ux_word_rect(gauge_med, "318"), ux_word_rect(gauge_med, "72%")) {
+    (Some(mr), Some(gr)) => debug_assert(gr.0 > mr.0 + mr.2, "Gauge stands to the right of Metric")
+    _ => debug_assert(false, "Metric and Gauge have rects")
+  }
+  gauge_med.dispose()
+
+  // 2a. Small Traffic Tabs([Grid, Chart(title="Visitors by day")]) hides overflowing titled chart whole
+  let traffic_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Traffic\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Traffic\"},\"children\":[1]},{\"type\":\"Tabs\",\"props\":{\"active\":\"overview\"},\"children\":[2,3]},{\"type\":\"Tab\",\"props\":{\"id\":\"overview\",\"label\":\"Overview\"},\"children\":[4,7]},{\"type\":\"Tab\",\"props\":{\"id\":\"pages\",\"label\":\"Pages\"},\"children\":[8]},{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[5,6]},{\"type\":\"Metric\",\"props\":{\"label\":\"Visitors\",\"value\":48210}},{\"type\":\"Metric\",\"props\":{\"label\":\"Bounce\",\"value\":\"38%\"}},{\"type\":\"Chart\",\"props\":{\"chart\":\"bar\",\"title\":\"Visitors by day\",\"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"],\"values\":[4100,4800,4400,6200,5600,3200,2900]}},{\"type\":\"List\",\"children\":[9,10]},{\"type\":\"Item\",\"props\":{\"title\":\"/pricing\",\"meta\":\"12k\"}},{\"type\":\"Item\",\"props\":{\"title\":\"/docs\",\"meta\":\"9k\"}}],\"root\":0}"
+  let traffic_sm = cr_open(comma_app_state::AppModel::new(), traffic_doc, ViewSize::Small, 154.0, 154.0)
+  debug_assert(shows(traffic_sm, "48,210") && shows(traffic_sm, "38%"), "Small Traffic keeps top metrics")
+  debug_assert(!shows(traffic_sm, "Visitors by day"), "Small Traffic hides overflowing chart title whole")
+  traffic_sm.dispose()
+
+  // 2b. Small standalone [Metric, Text(role="label"), Chart] hides heading + chart as one group
+  let grouped_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Load\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Daily Load\"},\"children\":[1,2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"Avg\",\"value\":\"64%\"}},{\"type\":\"Text\",\"props\":{\"role\":\"label\",\"text\":\"Hourly trend\"}},{\"type\":\"Chart\",\"props\":{\"chart\":\"bar\",\"labels\":[\"1\",\"2\",\"3\",\"4\"],\"values\":[20,40,60,50]}}],\"root\":0}"
+  let grouped_sm = cr_open(comma_app_state::AppModel::new(), grouped_doc, ViewSize::Small, 154.0, 154.0)
+  debug_assert(shows(grouped_sm, "64%"), "Small grouped card keeps top metric")
+  debug_assert(!shows(grouped_sm, "HOURLY TREND") && !shows(grouped_sm, "Hourly trend"), "Small grouped card hides overflowing heading together with its chart")
+  grouped_sm.dispose()
+
+  // 3. Small 4-column table contracts to Service + p95 without right-edge clipping
+  let latency_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Latency\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Service latency\"},\"children\":[1]},{\"type\":\"Table\",\"props\":{\"columns\":[\"Service\",\"Owner\",\"p95\",\"Errors\"],\"rows\":[[\"checkout-api\",\"Kai\",\"182 ms\",\"0.02%\"],[\"search\",\"Mia\",\"96 ms\",\"0.11%\"],[\"billing-worker\",\"Lin\",\"1,204 ms\",\"1.8%\"]]}}],\"root\":0}"
+  let lat_sm = cr_open(comma_app_state::AppModel::new(), latency_doc, ViewSize::Small, 154.0, 154.0)
+  debug_assert(shows(lat_sm, "Service") && shows(lat_sm, "p95") && shows(lat_sm, "182 ms") && shows(lat_sm, "96 ms"), "Small table keeps primary text and numeric column")
+  debug_assert(!shows(lat_sm, "Owner") && !shows(lat_sm, "Errors"), "Small table hides secondary columns")
+  match ux_word_rect(lat_sm, "182 ms") {
+    Some(r) => debug_assert(r.0 + r.2 <= 154.0 - comma_tokens::space_xl + 1.0, "Numeric cell fits inside Small right edge (right=\{r.0 + r.2})")
+    None => debug_assert(false, "182 ms has rect")
+  }
+  lat_sm.dispose()
+
+  let lat_med = cr_open(comma_app_state::AppModel::new(), latency_doc, ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(lat_med, "Service") && shows(lat_med, "Owner") && shows(lat_med, "p95") && shows(lat_med, "Errors"), "Medium table keeps all 4 columns")
+  lat_med.dispose()
+}
+
+test "CIR view PR 3C: legacy v5 regular/large, Match, explicit medium, and Small 150/154/158px sparkline elasticity" {
+  // 0. Pure single-source-of-truth size matching & Match fallback contract
+  debug_assert(duv_size_matches(ViewSize::Medium, "regular", false), "legacy Medium matches regular")
+  debug_assert(duv_size_matches(ViewSize::Medium, "small", false), "legacy Medium matches small")
+  debug_assert(!duv_size_matches(ViewSize::Medium, "large", false), "legacy Medium does not match large")
+  debug_assert(!duv_size_matches(ViewSize::Medium, "regular", true), "explicit-medium card does not match regular at Medium")
+  debug_assert(duv_size_matches(ViewSize::Medium, "medium", true), "explicit-medium card matches medium at Medium")
+
+  let match_id = fn(cases : json::Json, sz : ViewSize) -> Int64 {
+    match cir_match_case(cases, sz) {
+      Some(json::Json::Int(n)) => n
+      _ => -1L
+    }
+  }
+  let legacy_cases = cr_json("{\"regular\":1,\"large\":2}")
+  debug_assert(match_id(legacy_cases, ViewSize::Small) == 1L, "Match Small -> regular")
+  debug_assert(match_id(legacy_cases, ViewSize::Medium) == 1L, "Match Medium -> regular")
+  debug_assert(match_id(legacy_cases, ViewSize::Large) == 2L, "Match Large -> large")
+  debug_assert(match_id(legacy_cases, ViewSize::Expanded) == 2L, "Match Expanded -> large")
+
+  let explicit_cases = cr_json("{\"regular\":1,\"medium\":3,\"large\":2}")
+  debug_assert(match_id(explicit_cases, ViewSize::Medium) == 3L, "Match explicit Medium -> medium")
+
+  // 1. Legacy v5 card (design-dna stars: $size=regular Metric+Sparkline, $size=large|expanded Grid+Table, observedAt)
+  // Tested BOTH direct v5 AND lowered via v5_to_cir!
+  let legacy_stars_v5 = "{\"version\":5,\"summary\":\"design-dna stars\",\"view\":{\"type\":\"surface\",\"title\":\"design-dna stars\",\"observedAt\":\"2026-12-30T02:54:00Z\",\"children\":[{\"type\":\"metric\",\"label\":\"GitHub Stars\",\"value\":\"1,248\",\"delta\":{\"value\":\"+42\",\"direction\":\"up\",\"good\":true},\"when\":\"$size=regular\"},{\"type\":\"chart\",\"chart\":\"line\",\"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"],\"values\":[1180,1192,1205,1218,1226,1235,1248],\"when\":\"$size=regular\"},{\"type\":\"grid\",\"cols\":2,\"when\":\"$size=large|expanded\",\"children\":[{\"type\":\"metric\",\"label\":\"Stars\",\"value\":\"1,248\",\"delta\":{\"value\":\"+42\",\"direction\":\"up\",\"good\":true}},{\"type\":\"metric\",\"label\":\"Forks\",\"value\":\"184\"}]},{\"type\":\"table\",\"when\":\"$size=large|expanded\",\"columns\":[\"Metric\",\"7d\",\"30d\"],\"rows\":[[\"Stars\",\"+42\",\"+168\"],[\"Forks\",\"+6\",\"+21\"]]}]}}"
+  let legacy_stars_cir_doc = v5_to_cir(cr_json(legacy_stars_v5))
+  debug_assert(!cir_doc_has_medium(legacy_stars_cir_doc), "legacy v5 card has no explicit medium")
+  let legacy_stars_cir = json::stringify(legacy_stars_cir_doc).unwrap_or("")
+
+  for payload in [legacy_stars_v5, legacy_stars_cir] {
+    // Small at 150px, 154px (Home grid), and 158px (Reply dock): Metric + Sparkline BOTH visible, zero steady-state relayout
+    for h in [150.0, 154.0, 158.0] {
+      let sm = cr_open(comma_app_state::AppModel::new(), payload, ViewSize::Small, 154.0, h)
+      debug_assert(shows(sm, "1,248") && shows(sm, "Mon") && shows(sm, "Sun"), "Small \{h}px keeps Metric and Sparkline visible")
+      sm.run_for(500.0)
+      debug_assert(sm.frame_perf().tree_laid == 0, "Small \{h}px steady state has laid == 0")
+      sm.dispose()
+    }
+
+    // Medium (320x154): non-empty body, side-by-side Metric left + Sparkline right, no footer stealing height
+    let med = cr_open(comma_app_state::AppModel::new(), payload, ViewSize::Medium, 320.0, 154.0)
+    debug_assert(shows(med, "1,248") && shows(med, "Mon") && shows(med, "Sun"), "Medium renders Metric + Sparkline side-by-side")
+    debug_assert(!shows(med, "Forks"), "Medium does not render large-only branch")
+    match (ux_word_rect(med, "1,248"), ux_word_rect(med, "Mon")) {
+      (Some(vr), Some(mr)) => debug_assert(mr.0 >= vr.0 + vr.2 - 1.0, "Medium legacy card lays Sparkline to the right of Metric")
+      _ => debug_assert(false, "Medium legacy card Metric and Sparkline have rects")
+    }
+    med.run_for(500.0)
+    debug_assert(med.frame_perf().tree_laid == 0, "Medium steady state has laid == 0")
+    med.dispose()
+
+    // Large (320x320) & Expanded (440): secondary metrics + table visible
+    let lg = cr_open(comma_app_state::AppModel::new(), payload, ViewSize::Large, 320.0, 320.0)
+    debug_assert(shows(lg, "1,248") && shows(lg, "Forks") && shows(lg, "+168"), "Large shows secondary metrics and table")
+    lg.dispose()
+
+    let exp = cr_open(comma_app_state::AppModel::new(), payload, ViewSize::Expanded, 440.0, 0.0)
+    debug_assert(shows(exp, "1,248") && shows(exp, "Forks") && shows(exp, "+168"), "Expanded shows secondary metrics and table")
+    exp.dispose()
+  }
+
+  // 2. Legacy CIR Match ({ regular, large }) renders cleanly at all 4 sizes
+  let match_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Legacy Match\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Legacy Match\"},\"children\":[1]},{\"type\":\"Match\",\"cases\":{\"regular\":2,\"large\":3}},{\"type\":\"Metric\",\"props\":{\"label\":\"Compact\",\"value\":\"42\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"Full\",\"value\":\"420\"}}],\"root\":0}"
+  for entry in [(ViewSize::Small, 154.0, 154.0, "42"), (ViewSize::Medium, 320.0, 154.0, "42"), (ViewSize::Large, 320.0, 320.0, "420"), (ViewSize::Expanded, 440.0, 0.0, "420")] {
+    let t = cr_open(comma_app_state::AppModel::new(), match_doc, entry.0, entry.1, entry.2)
+    debug_assert(shows(t, entry.3), "Legacy Match at \{entry.0.name()} shows \{entry.3}")
+    t.dispose()
+  }
+
+  // 3. Explicit medium v5 & CIR cards strictly hit medium
+  let explicit_v5 = "{\"version\":5,\"summary\":\"Explicit\",\"view\":{\"type\":\"surface\",\"title\":\"Explicit\",\"children\":[{\"type\":\"text\",\"text\":\"SMALL-ONLY\",\"when\":\"$size=regular\"},{\"type\":\"text\",\"text\":\"MEDIUM-CUSTOM\",\"when\":\"$size=medium\"},{\"type\":\"text\",\"text\":\"LARGE-ONLY\",\"when\":\"$size=large|expanded\"}]}}"
+  let explicit_cir_doc = v5_to_cir(cr_json(explicit_v5))
+  debug_assert(cir_doc_has_medium(explicit_cir_doc), "explicit medium card detected")
+  for payload in [explicit_v5, json::stringify(explicit_cir_doc).unwrap_or("")] {
+    let t = cr_open(comma_app_state::AppModel::new(), payload, ViewSize::Medium, 320.0, 154.0)
+    debug_assert(shows(t, "MEDIUM-CUSTOM") && !shows(t, "SMALL-ONLY") && !shows(t, "LARGE-ONLY"), "Explicit medium hits only medium branch")
+    t.dispose()
+  }
+}
+
+test "CIR view PR 3C R2: reachable medium scan, handler legacy_medium click parity, Match->Stack, empty Chart guard, and strict numeric table" {
+  // 1. Reachable-subtree cir_doc_has_medium: inline when / ref / const detected; orphan exprs ignored
+  let inline_doc = cr_json("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Inline\",\"clock\":\"none\",\"consts\":[\"medium\"],\"data\":{},\"state\":{},\"exprs\":[[\"eq\",[\"env\",\"size\"],[\"const\",0]]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Inline\"},\"children\":[1,2]},{\"type\":\"Text\",\"when\":[\"eq\",[\"env\",\"size\"],\"regular\"],\"props\":{\"text\":\"REG-ONLY\"}},{\"type\":\"Text\",\"when\":[\"eq\",[\"env\",\"size\"],\"medium\"],\"props\":{\"text\":\"MED-INLINE\"}}],\"root\":0}")
+  debug_assert(cir_doc_has_medium(inline_doc), "inline when medium is detected")
+
+  let ref_const_doc = cr_json("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"RefConst\",\"clock\":\"none\",\"consts\":[\"medium\"],\"data\":{},\"state\":{},\"exprs\":[[\"eq\",[\"env\",\"size\"],[\"const\",0]]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"RefConst\"},\"children\":[1,2]},{\"type\":\"Text\",\"when\":[\"eq\",[\"env\",\"size\"],\"regular\"],\"props\":{\"text\":\"REG-ONLY\"}},{\"type\":\"Text\",\"when\":[\"ref\",0],\"props\":{\"text\":\"MED-REF\"}}],\"root\":0}")
+  debug_assert(cir_doc_has_medium(ref_const_doc), "ref + const medium is detected")
+
+  let orphan_doc_str = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Orphan\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[[\"eq\",[\"env\",\"size\"],\"medium\"]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Orphan\"},\"children\":[1]},{\"type\":\"Text\",\"when\":[\"eq\",[\"env\",\"size\"],\"regular\"],\"props\":{\"text\":\"LEGACY-OK\"}}],\"root\":0}"
+  debug_assert(!cir_doc_has_medium(cr_json(orphan_doc_str)), "unreferenced orphan expr does not poison legacy card")
+  let orph_t = cr_open(comma_app_state::AppModel::new(), orphan_doc_str, ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(orph_t, "LEGACY-OK"), "legacy card with orphan medium expr still renders at Medium")
+  orph_t.dispose()
+
+  // 2. Real click handler parity: CirScope::run forwards legacy_medium to cir_run_handler
+  let click_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Handler\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{\"ans\":{\"type\":\"string\",\"init\":\"NONE\",\"persist\":true}},\"exprs\":[[\"state\",\"ans\"],[\"if\",[\"eq\",[\"env\",\"size\"],\"regular\"],\"YES\",\"NO\"]],\"handlers\":[[[\"set\",\"ans\",1]]],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Click\"},\"children\":[1,2]},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":0}}},{\"type\":\"Button\",\"props\":{\"label\":\"Check\"},\"onPress\":0}],\"root\":0}"
+  let click_t = cr_open(comma_app_state::AppModel::new(), click_doc, ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(click_t, "NONE"), "initial state before click")
+  debug_assert(du_press(click_t, "Check"), "press Check button")
+  debug_assert(shows(click_t, "YES") && !shows(click_t, "NO"), "handler evaluates $size==regular as true on legacy card at Medium")
+  click_t.dispose()
+
+  // 3. Surface -> Match -> Stack -> [Metric, Chart] renders side-by-side at Medium and intact at Small 150/154/158px
+  let match_stack_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Weight\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Weight\"},\"children\":[1]},{\"type\":\"Match\",\"cases\":{\"regular\":2,\"large\":2}},{\"type\":\"Stack\",\"children\":[3,4]},{\"type\":\"Metric\",\"props\":{\"label\":\"Current\",\"value\":\"71.4\",\"unit\":\"kg\",\"delta\":{\"value\":\"0.6 kg\",\"direction\":\"down\",\"good\":true}}},{\"type\":\"Chart\",\"props\":{\"chart\":\"line\",\"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"],\"values\":[72.0,71.8,71.9,71.6,71.6,71.5,71.4]}}],\"root\":0}"
+  let ms_med = cr_open(comma_app_state::AppModel::new(), match_stack_doc, ViewSize::Medium, 320.0, 154.0)
+  match (ux_word_rect(ms_med, "71.4"), ux_word_rect(ms_med, "Mon")) {
+    (Some(vr), Some(mr)) => debug_assert(mr.0 >= vr.0 + vr.2 - 1.0, "Match->Stack Medium splits side-by-side")
+    _ => debug_assert(false, "Match->Stack Medium renders both metric and chart")
+  }
+  ms_med.dispose()
+  for h in [150.0, 154.0, 158.0] {
+    let ms_sm = cr_open(comma_app_state::AppModel::new(), match_stack_doc, ViewSize::Small, 154.0, h)
+    debug_assert(shows(ms_sm, "71.4") && shows(ms_sm, "Mon") && shows(ms_sm, "Sun"), "Match->Stack Small \{h}px keeps sparkline visible")
+    ms_sm.dispose()
+  }
+
+  // 4. Empty Chart next to Metric does not trigger half-empty Medium split
+  let empty_chart_node = cr_json("{\"type\":\"chart\",\"chart\":\"line\",\"labels\":[],\"values\":[]}")
+  debug_assert(!duv_is_trend_visual(empty_chart_node), "empty Chart is not treated as a drawable trend visual")
+
+  // 5. Strict numeric cell classifier (Web NUMERIC_CELL 1:1 parity) & Small 2-col col0 floor
+  debug_assert(duv_is_numeric_cell("182 ms"), "182 ms is numeric")
+  debug_assert(duv_is_numeric_cell("-0.6 kg"), "-0.6 kg is numeric")
+  debug_assert(duv_is_numeric_cell("$1,200"), "$1,200 is numeric")
+  debug_assert(duv_is_numeric_cell("+14%"), "+14% is numeric")
+  debug_assert(duv_is_numeric_cell("24°C"), "24°C is numeric")
+  debug_assert(!duv_is_numeric_cell("2026-12-30"), "ISO date is not numeric")
+  debug_assert(!duv_is_numeric_cell("10:00-10:30"), "time range is not numeric")
+  debug_assert(!duv_is_numeric_cell("7/7 passed"), "ratio text is not numeric")
+  debug_assert(!duv_is_numeric_cell("18 minutes"), "unit > 4 chars is not numeric")
+
+  let date_lat_rows : Array[Array[json::Json]] = [
+    [json::Json::Str("api"), json::Json::Str("2026-12-30"), json::Json::Str("182 ms"), json::Json::Str("7/7 passed")],
+    [json::Json::Str("web"), json::Json::Str("2026-12-29"), json::Json::Str("—"), json::Json::Str("10:00-10:30")],
+  ]
+  let (dl_cols, dl_prio) = duv_select_table_columns(4, date_lat_rows, ["", "", "", ""], ViewSize::Small)
+  debug_assert(dl_cols == [0, 2] && dl_prio == 2, "Small table skips ISO date column and picks Latency numeric column")
+
+  // Small 2-col table with pathologically long numeric value keeps col 0 >= 28px (never collapses to 0px)
+  let long_num_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Counters\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Counters\"},\"children\":[1]},{\"type\":\"Table\",\"props\":{\"columns\":[\"Svc\",\"Val\"],\"rows\":[[\"api\",\"12345678901234567890 ms\"]]}}],\"root\":0}"
+  let ln_sm = cr_open(comma_app_state::AppModel::new(), long_num_doc, ViewSize::Small, 154.0, 154.0)
+  match (ux_word_rect(ln_sm, "Svc"), ux_word_rect(ln_sm, "Val")) {
+    (Some(c0), Some(c1)) => debug_assert(c1.0 - c0.0 >= 28.0, "col 0 keeps >= 28px even with super-long col 1 (delta=\{c1.0 - c0.0})")
+    _ => debug_assert(false, "both column headers are visible")
+  }
+  ln_sm.dispose()
+
+  // 6. R3: Strict expr-slot scanning (no const/literal index poisoning) & shared bounded deref for ref/const/env.size
+  let const_zero_orphan = cr_json("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Const0\",\"clock\":\"none\",\"consts\":[\"regular\"],\"data\":{},\"state\":{},\"exprs\":[[\"eq\",[\"env\",\"size\"],\"medium\"]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Const0\"},\"children\":[1,2]},{\"type\":\"Text\",\"when\":[\"eq\",[\"env\",\"size\"],[\"const\",0]],\"props\":{\"text\":\"CONST-REG-OK\"}},{\"type\":\"Text\",\"when\":[\"eq\",0,0],\"props\":{\"text\":\"ZERO-OK\"}}],\"root\":0}")
+  debug_assert(!cir_doc_has_medium(const_zero_orphan), "const 0 and bare numeric 0 must never chase orphan exprs[0]")
+  let cz_t = cr_open(comma_app_state::AppModel::new(), json::stringify(const_zero_orphan).unwrap_or(""), ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(cz_t, "CONST-REG-OK") && shows(cz_t, "ZERO-OK"), "legacy card with const 0 + orphan exprs[0] renders at Medium")
+  cz_t.dispose()
+
+  let ref_const_med = cr_json("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"RefConstMed\",\"clock\":\"none\",\"consts\":[\"medium\"],\"data\":{},\"state\":{},\"exprs\":[[\"const\",0]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"RefConstMed\"},\"children\":[1,2]},{\"type\":\"Text\",\"when\":[\"eq\",[\"env\",\"size\"],\"regular\"],\"props\":{\"text\":\"REG-HIDDEN\"}},{\"type\":\"Text\",\"when\":[\"eq\",[\"env\",\"size\"],[\"ref\",0]],\"props\":{\"text\":\"REF-CONST-MED\"}}],\"root\":0}")
+  debug_assert(cir_doc_has_medium(ref_const_med), "ref -> const(\"medium\") is detected as explicit medium")
+  let rcm_t = cr_open(comma_app_state::AppModel::new(), json::stringify(ref_const_med).unwrap_or(""), ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(rcm_t, "REF-CONST-MED") && !shows(rcm_t, "REG-HIDDEN"), "ref -> const(\"medium\") hits explicit medium branch only")
+  rcm_t.dispose()
+
+  let ref_env_legacy = cr_json("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"RefEnv\",\"clock\":\"none\",\"consts\":[\"regular\"],\"data\":{},\"state\":{},\"exprs\":[[\"env\",\"size\"]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"RefEnv\"},\"children\":[1]},{\"type\":\"Text\",\"when\":[\"eq\",[\"ref\",0],[\"const\",0]],\"props\":{\"text\":\"REF-ENV-OK\"}}],\"root\":0}")
+  debug_assert(!cir_doc_has_medium(ref_env_legacy), "ref -> env.size compared to regular is legacy")
+  let rel_t = cr_open(comma_app_state::AppModel::new(), json::stringify(ref_env_legacy).unwrap_or(""), ViewSize::Medium, 320.0, 154.0)
+  debug_assert(shows(rel_t, "REF-ENV-OK"), "eq(ref(env.size), const(regular)) matches Medium on legacy card")
+  rel_t.dispose()
+
+  // 7. R3: U+202F narrow no-break space parity (and tab rejected) + empty chart title uses 24px floor
+  let nbsp_sample = match cr_json("\"1\\u202F200 ms\"") { json::Json::Str(s) => s; _ => "" }
+  debug_assert(duv_is_numeric_cell(nbsp_sample), "U+202F narrow no-break space is accepted in numeric cell")
+  debug_assert(!duv_is_numeric_cell("1\t200 ms"), "tab is rejected in numeric cell")
+  let empty_title_chart = cr_json("{\"type\":\"chart\",\"chart\":\"line\",\"title\":\"\",\"labels\":[\"Mon\",\"Tue\"],\"values\":[1,2]}")
+  debug_assert((duv_small_chart_min_h(empty_title_chart) - comma_ui::tw(6.0)).abs() < 0.01, "empty chart title uses 24px floor, not 54px")
+}
+
+test "CIR view LeadRail: Weekday plan alignment, Tabs + dynamic each, Grid isolation, Collapse runtime toggle, Emoji ZWJ/CJK, mixed & leadless rows, and tree_laid == 0" {
+  // 1. Weekday plan: two sibling Lists share one vertical rail; mixed row without lead aligns; third leadless List stays flush left (0px lead).
+  let weekday = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Weekday plan\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Weekday plan\"},\"children\":[1,2,3,4]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"Tue Dec 29\",\"title\":\"AFK All-Hands\",\"subtitle\":\"11:00–11:30 · Past\"},{\"lead\":\"Wed Dec 30\",\"title\":\"Technical Design Meeting\",\"subtitle\":\"11:00–12:00\"},{\"lead\":\"Fri Jan 1\",\"title\":\"Stand-up RSVP\",\"subtitle\":\"Confirm\",\"tone\":\"warning\"}]},\"children\":[]},{\"type\":\"Text\",\"props\":{\"text\":\"Suggestions · Not booked\",\"role\":\"heading\"}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"09:00–10:30\",\"title\":\"Optional morning focus\"},{\"lead\":\"After meeting\",\"title\":\"Leave 10 minutes for notes\"},{\"title\":\"Mixed row without lead\"}]},\"children\":[]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"title\":\"Leadless list item\"}]},\"children\":[]}],\"root\":0}"
+  let t = cr_open(comma_app_state::AppModel::new(), weekday, ViewSize::Expanded, 440.0, 640.0)
+  let mut aligned_x = -1.0
+  for title in ["AFK All-Hands", "Technical Design Meeting", "Stand-up RSVP", "Optional morning focus", "Leave 10 minutes for notes", "Mixed row without lead"] {
+    match ux_word_rect(t, title) {
+      Some(r) => {
+        if aligned_x < 0.0 { aligned_x = r.0 }
+        debug_assert((r.0 - aligned_x).abs() <= 0.5, "Weekday plan title \{title} at x=\{r.0}, expected \{aligned_x}")
+      }
+      None => debug_assert(false, "Weekday plan title \{title} missing")
+    }
+  }
+  match ux_word_rect(t, "Leadless list item") {
+    Some(r) => debug_assert(r.0 < aligned_x - 30.0, "Leadless list must sit flush left (\{r.0}) vs aligned (\{aligned_x})")
+    None => debug_assert(false, "Leadless list item missing")
+  }
+  // Idle steady-state frame must perform zero layouts.
+  t.advance(16.0)
+  debug_assert(t.frame_perf().tree_laid == 0, "Idle frame after Weekday plan must have tree_laid == 0, got \{t.frame_perf().tree_laid}")
+  t.dispose()
+
+  // 2. Tabs lazy stubs + dynamic each + CJK + Emoji ZWJ: Tab A and Tab B share exact rail x without jumping on tab switch.
+  let tabs_each = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Tabs\",\"clock\":\"none\",\"consts\":[],\"data\":{\"rows\":[{\"lead\":\"👨‍👩‍👧‍👦\",\"title\":\"Family ZWJ\"},{\"lead\":\"上午十点\",\"title\":\"CJK label\"}]},\"state\":{},\"exprs\":[[\"data\",\"rows\"],[\"get\",[\"item\"],\"lead\"],[\"get\",[\"item\"],\"title\"]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Dynamic Tabs\"},\"children\":[1]},{\"type\":\"Tabs\",\"props\":{\"id\":\"t\"},\"children\":[2,3]},{\"type\":\"Tab\",\"props\":{\"id\":\"a\",\"label\":\"Tab A\"},\"children\":[4]},{\"type\":\"Tab\",\"props\":{\"id\":\"b\",\"label\":\"Tab B\"},\"children\":[5]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\"},\"each\":{\"listExpr\":0,\"templateNode\":6}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"09:00–10:30\",\"title\":\"Tab B item\"}]}},{\"type\":\"Item\",\"props\":{\"lead\":{\"$expr\":1},\"title\":{\"$expr\":2}}}],\"root\":0}"
+  let tt = cr_open(comma_app_state::AppModel::new(), tabs_each, ViewSize::Expanded, 440.0, 480.0)
+  debug_assert(tt.query(view::Role::RadioGroup, label="t") is Some(_), "the tabs keep the supplied id")
+  let x_a = match ux_word_rect(tt, "Family ZWJ") { Some(r) => r.0; None => -1.0 }
+  let x_cjk = match ux_word_rect(tt, "CJK label") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_a > 0.0 && (x_a - x_cjk).abs() <= 0.5, "Tab A rows align: \{x_a} vs \{x_cjk}")
+  match ux_word_rect(tt, "Tab B") {
+    Some(r) => { tt.tap(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5); tt.run_for(100.0) }
+    None => debug_assert(false, "Tab B button missing")
+  }
+  let x_b = match ux_word_rect(tt, "Tab B item") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_b > 0.0 && (x_b - x_a).abs() <= 0.5, "Switching tabs must not shift rail x: Tab A=\{x_a}, Tab B=\{x_b}")
+  tt.dispose()
+
+  // 3. Grid isolation + ratio cap: outer wide lead does not leak into narrow Grid left column.
+  let grid_iso = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Grid\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Grid Scope\"},\"children\":[1,2]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"After meeting\",\"title\":\"Outer wide\"}]}},{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[3,4]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"10:00\",\"title\":\"Left grid item\"}]}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"Super extremely long lead label\",\"title\":\"Right grid item\"}]}}],\"root\":0}"
+  let tg = cr_open(comma_app_state::AppModel::new(), grid_iso, ViewSize::Expanded, 440.0, 420.0)
+  let outer_x = match ux_word_rect(tg, "Outer wide") { Some(r) => r.0; None => -1.0 }
+  let left_x = match ux_word_rect(tg, "Left grid item") { Some(r) => r.0; None => -1.0 }
+  debug_assert(outer_x > 0.0 && left_x > 0.0 && left_x < outer_x - 10.0, "Grid column must isolate from outer wide lead: left=\{left_x}, outer=\{outer_x}")
+  tg.dispose()
+
+  // 4. Runtime Collapse: closed Collapse is skipped; opening it expands and aligns both Lists.
+  let col_cir = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Collapse\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Collapse Scope\"},\"children\":[1,2]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"9:00\",\"title\":\"Outer short\"}]}},{\"type\":\"Collapse\",\"props\":{\"title\":\"More schedule\",\"open\":false},\"children\":[3]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"After meeting\",\"title\":\"Inner wide\"}]}}],\"root\":0}"
+  let tc = cr_open(comma_app_state::AppModel::new(), col_cir, ViewSize::Expanded, 440.0, 420.0)
+  let x_before = match ux_word_rect(tc, "Outer short") { Some(r) => r.0; None => -1.0 }
+  let _ = du_press(tc, "More schedule")
+  let x_after_outer = match ux_word_rect(tc, "Outer short") { Some(r) => r.0; None => -1.0 }
+  let x_after_inner = match ux_word_rect(tc, "Inner wide") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_after_outer > x_before + 10.0, "Expanding Collapse widens outer rail: before=\{x_before}, after=\{x_after_outer}")
+  debug_assert((x_after_outer - x_after_inner).abs() <= 0.5, "Expanded Collapse aligns inner & outer: \{x_after_outer} vs \{x_after_inner}")
+  tc.dispose()
+
+  // 5. P1-1: Non-Surface root (<Stack>) creates top-level lead_rail for sibling Lists.
+  let stack_root = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"StackRoot\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Stack\",\"children\":[1,2]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"9:00\",\"title\":\"Stack top row\"}]}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"After meeting\",\"title\":\"Stack bottom row\"}]}}],\"root\":0}"
+  let ts = cr_open(comma_app_state::AppModel::new(), stack_root, ViewSize::Expanded, 440.0, 320.0)
+  let x_st1 = match ux_word_rect(ts, "Stack top row") { Some(r) => r.0; None => -1.0 }
+  let x_st2 = match ux_word_rect(ts, "Stack bottom row") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_st1 > 0.0 && (x_st1 - x_st2).abs() <= 0.5, "Non-Surface Stack root aligns sibling Lists: \{x_st1} vs \{x_st2}")
+  ts.dispose()
+
+  // 6. P1-2: Tabs with nested Collapse (runtime toggle) + standalone Item inside Tab.
+  let tabs_col_item = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"TabsColItem\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Tabs Nested\"},\"children\":[1]},{\"type\":\"Tabs\",\"props\":{\"id\":\"nt\"},\"children\":[2,3]},{\"type\":\"Tab\",\"props\":{\"id\":\"t1\",\"label\":\"First\"},\"children\":[4,5]},{\"type\":\"Tab\",\"props\":{\"id\":\"t2\",\"label\":\"Second\"},\"children\":[6]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"9:00\",\"title\":\"Tab1 short\"}]}},{\"type\":\"Collapse\",\"props\":{\"title\":\"Details\",\"open\":false},\"children\":[7]},{\"type\":\"Item\",\"props\":{\"lead\":\"10:30\",\"title\":\"Standalone tab item\"}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"After meeting\",\"title\":\"Tab1 hidden wide\"}]}}],\"root\":0}"
+  let tci = cr_open(comma_app_state::AppModel::new(), tabs_col_item, ViewSize::Expanded, 440.0, 420.0)
+  let x_tci_before = match ux_word_rect(tci, "Tab1 short") { Some(r) => r.0; None => -1.0 }
+  let _ = du_press(tci, "Details")
+  let x_tci_after = match ux_word_rect(tci, "Tab1 short") { Some(r) => r.0; None => -1.0 }
+  let x_tci_inner = match ux_word_rect(tci, "Tab1 hidden wide") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_tci_after > x_tci_before + 10.0, "Expanding Collapse inside Tabs widens rail: \{x_tci_before} -> \{x_tci_after}")
+  debug_assert((x_tci_after - x_tci_inner).abs() <= 0.5, "Expanded Collapse inside Tabs aligns rows: \{x_tci_after} vs \{x_tci_inner}")
+  tci.dispose()
+
+  // 7. P1-3: Row isolates each column with proportional room and per-column rail.
+  let row_iso = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"RowIso\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Row Scope\"},\"children\":[1,2]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"After meeting\",\"title\":\"Row outer wide\"}]}},{\"type\":\"Row\",\"props\":{\"wrap\":false},\"children\":[3,4]},{\"type\":\"Stack\",\"children\":[5,6]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"Super long right lead\",\"title\":\"Row right\"}]}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"9:00\",\"title\":\"Row L1\"}]}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"10:00\",\"title\":\"Row L2\"}]}}],\"root\":0}"
+  let tr = cr_open(comma_app_state::AppModel::new(), row_iso, ViewSize::Expanded, 440.0, 360.0)
+  let x_ro = match ux_word_rect(tr, "Row outer wide") { Some(r) => r.0; None => -1.0 }
+  let x_rl1 = match ux_word_rect(tr, "Row L1") { Some(r) => r.0; None => -1.0 }
+  let x_rl2 = match ux_word_rect(tr, "Row L2") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_rl1 > 0.0 && (x_rl1 - x_rl2).abs() <= 0.5, "Row left column sibling Lists align: \{x_rl1} vs \{x_rl2}")
+  debug_assert(x_rl1 < x_ro - 10.0, "Row left column isolates from outer wide lead: \{x_rl1} vs \{x_ro}")
+  tr.dispose()
+
+  // 8. P1-R2-1: Unbound Collapse with onChange inside Tabs survives tab switch remount and keeps lead_rail aligned.
+  let tabs_col_onchange = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"TabsColOnChange\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{\"toggled\":{\"type\":\"number\",\"init\":0,\"persist\":false}},\"exprs\":[[\"add\",[\"state\",\"toggled\"],1]],\"handlers\":[[[\"set\",\"toggled\",0]]],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Remount Tabs\"},\"children\":[1]},{\"type\":\"Tabs\",\"props\":{\"id\":\"rt\"},\"children\":[2,3]},{\"type\":\"Tab\",\"props\":{\"id\":\"t1\",\"label\":\"Tab One\"},\"children\":[4,5]},{\"type\":\"Tab\",\"props\":{\"id\":\"t2\",\"label\":\"Tab Two\"},\"children\":[6]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"9:00\",\"title\":\"One short\"}]}},{\"type\":\"Collapse\",\"props\":{\"title\":\"More info\",\"open\":false},\"onChange\":0,\"children\":[7]},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"9:30\",\"title\":\"Two row\"}]}},{\"type\":\"List\",\"props\":{\"marker\":\"bar\",\"items\":[{\"lead\":\"After meeting\",\"title\":\"One expanded\"}]}}],\"root\":0}"
+  let tco = cr_open(comma_app_state::AppModel::new(), tabs_col_onchange, ViewSize::Expanded, 440.0, 420.0)
+  let x_tco_closed = match ux_word_rect(tco, "One short") { Some(r) => r.0; None => -1.0 }
+  debug_assert(du_press(tco, "More info"), "open Collapse with onChange")
+  let x_tco_open = match ux_word_rect(tco, "One short") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_tco_open > x_tco_closed + 10.0, "opening onChange Collapse widens rail: \{x_tco_closed} -> \{x_tco_open}")
+  // Switch to Tab Two and back to Tab One to force remount of Tab One's Collapse
+  match ux_word_rect(tco, "Tab Two") {
+    Some(r) => { tco.tap(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5); tco.run_for(100.0) }
+    None => debug_assert(false, "Tab Two missing")
+  }
+  match ux_word_rect(tco, "Tab One") {
+    Some(r) => { tco.tap(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5); tco.run_for(100.0) }
+    None => debug_assert(false, "Tab One missing")
+  }
+  let x_tco_after_remount = match ux_word_rect(tco, "One short") { Some(r) => r.0; None => -1.0 }
+  let x_tco_inner_after = match ux_word_rect(tco, "One expanded") { Some(r) => r.0; None => -1.0 }
+  debug_assert(x_tco_inner_after > 0.0, "Collapse with onChange stays open after Tab remount")
+  debug_assert((x_tco_after_remount - x_tco_open).abs() <= 0.5 && (x_tco_after_remount - x_tco_inner_after).abs() <= 0.5, "lead_rail stays aligned after Tab remount: \{x_tco_after_remount} vs \{x_tco_inner_after}")
+  tco.dispose()
+}
+
+test "CIR refresh button hides without refresh callback and fires callback when wired" {
+  let refresh_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"GitHub\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[[[\"refresh\"]]],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"GitHub\"},\"children\":[1]},{\"type\":\"Button\",\"props\":{\"label\":\"Update now\"},\"onPress\":0}],\"root\":0}"
+  let m0 = comma_app_state::AppModel::new()
+  let hidden = cr_open(m0, refresh_doc, ViewSize::Chat, 320.0, 200.0)
+  debug_assert(!shows(hidden, "Update now"), "refresh button hides when no refresh callback or widget_id")
+  hidden.dispose()
+
+  let hits = signals::ref_new(0)
+  let m1 = comma_app_state::AppModel::new()
+  let w = comma_app_state::UiWidget::{ ..du_widget, id: "cir-refresh-test", payload_json: refresh_doc }
+  let shown = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(200.0)))
+    let _ = ui_widget_node(root, m1, w, size=ViewSize::Large, refresh=fn() { hits.v = hits.v + 1 })
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  shown.draw()
+  debug_assert(shows(shown, "Update now"), "refresh button renders when refresh callback is wired")
+  let _ = shown.click(view::Role::Button, label="Update now")
+  shown.draw()
+  debug_assert(hits.v == 1, "clicking Update now invokes refresh callback once")
+  shown.dispose()
 }

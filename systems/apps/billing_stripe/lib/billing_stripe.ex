@@ -17,5 +17,6 @@ defmodule BillingStripe do
     as: :cancel
 
   defdelegate sync_prices(catalog, opts \\ []), to: PriceSync, as: :sync_catalog
+  defdelegate update_purchasable(price_id, purchasable, command_id), to: PriceSync
   defdelegate handle_webhook(payload, signature_header, opts \\ []), to: Webhooks
 end

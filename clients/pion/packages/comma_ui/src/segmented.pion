@@ -10,10 +10,12 @@
 // - Glides smoothly on selection changes over `--motion-duration-spatial-move` (`ms_spatial_move`, 200ms) with
 //   `--motion-easing-drawer` (`ease_drawer`), requesting 0 frames once settled at rest.
 
+import "comma_icons"
 import "comma_tokens"
 import "headless"
 import "hostapi"
 import "motion"
+import "paint"
 import "signals"
 import "ui"
 import "view"
@@ -207,28 +209,32 @@ pub fn segmented_button_group_node(
   label~ : String = "",
   dark? : Bool,
   pill~ : Bool = false,
+  single_line~ : Bool = false,
+  compact~ : Bool = false,
 ) -> SegmentedTrack {
   // (`dark`: drawn in the dark theme's colours whatever the window is, as on a media preview's dark ground; `pill`:
-  // the track, the chosen part and each part as full pills (ButtonGroup.tsx `shape="pill"`))
+  // the track, the chosen part and each part as full pills (ButtonGroup.tsx `shape="pill"`); `single_line`: never wrap
+  // onto multiple rows, tightening padding on narrow cards and scrolling horizontally on overflow)
   let track_corner = if pill { comma_tokens::radius_full } else { comma_tokens::radius_lg }
   let part_corner = if pill { comma_tokens::radius_full } else { comma_tokens::radius_md }
+  let tight = single_line && (compact || labels.length() >= 4)
   let cs = fn() { match dark { Some(true) => dark_colors(); _ => colors() } }
   let dk = fn() { match dark { Some(true) => true; _ => is_dark() } }
   let track_ref : signals::Ref[Option[SegmentedTrack]] = signals::ref_new(None)
-  let _ = parent.box(fn(outer : view::View) -> Unit {
-    // (ButtonGroup.tsx `inline-flex min-w-0 flex-wrap`: never wider than what holds it, its parts going on to a next line)
-    let _ = outer.row(view::Live::Is(true)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    let _ = headless::radio_group(outer, fn() { label }, fn() { chosen.get() }, fn(i : Int) { cause(fn() { chosen.set(i) }) }, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+  let build_group = fn(host : view::View) -> Unit {
+    let _ = headless::radio_group(host, fn() { label }, fn() { chosen.get() }, fn(i : Int) { cause(fn() { chosen.set(i) }) }, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
       let _ = g
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(comma_tokens::space_xxs))
       .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
       .radius(view::Live::Is(track_corner))
-      .wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
-      .shrink(view::Live::Is(1.0))
+      .shrink(view::Live::Is(if single_line { 0.0 } else { 1.0 }))
       .min_width(view::Live::Is(Some(0.0)))
       .ground(view::Live::By(fn() { let c = cs(); if dk() { c.bg_secondary } else { c.bg_quaternary } }))
+      if !single_line {
+        let _ = g.wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+      }
       let seg = segmented_indicator_node(
         g,
         fn() { chosen.get().to_string() },
@@ -237,6 +243,8 @@ pub fn segmented_button_group_node(
         shadow=fn() { if dk() { comma_tokens::shadow_dark_xs() } else { comma_tokens::shadow_xs() } },
       )
       track_ref.v = Some(seg)
+      let pad_x = tw(if tight { 2.0 } else if single_line { 2.5 } else if pill { 3.5 } else { 3.0 })
+      let text_role = if tight { comma_tokens::type_mini } else { comma_tokens::type_small }
       let mut i = 0
       while i < labels.length() {
         let at = i
@@ -248,8 +256,9 @@ pub fn segmented_button_group_node(
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .lies_along(view::Live::Is(view::Lies::Middle))
+          .shrink(view::Live::Is(if single_line { 0.0 } else { 1.0 }))
           .min_height(view::Live::Is(Some(tw(7.0))))
-          .padding(view::Live::Is((tw(if pill { 3.5 } else { 3.0 }), tw(1.0), tw(if pill { 3.5 } else { 3.0 }), tw(1.0))))
+          .padding(view::Live::Is((pad_x, tw(1.0), pad_x, tw(1.0))))
           .radius(view::Live::Is(part_corner))
           .cursor(view::Live::By(fn() { interactive_cursor() }))
           .ground(view::Live::By(fn() {
@@ -262,7 +271,7 @@ pub fn segmented_button_group_node(
           }))
           let _ = b.box(fn(w : view::View) -> Unit {
             let _ = w
-            .words(view::Live::Is(l), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1))
+            .words(view::Live::Is(l), look=words_in(text_role, weight=comma_tokens::weight_medium, max_lines=1))
             .ink(view::Live::By(fn() {
               let c = cs()
               if on() { c.text_primary } else { mix(c.text_primary, hand.shown(b), c.text_tertiary) }
@@ -274,6 +283,190 @@ pub fn segmented_button_group_node(
         i += 1
       }
     })
+  }
+  let _ = parent.box(fn(outer : view::View) -> Unit {
+    let _ = outer.row(view::Live::Is(true)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    if single_line {
+      let track_bg = fn() -> Int64 { let c = cs(); if dk() { c.bg_secondary } else { c.bg_quaternary } }
+      let _ = outer
+      .radius(view::Live::Is(track_corner))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(track_bg))
+      let across = view::Scroll::across()
+      let _ = outer.box(fn(scroller : view::View) -> Unit {
+        let _ = scroller
+        .row(view::Live::Is(true))
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .scrolls(across, fn(inner : view::View) {
+          build_group(inner)
+        }, slop=ui::touch_slop())
+      })
+      let can_left = fn() -> Bool {
+        let _ = outer.laid_size_told()
+        across.drawn(outer.tree) > 1.0
+      }
+      let can_right = fn() -> Bool {
+        let _ = outer.laid_size_told()
+        let max_x = across.most()
+        max_x > 1.0 && across.drawn(outer.tree) < max_x - 1.0
+      }
+      let step_scroll = fn(dir : Double) -> Unit {
+        let vw = match outer.laid_size_told() { Some((w, _)) => w; None => 200.0 }
+        let step = {
+          let s = vw * 0.7
+          if s > 80.0 { s } else { 80.0 }
+        }
+        let cur = across.drawn_now()
+        let max_x = across.most()
+        let raw = cur + dir * step
+        let target = if raw < 0.0 { 0.0 } else if raw > max_x { max_x } else { raw }
+        if ui::reduced_motion() {
+          across.put(target)
+        } else {
+          across.spring_to(target)
+        }
+      }
+      // Left edge-fade + clickable ‹ arrow when scrolled right
+      let _ = outer.box(fn(ov : view::View) -> Unit {
+        let _ = ov
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+        .row(view::Live::Is(true))
+        .width(view::Live::Is(Some(42.0)))
+        .points(view::Live::Is(false))
+        .laid_nowhere(view::Live::By(fn() { !can_left() }))
+        let _ = ov.box(fn(solid : view::View) -> Unit {
+          let _ = solid
+          .row(view::Live::Is(true))
+          .width(view::Live::Is(Some(24.0)))
+          .shrink(view::Live::Is(0.0))
+          .ground(view::Live::By(track_bg))
+          .points(view::Live::By(can_left))
+          let _ = plain_button_node(solid, fn() { ui_message("shell_tab_scroll_left") }, fn() { step_scroll(-1.0) }, hover_ground=false, fn(b : view::View) -> Unit {
+            let _ = b
+            .grow(view::Live::Is(1.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .presses(view::Live::By(can_left))
+            let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = icon_node(b, comma_icons::outlined_chevron_left_small, 14.0, fn() {
+              let c = cs()
+              mix(c.text_primary, hand.shown(b), c.text_secondary)
+            })
+          })
+        })
+        let _ = ov.box(fn(fade : view::View) -> Unit {
+          let _ = fade
+          .width(view::Live::Is(Some(18.0)))
+          .shrink(view::Live::Is(0.0))
+          .points(view::Live::Is(false))
+          .gradient(view::Live::By(fn() {
+            let bg = track_bg()
+            Some(paint::linear_gradient(from=bg, to=bg & 0xFFFFFF00L, angle=90.0))
+          }))
+        })
+      })
+      // Right edge-fade + clickable › arrow when overflowing to the right
+      let _ = outer.box(fn(ov : view::View) -> Unit {
+        let _ = ov
+        .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+        .row(view::Live::Is(true))
+        .width(view::Live::Is(Some(42.0)))
+        .points(view::Live::Is(false))
+        .laid_nowhere(view::Live::By(fn() { !can_right() }))
+        let _ = ov.box(fn(fade : view::View) -> Unit {
+          let _ = fade
+          .width(view::Live::Is(Some(18.0)))
+          .shrink(view::Live::Is(0.0))
+          .points(view::Live::Is(false))
+          .gradient(view::Live::By(fn() {
+            let bg = track_bg()
+            Some(paint::linear_gradient(from=bg & 0xFFFFFF00L, to=bg, angle=90.0))
+          }))
+        })
+        let _ = ov.box(fn(solid : view::View) -> Unit {
+          let _ = solid
+          .row(view::Live::Is(true))
+          .width(view::Live::Is(Some(24.0)))
+          .shrink(view::Live::Is(0.0))
+          .ground(view::Live::By(track_bg))
+          .points(view::Live::By(can_right))
+          let _ = plain_button_node(solid, fn() { ui_message("shell_tab_scroll_right") }, fn() { step_scroll(1.0) }, hover_ground=false, fn(b : view::View) -> Unit {
+            let _ = b
+            .grow(view::Live::Is(1.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .presses(view::Live::By(can_right))
+            let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = icon_node(b, comma_icons::outlined_chevron_right_small, 14.0, fn() {
+              let c = cs()
+              mix(c.text_primary, hand.shown(b), c.text_secondary)
+            })
+          })
+        })
+      })
+      // Keep the selected tab visible in the horizontal scroll viewport on mount and selection change.
+      let scrolled_idx : signals::Ref[Int] = signals::ref_new(-1)
+      let scroll_hook : signals::Ref[Int] = signals::ref_new(-1)
+      let ensure_visible = fn() -> Unit {
+        if !outer.alive() {
+          if scroll_hook.v >= 0 {
+            ui::remove_before_frame(scroll_hook.v)
+            scroll_hook.v = -1
+          }
+          return
+        }
+        let idx = signals::untracked(fn() { chosen.get() })
+        if scrolled_idx.v == idx { return }
+        match (outer.laid_size_told(), track_ref.v) {
+          (Some((vw, _)), Some(seg)) if vw > 0.0 => {
+            let key = idx.to_string()
+            let mut found : Option[view::View] = None
+            for entry in seg.items {
+              if entry.0 == key && entry.1.alive() {
+                found = Some(entry.1)
+                break
+              }
+            }
+            match found {
+              Some(item) => {
+                let (ix, _, iw, _) = item.placed_window_base_now()
+                if iw > 0.0 {
+                  let (ox, _, _, _) = outer.placed_window_base_now()
+                  let cur = across.drawn(outer.tree)
+                  let vis_x = ix - ox
+                  let inset = if across.most() > 1.0 { 30.0 } else { 2.0 }
+                  if vis_x + iw > vw - inset {
+                    let next = cur + vis_x + iw - vw + inset
+                    across.put(if next < 0.0 { 0.0 } else { next })
+                  } else if vis_x < inset {
+                    let next = cur + vis_x - inset
+                    across.put(if next < 0.0 { 0.0 } else { next })
+                  }
+                  scrolled_idx.v = idx
+                }
+              }
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      scroll_hook.v = ui::on_before_frame(ensure_visible)
+      let _ = outer.owns(fn() {
+        if scroll_hook.v >= 0 {
+          ui::remove_before_frame(scroll_hook.v)
+          scroll_hook.v = -1
+        }
+      })
+      outer.reacts(fn() { chosen.get() }, fn(_i : Int) -> Unit {
+        scrolled_idx.v = -1
+        hostapi::request_frame()
+      }, at_start=false)
+    } else {
+      build_group(outer)
+    }
   })
   match track_ref.v {
     Some(seg) => seg

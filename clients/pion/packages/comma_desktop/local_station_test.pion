@@ -152,6 +152,19 @@ fn ls_ended(st : LocalStation, now : Int64, up~ : String = "") -> Option[Int] {
   None
 }
 
+test "local_station passes the desktop channel and preserves the parent's engine override" (w : World) {
+  let tmp = px_dir(w, "ls-channel")
+  let launcher = px_program(w, tmp + "/launcher.sh", "#!/bin/sh\nprintf '%s|%s' \"$COMMA_DESKTOP_CHANNEL\" \"$COMMA_STATION_ENGINE\" > observed\n")
+  // Compare with the parent (including COMMA_STATION_ENGINE=node) without changing the test process's environment.
+  let engine = env_get(w, "COMMA_STATION_ENGINE").unwrap_or("")
+  for channel in ["staging", "prod"] {
+    let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), bin_override=launcher, channel~).station
+    debug_assert(st.start(1000L) && ls_ended(st, 1100L) == Some(0), "launcher ran for " + channel)
+    debug_assert(fs_read(w, st.data_dir + "/observed") == Ok(channel + "|" + engine), "child inherited the engine for " + channel)
+  }
+  px_done(w, tmp)
+}
+
 test "local_station process lifecycle held backoff and clean stop" (w : World) {
   let tmp = px_dir(w, "ls-proc")
 

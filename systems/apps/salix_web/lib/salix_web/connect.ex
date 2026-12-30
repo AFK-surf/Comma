@@ -88,16 +88,21 @@ defmodule SalixWeb.Connect do
          params
        ) do
     device_id = meta["device_id"]
+    require_registered? = meta["product"] == "cft"
 
     case trimmed(params["stillfail_workspace"]) do
       "" ->
         case SalixEnv.StillfailDevices.ensure_registered(
                tenant_id,
                scope.group_id,
-               device_id
+               device_id,
+               require_registered: require_registered?
              ) do
           :ok ->
             {:ok, scope}
+
+          {:error, :not_registered} ->
+            {:error, {401, "still.fail registration was cancelled or replaced"}}
 
           {:error, :not_this_group} ->
             {:error, {403, "still.fail device does not belong to this group"}}
@@ -111,13 +116,17 @@ defmodule SalixWeb.Connect do
                tenant_id,
                scope.group_id,
                device_id,
-               workspace
+               workspace,
+               require_registered: require_registered?
              ) do
           {:ok, %{newly_claimed: newly_claimed}} ->
             {:ok,
              scope
              |> Map.put(:meta, Map.put(meta, "stillfail_workspace", workspace))
              |> Map.put(:stillfail_workspace_claim, if(newly_claimed, do: workspace))}
+
+          {:error, :not_registered} ->
+            {:error, {401, "still.fail registration was cancelled or replaced"}}
 
           {:error, {:workspace_held, name}} ->
             {:error,

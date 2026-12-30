@@ -8,7 +8,7 @@ defmodule SalixStore.AgentVMM do
   """
 
   import Ecto.Query
-  alias SalixStore.{Compute, Repo}
+  alias SalixStore.{Compute, Repo, StationVMMLease}
 
   defmodule Registration do
     use Ecto.Schema
@@ -43,6 +43,13 @@ defmodule SalixStore.AgentVMM do
       field(:recovery_challenge, :map)
       field(:workspace_binding_version, :integer)
       field(:error_code, :string)
+      field(:station_vmm_station_id, :string)
+      field(:station_vmm_env_id, :string)
+      field(:station_vmm_owner_node, :string)
+      field(:station_vmm_connector_run_id, :string)
+      field(:station_vmm_capabilities, :map, default: %{})
+      field(:station_vmm_epoch, :integer, default: 0)
+      field(:station_vmm_lease_expires_at, :utc_datetime_usec)
       field(:created_at, :utc_datetime_usec)
       field(:updated_at, :utc_datetime_usec)
     end
@@ -146,15 +153,17 @@ defmodule SalixStore.AgentVMM do
       DateTime.compare(registration.authorization_expires_at, now) != :gt
   end
 
+  defp authorization_expiry(now), do: DateTime.add(now, 7 * 86_400, :second)
+
   defp renew_authorization!(registration, now) do
     Repo.update_all(from(r in Registration, where: r.id == ^registration.id),
-      set: [authorization_expires_at: DateTime.add(now, 7 * 86_400, :second)]
+      set: [authorization_expires_at: authorization_expiry(now)]
     )
   end
 
   def configure_registration(id, expected_revision, enabled)
       when is_binary(id) and is_integer(expected_revision) and is_boolean(enabled) do
-    Repo.transaction(fn ->
+    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
       registration =
         Repo.one(from(r in Registration, where: r.id == ^id, lock: "FOR UPDATE")) ||
           Repo.rollback(:revision_conflict)
@@ -464,6 +473,7 @@ defmodule SalixStore.AgentVMM do
               current_connection_epoch: epoch,
               connected: true,
               error_code: nil,
+              authorization_expires_at: authorization_expiry(now),
               updated_at: now
             ]
           )
@@ -494,8 +504,6 @@ defmodule SalixStore.AgentVMM do
               from(o in RegistrationObservation, where: o.registration_id == ^registration.id)
             )
           end
-
-          renew_authorization!(registration, now)
 
           audit!(
             registration.tenant_id,
@@ -593,6 +601,7 @@ defmodule SalixStore.AgentVMM do
              false
            ) do
         {:ok, _changed?} ->
+          renew_authorization!(registration, now)
           :ok
 
         {:error, :invalid_observation} ->
@@ -677,7 +686,6 @@ defmodule SalixStore.AgentVMM do
       cond do
         current == nil ->
           {1, _} = Repo.insert_all(RegistrationObservation, [attrs])
-          renew_authorization!(registration, received_at)
           {:ok, true}
 
         current.gateway_instance_id == gateway_instance_id and
@@ -689,7 +697,6 @@ defmodule SalixStore.AgentVMM do
               set: Map.to_list(Map.delete(attrs, :registration_id))
             )
 
-          renew_authorization!(registration, received_at)
           {:ok, true}
 
         replace_fence? and
@@ -701,7 +708,6 @@ defmodule SalixStore.AgentVMM do
               set: Map.to_list(Map.delete(attrs, :registration_id))
             )
 
-          renew_authorization!(registration, received_at)
           {:ok, true}
 
         true ->
@@ -1563,7 +1569,7 @@ defmodule SalixStore.AgentVMM do
              left_join: r in Compute.RuntimeInstance,
              on: r.workload_id == w.id and r.generation == w.generation,
              left_join: a in Compute.Allocation,
-             on: a.id == w.allocation_id and a.id == r.allocation_id,
+             on: a.id == w.allocation_id and (is_nil(r.id) or a.id == r.allocation_id),
              left_join: b in Compute.ProviderBinding,
              on: b.id == a.provider_binding_id,
              left_join: registration in Registration,
@@ -1589,7 +1595,15 @@ defmodule SalixStore.AgentVMM do
                  s.gateway_instance_id == registration.current_gateway_instance_id,
              where: w.id == ^workload_id,
              order_by: [desc_nulls_last: s.updated_at],
-             select: %{session: s, runtime: r, workload: w, allocation: a},
+             select: %{
+               session: s,
+               runtime: r,
+               workload: w,
+               allocation: a,
+               registration: registration,
+               binding: b,
+               environment: e
+             },
              limit: 1
            )
          ) do
@@ -1597,11 +1611,74 @@ defmodule SalixStore.AgentVMM do
         {:error, :not_found}
 
       projection ->
-        {:ok, projection}
+        session =
+          projection.session ||
+            station_vmm_leased_session(projection, settlement, now)
+
+        {:ok,
+         %{
+           session: session,
+           runtime: projection.runtime,
+           workload: projection.workload,
+           allocation: projection.allocation,
+           registration: projection.registration
+         }}
     end
   rescue
     _ -> {:error, :unavailable}
   end
+
+  defp station_vmm_leased_session(
+         %{
+           workload: %Compute.Workload{} = w,
+           allocation: %Compute.Allocation{status: "ready"} = a,
+           environment: %Compute.Environment{desired_state: "ready"} = e,
+           binding: %Compute.ProviderBinding{provider: "agent_vmm"} = b,
+           registration: %Registration{} = registration,
+           runtime: r
+         },
+         settlement,
+         now
+       ) do
+    workload_ready? =
+      w.desired_state == "ready" or
+        (settlement and w.desired_state == "draining" and
+           get_in(w.deletion || %{}, ["phase"]) == "settling_work")
+
+    if workload_ready? and a.generation == e.generation and b.status != "revoked" and
+         (is_nil(r) or r.generation == w.generation) and
+         StationVMMLease.active_lease?(registration, now) do
+      expires_at =
+        earlier_datetime(
+          registration.station_vmm_lease_expires_at,
+          registration.authorization_expires_at
+        )
+
+      %Session{
+        id: "station-vmm:#{registration.id}:#{registration.station_vmm_epoch}",
+        registration_id: registration.id,
+        runtime_instance_id: r && r.id,
+        allocation_id: a.id,
+        allocation_generation: a.generation,
+        connection_epoch: Integer.to_string(registration.station_vmm_epoch),
+        gateway_instance_id: nil,
+        status: "ready",
+        expires_at: expires_at,
+        updated_at: registration.updated_at
+      }
+    else
+      nil
+    end
+  end
+
+  defp station_vmm_leased_session(_, _, _), do: nil
+
+  defp earlier_datetime(%DateTime{} = a, %DateTime{} = b) do
+    if DateTime.compare(a, b) == :lt, do: a, else: b
+  end
+
+  defp earlier_datetime(%DateTime{} = a, _), do: a
+  defp earlier_datetime(_, %DateTime{} = b), do: b
 
   defp runtime_session_ok?(session, false),
     do: not is_nil(Repo.get(Compute.RuntimeInstance, session.runtime_instance_id))
@@ -1630,9 +1707,15 @@ defmodule SalixStore.AgentVMM do
 
       if connection_current?(registration, gateway_instance_id, connection_epoch) do
         now = SystemsClock.utc_now()
+        keep_connected? = StationVMMLease.active_lease?(registration, now)
 
         Repo.update_all(from(r in Registration, where: r.id == ^registration_id),
-          set: [connected: false, updated_at: now]
+          set: [
+            connected: keep_connected?,
+            current_gateway_instance_id: nil,
+            current_connection_epoch: nil,
+            updated_at: now
+          ]
         )
 
         Repo.update_all(
@@ -1716,7 +1799,7 @@ defmodule SalixStore.AgentVMM do
   end
 
   defp settle_disconnected_command(candidate) do
-    Repo.transaction(fn ->
+    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
       registration =
         Repo.one(
           from(r in Registration,
@@ -1748,6 +1831,9 @@ defmodule SalixStore.AgentVMM do
           ]
         )
 
+        if status == "pending",
+          do: SalixStore.AgentVMMCommandWakeups.pending(registration.id)
+
         true
       else
         false
@@ -1759,7 +1845,7 @@ defmodule SalixStore.AgentVMM do
   def settle_expired_commands(limit \\ 32, now \\ SystemsClock.utc_now())
       when limit in 1..32 and is_struct(now, DateTime) do
     Compute.with_cloud_station_notifications(fn ->
-      Repo.transaction(fn ->
+      SalixStore.AgentVMMCommandWakeups.transaction(fn ->
         commands =
           Repo.all(
             from(c in Compute.Command,

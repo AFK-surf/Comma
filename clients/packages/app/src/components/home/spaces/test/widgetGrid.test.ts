@@ -9,8 +9,11 @@ import {
   resizeWidget,
   stepWidget,
   trailingWidgetSlot,
+  widgetMaxHeight,
+  widgetMinFullHeight,
   widgetPlaces,
   widgetRows,
+  widgetSizeIn,
   widgetUnder,
   type WidgetRow,
 } from "../widgetGrid";
@@ -22,17 +25,21 @@ const read = (text: string): readonly WidgetRow[] =>
     .filter(Boolean)
     .map((row) =>
       row.split("+").map((name) => {
-        const large = name.startsWith("L:");
-        return {
-          id: large ? name.slice(2) : name,
-          size: large ? "large" : "regular",
-        } as const;
+        if (name.startsWith("L:")) return { id: name.slice(2), size: "large" as const };
+        if (name.startsWith("M:"))
+          return { id: name.slice(2), size: "medium" as const };
+        return { id: name, size: "small" as const };
       })
     );
 const write = (rows: readonly WidgetRow[]) =>
   rows
     .map((row) =>
-      row.map(({ id, size }) => `${size === "large" ? "L:" : ""}${id}`).join("+")
+      row
+        .map(
+          ({ id, size }) =>
+            `${size === "large" ? "L:" : size === "medium" ? "M:" : ""}${id}`
+        )
+        .join("+")
     )
     .join(" ");
 
@@ -51,7 +58,7 @@ function faultsOf(rows: readonly WidgetRow[], ids: ReadonlySet<string>): string[
   const found = rows.flat().map((place) => place.id);
   if (found.length !== ids.size || found.some((id) => !ids.has(id)))
     faults.push("lost or doubled a widget");
-  if (rows.filter((row) => row.length === 1 && row[0]!.size === "regular").length > 1)
+  if (rows.filter((row) => row.length === 1 && row[0]!.size === "small").length > 1)
     faults.push("two Regular widgets by themselves");
   let bottom = 0;
   const { rects } = layoutWidgets(rows, 320);
@@ -90,7 +97,7 @@ describe("widget rows", () => {
 
   it("gives a grown widget its row and closes up the ones it leaves", () => {
     expect(write(resizeWidget(read("a+b c"), "a", "large"))).toBe("L:a b+c");
-    expect(write(resizeWidget(read("a L:b"), "b", "regular"))).toBe("b+a");
+    expect(write(resizeWidget(read("a L:b"), "b", "small"))).toBe("b+a");
     expect(write(removeWidget(read("a+b L:c d"), "a"))).toBe("b+d L:c");
   });
 
@@ -98,7 +105,7 @@ describe("widget rows", () => {
     expect(write(insertWidget(read("a+b"), { id: "n", size: "large" }))).toBe(
       "L:n a+b"
     );
-    expect(write(insertWidget(read("L:a b"), { id: "n", size: "regular" }))).toBe(
+    expect(write(insertWidget(read("L:a b"), { id: "n", size: "small" }))).toBe(
       "n+b L:a"
     );
   });
@@ -119,23 +126,47 @@ describe("widget rows", () => {
 });
 
 describe("widget places", () => {
-  it("keeps a Regular widget square, and a Large one between one cell and two", () => {
-    const { height, rects } = layoutWidgets(
-      read("a+b L:c L:d L:e"),
-      320,
-      new Map([
-        ["c", 90],
-        ["d", 210],
-        ["e", 900],
-      ])
-    );
+  it("lays out Small (1x1), Medium, and Large with bounded hybrid responsive geometry", () => {
+    const contents = new Map([
+      ["c", 90],
+      ["d", 210],
+    ]);
+    const { height, rects } = layoutWidgets(read("a+b M:c L:d"), 320, contents);
     expect(rects.get("a")).toEqual({ x: 0, y: 0, width: 154, height: 154 });
     expect(rects.get("b")).toEqual({ x: 166, y: 0, width: 154, height: 154 });
-    expect(rects.get("c")).toEqual({ x: 0, y: 166, width: 320, height: 154 });
-    expect(rects.get("d")).toEqual({ x: 0, y: 332, width: 320, height: 210 });
-    expect(rects.get("e")).toEqual({ x: 0, y: 554, width: 320, height: 320 });
-    expect(height).toBe(874);
+    expect(rects.get("c")).toEqual({ x: 0, y: 166, width: 320, height: 104 });
+    expect(rects.get("d")).toEqual({ x: 0, y: 282, width: 320, height: 210 });
+    expect(height).toBe(492);
     expect(layoutWidgets([], 320).height).toBe(0);
+  });
+
+  it("matches Pion bounded responsive height across narrow, normal, and wide rails", () => {
+    expect(widgetMinFullHeight).toBe(104);
+    // Narrow rail (260px, cell = 124)
+    expect(widgetSizeIn("small", 260)).toEqual({ width: 124, height: 140 });
+    expect(widgetSizeIn("medium", 260, 0)).toEqual({ width: 260, height: 154 });
+    expect(widgetSizeIn("medium", 260, 80)).toEqual({ width: 260, height: 104 });
+    expect(widgetSizeIn("medium", 260, 220)).toEqual({ width: 260, height: 154 });
+    expect(widgetSizeIn("large", 260, 0)).toEqual({ width: 260, height: 154 });
+    expect(widgetSizeIn("large", 260, 128)).toEqual({ width: 260, height: 128 });
+    expect(widgetSizeIn("large", 260, 500)).toEqual({ width: 260, height: 280 });
+
+    // Normal rail (320px, cell = 154)
+    expect(widgetSizeIn("small", 320, 500)).toEqual({ width: 154, height: 154 });
+    expect(widgetSizeIn("medium", 320, 124)).toEqual({ width: 320, height: 124 });
+    expect(widgetSizeIn("large", 320, 0)).toEqual({ width: 320, height: 154 });
+    expect(widgetSizeIn("large", 320, 128)).toEqual({ width: 320, height: 128 });
+    expect(widgetSizeIn("large", 320, 260)).toEqual({ width: 320, height: 260 });
+    expect(widgetSizeIn("large", 320, 600)).toEqual({ width: 320, height: 320 });
+
+    // Wide rail (460px, cell = 224)
+    expect(widgetMaxHeight("small", 460)).toBe(176);
+    expect(widgetMaxHeight("medium", 460)).toBe(188);
+    expect(widgetMaxHeight("large", 460)).toBe(380);
+    expect(widgetSizeIn("small", 460, 0)).toEqual({ width: 224, height: 176 });
+    expect(widgetSizeIn("medium", 460, 250)).toEqual({ width: 460, height: 188 });
+    expect(widgetSizeIn("large", 460, 0)).toEqual({ width: 460, height: 188 });
+    expect(widgetSizeIn("large", 460, 500)).toEqual({ width: 460, height: 380 });
   });
 
   it("is over a widget only near its middle", () => {
@@ -154,7 +185,7 @@ describe("widget places", () => {
     for (let turn = 0; turn < 12_000; turn += 1) {
       const known = [...ids];
       const some = () => known[next(known.length)]!;
-      const size = homeWidgetSizes[next(2)]!;
+      const size = homeWidgetSizes[next(3)]!;
       const act = known.length < 3 ? 0 : next(known.length > 24 ? 10 : 12);
       const before = rows;
       if (act === 0 || act > 10) {
@@ -198,27 +229,29 @@ describe("widget drag reorder solver", () => {
     }
   });
 
-  it("swaps two Large cards cleanly with zero bounce-back oscillation", () => {
-    const contents = new Map([
+  it("swaps Large and Medium cards cleanly with zero bounce-back oscillation", () => {
+    const contents = new Map<string, number>([
       ["a", 240],
       ["b", 240],
       ["c", 300],
+      ["d", 120],
     ]);
     const rows0 = read("L:a L:b");
+    // span = 240 + 12 = 252, half = 126, hysteresis = 20.16 -> down threshold = 146.16, up threshold = 105.84
     expect(write(dragWidgetRows(rows0, 320, contents, "a", 0, 140))).toBe("L:a L:b");
-    const rows1 = dragWidgetRows(rows0, 320, contents, "a", 0, 148);
+    const rows1 = dragWidgetRows(rows0, 320, contents, "a", 0, 150);
     expect(write(rows1)).toBe("L:b L:a");
-    for (const py of [148, 145, 130, 115, 155]) {
+    for (const py of [150, 145, 130, 115, 155]) {
       expect(write(dragWidgetRows(rows1, 320, contents, "a", 0, py))).toBe("L:b L:a");
     }
-    expect(write(dragWidgetRows(rows1, 320, contents, "a", 0, 104))).toBe("L:a L:b");
+    expect(write(dragWidgetRows(rows1, 320, contents, "a", 0, 100))).toBe("L:a L:b");
 
-    // Unequal heights: tall Large (300) vs short Large (154).
-    const u0 = read("L:c L:d");
-    const u1 = dragWidgetRows(u0, 320, contents, "c", 0, 100);
-    expect(write(u1)).toBe("L:d L:c");
-    expect(write(dragWidgetRows(u1, 320, contents, "c", 0, 95))).toBe("L:d L:c");
-    expect(write(dragWidgetRows(u1, 320, contents, "c", 0, 65))).toBe("L:c L:d");
+    // Unequal heights: tall Large (300) vs compact responsive Medium (120).
+    const u0 = read("L:c M:d");
+    const u1 = dragWidgetRows(u0, 320, contents, "c", 0, 80);
+    expect(write(u1)).toBe("M:d L:c");
+    expect(write(dragWidgetRows(u1, 320, contents, "c", 0, 75))).toBe("M:d L:c");
+    expect(write(dragWidgetRows(u1, 320, contents, "c", 0, 50))).toBe("L:c M:d");
   });
 
   it("steps smoothly through Large + Regular + Large top -> middle -> bottom -> top", () => {
@@ -229,7 +262,7 @@ describe("widget drag reorder solver", () => {
     let rows = read("L:a b L:c");
     let sawMiddle = false;
     let sawBottom = false;
-    for (let step = 0; step <= 40; step += 1) {
+    for (let step = 0; step <= 52; step += 1) {
       const py = step * 10;
       rows = dragWidgetRows(rows, 320, contents, "a", 40, py);
       const s = write(rows);
@@ -242,7 +275,7 @@ describe("widget drag reorder solver", () => {
     expect(write(rows)).toBe("b L:c L:a");
 
     let sawMiddleUp = false;
-    for (let step = 40; step >= 0; step -= 1) {
+    for (let step = 52; step >= 0; step -= 1) {
       rows = dragWidgetRows(rows, 320, contents, "a", 40, step * 10);
       if (write(rows) === "b L:a L:c") sawMiddleUp = true;
     }
@@ -250,7 +283,7 @@ describe("widget drag reorder solver", () => {
     expect(write(rows)).toBe("L:a b L:c");
 
     // Single fast jump from top straight to bottom preserves relative order of b and L:c.
-    expect(write(dragWidgetRows(read("L:a b L:c"), 320, contents, "a", 40, 360))).toBe(
+    expect(write(dragWidgetRows(read("L:a b L:c"), 320, contents, "a", 40, 480))).toBe(
       "b L:c L:a"
     );
   });
@@ -263,11 +296,11 @@ describe("widget drag reorder solver", () => {
     expect(write(dragWidgetRows(r1, 320, contents, "a", 95, 0))).toBe("b+a L:c d+e");
     expect(write(dragWidgetRows(r1, 320, contents, "a", 65, 0))).toBe("a+b L:c d+e");
 
-    const r2 = dragWidgetRows(r0, 320, contents, "a", 0, 150);
+    const r2 = dragWidgetRows(r0, 320, contents, "a", 0, 195);
     expect(write(r2)).toBe("L:c a+b d+e");
-    expect(write(dragWidgetRows(r2, 320, contents, "a", 0, 145))).toBe("L:c a+b d+e");
+    expect(write(dragWidgetRows(r2, 320, contents, "a", 0, 185))).toBe("L:c a+b d+e");
 
-    const r3 = dragWidgetRows(r2, 320, contents, "a", 0, 360);
+    const r3 = dragWidgetRows(r2, 320, contents, "a", 0, 440);
     expect(write(r3)).toBe("L:c d+b a+e");
 
     const diag = dragWidgetRows(read("a+b c+d"), 320, contents, "a", 120, 120);
@@ -303,7 +336,7 @@ describe("trailingWidgetSlot", () => {
       height: 328,
     });
 
-    // 1 large + 1 regular -> right column of row 1
+    // 1 large (cold unmeasured = max_medium = 158) + 1 small -> right column of row 1
     const mixedRows = read("L:a b");
     const mixedLayout = layoutWidgets(mixedRows, width, new Map([["a", 220]]));
     expect(trailingWidgetSlot(mixedRows, mixedLayout, width)).toEqual({
@@ -311,11 +344,19 @@ describe("trailingWidgetSlot", () => {
       height: 390,
     });
 
+    // 1 medium + 1 small -> right column of row 1
+    const medRows = read("M:a b");
+    const medLayout = layoutWidgets(medRows, width);
+    expect(trailingWidgetSlot(medRows, medLayout, width)).toEqual({
+      rect: { x: 170, y: 170, width: 158, height: 158 },
+      height: 328,
+    });
+
     // 64 regular widgets (32 full rows) -> row 32 left
     const many = widgetRows(
       Array.from({ length: 64 }, (_, i) => ({
         id: `w${i}`,
-        size: "regular" as const,
+        size: "small" as const,
         beside: i % 2 === 1,
       }))
     );

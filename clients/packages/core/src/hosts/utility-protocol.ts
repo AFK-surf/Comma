@@ -478,6 +478,7 @@ export type MainToCore =
   /** Main's answer to a meeting command (`meeting`), or why it could not answer (`error`). */
   | { type: "meeting-done"; id: number; answer?: MeetingAnswer; error?: string }
   /** What Main's meeting recorder parts saw (presence, capture, the settings, the main window). */
+  | { type: "loopback-pages"; pages: UtilityDesktopStart["pages"] }
   | { type: "meeting-event"; event: MeetingEvent }
   /** What the voice call's socket did (`voice-call`). */
   | { type: "voice-call-event"; event: VoiceCallSocketEvent }

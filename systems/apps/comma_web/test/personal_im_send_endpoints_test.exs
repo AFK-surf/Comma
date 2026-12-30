@@ -684,7 +684,9 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
       assert post_req.authorization == "Bearer xoxp-lin-personal-token"
       assert post_req.body["channel"] == "C0TEST123"
       assert post_req.body["thread_ts"] == "1734160000.000100"
-      assert post_req.body["text"] == "Deploying Wave 4 now.\n\n经 Comma 发送"
+      assert post_req.body["text"] == "Deploying Wave 4 now.\n\nSent via Comma"
+
+      {:ok, _} = Accounts.update_user(env.user["id"], %{"locale" => "zh-CN"})
 
       # DM send via open_id opens channel with conversations.open
       FakeOpenApi.route("POST", "/api/conversations.open", %{
@@ -713,6 +715,10 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
       assert dm["status"] == "sent"
       assert dm["approval_mode"] == "direct"
       assert dm["message_id"] == "1734160000.000300"
+
+      assert Enum.any?(FakeOpenApi.requests(), fn r ->
+               r.path == "/api/chat.postMessage" and r.body["text"] == "Quick ping\n\n经 Comma 发送"
+             end)
 
       assert Enum.any?(FakeOpenApi.requests(), fn r ->
                r.path == "/api/conversations.open" and r.body["users"] == "U0PEER999"

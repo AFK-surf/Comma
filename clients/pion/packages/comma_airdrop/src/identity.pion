@@ -1,0 +1,256 @@
+///| Persistent anonymous P-256 identity management for AirDrop.
+///| Uses `asn1::self_signed_p256_dual_purpose_identity` and `fs_ops::flock_try_exclusive`
+///| (`identity.lock`) to atomically persist `cert.der` and 97B `key.x963` in `id_dir` (0700/0600),
+///| verifying certificate-key pairing on reload.
+
+import "asn1"
+import "crypto"
+import "fs_ops"
+
+let identity_cert_name : String = "cert.der"
+let identity_key_name : String = "key.x963"
+let identity_lock_name : String = "identity.lock"
+let identity_validity_secs : Int64 = 315360000L // 10 years
+
+fn bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn hex_nibble(v : Int) -> Byte {
+  if v < 10 { (48 + v).to_byte() } else { (87 + v).to_byte() }
+}
+
+///| Format `bytes` as lowercase hex.
+pub fn bytes_to_hex_lower(data : Bytes) -> String {
+  let n = data.length()
+  let out = Bytes::new(n * 2)
+  let mut i = 0
+  while i < n {
+    let b = data[i].to_int()
+    out[i * 2] = hex_nibble((b >> 4) & 0x0F)
+    out[i * 2 + 1] = hex_nibble(b & 0x0F)
+    i = i + 1
+  }
+  out.to_string()
+}
+
+///| Generate a random 12-char lowercase hex AirDrop peer/service ID (6 random bytes).
+pub fn generate_peer_id(random : RandomPort) -> Result[String, AirDropError] {
+  let raw = (random.random_bytes)(6)?
+  if raw.length() != 6 {
+    return Err(AirDropError::Io("random_bytes returned unexpected length for peer id"))
+  }
+  Ok(bytes_to_hex_lower(raw))
+}
+
+///| Generate a random UUID v4 string using `random`.
+pub fn generate_uuid_v4(random : RandomPort) -> Result[String, AirDropError] {
+  let raw = (random.random_bytes)(16)?
+  if raw.length() != 16 {
+    return Err(AirDropError::Io("random_bytes returned unexpected length for uuid"))
+  }
+  let b = Bytes::new(16)
+  raw.blit_to(b, 0, 0, 16)
+  b[6] = ((b[6].to_int() & 0x0F) | 0x40).to_byte()
+  b[8] = ((b[8].to_int() & 0x3F) | 0x80).to_byte()
+  let h = bytes_to_hex_lower(b)
+  Ok(
+    h.slice(0, 8) + "-" +
+    h.slice(8, 12) + "-" +
+    h.slice(12, 16) + "-" +
+    h.slice(16, 20) + "-" +
+    h.slice(20, 32),
+  )
+}
+
+///| Verify that `cert_der` is a valid X.509 certificate whose P-256 SPKI public key matches
+///| the 97-byte X9.63 private key (`0x04 || X (32B) || Y (32B) || d (32B)`) and its scalar `d`.
+pub fn verify_identity_pair(cert_der : Bytes, x963_key : Bytes) -> Result[PeerIdentity, AirDropError] {
+  if x963_key.length() != 97 {
+    return Err(AirDropError::InvalidProtocol("x963 private key must be 97 bytes"))
+  }
+  if x963_key[0].to_int() != 0x04 {
+    return Err(AirDropError::InvalidProtocol("x963 private key must start with 0x04"))
+  }
+  let pub_in_key = x963_key.slice(0, 65)
+  let scalar = x963_key.slice(65, 97)
+  let derived_pub = match crypto::p256_public_key(scalar) {
+    Ok(pk) => pk
+    Err(_) => return Err(AirDropError::InvalidProtocol("invalid P-256 private scalar"))
+  }
+  if !bytes_eq(derived_pub, pub_in_key) {
+    return Err(AirDropError::InvalidProtocol("x963 public key does not match scalar"))
+  }
+  let cert = match asn1::parse_x509_der(cert_der) {
+    Ok(c) => c
+    Err(e) => return Err(AirDropError::InvalidProtocol("invalid X.509 cert: " + asn1::asn1_error_message(e)))
+  }
+  if !bytes_eq(cert.subject_public_key_info.public_key, derived_pub) {
+    return Err(AirDropError::InvalidProtocol("certificate SPKI public key does not match private key"))
+  }
+  Ok(PeerIdentity::{
+    cert_der: cert_der,
+    x963_private_key: x963_key,
+    public_key: derived_pub,
+    cert_sha256: crypto::sha256_hex(cert_der),
+  })
+}
+
+///| Generate an in-memory dual-purpose (`serverAuth` + `clientAuth`, `CA=false`) P-256 identity.
+pub fn generate_ephemeral_identity(
+  common_name : String,
+  clock : ClockPort,
+  random : RandomPort,
+) -> Result[PeerIdentity, AirDropError] {
+  let now = (clock.unix_sec)()
+  let not_before = if now > 3600L { now - 3600L } else { 0L }
+  let not_after = not_before + identity_validity_secs
+  let mut attempt = 0
+  while attempt < 8 {
+    let scalar = (random.random_bytes)(32)?
+    let serial_raw = (random.random_bytes)(16)?
+    if scalar.length() != 32 || serial_raw.length() != 16 {
+      return Err(AirDropError::Io("random_bytes returned unexpected length"))
+    }
+    let serial = Bytes::new(16)
+    serial_raw.blit_to(serial, 0, 0, 16)
+    // Ensure positive non-zero 16-byte serial (clear top bit, set bit 0).
+    serial[0] = (serial[0].to_int() & 0x7F).to_byte()
+    serial[15] = (serial[15].to_int() | 0x01).to_byte()
+    match asn1::self_signed_p256_dual_purpose_identity(scalar, serial, common_name, not_before, not_after) {
+      Ok(id) => {
+        return Ok(PeerIdentity::{
+          cert_der: id.cert_der,
+          x963_private_key: id.x963_private_key,
+          public_key: id.public_key,
+          cert_sha256: crypto::sha256_hex(id.cert_der),
+        })
+      }
+      Err(_) => attempt = attempt + 1
+    }
+  }
+  Err(AirDropError::Io("failed to generate valid P-256 identity after 8 attempts"))
+}
+
+fn join_path(dir : String, name : String) -> String {
+  if dir.length() == 0 {
+    return name
+  }
+  if dir.code_unit_at(dir.length() - 1) == 47 {
+    dir + name
+  } else {
+    dir + "/" + name
+  }
+}
+
+///| Load or atomically initialize a persistent anonymous P-256 identity in `id_dir`.
+///| Enforces `0700` on `id_dir` (refusing symlinks), `0600` on `cert.der` / `key.x963`,
+///| exclusive `identity.lock` via `fs_ops::flock_try_exclusive`, `O_NOFOLLOW` reads via
+///| `fs_ops::read_under_nofollow`, and strict separation between missing files (create fresh)
+///| vs corrupted/permission/symlink/I/O errors (fail without overwriting).
+pub fn load_or_create_identity(
+  id_dir : String,
+  common_name : String,
+  clock : ClockPort,
+  random : RandomPort,
+) -> Result[PeerIdentity, AirDropError] {
+  match fs_ops::lstat(id_dir) {
+    Ok(st) => {
+      match st.kind {
+        fs_ops::FileKind::Link => return Err(AirDropError::Io("id_dir must not be a symlink"))
+        fs_ops::FileKind::Dir => ()
+        _ => return Err(AirDropError::Io("id_dir is not a directory"))
+      }
+    }
+    Err(fs_ops::FsError::NotFound) => {
+      match fs_ops::mkdir_p(id_dir, 448) { // 0700
+        Ok(_) => ()
+        Err(e) => return Err(AirDropError::Io("mkdir id_dir: " + e.message()))
+      }
+    }
+    Err(e) => return Err(AirDropError::Io("lstat id_dir: " + e.message()))
+  }
+  match fs_ops::lstat(id_dir) {
+    Ok(st) => {
+      match st.kind {
+        fs_ops::FileKind::Dir => ()
+        _ => return Err(AirDropError::Io("id_dir must be a real directory"))
+      }
+    }
+    Err(e) => return Err(AirDropError::Io("lstat id_dir: " + e.message()))
+  }
+  match fs_ops::chmod(id_dir, 448) {
+    Ok(_) => ()
+    Err(e) => return Err(AirDropError::Io("chmod id_dir: " + e.message()))
+  }
+  let lock_path = join_path(id_dir, identity_lock_name)
+  let lock_opt = match fs_ops::flock_try_exclusive(lock_path, true, true) {
+    Ok(l) => l
+    Err(e) => return Err(AirDropError::Io("flock identity.lock: " + e.message()))
+  }
+  let lock = match lock_opt {
+    Some(l) => l
+    None => return Err(AirDropError::Io("identity.lock is already held by another process"))
+  }
+  let result = load_or_create_identity_locked(id_dir, common_name, clock, random)
+  let _ = lock.unlock()
+  result
+}
+
+fn verify_identity_file_mode(id_dir : String, rel : String) -> Result[Unit, AirDropError] {
+  let st = match fs_ops::stat_under_nofollow(id_dir, rel) {
+    Ok(s) => s
+    Err(e) => return Err(AirDropError::Io("stat " + rel + ": " + e.message()))
+  }
+  match st.kind {
+    fs_ops::FileKind::File => ()
+    _ => return Err(AirDropError::Io(rel + " must be a regular file"))
+  }
+  if (st.mode & 511) != 384 { // (mode & 0o777) != 0o600
+    return Err(AirDropError::Io(rel + " must have 0600 permissions"))
+  }
+  Ok(())
+}
+
+fn load_or_create_identity_locked(
+  id_dir : String,
+  common_name : String,
+  clock : ClockPort,
+  random : RandomPort,
+) -> Result[PeerIdentity, AirDropError] {
+  let existing_cert = fs_ops::read_under_nofollow(id_dir, identity_cert_name, 0L, 1048576L)
+  let existing_key = fs_ops::read_under_nofollow(id_dir, identity_key_name, 0L, 1048576L)
+  match (existing_cert, existing_key) {
+    (Ok(cert_res), Ok(key_res)) => {
+      verify_identity_file_mode(id_dir, identity_cert_name)?
+      verify_identity_file_mode(id_dir, identity_key_name)?
+      verify_identity_pair(cert_res.data, key_res.data)
+    }
+    (Err(fs_ops::FsError::NotFound), Err(fs_ops::FsError::NotFound)) => {
+      let fresh = generate_ephemeral_identity(common_name, clock, random)?
+      match fs_ops::write_atomic_under_nofollow(id_dir, identity_cert_name, fresh.cert_der, 384) { // 0600
+        Ok(_) => ()
+        Err(e) => return Err(AirDropError::Io("write cert.der: " + e.message()))
+      }
+      match fs_ops::write_atomic_under_nofollow(id_dir, identity_key_name, fresh.x963_private_key, 384) { // 0600
+        Ok(_) => ()
+        Err(e) => return Err(AirDropError::Io("write key.x963: " + e.message()))
+      }
+      Ok(fresh)
+    }
+    (Err(fs_ops::FsError::NotFound), Ok(_)) | (Ok(_), Err(fs_ops::FsError::NotFound)) =>
+      Err(AirDropError::InvalidProtocol("incomplete identity files in id_dir"))
+    (Err(e), _) => Err(AirDropError::Io("read cert.der: " + e.message()))
+    (_, Err(e)) => Err(AirDropError::Io("read key.x963: " + e.message()))
+  }
+}

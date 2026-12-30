@@ -149,20 +149,206 @@ pub fn wb_classify_dropped_file(name : String) -> (String, String, Bool) {
   }
 }
 
-fn wb_video_poster_key(m : comma_app_state::AppModel, n : comma_board::BoardNode) -> String {
-  match n.video {
-    Some(v) =>
-      match v.poster_path {
-        Some(pp) if pp != "" => wb_resolve_image_key(m, pp)
-        _ => wb_resolve_image_key(m, n.asset.file_path)
-      }
-    None => wb_resolve_image_key(m, n.asset.file_path)
+///|
+/// Authoritative check for video file paths (case-insensitive, ignoring `?query` / `#fragment`).
+/// Video files must never be fetched wholesale via `MoreCmd::LoadMedia` or fed to `ui::add_image`.
+pub fn wb_is_video_path(path : String) -> Bool {
+  if path == "" {
+    return false
+  }
+  let mut end = path.length()
+  for i in 0..<path.length() {
+    let cu = path.code_unit_at(i)
+    if cu == 0x3F || cu == 0x23 {
+      end = i
+      break
+    }
+  }
+  let clean = if end < path.length() { path.slice(0, end) } else { path }
+  let lower = wb_ascii_lower(clean)
+  lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".mov") || lower.ends_with(".m4v")
+}
+
+///|
+/// Authoritative extraction of `(natural_w, natural_h, duration_ms)` from `player::MediaStatus`.
+/// `st.duration` is already in milliseconds (never multiplied by 1000).
+pub fn wb_video_metrics_from_status(st : player::MediaStatus) -> (Int, Int, Int) {
+  let dur_ms = if st.duration > 0.0 && st.duration.is_finite() {
+    let r = st.duration.round().to_int()
+    if r > 0 { r } else { 0 }
+  } else {
+    0
+  }
+  let (nw, nh) = if st.width >= 1.0 && st.width.is_finite() && st.height >= 1.0 && st.height.is_finite() {
+    let w = st.width.round().to_int()
+    let h = st.height.round().to_int()
+    if w >= 1 && h >= 1 { (w, h) } else { (1280, 720) }
+  } else {
+    (1280, 720)
+  }
+  (nw, nh, dur_ms)
+}
+
+///|
+/// Pure playback tick step for a video node. Returns `(next_playhead_ms, keep_playing, seek_to_loop_start)`.
+/// When a native decoder is attached (`has_native && media_matches`):
+/// - `st.state < 0`: stops playback safely.
+/// - `st.state == 0 || st.buffering`: holds `cur_ph` without fake clock advance.
+/// - `st.state == 1 && st.playing && !st.buffering`: advances from real `st.position`.
+/// When `has_native == false` (headless Tester): retains deterministic `+16ms * rate` stepping.
+pub fn wb_video_tick_step(
+  cur_ph : Int,
+  ts : Int,
+  te : Int,
+  rate : Double,
+  loop_play : Bool,
+  has_native : Bool,
+  media_matches : Bool,
+  st : player::MediaStatus,
+) -> (Int, Bool, Bool) {
+  if has_native && media_matches {
+    if st.state < 0 {
+      return (cur_ph, false, false)
+    }
+    if st.ended {
+      return if loop_play { (ts, true, true) } else { (te, false, false) }
+    }
+    if st.state == 0 || st.buffering || !(st.state == 1 && st.playing) {
+      return (cur_ph, true, false)
+    }
+    let at = st.position.to_int()
+    let next_ph = if at < ts { ts } else { at }
+    if next_ph >= te {
+      if loop_play { (ts, true, true) } else { (te, false, false) }
+    } else {
+      (next_ph, true, false)
+    }
+  } else {
+    let next_ph = cur_ph + (16.0 * rate + 0.5).to_int().max(1)
+    if next_ph >= te {
+      if loop_play { (ts, true, true) } else { (te, false, false) }
+    } else {
+      (next_ph, true, false)
+    }
   }
 }
 
-// Cached 12-frame filmstrip image keys per video (keyed by `file_path`, falling back to poster key in offline demos).
+fn wb_local_video_poster_key(slot : Option[comma_app_state::BoardSlot], n : comma_board::BoardNode) -> String {
+  match slot {
+    Some(s) => {
+      match s.video_posters.get(n.id) {
+        Some(k) if k != "" => return k
+        _ => ()
+      }
+      if n.asset.file_path != "" {
+        match s.video_posters.get(n.asset.file_path) {
+          Some(k) if k != "" => return k
+          _ => ()
+        }
+      }
+      match s.video_source_keys.get(n.id) {
+        Some(mk) if mk != "" =>
+          match s.video_posters.get(mk) {
+            Some(k) if k != "" => return k
+            _ => ()
+          }
+        _ => ()
+      }
+      ""
+    }
+    None => ""
+  }
+}
+
+fn wb_video_poster_pair(
+  m : comma_app_state::AppModel,
+  slot : Option[comma_app_state::BoardSlot],
+  n : comma_board::BoardNode,
+) -> (String, String) {
+  let local_k = wb_local_video_poster_key(slot, n)
+  match n.video {
+    Some(v) =>
+      match v.poster_path {
+        Some(pp) if pp != "" && !wb_is_video_path(pp) => {
+          let remote_k = wb_resolve_image_key(m, pp)
+          if remote_k != pp || !pp.starts_with("/uploads/") {
+            return (remote_k, local_k)
+          }
+          if local_k != "" {
+            return (local_k, "")
+          }
+          return ("", "")
+        }
+        _ => ()
+      }
+    None => ()
+  }
+  if local_k != "" {
+    return (local_k, "")
+  }
+  // Compatibility fallback ONLY when `file_path` is not a video file (e.g. offline tests storing a pre-registered image key).
+  if n.asset.file_path != "" && !wb_is_video_path(n.asset.file_path) {
+    return (wb_resolve_image_key(m, n.asset.file_path), "")
+  }
+  ("", "")
+}
+
+pub fn wb_video_poster_key(
+  m : comma_app_state::AppModel,
+  n : comma_board::BoardNode,
+  slot? : comma_app_state::BoardSlot,
+) -> String {
+  wb_video_poster_pair(m, slot, n).0
+}
+
+// Cached 12-frame filmstrip image keys per video (bounded 24-entry LRU; frees `"mem:wb-film/..."` GPU textures on evict/forget).
+let wb_filmstrip_lru_cap : Int = 24
 let wb_filmstrip_cache : Map[String, Array[String]] = Map::new()
+let wb_filmstrip_lru : Array[String] = []
 let wb_filmstrip_rev : signals::Signal[Int] = signals::signal(0)
+
+fn wb_forget_filmstrip_gpu_keys(keys : Array[String]) -> Unit {
+  for k in keys {
+    if k.starts_with("mem:wb-film/") {
+      ui::forget_image(k)
+    }
+  }
+}
+
+fn wb_touch_filmstrip_lru(cache_key : String) -> Unit {
+  if cache_key == "" {
+    return
+  }
+  let next : Array[String] = []
+  for k in wb_filmstrip_lru {
+    if k != cache_key {
+      next.push(k)
+    }
+  }
+  next.push(cache_key)
+  wb_filmstrip_lru.clear()
+  for k in next {
+    wb_filmstrip_lru.push(k)
+  }
+  while wb_filmstrip_lru.length() > wb_filmstrip_lru_cap {
+    let oldest = wb_filmstrip_lru.remove(0)
+    match wb_filmstrip_cache.get(oldest) {
+      Some(keys) => {
+        wb_forget_filmstrip_gpu_keys(keys)
+        wb_filmstrip_cache.remove(oldest)
+      }
+      None => ()
+    }
+  }
+}
+
+fn wb_flush_retired_video_posters(m : comma_app_state::AppModel) -> Unit {
+  for k in m.more.whiteboard.take_retired_video_poster_keys() {
+    if k.starts_with("mem:wb-vposter/") {
+      ui::forget_image(k)
+    }
+  }
+}
 
 fn wb_filmstrip_cache_key(m : comma_app_state::AppModel, n : comma_board::BoardNode) -> String {
   if n.asset.file_path != "" { n.asset.file_path } else { wb_video_poster_key(m, n) }
@@ -174,25 +360,58 @@ pub fn wb_register_filmstrip_frames(cache_key : String, frame_keys : Array[Strin
   if cache_key == "" {
     return
   }
+  match wb_filmstrip_cache.get(cache_key) {
+    Some(prev) => {
+      for pk in prev {
+        if pk.starts_with("mem:wb-film/") && !frame_keys.contains(pk) {
+          ui::forget_image(pk)
+        }
+      }
+    }
+    None => ()
+  }
   wb_filmstrip_cache[cache_key] = frame_keys
+  wb_touch_filmstrip_lru(cache_key)
   wb_filmstrip_rev.set(signals::untracked(fn() { wb_filmstrip_rev.get() }) + 1)
 }
 
 ///|
-/// Removes cached filmstrip frame references for `cache_key`.
+/// Removes cached filmstrip frame references for `cache_key` and releases `"mem:wb-film/..."` GPU textures.
 pub fn wb_forget_filmstrip_frames(cache_key : String) -> Unit {
-  if wb_filmstrip_cache.contains(cache_key) {
-    wb_filmstrip_cache.remove(cache_key)
-    wb_filmstrip_rev.set(signals::untracked(fn() { wb_filmstrip_rev.get() }) + 1)
+  match wb_filmstrip_cache.get(cache_key) {
+    Some(keys) => {
+      wb_forget_filmstrip_gpu_keys(keys)
+      wb_filmstrip_cache.remove(cache_key)
+      let keep : Array[String] = []
+      for k in wb_filmstrip_lru {
+        if k != cache_key {
+          keep.push(k)
+        }
+      }
+      wb_filmstrip_lru.clear()
+      for k in keep {
+        wb_filmstrip_lru.push(k)
+      }
+      wb_filmstrip_rev.set(signals::untracked(fn() { wb_filmstrip_rev.get() }) + 1)
+    }
+    None => ()
   }
 }
 
-fn wb_filmstrip_tile_key(m : comma_app_state::AppModel, n : comma_board::BoardNode, idx : Int) -> (String, Bool) {
+fn wb_filmstrip_tile_key(
+  m : comma_app_state::AppModel,
+  n : comma_board::BoardNode,
+  idx : Int,
+  slot? : comma_app_state::BoardSlot,
+) -> (String, Bool) {
   let _ = wb_filmstrip_rev.get()
   let ck = wb_filmstrip_cache_key(m, n)
   match wb_filmstrip_cache.get(ck) {
-    Some(keys) if idx >= 0 && idx < keys.length() && keys[idx] != "" => (keys[idx], true)
-    _ => (wb_video_poster_key(m, n), false)
+    Some(keys) if idx >= 0 && idx < keys.length() && keys[idx] != "" => {
+      wb_touch_filmstrip_lru(ck)
+      (keys[idx], true)
+    }
+    _ => (wb_video_poster_key(m, n, slot?=slot), false)
   }
 }
 
@@ -407,7 +626,7 @@ pub fn wb_resolve_image_key(m : comma_app_state::AppModel, path : String) -> Str
 // that is here; till then, where it came from the chat, the picture the chat drew, decoded already.
 fn wb_node_picture(m : comma_app_state::AppModel, slot : comma_app_state::BoardSlot, n : comma_board::BoardNode) -> (String, String) {
   if n.is_video() {
-    return (wb_video_poster_key(m, n), "")
+    return wb_video_poster_pair(m, Some(slot), n)
   }
   if n.asset.file_path == "" {
     match slot.local_previews.get(n.id) {
@@ -884,28 +1103,31 @@ let wb_editor_min_w : Double = 340.0
 
 let wb_editor_max_w : Double = 780.0
 
-// Its header's tiers by the bar's width: the clip's title from 480pt (540pt while trimmed so Reset trim keeps room),
-// Split's words from 660pt (700pt while trimmed), speed and loop from 420pt (below, the header keeps undo, redo, split,
-// the transport, mute and close, none overlapping).
-let wb_editor_titled_from : Double = 480.0
+// Its header's tiers by the bar's width: Split & Reset show words from 480pt/520pt, title from 580pt (680pt while
+// trimmed so title + Split + Reset keep breathing room), total duration from 460pt, speed and loop from 440pt.
+let wb_editor_titled_from : Double = 580.0
 
-let wb_editor_titled_trimmed_from : Double = 540.0
+let wb_editor_titled_trimmed_from : Double = 680.0
 
-let wb_editor_worded_from : Double = 660.0
+let wb_editor_worded_from : Double = 480.0
 
-let wb_editor_worded_trimmed_from : Double = 700.0
+let wb_editor_worded_trimmed_from : Double = 520.0
 
-let wb_editor_full_from : Double = 420.0
+let wb_editor_total_from : Double = 460.0
+
+let wb_editor_full_from : Double = 440.0
 
 // The playhead's timecode pill (`00:00.0`, 11pt medium): 20pt tall, 56pt wide.
 let wb_editor_pill_h : Double = 20.0
 
 let wb_editor_pill_w : Double = 56.0
 
-// The filmstrip's trim handles: 10pt wide, taken 16pt either side; its tiles, evenly sampled across the clip.
+// The filmstrip's trim handles: 10pt wide, asymmetric hit slop (6pt outer, 2pt inner); tiles sampled across the clip.
 let wb_trim_handle_w : Double = 10.0
 
-let wb_trim_slop : Double = 16.0
+let wb_trim_outer_slop : Double = 6.0
+
+let wb_trim_inner_slop : Double = 2.0
 
 let wb_film_tiles : Int = 12
 
@@ -999,24 +1221,6 @@ fn wb_ruler_dot_rects(duration_ms : Int, track_w : Double, tall : Double, pill_x
       out.push(paint::rect(x - 1.0, (tall - 2.0) * 0.5, 2.0, 2.0, color=ink, corners=(1.0, 1.0, 1.0, 1.0)))
     }
     t = t + step
-  }
-  out
-}
-
-// Subtle bottom dark scrim gradient for the on-card hover video player bar (.Paint only, zero layout).
-fn wb_card_scrim_rects(w : Double, h : Double) -> Array[paint::Rect] {
-  let out : Array[paint::Rect] = []
-  if w <= 0.0 || h <= 0.0 {
-    return out
-  }
-  let base = 0x111318FFL
-  let alphas : Array[Double] = [0.02, 0.08, 0.16, 0.28, 0.42, 0.56, 0.66, 0.72]
-  let n = alphas.length()
-  let band_h = h / n.to_double()
-  for i in 0..<n {
-    let y0 = i.to_double() * band_h
-    let bh = if i == n - 1 { h - y0 } else { band_h + 0.5 }
-    out.push(paint::rect(0.0, y0, w, bh, color=comma_ui::alpha(base, alphas[i])))
   }
   out
 }
@@ -1746,13 +1950,65 @@ pub fn whiteboard_selection_pills_node(shell : view::View, m : comma_app_state::
           .width(view::Live::Is(Some(24.0)))
           .height(view::Live::Is(Some(24.0)))
           .shrink(view::Live::Is(0.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
           .radius(view::Live::Is(comma_tokens::radius_sm))
           .clips(view::Live::Is(true))
           .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
           .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
           let raw_key = if sel.media_key != "" { sel.media_key } else { sel.file_path }
-          if raw_key != "" {
-            let req_pill : Map[String, Bool] = Map::new()
+          let opt_slot = signals::untracked(fn() { m.more.whiteboard.slots.get(sel.board_id) })
+          let opt_node = match opt_slot {
+            Some(s) => s.engine.find_node(sel.node_id)
+            None => None
+          }
+          let is_vid = match opt_node {
+            Some(n) => n.is_video()
+            None => wb_is_video_path(raw_key)
+          }
+          let req_pill : Map[String, Bool] = Map::new()
+          if is_vid {
+            let poster_load_path = match opt_node {
+              Some(n) =>
+                match n.video {
+                  Some(v) =>
+                    match v.poster_path {
+                      Some(pp) if pp != "" && !wb_is_video_path(pp) => pp
+                      _ => ""
+                    }
+                  None => ""
+                }
+              None => ""
+            }
+            if poster_load_path != "" {
+              thumb.reacts(fn() { m.media_of(wb_media_key_for_path(poster_load_path)) is None }, fn(unread : Bool) {
+                if unread { wb_ensure_media_loaded(m, req_pill, poster_load_path) }
+              })
+            }
+            let pill_vid_key = fn() -> String {
+              match opt_slot {
+                Some(s) => {
+                  let _ = s.paint_rev.get()
+                  let _ = s.chrome_rev.get()
+                  match s.engine.find_node(sel.node_id) {
+                    Some(n) => wb_video_poster_key(m, n, slot=s)
+                    None => ""
+                  }
+                }
+                None => ""
+              }
+            }
+            let _ = thumb
+            .image(view::Live::By(fn() {
+              let k = pill_vid_key()
+              if k == "" { None } else { Some((k, "", 256)) }
+            }))
+            .image_covers(view::Live::Is(true))
+            .image_fades(view::Live::Is(false))
+            thumb.show(fn() { pill_vid_key() == "" }, at_once=true, fn(iv : view::View) -> Unit {
+              let _ = comma_ui::icon_node(iv, ic("VideoIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
+            })
+          } else if raw_key != "" {
             thumb.reacts(fn() { m.media_of(wb_media_key_for_path(raw_key)) is None }, fn(unread : Bool) {
               if unread { wb_ensure_media_loaded(m, req_pill, raw_key) }
             })
@@ -1969,17 +2225,33 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
     m.close_board_ws(board_id)
   })
 
-  // Ensure all board image nodes' Group VFS files (`/uploads/...`) are fetched via `MoreCmd::LoadMedia` (deduped)
-  // and backfill decoded natural dimensions (w, h) to preserve real aspect ratios (e.g. 16:9 never squished to 1:1!).
+  // Ensure board image nodes and video poster images (`/uploads/...`) are fetched via `MoreCmd::LoadMedia` (deduped)
+  // — NEVER fetch video `.mp4`/`.mov`/`.webm`/`.m4v` files wholesale via `LoadMedia` — and backfill decoded image dims.
   let requested_media : Map[String, Bool] = Map::new()
   p.reacts(fn() {
     let rev = slot.chrome_rev.get()
     let mut media_ready = 0
     for n in eng.doc.nodes {
-      if n.asset.file_path != "" {
-        let mk = wb_media_key_for_path(n.asset.file_path)
-        if m.media_of(mk) is Some(comma_app_state::MediaState::MediaHere(_, _)) {
-          media_ready = media_ready + 1
+      if !n.is_video() {
+        if n.asset.file_path != "" && !wb_is_video_path(n.asset.file_path) {
+          let mk = wb_media_key_for_path(n.asset.file_path)
+          if m.media_of(mk) is Some(comma_app_state::MediaState::MediaHere(_, _)) {
+            media_ready = media_ready + 1
+          }
+        }
+      } else {
+        match n.video {
+          Some(v) =>
+            match v.poster_path {
+              Some(pp) if pp != "" && !wb_is_video_path(pp) => {
+                let mk = wb_media_key_for_path(pp)
+                if m.media_of(mk) is Some(comma_app_state::MediaState::MediaHere(_, _)) {
+                  media_ready = media_ready + 1
+                }
+              }
+              _ => ()
+            }
+          None => ()
         }
       }
     }
@@ -1987,11 +2259,22 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
   }, fn(_pair : (Int, Int)) {
     let mut resized = false
     for n in eng.doc.nodes {
-      wb_ensure_media_loaded(m, requested_media, n.asset.file_path)
+      if !n.is_video() && !wb_is_video_path(n.asset.file_path) {
+        wb_ensure_media_loaded(m, requested_media, n.asset.file_path)
+      }
       match n.video {
         Some(v) =>
           match v.poster_path {
-            Some(pp) if pp != "" => wb_ensure_media_loaded(m, requested_media, pp)
+            Some(pp) if pp != "" && !wb_is_video_path(pp) => {
+              wb_ensure_media_loaded(m, requested_media, pp)
+              let pmk = wb_media_key_for_path(pp)
+              if signals::untracked(fn() { m.media_of(pmk) }) is Some(comma_app_state::MediaState::MediaHere(_, _)) {
+                slot.video_poster_bytes.remove(n.id)
+                if n.asset.file_path != "" {
+                  slot.video_poster_bytes.remove(n.asset.file_path)
+                }
+              }
+            }
             _ => ()
           }
         None => ()
@@ -2835,11 +3118,19 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
   // decoder runs (a Tester, a host without native views) the clock alone moves the playhead over the poster.
   let media = player::Media::new(key="comma-board-media/" + board_id)
   let media_node : signals::Ref[String] = signals::ref_new("")
+  let media_warm_id : signals::Ref[String] = signals::ref_new("")
+  let poster_warm_id : signals::Ref[String] = signals::ref_new("")
+  let poster_warm_seq : signals::Ref[Int] = signals::ref_new(0)
   let media_key : signals::Signal[String] = signals::signal("")
+  let media_had_bytes : signals::Signal[Bool] = signals::signal(false)
   let media_reader : signals::Ref[Option[SpanReader]] = signals::ref_new(None)
   let media_playing : signals::Ref[Bool] = signals::ref_new(false)
   // (a frame asked of the player for Extract frame: its view and its node, one at a time)
   let grab_going : signals::Ref[Option[(ui::NativeView, String)]] = signals::ref_new(None)
+  // (silent background poster capture for videos missing `poster_path`: view, node_id, file_path, seq)
+  let poster_grab : signals::Ref[Option[(ui::NativeView, String, String, Int)]] = signals::ref_new(None)
+  let poster_grab_seq : signals::Ref[Int] = signals::ref_new(0)
+  let poster_attempted : Map[String, Bool] = Map::new()
   // (serial 12-frame lazy filmstrip grab: its view, cache_key, tile index, generation seq)
   let filmstrip_grab : signals::Ref[Option[(ui::NativeView, String, Int, Int)]] = signals::ref_new(None)
   let filmstrip_grab_seq : signals::Ref[Int] = signals::ref_new(0)
@@ -2850,33 +3141,77 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
       None => ()
     }
     grab_going.v = None
+    match poster_grab.v {
+      Some((pg, _, _, _)) => pg.give_up_grab()
+      None => ()
+    }
+    poster_grab.v = None
     match filmstrip_grab.v {
       Some((fg, _, _, _)) => fg.give_up_grab()
       None => ()
     }
     filmstrip_grab.v = None
+    poster_warm_id.v = ""
     if media_node.v != "" {
       media.close()
       media_node.v = ""
       media_reader.v = None
       media_playing.v = false
       media_key.set("")
+      if signals::untracked(fn() { media_had_bytes.get() }) {
+        media_had_bytes.set(false)
+      }
     }
   }
-  let _ = p.owns(media_close)
+  let _ = p.owns(fn() {
+    media_close()
+    wb_flush_retired_video_posters(m)
+  })
+  wb_flush_retired_video_posters(m)
+  p.reacts(fn() { m.more.whiteboard.slots_rev.get() }, fn(_r : Int) {
+    wb_flush_retired_video_posters(m)
+  }, at_start=false)
   p.reacts(fn() {
     let k = media_key.get()
     if k == "" { [] } else { m.media_spans_of(k) }
   }, fn(rows : Array[(Int64, comma_app_state::SpanRead)]) {
+    if !signals::untracked(fn() { media_had_bytes.get() }) {
+      for row in rows {
+        match row.1 {
+          comma_app_state::SpanRead::SpanHere(b, total) if b.length() > 0 && total > 0L => {
+            media_had_bytes.set(true)
+            break
+          }
+          _ => ()
+        }
+      }
+    }
     match media_reader.v {
       Some(r) => r.take(m, rows)
       None => ()
     }
   })
-  // (the player brought to what the board says: on the video playing, else the one edited, else none)
+  let poster_warmup_kick : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  // (the player brought to what the board says: playing video, else edited video, else warm-paused video, else silent poster warmup)
   let media_follow = fn() {
     let pid = signals::untracked(fn() { video_playing_id.get() })
-    let want = if pid != "" { pid } else { signals::untracked(fn() { video_editor_id.get() }) }
+    let ed_id = signals::untracked(fn() { video_editor_id.get() })
+    if pid != "" {
+      media_warm_id.v = pid
+      poster_warm_id.v = ""
+    } else if ed_id != "" {
+      media_warm_id.v = ed_id
+      poster_warm_id.v = ""
+    }
+    let want = if pid != "" {
+      pid
+    } else if ed_id != "" {
+      ed_id
+    } else if media_warm_id.v != "" {
+      media_warm_id.v
+    } else {
+      poster_warm_id.v
+    }
     let found = match eng.find_node(want) {
       Some(n) if n.is_video() && n.asset.file_path != "" && !wb_is_running(n) =>
         match n.video {
@@ -2886,19 +3221,40 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
       _ => None
     }
     match found {
-      None => media_close()
+      None => {
+        media_warm_id.v = ""
+        media_close()
+      }
       Some((n, v)) =>
         signals::untracked(fn() {
           let ph = video_playhead_ms.get()
+          let should = pid == n.id
           if media_node.v != n.id {
+            let keep_poster_warm = poster_warm_id.v == n.id && pid == "" && ed_id == ""
             media_close()
+            if keep_poster_warm {
+              poster_warm_id.v = n.id
+            }
             let key = wb_media_key_for_path(n.asset.file_path)
             let reader = SpanReader::{ key, asks: [] }
             media_reader.v = Some(reader)
             media_node.v = n.id
             media_key.set(key)
             let mime = if n.asset.mime_type != "" { n.asset.mime_type } else { media_mime(n.title) }
-            media.open(stream_track(m, reader, n.title, mime), start=ph.to_double(), play=false)
+            media.open(stream_track(m, reader, n.title, mime), start=ph.to_double(), play=should)
+            media_playing.v = should
+          } else {
+            if should && !media_playing.v {
+              media.seek(ph.to_double())
+              match media.native() {
+                Some(nat) => nat.play()
+                None => ()
+              }
+              media_playing.v = true
+            } else if !should && media_playing.v {
+              media.pause()
+              media_playing.v = false
+            }
           }
           if (media.speed() - v.playback_rate).abs() > 0.01 {
             media.set_speed(v.playback_rate)
@@ -2906,18 +3262,54 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           if media.volume().1 != v.muted {
             media.toggle_mute()
           }
-          let should = pid == n.id
-          if should && !media_playing.v {
-            media.seek(ph.to_double())
-            match media.native() {
-              Some(nat) => nat.play()
-              None => ()
-            }
-          } else if !should && media_playing.v {
-            media.pause()
-          }
-          media_playing.v = should
         })
+    }
+  }
+  poster_warmup_kick.v = fn() {
+    if signals::untracked(fn() { video_playing_id.get() }) != "" ||
+      signals::untracked(fn() { video_editor_id.get() }) != "" ||
+      poster_warm_id.v != "" ||
+      grab_going.v is Some(_) ||
+      poster_grab.v is Some(_) {
+      return
+    }
+    for n in eng.doc.nodes {
+      if n.is_video() && n.asset.file_path != "" && !wb_is_running(n) && !poster_attempted.contains(n.asset.file_path) {
+        let missing_poster = match n.video {
+          Some(v) =>
+            match v.poster_path {
+              Some(pp) if pp != "" => false
+              _ => wb_local_video_poster_key(Some(slot), n) == ""
+            }
+          None => false
+        }
+        if missing_poster {
+          // Yield an idle warm-paused player so it never starves poster self-healing on other videos.
+          if media_node.v != "" {
+            media_warm_id.v = ""
+            media_close()
+          }
+          poster_attempted[n.asset.file_path] = true
+          poster_warm_id.v = n.id
+          let seq = poster_warm_seq.v + 1
+          poster_warm_seq.v = seq
+          media_follow()
+          // In headless Tester (no native decoder), release immediately so idle_2s stays 0.
+          if signals::untracked(fn() { media.native() }) is None {
+            poster_warm_id.v = ""
+            media_close()
+            return
+          }
+          let _ = ui::after(p, 3000.0, fn() {
+            if poster_warm_id.v == n.id && poster_warm_seq.v == seq {
+              poster_warm_id.v = ""
+              media_close()
+              (poster_warmup_kick.v)()
+            }
+          })
+          return
+        }
+      }
     }
   }
   // (the player sent to `ms` of the video it holds: about there at once while a hand scrubs, exactly once let go)
@@ -2990,12 +3382,76 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
   p.reacts(fn() {
     let k = media_key.get()
     let st = media.status()
-    if k != "" && st.state == 1 && st.width > 0.0 && st.height > 0.0 { media_node.v } else { "" }
-  }, fn(id : String) {
+    let had_bytes = media_had_bytes.get()
+    if k != "" && st.state == 1 && st.width > 0.0 && st.height > 0.0 {
+      (media_node.v, st.duration, st.width, st.height, had_bytes)
+    } else {
+      ("", 0.0, 0.0, 0.0, false)
+    }
+  }, fn(ready : (String, Double, Double, Double, Bool)) {
+    let id = ready.0
     if signals::untracked(fn() { media_shown.get() }) != id {
       media_shown.set(id)
     }
     if id != "" {
+      // Self-heal historical duration/dimension skew ONLY once real stream bytes have been decoded.
+      if ready.4 {
+        match signals::untracked(fn() { media.native() }) {
+          Some(nat) if media_node.v == id && nat.id() != 0 => {
+            let st = signals::untracked(fn() { media.status() })
+            let (rnw, rnh, rdur) = wb_video_metrics_from_status(st)
+            if eng.sync_video_media_metadata(id, rdur, rnw, rnh, wb_now_ms(m)) {
+              slot.bump_chrome()
+              if !is_read_only() {
+                m.save_board(board_id)
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      // Self-heal missing poster on ready video node when no user extract/filmstrip grab is active.
+      if grab_going.v is None && filmstrip_grab.v is None && poster_grab.v is None {
+        match eng.find_node(id) {
+          Some(n) if n.is_video() && n.asset.file_path != "" =>
+            match n.video {
+              Some(v) => {
+                let has_remote = match v.poster_path { Some(pp) if pp != "" => true; _ => false }
+                let has_local = wb_local_video_poster_key(Some(slot), n) != ""
+                let allow_grab = poster_warm_id.v == id || !poster_attempted.contains(n.asset.file_path)
+                if !has_remote && !has_local && allow_grab {
+                  match signals::untracked(fn() { media.native() }) {
+                    Some(nat) if media_node.v == id && nat.id() != 0 => {
+                      poster_attempted[n.asset.file_path] = true
+                      let seq = poster_grab_seq.v + 1
+                      poster_grab_seq.v = seq
+                      let at = v.effective_trim().0.to_double()
+                      nat.grab_frame(at)
+                      poster_grab.v = Some((nat, id, n.asset.file_path, seq))
+                      let _ = ui::after(p, 3000.0, fn() {
+                        match poster_grab.v {
+                          Some((pg, pg_nid, _, pseq)) if pseq == seq => {
+                            pg.give_up_grab()
+                            poster_grab.v = None
+                            if poster_warm_id.v == pg_nid {
+                              poster_warm_id.v = ""
+                              media_close()
+                              (poster_warmup_kick.v)()
+                            }
+                          }
+                          _ => ()
+                        }
+                      })
+                    }
+                    _ => ()
+                  }
+                }
+              }
+              None => ()
+            }
+          _ => ()
+        }
+      }
       (filmstrip_kick.v)()
     }
   })
@@ -3017,10 +3473,50 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
   let extract_poster = fn(nid : String) {
     match eng.find_node(nid) {
       Some(n) if n.is_video() => {
-        let poster_src = match n.video { Some(v) => match v.poster_path { Some(pp) if pp != "" => pp; _ => n.asset.file_path }; None => n.asset.file_path }
-        match signals::untracked(fn() { m.media_of(wb_media_key_for_path(poster_src)) }) {
-          Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => extract_bytes(nid, bytes)
-          _ => {
+        let mut found : Option[Bytes] = None
+        match n.video {
+          Some(v) =>
+            match v.poster_path {
+              Some(pp) if pp != "" && !wb_is_video_path(pp) =>
+                match signals::untracked(fn() { m.media_of(wb_media_key_for_path(pp)) }) {
+                  Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => found = Some(bytes)
+                  _ => ()
+                }
+              _ => ()
+            }
+          None => ()
+        }
+        if found is None {
+          match slot.video_poster_bytes.get(n.id) {
+            Some(bytes) if bytes.length() > 0 => found = Some(bytes)
+            _ => ()
+          }
+        }
+        if found is None && n.asset.file_path != "" {
+          match slot.video_poster_bytes.get(n.asset.file_path) {
+            Some(bytes) if bytes.length() > 0 => found = Some(bytes)
+            _ => ()
+          }
+        }
+        if found is None {
+          match slot.video_source_keys.get(n.id) {
+            Some(mk) =>
+              match slot.video_poster_bytes.get(mk) {
+                Some(bytes) if bytes.length() > 0 => found = Some(bytes)
+                _ => ()
+              }
+            None => ()
+          }
+        }
+        if found is None && n.asset.file_path != "" && !wb_is_video_path(n.asset.file_path) {
+          match signals::untracked(fn() { m.media_of(wb_media_key_for_path(n.asset.file_path)) }) {
+            Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => found = Some(bytes)
+            _ => ()
+          }
+        }
+        match found {
+          Some(bytes) => extract_bytes(nid, bytes)
+          None => {
             slot.set_error("whiteboard_video_error_extract")
             slot.bump_chrome()
           }
@@ -3046,31 +3542,72 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           None => ()
         }
       None =>
-        match filmstrip_grab.v {
-          Some((fg, _, _, _)) if fg.id() != x.0 => filmstrip_grab.v = None
-          Some((fg, ck, idx, _)) =>
-            match fg.grabbed() {
+        match poster_grab.v {
+          Some((pg, pg_nid, _, _)) if pg.id() != x.0 => {
+            poster_grab.v = None
+            if poster_warm_id.v == pg_nid {
+              poster_warm_id.v = ""
+              media_close()
+              (poster_warmup_kick.v)()
+            }
+          }
+          Some((pg, pg_nid, pg_path, _)) =>
+            match pg.grabbed() {
               Some(png) => {
-                filmstrip_grab.v = None
+                poster_grab.v = None
                 if png.length() > 0 {
-                  let fk = "mem:wb-film/" + ck + "/" + idx.to_string()
-                  ui::add_image(fk, png)
-                  let arr = match wb_filmstrip_cache.get(ck) {
-                    Some(prev) => prev
-                    None => []
-                  }
-                  while arr.length() <= idx {
-                    arr.push("")
-                  }
-                  arr[idx] = fk
-                  wb_filmstrip_cache[ck] = arr
-                  wb_filmstrip_rev.set(signals::untracked(fn() { wb_filmstrip_rev.get() }) + 1)
+                  let img_key = "mem:wb-vposter/" + pg_path
+                  ui::add_image(img_key, png)
+                  let title = match eng.find_node(pg_nid) { Some(n) => n.title; None => "" }
+                  let _ = m.register_board_video_poster(
+                    board_id,
+                    img_key,
+                    png,
+                    node_id=pg_nid,
+                    file_path=pg_path,
+                    title~,
+                    now_ms=wb_now_ms(m),
+                    upload=!is_read_only(),
+                  )
                 }
-                (filmstrip_kick.v)()
+                if poster_warm_id.v == pg_nid {
+                  poster_warm_id.v = ""
+                  media_close()
+                  (poster_warmup_kick.v)()
+                } else {
+                  (filmstrip_kick.v)()
+                }
               }
               None => ()
             }
-          None => ()
+          None =>
+            match filmstrip_grab.v {
+              Some((fg, _, _, _)) if fg.id() != x.0 => filmstrip_grab.v = None
+              Some((fg, ck, idx, _)) =>
+                match fg.grabbed() {
+                  Some(png) => {
+                    filmstrip_grab.v = None
+                    if png.length() > 0 {
+                      let fk = "mem:wb-film/" + ck + "/" + idx.to_string()
+                      ui::add_image(fk, png)
+                      let arr = match wb_filmstrip_cache.get(ck) {
+                        Some(prev) => prev
+                        None => []
+                      }
+                      while arr.length() <= idx {
+                        arr.push("")
+                      }
+                      arr[idx] = fk
+                      wb_filmstrip_cache[ck] = arr
+                      wb_touch_filmstrip_lru(ck)
+                      wb_filmstrip_rev.set(signals::untracked(fn() { wb_filmstrip_rev.get() }) + 1)
+                    }
+                    (filmstrip_kick.v)()
+                  }
+                  None => ()
+                }
+              None => ()
+            }
         }
     }
   }, at_start=false)
@@ -3079,6 +3616,13 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
     // (one at a time: pressed again while a frame is on its way, nothing more)
     if grab_going.v is Some(_) {
       return
+    }
+    match poster_grab.v {
+      Some((pg, _, _, _)) => {
+        pg.give_up_grab()
+        poster_grab.v = None
+      }
+      None => ()
     }
     match filmstrip_grab.v {
       Some((fg, _, _, _)) => {
@@ -3114,26 +3658,35 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
             } else {
               v.effective_trim()
             }
-            // (the player's own position while it really plays this video; the clock at its speed otherwise)
             let st = signals::untracked(fn() { media.status() })
-            let next_ph = if media_node.v == pid && st.state == 1 && st.playing && !st.buffering {
-              let at = st.position.to_int()
-              if at < ts { ts } else { at }
-            } else {
-              signals::untracked(fn() { video_playhead_ms.get() }) + (16.0 * v.playback_rate + 0.5).to_int().max(1)
-            }
-            if next_ph >= te {
-              if v.loop_play {
-                video_playhead_ms.set(ts)
-                media_seek(ts, true)
-              } else {
-                video_playhead_ms.set(te)
-                video_playing_id.set("")
-                video_tick_running.v = false
-                return
-              }
-            } else {
+            let has_native = signals::untracked(fn() { media.native() }) is Some(_)
+            let cur_ph = signals::untracked(fn() { video_playhead_ms.get() })
+            let (next_ph, keep_playing, seek_loop) = wb_video_tick_step(
+              cur_ph,
+              ts,
+              te,
+              v.playback_rate,
+              v.loop_play,
+              has_native,
+              media_node.v == pid,
+              st,
+            )
+            if next_ph != cur_ph {
               video_playhead_ms.set(next_ph)
+            }
+            if seek_loop {
+              media_seek(ts, true)
+              if !st.playing || st.ended {
+                match signals::untracked(fn() { media.native() }) {
+                  Some(nat) => nat.play()
+                  None => ()
+                }
+              }
+            }
+            if !keep_playing {
+              video_playing_id.set("")
+              video_tick_running.v = false
+              return
             }
           }
           _ => {
@@ -3193,6 +3746,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
   p.reacts(fn() { (video_playing_id.get(), video_editor_id.get(), slot.chrome_rev.get()) }, fn(_x : (String, String, Int)) {
     media_follow()
     (filmstrip_kick.v)()
+    (poster_warmup_kick.v)()
   })
   let single_selected_video = fn() -> Option[(comma_board::BoardNode, comma_board::BoardVideoMeta)] {
     if eng.selected.length() != 1 {
@@ -3304,7 +3858,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           None => (0, 0)
         }
       } else if kind == "video" {
-        (1920, 1080)
+        (1280, 720)
       } else {
         (0, 0)
       }
@@ -4365,6 +4919,8 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                     ]
                   } else if eng.has_reveal_anim(nid) {
                     wb_skeleton_rects(n.w, n.h, canvas_bg())
+                  } else if n.is_video() {
+                    [paint::rect(0.0, 0.0, n.w, n.h, color=comma_ui::colors().bg_quaternary)]
                   } else {
                     wb_checker_rects(n.w, n.h)
                   }
@@ -4553,7 +5109,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               let made = signals::untracked(fn() {
                 match eng.find_node(nid) {
                   Some(n) => {
-                    let key = if n.is_video() { wb_video_poster_key(m, n) } else { wb_resolve_image_key(m, n.asset.file_path) }
+                    let key = if n.is_video() { wb_video_poster_key(m, n, slot=slot) } else { wb_resolve_image_key(m, n.asset.file_path) }
                     let crop = if n.is_video() { comma_board::BoardCrop::full() } else { eng.effective_crop(n) }
                     let zoom = eng.doc.camera.zoom
                     let max_px = comma_board::lod_max_px(n.w * zoom, n.h * zoom, 2.0)
@@ -4663,12 +5219,12 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               let _ = slot.paint_rev.get()
               match find_clone() {
                 Some(cn) => {
-                  let key = wb_resolve_image_key(m, cn.asset.file_path)
+                  let (key, stand_in) = wb_node_picture(m, slot, cn)
                   if key == "" {
                     None
                   } else {
                     let max_px = comma_board::lod_max_px(cn.w * eng.doc.camera.zoom, cn.h * eng.doc.camera.zoom, 2.0)
-                    Some((key, "", max_px))
+                    Some((key, stand_in, max_px))
                   }
                 }
                 None => None
@@ -4678,11 +5234,12 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               let _ = slot.paint_rev.get()
               match find_clone() {
                 Some(cn) => {
-                  let key = wb_resolve_image_key(m, cn.asset.file_path)
+                  let (key, _) = wb_node_picture(m, slot, cn)
                   if key == "" {
                     None
                   } else {
-                    Some((comma_board::image_in_rect(cn.crop, cn.w, cn.h), 0L))
+                    let active_crop = if cn.is_video() { comma_board::BoardCrop::full() } else { cn.crop }
+                    Some((comma_board::image_in_rect(active_crop, cn.w, cn.h), 0L))
                   }
                 }
                 None => None
@@ -4938,10 +5495,11 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
             None => (0.0, 0.0)
           }
         }), exact=true)
-        .rects(view::Live::By(fn() {
-          let (w, h) = wb_told_size(cp)
-          wb_card_scrim_rects(w, h)
-        }))
+        .gradient(view::Live::Is(Some(paint::linear_gradient(
+          from=comma_ui::alpha(0x111318FFL, 0.0),
+          to=comma_ui::alpha(0x111318FFL, 0.72),
+          angle=180.0,
+        ))))
         .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-card-player"))))
         // Consume drags on empty bar background so canvas drag/marquee/deselect never fires underneath.
         let _ = cp.on_drag(fn(_d : view::Drag) -> Unit { () }, whole=true)
@@ -5809,6 +6367,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               enter_sends=true,
               submitted=fn(_typed : String) { run_qe() },
               font_size=comma_tokens::type_mini.size,
+              weight=comma_tokens::weight_regular,
               line=comma_tokens::type_mini.line,
             )
           })
@@ -5956,8 +6515,8 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               lc.show(fn() { ed_w() >= (if trimmed() { wb_editor_titled_trimmed_from } else { wb_editor_titled_from }) }, at_once=true, fn(tw : view::View) -> Unit {
                 let _ = tw.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                 let _ = tw.box(fn(tt : view::View) -> Unit {
-                  // (`max-w-[140px] truncate`)
-                  let _ = tt.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(140.0)))
+                  // (`max-w-[108px] truncate`)
+                  let _ = tt.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(108.0)))
                   let _ = words_node(
                     tt,
                     fn() { match sel_video_sig.get() { Some((n, _)) => n.title; None => "" } },
@@ -5978,7 +6537,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 eng.redo_stack.length() > 0
               }, ["⇧", cmd_glyph, "Z"])
               wb_bar_divider(lc)
-              // (Split worded from 660pt, or 700pt while trimmed so Reset trim + title keep breathing room; icon only below)
+              // (Split worded from 480pt, or 520pt while trimmed so Reset keeps breathing room; icon only below)
               let split_btn = comma_ui::plain_button_node(
                 lc,
                 fn() { msg("whiteboard_video_split") },
@@ -6017,18 +6576,56 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 },
                 radius=fn() { comma_tokens::radius_md },
               )
-              comma_ui::tooltip_node(layer, split_btn, fn() { msg("whiteboard_video_split") }, shortcut=["S"])
+              comma_ui::tooltip_node(
+                layer,
+                split_btn,
+                fn() { if split_off() { msg("whiteboard_video_split_hint") } else { msg("whiteboard_video_split") } },
+                shortcut=["S"],
+              )
               lc.show(trimmed, at_once=true, fn(rv : view::View) -> Unit {
-                let _ = ed_btn(rv, fn() { "ResetIcon" }, fn() { msg("whiteboard_video_reset_trim") }, fn() {
-                  if is_read_only() { return }
-                  match single_selected_video() {
-                    Some((n, _)) => { let _ = m.reset_board_video_trim(board_id, n.id, wb_now_ms(m)) }
-                    None => ()
-                  }
-                }, fn() { false }, fn() { true }, [])
+                let reset_worded = fn() { ed_w() >= wb_editor_worded_trimmed_from }
+                let reset_btn = comma_ui::plain_button_node(
+                  rv,
+                  fn() { msg("whiteboard_video_reset_trim") },
+                  fn() {
+                    if is_read_only() { return }
+                    match single_selected_video() {
+                      Some((n, _)) => { let _ = m.reset_board_video_trim(board_id, n.id, wb_now_ms(m)) }
+                      None => ()
+                    }
+                  },
+                  fn(b : view::View) -> Unit {
+                    let _ = b
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .lies_along(view::Live::Is(view::Lies::Middle))
+                    .height(view::Live::Is(Some(wb_pill_button)))
+                    .min_width(view::Live::Is(Some(wb_pill_button)))
+                    .shrink(view::Live::Is(0.0))
+                    .padding(view::Live::By(fn() {
+                      if reset_worded() {
+                        (comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)
+                      } else {
+                        (comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)
+                      }
+                    }))
+                    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() {
+                      if comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_secondary_hover } else { 0L }
+                    })
+                    b.show(reset_worded, at_once=true, fn(lv : view::View) -> Unit {
+                      let _ = words_node(lv, fn() { msg("whiteboard_video_reset") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+                    })
+                    b.show(fn() { !reset_worded() }, at_once=true, fn(iv : view::View) -> Unit {
+                      let _ = comma_ui::icon_node(iv, ic("ResetIcon"), 16.0, fn() { comma_ui::colors().text_primary })
+                    })
+                  },
+                  radius=fn() { comma_tokens::radius_md },
+                )
+                comma_ui::tooltip_node(layer, reset_btn, fn() { msg("whiteboard_video_reset_trim") })
               })
             })
-            // Middle: the transport, 00:00 ▶ 00:41 (the clip's own time: from its trim's start, to its kept length)
+            // Middle: the transport, ▶ 00:01.6 / 00:01.6 (clip's elapsed time and live kept duration, tenths precision,
+            // fixed-width clock slots so scrubbing and trimming lay nothing out)
             let _ = head.box(fn(cc : view::View) -> Unit {
               let _ = cc
               .row(view::Live::Is(true))
@@ -6036,14 +6633,6 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               .gap(view::Live::Is(comma_tokens::space_sm))
               .shrink(view::Live::Is(0.0))
               .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-video-transport"))))
-              let _ = wb_clock_node(
-                cc,
-                fn() { (video_playhead_ms.get() - video_trim_start_ms.get()).max(0) },
-                false,
-                comma_tokens::type_mini,
-                fn() { comma_ui::colors().text_primary },
-                weight=comma_tokens::weight_medium,
-              )
               let play_btn = comma_ui::plain_button_node(
                 cc,
                 fn() { if video_playing_id.get() == video_editor_id.get() { msg("whiteboard_video_pause") } else { msg("whiteboard_video_play") } },
@@ -6070,23 +6659,43 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 radius=fn() { comma_tokens::radius_md },
               )
               comma_ui::tooltip_node(layer, play_btn, fn() { if video_playing_id.get() == video_editor_id.get() { msg("whiteboard_video_pause") } else { msg("whiteboard_video_play") } }, shortcut=["Space"])
-              let _ = words_node(
-                cc,
-                fn() {
-                  match sel_video_sig.get() {
-                    Some((_, v)) => {
-                      let (ts, te) = v.effective_trim()
-                      wb_format_clock(te - ts)
-                    }
-                    None => "00:00"
-                  }
-                },
-                comma_tokens::type_mini,
-                fn() { comma_ui::colors().text_tertiary },
-                max_lines=1,
-                weight=comma_tokens::weight_medium,
-                tabular=true,
-              )
+              let _ = cc.box(fn(tm : view::View) -> Unit {
+                let _ = tm
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(comma_tokens::space_xs))
+                .shrink(view::Live::Is(0.0))
+                let _ = wb_clock_node(
+                  tm,
+                  fn() { (video_playhead_ms.get() - video_trim_start_ms.get()).max(0) },
+                  true,
+                  comma_tokens::type_mini,
+                  fn() { comma_ui::colors().text_primary },
+                  weight=comma_tokens::weight_medium,
+                )
+                tm.show(fn() { ed_w() >= wb_editor_total_from }, at_once=true, fn(tot : view::View) -> Unit {
+                  let _ = tot
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(comma_tokens::space_xs))
+                  .shrink(view::Live::Is(0.0))
+                  let _ = words_node(
+                    tot,
+                    fn() { "/" },
+                    comma_tokens::type_mini,
+                    fn() { comma_ui::colors().text_quaternary },
+                    max_lines=1,
+                  )
+                  let _ = wb_clock_node(
+                    tot,
+                    fn() { (video_trim_end_ms.get() - video_trim_start_ms.get()).max(0) },
+                    true,
+                    comma_tokens::type_mini,
+                    fn() { comma_ui::colors().text_tertiary },
+                    weight=comma_tokens::weight_medium,
+                  )
+                })
+              })
             })
             // Right: [ speed loop ] mute │ close
             let _ = head.box(fn(rc : view::View) -> Unit {
@@ -6177,7 +6786,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               })
               let _ = ed_btn(
                 rc,
-                fn() { match sel_video_sig.get() { Some((_, v)) if v.muted => "VolumeOffIcon"; _ => "VolumeUpIcon" } },
+                fn() { match sel_video_sig.get() { Some((_, v)) if v.muted => "VolumeOffIcon"; _ => "VolumeHighIcon" } },
                 fn() { match sel_video_sig.get() { Some((_, v)) if v.muted => msg("whiteboard_video_unmute"); _ => msg("whiteboard_video_mute") } },
                 fn() {
                   if is_read_only() { return }
@@ -6191,7 +6800,37 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 ["M"],
               )
               wb_bar_divider(rc)
-              let _ = ed_btn(rc, fn() { "CrossLargeIcon" }, fn() { msg("whiteboard_video_editor_close") }, close_video_editor, fn() { false }, fn() { true }, ["Esc"])
+              let done_btn = comma_ui::plain_button_node(
+                rc,
+                fn() { msg("whiteboard_video_done") },
+                close_video_editor,
+                fn(b : view::View) -> Unit {
+                  let _ = b
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .lies_along(view::Live::Is(view::Lies::Middle))
+                  .height(view::Live::Is(Some(wb_pill_button)))
+                  .shrink(view::Live::Is(0.0))
+                  .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+                  comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() {
+                    if comma_ui::lit(b, fn() { true }) {
+                      comma_ui::alpha(comma_ui::colors().text_primary, 0.86)
+                    } else {
+                      comma_ui::colors().text_primary
+                    }
+                  })
+                  let _ = words_node(
+                    b,
+                    fn() { msg("whiteboard_video_done") },
+                    comma_tokens::type_small,
+                    fn() { comma_ui::colors().bg_primary },
+                    max_lines=1,
+                    weight=comma_tokens::weight_medium,
+                  )
+                },
+                radius=fn() { comma_tokens::radius_md },
+              )
+              comma_ui::tooltip_node(layer, done_btn, fn() { msg("whiteboard_video_editor_close") }, shortcut=["Esc"])
             })
           })
 
@@ -6208,16 +6847,56 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               let d = cur_dur()
               if d <= 0 { 0.0 } else { wb_clamp(video_playhead_ms.get().to_double() / d.to_double(), 0.0, 1.0) }
             }
-            // The ruler: labels every step (their own row of views, made again only when the step's layout changes),
-            // dots half way between them, and the playhead's timecode pill riding it by paint.
+            let ruler_held : signals::Signal[Bool] = signals::signal(false)
+            // The ruler: labels every step, dots half way between them, and the playhead's timecode pill riding it by
+            // paint. Pressing or dragging anywhere on the ruler scrubs the playhead directly without grabbing trim handles.
             let _ = tl.box(fn(ruler : view::View) -> Unit {
               let ruler_w = fn() -> Double {
                 let w = wb_told_size(ruler).0
                 if w > 1.0 { w } else { fallback_track_w() }
               }
+              let scrub_at = fn(x : Double, exact : Bool) {
+                match single_selected_video() {
+                  Some((_, v)) if v.duration_ms > 0 => {
+                    let rw = ruler.laid_size().0
+                    if rw <= 1.0 { return }
+                    let cur_s = signals::untracked(fn() { video_trim_start_ms.get() })
+                    let cur_e = signals::untracked(fn() { video_trim_end_ms.get() })
+                    let (_, _, ph) = comma_board::resolve_trim_drag(comma_board::TrimPart::TrimHead, x / rw, cur_s, cur_e, v.duration_ms)
+                    if ph != signals::untracked(fn() { video_playhead_ms.get() }) {
+                      video_playhead_ms.set(ph)
+                      media_seek(ph, exact)
+                    } else if exact {
+                      media_seek(ph, true)
+                    }
+                  }
+                  _ => ()
+                }
+              }
               let _ = ruler
               .height(view::Live::Is(Some(wb_editor_ruler)))
               .shrink(view::Live::Is(0.0))
+              .cursor(view::Live::By(fn() {
+                if cur_dur() > 0 {
+                  Some(if ruler_held.get() { view::Cursor::Grabbing } else { view::Cursor::Grab })
+                } else {
+                  None
+                }
+              }))
+              .says(view::Live::Is(Some(view::said(view::Role::Slider, label="whiteboard-video-ruler"))))
+              .on_drag(fn(d : view::Drag) {
+                match d.kind {
+                  view::DragIs::Down => {
+                    ruler_held.set(true)
+                    scrub_at(d.x, false)
+                  }
+                  view::DragIs::Moved => scrub_at(d.x, false)
+                  view::DragIs::Up | view::DragIs::Off => {
+                    ruler_held.set(false)
+                    scrub_at(d.x, true)
+                  }
+                }
+              }, whole=true)
               .rects(view::Live::By(fn() {
                 let rw = ruler_w()
                 let px = comma_board::clamp_timecode_pill_x(head_frac(), rw, wb_editor_pill_w)
@@ -6266,9 +6945,11 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 let _ = wb_clock_node(pill, fn() { video_playhead_ms.get() }, true, comma_tokens::type_micro, fn() { comma_ui::colors().bg_primary }, weight=comma_tokens::weight_medium)
               })
             })
-            // The filmstrip: evenly sampled poster tiles, the trim overlay by paint, pressed anywhere it scrubs and
-            // by a handle (16pt either side) it trims.
+            // The filmstrip: evenly sampled poster tiles, the trim overlay by paint, pressed on a handle it trims
+            // (asymmetric hit slop: 6pt outer, 2pt inner), pressed inside it scrubs the playhead.
             let drag_part : signals::Ref[Option[comma_board::TrimPart]] = signals::ref_new(None)
+            let hover_part : signals::Signal[comma_board::TrimPart] = signals::signal(comma_board::TrimPart::TrimHead)
+            let scrub_held : signals::Signal[Bool] = signals::signal(false)
             let track = tl.box(fn(track : view::View) -> Unit {
               let _ = track
               .height(view::Live::Is(Some(wb_editor_film)))
@@ -6277,7 +6958,43 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               .clips(view::Live::Is(true))
               .row(view::Live::Is(true))
               .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+              .cursor(view::Live::By(fn() {
+                if cur_dur() <= 0 {
+                  None
+                } else if trim_held.get() {
+                  Some(view::Cursor::ResizeX)
+                } else if scrub_held.get() {
+                  Some(view::Cursor::Grabbing)
+                } else {
+                  match hover_part.get() {
+                    comma_board::TrimPart::TrimIn | comma_board::TrimPart::TrimOut => Some(view::Cursor::ResizeX)
+                    comma_board::TrimPart::TrimHead => Some(view::Cursor::Grab)
+                  }
+                }
+              }))
               .says(view::Live::Is(Some(view::said(view::Role::Slider, label="whiteboard-video-filmstrip"))))
+              .on_pointer_moved(fn() -> Unit {
+                match (track.pointer_here(), single_selected_video()) {
+                  (Some((px, _)), Some((n, v))) if v.duration_ms > 0 => {
+                    let (tw, _) = track.laid_size()
+                    let part = comma_board::hit_trim_part(
+                      px,
+                      tw,
+                      signals::untracked(fn() { video_trim_start_ms.get() }),
+                      signals::untracked(fn() { video_trim_end_ms.get() }),
+                      v.duration_ms,
+                      n.locked || is_read_only(),
+                      handle_w=wb_trim_handle_w,
+                      outer_slop=wb_trim_outer_slop,
+                      inner_slop=wb_trim_inner_slop,
+                    )
+                    if signals::untracked(fn() { hover_part.get() }) != part {
+                      hover_part.set(part)
+                    }
+                  }
+                  _ => ()
+                }
+              })
               .on_drag(fn(d : view::Drag) {
                 match single_selected_video() {
                   Some((n, v)) if v.duration_ms > 0 => {
@@ -6286,8 +7003,6 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                       return
                     }
                     let frac = d.x / tw
-                    // (the held part where the press lands: a handle within its 16pt, the nearer of the two, else the
-                    // playhead; a locked clip only scrubs)
                     let hold = fn(part : comma_board::TrimPart) {
                       let cur_s = signals::untracked(fn() { video_trim_start_ms.get() })
                       let cur_e = signals::untracked(fn() { video_trim_end_ms.get() })
@@ -6305,21 +7020,22 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                     }
                     match d.kind {
                       view::DragIs::Down => {
-                        let dur = v.duration_ms.to_double()
-                        let in_x = signals::untracked(fn() { video_trim_start_ms.get() }).to_double() / dur * tw + wb_trim_handle_w * 0.5
-                        let out_x = signals::untracked(fn() { video_trim_end_ms.get() }).to_double() / dur * tw - wb_trim_handle_w * 0.5
-                        let din = (d.x - in_x).abs()
-                        let dout = (d.x - out_x).abs()
-                        let part = if !n.locked && din <= wb_trim_slop && din <= dout {
-                          comma_board::TrimPart::TrimIn
-                        } else if !n.locked && dout <= wb_trim_slop {
-                          comma_board::TrimPart::TrimOut
-                        } else {
-                          comma_board::TrimPart::TrimHead
-                        }
+                        let part = comma_board::hit_trim_part(
+                          d.x,
+                          tw,
+                          signals::untracked(fn() { video_trim_start_ms.get() }),
+                          signals::untracked(fn() { video_trim_end_ms.get() }),
+                          v.duration_ms,
+                          n.locked || is_read_only(),
+                          handle_w=wb_trim_handle_w,
+                          outer_slop=wb_trim_outer_slop,
+                          inner_slop=wb_trim_inner_slop,
+                        )
                         drag_part.v = Some(part)
                         if part != comma_board::TrimPart::TrimHead {
                           trim_held.set(true)
+                        } else {
+                          scrub_held.set(true)
                         }
                         hold(part)
                       }
@@ -6331,6 +7047,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                       view::DragIs::Up | view::DragIs::Off => {
                         let held_trim = drag_part.v is Some(part) && part != comma_board::TrimPart::TrimHead
                         drag_part.v = None
+                        scrub_held.set(false)
                         let (os, oe) = v.effective_trim()
                         if held_trim {
                           let cur_s = signals::untracked(fn() { video_trim_start_ms.get() })
@@ -6368,8 +7085,8 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                   .image(view::Live::By(fn() {
                     match sel_video_sig.get() {
                       Some((n, _)) => {
-                        let (key, _) = wb_filmstrip_tile_key(m, n, idx)
-                        if key == "" { None } else { Some((key, "", 128)) }
+                        let (key, _) = wb_filmstrip_tile_key(m, n, idx, slot=slot)
+                        if key == "" { None } else { Some((key, "", 160)) }
                       }
                       None => None
                     }
@@ -6377,7 +7094,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                   .image_in(view::Live::By(fn() {
                     match sel_video_sig.get() {
                       Some((n, _)) => {
-                        let (_, dedicated) = wb_filmstrip_tile_key(m, n, idx)
+                        let (_, dedicated) = wb_filmstrip_tile_key(m, n, idx, slot=slot)
                         let (tw, th) = wb_told_size(tile)
                         if dedicated {
                           Some((comma_board::image_in_rect(comma_board::BoardCrop::full(), tw.max(1.0), th.max(1.0)), 0L))
@@ -7248,8 +7965,8 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               let _ = slot.paint_rev.get()
               match eng.find_node(nid) {
                 Some(n) => {
-                  let key = if n.is_video() { wb_video_poster_key(m, n) } else { wb_resolve_image_key(m, n.asset.file_path) }
-                  if key == "" { None } else { Some((key, "", comma_board::lod_max_px(pic_w, pic_h, 2.0))) }
+                  let (key, stand_in) = wb_node_picture(m, slot, n)
+                  if key == "" { None } else { Some((key, stand_in, comma_board::lod_max_px(pic_w, pic_h, 2.0))) }
                 }
                 None => None
               }
@@ -7257,7 +7974,10 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
             .image_in(view::Live::By(fn() {
               let _ = slot.chrome_rev.get()
               match eng.find_node(nid) {
-                Some(n) => Some((comma_board::image_in_rect(n.crop, pic_w, pic_h), 0L))
+                Some(n) => {
+                  let active_crop = if n.is_video() { comma_board::BoardCrop::full() } else { n.crop }
+                  Some((comma_board::image_in_rect(active_crop, pic_w, pic_h), 0L))
+                }
                 None => None
               }
             }))

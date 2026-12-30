@@ -77,7 +77,7 @@ fn hmc_feed(m : comma_app_state::AppModel, connected : Bool, events : Array[comm
 }
 
 test "Meetings: a room's button on the card from when it is due, in both sizes, and it opens the room" {
-  for size in [comma_app_state::WidgetSize::Regular, comma_app_state::WidgetSize::Large] {
+  for size in [comma_app_state::WidgetSize::Small, comma_app_state::WidgetSize::Large] {
     let m = hsp_model()
     let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("meet", size)))
     hmc_feed(m, true, [hmc_event("Review", 20, 30)])
@@ -159,7 +159,7 @@ test "Meetings: opened whole, a meeting's link has its menu, and what is no link
 }
 
 test "Meetings: unconnected card is whole-card clickable in both 1x1 and 2x1 and keeps corner menu separate" {
-  for size in [comma_app_state::WidgetSize::Regular, comma_app_state::WidgetSize::Large] {
+  for size in [comma_app_state::WidgetSize::Small, comma_app_state::WidgetSize::Large] {
     let m = hsp_model()
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
     m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed([]), sources: [comma_app_state::RoutineSource::named("Linear")] }))

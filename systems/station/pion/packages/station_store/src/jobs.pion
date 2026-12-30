@@ -1,0 +1,491 @@
+// Background jobs & job_notices CRUD on `station.db`.
+// Aligned with `systems/station/src/store/store.ts` (`insertJob`, `jobStarted`,
+// `jobEnded`, `getJob`, `jobByToken`, `listJobs`, `addJobNotice`, `jobNotices`).
+
+import "sql_db"
+
+pub let MAX_JOB_NOTICES : Int64 = 200L
+
+let JOB_COLS : String =
+"id, session_key, name, command, cwd, port, token, state, pgid, exit_code, started_at, ended_at, restarts, log, watch"
+
+fn read_job_cursor(cur : sql_db::RowCursor) -> JobRow {
+  JobRow::{
+    id: cur.str(0),
+    session_key: cur.str(1),
+    name: cur.str(2),
+    command: cur.str(3),
+    cwd: cur.str(4),
+    port: cur.opt_i64(5),
+    token: cur.str(6),
+    state: cur.str(7),
+    pgid: cur.opt_i64(8),
+    exit_code: cur.opt_i64(9),
+    started_at: cur.raw_i64(10),
+    ended_at: cur.opt_i64(11),
+    restarts: cur.raw_i64(12),
+    log: cur.str(13),
+    watch: cur.is_one(14),
+  }
+}
+
+pub fn db_insert_job(db : sql_db::Db, job : JobRow) -> Result[Unit, StoreError] {
+  match db.run_args(
+    "INSERT INTO jobs (" + JOB_COLS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::Str(job.id),
+      sql_db::SqlArg::Str(job.session_key),
+      sql_db::SqlArg::Str(job.name),
+      sql_db::SqlArg::Str(job.command),
+      sql_db::SqlArg::Str(job.cwd),
+      opt_i64_arg(job.port),
+      sql_db::SqlArg::Str(job.token),
+      sql_db::SqlArg::Str(job.state),
+      opt_i64_arg(job.pgid),
+      opt_i64_arg(job.exit_code),
+      sql_db::SqlArg::I64(job.started_at),
+      opt_i64_arg(job.ended_at),
+      sql_db::SqlArg::I64(job.restarts),
+      sql_db::SqlArg::Str(job.log),
+      flag_arg(job.watch),
+    ],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// Atomically enforces per-session running-job cap and global service port uniqueness
+/// inside a single SQLite transaction before inserting `job`.
+pub fn db_create_job_checked(
+  db : sql_db::Db,
+  job : JobRow,
+  max_running : Int,
+) -> Result[Unit, StoreError] {
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      let mut running_count = 0L
+      match d.each_row_args(
+        "SELECT COUNT(*) FROM jobs WHERE session_key = ?1 AND (state = 'running' OR (state = 'exited' AND port IS NOT NULL))",
+        [sql_db::SqlArg::Str(job.session_key)],
+        fn(cur : sql_db::RowCursor) {
+          running_count = cur.raw_i64(0)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      if running_count >= max_running.to_int64() {
+        return Err(
+          store_err(
+            "job_limit",
+            "this session runs " + max_running.to_string() + " jobs already; stop some first",
+          ),
+        )
+      }
+      match job.port {
+        Some(p) => {
+          let mut conflict : Option[JobRow] = None
+          match d.each_row_args(
+            "SELECT " + JOB_COLS + " FROM jobs WHERE port = ?1 AND state IN ('running', 'exited') LIMIT 1",
+            [sql_db::SqlArg::I64(p)],
+            fn(cur : sql_db::RowCursor) {
+              conflict = Some(read_job_cursor(cur))
+            },
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(sql_err(e))
+          }
+          match conflict {
+            Some(taken) => {
+              let label = "Service \"" + taken.name + "\" (" + taken.id + ", port " + p.to_string() + ")"
+              return Err(store_err("port_in_use", "port " + p.to_string() + " is " + label + "'s already"))
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      db_insert_job(d, job)
+    },
+    sql_err,
+  )
+}
+
+pub fn db_job_started(
+  db : sql_db::Db,
+  id : String,
+  pgid : Int64,
+  restarted : Bool,
+  started_at : Option[Int64] = None,
+) -> Result[Bool, StoreError] {
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Bool, StoreError] {
+      let changed = match d.run_args(
+        "UPDATE jobs SET state = 'running', pgid = ?1, exit_code = NULL, ended_at = NULL, restarts = restarts + ?2, started_at = COALESCE(?3, started_at) WHERE id = ?4 AND (state = 'running' OR (state = 'exited' AND port IS NOT NULL))",
+        [
+          sql_db::SqlArg::I64(pgid),
+          flag_arg(restarted),
+          opt_i64_arg(started_at),
+          sql_db::SqlArg::Str(id),
+        ],
+      ) {
+        Ok(n) => n
+        Err(e) => return Err(sql_err(e))
+      }
+      if changed <= 0 {
+        return Ok(false)
+      }
+      if pgid > 0L {
+        let mut job_name = id
+        let mut effective_started = match started_at { Some(ts) => ts; None => 0L }
+        match d.each_row_args(
+          "SELECT name, started_at FROM jobs WHERE id = ?1 LIMIT 1",
+          [sql_db::SqlArg::Str(id)],
+          fn(cur : sql_db::RowCursor) {
+            job_name = cur.str(0)
+            if started_at is None {
+              effective_started = cur.raw_i64(1)
+            }
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+        match d.run_args(
+          "INSERT OR REPLACE INTO processes (pgid, started_at, runtime, label) VALUES (?1, ?2, 'job', ?3)",
+          [
+            sql_db::SqlArg::I64(pgid),
+            sql_db::SqlArg::I64(effective_started),
+            sql_db::SqlArg::Str("job: " + job_name),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+      }
+      Ok(true)
+    },
+    sql_err,
+  )
+}
+
+pub fn db_record_process(
+  db : sql_db::Db,
+  pgid : Int64,
+  started_at : Int64,
+  label : String,
+) -> Result[Unit, StoreError] {
+  match db.run_args(
+    "INSERT OR REPLACE INTO processes (pgid, started_at, runtime, label) VALUES (?1, ?2, 'job', ?3)",
+    [
+      sql_db::SqlArg::I64(pgid),
+      sql_db::SqlArg::I64(started_at),
+      sql_db::SqlArg::Str(label),
+    ],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn db_get_process_started_at(db : sql_db::Db, pgid : Int64) -> Result[Option[Int64], StoreError] {
+  let mut found : Option[Int64] = None
+  match db.each_row_args(
+    "SELECT started_at FROM processes WHERE pgid = ?1 AND runtime = 'job' LIMIT 1",
+    [sql_db::SqlArg::I64(pgid)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(cur.raw_i64(0))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn db_forget_process(db : sql_db::Db, pgid : Int64) -> Result[Unit, StoreError] {
+  match db.run_args(
+    "DELETE FROM processes WHERE pgid = ?1",
+    [sql_db::SqlArg::I64(pgid)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn db_job_ended(
+  db : sql_db::Db,
+  id : String,
+  state : String,
+  exit_code : Option[Int64],
+  ended_at : Int64,
+) -> Result[Unit, StoreError] {
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      let mut old_pgid : Option[Int64] = None
+      match d.each_row_args(
+        "SELECT pgid FROM jobs WHERE id = ?1 LIMIT 1",
+        [sql_db::SqlArg::Str(id)],
+        fn(cur : sql_db::RowCursor) {
+          old_pgid = cur.opt_i64(0)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let changed = match d.run_args(
+        "UPDATE jobs SET state = ?1, exit_code = ?2, ended_at = ?3, pgid = NULL WHERE id = ?4 AND state = 'running'",
+        [
+          sql_db::SqlArg::Str(state),
+          opt_i64_arg(exit_code),
+          sql_db::SqlArg::I64(ended_at),
+          sql_db::SqlArg::Str(id),
+        ],
+      ) {
+        Ok(n) => n
+        Err(e) => return Err(sql_err(e))
+      }
+      if changed > 0 {
+        match old_pgid {
+          Some(p) if p > 0L => {
+            match d.run_args("DELETE FROM processes WHERE pgid = ?1", [sql_db::SqlArg::I64(p)]) {
+              Ok(_) => ()
+              Err(e) => return Err(sql_err(e))
+            }
+          }
+          _ => ()
+        }
+      }
+      Ok(())
+    },
+    sql_err,
+  )
+}
+
+/// Atomically transitions a `running` job or an `exited` port service waiting for restart
+/// to `stopped`, releasing its port while preserving terminal `exited`/`failed` state for
+/// non-port jobs.
+pub fn db_job_stop(
+  db : sql_db::Db,
+  id : String,
+  exit_code : Option[Int64],
+  ended_at : Int64,
+) -> Result[Unit, StoreError] {
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      let mut old_pgid : Option[Int64] = None
+      match d.each_row_args(
+        "SELECT pgid FROM jobs WHERE id = ?1 LIMIT 1",
+        [sql_db::SqlArg::Str(id)],
+        fn(cur : sql_db::RowCursor) {
+          old_pgid = cur.opt_i64(0)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let changed = match d.run_args(
+        "UPDATE jobs SET state = 'stopped', exit_code = COALESCE(?1, exit_code), ended_at = ?2, pgid = NULL WHERE id = ?3 AND (state = 'running' OR (state = 'exited' AND port IS NOT NULL))",
+        [
+          opt_i64_arg(exit_code),
+          sql_db::SqlArg::I64(ended_at),
+          sql_db::SqlArg::Str(id),
+        ],
+      ) {
+        Ok(n) => n
+        Err(e) => return Err(sql_err(e))
+      }
+      if changed > 0 {
+        match old_pgid {
+          Some(p) if p > 0L => {
+            match d.run_args("DELETE FROM processes WHERE pgid = ?1", [sql_db::SqlArg::I64(p)]) {
+              Ok(_) => ()
+              Err(e) => return Err(sql_err(e))
+            }
+          }
+          _ => ()
+        }
+      }
+      Ok(())
+    },
+    sql_err,
+  )
+}
+
+/// Atomically marks a `running` job or an `exited` port service that failed to respawn as
+/// `failed`, releasing its port.
+pub fn db_job_restart_failed(
+  db : sql_db::Db,
+  id : String,
+  ended_at : Int64,
+) -> Result[Unit, StoreError] {
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      let mut old_pgid : Option[Int64] = None
+      match d.each_row_args(
+        "SELECT pgid FROM jobs WHERE id = ?1 LIMIT 1",
+        [sql_db::SqlArg::Str(id)],
+        fn(cur : sql_db::RowCursor) {
+          old_pgid = cur.opt_i64(0)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let changed = match d.run_args(
+        "UPDATE jobs SET state = 'failed', exit_code = NULL, ended_at = ?1, pgid = NULL WHERE id = ?2 AND (state = 'running' OR (state = 'exited' AND port IS NOT NULL))",
+        [
+          sql_db::SqlArg::I64(ended_at),
+          sql_db::SqlArg::Str(id),
+        ],
+      ) {
+        Ok(n) => n
+        Err(e) => return Err(sql_err(e))
+      }
+      if changed > 0 {
+        match old_pgid {
+          Some(p) if p > 0L => {
+            match d.run_args("DELETE FROM processes WHERE pgid = ?1", [sql_db::SqlArg::I64(p)]) {
+              Ok(_) => ()
+              Err(e) => return Err(sql_err(e))
+            }
+          }
+          _ => ()
+        }
+      }
+      Ok(())
+    },
+    sql_err,
+  )
+}
+
+pub fn db_get_job(db : sql_db::Db, id : String) -> Result[Option[JobRow], StoreError] {
+  let mut found : Option[JobRow] = None
+  match db.each_row_args(
+    "SELECT " + JOB_COLS + " FROM jobs WHERE id = ?1",
+    [sql_db::SqlArg::Str(id)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_job_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn db_job_by_token(db : sql_db::Db, token : String) -> Result[Option[JobRow], StoreError] {
+  let mut found : Option[JobRow] = None
+  match db.each_row_args(
+    "SELECT " + JOB_COLS + " FROM jobs WHERE token = ?1",
+    [sql_db::SqlArg::Str(token)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_job_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn db_list_jobs(db : sql_db::Db, session : Option[String]) -> Result[Array[JobRow], StoreError] {
+  let out : Array[JobRow] = []
+  let sql = match session {
+    Some(_) => "SELECT " + JOB_COLS + " FROM jobs WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC"
+    None => "SELECT " + JOB_COLS + " FROM jobs ORDER BY started_at DESC, rowid DESC"
+  }
+  let args = match session {
+    Some(s) => [sql_db::SqlArg::Str(s)]
+    None => []
+  }
+  match db.each_row_args(sql, args, fn(cur : sql_db::RowCursor) {
+    out.push(read_job_cursor(cur))
+  }) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn db_add_job_notice(
+  db : sql_db::Db,
+  id : String,
+  at : Int64,
+  text : String,
+) -> Result[Unit, StoreError] {
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      match d.run_args(
+        "INSERT INTO job_notices (job_id, at, text) VALUES (?1, ?2, ?3)",
+        [sql_db::SqlArg::Str(id), sql_db::SqlArg::I64(at), sql_db::SqlArg::Str(text)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.run_args(
+        "DELETE FROM job_notices WHERE job_id = ?1 AND rowid NOT IN (SELECT rowid FROM job_notices WHERE job_id = ?1 ORDER BY at DESC, rowid DESC LIMIT ?2)",
+        [sql_db::SqlArg::Str(id), sql_db::SqlArg::I64(MAX_JOB_NOTICES)],
+      ) {
+        Ok(_) => Ok(())
+        Err(e) => Err(sql_err(e))
+      }
+    },
+    sql_err,
+  )
+}
+
+pub fn db_job_notices(
+  db : sql_db::Db,
+  id : String,
+  limit : Int64,
+) -> Result[Array[JobNoticeRow], StoreError] {
+  let out : Array[JobNoticeRow] = []
+  match db.each_row_args(
+    "SELECT at, text FROM job_notices WHERE job_id = ?1 ORDER BY at DESC, rowid DESC LIMIT ?2",
+    [sql_db::SqlArg::Str(id), sql_db::SqlArg::I64(limit)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(JobNoticeRow::{ at: cur.raw_i64(0), text: cur.str(1) })
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::insert_job(self : Store, job : JobRow) -> Result[Unit, StoreError] {
+  db_insert_job(self.db, job)
+}
+
+pub fn Store::job_started(self : Store, id : String, pgid : Int64, restarted : Bool) -> Result[Bool, StoreError] {
+  db_job_started(self.db, id, pgid, restarted)
+}
+
+pub fn Store::job_ended(self : Store, id : String, state : String, exit_code : Option[Int64]) -> Result[Unit, StoreError] {
+  db_job_ended(self.db, id, state, exit_code, self.now())
+}
+
+pub fn Store::job_stop(self : Store, id : String, exit_code : Option[Int64]) -> Result[Unit, StoreError] {
+  db_job_stop(self.db, id, exit_code, self.now())
+}
+
+pub fn Store::job_restart_failed(self : Store, id : String) -> Result[Unit, StoreError] {
+  db_job_restart_failed(self.db, id, self.now())
+}
+
+pub fn Store::get_job(self : Store, id : String) -> Result[Option[JobRow], StoreError] {
+  db_get_job(self.db, id)
+}
+
+pub fn Store::job_by_token(self : Store, token : String) -> Result[Option[JobRow], StoreError] {
+  db_job_by_token(self.db, token)
+}
+
+pub fn Store::list_jobs(self : Store, session : Option[String]) -> Result[Array[JobRow], StoreError] {
+  db_list_jobs(self.db, session)
+}
+
+pub fn Store::add_job_notice(self : Store, id : String, text : String) -> Result[Unit, StoreError] {
+  db_add_job_notice(self.db, id, self.now(), text)
+}
+
+pub fn Store::job_notices(self : Store, id : String, limit : Int64) -> Result[Array[JobNoticeRow], StoreError] {
+  db_job_notices(self.db, id, limit)
+}

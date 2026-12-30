@@ -198,6 +198,10 @@ impl WinStation {
     }
 
     fn start(&mut self) {
+        self.start_with_env(&[]);
+    }
+
+    fn start_with_env(&mut self, env: &[(&str, &str)]) {
         let log_file = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("launcher.log")).unwrap();
         let child = Command::new(BUILT)
             .env("HOME", &self.dir)
@@ -209,8 +213,10 @@ impl WinStation {
             .env_remove("COMMA_STATION_CONFIG")
             .env_remove("EMBER_CONFIG")
             .env_remove("COMMA_STATION_ENGINE")
+            .env_remove("COMMA_DESKTOP_CHANNEL")
             .env_remove("COMMA_STATION_PION")
             .env_remove("COMMA_STATION_ENGINE_STRICT")
+            .envs(env.iter().copied())
             .args(["run", "--app", self.app.to_str().unwrap(), "--data", self.data.to_str().unwrap(), "--port", "0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -382,6 +388,23 @@ impl Drop for WinStation {
 
 fn split_http(resp: &str) -> (&str, &str) {
     resp.split_once("\r\n\r\n").expect("HTTP response separator")
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn windows_staging_defaults_to_pion_with_a_node_override() {
+    for engine in ["pion", "node"] {
+        let mut station = WinStation::new(&format!("staging-{engine}"));
+        std::fs::write(station.data.join("config.json"), r#"{"http":{"port":0}}"#).unwrap();
+        let mut env = vec![("COMMA_DESKTOP_CHANNEL", "staging")];
+        if engine == "node" {
+            env.push(("COMMA_STATION_ENGINE", "node"));
+        }
+        station.start_with_env(&env);
+        assert_eq!(station.up()["engine"], engine);
+        assert_eq!(station.started_node_pids().len(), usize::from(engine == "node"));
+        assert!(station.stop().success(), "{}", station.launcher_log());
+    }
 }
 
 #[test]
@@ -584,6 +607,7 @@ fn windows_pion_alone_in_the_release_routes_cli_commands() {
             .env_remove("COMMA_STATION_CONFIG")
             .env_remove("EMBER_CONFIG")
             .env_remove("COMMA_STATION_ENGINE")
+            .env_remove("COMMA_DESKTOP_CHANNEL")
             .env_remove("COMMA_STATION_PION")
             .env_remove("COMMA_STATION_ENGINE_STRICT")
             .args(extra)
@@ -640,4 +664,42 @@ fn windows_pion_alone_in_the_release_routes_cli_commands() {
             assert!(said.starts_with(&format!("comma-station {name}: not available")) && said.contains("Pion"), "{said}");
         }
     }
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn windows_pion_only_saves_last_known_good_falls_back_and_respects_strict() {
+    let mut station = WinStation::without_node("lkg");
+    station.start_with_env(&[("COMMA_STATION_LAUNCHER_TIMES", "backoff=20,backoff_max=100,stable=50,stop=3000")]);
+    assert_eq!(station.up()["engine"], "pion");
+
+    // 1. After stable window, Windows LKG snapshot exists at run/pion-last-good/station/comma-station-pion.exe.
+    let meta: Value = station.until("pion-last-good/meta.json", |s| {
+        serde_json::from_str(&s.file("pion-last-good/meta.json")?).ok()
+    });
+    assert_eq!(meta["version"], "0.1.0");
+    let kept_exe = station.data.join("run/pion-last-good/station/comma-station-pion.exe");
+    assert!(kept_exe.is_file(), "expected Windows LKG binary at {}", kept_exe.display());
+    assert!(station.stop().success(), "{}", station.launcher_log());
+
+    // 2. Corrupt the release binary -> strict=1 refuses silent fallback to pion-prev and exits 1.
+    std::fs::write(station.app.join("station/comma-station-pion.exe"), b"corrupt-release-pe").unwrap();
+    station.start_with_env(&[
+        ("COMMA_STATION_LAUNCHER_TIMES", "backoff=20,backoff_max=40,stop=3000"),
+        ("COMMA_STATION_ENGINE_STRICT", "1"),
+    ]);
+    let strict_status = station.launcher.as_mut().unwrap().wait().unwrap();
+    assert_eq!(strict_status.code(), Some(1), "strict=1 must not silently fall back to pion-prev");
+    assert!(station.file(BREAKER).is_none());
+
+    // 3. Without strict, launcher falls back to run/pion-last-good/station/comma-station-pion.exe without persisting BREAKER.
+    station.start_with_env(&[("COMMA_STATION_LAUNCHER_TIMES", "backoff=20,backoff_max=100,stable=50,stop=3000")]);
+    let fallback_up = station.until("pion-prev serving", |s| {
+        let v: Value = serde_json::from_str(&s.file("station.json")?).ok()?;
+        (v["engine"] == "pion" && v["pid"] == s.pid()).then_some(v)
+    });
+    assert_eq!(fallback_up["version"], "0.1.0");
+    assert!(station.http("GET", "/healthz", "Host: localhost").starts_with("HTTP/1.1 200"));
+    assert!(station.file(BREAKER).is_none(), "transient probe failure must not persist circuit breaker");
+    assert!(station.stop().success(), "{}", station.launcher_log());
 }

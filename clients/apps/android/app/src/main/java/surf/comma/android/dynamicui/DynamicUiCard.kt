@@ -1,10 +1,11 @@
 package surf.comma.android.dynamicui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.ColorStateList
-import android.graphics.Bitmap
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -13,7 +14,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.appcompat.widget.AppCompatImageView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +32,6 @@ import surf.comma.android.settings.color
 import surf.comma.android.settings.roundRect
 import surf.comma.android.ui.AppearanceStore
 import surf.comma.android.ui.kit.tactile
-import surf.comma.android.ui.kit.tactilePress
 import surf.comma.android.ui.theme.DesignFonts
 import surf.comma.android.ui.theme.DesignTypography
 import surf.comma.android.ui.theme.DesignTypography.Level
@@ -64,9 +63,9 @@ internal class DynamicUiCardStyle(context: Context) {
     /** The summary's height on its lines; the card is at least [minHeight] and centres a short summary in it. */
     fun textHeight(text: CharSequence, cardWidthPx: Int): Int = summary.height(text, textWidth(cardWidthPx))
 
-    /** The drawn card's width in a row: all of it between the margins, on a wide screen up to a card's own most. */
-    fun pictureWidth(rowWidthPx: Int, sideMarginPx: Int): Int =
-        (rowWidthPx - sideMarginPx * 2).coerceIn(0, dp(DynamicUiPictures.MAX_WIDTH_DP.toFloat()))
+    /** The inline CIR card's width in a row: all of it between the margins, on a wide screen up to a card's own most. */
+    fun cardWidth(rowWidthPx: Int, sideMarginPx: Int): Int =
+        (rowWidthPx - sideMarginPx * 2).coerceIn(0, dp(DynamicUiInlineStore.MAX_WIDTH_DP.toFloat()))
 
     fun cardHeight(textHeight: Int): Int = max(minHeight, textHeight + padV * 2)
 
@@ -76,8 +75,8 @@ internal class DynamicUiCardStyle(context: Context) {
 }
 
 /**
- * Card heights known ahead of time: the drawn card's once it was drawn, and the summary's until then, so a long summary
- * shows whole, as on iOS. Each layout asks for the cards that have no picture yet.
+ * Card heights known ahead of time: the native inline CIR card's measured height once loaded,
+ * and the summary's until then (or for legacy script widgets).
  */
 internal class DynamicUiCardLayout(private val activity: ComponentActivity) : ChatCardHeights {
     private val style = DynamicUiCardStyle(activity)
@@ -91,16 +90,17 @@ internal class DynamicUiCardLayout(private val activity: ComponentActivity) : Ch
     override fun drawnHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? {
         if (message.cardKind != LiveRowKinds.INTERACTIVE_SUMMARY) return null
         val target = DynamicUiTarget.decode(message.cardPayload) ?: return null
-        val pictures = DynamicUiPictures.get()
-        val key = pictures.key(activity, target, style.pictureWidth(rowWidthPx, sideMarginPx), AppearanceStore.isNight(activity)) ?: return null
-        pictures.ask(activity, target, key)
-        return pictures.heightPx(key)
+        val store = DynamicUiInlineStore.get()
+        val key = store.key(activity, target, style.cardWidth(rowWidthPx, sideMarginPx), AppearanceStore.isNight(activity)) ?: return null
+        store.ask(activity, target, key)
+        return store.heightPx(key)
     }
 }
 
 /**
- * A message's generated UI in the transcript: the card itself, drawn, or its whole summary and a chevron until it is
- * and when it has no picture. It starts no WebView; a press opens the widget in its own sheet. A widget the core gave no content for shows its summary and does nothing.
+ * A message's generated UI in the transcript: rendered natively inline via [CirCardView] for CIR v1
+ * and legacy v4/v5 payloads, or its summary + chevron until loaded (and for legacy script widgets).
+ * Zero hidden WebView or static bitmap screenshot queue.
  */
 internal class DynamicUiCardRenderer(override val viewType: Int) : ChatCardRenderer {
     override val kind = LiveRowKinds.INTERACTIVE_SUMMARY
@@ -118,7 +118,7 @@ internal class DynamicUiCardRenderer(override val viewType: Int) : ChatCardRende
 }
 
 internal class DynamicUiChatRow(context: Context) : FrameLayout(context) {
-    /** What a press does on this page; null leaves the card inert. */
+    /** What a press / expand does on this page; null leaves the card inert. */
     var hostOf: () -> ((DynamicUiTarget) -> Unit)? = { null }
     private val style = DynamicUiCardStyle(context)
     private val card = LinearLayout(context).apply {
@@ -133,32 +133,16 @@ internal class DynamicUiChatRow(context: Context) : FrameLayout(context) {
         style.summary.applyTo(this)
         setTextColor(context.color(R.color.token_text_primary))
     }
-    /** The drawn card, over the whole row's content width. */
-    private val picture = Picture(context).apply {
-        scaleType = ImageView.ScaleType.FIT_XY
+    /** Native Kotlin inline CIR card rendered directly in the transcript. */
+    private val inlineCir = CirCardView(context).apply {
         visibility = INVISIBLE
-        val press = tactilePress(0.98f, this)
-        setOnTouchListener { view, event -> if (view.isClickable) press(view, event); false }
-        setOnClickListener { target?.let { hostOf()?.invoke(it) } }
     }
 
-    /** The row gives it its size, so a new bitmap asks for no layout: it may come while the row is measured. */
-    private class Picture(context: Context) : AppCompatImageView(context) {
-        private var showing = false
-
-        fun show(bitmap: Bitmap?) {
-            showing = true
-            setImageBitmap(bitmap)
-            showing = false
-        }
-
-        override fun requestLayout() {
-            if (!showing) super.requestLayout()
-        }
-    }
     private var following: Job? = null
     private var item: PreparedChatMessage? = null
     private var target: DynamicUiTarget? = null
+    private var boundKey: DynamicUiInlineKey? = null
+    private var boundEntry: DynamicUiInlineEntry? = null
 
     init {
         card.addView(summary, LinearLayout.LayoutParams(0, -2, 1f))
@@ -173,7 +157,7 @@ internal class DynamicUiChatRow(context: Context) : FrameLayout(context) {
         })
         card.setOnClickListener { target?.let { hostOf()?.invoke(it) } }
         addView(card)
-        addView(picture)
+        addView(inlineCir)
     }
 
     fun bind(item: PreparedChatMessage) {
@@ -182,37 +166,86 @@ internal class DynamicUiChatRow(context: Context) : FrameLayout(context) {
         summary.text = item.message.text
         card.isClickable = target != null
         card.isEnabled = target != null
+        boundKey = null
+        boundEntry = null
         requestLayout()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        // A picture dropped from memory comes back without a new layout: its row kept the height.
-        following = CoroutineScope(Dispatchers.Main.immediate).launch { DynamicUiPictures.get().version.collect { showPicture() } }
+        following = CoroutineScope(Dispatchers.Main.immediate).launch {
+            DynamicUiInlineStore.get().version.collect { showInline() }
+        }
     }
 
     override fun onDetachedFromWindow() {
         following?.cancel()
         following = null
-        picture.show(null)
         super.onDetachedFromWindow()
     }
 
-    /** Shows the card once the row was laid out at its height; until then the summary, or an empty place of that height. */
-    private fun showPicture() {
+    private fun showInline() {
         val current = item?.takeIf { measuredWidth > 0 } ?: return
-        val target = target
-        val pictures = DynamicUiPictures.get()
-        val key = target?.let { pictures.key(context, it, style.pictureWidth(measuredWidth, current.sideMarginPx), AppearanceStore.isNight(context)) }
-        val placed = key != null && pictures.heightPx(key) == current.cellHeightPx - current.topMarginPx
-        val drawn = key?.takeIf { placed }?.let(pictures::kept)
-        if (key != null) activity()?.let { pictures.ask(it, target, key, seen = true) }
-        // Neither asks for a layout: this runs while the row is measured.
-        card.visibility = if (placed) INVISIBLE else VISIBLE
-        picture.visibility = if (placed) VISIBLE else INVISIBLE
-        picture.show(drawn?.bitmap)
-        picture.isClickable = hostOf() != null
-        picture.contentDescription = current.message.text
+        val currentTarget = target
+        val store = DynamicUiInlineStore.get()
+        val dark = AppearanceStore.isNight(context)
+        val key = currentTarget?.let { store.key(context, it, style.cardWidth(measuredWidth, current.sideMarginPx), dark) }
+        val placed = key != null && store.heightPx(key) == current.cellHeightPx - current.topMarginPx
+        val entry = key?.takeIf { placed }?.let(store::entry)
+        if (key != null) {
+            activity()?.let { store.ask(it, currentTarget!!, key, seen = true) }
+        }
+        val showCir = placed && entry != null
+        card.visibility = if (showCir) INVISIBLE else VISIBLE
+        inlineCir.visibility = if (showCir) VISIBLE else INVISIBLE
+        if (showCir && (boundKey != key || boundEntry != entry)) {
+            val activeKey = key!!
+            val activeEntry = entry!!
+            boundKey = activeKey
+            boundEntry = activeEntry
+            val openHost = hostOf()
+            inlineCir.contentDescription = current.message.text
+            inlineCir.bind(
+                payload = activeEntry.payload,
+                size = CirSize.CHAT,
+                state = activeEntry.state,
+                nowMs = store.nowMs(),
+                dark = dark,
+                localState = store.localState(activeKey.stateKey),
+                enableMediaLoading = true,
+                accountId = store.activeAccountId(context),
+                callbacks = CirCallbacks(
+                    onStateChanged = { next -> store.saveState(context, activeKey.stateKey, activeEntry.payload, next) },
+                    onCopy = { text ->
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("comma", text))
+                    },
+                    onRequest = { text ->
+                        val host = openHost ?: return@CirCallbacks
+                        currentTarget?.let {
+                            store.stageInlineEvent(it.id, DynamicUiEvent.Request(text))
+                            host(it)
+                        }
+                    },
+                    onOpenUrl = { url ->
+                        val host = openHost ?: return@CirCallbacks
+                        if (DynamicUiEvent.isOpenableLink(url)) {
+                            currentTarget?.let {
+                                store.stageInlineEvent(it.id, DynamicUiEvent.OpenLink(url))
+                                host(it)
+                            }
+                        }
+                    },
+                    onExpand = { currentTarget?.let { openHost?.invoke(it) } },
+                    onLayoutChanged = { store.localLayoutChanged(activeKey.stateKey) },
+                ),
+            )
+            inlineCir.isClickable = openHost != null
+            inlineCir.setOnClickListener(
+                if (openHost != null) View.OnClickListener { currentTarget?.let(openHost::invoke) }
+                else null
+            )
+        }
     }
 
     private fun activity(): ComponentActivity? =
@@ -223,16 +256,15 @@ internal class DynamicUiChatRow(context: Context) : FrameLayout(context) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
         val height = current?.cellHeightPx ?: 0
         setMeasuredDimension(width, height)
-        showPicture()
+        showInline()
         val side = current?.sideMarginPx ?: 0
         val cardWidth = (width - side * 2).coerceAtLeast(0)
         val cardHeight = (height - (current?.topMarginPx ?: 0)).coerceAtLeast(0)
         val widthSpec = MeasureSpec.makeMeasureSpec(cardWidth, MeasureSpec.EXACTLY)
         val heightSpec = MeasureSpec.makeMeasureSpec(cardHeight, MeasureSpec.EXACTLY)
-        picture.measure(MeasureSpec.makeMeasureSpec(style.pictureWidth(width, side), MeasureSpec.EXACTLY), heightSpec)
+        inlineCir.measure(MeasureSpec.makeMeasureSpec(style.cardWidth(width, side), MeasureSpec.EXACTLY), heightSpec)
         card.measure(widthSpec, heightSpec)
-        // Centre the text block from its own layout, whose height a recycled row's larger padding cannot clip. The
-        // width is unchanged, so measuring again reuses that layout instead of laying the text out a second time.
+        // Centre the text block from its own layout, whose height a recycled row's larger padding cannot clip.
         val text = summary.layout?.height ?: summary.measuredHeight
         val top = ((cardHeight - text) / 2).coerceAtLeast(0)
         if (top != card.paddingTop) {
@@ -245,7 +277,11 @@ internal class DynamicUiChatRow(context: Context) : FrameLayout(context) {
         val current = item ?: return
         val left = if (current.message.role == ChatRole.USER) width - current.sideMarginPx - card.measuredWidth else current.sideMarginPx
         card.layout(left, current.topMarginPx, left + card.measuredWidth, current.topMarginPx + card.measuredHeight)
-        picture.layout(current.sideMarginPx, current.topMarginPx, current.sideMarginPx + picture.measuredWidth,
-            current.topMarginPx + picture.measuredHeight)
+        inlineCir.layout(
+            current.sideMarginPx,
+            current.topMarginPx,
+            current.sideMarginPx + inlineCir.measuredWidth,
+            current.topMarginPx + inlineCir.measuredHeight,
+        )
     }
 }

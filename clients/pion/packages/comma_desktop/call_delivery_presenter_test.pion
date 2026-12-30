@@ -1,29 +1,123 @@
 // Unit tests for Pion `CallDeliveryPresenter` (1:1 with Electron `call-delivery-presenter.test.ts`).
 
+import "comma_store"
 import "json"
 import "ui"
 
-test "call_delivery: filename sanitization strips traversal, bidi overrides, control chars, and empty names" {
+fn cd_test_dir(w : World, tag : String) -> String {
+  let dir = cd_join(comma_store::temp_dir(), "comma-cd-test-" + tag + "-" + unsafe { comma_proc_pid() }.to_string())
+  call_delivery_worker_step_with(w, "", fn() { None }, CallDeliveryCmd::CleanupPath(dir), fn(_ev) { () })
+  debug_assert(fs_mkdir_private(dir), "mkdir private test dir")
+  dir
+}
+
+fn cd_is_valid_utf8(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let clen = cd_utf8_char_len(s, i)
+    if clen <= 0 || i + clen > n { return false }
+    i += clen
+  }
+  true
+}
+
+test "call_delivery: filename sanitization strips traversal, bidi overrides, control chars, empty names, truncates on UTF-8 boundaries, and scopes Windows rules to Windows" {
   debug_assert(sanitize_call_delivery_file_name("../../etc/passwd") == "passwd", "strip unix traversal")
   debug_assert(sanitize_call_delivery_file_name("a\\b\\ev\u{202e}il.pdf") == "evil.pdf", "strip windows sep and bidi")
   debug_assert(sanitize_call_delivery_file_name("al\u{061c}m\u{0085}.pdf") == "alm.pdf", "strip U+061C and C1 control")
   debug_assert(sanitize_call_delivery_file_name("foo\u{0000}\u{001f}bar.txt") == "foobar.txt", "strip control chars")
   debug_assert(sanitize_call_delivery_file_name("   ...   ") == "file", "empty falls back to file")
+
+  // 53 x '中' (159 bytes) + ".docx" (5 bytes) = 164 bytes -> must preserve ".docx" and cut at valid 3-byte boundary (51 x '中' + ".docx" = 158 bytes).
+  let zh53 = StringBuilder::new()
+  for _ in 0..<53 { zh53.write_string("中") }
+  let zh51 = StringBuilder::new()
+  for _ in 0..<51 { zh51.write_string("中") }
+  for is_w in [false, true] {
+    let got_zh = sanitize_call_delivery_file_name(zh53.to_string() + ".docx", is_win=is_w)
+    debug_assert(got_zh == zh51.to_string() + ".docx", "53x 中 + .docx truncated cleanly to 51x 中 + .docx")
+    debug_assert(got_zh.length() == 158 && got_zh.length() <= 160 && cd_is_valid_utf8(got_zh), "zh truncated filename <= 160 bytes and valid UTF-8")
+  }
+
+  // 4-byte emoji (45 x '😀' = 180 bytes) + ".docx" (5 bytes) -> 38 x '😀' (152 bytes) + ".docx" = 157 bytes.
+  let em45 = StringBuilder::new()
+  for _ in 0..<45 { em45.write_string("😀") }
+  let got_em = sanitize_call_delivery_file_name(em45.to_string() + ".docx")
+  debug_assert(got_em.ends_with(".docx") && got_em.length() == 157 && cd_is_valid_utf8(got_em), "4-byte emoji truncated on codepoint boundary")
+
+  // No extension multi-byte > 160 bytes (55 x '中' = 165 bytes) -> 53 x '中' = 159 bytes.
+  let zh55 = StringBuilder::new()
+  for _ in 0..<55 { zh55.write_string("中") }
+  let got_noext = sanitize_call_delivery_file_name(zh55.to_string())
+  debug_assert(got_noext == zh53.to_string() && got_noext.length() == 159 && cd_is_valid_utf8(got_noext), "no-ext multi-byte truncated on codepoint boundary")
+
+  // Extension length boundary (31-byte, 32-byte, and multi-byte stem + long ext): keep extension whenever stem >= 1 codepoint fits <= 160 bytes.
+  let a160 = StringBuilder::new()
+  for _ in 0..<160 { a160.write_string("a") }
+  let a129 = StringBuilder::new()
+  for _ in 0..<129 { a129.write_string("a") }
+  let a128 = StringBuilder::new()
+  for _ in 0..<128 { a128.write_string("a") }
+  let x30 = StringBuilder::new()
+  for _ in 0..<30 { x30.write_string("x") }
+  let x31 = StringBuilder::new()
+  for _ in 0..<31 { x31.write_string("x") }
+  let x156 = StringBuilder::new()
+  for _ in 0..<156 { x156.write_string("x") }
+  let x157 = StringBuilder::new()
+  for _ in 0..<157 { x157.write_string("x") }
+  let x200 = StringBuilder::new()
+  for _ in 0..<200 { x200.write_string("x") }
+  for is_w in [false, true] {
+    let ext31 = sanitize_call_delivery_file_name(a160.to_string() + "." + x30.to_string(), is_win=is_w)
+    debug_assert(ext31 == a129.to_string() + "." + x30.to_string() && ext31.length() == 160, "31-byte ext preserved")
+    let ext32 = sanitize_call_delivery_file_name(a160.to_string() + "." + x31.to_string(), is_win=is_w)
+    debug_assert(ext32 == a128.to_string() + "." + x31.to_string() && ext32.length() == 160, "32-byte ext preserved")
+    let mb_fit = sanitize_call_delivery_file_name("中中." + x156.to_string(), is_win=is_w)
+    debug_assert(mb_fit == "中." + x156.to_string() && mb_fit.length() == 160 && cd_is_valid_utf8(mb_fit), "multi-byte stem + 157-byte ext fits exactly 160 bytes")
+    let mb_nofit = sanitize_call_delivery_file_name("中." + x157.to_string(), is_win=is_w)
+    debug_assert(mb_nofit.length() == 160 && mb_nofit.starts_with("中.") && cd_is_valid_utf8(mb_nofit), "ext leaving <1 codepoint falls back cleanly to 160 bytes valid UTF-8")
+    let got_long_ext = sanitize_call_delivery_file_name("a." + x200.to_string(), is_win=is_w)
+    debug_assert(got_long_ext.length() == 160 && got_long_ext.starts_with("a.") && cd_is_valid_utf8(got_long_ext), "oversized >160B suffix safely truncated")
+  }
+
+  // POSIX (macOS/Linux, is_win=false): zero behavioral regression on cloud attachment naming.
+  debug_assert(sanitize_call_delivery_file_name("CON.txt", is_win=false) == "CON.txt", "POSIX keeps CON.txt unchanged")
+  debug_assert(sanitize_call_delivery_file_name("Q1?.pdf", is_win=false) == "Q1?.pdf", "POSIX keeps Q1?.pdf unchanged")
+  debug_assert(sanitize_call_delivery_file_name("报告:Q1.pdf", is_win=false) == "报告:Q1.pdf", "POSIX keeps colon in filename unchanged")
+  debug_assert(sanitize_call_delivery_file_name("a<b>c\"d|e?f*g.txt", is_win=false) == "a<b>c\"d|e?f*g.txt", "POSIX keeps Windows-forbidden chars unchanged")
+
+  // Windows (is_win=true): reserved device names, forbidden chars, NBSP handling, and post-truncation reserved guard.
+  debug_assert(sanitize_call_delivery_file_name("CON", is_win=true) == "_CON", "Windows reserved CON prefixed")
+  debug_assert(sanitize_call_delivery_file_name("PRN", is_win=true) == "_PRN", "Windows reserved PRN prefixed")
+  debug_assert(sanitize_call_delivery_file_name("AUX", is_win=true) == "_AUX", "Windows reserved AUX prefixed")
+  debug_assert(sanitize_call_delivery_file_name("NUL", is_win=true) == "_NUL", "Windows reserved NUL prefixed")
+  debug_assert(sanitize_call_delivery_file_name("CON.txt", is_win=true) == "_CON.txt", "Windows reserved CON.txt prefixed")
+  debug_assert(sanitize_call_delivery_file_name("Lpt1.pdf", is_win=true) == "_Lpt1.pdf", "Windows reserved Lpt1.pdf prefixed")
+  debug_assert(sanitize_call_delivery_file_name("COM9.log", is_win=true) == "_COM9.log", "Windows reserved COM9.log prefixed")
+  debug_assert(sanitize_call_delivery_file_name("aux .tar.gz", is_win=true) == "_aux .tar.gz", "Windows reserved stem with space before dot")
+  debug_assert(sanitize_call_delivery_file_name("CON\u{00a0}.txt", is_win=true) == "_CON .txt", "Windows reserved stem with NBSP before dot")
+  debug_assert(sanitize_call_delivery_file_name("COM1\u{0000}.txt", is_win=true) == "_COM1.txt", "Windows reserved stem after control char strip")
+  debug_assert(sanitize_call_delivery_file_name("报告:Q1.pdf", is_win=true) == "报告_Q1.pdf", "Windows colon replaced")
+  debug_assert(sanitize_call_delivery_file_name("Q1?.pdf", is_win=true) == "Q1_.pdf", "Windows question mark replaced")
+  debug_assert(sanitize_call_delivery_file_name("a<b>c\"d|e?f*g.txt", is_win=true) == "a_b_c_d_e_f_g.txt", "Windows forbidden chars replaced")
+  debug_assert(sanitize_call_delivery_file_name(".\u{00a0}.", is_win=true) == "file", "Windows dots separated by NBSP fall back to file")
+  debug_assert(sanitize_call_delivery_file_name("doc.pdf\u{00a0}.", is_win=true) == "doc.pdf", "Windows trailing NBSP and dot trimmed")
+  let sp170 = StringBuilder::new()
+  for _ in 0..<170 { sp170.write_string(" ") }
+  debug_assert(sanitize_call_delivery_file_name("CON" + sp170.to_string() + ".txt", is_win=true) == "_CON.txt", "Windows post-truncation reserved stem guarded")
+  let got_res_long = sanitize_call_delivery_file_name("CON." + x200.to_string(), is_win=true)
+  debug_assert(got_res_long.length() == 160 && got_res_long.starts_with("_CON.") && cd_is_valid_utf8(got_res_long), "Windows reserved name + oversized suffix safely prefixed and truncated")
 }
 
 test "call_delivery: binary streaming write preserves NUL and non-UTF8 bytes and quarantine timestamp is hex" (w : World) {
   debug_assert(call_delivery_quarantine_value(1734249600000L) == "0083;675e8c80;Comma;", "quarantine timestamp must be lowercase hex")
-  // (macOS's downloads with their quarantine mark: Windows' `comma_call_delivery_open_exclusive` opens none, and the desk
-  // offers none there)
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
-  let dir = proc_exec_capture(w, ["/usr/bin/mktemp", "-d", "/tmp/comma-cd-bin-test.XXXXXX"]).unwrap_or("").trim()
-  debug_assert(dir.length() > 0, "mktemp dir")
-  let path = dir + "/sample.bin"
+  let dir = cd_test_dir(w, "bin")
+  let path = cd_join(dir, "sample.bin")
   let fd = unsafe { comma_call_delivery_open_exclusive(path.as_cstr()) }
   let _ = path.length()
-  debug_assert(fd >= 0, "open exclusive O_NOFOLLOW")
+  debug_assert(fd >= 0, "open exclusive O_NOFOLLOW / CREATE_NEW")
   let c1 = Bytes::new(4)
   c1[0] = (0).to_byte(); c1[1] = (0x89).to_byte(); c1[2] = (0x50).to_byte(); c1[3] = (0x4e).to_byte()
   let c2 = Bytes::new(5)
@@ -32,12 +126,326 @@ test "call_delivery: binary streaming write preserves NUL and non-UTF8 bytes and
   unsafe { comma_call_delivery_close(fd) }
   let got = fs_read_bytes(w, path).unwrap_or(Bytes::new(0))
   debug_assert(got.length() == 9 && got[0].to_int() == 0 && got[1].to_int() == 0x89 && got[5].to_int() == 0xff && got[6].to_int() == 0 && got[8].to_int() == 0x0a, "exact binary bytes preserved")
+  // Exclusive create must reject existing file.
+  let dup_fd = unsafe { comma_call_delivery_open_exclusive(path.as_cstr()) }
+  let _ = path.length()
+  debug_assert(dup_fd < 0, "exclusive create refuses existing file")
   // BB-2 & Sec: incomplete stream (ok=false) or quarantine failure deletes partial file and returns false.
   debug_assert(!call_delivery_finish_file(w, path, false, fn(_p) { true }) && !fs_exists(w, path), "incomplete stream removes file")
-  let qpath = dir + "/qfail.bin"
+  let qpath = cd_join(dir, "qfail.bin")
   let qfd = unsafe { comma_call_delivery_open_exclusive(qpath.as_cstr()) }; let _ = qpath.length(); debug_assert(qfd >= 0, "open qfail"); debug_assert(call_delivery_write_chunk(qfd, c1), "write qfail"); unsafe { comma_call_delivery_close(qfd) }
   debug_assert(!call_delivery_finish_file(w, qpath, true, fn(_p) { false }) && !fs_exists(w, qpath), "quarantine failure is fail-closed and removes file")
-  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", "--", dir])
+  call_delivery_worker_step_with(w, "", fn() { None }, CallDeliveryCmd::CleanupPath(dir), fn(_ev) { () })
+  debug_assert(!fs_exists(w, dir), "CleanupPath removes test dir")
+}
+
+test "call_delivery: Windows backslash paths, tilde expansion, case-insensitive home prefix, Windows sensitive paths, and POSIX backslash filename preservation" {
+  // POSIX (is_win=false): backslashes are literal filename characters, NEVER path separators!
+  let posix_home = "/Users/lin"
+  let posix_rp = fn(p : String) -> Option[String] {
+    if p == "/Users/lin" { Some("/Users/lin") }
+    else if p == "/Users/lin/Downloads/A\\B.txt" { Some("/Users/lin/Downloads/A\\B.txt") }
+    else { None }
+  }
+  let st = fn(_p : String) -> Option[HotFileStat] { Some(HotFileStat::{ inode_key: "1:1", mtime_ms: 1L, size_bytes: 2048L }) }
+  match validate_local_call_file("~/Downloads/A\\B.txt", fn() { posix_home }, posix_rp, st, is_win=false) {
+    Some((real, name, sz)) => debug_assert(real == "/Users/lin/Downloads/A\\B.txt" && name == "A\\B.txt" && sz == 2048L, "POSIX preserves backslash inside filename")
+    None => panic("expected valid POSIX filename with backslash")
+  }
+  debug_assert(validate_local_call_file("~\\Downloads\\A\\B.txt", fn() { posix_home }, posix_rp, st, is_win=false).is_none(), "POSIX does not expand Windows ~\\ prefix")
+
+  let home = "C:\\Users\\Lin"
+  let rp = fn(p : String) -> Option[String] {
+    if p == "C:\\Users\\Lin" { Some("C:\\Users\\Lin") }
+    else if p == "C:\\Users\\Lin\\Desktop\\Report.pdf" { Some("c:\\users\\lin\\Desktop\\Report.pdf") }
+    else if p == "C:\\Users\\Lin\\Desktop\\escape.lnk" { Some("C:\\Windows\\System32\\cmd.exe") }
+    else if p == "C:\\Users\\Lin2\\other.pdf" { Some("C:\\Users\\Lin2\\other.pdf") }
+    else if p == "C:\\Users\\Lin\\AppData\\Roaming\\Microsoft\\Protect\\S-1-5-21\\key" { Some(p) }
+    else if p == "C:\\Users\\Lin\\AppData\\Roaming\\Microsoft\\Credentials\\cred" { Some(p) }
+    else if p == "C:\\Users\\Lin\\AppData\\Local\\Microsoft\\Credentials\\cred" { Some(p) }
+    else if p == "C:\\Users\\Lin\\.ssh\\id_ed25519" { Some(p) }
+    else if p == "C:\\Users\\Lin\\NTUSER.DAT" { Some(p) }
+    else { None }
+  }
+  // Windows (is_win=true): both ~/ and ~\ expand cleanly and match case-insensitively on drive paths.
+  match validate_local_call_file("~\\Desktop\\Report.pdf", fn() { home }, rp, st, is_win=true) {
+    Some((real, name, sz)) => debug_assert(real == "c:\\users\\lin\\Desktop\\Report.pdf" && name == "Report.pdf" && sz == 2048L, "backslash tilde + case-insensitive prefix + basename")
+    None => panic("expected valid Windows backslash tilde path")
+  }
+  match validate_local_call_file("~/Desktop/Report.pdf", fn() { home }, rp, st, is_win=true) {
+    Some((real, name, sz)) => debug_assert(real == "c:\\users\\lin\\Desktop\\Report.pdf" && name == "Report.pdf" && sz == 2048L, "forward-slash tilde on Windows home")
+    None => panic("expected valid Windows forward-slash tilde path")
+  }
+  // Escape, sibling home, and Windows credential directories are blocked.
+  debug_assert(validate_local_call_file("~\\Desktop\\escape.lnk", fn() { home }, rp, st, is_win=true).is_none(), "Windows symlink escape blocked")
+  debug_assert(validate_local_call_file("C:\\Users\\Lin2\\other.pdf", fn() { home }, rp, st, is_win=true).is_none(), "Windows sibling home prefix blocked")
+  debug_assert(validate_local_call_file("~\\AppData\\Roaming\\Microsoft\\Protect\\S-1-5-21\\key", fn() { home }, rp, st, is_win=true).is_none(), "DPAPI Protect blocked")
+  debug_assert(validate_local_call_file("~\\AppData\\Roaming\\Microsoft\\Credentials\\cred", fn() { home }, rp, st, is_win=true).is_none(), "Roaming Credentials blocked")
+  debug_assert(validate_local_call_file("~\\AppData\\Local\\Microsoft\\Credentials\\cred", fn() { home }, rp, st, is_win=true).is_none(), "Local Credentials blocked")
+  debug_assert(validate_local_call_file("~\\.ssh\\id_ed25519", fn() { home }, rp, st, is_win=true).is_none(), "Windows .ssh blocked")
+  debug_assert(validate_local_call_file("~\\NTUSER.DAT", fn() { home }, rp, st, is_win=true).is_none(), "NTUSER.DAT blocked")
+}
+
+test "call_delivery: worker CopyFile CopyResult flows through worker queue and poll without falsely hiding card on failure" {
+  let presenter = FileCardPresenter::new(None, supported=true, sans_io=true)
+  let (worker, ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
+  let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-copy-res", worker=Some(worker))
+
+  // Build a real connected Core so `cd.poll` executes the full event-loop drain path (active call vc_cp).
+  let h = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Dev, 1L))
+  h.start()
+  h.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_cp\",\"expires_in\":600}"), "login")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_cp\",\"token\":\"tok\",\"user\":{\"id\":\"u_cp\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = h.respond("GET", "/v1/comma/me", 200, "{\"id\":\"u_cp\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_cp\",\"id\":\"ws_cp\",\"name\":\"Main\"}}")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_cp\",\"group_id\":\"g_cp\",\"name\":\"Main\",\"status\":\"ready\"}]}"), "workspaces")
+  h.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws_cp")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_cp/voice-api-keys", 200, "{\"key_id\":\"k1\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}"), "voice key")
+  let voice_cid = h.voice_opens[0].0
+  h.voice_open(voice_cid)
+  h.voice_msg(voice_cid, "{\"type\":\"session.started\",\"call_id\":\"vc_cp\",\"resume_token\":\"rt_cp\"}")
+  let core = h.core
+
+  cd.poll(core, fn() { false })
+  debug_assert(cd.active_call_id == Some("vc_cp"), "poll synced active call")
+  ctx.emit(CallDeliveryEv::Downloaded(cd.call_gen, "m_cp", "/tmp/cd-copy-res/a.pdf", "a.pdf", false))
+  cd.poll(core, fn() { false })
+  debug_assert(presenter.active_card_id() == Some("call:m_cp"), "card shown via poll")
+
+  // Trigger Copy action 3 times before CopyResult arrives -> strictly 1 CopyFile queued to worker.
+  let gen = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen, "{\"type\":\"action\",\"cardId\":\"exp:1\",\"action\":\"copy\"}")
+  presenter.on_stdout_line(gen, "{\"type\":\"action\",\"cardId\":\"exp:1\",\"action\":\"copy\"}")
+  presenter.on_stdout_line(gen, "{\"type\":\"action\",\"cardId\":\"exp:1\",\"action\":\"copy\"}")
+  match ctx.recv() {
+    Some(CallDeliveryCmd::CopyFile(cid, p)) => debug_assert(cid == "call:m_cp" && p == "/tmp/cd-copy-res/a.pdf", "CopyFile dispatched with card_id")
+    _ => panic("expected CopyFile command")
+  }
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_cp"), "copy_inflight_card_id tracks active copy")
+  debug_assert(presenter.active_card_id() == Some("call:m_cp"), "card stays visible pending worker CopyResult")
+
+  // Wrong-card CopyResult(false/true) must NOT clear current in-flight state or hide the card.
+  ctx.emit(CallDeliveryEv::CopyResult("call:other", false))
+  ctx.emit(CallDeliveryEv::CopyResult("call:other", true))
+  cd.poll(core, fn() { false })
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_cp"), "wrong-card CopyResult preserves active copy_inflight_card_id")
+  debug_assert(presenter.active_card_id() == Some("call:m_cp") && presenter.is_host_running(), "wrong-card CopyResult keeps card open")
+  // Duplicate click while still in-flight remains deduplicated.
+  presenter.on_stdout_line(gen, "{\"type\":\"action\",\"cardId\":\"exp:1\",\"action\":\"copy\"}")
+
+  // Worker emits failure via queue -> poll drains CopyResult(false) -> card stays open & clears copy_inflight_card_id for retry.
+  ctx.emit(CallDeliveryEv::CopyResult("call:m_cp", false))
+  cd.poll(core, fn() { false })
+  debug_assert(cd.copy_inflight_card_id is None, "CopyResult(false) clears copy_inflight_card_id")
+  debug_assert(presenter.active_card_id() == Some("call:m_cp") && presenter.is_host_running(), "queued CopyResult(false) drained by poll keeps card open")
+
+  // Retry Copy after failure -> dispatches exactly 1 second CopyFile (proving earlier duplicates were dropped).
+  presenter.on_stdout_line(gen, "{\"type\":\"action\",\"cardId\":\"exp:1\",\"action\":\"copy\"}")
+  match ctx.recv() {
+    Some(CallDeliveryCmd::CopyFile(cid, p)) => debug_assert(cid == "call:m_cp" && p == "/tmp/cd-copy-res/a.pdf", "retry CopyFile dispatched after failure")
+    _ => panic("expected retry CopyFile command")
+  }
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_cp"), "retry sets copy_inflight_card_id")
+
+  // Stale card_id CopyResult(true) via queue -> poll ignores it and keeps active card & in-flight state.
+  ctx.emit(CallDeliveryEv::CopyResult("call:other", true))
+  cd.poll(core, fn() { false })
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_cp"), "wrong-card CopyResult(true) preserves retry copy_inflight_card_id")
+  debug_assert(presenter.active_card_id() == Some("call:m_cp") && presenter.is_host_running(), "queued CopyResult(true) for wrong card_id ignored by poll")
+
+  // Worker emits success via queue -> poll drains CopyResult(true) -> card hides, clears copy_inflight_card_id, and idle host quits.
+  ctx.emit(CallDeliveryEv::CopyResult("call:m_cp", true))
+  cd.poll(core, fn() { false })
+  debug_assert(cd.copy_inflight_card_id is None, "CopyResult(true) clears copy_inflight_card_id")
+  debug_assert(presenter.active_owner().is_none() && !presenter.is_host_running(), "queued CopyResult(true) drained by poll hides card and quits idle host")
+  cd.dispose()
+  debug_assert(ctx.recv() is None, "worker queue received strictly 2 CopyFile commands with zero duplicates")
+}
+
+test "call_delivery: copy_inflight_card_id clears on replace/close/account-switch/dispose and DragStarted suppresses stale CopyResult(true) hide" {
+  let presenter = FileCardPresenter::new(None, supported=true, sans_io=true)
+  let (worker, ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
+  let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-copy-edge", worker=Some(worker), on_cleanup=Some(fn(_) { () }))
+  cd.on_account_changed("acct_1")
+  cd.on_voice_call(Some("vc_edge"))
+
+  // 1. Replacement clears old card's copy_inflight_card_id; old CopyResult(false/true) must not disturb new card's in-flight state.
+  cd.on_downloaded(cd.call_gen, "m_a", "/tmp/cd-copy-edge/a.pdf", "a.pdf", false)
+  let gen1 = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen1, "{\"type\":\"action\",\"cardId\":\"exp:1\",\"action\":\"copy\"}")
+  match ctx.recv() { Some(CallDeliveryCmd::CopyFile(cid, _)) => debug_assert(cid == "call:m_a", "card A CopyFile queued"); _ => panic("expected card A CopyFile") }
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_a"), "card A copy in-flight")
+
+  cd.on_downloaded(cd.call_gen, "m_b", "/tmp/cd-copy-edge/b.pdf", "b.pdf", false)
+  debug_assert(cd.copy_inflight_card_id is None && presenter.active_card_id() == Some("call:m_b"), "replacement clears old copy_inflight_card_id")
+  presenter.on_stdout_line(gen1, "{\"type\":\"action\",\"cardId\":\"exp:2\",\"action\":\"copy\"}")
+  match ctx.recv() { Some(CallDeliveryCmd::CopyFile(cid, _)) => debug_assert(cid == "call:m_b", "card B CopyFile queued"); _ => panic("expected card B CopyFile") }
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_b"), "card B copy in-flight")
+
+  // Late CopyResult from card A must NOT clear card B's in-flight state or hide card B.
+  cd.on_copy_result("call:m_a", false)
+  cd.on_copy_result("call:m_a", true)
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_b") && presenter.active_card_id() == Some("call:m_b"), "old card A CopyResult leaves card B in-flight state intact")
+
+  // 2. DragStarted during in-flight Copy suppresses delayed CopyResult(true) hide (keeps card open), clears copy_inflight_card_id,
+  //    and lets a subsequent explicit Copy close the card normally.
+  presenter.on_stdout_line(gen1, "{\"type\":\"action\",\"cardId\":\"exp:2\",\"action\":\"drag_started\"}")
+  presenter.on_stdout_line(gen1, "{\"type\":\"action\",\"cardId\":\"exp:2\",\"action\":\"drag_cancelled\"}")
+  cd.on_copy_result("call:m_b", true)
+  debug_assert(cd.copy_inflight_card_id is None, "delayed CopyResult(true) after drag clears copy_inflight_card_id")
+  debug_assert(presenter.active_card_id() == Some("call:m_b"), "delayed CopyResult(true) after DragStarted/DragCancelled does NOT hide card")
+
+  // Subsequent explicit Copy -> succeeds -> hides card normally.
+  presenter.on_stdout_line(gen1, "{\"type\":\"action\",\"cardId\":\"exp:2\",\"action\":\"copy\"}")
+  match ctx.recv() { Some(CallDeliveryCmd::CopyFile(cid, _)) => debug_assert(cid == "call:m_b", "post-drag CopyFile queued"); _ => panic("expected post-drag CopyFile") }
+  cd.on_copy_result("call:m_b", true)
+  debug_assert(cd.copy_inflight_card_id is None && presenter.active_card_id().is_none(), "explicit Copy after drag hides card on CopyResult(true)")
+
+  // 3. Dismiss clears copy_inflight_card_id.
+  cd.on_downloaded(cd.call_gen, "m_c", "/tmp/cd-copy-edge/c.pdf", "c.pdf", false)
+  let gen2 = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen2, "{\"type\":\"action\",\"cardId\":\"exp:3\",\"action\":\"copy\"}")
+  match ctx.recv() { Some(CallDeliveryCmd::CopyFile(cid, _)) => debug_assert(cid == "call:m_c", "card C CopyFile queued"); _ => panic("expected card C CopyFile") }
+  presenter.on_stdout_line(gen2, "{\"type\":\"action\",\"cardId\":\"exp:3\",\"action\":\"dismiss\"}")
+  debug_assert(cd.copy_inflight_card_id is None && presenter.active_card_id().is_none(), "dismiss clears copy_inflight_card_id")
+
+  // 4. Account switch clears copy_inflight_card_id.
+  cd.on_downloaded(cd.call_gen, "m_d", "/tmp/cd-copy-edge/d.pdf", "d.pdf", false)
+  let gen3 = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen3, "{\"type\":\"action\",\"cardId\":\"exp:4\",\"action\":\"copy\"}")
+  match ctx.recv() { Some(CallDeliveryCmd::CopyFile(cid, _)) => debug_assert(cid == "call:m_d", "card D CopyFile queued"); _ => panic("expected card D CopyFile") }
+  cd.on_account_changed("acct_2")
+  debug_assert(cd.copy_inflight_card_id is None && presenter.active_card_id().is_none(), "account switch clears copy_inflight_card_id")
+
+  // 5. Dispose clears copy_inflight_card_id.
+  cd.on_voice_call(Some("vc_edge_2"))
+  cd.on_downloaded(cd.call_gen, "m_e", "/tmp/cd-copy-edge/e.pdf", "e.pdf", false)
+  let gen4 = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen4, "{\"type\":\"action\",\"cardId\":\"exp:5\",\"action\":\"copy\"}")
+  match ctx.recv() { Some(CallDeliveryCmd::CopyFile(cid, _)) => debug_assert(cid == "call:m_e", "card E CopyFile queued"); _ => panic("expected card E CopyFile") }
+  cd.dispose()
+  debug_assert(cd.copy_inflight_card_id is None && ctx.recv() is None, "dispose clears copy_inflight_card_id with zero extra commands")
+}
+
+test "call_delivery: worker end-to-end Download, ValidateLocal, CleanupPath, and CleanupExpired" (w : World) {
+  let root = cd_test_dir(w, "worker")
+  // 1. ValidateLocal via worker entry with real ls_realpath + ls_proactivity_stat.
+  let fake_home = cd_join(root, "home")
+  let desk = cd_join(fake_home, "Desktop")
+  debug_assert(fs_mkdir_private(fake_home) && fs_mkdir_private(desk), "mkdir fake home")
+  let local_doc = cd_join(desk, "brief.txt")
+  debug_assert(fs_write(w, local_doc, "hello-local").is_ok(), "write local doc")
+  let evs : Array[CallDeliveryEv] = []
+  call_delivery_worker_step_with(w, "", fn() { None }, CallDeliveryCmd::ValidateLocal(7, "vc_w", "f_ok", "~/Desktop/brief.txt", "From call"), fn(ev) { evs.push(ev) }, home_dir=fn() { fake_home })
+  debug_assert(evs.length() == 1, "ValidateLocal emitted LocalReady")
+  match evs[0] {
+    CallDeliveryEv::LocalReady(g, cid, fid, rp, name, lbl, sz) => debug_assert(g == 7 && cid == "vc_w" && fid == "f_ok" && rp.length() > 0 && name == "brief.txt" && lbl == "From call" && sz == 11L, "LocalReady fields match real stat")
+    _ => panic("expected LocalReady")
+  }
+  // Outside-home file is rejected by ValidateLocal.
+  let outside = cd_join(root, "outside.txt")
+  debug_assert(fs_write(w, outside, "nope").is_ok(), "write outside")
+  evs.clear()
+  call_delivery_worker_step_with(w, "", fn() { None }, CallDeliveryCmd::ValidateLocal(7, "vc_w", "f_out", outside, ""), fn(ev) { evs.push(ev) }, home_dir=fn() { fake_home })
+  debug_assert(evs.length() == 0, "ValidateLocal rejects file outside home")
+
+  // 2. Download via worker entry against loopback HTTP server (binary payload + oversized Content-Length rejection + fail-closed checks).
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  let api_base = "http://127.0.0.1:" + port.to_string()
+  let dl_dir = cd_join(root, "dl")
+  let payload = Bytes::new(9)
+  payload[0] = (0).to_byte(); payload[1] = (0x89).to_byte(); payload[2] = (0x50).to_byte(); payload[3] = (0x4e).to_byte()
+  payload[4] = (0x47).to_byte(); payload[5] = (0xff).to_byte(); payload[6] = (0).to_byte(); payload[7] = (0x0d).to_byte(); payload[8] = (0x0a).to_byte()
+  let body_str = payload.to_string()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // Request 1: 200 OK binary payload.
+      let c1 = tcp_accept(w, l)
+      let _ = tcp_read(w, c1, 4096)
+      let _ = tcp_write(w, c1, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n" + body_str)
+      tcp_close(w, c1)
+      // Request 2: oversized Content-Length (> 25 MiB) -> worker must reject without writing file.
+      let c2 = tcp_accept(w, l)
+      let _ = tcp_read(w, c2, 4096)
+      let _ = tcp_write(w, c2, "HTTP/1.1 200 OK\r\nContent-Length: 26214401\r\nConnection: close\r\n\r\n")
+      tcp_close(w, c2)
+    })
+    evs.clear()
+    let intr1 = comma_tls::Interrupt::new()
+    // On Windows/macOS exercise default platform quarantine (MotW / xattr); on Linux where /usr/bin/xattr is absent,
+    // pass explicit ok quarantine for the streaming happy-path and verify default fail-closed quarantine separately below.
+    let q_ok : Option[(String) -> Bool] = if desktop_os() == DesktopOs::Linux { Some(fn(_p) { true }) } else { None }
+    call_delivery_worker_step_with(w, api_base, fn() { Some("tok_test") }, CallDeliveryCmd::Download(3, "m_bin", "/files/sample.bin", dl_dir, "sample.bin", false, intr1), fn(ev) { evs.push(ev) }, quarantine_fn=q_ok)
+    debug_assert(evs.length() == 1, "Download emitted 1 event")
+    let saved_path = match evs[0] {
+      CallDeliveryEv::Downloaded(g, mid, p, n, img) => {
+        debug_assert(g == 3 && mid == "m_bin" && n == "sample.bin" && !img, "Downloaded metadata matches")
+        p
+      }
+      _ => panic("expected Downloaded")
+    }
+    let got_bytes = fs_read_bytes(w, saved_path).unwrap_or(Bytes::new(0))
+    debug_assert(got_bytes.length() == 9 && got_bytes[0].to_int() == 0 && got_bytes[1].to_int() == 0x89 && got_bytes[5].to_int() == 0xff && got_bytes[8].to_int() == 0x0a, "worker Download wrote exact binary bytes")
+
+    evs.clear()
+    let intr2 = comma_tls::Interrupt::new()
+    call_delivery_worker_step_with(w, api_base, fn() { Some("tok_test") }, CallDeliveryCmd::Download(3, "m_big", "/files/huge.bin", dl_dir, "huge.bin", false, intr2), fn(ev) { evs.push(ev) })
+    debug_assert(evs.length() == 1, "oversized Download emitted Failed")
+    match evs[0] {
+      CallDeliveryEv::Failed(g, mid) => debug_assert(g == 3 && mid == "m_big", "oversized Failed metadata matches")
+      _ => panic("expected Failed for oversized Content-Length")
+    }
+    debug_assert(!fs_exists(w, cd_join(dl_dir, "huge.bin")), "oversized Download leaves no file on disk")
+  })
+  tcp_close(w, l)
+
+  // On Linux, default quarantine keeps original fail-closed /usr/bin/xattr behavior (zero regression).
+  if desktop_os() == DesktopOs::Linux && !fs_exists(w, "/usr/bin/xattr") {
+    let lq = tcp_listen(w, "127.0.0.1", 0)
+    let pq = tcp_local_port(w, lq)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let cq = tcp_accept(w, lq)
+        let _ = tcp_read(w, cq, 4096)
+        let _ = tcp_write(w, cq, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+        tcp_close(w, cq)
+      })
+      evs.clear()
+      call_delivery_worker_step_with(w, "http://127.0.0.1:" + pq.to_string(), fn() { Some("tok_test") }, CallDeliveryCmd::Download(3, "m_lq", "/files/lq.bin", dl_dir, "lq.bin", false, comma_tls::Interrupt::new()), fn(ev) { evs.push(ev) })
+      debug_assert(evs.length() == 1 && !fs_exists(w, cd_join(dl_dir, "lq.bin")), "Linux default quarantine stays fail-closed and deletes unquarantined file")
+      match evs[0] {
+        CallDeliveryEv::Failed(g, mid) => debug_assert(g == 3 && mid == "m_lq", "Linux default quarantine emits Failed")
+        _ => panic("expected Failed")
+      }
+    })
+    tcp_close(w, lq)
+  }
+
+  // Missing bearer / fired interrupt fail closed immediately.
+  evs.clear()
+  let fired = comma_tls::Interrupt::new()
+  fired.fire()
+  call_delivery_worker_step_with(w, api_base, fn() { None }, CallDeliveryCmd::Download(4, "m_nobearer", "/x", dl_dir, "nb.bin", false, comma_tls::Interrupt::new()), fn(ev) { evs.push(ev) })
+  call_delivery_worker_step_with(w, api_base, fn() { Some("tok") }, CallDeliveryCmd::Download(4, "m_abort", "/x", dl_dir, "ab.bin", false, fired), fn(ev) { evs.push(ev) })
+  debug_assert(evs.length() == 2, "missing bearer and fired interrupt both emit Failed")
+
+  // 3. CleanupExpired preserves fresh depth-2 cache entry (<24h) and handles missing root safely.
+  let exp_root = cd_join(root, "call-deliveries")
+  let exp_acct = cd_join(exp_root, "acct_1")
+  let exp_msg = cd_join(exp_acct, "msg_fresh")
+  debug_assert(fs_mkdir_private(exp_root) && fs_mkdir_private(exp_acct) && fs_mkdir_private(exp_msg), "mkdir depth-2 cache")
+  let fresh_file = cd_join(exp_msg, "keep.bin")
+  debug_assert(fs_write(w, fresh_file, "fresh").is_ok(), "write fresh cache file")
+  call_delivery_worker_step_with(w, "", fn() { None }, CallDeliveryCmd::CleanupExpired(exp_root), fn(_ev) { () })
+  debug_assert(fs_exists(w, fresh_file), "CleanupExpired keeps fresh depth-2 entry")
+  call_delivery_worker_step_with(w, "", fn() { None }, CallDeliveryCmd::CleanupExpired(cd_join(root, "does-not-exist")), fn(_ev) { () })
+
+  // 4. CleanupPath recursively deletes the entire worker test root.
+  call_delivery_worker_step_with(w, "", fn() { None }, CallDeliveryCmd::CleanupPath(root), fn(_ev) { () })
+  debug_assert(!fs_exists(w, root), "CleanupPath removes nested worker root")
 }
 
 test "call_delivery: 25MiB cap, dedupe, lock veto, hang-up abort vs shown retention, drag_completed hide, late cleanup, idle host quit" {

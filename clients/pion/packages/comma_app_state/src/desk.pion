@@ -349,6 +349,8 @@ pub enum SurfaceAct {
   ToggleVoice
   VoiceSaid(VoiceState)
   OpenBrowserTab(String)
+  // Commits a browser tab whose id was pre-reserved by the desktop host after its native WebView succeeded.
+  OpenBrowserTabAt(Int, String)
   SelectBrowserTab(Int)
   CloseBrowserTab(Int)
   BrowseTo(Int, String)
@@ -690,6 +692,23 @@ pub fn SurfaceState::new() -> SurfaceState {
 fn SurfaceState::next(self : SurfaceState) -> Int {
   self.serial = self.serial + 1
   self.serial
+}
+
+///|
+/// Reserves a globally unique tab id before a host creates its native WebView, so failed creation leaves AppModel untouched.
+pub fn AppModel::reserve_browser_tab_id(self : AppModel) -> Int {
+  self.ui.next()
+}
+
+fn AppModel::open_browser_tab_with_id(self : AppModel, id : Int, url : String) -> Array[Effect] {
+  let now = signals::untracked(fn() { self.ui.browser_tabs.get() }).copy()
+  now.push(BrowserTab::{ id, url: browser_address(url), title: "" })
+  self.ui.browser_tabs.set(now)
+  self.ui.browser_at.set(id)
+  self.sidebar_tab.set(SidebarTab::Browser)
+  self.sidebar_pages_held()
+  self.sidebar_opened(true)
+  self.sidebar_read()
 }
 
 fn AppModel::bump_deck_user_act(self : AppModel) -> Unit {
@@ -1390,18 +1409,8 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
       none
     }
-    // (a still.fail chat or an email is read in a tab of its own: ConversationRoute.tsx `onOpenInCommaBrowser`)
-    SurfaceAct::OpenBrowserTab(url) if link_tab_kind(url) != "" => self.sidebar_acted(SidebarAct::OpenLink(url))
-    SurfaceAct::OpenBrowserTab(url) => {
-      let id = ui.next()
-      let now = signals::untracked(fn() { ui.browser_tabs.get() }).copy()
-      now.push(BrowserTab::{ id, url: browser_address(url), title: "" })
-      ui.browser_tabs.set(now)
-      ui.browser_at.set(id)
-      self.sidebar_tab.set(SidebarTab::Browser)
-      self.sidebar_pages_held()
-      none
-    }
+    SurfaceAct::OpenBrowserTab(url) => self.open_browser_tab_with_id(ui.next(), url)
+    SurfaceAct::OpenBrowserTabAt(id, url) => self.open_browser_tab_with_id(id, url)
     SurfaceAct::OpenInComma(url, source) => {
       match parse_system_file_link(url) {
         Some(path) => return self.sidebar_open_tab(SideTab::Drive(system_file_tab(path)))
@@ -1416,9 +1425,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       if !starts_with_scheme(ecma_string::trim(url)) || browser_address(url) == "" {
         return none
       }
-      let fx = self.surface(SurfaceAct::OpenBrowserTab(url))
-      self.sidebar_opened(true)
-      fx
+      self.surface(SurfaceAct::OpenBrowserTab(url))
     }
     SurfaceAct::SelectBrowserTab(id) => self.sidebar_select("page:\{id}")
     SurfaceAct::CloseBrowserTab(id) => self.sidebar_close(["page:\{id}"])
@@ -1780,6 +1787,32 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       if signals::untracked(fn() { ui.workspace_id.get() }) != current {
         ui.workspace_id.set(current)
       }
+      match self.more.pending_task_link {
+        Some((l, _)) => {
+          let want_ws = match l {
+            AppLink::LinkTask(w, _, _) | AppLink::LinkInbox(w, _, _) => w
+            _ => current
+          }
+          if want_ws != current {
+            let mut has_ws = false
+            for item in ws {
+              if item.id == want_ws {
+                has_ws = true
+                break
+              }
+            }
+            if !has_ws {
+              self.more.pending_task_link = None
+              self.workspace_tabs_drop_unmatched_boot_link(want_ws)
+            }
+          }
+        }
+        None => ()
+      }
+      let out : Array[Effect] = []
+      for e in self.workspace_tabs_switch_workspace(current) {
+        out.push(e)
+      }
       // (this workspace's snoozes, as this device keeps them)
       self.read_snoozes()
       match self.more.pending_task_link {
@@ -1790,28 +1823,17 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
           }
           if want_ws == current {
             self.more.pending_task_link = None
-            self.open_task_link(l)
-          } else {
-            let mut has_ws = false
-            for item in ws {
-              if item.id == want_ws {
-                has_ws = true
-                break
-              }
+            for e in self.open_task_link(l) {
+              out.push(e)
             }
-            if !has_ws {
-              self.more.pending_task_link = None
-              none
-            } else if !requested {
-              self.more.pending_task_link = Some((l, true))
-              [Effect::Surface(SurfaceFx::SelectWorkspace(want_ws))]
-            } else {
-              none
-            }
+          } else if !requested {
+            self.more.pending_task_link = Some((l, true))
+            out.push(Effect::Surface(SurfaceFx::SelectWorkspace(want_ws)))
           }
         }
-        None => none
+        None => ()
       }
+      out
     }
     SurfaceAct::SelectWorkspace(id) => {
       self.more.pending_task_link = None

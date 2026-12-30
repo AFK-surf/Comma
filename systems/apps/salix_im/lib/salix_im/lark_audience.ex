@@ -9,7 +9,7 @@ defmodule SalixIM.LarkAudience do
   earlier answer.
   """
 
-  alias SalixIM.OperatorAudience
+  alias SalixIM.{ConversationAudience, OperatorAudience}
 
   @type answer :: boolean() | :unknown
 
@@ -24,18 +24,35 @@ defmodule SalixIM.LarkAudience do
 
   @impl true
   def chat_external(%{"provider" => provider} = connect, chat_id) do
-    case api(provider).get(connect, "/im/v1/chats/#{URI.encode_www_form(chat_id)}") do
-      {:ok, %{"external" => external}} when is_boolean(external) -> external
-      _unreadable -> :unknown
+    if ConversationAudience.trusted_internal_chat?(connect, chat_id) do
+      false
+    else
+      case api(provider).get(connect, "/im/v1/chats/#{URI.encode_www_form(chat_id)}") do
+        {:ok, %{"external" => false}} ->
+          false
+
+        {:ok, %{"external" => true} = chat} ->
+          if chat["chat_mode"] != "p2p" and
+               ConversationAudience.external_lark_group_trusted?(connect, chat_id),
+             do: false,
+             else: true
+
+        _unreadable ->
+          :unknown
+      end
     end
   end
 
   @impl true
   def person_external(connect, open_id) do
-    case OperatorAudience.classify_lark_person(connect, "open_id", open_id) do
-      :internal_only -> false
-      :external -> true
-      _unreadable -> :unknown
+    if ConversationAudience.trusted_external_user?(connect, open_id) do
+      false
+    else
+      case OperatorAudience.classify_lark_person(connect, "open_id", open_id) do
+        :internal_only -> false
+        :external -> true
+        _unreadable -> :unknown
+      end
     end
   end
 

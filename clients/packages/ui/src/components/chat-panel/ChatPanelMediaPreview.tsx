@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import {
   type ReactNode,
   type RefObject,
@@ -36,6 +37,7 @@ export const ChatPanelMediaPreview = ({
   title,
   variant = "default",
 }: ChatPanelMediaPreviewProps) => {
+  const messages = useCommaMessages();
   const [keyboardClosing, setKeyboardClosing] = useState(false);
   const dialogRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
@@ -144,7 +146,7 @@ export const ChatPanelMediaPreview = ({
               <div className="chat-panel-media-preview-actions">
                 {actions}
                 <button
-                  aria-label="Close preview"
+                  aria-label={messages.media_close_preview()}
                   className="chat-panel-media-preview-close"
                   {...closePressFeedback}
                   onClick={(event) => {
@@ -154,7 +156,7 @@ export const ChatPanelMediaPreview = ({
                     }
                     close();
                   }}
-                  title="Close preview"
+                  title={messages.media_close_preview()}
                   type="button"
                 >
                   <CrossLargeIcon className="size-2xl" />

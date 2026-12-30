@@ -41,7 +41,7 @@ fn hly_writes(was : HomeLayout, now : HomeLayout) -> String {
   out.join("; ")
 }
 
-let hly_r : WidgetSize = WidgetSize::Regular
+let hly_r : WidgetSize = WidgetSize::Small
 
 let hly_l : WidgetSize = WidgetSize::Large
 

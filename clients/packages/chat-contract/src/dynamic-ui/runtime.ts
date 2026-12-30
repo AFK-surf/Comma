@@ -1088,7 +1088,19 @@ export function runtimeBootstrap(
         };
         // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
         const namesOf = (people: unknown): string[] =>
-          Array.isArray(people) ? people.filter((p) => typeof p === "string") : [];
+          Array.isArray(people)
+            ? people.flatMap((p) => {
+                if (typeof p === "string") return [p];
+                if (
+                  p &&
+                  typeof p === "object" &&
+                  typeof (p as { name?: unknown }).name === "string"
+                ) {
+                  return [(p as { name: string }).name];
+                }
+                return [];
+              })
+            : [];
         const act = (a: Record<string, unknown> | undefined) => {
           if (!a || typeof a !== "object") return;
           if (a.set && typeof a.set === "object") {
@@ -1475,7 +1487,8 @@ export function runtimeBootstrap(
               for (const it of Array.isArray(n.items) ? n.items : []) {
                 if (!it || typeof it !== "object") continue;
                 const li = el("li");
-                const press = it.action && it.action.expand !== true;
+                const press =
+                  it.action && it.action.expand !== true && it.action.refresh !== true;
                 const row = el(press ? "button" : "div", "dv-row");
                 if (press) {
                   (row as HTMLButtonElement).type = "button";
@@ -2575,7 +2588,7 @@ export function runtimeBootstrap(
               return holder;
             }
             case "button": {
-              if (n.action?.expand === true) return null;
+              if (n.action?.expand === true || n.action?.refresh === true) return null;
               const b = words(
                 "button",
                 n.variant === "primary"

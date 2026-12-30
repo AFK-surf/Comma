@@ -1457,9 +1457,9 @@ test "E2 H2 K-b: failed opposite menu open still clears chat blur debounce so le
   stc_restore_look(saved_look)
 }
 
-test "shell tray chat D2-1: tray_chat_ports_for returns Some on MacOS and None on Windows and Linux" {
+test "shell tray chat D2-1: tray_chat_ports_for returns Some on MacOS and Windows and None on Linux" {
   debug_assert(tray_chat_ports_for(DesktopOs::MacOS) is Some(_), "D2-1: MacOS must return Some(TrayChatPorts)")
-  debug_assert(tray_chat_ports_for(DesktopOs::Windows) is None, "D2-1: Windows must return None")
+  debug_assert(tray_chat_ports_for(DesktopOs::Windows) is Some(_), "D2-1: Windows must return Some(TrayChatPorts)")
   debug_assert(tray_chat_ports_for(DesktopOs::Linux) is None, "D2-1: Linux must return None")
 }
 

@@ -229,12 +229,12 @@ defmodule Comma.Accounts do
 
   @doc """
   The account's app language for server-written text. An account that has not
-  reported one yet reads as English.
+  reported one yet reads as English unless the caller supplies a fallback.
   """
-  def locale(user_id) when is_binary(user_id) do
+  def locale(user_id, fallback \\ "en") when is_binary(user_id) do
     case Repo.one(from(row in User, where: row.id == ^user_id, select: row.locale)) do
       locale when is_binary(locale) -> locale
-      _ -> "en"
+      _ -> fallback
     end
   end
 

@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import {
   isSafeCirMediaSrc,
   isSafeCirPaint,
@@ -13,8 +14,10 @@ import { Button } from "@comma/ui/components/Button";
 import { ArrowUpRightIcon, CheckIcon, XIcon } from "@comma/ui/components/icons";
 import { cx } from "@comma/ui/components/utils";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
+import type { FileSource } from "@comma/core-client";
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -22,6 +25,7 @@ import {
   type ReactNode,
 } from "react";
 import { useCommaUiThemeName } from "../../commaUiTheme";
+import { useAvatarUrl } from "../../useProfileAvatarUrl";
 
 const SEMANTIC_SVG_COLOR: Record<string, string> = {
   none: "none",
@@ -229,6 +233,30 @@ export function CirSvgView({
   );
 }
 
+/** Returns true for in-site signed CAS UI media paths that require authenticated core loading. */
+export function isSignedCasUiMediaPath(src: string | undefined): src is string {
+  return isSafeCirMediaSrc(src) && src.startsWith("/v1/comma/cas/ui/");
+}
+
+/**
+ * Resolves a CIR media `src` for `<img>`:
+ * - Public safe `https://` URLs pass through synchronously.
+ * - Signed CAS UI paths (`/v1/comma/cas/ui/...`) are loaded through the client core's
+ *   authenticated `files.read` channel (`{ source: "ui-cas-media", path }`) on both Web
+ *   and Electron and exposed as a shared ref-counted `blob:` URL revoked on unmount.
+ */
+export function useCirMediaSrc(src: string | undefined): string | undefined {
+  const isCas = isSignedCasUiMediaPath(src);
+  const casSource = useMemo<FileSource | undefined>(
+    () => (isCas ? { source: "ui-cas-media", path: src } : undefined),
+    [isCas, src]
+  );
+  const casBlobUrl = useAvatarUrl(casSource);
+  if (!isSafeCirMediaSrc(src)) return undefined;
+  if (isCas) return casBlobUrl;
+  return src;
+}
+
 /** CIR v1 `<Media>` anti-CLS fixed-aspect shell with safe same-origin/CAS/HTTPS src validation. */
 export function CirMediaView({
   src,
@@ -237,6 +265,8 @@ export function CirMediaView({
   width,
   height,
   aspectRatio,
+  tile,
+  fills,
 }: {
   src?: string | undefined;
   alt?: string | undefined;
@@ -244,8 +274,13 @@ export function CirMediaView({
   width?: number | undefined;
   height?: number | undefined;
   aspectRatio?: string | undefined;
+  /** In a tile it is as wide as the tile at its own shape, 64 to 160 high, and lower where the tile has less. */
+  tile?: boolean | undefined;
+  /** It takes the height its tile has left, to the same bound. */
+  fills?: boolean | undefined;
 }) {
-  const safeSrc = isSafeCirMediaSrc(src) ? src : undefined;
+  const messages = useCommaMessages();
+  const safeSrc = useCirMediaSrc(src);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     setFailed(false);
@@ -253,12 +288,22 @@ export function CirMediaView({
   const ratio =
     aspectRatio ?? (width && height && height > 0 ? `${width} / ${height}` : "16 / 9");
   return (
-    <figure className="m-0 flex min-w-0 flex-col gap-xs">
+    <figure
+      className={cx(
+        "m-0 flex min-w-0 flex-col gap-xs",
+        tile ? "min-h-16 shrink" : "shrink-0",
+        fills && "grow"
+      )}
+    >
       <div
-        className="relative w-full overflow-hidden rounded-xl border-[0.5px] border-primary bg-tertiary"
+        className={cx(
+          "relative w-full overflow-hidden rounded-xl border-[0.5px] border-primary bg-tertiary",
+          tile && "max-h-40 min-h-16",
+          fills && "grow"
+        )}
         style={{
           aspectRatio: ratio,
-          ...(width ? { maxWidth: width } : {}),
+          ...(width && !tile ? { maxWidth: width } : {}),
         }}
       >
         {safeSrc && !failed ? (
@@ -269,16 +314,16 @@ export function CirMediaView({
             height={height}
             loading="lazy"
             onError={() => setFailed(true)}
-            className="size-full object-cover"
+            className="absolute inset-0 size-full object-cover"
           />
         ) : (
-          <div className="flex size-full items-center justify-center px-md text-xs text-tertiary">
-            {alt || "Media preview"}
+          <div className="absolute inset-0 flex items-center justify-center px-md text-xs text-tertiary">
+            {alt || messages.ui_media_preview()}
           </div>
         )}
       </div>
       {caption ? (
-        <figcaption className="text-xs text-tertiary">{caption}</figcaption>
+        <figcaption className="shrink-0 text-xs text-tertiary">{caption}</figcaption>
       ) : null}
     </figure>
   );
@@ -413,6 +458,7 @@ export function CirSplitOrSwipeDiff({
   value?: number | undefined;
   onChange?: ((nextRatio: number) => void) | undefined;
 }) {
+  const messages = useCommaMessages();
   const containerRef = useRef<HTMLDivElement>(null);
   const initPct = toDiffPct(value ?? initial);
   const [pos, setPos] = useState(initPct);
@@ -513,7 +559,7 @@ export function CirSplitOrSwipeDiff({
           min={0}
           max={100}
           value={displayPos}
-          aria-label={title ?? "Comparison slider"}
+          aria-label={title ?? messages.ui_comparison_slider()}
           onChange={(e) => {
             const pct = Math.max(0, Math.min(100, Number(e.target.value)));
             posRef.current = pct;
@@ -560,6 +606,7 @@ export function CirInputView({
   clearable?: boolean | undefined;
   onChange: (next: string) => void;
 }) {
+  const messages = useCommaMessages();
   return (
     <div className="flex min-w-0 flex-col gap-xxs">
       {label ? <span className="text-xs text-tertiary">{label}</span> : null}
@@ -568,7 +615,7 @@ export function CirInputView({
           type="text"
           value={value}
           placeholder={placeholder}
-          aria-label={label ?? placeholder ?? "Filter"}
+          aria-label={label ?? placeholder ?? messages.tasks_filter()}
           onChange={(e) => onChange(e.target.value)}
           className={cx(
             "h-8 w-full min-w-0 rounded-lg border border-primary bg-primary px-sm text-sm text-primary outline-none placeholder:text-quaternary focus:border-[var(--color-text-primary)]",
@@ -578,7 +625,7 @@ export function CirInputView({
         {clearable && value.length > 0 ? (
           <button
             type="button"
-            aria-label="Clear"
+            aria-label={messages.ui_clear()}
             onClick={() => onChange("")}
             className="absolute right-1.5 flex size-5 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-tertiary hover:bg-tertiary hover:text-primary"
           >
@@ -638,6 +685,7 @@ export function CirActionButton({
   className: string;
   onPress: () => Promise<boolean> | boolean;
 }) {
+  const messages = useCommaMessages();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<CancelUiTimer | undefined>(undefined);
   const mountedRef = useRef(true);
@@ -677,7 +725,7 @@ export function CirActionButton({
       {copied ? (
         <span className="inline-flex items-center gap-xs">
           <CheckIcon aria-hidden className="size-3.5" />
-          Copied
+          {messages.chat_copied()}
         </span>
       ) : (
         label

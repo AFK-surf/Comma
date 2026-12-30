@@ -205,4 +205,175 @@ defmodule SalixVerifiedKernel.ProviderCallExtraTest do
 
     assert renamed != "c1"
   end
+
+  test "catalog-routed chat completions keep thought_signature and reasoning_content when assistant.model is the logical catalog id" do
+    catalog_model = "gemini-4-hydrogen"
+    outbound_model = @model
+
+    resp = %{
+      "choices" => [
+        %{
+          "finish_reason" => "tool_calls",
+          "message" => %{
+            "role" => "assistant",
+            "content" => "",
+            "reasoning_content" => "think carefully",
+            "tool_calls" => [
+              %{
+                "id" => "c1",
+                "type" => "function",
+                "function" => %{"name" => "lookup", "arguments" => "{}"},
+                "extra_content" => @extra
+              }
+            ]
+          }
+        }
+      ],
+      "usage" => %{"prompt_tokens" => 60_000, "completion_tokens" => 40}
+    }
+
+    {:assistant, content, calls, provider_meta, trace_meta} = complete(resp)
+
+    session =
+      SalixVerifiedKernel.Session.new("agent", "ses1_0000000000000000077")
+      |> SalixVerifiedKernel.Session.export()
+      |> Map.merge(%{
+        status: :idle,
+        next_message_id: 2,
+        last_seq: 1,
+        messages: [%{id: 1, seq: 1, role: "user", content: "look it up"}]
+      })
+      |> SalixVerifiedKernel.Session.open()
+
+    %{"record" => %{"intent" => intent}} =
+      SalixVerifiedKernel.Session.query(
+        session,
+        :loop_record,
+        {
+          %{
+            "mode" => "tools",
+            "content" => content,
+            "calls" => calls,
+            "provider_meta" => provider_meta,
+            "trace_meta" => trace_meta,
+            "replaced_calls" => false,
+            "vphase" => :clean
+          },
+          %{
+            "role" => "router",
+            "canonical_router" => true,
+            "source_ids" => ["m1"],
+            "model" => catalog_model,
+            "protocol" => "chat_completions"
+          }
+        }
+      )
+
+    assistant_event = Enum.find(intent, &(&1["type"] == "assistant"))
+    assert assistant_event["model"] == catalog_model
+
+    updated = SalixVerifiedKernel.Session.apply_batch(session, [assistant_event])
+
+    persisted_assistant =
+      Enum.find(SalixVerifiedKernel.Session.get(updated, :messages), &(&1[:role] == "assistant"))
+
+    # Replaying to the same outbound model preserves the real thought_signature and reasoning_content.
+    same_wire = persisted_assistant |> history() |> wire(outbound_model)
+    assert [%{"id" => "c1", "extra_content" => @extra}] = wire_calls(same_wire)
+
+    assert Enum.find(same_wire, &(&1["role"] == "assistant"))["reasoning_content"] ==
+             "think carefully"
+
+    # Replaying to a different outbound model isolates both call extra and reasoning_content.
+    other_wire = persisted_assistant |> history() |> wire("google/gemini-4-hydrogen")
+    assert [%{"id" => "c1", "extra_content" => @placeholder}] = wire_calls(other_wire)
+    assert Enum.find(other_wire, &(&1["role"] == "assistant"))["reasoning_content"] == ""
+  end
+
+  test "catalog-routed streamed chat completions keep thought_signature and reasoning_content when assistant.model is the logical catalog id" do
+    catalog_model = "gemini-4-hydrogen"
+    outbound_model = @model
+
+    chunks = [
+      %{
+        "choices" => [
+          %{
+            "delta" => %{
+              "reasoning_content" => "streamed thought",
+              "tool_calls" => [
+                %{
+                  "index" => 0,
+                  "id" => "c1",
+                  "type" => "function",
+                  "function" => %{"name" => "lookup", "arguments" => "{}"},
+                  "extra_content" => @extra
+                }
+              ]
+            }
+          }
+        ]
+      },
+      %{
+        "choices" => [%{"delta" => %{}, "finish_reason" => "tool_calls"}],
+        "usage" => %{"prompt_tokens" => 60_000, "completion_tokens" => 40}
+      }
+    ]
+
+    raw = Enum.map_join(chunks, &"data: #{JSON.encode!(&1)}\n\n") <> "data: [DONE]\n\n"
+    {:assistant, content, calls, provider_meta, trace_meta} = decode_stream(raw)
+    assert provider_meta["chat_extra_model"] == outbound_model
+
+    session =
+      SalixVerifiedKernel.Session.new("agent", "ses1_0000000000000000078")
+      |> SalixVerifiedKernel.Session.export()
+      |> Map.merge(%{
+        status: :idle,
+        next_message_id: 2,
+        last_seq: 1,
+        messages: [%{id: 1, seq: 1, role: "user", content: "look it up"}]
+      })
+      |> SalixVerifiedKernel.Session.open()
+
+    %{"record" => %{"intent" => intent}} =
+      SalixVerifiedKernel.Session.query(
+        session,
+        :loop_record,
+        {
+          %{
+            "mode" => "tools",
+            "content" => content,
+            "calls" => calls,
+            "provider_meta" => provider_meta,
+            "trace_meta" => trace_meta,
+            "replaced_calls" => false,
+            "vphase" => :clean
+          },
+          %{
+            "role" => "router",
+            "canonical_router" => true,
+            "source_ids" => ["m1"],
+            "model" => catalog_model,
+            "protocol" => "chat_completions"
+          }
+        }
+      )
+
+    assistant_event = Enum.find(intent, &(&1["type"] == "assistant"))
+    assert assistant_event["model"] == catalog_model
+
+    updated = SalixVerifiedKernel.Session.apply_batch(session, [assistant_event])
+
+    persisted_assistant =
+      Enum.find(SalixVerifiedKernel.Session.get(updated, :messages), &(&1[:role] == "assistant"))
+
+    same_wire = persisted_assistant |> history() |> wire(outbound_model)
+    assert [%{"id" => "c1", "extra_content" => @extra}] = wire_calls(same_wire)
+
+    assert Enum.find(same_wire, &(&1["role"] == "assistant"))["reasoning_content"] ==
+             "streamed thought"
+
+    other_wire = persisted_assistant |> history() |> wire("google/gemini-4-hydrogen")
+    assert [%{"id" => "c1", "extra_content" => @placeholder}] = wire_calls(other_wire)
+    assert Enum.find(other_wire, &(&1["role"] == "assistant"))["reasoning_content"] == ""
+  end
 end

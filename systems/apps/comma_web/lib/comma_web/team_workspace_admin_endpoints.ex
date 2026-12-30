@@ -35,7 +35,8 @@ defmodule CommaWeb.TeamWorkspaceAdminEndpoints do
             200,
             Map.merge(overview, %{
               "workspace_id" => target.workspace["id"],
-              "plugins" => plugins(user, session, target.workspace),
+              "plugins" =>
+                plugins(user, session, target.workspace, Comma.Locale.resolve(user, conn)),
               "skills" => skills(target.workspace),
               "mcp" => mcp(user, session, target.workspace)
             })
@@ -142,8 +143,8 @@ defmodule CommaWeb.TeamWorkspaceAdminEndpoints do
 
   # ---- this Workspace's own catalog (Comma-side reads) ----
 
-  defp plugins(user, session, workspace) do
-    case safely(fn -> Comma.Plugins.list(user, session, workspace["id"]) end) do
+  defp plugins(user, session, workspace, locale) do
+    case safely(fn -> Comma.Plugins.list(user, session, workspace["id"], locale: locale) end) do
       {:ok, plugins} when is_list(plugins) ->
         installed =
           plugins

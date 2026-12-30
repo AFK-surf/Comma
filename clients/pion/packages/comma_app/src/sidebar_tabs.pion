@@ -109,7 +109,7 @@ pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, n
       let title = fn() { match now() { comma_app_state::SideTab::Link(x) => x.title; _ => l.title } }
       if l.kind == "stillfail" { stillfail_panel(p, f.model, l.href, title) } else { mail_panel(p, f.model, l.href, l.source, title) }
     }
-    comma_app_state::SideTab::AgentBrowser(_) => agent_browser_panel_node(p, f, comma_app_state::AgentBrowserPlace::Docked)
+    comma_app_state::SideTab::AgentBrowser(ab) => docked_agent_browser_tab_node(p, f, ab)
     comma_app_state::SideTab::Board(b) => if f.model.whiteboard_enabled() { whiteboard_panel_node(p, f, b) } else { sidebar_empty(p, f.model) }
     comma_app_state::SideTab::Widget(id) => widget_open_panel(p, f, id)
   }

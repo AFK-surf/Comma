@@ -1,6 +1,7 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import { screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, onTestFinished, it } from "vitest";
 import { mountAdminApp } from "./app";
 import { jsonResponse } from "./http";
 import { review, settle } from "./support";
@@ -380,4 +381,507 @@ it("blocks Free Router drawer dismissal while its confirmation is open", async (
   await settle();
   await user.click(panel.getByRole("button", { name: "Close details" }));
   expect(drawer).not.toBeInTheDocument();
+});
+
+function setTestLocale(locale: "en" | "zh-CN") {
+  initializeCommaI18n([locale]);
+  onTestFinished(() => {
+    initializeCommaI18n(["en"]);
+  });
+  return locale === "zh-CN";
+}
+
+it.each(["en", "zh-CN"] as const)(
+  "localizes navigation, tabs and provider fields in %s",
+  async (locale) => {
+    const zh = setTestLocale(locale);
+    const { user } = await app();
+    const name = zh ? "模型与供应商" : "Models & Providers";
+    expect(screen.getByRole("button", { name })).toBeVisible();
+    expect(screen.getByRole("heading", { name })).toBeVisible();
+    for (const tab of zh
+      ? ["供应商", "模型与定价", "套餐", "平台默认设置"]
+      : ["Providers", "Models & Pricing", "Plans", "Platform Defaults"]) {
+      expect(screen.getByRole("tab", { name: tab })).toBeVisible();
+    }
+    expect(
+      screen.getByPlaceholderText(
+        zh ? "搜索供应商或模型" : "Search providers or models"
+      )
+    ).toBeVisible();
+    const panel = screen.getByRole("tabpanel");
+    expect(panel).toHaveTextContent(zh ? "2 个配置" : "2 profiles");
+    expect(panel).toHaveTextContent(zh ? "2 个已启用" : "2 active");
+    expect(
+      screen.getByRole("columnheader", { name: zh ? "配置" : "Profile" })
+    ).toBeVisible();
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "Example");
+    expect(panel).toHaveTextContent(zh ? "1 个匹配" : "1 matching");
+    await user.click(screen.getByRole("button", { name: /Example Provider/ }));
+    await settle();
+    expect(
+      within(screen.getByRole("dialog")).getByText(
+        zh ? "供应商配置" : "Provider profile"
+      )
+    ).toBeVisible();
+    await user.keyboard("{Escape}");
+    await user.click(
+      screen.getByRole("button", { name: zh ? "添加供应商" : "Add provider" })
+    );
+    expect(screen.getByText(zh ? "新建供应商" : "New provider")).toBeVisible();
+    await user.click(
+      screen.getByText(zh ? "连接与模型选项" : "Connection and model options")
+    );
+    expect(
+      screen.getByText(zh ? "每行输入一个模型 ID。" : "One model ID per line.")
+    ).toBeVisible();
+  }
+);
+
+it.each(["en", "zh-CN"] as const)(
+  "localizes pricing, filters and model drawers in %s",
+  async (locale) => {
+    const zh = setTestLocale(locale);
+    const { user, tab } = await app();
+    await tab(zh ? "模型与定价" : "Models & Pricing");
+    expect(
+      screen.getByRole("columnheader", { name: zh ? "公开价格" : "Public prices" })
+    ).toBeVisible();
+    expect(
+      screen.getByRole("group", { name: zh ? "按模态筛选" : "Filter by modality" })
+    ).toHaveTextContent(zh ? "文本" : "text");
+    const status = screen.getByRole("group", {
+      name: zh ? "按模型状态筛选" : "Filter by model status",
+    });
+    expect(
+      within(status)
+        .getAllByRole("button")
+        .map((button) => button.textContent)
+    ).toEqual(
+      zh
+        ? ["全部1", "就绪0", "未提供服务1", "未定价0"]
+        : ["All1", "Ready0", "Unserved1", "Unpriced0"]
+    );
+    expect(screen.getByRole("tabpanel")).toHaveTextContent(
+      zh
+        ? "公开价格只读，同步自 price_catalog.json"
+        : "Public prices are read-only, synced from price_catalog.json"
+    );
+    expect(screen.getByText(zh ? "没有可用路由" : "No active route")).toBeVisible();
+    await user.click(
+      within(status).getByRole("button", { name: zh ? /就绪/ : /Ready/ })
+    );
+    await user.click(
+      screen.getByRole("button", { name: zh ? "重置筛选条件" : "Reset filters" })
+    );
+    await user.click(screen.getByRole("button", { name: /Example Model/ }));
+    const detail = within(screen.getByRole("dialog"));
+    expect(
+      detail.getByText(zh ? "逻辑模型 / 文本" : "Logical model / text")
+    ).toBeVisible();
+    expect(detail.getByText(zh ? "逻辑模型 ID" : "Logical model ID")).toBeVisible();
+    const preview = zh ? "路由预览" : "Resolution Preview";
+    await user.click(detail.getByRole("button", { name: preview }));
+    const drawer = within(screen.getByRole("dialog", { name: preview }));
+    expect(drawer.getAllByText(preview)).toHaveLength(2);
+    expect(drawer.getByText(zh ? "模拟参数" : "Simulation input")).toBeVisible();
+    await user.click(
+      drawer.getByRole("button", { name: zh ? "运行预览" : "Run preview" })
+    );
+    await settle();
+    expect(drawer.getByText(zh ? "已准入" : "Admitted")).toBeVisible();
+  }
+);
+
+it.each(["en", "zh-CN"] as const)(
+  "localizes plan and platform default drawers in %s",
+  async (locale) => {
+    const zh = setTestLocale(locale);
+    const { user, tab } = await app();
+    const plans = zh ? "套餐" : "Plans";
+    await tab(plans);
+    await user.click(
+      screen.getByRole("button", {
+        name: zh
+          ? "编辑 comma_personal v2 的倍率"
+          : "Edit multipliers for comma_personal v2",
+      })
+    );
+    expect(within(screen.getByRole("dialog")).getByText(plans)).toBeVisible();
+    await user.keyboard("{Escape}");
+    const platform = zh ? "平台默认设置" : "Platform Defaults";
+    await tab(platform);
+    expect(
+      screen.getByText(zh ? "配置 provider-1" : "Profile provider-1")
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        zh
+          ? "通过免费 Router 调用这些模型时，不扣除用户积分。"
+          : "Exempt from user credit deductions when routed through Free Router."
+      )
+    ).toBeVisible();
+    for (const name of zh
+      ? ["编辑语音", "编辑免费 Router 模型"]
+      : ["Edit voice", "Edit Free Router models"]) {
+      await user.click(screen.getByRole("button", { name }));
+      await settle();
+      expect(within(screen.getByRole("dialog")).getByText(platform)).toBeVisible();
+      await user.keyboard("{Escape}");
+    }
+  }
+);
+
+it("sorts priced serving models ahead of unpriced models and filters by status", async () => {
+  const unpriced = {
+    logical_model_id: "aaa-legacy-unpriced",
+    name: "AAA Legacy Unpriced",
+    output: ["text"],
+    prices: [],
+    routes: [
+      {
+        profile_id: "provider-1",
+        profile_name: "Example Provider",
+        source: "openrouter",
+        priority: 40,
+        state: "serving",
+      },
+    ],
+  };
+  const ready = {
+    logical_model_id: "zzz-ready-model",
+    name: "ZZZ Ready Model",
+    output: ["text"],
+    prices: [price],
+    routes: [
+      {
+        profile_id: "provider-1",
+        profile_name: "Example Provider",
+        source: "anthropic",
+        priority: 10,
+        state: "serving",
+      },
+    ],
+  };
+  await mountAdminApp(async (input, init) => {
+    const path = new URL(input).pathname.slice(prefix.length);
+    const method = init?.method ?? "GET";
+    if (`${method} ${path}` === "GET /models/providers") {
+      return jsonResponse({ profiles: [profile], truncated: false });
+    }
+    if (`${method} ${path}` === "GET /models/catalog") {
+      return jsonResponse({ data: [unpriced, ready], truncated: false });
+    }
+    return jsonResponse({ error: "not_found" }, 404);
+  });
+  const user = userEvent.setup({ delay: null });
+  await user.click(screen.getByRole("tab", { name: "Models & Pricing" }));
+  await settle();
+  const table = within(screen.getByRole("table", { name: "Models and public prices" }));
+  expect(table.getAllByRole("button").map((button) => button.textContent)).toEqual([
+    expect.stringContaining("ZZZ Ready Model"),
+    expect.stringContaining("AAA Legacy Unpriced"),
+  ]);
+  await user.click(
+    within(screen.getByRole("group", { name: "Filter by model status" })).getByRole(
+      "button",
+      { name: /Unpriced/ }
+    )
+  );
+  expect(table.getAllByRole("button").map((button) => button.textContent)).toEqual([
+    expect.stringContaining("AAA Legacy Unpriced"),
+  ]);
+});
+
+async function saleApp(
+  locale: "en" | "zh-CN",
+  failure?: 422 | 503,
+  teamOverride: Record<string, string> | null = null
+) {
+  const zh = setTestLocale(locale);
+  const calls: { method: string; path: string; body: unknown }[] = [];
+  let plusPurchasable = false;
+  await mountAdminApp(async (input, init) => {
+    const path = new URL(input).pathname.slice(prefix.length);
+    const method = init?.method ?? "GET";
+    const body: unknown =
+      typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ path, method, body });
+    switch (`${method} ${path}`) {
+      case "GET /models/providers":
+        return jsonResponse({ profiles: [profile], truncated: false });
+      case "GET /billing/hosted-models":
+        return jsonResponse({
+          policies: [
+            {
+              key: "package:comma_plus",
+              policy: { mode: "unrestricted" },
+              revision: 1,
+            },
+          ],
+          preset: { mode: "unrestricted" },
+          catalog: [],
+        });
+      case "GET /billing/package-multipliers":
+        return jsonResponse({
+          data: [
+            {
+              ...row,
+              package_code: "comma_plus",
+              package_name: "Plus",
+              surface: "personal",
+              billing_period: "month",
+              amount_minor: 5000,
+              currency: "USD",
+              grant_credits: 50_000_000,
+              stripe_synced: true,
+              provider_price_id: "price_1PlusTest1234",
+              purchasable: plusPurchasable,
+              purchasable_editable: true,
+            },
+            {
+              ...row,
+              package_code: "credits_25",
+              package_name: "Credit Pack 25",
+              kind: "one_time",
+              surface: "personal",
+              billing_period: "one_time",
+              amount_minor: 2500,
+              currency: "USD",
+              grant_credits: 25_000_000,
+              editable: false,
+              stripe_synced: false,
+              provider_price_id: null,
+              purchasable: false,
+              purchasable_editable: true,
+            },
+            {
+              ...row,
+              package_code: "team_seat",
+              package_name: "Team Seat",
+              credit_multipliers_override: teamOverride,
+              surface: "bridge",
+              billing_period: "month",
+              amount_minor: 8000,
+              currency: "USD",
+              grant_credits: 0,
+              stripe_synced: true,
+              provider_price_id: "price_1TeamBridge1234",
+              purchasable: true,
+              purchasable_editable: true,
+            },
+          ],
+        });
+      case "PUT /billing/package-multipliers/purchasable":
+        if (failure)
+          return jsonResponse(
+            {
+              error:
+                failure === 422 ? "provider_price_not_synced" : "stripe_unavailable",
+            },
+            failure
+          );
+        plusPurchasable = (body as { purchasable: boolean }).purchasable;
+        return jsonResponse({
+          ...row,
+          package_code: "comma_plus",
+          purchasable: plusPurchasable,
+        });
+      default:
+        return jsonResponse({ error: "not_found" }, 404);
+    }
+  });
+  const user = userEvent.setup({ delay: null });
+  await user.click(screen.getByRole("tab", { name: zh ? "套餐" : "Plans" }));
+  await settle();
+  return { user, calls, zh };
+}
+
+it("displays plan sale status, disables unsynced packages, and toggles purchasable", async () => {
+  const { user, calls } = await saleApp("en");
+  expect(
+    screen.getByRole("button", { name: "Put credits_25 v2 on sale" })
+  ).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Put comma_plus v2 on sale" }));
+  await review(user, "Put package on sale", writesReason, "comma_plus");
+  expect(
+    calls.filter(({ path }) => path === "/billing/package-multipliers/purchasable")
+  ).toEqual([
+    {
+      method: "PUT",
+      path: "/billing/package-multipliers/purchasable",
+      body: {
+        ...envelope("update-package-purchasable:comma_plus:v2"),
+        package_code: "comma_plus",
+        version: "v2",
+        purchasable: true,
+      },
+    },
+  ]);
+  expect(screen.getAllByText("On sale")).toHaveLength(2);
+});
+
+it.each(["en", "zh-CN"] as const)(
+  "localizes sale controls and Stripe errors in %s",
+  async (locale) => {
+    const { zh, user } = await saleApp(locale, 422);
+    const team = within(screen.getByRole("row", { name: /Team Seat/ }));
+    expect(team.getByText(zh ? "团队版" : "Teams")).toBeVisible();
+    expect(team.getByText(zh ? "代码默认值" : "Code default")).toBeVisible();
+    for (const name of zh
+      ? ["价格与积分", "Stripe 与上下架状态"]
+      : ["Price & Credits", "Stripe & Sale"]) {
+      expect(screen.getByRole("columnheader", { name })).toBeVisible();
+    }
+    for (const text of zh
+      ? [
+          "50,000 积分",
+          "25,000 积分",
+          "按席位发放积分",
+          "未同步",
+          "此开关暂不影响团队版注册",
+          "充值",
+        ]
+      : [
+          "50,000 credits",
+          "25,000 credits",
+          "Per-seat credits",
+          "Not Synced",
+          "Teams signup flow is not gated by this toggle yet",
+          "Top-up",
+        ]) {
+      expect(screen.getByText(text)).toBeVisible();
+    }
+    expect(screen.queryByText(zh ? "0 积分" : "0 credits")).not.toBeInTheDocument();
+    const filters = screen.getByRole("group", {
+      name: zh ? "按套餐类型筛选" : "Filter packages by type",
+    });
+    expect(
+      within(filters)
+        .getAllByRole("button")
+        .map((button) => button.textContent)
+    ).toEqual(
+      zh
+        ? ["全部3", "订阅1", "充值包1", "团队版1"]
+        : ["All3", "Subscriptions1", "Top-up packs1", "Teams1"]
+    );
+    await user.click(
+      screen.getByRole("button", {
+        name: zh ? "上架 comma_plus v2" : "Put comma_plus v2 on sale",
+      })
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: zh ? "上架套餐" : "Put package on sale",
+    });
+    expect(dialog).toHaveTextContent(zh ? "已下架→已上架" : "Off sale→On sale");
+    await submitSale(user, dialog, zh, "comma_plus");
+    expect(
+      within(dialog).getByText(zh ? /尚未同步至 Stripe/ : /not synced to Stripe/i)
+    ).toBeVisible();
+  }
+);
+
+it.each(["en", "zh-CN"] as const)(
+  "explains the Teams sale change and Stripe outage in %s",
+  async (locale) => {
+    const { zh, user } = await saleApp(locale, 503, { "llm:*": "0.5" });
+    const team = within(screen.getByRole("row", { name: /Team Seat/ }));
+    expect(team.getByText(zh ? "管理员自定义" : "Admin override")).toBeVisible();
+    await user.click(
+      screen.getByRole("button", {
+        name: zh ? "下架 team_seat v2" : "Take team_seat v2 off sale",
+      })
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: zh ? "下架套餐" : "Take package off sale",
+    });
+    expect(dialog).toHaveTextContent(zh ? "已上架→已下架" : "On sale→Off sale");
+    expect(dialog).toHaveTextContent(
+      zh
+        ? "此开关暂不影响团队版注册，只会更新 Stripe 元数据。"
+        : "Teams signup flow is not gated by this toggle yet. Changing it only updates Stripe metadata."
+    );
+    await submitSale(user, dialog, zh, "team_seat");
+    expect(
+      within(dialog).getByText(
+        zh
+          ? /Stripe 尚未配置或暂时不可用/
+          : /Stripe is not configured or temporarily unavailable/
+      )
+    ).toBeVisible();
+  }
+);
+
+async function submitSale(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+  zh: boolean,
+  code: string
+) {
+  const form = within(dialog);
+  await user.type(
+    form.getByRole("textbox", { name: zh ? "原因" : "Reason" }),
+    writesReason
+  );
+  await user.type(
+    form.getByRole("textbox", {
+      name: zh ? `输入「${code}」以确认` : `Type “${code}” to confirm`,
+    }),
+    code
+  );
+  await user.click(form.getByRole("button", { name: zh ? "确认" : "Confirm" }));
+  await settle();
+}
+
+it("prefers input/output price summary even when cache_read is first in prices", async () => {
+  await mountAdminApp(async (input, init) => {
+    const path = new URL(input).pathname.slice(prefix.length);
+    const method = init?.method ?? "GET";
+    if (`${method} ${path}` === "GET /models/providers") {
+      return jsonResponse({ profiles: [profile], truncated: false });
+    }
+    if (`${method} ${path}` === "GET /models/catalog") {
+      return jsonResponse({
+        data: [
+          {
+            logical_model_id: "claude-opus-4-6",
+            name: "Claude Opus 4.6",
+            prices: [
+              {
+                provider: "anthropic",
+                component: "cache_read",
+                meter_unit: "token",
+                usd_micros_per_unit: "0.5",
+              },
+              {
+                provider: "anthropic",
+                component: "input",
+                meter_unit: "token",
+                usd_micros_per_unit: "5.0",
+              },
+              {
+                provider: "anthropic",
+                component: "output",
+                meter_unit: "token",
+                usd_micros_per_unit: "25.0",
+              },
+            ],
+            routes: [],
+          },
+        ],
+        truncated: false,
+      });
+    }
+    return jsonResponse({ error: "not_found" }, 404);
+  });
+  const user = userEvent.setup({ delay: null });
+  await user.click(screen.getByRole("tab", { name: "Models & Pricing" }));
+  await settle();
+  expect(screen.getByText("$5.00 / $25.00")).toBeVisible();
+  expect(screen.getByText("per 1M tokens (3 price components)")).toBeVisible();
+  expect(screen.queryByText("0.5 µUSD / token")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("group", { name: "Filter by modality" })
+  ).not.toBeInTheDocument();
 });

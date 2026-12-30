@@ -1,4 +1,5 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- the mark is one named graphic made of animated layers; an img cannot hold them. */
+import { useCommaMessages } from "@comma/i18n/react";
 import { useId, useMemo } from "react";
 import type { ComponentProps, CSSProperties } from "react";
 import { loopEasing } from "../../tokens/motion";
@@ -92,6 +93,7 @@ export const CommaLogoAnimation = ({
   style,
   ...spanProps
 }: CommaLogoAnimationProps) => {
+  const messages = useCommaMessages();
   const animationId = useId().replaceAll(":", "");
   const cycleSeconds = zoomSeconds + intervalSeconds;
   if (
@@ -140,7 +142,7 @@ export const CommaLogoAnimation = ({
 
   return (
     <span
-      aria-label="Animated Comma logo"
+      aria-label={messages.ui_animated_comma_logo()}
       role="img"
       {...spanProps}
       className={["comma-logo-animation", className].filter(Boolean).join(" ")}

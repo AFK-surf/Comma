@@ -5,6 +5,7 @@
 import "comma_app_state"
 import "json"
 import "signals"
+import "ui"
 import "view"
 
 // (what one widget's view keeps from a version to the next: its state as the person left it, the last saved text it
@@ -16,11 +17,40 @@ struct DuvKept {
   mut saved : Option[String]
   sent : signals::Ref[Array[String]]
   mut folds : Array[(String, String)]
+  fold_rev : signals::Signal[Int]
   mut across : Array[(String, view::Scroll)]
+  mut metric_vals : Array[(String, String)]
+  mut last_payload : String
 }
 
 fn DuvKept::new() -> DuvKept {
-  DuvKept::{ state: None, cir_state: None, saved: None, sent: signals::ref_new([]), folds: [], across: [] }
+  DuvKept::{ state: None, cir_state: None, saved: None, sent: signals::ref_new([]), folds: [], fold_rev: signals::signal(0), across: [], metric_vals: [], last_payload: "" }
+}
+
+fn DuvKept::metric_get(self : DuvKept, key : String) -> Option[String] {
+  for e in self.metric_vals { if e.0 == key { return Some(e.1) } }
+  None
+}
+
+fn DuvKept::metric_set(self : DuvKept, key : String, value : String) -> Unit {
+  let out : Array[(String, String)] = [(key, value)]
+  for e in self.metric_vals {
+    if e.0 != key && out.length() < 256 {
+      out.push(e)
+    }
+  }
+  self.metric_vals = out
+}
+
+fn DuvKept::metric_prune(self : DuvKept, keep : Array[String]) -> Unit {
+  if self.metric_vals.length() == 0 { return }
+  let out : Array[(String, String)] = []
+  for e in self.metric_vals {
+    if keep.contains(e.0) && out.length() < 256 {
+      out.push(e)
+    }
+  }
+  self.metric_vals = out
 }
 
 fn DuvKept::fold(self : DuvKept, key : String) -> Option[String] {
@@ -28,10 +58,19 @@ fn DuvKept::fold(self : DuvKept, key : String) -> Option[String] {
   None
 }
 
+fn DuvKept::fold_of(self : DuvKept, key : String) -> Option[String] {
+  let _ = self.fold_rev.get()
+  self.fold(key)
+}
+
 fn DuvKept::set_fold(self : DuvKept, key : String, value : String) -> Unit {
+  let same = self.fold(key) == Some(value)
   let out : Array[(String, String)] = [(key, value)]
   for f in self.folds { if f.0 != key { out.push(f) } }
   self.folds = out
+  if !same {
+    self.fold_rev.set(signals::untracked(fn() { self.fold_rev.get() }) + 1)
+  }
 }
 
 fn DuvKept::across_of(self : DuvKept, key : String) -> view::Scroll {
@@ -58,8 +97,9 @@ fn duv_places_in(j : json::Json, named : Array[(json::Json, String)], bases : Ar
     _ => match j.as_obj() {
       Some(o) => {
         let kind = j.get_str("type").unwrap_or("")
-        if kind == "tabs" || kind == "collapse" || kind == "table" {
-          let base = kind + " " + j.get_str(if kind == "collapse" { "title" } else { "id" }).unwrap_or("")
+        if kind == "tabs" || kind == "collapse" || kind == "table" || kind == "metric" {
+          let key_field = if kind == "collapse" { "title" } else if kind == "metric" { "label" } else { "id" }
+          let base = kind + " " + j.get_str(key_field).unwrap_or("")
           let mut nth = 0
           for b in bases { if b == base { nth += 1 } }
           bases.push(base)
@@ -121,8 +161,8 @@ fn duv_focus_in(at : view::View) -> Option[DuvFocus] {
 
 // (the focus back on that control as `at` holds it now: the one called the same, else, where there are as many of its
 // role, the one in its place, called otherwise now. Where neither is there, or the focus went elsewhere, it stays)
-fn duv_focus_back(at : view::View, f : DuvFocus) -> Unit {
-  if at.tree.focused_now().0 is Some(_) { return }
+fn duv_focus_back(at : view::View, f : DuvFocus) -> Bool {
+  if at.tree.focused_now().0 is Some(_) { return false }
   let stops = duv_stops(at, f.role)
   let mut to : Option[view::NodeId] = None
   let mut nth = 0
@@ -135,6 +175,9 @@ fn duv_focus_back(at : view::View, f : DuvFocus) -> Unit {
   if to is None && stops.length() == f.of && f.at < stops.length() { to = Some(stops[f.at].0) }
   if to is Some(_) {
     let _ = at.tree.focus_to(to, visible=f.shown, show_in_sight=false)
+    true
+  } else {
+    false
   }
 }
 
@@ -142,19 +185,67 @@ fn duv_focus_back(at : view::View, f : DuvFocus) -> Unit {
 fn duv_remade[K : Eq](at : view::View, which : () -> K, make : (view::View, K) -> Unit, contents~ : Bool = false) -> Unit {
   let drawn = signals::signal(signals::untracked(which))
   let had : signals::Ref[Option[DuvFocus]] = signals::ref_new(None)
+  let had_misses : signals::Ref[Int] = signals::ref_new(0)
+  let clear_pending : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let cancel_clear = fn() -> Unit {
+    match clear_pending.v {
+      Some(cancel) => {
+        clear_pending.v = None
+        cancel()
+      }
+      None => ()
+    }
+  }
+  let _ = at.owns(cancel_clear)
   at.reacts(which, fn(k : K) {
     if k != signals::untracked(fn() { drawn.get() }) {
-      had.v = duv_focus_in(at)
+      match duv_focus_in(at) {
+        Some(f) => {
+          cancel_clear()
+          had.v = Some(f)
+          had_misses.v = 0
+        }
+        None =>
+          if at.tree.focused_now().0 is Some(_) {
+            cancel_clear()
+            had.v = None
+            had_misses.v = 0
+          }
+      }
       drawn.set(k)
     }
   })
   at.switch_by(fn() { drawn.get() }, make, contents~)
-  // (said after the switch: run once it has made what `at` holds now)
+  // (said after the switch: run once it has made what `at` holds now; pending focus survives at most the active
+  // rebuild cycle and is cleared unconditionally once layout settles even if container size did not change)
   at.reacts(fn() { drawn.get() }, fn(_k : K) {
     match had.v {
       Some(f) => {
-        had.v = None
-        duv_focus_back(at, f)
+        if duv_focus_back(at, f) || contents || at.tree.focused_now().0 is Some(_) {
+          cancel_clear()
+          had.v = None
+          had_misses.v = 0
+        } else {
+          had_misses.v += 1
+          if had_misses.v >= 2 {
+            cancel_clear()
+            had.v = None
+            had_misses.v = 0
+          } else {
+            cancel_clear()
+            clear_pending.v = Some(ui::after(at, 0.0, fn() {
+              clear_pending.v = None
+              match had.v {
+                Some(pending) => {
+                  let _ = duv_focus_back(at, pending)
+                  had.v = None
+                  had_misses.v = 0
+                }
+                None => had_misses.v = 0
+              }
+            }))
+          }
+        }
       }
       None => ()
     }
@@ -166,7 +257,7 @@ fn duv_remade[K : Eq](at : view::View, which : () -> K, make : (view::View, K) -
 /// version, another `size` or another say of `themed` is drawn at once, and the person keeps their answers, the control with the keyboard's
 /// focus and what they folded or scrolled in it. While a press is held in it the change waits for its end. `parent`
 /// is the host's box alone. A widget of another `state_key` starts afresh.
-pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w : () -> comma_app_state::UiWidget, size~ : () -> ViewSize = fn() { ViewSize::Chat }, themed~ : () -> Bool = fn() { false }, expand? : () -> Unit, widget_id~ : () -> String = fn() { "" }) -> Unit {
+pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w : () -> comma_app_state::UiWidget, size~ : () -> ViewSize = fn() { ViewSize::Chat }, themed~ : () -> Bool = fn() { false }, expand? : () -> Unit, refresh? : () -> Unit, widget_id~ : () -> String = fn() { "" }, kept_of? : (String) -> DuvKept) -> Unit {
   let kept = signals::ref_new(("", DuvKept::new()))
   let shown = signals::signal(signals::untracked(fn() { (w(), size(), themed()) }))
   duv_remade(
@@ -176,9 +267,15 @@ pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w
       if parent.pressed_in() { signals::untracked(fn() { shown.get() }) } else { now }
     },
     fn(slot : view::View, k : (comma_app_state::UiWidget, ViewSize, Bool)) -> Unit {
-      if kept.v.0 != k.0.state_key { kept.v = (k.0.state_key, DuvKept::new()) }
+      let live_kept = match kept_of {
+        Some(get) => get(k.0.state_key)
+        None => {
+          if kept.v.0 != k.0.state_key { kept.v = (k.0.state_key, DuvKept::new()) }
+          kept.v.1
+        }
+      }
       shown.set(k)
-      let _ = ui_widget_kept_node(slot, m, k.0, k.1, k.2, expand, kept.v.1, widget_id~)
+      let _ = ui_widget_kept_node(slot, m, k.0, k.1, k.2, expand, live_kept, refresh?=refresh, widget_id~)
     },
     contents=true,
   )

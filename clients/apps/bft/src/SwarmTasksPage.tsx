@@ -399,7 +399,10 @@ function Schedules({ org, project }: { org: string; project: string }) {
   const [later, setLater] = useState<{
     rows: BftSwarmSchedules["schedules"];
     cursor: string | null;
+    loopsStatus: BftSwarmSchedules["loops_status"];
+    missingPresets: BftSwarmSchedules["missing_presets"];
   }>();
+  const pageGenRef = useRef(0);
   const more = useWrite();
 
   if (loaded.state === "error") return <ErrorState onRetry={retry} />;
@@ -417,6 +420,8 @@ function Schedules({ org, project }: { org: string; project: string }) {
   }
   const manage = data.project.role === "admin";
   const cursor = later ? later.cursor : data.next_cursor;
+  const loopsStatus = later ? later.loopsStatus : data.loops_status;
+  const missingPresets = later ? later.missingPresets : data.missing_presets;
   const rows = [
     ...new Map(
       [...data.schedules, ...(later?.rows ?? [])].map((item) => [
@@ -433,7 +438,7 @@ function Schedules({ org, project }: { org: string; project: string }) {
       scrollbarVisibility="hover"
       viewportClassName="bft-scroll-viewport"
     >
-      {data.loops_status === "unavailable" ? (
+      {loopsStatus === "unavailable" ? (
         <div className="bft-sched-swarm-banner">
           <p className="bft-sched-banner">{t.loopsUnavailable}</p>
         </div>
@@ -448,16 +453,22 @@ function Schedules({ org, project }: { org: string; project: string }) {
                   <Button
                     hierarchy="secondary-gray"
                     isDisabled={more.busy}
-                    onPress={() =>
-                      more.run(
+                    onPress={() => {
+                      const gen = pageGenRef.current;
+                      return more.run(
                         () => api.swarmSchedules(org, project, undefined, cursor),
-                        (page) =>
-                          setLater({
-                            rows: [...(later?.rows ?? []), ...page.schedules],
-                            cursor: page.next_cursor,
-                          })
-                      )
-                    }
+                        (page) => {
+                          if (pageGenRef.current === gen) {
+                            setLater((current) => ({
+                              rows: [...(current?.rows ?? []), ...page.schedules],
+                              cursor: page.next_cursor,
+                              loopsStatus: page.loops_status,
+                              missingPresets: page.missing_presets,
+                            }));
+                          }
+                        }
+                      );
+                    }}
                     size="small"
                   >
                     {t.loadMore}
@@ -468,7 +479,9 @@ function Schedules({ org, project }: { org: string; project: string }) {
           ) : null
         }
         key={`${org}:${project}`}
+        missingPresets={missingPresets}
         onChanged={() => {
+          pageGenRef.current += 1;
           setLater(undefined);
           refresh();
         }}

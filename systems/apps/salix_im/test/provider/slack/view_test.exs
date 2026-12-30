@@ -964,6 +964,26 @@ defmodule SalixIM.Provider.Slack.ViewTest do
     end
   end
 
+  test "renders the minimal ops status surface/kv/divider/text skeleton cleanly" do
+    view = %{
+      "type" => "surface",
+      "title" => "Ops Status",
+      "children" => [
+        %{"type" => "kv", "items" => [%{"label" => "Service", "value" => "Degraded"}]},
+        %{"type" => "divider"},
+        %{"type" => "text", "text" => "Next step"}
+      ]
+    }
+
+    assert {:ok, %{text: fallback, blocks: blocks}} = SlackView.render(view)
+    assert fallback =~ "Ops Status"
+    assert fallback =~ "Degraded"
+    assert fallback =~ "Next step"
+    assert Enum.any?(blocks, &(&1["type"] == "header"))
+    assert Enum.any?(blocks, &(&1["type"] == "divider"))
+    assert_classic_noninteractive(blocks)
+  end
+
   defp cp_len(s) when is_binary(s), do: for(<<_::utf8 <- s>>, reduce: 0, do: (n -> n + 1))
 
   defp assert_classic_noninteractive(blocks) when is_list(blocks) do
@@ -982,4 +1002,25 @@ defmodule SalixIM.Provider.Slack.ViewTest do
   end
 
   defp refute_interactive(_), do: :ok
+
+  test "omits Home-only refresh action buttons from Slack blocks and fallback text" do
+    view = %{
+      "type" => "surface",
+      "title" => "GitHub",
+      "children" => [
+        %{"type" => "text", "text" => "GitHub activity ready"},
+        %{
+          "type" => "button",
+          "label" => "Update now",
+          "variant" => "secondary",
+          "action" => %{"refresh" => true}
+        }
+      ]
+    }
+
+    {:ok, %{text: text, blocks: blocks}} = SalixIM.Provider.Slack.View.render(view, %{}, [])
+    assert text =~ "GitHub activity ready"
+    refute text =~ "Update now"
+    refute Jason.encode!(blocks) =~ "Update now"
+  end
 end

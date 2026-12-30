@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { keycapSymbol } from "./SettingsShortcutKeycaps";
 import { appKeyModifierKeycaps, detectAppKeybindingPlatform } from "./appKeybinding";
 import {
@@ -196,17 +197,22 @@ export const formatSettingsShortcut = (shortcut: SettingsShortcutBinding) =>
 export const SettingsShortcut = ({
   ariaLabel,
   className,
-  clearLabel = "Clear shortcut",
+  clearLabel: clearLabelProp,
   disabled = false,
-  emptyLabel = "Not set",
+  emptyLabel: emptyLabelProp,
   errorMessage,
   onChange,
   onClear,
   modifierTaps = [],
   onModifierTap,
-  recordingLabel = "Press shortcut",
+  recordingLabel: recordingLabelProp,
   value,
 }: SettingsShortcutProps) => {
+  const messages = useCommaMessages();
+  const clearLabel: string = clearLabelProp ?? messages.settings_clear_shortcut();
+  const emptyLabel: string = emptyLabelProp ?? messages.settings_shortcut_empty();
+  const recordingLabel: string =
+    recordingLabelProp ?? messages.settings_press_shortcut();
   const [capture, setCapture] = useState<ShortcutCaptureState>({ kind: "idle" });
   const [optimisticValue, setOptimisticValue] = useState<
     { value: SettingsShortcutBinding | null } | undefined

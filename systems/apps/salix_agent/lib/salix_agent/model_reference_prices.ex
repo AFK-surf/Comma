@@ -12,6 +12,7 @@ defmodule SalixAgent.ModelReferencePrices do
              for route <- Map.values(model["routes"]), do: {route["model"], model["id"]}
            end)
            |> Map.new()
+           |> Map.merge(Models.vertex_aliases())
 
   @names Map.new(Models.list(), &{&1["id"], &1["name"]})
   @context_tiers @prices

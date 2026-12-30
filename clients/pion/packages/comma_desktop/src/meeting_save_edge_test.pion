@@ -123,12 +123,58 @@ test "meeting save: a copy to another volume told to stop, or that cannot be wri
 
 test "app reset: a recording half encoded goes with the recordings, what is no recording stays" (w : World) {
   let d = sv_dir(w)
-  for f in ["recording-1-1.wav", "recording-1-1.wav.partial.m4a", "notes.partial.m4a"] {
+  for f in ["recording-1-1.wav", "recording-1-1.wav.partial.m4a", "recording-1-1.tmp.wav.partial.m4a", "notes.partial.m4a"] {
     let _ = fs_write(w, d + "/" + f, "x")
   }
   desk_step(w, DeskCmd::Reset(d), fn(_e : DeskEv) { () })
-  debug_assert(!fs_exists(w, d + "/recording-1-1.wav") && !fs_exists(w, d + "/recording-1-1.wav.partial.m4a"), "gone")
+  debug_assert(
+    !fs_exists(w, d + "/recording-1-1.wav") &&
+    !fs_exists(w, d + "/recording-1-1.wav.partial.m4a") &&
+    !fs_exists(w, d + "/recording-1-1.tmp.wav.partial.m4a"),
+    "gone",
+  )
   debug_assert(fs_exists(w, d + "/notes.partial.m4a"), "not a recording's")
+  sv_done(w, d)
+}
+
+test "meeting save: unavailable encoder or crash-left staged temp file falls back cleanly to lossless WAV" (w : World) {
+  for wav_name in ["recording-1-1.wav", "recording-2-1.WAV"] {
+    let d = sv_dir(w)
+    let ask = MeetingSaveAsk::{ ..sv_ask(d), wav: d + "/recordings/" + wav_name }
+    let _ = fs_write(w, ask.wav, "RIFF lossless")
+    let stem = wav_name.slice(0, wav_name.length() - 4)
+    let staged_tmp = d + "/recordings/" + stem + ".tmp.wav.partial.m4a"
+    let _ = fs_write(w, staged_tmp, "stale crash temp")
+    let _ = fs_write(w, ask.wav + ".partial.m4a", "stale partial")
+    let said = se_save(w, ask, AtomicInt::new(0), system_recording_link)
+    let folder = sv_folder(d)
+    debug_assert(said == "kept 7 \{folder}\{px_sep()}\{SV_STEM}.wav \{SV_STEM}.wav 13 wav: no encoder on this system", wav_name + ": " + said)
+    debug_assert(fs_read(w, folder + "/" + SV_STEM + ".wav").unwrap_or("") == "RIFF lossless", wav_name + ": lossless WAV archived")
+    debug_assert(se_ls(w, d + "/recordings") == wav_name, wav_name + ": staged temp and partial cleaned: " + se_ls(w, d + "/recordings"))
+    sv_done(w, d)
+  }
+}
+
+test "meeting save: finalize finishing past the 120 s deadline discards the late M4A and keeps the lossless WAV" (w : World) {
+  let d = sv_dir(w)
+  let ask = sv_ask(d)
+  let _ = fs_write(w, ask.wav, "RIFF lossless")
+  let clock : signals::Ref[Int64] = signals::ref_new(10000L)
+  let staged_tmp = d + "/recordings/recording-1-1.tmp.wav.partial.m4a"
+  let enc = sv_encoder(fn(_from : String, to : String, goes : () -> Bool) -> Result[Unit, String] {
+    debug_assert(goes(), "within deadline before finalize")
+    let _ = fs_write(w, staged_tmp, "temp")
+    let _ = fs_write(w, to, "late M4A bytes")
+    // (simulate Finalize() returning Ok after crossing the 120 s deadline)
+    clock.v = clock.v + RECORDING_ENCODE_MS
+    Ok(())
+  })
+  let said = sv_save(w, ask, AtomicInt::new(0), enc, fn() { clock.v })
+  let folder = sv_folder(d)
+  debug_assert(said == "kept 7 \{folder}\{px_sep()}\{SV_STEM}.wav \{SV_STEM}.wav 13 wav: the encoder took too long", said)
+  debug_assert(fs_read(w, folder + "/" + SV_STEM + ".wav").unwrap_or("") == "RIFF lossless", "lossless WAV archived instead of overdue M4A")
+  debug_assert(se_ls(w, folder) == SV_STEM + ".wav", "no M4A published: " + se_ls(w, folder))
+  debug_assert(se_ls(w, d + "/recordings") == "recording-1-1.wav", "scratch and staged temp cleaned: " + se_ls(w, d + "/recordings"))
   sv_done(w, d)
 }
 

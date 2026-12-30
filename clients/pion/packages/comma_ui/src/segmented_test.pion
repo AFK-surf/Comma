@@ -1,6 +1,7 @@
 // Unit tests for SegmentedIndicator sliding motion (#7086); its geometry under an ancestor's scale (#7356) in
 // segmented_scale_test.pion.
 
+import "comma_i18n"
 import "signals"
 import "ui"
 import "view"
@@ -69,5 +70,106 @@ test "segmented_button_group_node: parts past its width go on to a next line, in
   let ind = match seg_ref.v { Some(s) => s.indicator_view().rect(); None => (0.0, 0.0, 0.0, 0.0) }
   debug_assert((ind.0 - last.0).abs() <= 1.0 && (ind.1 - last.1).abs() <= 1.0 && (ind.2 - last.2).abs() <= 1.0, "the pill on it")
   t.dispose()
+  ui::set_motion_chosen(None)
+}
+
+test "segmented_button_group_node: single_line keeps all tabs on one row and auto-scrolls forward and backward" {
+  ui::set_motion_chosen(Some(true))
+  let labels = ["Category 0", "Category 1", "Category 2", "Category 3", "Category 4", "Category 5", "Category 6", "Category 7"]
+  let chosen = signals::signal(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(220.0)))
+      let _ = segmented_button_group_node(b, labels, chosen, label="Tabs", single_line=true)
+    })
+  }, w=400.0, h=120.0)
+  t.run_for(100.0)
+
+  // All tabs remain on the exact same single row (no wrapping)
+  let y0 = t.get(view::Role::Radio, label=labels[0]).rect.1
+  for l in labels {
+    let (_, y, _, _) = t.get(view::Role::Radio, label=l).rect
+    debug_assert((y - y0).abs() <= 1.0, "\{l} stays on single row: \{y} vs \{y0}")
+  }
+
+  // Forward scroll: selecting last tab brings it into the 220px viewport
+  chosen.set(7)
+  t.run_for(120.0)
+  let last_after = t.get(view::Role::Radio, label=labels[7]).rect
+  debug_assert(last_after.0 + last_after.2 <= 222.0, "last tab scrolled into 220px viewport: \{last_after.0} + \{last_after.2}")
+
+  // Backward scroll: selecting first tab brings it back into the 220px viewport
+  chosen.set(0)
+  t.run_for(120.0)
+  let first_after = t.get(view::Role::Radio, label=labels[0]).rect
+  debug_assert(first_after.0 >= -1.0, "first tab scrolled back into viewport: \{first_after.0}")
+
+  t.dispose()
+  ui::set_motion_chosen(None)
+}
+
+test "segmented_button_group_node: single_line overflow shows edge-fade chevrons only on overflowing sides and scrolls on click (R8)" {
+  ui::set_motion_chosen(Some(true))
+  // 1. No overflow: 0 arrows
+  let chosen_fit = signals::signal(0)
+  let tf = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(320.0)))
+      let _ = segmented_button_group_node(b, ["One", "Two"], chosen_fit, label="FitTabs", single_line=true)
+    })
+  }, w=400.0, h=120.0)
+  tf.run_for(100.0)
+  debug_assert(tf.query(view::Role::Button, label="Scroll tabs left") is None, "no left arrow when all tabs fit")
+  debug_assert(tf.query(view::Role::Button, label="Scroll tabs right") is None, "no right arrow when all tabs fit")
+  tf.dispose()
+
+  let previous = ui_locale.v
+  let loc = signals::signal(comma_i18n::Locale::En)
+  ui_locale.v = fn() { loc.get() }
+  // 2. Overflowing tabs: leftmost shows only right ›; clicking › scrolls and shows ‹; reaching rightmost shows only ‹
+  let labels = ["Overview", "Latency", "Errors", "Queue", "Regions", "Alerts", "Deployments"]
+  let chosen = signals::signal(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(240.0)))
+      let _ = segmented_button_group_node(b, labels, chosen, label="OverflowTabs", single_line=true)
+    })
+  }, w=400.0, h=120.0)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label="Scroll tabs left") is None, "leftmost: no left arrow")
+  debug_assert(t.query(view::Role::Button, label="Scroll tabs right") is Some(_), "leftmost: right arrow visible")
+
+  // Click right arrow: scrolls forward and reveals left arrow
+  loc.set(comma_i18n::Locale::ZhCn)
+  t.run_for(100.0)
+  t.click(view::Role::Button, label="向右滚动标签页")
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label="向左滚动标签页") is Some(_), "the back arrow follows the language")
+  loc.set(comma_i18n::Locale::En)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label="Scroll tabs left") is Some(_), "after clicking right: left arrow appears")
+
+  // Keep clicking right arrow until reaching the rightmost edge (max 8 clicks)
+  let mut clicks = 0
+  while clicks < 8 && t.query(view::Role::Button, label="Scroll tabs right") is Some(_) {
+    t.click(view::Role::Button, label="Scroll tabs right")
+    t.run_for(120.0)
+    clicks += 1
+  }
+  debug_assert(t.query(view::Role::Button, label="Scroll tabs right") is None, "rightmost: right arrow hides")
+  debug_assert(t.query(view::Role::Button, label="Scroll tabs left") is Some(_), "rightmost: left arrow stays visible")
+
+  // Click left arrow back to the start
+  let mut back_clicks = 0
+  while back_clicks < 8 && t.query(view::Role::Button, label="Scroll tabs left") is Some(_) {
+    t.click(view::Role::Button, label="Scroll tabs left")
+    t.run_for(120.0)
+    back_clicks += 1
+  }
+  debug_assert(t.query(view::Role::Button, label="Scroll tabs left") is None, "back at leftmost: left arrow hides")
+  debug_assert(t.query(view::Role::Button, label="Scroll tabs right") is Some(_), "back at leftmost: right arrow visible")
+
+  t.dispose()
+  ui_locale.v = previous
   ui::set_motion_chosen(None)
 }

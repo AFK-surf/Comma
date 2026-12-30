@@ -49,10 +49,10 @@ pub enum StationCmd {
 ///|
 /// What the auxiliary worker does: the station's admin IPC for local model servers.
 pub enum StationAuxCmd {
-  RefreshLocalModels(String)
-  // (ws, runtime, base_url, api_key)
-  SetLocalModelEndpoint(String, String, String, String)
-  DisableLocalModel(String, String)
+  RefreshLocalModels(Int, String)
+  // (session_epoch, ws, runtime, base_url, api_key)
+  SetLocalModelEndpoint(Int, String, String, String, String)
+  DisableLocalModel(Int, String, String)
 }
 
 pub enum StationEv {
@@ -71,8 +71,8 @@ pub enum StationEv {
   LocalFilesReadinessChanged(String, Bool)
   // Async result for `P1-098` offline local computer scope switch
   ScopeDone(Int, String, String, Result[Unit, String])
-  // Async result for `P1-118` Settings › Models › Local model servers
-  LocalModelsLoaded(comma_app_state::LocalModelsFeed, Bool)
+  // Async result for `P1-118` Settings › Models › Local model servers: (session_epoch, ws, feed, close_dialog)
+  LocalModelsLoaded(Int, String, comma_app_state::LocalModelsFeed, Bool)
   // Ask Core to register a snapshotted local file ref: (req_id, ws, run_id, ref_id, device_id)
   NeedRegisterLocalFile(Int, String, String, String, String)
   // All snapshots registered; ready to send chat message: (req_id, conv, text, [(ref_id, display_name, media_type, size)])
@@ -133,6 +133,7 @@ pub fn StationWorkerState::new(
   home_dir : String,
   os : DesktopOs,
   bin_override~ : String = "",
+  channel~ : String = "",
   computer_use_helper_app~ : String = "",
   resources~ : String = "",
   inherit~ : Bool = false,
@@ -140,6 +141,7 @@ pub fn StationWorkerState::new(
   drive_grants~ : Mutex[Array[String]] = Mutex::new([]),
   computer_use_env~ : String = "",
   darwin_major~ : Option[Int] = None,
+  vmm_dir~ : String = "",
 ) -> StationWorkerState {
   let station_data = data_dir + "/station"
   // (the package's resources: `app_dir` is the station release's directory, which an inheriting Windows build keeps
@@ -151,7 +153,7 @@ pub fn StationWorkerState::new(
     resolve_bundled_computer_use_helper(cu_res, os, ls_fs_exists, env_override=computer_use_env, inherit~, darwin_major~)
   }
   StationWorkerState::{
-    station: LocalStation::new(app_dir, station_data, os, bin_override~),
+    station: LocalStation::new(app_dir, station_data, os, bin_override~, channel~, vmm_dir~),
     connector: WorkspaceConnectorRuntime::new(data_dir, station_data, app_dir, home_dir, computer_use_helper_app=cu_helper, synch_bin~, synch_data_dir=data_dir + "/synchronicity", drive_grants~),
     snapshots: LocalFileSnapshotStore::new(data_dir),
     preview_cache: LocalPreviewCache::new(),
@@ -732,11 +734,11 @@ pub fn station_step_at(
 
 pub fn station_aux_step(state : StationAuxState, cmd : StationAuxCmd, emit : (StationEv) -> Unit) -> Unit {
   match cmd {
-    StationAuxCmd::RefreshLocalModels(ws) =>
+    StationAuxCmd::RefreshLocalModels(epoch, ws) =>
       match state.admin.get_accounts() {
-        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), false))
+        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(epoch, ws, local_models_feed_for_workspace(workspaces, ws), false))
         Err(err) =>
-          emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
+          emit(StationEv::LocalModelsLoaded(epoch, ws, comma_app_state::LocalModelsFeed::{
             available: true,
             loading: false,
             saving: false,
@@ -745,16 +747,16 @@ pub fn station_aux_step(state : StationAuxState, cmd : StationAuxCmd, emit : (St
             runtimes: ImmArray::new(),
           }, false))
       }
-    StationAuxCmd::SetLocalModelEndpoint(ws, runtime, base_url, api_key) =>
+    StationAuxCmd::SetLocalModelEndpoint(epoch, ws, runtime, base_url, api_key) =>
       match state.admin.set_account_source(ws, runtime, "endpoint", endpoint=Some((base_url, api_key))) {
-        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), true))
+        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(epoch, ws, local_models_feed_for_workspace(workspaces, ws), true))
         Err(err) =>
-          emit(StationEv::LocalModelsLoaded(local_models_after_refusal(state, ws, err), false))
+          emit(StationEv::LocalModelsLoaded(epoch, ws, local_models_after_refusal(state, ws, err), false))
       }
-    StationAuxCmd::DisableLocalModel(ws, runtime) =>
+    StationAuxCmd::DisableLocalModel(epoch, ws, runtime) =>
       match state.admin.set_account_source(ws, runtime, "none") {
-        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), true))
-        Err(err) => emit(StationEv::LocalModelsLoaded(local_models_after_refusal(state, ws, err), false))
+        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(epoch, ws, local_models_feed_for_workspace(workspaces, ws), true))
+        Err(err) => emit(StationEv::LocalModelsLoaded(epoch, ws, local_models_after_refusal(state, ws, err), false))
       }
   }
 }
@@ -852,11 +854,11 @@ pub fn LocalStationHost::new(
       }
     }
   })
-  bridge.on_local_models_refresh(fn(ws : String) { let _ = h.to_aux(StationAuxCmd::RefreshLocalModels(ws)) })
+  bridge.on_local_models_refresh(fn(ws : String) { let _ = h.to_aux(StationAuxCmd::RefreshLocalModels(h.session_epoch, ws)) })
   bridge.on_local_models_set_endpoint(fn(ws : String, rt : String, url : String, key : String) {
-    let _ = h.to_aux(StationAuxCmd::SetLocalModelEndpoint(ws, rt, url, key))
+    let _ = h.to_aux(StationAuxCmd::SetLocalModelEndpoint(h.session_epoch, ws, rt, url, key))
   })
-  bridge.on_local_models_disable(fn(ws : String, rt : String) { let _ = h.to_aux(StationAuxCmd::DisableLocalModel(ws, rt)) })
+  bridge.on_local_models_disable(fn(ws : String, rt : String) { let _ = h.to_aux(StationAuxCmd::DisableLocalModel(h.session_epoch, ws, rt)) })
   bridge.on_local_files_send(
     fn(ws : String) -> Bool { h.ready_workspaces.get(ws).unwrap_or(false) },
     fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
@@ -1218,9 +1220,13 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
       match self.scope_waits.get(req) { Some(done) => { let _ = self.scope_waits.remove(req); done(res) }; None => () }
       self.bridge.local_connector_scope_done(ws, sc, res)
     }
-    StationEv::LocalModelsLoaded(feed, close_dialog) => {
-      self.bridge.local_models_loaded(feed)
-      if close_dialog && feed.action_error == "" {
+    StationEv::LocalModelsLoaded(epoch, ws, feed, close_dialog) => {
+      if epoch != self.session_epoch || self.bridge.session_id() == "" {
+        return
+      }
+      self.bridge.local_models_loaded(feed, ws~, refresh_profiles=close_dialog)
+      let cur_ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+      if close_dialog && feed.action_error == "" && ws == cur_ws {
         self.bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
       }
     }

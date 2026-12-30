@@ -2389,11 +2389,12 @@ test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start hel
   let book = script_book(opened, closed)
   let mini = comma_host::install_mini_app_host(b, windows=false)
   let desk = DeskHost::new(b, worker, "/tmp/comma-e26b-r3-test", book, awake=awake_guard)
+  desk.airdrop_available = true
   let shell = install_shell(b, comma_protocol::CommaChannel::Prod, "", upd_w, mini)
   shell.attach(desk~, is_macos=true)
 
   // Cold-start recovery: DeskEv::Loaded with persisted true prefs MUST NOT touch AwakeGuard, and DeskEv::Probed
-  // MUST launch opendropkit + NotchHost automatically without requiring a second toggle!
+  // MUST launch in-process AirDrop + NotchHost automatically without requiring a second toggle!
   let saved_json = DeskPrefs::{
     ..default_desk_prefs(),
     keep_awake_when_lid_closed: true,
@@ -2402,7 +2403,6 @@ test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start hel
     show_in_notch: true,
   }.to_json()
   let real_probe = comma_protocol::encode(json::Json::Array([
-    helper_json(Helper::OpenDropKit, HelperState::Found("/opt/comma/opendropkit")),
     helper_json(Helper::NotchHost, HelperState::Found("/opt/comma/NotchHost")),
   ]))
   // Deliver Loaded then Probed via DeskHost::heard on a fresh Tester frame or direct worker event flow:
@@ -2432,11 +2432,11 @@ test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start hel
   while true {
     match ctx.recv() {
       None => break
-      Some(DeskCmd::AirDropStart(prog, name, recv_dir, id_dir)) => {
-        if prog == "/opt/comma/opendropkit" && name == "Desk Mac" && recv_dir.ends_with("/airdrop/received") && id_dir.ends_with("/airdrop/identity") {
+      Some(DeskCmd::AirDropStart(name, recv_dir, id_dir)) => {
+        if name == "Desk Mac" && recv_dir.ends_with("/airdrop/received") && id_dir.ends_with("/airdrop/identity") {
           saw_cold_airdrop = true
         }
-        if prog == "/opt/comma/opendropkit" && name == "Studio Mac" {
+        if name == "Studio Mac" {
           saw_rename_airdrop = true
         }
       }
@@ -2574,8 +2574,8 @@ test "R4: LocateCard Always preserves native CLLocation.timestamp in next POST, 
   let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let book = script_book([], [])
   let desk = DeskHost::new(b, worker, "/tmp/comma-e26b-r4-test", book)
+  desk.airdrop_available = true
   let real_probe = comma_protocol::encode(json::Json::Array([
-    helper_json(Helper::OpenDropKit, HelperState::Found("/opt/comma/opendropkit")),
     helper_json(Helper::NotchHost, HelperState::Found("/opt/comma/NotchHost")),
   ]))
   desk.helpers.set(real_probe)
@@ -2601,8 +2601,8 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper ar
   let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let book = script_book([], [])
   let desk = DeskHost::new(b, worker, "/tmp/comma-e26b-r5-missing", book)
+  desk.airdrop_available = false
   let missing_probe = comma_protocol::encode(json::Json::Array([
-    helper_json(Helper::OpenDropKit, HelperState::Missing(HelperIssue::NotInstalled)),
     helper_json(Helper::NotchHost, HelperState::Missing(HelperIssue::NotInstalled)),
   ]))
   desk.helpers.set(missing_probe)
@@ -2621,7 +2621,7 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper ar
   while true {
     match ctx.recv() {
       None => break
-      Some(DeskCmd::AirDropStart(_, _, _, _)) => saw_launch = true
+      Some(DeskCmd::AirDropStart(_, _, _)) => saw_launch = true
       Some(DeskCmd::NotchStart(_)) => saw_launch = true
       Some(DeskCmd::SaveSecret(_, _)) => saw_launch = true
       _ => ()
@@ -2634,8 +2634,8 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper ar
   let (w2, ctx2) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let book2 = script_book([], [])
   let desk2 = DeskHost::new(b2, w2, "/tmp/comma-e26b-r5-execfail", book2)
+  desk2.airdrop_available = true
   let bad_probe = comma_protocol::encode(json::Json::Array([
-    helper_json(Helper::OpenDropKit, HelperState::Found("/nonexistent/comma-missing-opendropkit")),
     helper_json(Helper::NotchHost, HelperState::Found("/nonexistent/comma-missing-NotchHost")),
   ]))
   desk2.helpers.set(bad_probe)
@@ -2646,12 +2646,10 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper ar
   while !(ran_ad && ran_nt) {
     match ctx2.recv() {
       None => break
-      Some(DeskCmd::AirDropStart(p, n, rd, id)) => {
+      Some(DeskCmd::AirDropStart(n, rd, id)) => {
         ran_ad = true
-        // (a desk without the nearby host's receiver runs none: it says it could not, nearby_host_test covers the
-        // helper that cannot start)
         let _ = (rd, id)
-        ctx2.emit(DeskEv::AirDropResult(p + "\n" + n, false))
+        ctx2.emit(DeskEv::AirDropResult(n, false))
       }
       Some(DeskCmd::NotchStart(p)) => {
         ran_nt = true
@@ -2660,16 +2658,15 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper ar
       _ => ()
     }
   }
-  debug_assert(ran_ad && ran_nt, "both nonexistent helper commands ran through real desk_step")
+  debug_assert(ran_ad && ran_nt, "both helper commands ran through real desk_step")
   let t = ui::Tester::tree(fn(_r : view::View) { () })
   t.frame(ms=16.0)
-  debug_assert(desk2.airdrop_active_key == "" && desk2.notch_active_prog == "", "nonexistent helper exec failure never marks active")
-  debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_airdrop }), "nonexistent opendropkit leaves show_in_airdrop as set")
+  debug_assert(desk2.airdrop_active_key == "" && desk2.notch_active_prog == "", "failed helper start never marks active")
+  debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_airdrop }), "failed AirDrop leaves show_in_airdrop as set")
   debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_notch }), "nonexistent NotchHost leaves show_in_notch as set")
 
   // 3. Real readiness ack -> enters active and stays on.
   let ok_probe = comma_protocol::encode(json::Json::Array([
-    helper_json(Helper::OpenDropKit, HelperState::Found("/opt/comma/opendropkit")),
     helper_json(Helper::NotchHost, HelperState::Found("/opt/comma/NotchHost")),
   ]))
   desk2.helpers.set(ok_probe)

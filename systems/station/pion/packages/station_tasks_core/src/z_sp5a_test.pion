@@ -920,6 +920,7 @@ test "adv-07: LocalAdmin consent routes, scope isolation, expired confirmation p
     Ok(a) => a
     Err(e) => panic(e)
   }
+  check(sp5a_admin_call(mem,"PUT","/local/accounts/ws/codex","{}").status == 501,"account writes require a handler")
   check(mem.close() is Ok(_), "mem close #1")
   check(mem.close() is Ok(_), "mem close #2 idempotent")
   let closed_status = sp5a_admin_call(mem, "GET", "/local/proactive-cli/choice?user_id=u&workspace_id=w1&device_id=d1", "").status

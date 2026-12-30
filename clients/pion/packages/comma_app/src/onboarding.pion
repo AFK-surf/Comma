@@ -54,6 +54,12 @@ fn intro_done_accounts(m : comma_app_state::AppModel) -> Array[String] {
 }
 
 ///|
+/// Whether desktop onboarding offers the Open Comma global shortcut practice step on `platform` (macOS and Windows).
+pub fn onboarding_shortcut_supported(platform : comma_app_state::Platform) -> Bool {
+  platform == comma_app_state::Platform::MacOS || platform == comma_app_state::Platform::Windows
+}
+
+///|
 /// Whether the account signed in now finished (or closed) the intro on this device (WebIntroCard's / OnboardingHost's
 /// `onboardingCompletedUserIds.includes(userId)`): matches authenticated `user_id` or legacy lowercase email.
 pub fn onboarding_completed(m : comma_app_state::AppModel) -> Bool {
@@ -177,7 +183,7 @@ pub fn onboarding_node(f : Frame) -> Unit {
         }
         auto_shown.push(acct)
         let mac = m.platform == comma_app_state::Platform::MacOS
-        let has_shortcut = mac && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
+        let has_shortcut = onboarding_shortcut_supported(m.platform) && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(mac, has_shortcut)))
       },
     )
@@ -2014,7 +2020,7 @@ fn desktop_onboarding_view(overlay : view::View, m : comma_app_state::AppModel, 
   } else {
     []
   }
-  let init_shortcut_offered = m.platform == comma_app_state::Platform::MacOS && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
+  let init_shortcut_offered = onboarding_shortcut_supported(m.platform) && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
 
   let dt_phase : signals::Signal[DesktopPhase] = signals::signal(init_phase)
   let intro_stage : signals::Signal[IntroStage] = signals::signal(if init_phase == DesktopPhase::PhIntro { IntroStage::IntroDim } else { IntroStage::IntroHeader })
@@ -2172,7 +2178,7 @@ fn desktop_onboarding_view(overlay : view::View, m : comma_app_state::AppModel, 
     fn(st : (DesktopPhase, String)) {
       let (p, pref) = st
       if p == DesktopPhase::PhIntro || p == DesktopPhase::PhConversation {
-        let offered = m.platform == comma_app_state::Platform::MacOS && pref != ""
+        let offered = onboarding_shortcut_supported(m.platform) && pref != ""
         if signals::untracked(fn() { dt_shortcut_offered.get() }) != offered {
           dt_shortcut_offered.set(offered)
         }
@@ -2678,7 +2684,9 @@ fn desktop_onboarding_view(overlay : view::View, m : comma_app_state::AppModel, 
       }
       stage_content.show(shortcut_mounted, fn(sh_slot : view::View) -> Unit {
         let _ = sh_slot.over(view::Live::Is(true)).presses(view::Live::By(keying))
-        desktop_step_shortcut(sh_slot, m, overlay, keying, dt_shortcut_direct.v, to_welcome)
+        desktop_step_shortcut(sh_slot, m, overlay, keying, dt_shortcut_direct.v, to_welcome, fn() {
+          sound.toggle_muted()
+        })
       })
 
       // 4c. Intro step (`dim` 3s -> `welcome` mark/title/Start -> 8s auto-start without click -> `starting` -> `header`).
@@ -4577,7 +4585,52 @@ fn mod_bit_for_cap(cap : String) -> Int {
   }
 }
 
-fn key_code_matches_main_cap(code : Int, cap : String) -> Bool {
+fn mods_from_key_in(km : Int) -> Int {
+  (if (km & ui::key_in_alt) != 0 { ui::mod_alt } else { 0 }) |
+  (if (km & ui::key_in_ctrl) != 0 { ui::mod_ctrl } else { 0 }) |
+  (if (km & ui::key_in_meta) != 0 { ui::mod_cmd } else { 0 }) |
+  (if (km & ui::key_in_shift) != 0 { ui::mod_shift_key } else { 0 })
+}
+
+fn key_code_from_key_in(key : String, dom_code : String) -> Int {
+  if dom_code == "Space" || key == " " {
+    return ui::key_space
+  }
+  if dom_code == "Comma" || key == "," {
+    return 1000 + 44
+  }
+  match dom_code {
+    "Escape" => ui::key_escape
+    "Tab" => ui::key_tab
+    "Enter" => ui::key_enter
+    "Backspace" => ui::key_code_backspace
+    "Delete" => ui::key_code_delete
+    "ArrowLeft" => ui::key_code_left
+    "ArrowRight" => ui::key_code_right
+    "ArrowUp" => ui::key_code_up
+    "ArrowDown" => ui::key_code_down
+    "Home" => ui::key_code_home
+    "End" => ui::key_code_end
+    "PageUp" => ui::key_code_page_up
+    "PageDown" => ui::key_code_page_down
+    "Insert" => ui::key_code_insert
+    "F1" => ui::key_code_f1
+    "F2" => ui::key_code_f2
+    "F3" => ui::key_code_f3
+    "F4" => ui::key_code_f4
+    "F5" => ui::key_code_f5
+    "F6" => ui::key_code_f6
+    "F7" => ui::key_code_f7
+    "F8" => ui::key_code_f8
+    "F9" => ui::key_code_f9
+    "F10" => ui::key_code_f10
+    "F11" => ui::key_code_f11
+    "F12" => ui::key_code_f12
+    _ => if key.length() == 1 { 1000 + key.code_unit_at(0) } else { -1 }
+  }
+}
+
+fn key_code_matches_main_cap(code : Int, mods : Int, cap : String, win_ctrl_edit~ : Bool = false) -> Bool {
   if mod_bit_for_cap(cap) != 0 {
     return false
   }
@@ -4588,12 +4641,29 @@ fn key_code_matches_main_cap(code : Int, cap : String) -> Bool {
     return code == 1000 + 44 || code == 1000 + 0xFF0C || code == 1000 + 0x2264
   }
   if cap == "Space" {
-    return code == 1000 + 32 || code == 32 || code == ui::key_space
+    // Only match character Space (`ui::key_space == 1032`); bare `32` is `ui::key_code_delete_line_back`.
+    return code == ui::key_space
+  }
+  // On Windows, when the configured shortcut requires Ctrl, fallback `on_key_first` receives Ctrl+[Shift+]A/C/X as
+  // edit-command codes 12/13/14 (`win_altgr.h` `mb_win_key_say`). Never map 12/13/14 when Ctrl is not required.
+  if win_ctrl_edit && (mods & ui::mod_ctrl) != 0 {
+    if (cap == "A" || cap == "a") && code == ui::key_code_select_all {
+      return true
+    }
+    if (cap == "C" || cap == "c") && code == ui::key_code_copy {
+      return true
+    }
+    if (cap == "X" || cap == "x") && code == ui::key_code_cut {
+      return true
+    }
   }
   if cap.length() == 1 {
     let ch = cap.code_unit_at(0)
     let lower = if ch >= 0x41 && ch <= 0x5A { ch + 32 } else { ch }
-    return code == 1000 + lower || code == lower
+    let upper = if ch >= 0x61 && ch <= 0x7A { ch - 32 } else { ch }
+    // Only match character keycodes (`1000 + cp`); bare `< 1000` codes are named/function keys (e.g. F7-F12 = 48-53
+    // collide with ASCII '0'-'5').
+    return code == 1000 + lower || code == 1000 + upper
   }
   false
 }
@@ -4608,6 +4678,25 @@ fn shortcut_shake_dx(u : Double) -> Double {
   -sway * env * (4.0 * 3.141592653589793 * u).sin()
 }
 
+// Only mount the Windows low-level `key_catcher_node` for shortcuts that Windows normal input or system menus
+// intercept (`Ctrl+[Shift+]V`, `Alt+Space`, or `Win`/`Meta` chords). Default `Alt+,` and ordinary combos
+// (including `Ctrl+[Shift+]A/C/X` handled via edit-command codes) stay on `on_key_first` so Start / `Win+R` pass through.
+fn win_shortcut_needs_key_catcher(required_mods : Int, main_cap : String) -> Bool {
+  if (required_mods & ui::mod_cmd) != 0 {
+    return true
+  }
+  // Per Invar `win_altgr.h:49-55`, non-AltGr `Ctrl+[Alt+][Shift+]V` still routes to paste.
+  if (required_mods & ui::mod_ctrl) != 0 && (main_cap == "V" || main_cap == "v") {
+    return true
+  }
+  // Only plain `Alt+Space` opens the Windows system menu; `Alt+Shift+Space` and `Ctrl+Alt+[Shift+]Space`
+  // emit normal keycode `1032` (`win_altgr_test.c:132-140`) and stay on `on_key_first`.
+  if required_mods == ui::mod_alt && main_cap == "Space" {
+    return true
+  }
+  false
+}
+
 // (P1-9 & P1 #4 & P2 #3 & R3 P2 #1: reactive shortcut preference binding via `switch_by`, real physical key validation,
 //  key-down/key-up/blur tracking, 800ms green success hold, auto-focus group, and clean mid-step skip when cleared)
 fn desktop_step_shortcut(
@@ -4617,6 +4706,7 @@ fn desktop_step_shortcut(
   active : () -> Bool,
   direct : Bool,
   to_welcome : () -> Unit,
+  on_mute : () -> Unit,
 ) -> Unit {
   let completed : signals::Ref[Bool] = signals::ref_new(false)
   let latched_accel : signals::Ref[String] = signals::ref_new(
@@ -4637,7 +4727,7 @@ fn desktop_step_shortcut(
       let is_rebind = mounted_once.v
       mounted_once.v = true
       let _ = slot.over(view::Live::Is(true))
-      desktop_step_shortcut_for(slot, m, overlay, active, direct || is_rebind, accel, completed, to_welcome)
+      desktop_step_shortcut_for(slot, m, overlay, active, direct || is_rebind, accel, completed, to_welcome, on_mute)
     },
   )
 }
@@ -4651,6 +4741,7 @@ fn desktop_step_shortcut_for(
   accel0 : String,
   completed : signals::Ref[Bool],
   to_welcome : () -> Unit,
+  on_mute : () -> Unit,
 ) -> Unit {
   // P2 #3: NEVER fall back to default shortcut when pref is empty; skip cleanly to Welcome!
   let skip_mid_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
@@ -4677,6 +4768,7 @@ fn desktop_step_shortcut_for(
   let init_pressed : Array[Bool] = []
   let mut main_idx = -1
   let mut uses_cmd = false
+  let mut required_mods = 0
   for i, cap in caps {
     let sp = keycap_spec_of(cap)
     specs.push(sp)
@@ -4686,9 +4778,23 @@ fn desktop_step_shortcut_for(
     let mb = mod_bit_for_cap(cap)
     if mb == 0 {
       main_idx = i
-    } else if mb == ui::mod_cmd {
-      uses_cmd = true
+    } else {
+      required_mods = required_mods | mb
+      if mb == ui::mod_cmd {
+        uses_cmd = true
+      }
     }
+  }
+  let main_cap = if main_idx >= 0 { caps[main_idx] } else { "" }
+  let is_windows = m.platform == comma_app_state::Platform::Windows
+  let needs_win_catcher = is_windows && win_shortcut_needs_key_catcher(required_mods, main_cap)
+  let win_ctrl_edit = is_windows && (required_mods & ui::mod_ctrl) != 0
+  // On Windows, Right Alt (AltGr) synthesizes Ctrl+Alt (`mod_ctrl | mod_alt`). When the shortcut does not require
+  // Ctrl (e.g. default `Alt+,`), Ctrl+Alt must not match plain `Alt` or light the `Alt` keycap.
+  let is_win_altgr = fn(mods : Int) -> Bool {
+    is_windows &&
+      (mods & (ui::mod_ctrl | ui::mod_alt)) == (ui::mod_ctrl | ui::mod_alt) &&
+      (required_mods & ui::mod_ctrl) == 0
   }
   let lit : signals::Signal[Array[Bool]] = signals::signal(init_lit)
   let pressed : signals::Signal[Array[Bool]] = signals::signal(init_pressed)
@@ -4696,8 +4802,10 @@ fn desktop_step_shortcut_for(
   let armed : signals::Signal[Bool] = signals::signal(direct)
   let wrong_shown : signals::Signal[Bool] = signals::signal(false)
   let skip_btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let catcher_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let pressed_main_code : signals::Ref[Int] = signals::ref_new(0)
   let suppress_wrong_mods : signals::Ref[Int] = signals::ref_new(0)
-  let prev_mods : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { ui::mods_held() }))
+  let prev_mods : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { ui::key_modifiers() }))
 
   // (analytic damped horizontal shake driven by Eased toggling 0 <-> 1; zero motion in reduced_motion)
   let shake = comma_ui::Eased::new(0.0)
@@ -4748,12 +4856,24 @@ fn desktop_step_shortcut_for(
     }
   }
 
+  let focus_practice = fn() {
+    if !signals::untracked(fn() { armed.get() }) || !signals::untracked(active) || signals::untracked(done) {
+      return
+    }
+    match catcher_ref.v {
+      Some(kc) if kc.alive() => ui::key_catcher_focus_set(kc, true)
+      _ => {
+        let _ = body.ask_focus(visible=false)
+      }
+    }
+  }
+
   // Wait for conversation recede (`ms_onboarding_settle = 440ms`) before arming & taking focus (P1 #5).
   let enter_delay = if direct || ui::reduced_motion() { 0.0 } else { comma_tokens::ms_onboarding_settle }
   arm_cancel.v = ui::after(body, enter_delay, fn() {
     if body.alive() {
       armed.set(true)
-      let _ = body.ask_focus(visible=false)
+      focus_practice()
     }
   })
 
@@ -4790,19 +4910,21 @@ fn desktop_step_shortcut_for(
     (comma_tokens::space_xl, comma_tokens::space_4xl, comma_tokens::space_xl, comma_tokens::space_4xl + oh * 0.06)
   }))
 
-  // Key-down handler: validate physical key FIRST (`Option+X` is WRONG and never lights `Option`!).
-  let _ = body.on_key_first(fn(k : view::Key) -> Bool {
+  // Shared key-down/key-up logic used by both `body.on_key_first` and the Windows `ui::key_catcher_node`.
+  // Validate physical key FIRST (`Option+X` is WRONG and never lights `Option`!).
+  let handle_key_down = fn(code : Int, mods : Int) -> Bool {
     if !signals::untracked(fn() { armed.get() }) || !signals::untracked(active) || signals::untracked(done) {
       return false
     }
     // 1. Physical main keycap match (e.g. Comma, Space, or letter/digit).
-    if main_idx >= 0 && key_code_matches_main_cap(k.code, caps[main_idx]) {
+    if main_idx >= 0 && key_code_matches_main_cap(code, mods, caps[main_idx], win_ctrl_edit=win_ctrl_edit) && !is_win_altgr(mods) {
       suppress_wrong_mods.v = 0
+      pressed_main_code.v = code
       let next_pressed = signals::untracked(fn() { pressed.get() }).copy()
       let next_lit = signals::untracked(fn() { lit.get() }).copy()
       for i, cap in caps {
         let mb = mod_bit_for_cap(cap)
-        let is_held = if i == main_idx { true } else if mb != 0 { (k.mods & mb) != 0 } else { false }
+        let is_held = if i == main_idx { true } else if mb != 0 { (mods & mb) != 0 } else { false }
         if i < next_pressed.length() {
           next_pressed[i] = is_held
         }
@@ -4819,18 +4941,18 @@ fn desktop_step_shortcut_for(
     }
     // 2. Ignored non-attempt keys (`onboardingShortcutKey.ts:173-184`): Tab, Escape, unused Cmd chords, M mute, control activation.
     let on_skip_control = match skip_btn_ref.v {
-      Some(sb) if sb.alive() && sb.focused() && (k.code == ui::key_enter || k.code == ui::key_space) => true
+      Some(sb) if sb.alive() && sb.focused() && (code == ui::key_enter || code == ui::key_space) => true
       _ => false
     }
-    if k.code == ui::key_tab ||
-      k.code == ui::key_escape ||
-      ((k.mods & ui::mod_cmd) != 0 && !uses_cmd) ||
-      is_media_mute_key(k) ||
+    if code == ui::key_tab ||
+      code == ui::key_escape ||
+      ((mods & ui::mod_cmd) != 0 && !uses_cmd) ||
+      is_media_mute_key(view::Key::{ code, mods, at: 0.0 }) ||
       on_skip_control {
       return false
     }
     // 3. Any other physical key (including `Option+X`) is WRONG: suppress lighting its modifiers, shake & show hint!
-    suppress_wrong_mods.v = k.mods
+    suppress_wrong_mods.v = mods
     trigger_shake()
     comma_ui::cause(fn() { wrong_shown.set(true) })
     (wrong_cancel.v)()
@@ -4838,21 +4960,23 @@ fn desktop_step_shortcut_for(
       comma_ui::cause(fn() { wrong_shown.set(false) })
     })
     true
-  })
+  }
 
-  // Key-up handler (`ui::on_key_up` native Invar event): releases main key & syncs modifier held state.
-  let _ = ui::on_key_up(body, fn(k : view::Key) -> Bool {
+  let handle_key_up = fn(code : Int, mods : Int) -> Unit {
     let next_pressed = signals::untracked(fn() { pressed.get() }).copy()
     let mut changed = false
     for i, cap in caps {
       let mb = mod_bit_for_cap(cap)
-      if i == main_idx && key_code_matches_main_cap(k.code, cap) {
+      if i == main_idx &&
+        ((pressed_main_code.v != 0 && code == pressed_main_code.v) ||
+          key_code_matches_main_cap(code, mods, cap, win_ctrl_edit=win_ctrl_edit)) {
+        pressed_main_code.v = 0
         if i < next_pressed.length() && next_pressed[i] {
           next_pressed[i] = false
           changed = true
         }
       } else if mb != 0 {
-        let held_now = (k.mods & mb) != 0
+        let held_now = (mods & mb) != 0 && !(mb == ui::mod_alt && is_win_altgr(mods))
         if i < next_pressed.length() && next_pressed[i] != held_now {
           next_pressed[i] = held_now
           changed = true
@@ -4862,11 +4986,88 @@ fn desktop_step_shortcut_for(
     if changed {
       comma_ui::cause(fn() { pressed.set(next_pressed) })
     }
+  }
+
+  // On Windows, mount `ui::key_catcher_node` ONLY for shortcuts that Windows normal input or system menus intercept
+  // (`Ctrl+[Shift+]V`, `Alt+Space`, or `Win`/`Meta` chords; `win_app.c:2128-2140,2228-2238`). Release catcher focus
+  // when leaving/completing, forward Tab to Skip (and restore catcher focus when clicking back on the practice area),
+  // and forward non-target bare `M` to the outer onboarding mute toggle since key_catcher does not bubble.
+  if needs_win_catcher {
+    let handle_catcher_down = fn(code : Int, mods : Int) -> Bool {
+      let mute_code = if code == 1000 + 77 { 1000 + 109 } else { code }
+      let matches_target = main_idx >= 0 && key_code_matches_main_cap(code, mods, caps[main_idx], win_ctrl_edit=win_ctrl_edit)
+      if !matches_target && is_media_mute_key(view::Key::{ code: mute_code, mods, at: 0.0 }) {
+        on_mute()
+        return true
+      }
+      handle_key_down(code, mods)
+    }
+    let kc = ui::key_catcher_node(
+      body,
+      msg("onboarding_shortcut_title", args=[("keys", keys_title)]),
+      fn(ev : ui::KeyIn) {
+        match ev {
+          ui::KeyIn::Key(down, key, dom_code, km) => {
+            if down && (dom_code == "Tab" || key == "Tab") {
+              match skip_btn_ref.v {
+                Some(sb) if sb.alive() => {
+                  let _ = sb.ask_focus(visible=true)
+                }
+                _ => ()
+              }
+              return
+            }
+            let code = key_code_from_key_in(key, dom_code)
+            let mods = mods_from_key_in(km)
+            if down {
+              let _ = handle_catcher_down(code, mods)
+            } else {
+              handle_key_up(code, mods)
+            }
+          }
+          ui::KeyIn::Text(s) =>
+            if s.length() == 1 {
+              let code = 1000 + s.code_unit_at(0)
+              let mods = signals::untracked(fn() { ui::key_modifiers() })
+              let before = pressed_main_code.v
+              let _ = handle_catcher_down(code, mods)
+              if pressed_main_code.v == code && before != code {
+                handle_key_up(code, mods)
+              }
+            }
+        }
+      },
+      fn(v : view::View) -> Unit {
+        let _ = v.over(view::Live::Is(true)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0)))
+      },
+      on=view::Live::By(fn() { active() && !done() }),
+    )
+    catcher_ref.v = Some(kc)
+    let _ = body.on_press(focus_practice)
+    let _ = body.reacts(fn() { active() && !done() }, fn(want : Bool) {
+      if !want && kc.alive() {
+        ui::key_catcher_focus_set(kc, false)
+      }
+    }, at_start=false)
+    let _ = body.owns(fn() {
+      if kc.alive() {
+        ui::key_catcher_focus_set(kc, false)
+      }
+    })
+  }
+
+  let _ = body.on_key_first(fn(k : view::Key) -> Bool {
+    handle_key_down(k.code, k.mods)
+  })
+
+  // Key-up handler (`ui::on_key_up` native Invar event): releases main key & syncs modifier held state.
+  let _ = ui::on_key_up(body, fn(k : view::Key) -> Bool {
+    handle_key_up(k.code, k.mods)
     false
   })
 
-  // Pure modifier press / release via `ui::mods_held()` (`flagsChanged` / `Tester::hold_mods`).
-  body.reacts(fn() { ui::mods_held() }, fn(now_mods : Int) {
+  // Pure modifier press / release via `ui::key_modifiers()` (`flagsChanged` / `Tester::hold_mods`).
+  body.reacts(fn() { ui::key_modifiers() }, fn(now_mods : Int) {
     let old = prev_mods.v
     prev_mods.v = now_mods
     let diff = now_mods ^ old
@@ -4878,12 +5079,21 @@ fn desktop_step_shortcut_for(
       return
     }
     let next_pressed = signals::untracked(fn() { pressed.get() }).copy()
-    let next_lit = signals::untracked(fn() { lit.get() }).copy()
     let mut p_changed = false
-    let mut l_changed = false
+    let altgr = is_win_altgr(now_mods)
+    if altgr {
+      for i, cap in caps {
+        let mb = mod_bit_for_cap(cap)
+        if mb == ui::mod_alt && i < next_pressed.length() && next_pressed[i] {
+          next_pressed[i] = false
+          p_changed = true
+        }
+      }
+    }
     if removed != 0 {
       if (removed & ui::mod_cmd) != 0 {
         // macOS sends no key-up for other keys while ⌘ is held: ⌘ going up releases everything.
+        pressed_main_code.v = 0
         for i in 0..<next_pressed.length() {
           if next_pressed[i] {
             next_pressed[i] = false
@@ -4904,24 +5114,16 @@ fn desktop_step_shortcut_for(
       let eff = added & (added ^ sup)
       for i, cap in caps {
         let mb = mod_bit_for_cap(cap)
-        if mb != 0 && (eff & mb) != 0 && i < next_pressed.length() {
+        if mb != 0 && !(mb == ui::mod_alt && altgr) && (eff & mb) != 0 && i < next_pressed.length() {
           if !next_pressed[i] {
             next_pressed[i] = true
             p_changed = true
-          }
-          if !next_lit[i] {
-            next_lit[i] = true
-            l_changed = true
           }
         }
       }
     }
     if p_changed {
       pressed.set(next_pressed)
-    }
-    if l_changed {
-      lit.set(next_lit)
-      mark_complete_if_ready(next_lit)
     }
   }, at_start=false)
 
@@ -4930,6 +5132,7 @@ fn desktop_step_shortcut_for(
   let window_focused = tree_window_focused(body)
   body.reacts(fn() { window_focused() && ui::app_focused() }, fn(focused : Bool) {
     if !focused {
+      pressed_main_code.v = 0
       let cur = signals::untracked(fn() { pressed.get() })
       let mut any_down = false
       for b in cur {

@@ -278,6 +278,13 @@ fn open_id(m : comma_app_state::AppModel) -> Option[String] {
 }
 
 fn open_row(m : comma_app_state::AppModel, id : String) -> Unit {
+  if wants_background_tab(m) {
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::InboxOpen(id)),
+      true,
+    )))
+    return
+  }
   m.act(comma_app_state::AppAction::MarkRead(id))
   match signals::untracked(fn() { m.route.get() }) {
     comma_app_state::Route::InboxOpen(cur) =>
@@ -791,7 +798,7 @@ fn inbox_filter_panel(f : Frame, filt : view::View, open : signals::Signal[Bool]
     }
   }, at_start=false)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, msg("common_close")) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(filt.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs)
@@ -2853,7 +2860,7 @@ fn waiting_request_card(parent : view::View, f : Frame, r : comma_app_state::Inc
             field.set(e.was, caret=e.was_selection.1)
             field.set_selection(e.was_selection.0, e.was_selection.1)
           }
-        }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_disabled, c.text_placeholder, 0L) })
+        }, size_by=fn() { comma_tokens::type_small.size }, weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_disabled, c.text_placeholder, 0L) })
         comma_ui::field_edit_menu_on(words, field, read_only=fn() { true })
         let _ = words.ask_focus()
       })

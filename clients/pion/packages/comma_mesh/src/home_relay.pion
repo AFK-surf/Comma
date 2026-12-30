@@ -32,8 +32,8 @@ struct Relay {
   url : String
   target : LinkTarget
   seed : Bytes
-  /// One the endpoint was bound with.
-  own : Bool
+  /// One the endpoint was bound with or configured via `mesh.setRelays`.
+  mut own : Bool
   mut link : Option[RelayLink]
   mut client : Option[iroh_relay::RelayClient]
   mut up : Bool

@@ -39,9 +39,11 @@ defmodule SalixIM.Provider.Slack.View do
       "type" => "object",
       "description" =>
         "Optional declarative Comma UI view tree (surface, inset, stack, row, grid, divider, text, metric, badge, progress, gauge, kv, list, table, chart, diff, range_bar, tabs, collapse, link, button with openUrl). " <>
+          "Prefer passing view (with a short notification summary in text) for multi-item status/alert briefings, metric comparisons, tables, or structured multi-section summaries; use plain text alone for routine short notices or one-line replies. " <>
           "Rendered with classic Slack Block Kit blocks (header, section, context, divider, rich_text, table); optional state supplies when conditions and {key} interpolation (with {{ and }} literal brace escapes). " <>
-          "Never pass raw Slack blocks JSON. button.action.request is rejected; use question for decisions. " <>
-          "Core node fields: surface {title?, subtitle?, children}, kv {items: [{label, value}]}, metric {label, value, unit?, caption?}, table {columns, rows}, text {text, role?}, divider {}."
+          "Never pass raw Slack Block Kit JSON. button.action.request is rejected; reserve question strictly for blocking human decisions. " <>
+          "Core node fields: surface {type, title?, subtitle?, children}, kv {type, items: [{label, value}]}, metric {type, label, value, unit?, caption?}, table {type, columns, rows}, text {type, text, role?}, divider {type}. " <>
+          ~s(Example: {"type":"surface","title":"Ops Status","children":[{"type":"kv","items":[{"label":"Service","value":"Degraded"}]},{"type":"divider"},{"type":"text","text":"Next step"}]}.)
     }
   end
 
@@ -428,8 +430,9 @@ defmodule SalixIM.Provider.Slack.View do
 
   defp render_type("button", %{"action" => %{"request" => _}}, _, _), do: {:error, @request_error}
 
-  # Slack shows the whole view already, so there is nothing to open.
+  # Slack shows the whole view already and has no Home widget silent refresh target.
   defp render_type("button", %{"action" => %{"expand" => _}}, _, acc), do: {:ok, acc}
+  defp render_type("button", %{"action" => %{"refresh" => _}}, _, acc), do: {:ok, acc}
   defp render_type("button", n, s, acc), do: {:ok, emit(acc, [], "[#{val_str(n["label"], s)}]")}
 
   defp render_type("tabs", n, s, acc) do

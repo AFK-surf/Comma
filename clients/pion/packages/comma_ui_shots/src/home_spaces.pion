@@ -19,7 +19,7 @@ let spaces_shot_h : Double = 860.0
 
 fn spaces_widget(id : String, space : String, kind : comma_app_state::HomeWidgetKind, large : Bool, beside : Bool, title : String) -> comma_app_state::HomeWidget {
   comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new(id, space, kind, if large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Regular }, title~),
+    ..comma_app_state::HomeWidget::new(id, space, kind, if large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Small }, title~),
     beside,
     kept: true,
   }
@@ -173,6 +173,43 @@ fn spaces_model(name : String, dark : Bool) -> comma_app_state::AppModel {
     }
     "open-meetings" => spaces(comma_app_state::SpacesAct::SpacesExpand("home-meet"))
     // PR 22 evidence: newly created Widget pinned at top (0, 0) with validated https:// App Logo left of tile title.
+    // PR 33 evidence: Apple HIG 3-size mix (Small 1x1 + Medium 2x1 + Large 2x2) in one Home Space.
+    "three-sizes" | "three-sizes-menu" => {
+      let l = m.spaces_home.layout.untracked()
+      let small_left_payload = "{\"version\": 5, \"summary\": \"USD/JPY 156.40\", \"view\": {\"type\": \"surface\", \"title\": \"Rate\", \"children\": [{\"type\": \"metric\", \"value\": \"156.4\", \"label\": \"USD / JPY\", \"caption\": \"+0.3% today\"}]}}"
+      let small_right_payload = "{\"version\": 5, \"summary\": \"3 articles left\", \"view\": {\"type\": \"surface\", \"title\": \"Reading\", \"children\": [{\"type\": \"metric\", \"value\": \"3\", \"label\": \"Unread\", \"caption\": \"12 min left\"}]}}"
+      let medium_payload = "{\"version\": 5, \"summary\": \"Sprint 24 is 78% complete with 4 blockers left.\", \"view\": {\"type\": \"surface\", \"title\": \"Sprint 24\", \"children\": [{\"type\": \"metric\", \"value\": \"78%\", \"label\": \"24 / 31 shipped\", \"caption\": \"4 issues in review\"}]}}"
+      let large_payload = "{\"version\": 5, \"summary\": \"Daily Standup — 3 team updates\", \"view\": {\"type\": \"surface\", \"title\": \"Daily Standup\", \"children\": [{\"type\": \"list\", \"items\": [{\"title\": \"Lin\", \"subtitle\": \"Shipped Apple HIG 3-size widgets\", \"trailing\": \"Done\"}, {\"title\": \"Kim\", \"subtitle\": \"Polishing Metal GPU icon crispness\", \"trailing\": \"In review\"}, {\"title\": \"Alex\", \"subtitle\": \"PG17 layout collision tests\", \"trailing\": \"Green\"}]}]}}"
+      let w_s1 = comma_app_state::HomeWidget::{
+        ..comma_app_state::HomeWidget::new("home-s1", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Rate"),
+        beside: false,
+        kept: true,
+        page: spaces_page("home-s1", "Rate", "", small_left_payload),
+        page_ms: comma_app_state::fixture_now_ms,
+      }
+      let w_s2 = comma_app_state::HomeWidget::{
+        ..comma_app_state::HomeWidget::new("home-s2", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Reading"),
+        beside: true,
+        kept: true,
+        page: spaces_page("home-s2", "Reading", "", small_right_payload),
+        page_ms: comma_app_state::fixture_now_ms,
+      }
+      let w_med = comma_app_state::HomeWidget::{
+        ..comma_app_state::HomeWidget::new("home-med", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Medium, title="Sprint 24"),
+        beside: false,
+        kept: true,
+        page: spaces_page("home-med", "Sprint 24", "", medium_payload),
+        page_ms: comma_app_state::fixture_now_ms,
+      }
+      let w_lg = comma_app_state::HomeWidget::{
+        ..comma_app_state::HomeWidget::new("home-lg", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Standup"),
+        beside: false,
+        kept: true,
+        page: spaces_page("home-lg", "Standup", "", large_payload),
+        page_ms: comma_app_state::fixture_now_ms,
+      }
+      spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..l, widgets: [w_s1, w_s2, w_med, w_lg] }, true, 0, "0f3c9a80"))
+    }
     "logo-top" => {
       let logo_url = "https://cdn.example.com/linear-logo.png"
       let rgba = FixedArray::make(32 * 32 * 4, b'\x00')
@@ -244,6 +281,7 @@ fn spaces_script(name : String) -> String {
     "icon-pick" => "rightclick Launch\nwait 500\ntap " + comma_app::msg("home_space_change_icon") + "\nmove 800 200\nwait 600"
     "icon-pick-filled" => "rightclick Launch\nwait 500\ntap " + comma_app::msg("home_space_change_icon") + "\nwait 500\ntap " + comma_app::msg("home_space_icon_filled") + "\nmove 800 200\nwait 600"
     "icon-pick-emoji" => "rightclick Launch\nwait 500\ntap " + comma_app::msg("home_space_change_icon") + "\nwait 500\ntap " + comma_app::msg("home_space_icon_tab_emoji") + "\nmove 800 200\nwait 600"
+    "three-sizes-menu" => "rightclick Sprint 24\nwait 600"
     "plus" => "tap " + comma_app::msg("home_space_add") + "\nwait 500"
     "new-space" => "tap " + comma_app::msg("home_space_add") + "\nwait 400\ntap " + comma_app::msg("home_space_new") + "\nwait 900"
     // (the pointer put away: resting where it pressed, it lies over the first card and its tooltip shows)
@@ -276,7 +314,7 @@ fn home_spaces_shots(dir : String, wanted : (String) -> Bool) -> Int {
         }
       }
     }
-    for name in ["plain", "empty", "many", "theme", "theme-pick", "icon-pick", "icon-pick-filled", "icon-pick-emoji", "menu", "menu-top", "menu-small", "menu-foot", "space-menu", "plus", "new-space", "new-widget", "reply", "reply-page", "decide", "decide-title", "decide-ask", "making", "making-theme", "first", "small", "edit", "open", "open-meetings", "chat", "logo-top", "meet-on-large", "meet-on-small", "meet-soon-large", "meet-soon-small", "meet-bare-large", "meet-bare-small", "meet-none-large", "meet-none-small"] {
+    for name in ["plain", "empty", "many", "theme", "theme-pick", "icon-pick", "icon-pick-filled", "icon-pick-emoji", "menu", "menu-top", "menu-small", "menu-foot", "space-menu", "plus", "new-space", "new-widget", "reply", "reply-page", "decide", "decide-title", "decide-ask", "making", "making-theme", "first", "small", "edit", "open", "open-meetings", "chat", "logo-top", "three-sizes", "three-sizes-menu", "meet-on-large", "meet-on-small", "meet-soon-large", "meet-soon-small", "meet-bare-large", "meet-bare-small", "meet-none-large", "meet-none-small"] {
       let file = "home-spaces-\{name}-\{mode}"
       if wanted(file) {
         let path = "\{dir}/\{file}.png"

@@ -43,14 +43,14 @@ fn parse_port_decimal(s : String) -> Result[Int, String] {
   Ok(p)
 }
 
-/// Parse a `ws://` or `wss://` URL into host, port, path+query, Host header, and CONNECT authority.
+/// Parse a `ws://` or `wss://` URL into host, port, path+query, Host header, and CONNECT authority. // nosem: javascript.lang.security.detect-insecure-websocket -- doc comment
 pub fn parse_ws_url(url : String) -> Result[ParsedWsUrl, String] {
   let (is_tls, default_port, rest) = if url.starts_with("wss://") {
     (true, 443, url.slice(6, url.length()))
-  } else if url.starts_with("ws://") {
+  } else if url.starts_with("ws://") { // nosem: javascript.lang.security.detect-insecure-websocket -- scheme prefix check in URL parser
     (false, 80, url.slice(5, url.length()))
   } else {
-    return Err("websocket URL must start with ws:// or wss://")
+    return Err("websocket URL must start with ws:// or wss://") // nosem: javascript.lang.security.detect-insecure-websocket -- validation error message
   }
   if rest.length() == 0 {
     return Err("websocket URL missing host")
@@ -1188,7 +1188,7 @@ fn dial_ws_through_proxy(
     }
 
     if !parsed.is_tls {
-      // https:// proxy -> ws:// target: run WS Upgrade directly over `outer` under `outer_dl`.
+      // https:// proxy -> ws:// target: run WS Upgrade directly over `outer` under `outer_dl`. // nosem: javascript.lang.security.detect-insecure-websocket -- comment
       return (
         true,
         upgrade_over_secure(
@@ -1296,7 +1296,7 @@ fn dial_ws_through_proxy(
   )
 }
 
-/// Dial a WebSocket endpoint (`ws://` or `wss://`), optionally via HTTP/HTTPS CONNECT `proxy`
+/// Dial a WebSocket endpoint (`ws://` or `wss://`), optionally via HTTP/HTTPS CONNECT `proxy` // nosem: javascript.lang.security.detect-insecure-websocket -- doc comment
 /// with direct-dial fallback on proxy failure (matching `sockets.ts:158-192`), and
 /// full `comma_tls::Interrupt` + `WakerRegistry` cancellation across DNS, TCP dial, proxy TLS,
 /// CONNECT, target TLS, `Nest::pump`, WS upgrade, and connected phases.

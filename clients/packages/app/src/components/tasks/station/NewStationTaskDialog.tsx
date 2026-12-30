@@ -427,7 +427,10 @@ const runKey = (run: Run) => `${run.profile.id}\t${run.model ?? ""}`;
 
 function runsOf(profiles: readonly StationProfile[]): Run[] {
   return profiles.flatMap((profile) =>
-    profile.runtimes.length === 0
+    profile.runtimes.length === 0 ||
+    (profile.id.startsWith("local-model-") &&
+      profile.models.length === 0 &&
+      !profile.model)
       ? []
       : profile.models.length > 0
         ? profile.models.map((model) => ({ profile, model }))
@@ -2088,6 +2091,19 @@ export function NewStationTaskDialog({
     (profilesStation !== chosen ||
       profiles === null ||
       (profilesFailed === undefined && runs.length === 0));
+  const noComputerModels =
+    chosen !== undefined &&
+    !inCloud &&
+    !inSandbox &&
+    !inStillfail &&
+    !probingAutoStation &&
+    profiles !== null &&
+    profilesStation === chosen &&
+    profilesFailed === undefined &&
+    runs.length === 0;
+  const computerProblem =
+    profilesFailed ??
+    (noComputerModels ? messages.station_task_no_models() : undefined);
   const files = useTaskAttachments({
     cloud: SALIX,
     place: inSandbox || inStillfail ? SALIX : probingAutoStation ? undefined : chosen,
@@ -2959,7 +2975,9 @@ export function NewStationTaskDialog({
             role="menu"
             tabIndex={-1}
           >
-            <div className="px-sm py-xs text-xs font-medium text-tertiary">Cloud</div>
+            <div className="px-sm py-xs text-xs font-medium text-tertiary">
+              {messages.compute_location_cloud()}
+            </div>
             {cloudMachineItems.map((item) => {
               const checked = !asking && !together && selectedMachineValue === item.id;
               return (
@@ -3000,7 +3018,9 @@ export function NewStationTaskDialog({
               aria-label={messages.devices_section()}
               className="m-0 flex flex-col gap-xxs border-0 p-0"
             >
-              <div className="px-sm py-xs text-xs font-medium text-tertiary">Local</div>
+              <div className="px-sm py-xs text-xs font-medium text-tertiary">
+                {messages.compute_location_local()}
+              </div>
               {localMachineItems.map((item) => {
                 const checked =
                   !asking &&
@@ -3292,13 +3312,13 @@ export function NewStationTaskDialog({
           </div>
         ) : !asking &&
           !together &&
-          (noSandboxRun || profilesFailed || (inSandbox && reposFailed)) ? (
+          (noSandboxRun || computerProblem || (inSandbox && reposFailed)) ? (
           <p className="m-0 text-sm text-error-primary" role="alert">
             {noSandboxRun
               ? messages.coding_no_sandbox_runtime()
               : inSandbox
                 ? reposFailed
-                : profilesFailed}
+                : computerProblem}
           </p>
         ) : null}
         {asking && chosenSwarm ? (
@@ -3485,7 +3505,7 @@ export function NewStationTaskDialog({
           ? messages.coding_no_sandbox_runtime()
           : inSandbox
             ? reposFailed
-            : profilesFailed
+            : computerProblem
         : undefined);
     const inlineDisabled = together
       ? togetherDisabled

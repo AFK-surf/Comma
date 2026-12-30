@@ -85,7 +85,7 @@ const buttonWidget = {
   workspace_id: "workspace-a",
   space_id: "sp_launch",
   kind: "custom_ui",
-  size: "regular",
+  size: "small",
   sort_order: 1,
   title: "Deploy Trigger",
   phase: "pinned",
@@ -597,7 +597,7 @@ describe("MessageWidgetReplyPreview (Chromium)", () => {
                     title: "Deploy Trigger",
                     kind: "custom_ui",
                     subtitle: "Launch",
-                    size: "regular",
+                    size: "small",
                   },
                 ]}
                 workspaceId="workspace-a"

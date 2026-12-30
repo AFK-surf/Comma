@@ -1548,8 +1548,8 @@ start the cooldown. The refresh advances reconciliation for eligible connections
 Observation-only connections continue to record provider activity.
 
 | OAuth Binding / MCP Connection | Authorization and service access relationships. Plugin enablement does not own their lifecycles. A connection an agent requests is personal: its `owner` names the person who asked, and `credential_env` resolves it only for work done for them. A Feishu or Lark connect's own reads as a signed-in person (documents, wiki, Drive, meetings, Minutes) list and resolve a personal Feishu or Lark sign-in only for a call that acts for its owner, so one person never reads as another ([IMUserAccounts](../../systems/apps/salix_web/lib/salix/bindings/im_user_accounts.ex), owner decision: zanwei, 2026-12-04); naming its alias does not get past this. The team calendar (the meeting preparation's calendar picker and the sync of the calendars a team picked, [LarkCalendarEnrollment](../../systems/apps/salix_web/lib/salix/bindings/lark_calendar_enrollment.ex)) lists and reads only as the app or a sign-in with no `owner`, never with a person's own sign-in from a chat (owner decision: Jimmfly and zanwei, 2026-12-04: no read without explicit authorization). Only the members' calendars (calendar scope `members`, reads marked `member_calendar`) read a person's own sign-in from a chat, each only for that person's own primary calendar, held in that person's own meeting calendar ([LarkCalendarSource](../../systems/apps/salix_web/lib/salix/bindings/lark_calendar_source.ex)), with no shared notice: a meeting found there is prepared by direct message to its current attendees. They never use a member's own sign-in (below). Under strict Swarm governance the lead's sign-in serves every read of the Swarm instead (below). A connection with no `owner` is the Group's (`shared: true`, plugin setup, and every connection made before owners). A connection is one of three kinds behind the same `credential_env` reference: a provider sign-in (a built-in adapter, or `custom.<key>`, a Workspace's own standard OAuth provider, with browser or device flow), a `secret` a person typed into Salix's form, or a remote MCP connection. An MCP whose calls run as the person who asked (Feishu Project, Meegle) keeps each person's device-flow sign-in as such a personal remote MCP connection, with a Group OAuth Binding whose id comes from the MCP binding and the person; the sign-ins go with the MCP binding. Such an MCP lists its tools without a credential, and enabling its plugin makes the binding. A call runs as the turn's sealed requester (a Comma user, or one connect's provider user) with only that person's token, in its own session. Without a usable sign-in the call returns a device-flow link and waits as an `account_link` request until sign-in, denial or expiry; then the Agent calls again. A refused refresh or a 401 ends only that person's sign-in. A turn with no person (schedule, Loop) is refused. |
-| Principal | The identity that requests a read or effect. Schedule and Group API-key principals, inbound or voice, act with their creator's authority. A schedule or Loop records the person behind the activation that made it as its creator ([SalixAgent.Principal](../../systems/apps/salix_agent/lib/salix_agent/principal.ex)). A key an Agent mints is created as `system`, which holds no membership. An Agent cannot mint a voice key. |
-| API Key / Provider Credential | Credentials for inbound authority or provider access. An Agent Group API Key has a `kind`: `inbound` (`salix_gk_`) opens the Router post-message API and Loop events, and `voice` (`salix_vk_`) opens only voice readiness and sessions. [GroupApiKeys](../../systems/apps/salix_web/lib/salix/control/group_api_keys.ex) owns both kinds. They are not product users, templates, or billing identities. |
+| Principal | The identity that requests a read or effect. Schedule and Group API-key principals, inbound, voice, or api, act with their creator's authority. A schedule or Loop records the person behind the activation that made it as its creator ([SalixAgent.Principal](../../systems/apps/salix_agent/lib/salix_agent/principal.ex)). A key an Agent mints is created as `system`, which holds no membership. An Agent cannot mint a voice or api key. |
+| API Key / Provider Credential | Credentials for inbound authority or provider access. An Agent Group API Key has a `kind`: `inbound` (`salix_gk_`) opens the Router post-message API and Loop events, `voice` (`salix_vk_`) opens only voice readiness and sessions, and `api` (`salix_ak_`) opens only the [external model API](external-api.md). [GroupApiKeys](../../systems/apps/salix_web/lib/salix/control/group_api_keys.ex) owns all kinds. They are not product users, templates, or billing identities. |
 | Mini App | A Workspace's sandboxed web application that a Coding Task builds and Comma clients run. See [Mini App](#mini-app). |
 | Mini App Version | One immutable deploy of a Mini App: a frontend bundle, a source archive, and an optional backend script. |
 | Mini App Link / Install | A Mini App's sharing token, and another Workspace's relationship to a shared Mini App with its capability grants. |
@@ -1821,7 +1821,8 @@ Each device has at most one live session with one heartbeat every 2.5 seconds an
 CallActor owns call media. A Worker owns durable Task execution. Neither owns this short screen control loop.
 A handoff signals the client. The loop creates no Task, Conversation, IM entry or session database record.
 The loop can prefetch one frame (at session open, on explicit prefetch, or 200 ms after a clean idle command completion unless cancelled by an admitted command, prefetch, cancel, or stop), valid for 8 seconds from capture completion (`captured_at`) and extended up to `min(captured_at + 10s, max(deadline, now + 2.5s))` when speculation starts (measured from observe start `obs_at`: 4 seconds coalesces in-flight prefetches, 800 ms deduplicates empty-draft refreshes on a hot frame, and 7.5 seconds reuses a hot frame for draft upgrades). A posted input can return the next frame after capture.
-Only the current frame, bounded `ui_controls` and `device_context`, read-only `user_preferences` (Standing Memory snapshot), up to the last six action summaries, and an in-memory `recent_commands` list (sanitized summaries of the last 3 commands with actions, dropped on session exit and excluded from logs and handoff) reach the model; the command keeps the full action history in memory for handoff. Model usage goes to billing.
+If the device declares capabilities at open, the session uses the validated platform and action list to select model instructions and checks each action before dispatch. The device declares zoom support separately.
+The model receives the current frame, bounded `ui_controls` and `device_context`, read-only `user_preferences` (Standing Memory snapshot), up to the last six action summaries, and an in-memory `recent_commands` list (sanitized summaries of the last 3 commands with actions, dropped on session exit and excluded from logs and handoff). The command keeps the full action history in memory for handoff. Model usage goes to billing.
 Stop, takeover, lease loss or socket exit ends the session and releases the screen.
 
 ### SkydiveHost
@@ -2368,8 +2369,7 @@ Owners and entry points:
 [Comma.Devices](../../systems/apps/comma_core/lib/comma/devices.ex),
 [SalixEnv.Control](../../systems/apps/salix_env/lib/salix_env/control.ex),
 [Compute authority](../../systems/apps/salix_store/lib/salix_store/compute.ex),
-[ComputeContract](../../systems/apps/salix_store/lib/salix_store/compute_contract.ex),
-[ServiceRoutes](../../systems/apps/salix_store/lib/salix_store/service_routes.ex).
+[ComputeContract](../../systems/apps/salix_store/lib/salix_store/compute_contract.ex).
 
 [ChatDevices](../../systems/apps/comma_core/lib/comma/chat_devices.ex) is a read-only Device projection for authorized private chats.
 It adds no Device, Conversation, Task, or authorization owner.
@@ -2553,18 +2553,15 @@ The station of a coding Task's sandbox can show its display on the mesh too (`SA
 The client core finds these stations in the person's own Devices (`station_id`), keeps a connection to each, and shows them apart from the roster (`ownComputers` of the `stations` topic). Every client with the mesh (the desktop app unless its Debug setting turns it off, the web page, and the iOS and Android apps) shows such a screen over the mesh, and says the computer is out of reach when the mesh does not reach it within 8 seconds; there is no other way to a screen. The Debug setting's Salix-only value binds the client's endpoint with no IP path and no iroh relay. The relays are `COMMA_STATION_RELAY_URLS` (`Comma.Stations.Config`), for clients and these stations alike; by default n0's public relays, as an empty list also says. Salix alone is the client's choice, in that Debug setting.
 With the same setting the screen's panel also lists the computer's Android emulators and the phones its owner chose on the station's own adb (`android:<serial>`) and a Mac's iOS Simulators (`simulator:<udid>`), screen sources of the station, not Devices, starts its virtual devices and boots and shuts down its simulators, and a screen link in a message (`comma:screen/<device>/<screen>`) shows as a card with a look-only preview. The owner's phone choices (USB on or off, each phone shown, each phone offered to agents) are station config, not an entity ([devices.ts](../../systems/station/src/screens/devices.ts)). A Worker leases such a device through `env.android` in its `device` mode ([android-agent.ts](../../systems/station/src/screens/android-agent.ts)); the lease is the station's in-memory state, not an entity. The first lease of a phone in a Conversation needs a `computer_use_start` Capability Request (capability `android_phone`) that the computer's owner approves on its card there. A Worker leases a booted simulator through `env.screen` the same way ([simulator-agent.ts](../../systems/station/src/screens/simulator-agent.ts)); its first lease in a Conversation needs the same Capability Request with capability `ios_simulator`, and a person driving the simulator in Control holds the agent's input off.
 
-### Local VMM disposal
+### Local sandbox lifecycle
 
-A local disposal records the OS operator's accepted deletion of an exact local Environment or remote registration.
-The Host store owns its immutable scope, replay fence, namespace checkpoints, and existing operation receipt.
-The registration and Environment remain the resource identities. Disposal does not transfer cloud authority or replace their owners.
-A generic operation has no durable target mapping. Resource rows can disappear during deletion, so they cannot preserve the replay fence.
-The fence survives cleanup and restart. A new authorized installation uses new identities and does not inherit disposed data.
-Implementation: [Host disposal store](https://github.com/AFK-surf/agent-vmm/blob/main/internal/host/store/local_disposal.go).
+On Apple Silicon macOS desktop clients, the local sandbox runs as a Comma-managed `agent-vmm-carrier` child process under `<comma_data_dir>/vmm/` (4 GiB RAM, 4 vCPUs, Unix socket `<vmm_dir>/carrier.sock`), rather than a standalone LaunchAgent daemon.
+On first launch after upgrade, the desktop client performs a one-time, sudo-free silent cutover (guarded by `<comma_data_dir>/vmm_cutover_v1`): it inherits `desiredEnabled` from legacy per-account intent files (`compute-node-intent.json.accounts/*.json`), stops and removes legacy `com.afk-surf.agent-vmm-host` and `com.afk-surf.agent-vmm-carrier` LaunchAgents, removes legacy Application Support/Logs directories (after verifying non-symlink), and removes retired intent, disposal, and SQLite lock files.
+When enabled, `connector_runtime` passes `COMMA_VMM_POOL_DIR`, `COMMA_VMM_DOM0_SOCKET`, `COMMA_VMM_CARRIER_LOCK`, and `COMMA_VMM_RESET_LEGACY_POOL=1` to `comma-station`.
 
 ### Comma node settings and Shell creation
 
-Settings > Devices presents the local node in the local device card and Workspace Workloads in a separate list.
+Settings > Devices presents the managed local sandbox as a single-row card (`disabled`, `preparing`, `migrating`, `ready`, `error`) and Workspace Workloads in a separate list.
 Its device list holds only the signed-in user's own Devices that connected at least once; the Group's Cloud VM is a separate section ([Comma.Devices.computers](../../systems/apps/comma_core/lib/comma/devices.ex)).
 This shared page adds no entity or lifecycle authority. Workloads without a proven device association keep their own owner status.
 Computer access is a value of the device, not an entity: one `off`, `read` or `full` per computer, kept once by its station (`tools.access`, [device/access.ts](../../systems/station/src/device/access.ts)) and followed by both its device connection and its device tools. In `read` and `full` access modes, the device allows read-only file methods (`read`, `list`, `stat`, `read_stream`) and metadata-only local file search (`find_files`, exposed as `device.find_files`; macOS home directory only, and when Spotlight is off an empty list does not mean no file exists); `off` refuses all of them, and a dedicated `local-file-read` (`read_ref`) attachment connector never admits `find_files`.
@@ -3944,10 +3941,42 @@ Routine failures retain their billing cause and previous briefing. Insufficient 
 A Gmail or Outlook trigger event reads that one source sooner; triggers whose upstream subscription does not cover every collected lane (`MemberSourceTriggers.full_coverage?/1`, currently `outlook` because `OUTLOOK_MESSAGE_TRIGGER` watches `inbox` only) keep the 15-minute fallback poll instead of slowing to 60 minutes. See [Member Source Items](#member-source-items).
 A source recorded for the first time is a baseline and interrupts nobody. Only items that arrive or change later wait for consumers. Newly added expanded mail lanes record a fixed UTC read-start timestamp (`collectedAt`, clamped to `<= now`, falling back to write time) in `MemberSourceState.lane_baselines` (a per-source JSONB value, not a new lifecycle entity, reset on full re-baseline, reset, or purge): items from an unstamped lane or dated strictly before its stamp (including undated/invalid timestamps or items previously cut by byte limits) enter as `baseline: true` and do not increment `new`. Concurrent stale reads (both successes and failures) whose `collectedAt` precedes the stored per-source `bound["collectedAt"]` / `bound["attemptedReadAt"]` watermark, or whose `proactive_reset_generation` predates a locked reset, are discarded under the profile lock before subject withdrawal or state writes (so a late failure cannot mask a newer success, and a late pre-rebind read cannot wipe a rebound source's newer pool). Within the same `(profile_id, source_id)` pool, when a fresh Gmail (`provider_ids["messageId"]`) or Outlook (`{provider_ids["threadId"], messageTimestamp, sender, title, context_prefix}`) item matches an unambiguous prior row locked in `id` order (`FOR UPDATE`) whose prior `item_key` left `current_keys` (whole-source reset still takes precedence; ambiguous matches and concurrent same-snapshot Outlook copies do not relocate), that row is **relocated in place** (keeping one row, one `id`, `first_seen_at`, and `changed_at`, avoiding duplicate Notebook obligations and supporting arbitrary `A → B → A` round-trips), recording bounded prior URLs in `provider_ids["_prior_urls"]` (up to 8, cleared on junk-to-trusted promotion, used by source-scoped `find/4` — failing closed on ambiguous aliases — `clear_due_by_url/4`, `url_aliases/3`, and `OpenThreads.resolve_by_url/3` (which expands source-scoped relocated aliases under the profile lock for both `HomeMail` handled reconciliation via non-synthetic `account_id` and `ProactiveCheck` auto-`resolved` via `matter["sourceId"]`, refusing cross-source alias diffusion or clearing whenever matched rows — including `attention: nil` — span multiple sources and `source_id` is omitted) and the shared `Recommendations.dismissed_any?/4` helper used by both Routine's `undismissed/3` via `fact["priorUrls"]` and `ProactiveCheck`'s `:off`/active dismissal filters; `Recommendations.source_evidence/1` strips internal `priorUrls` before extracting citable URLs) and bounded prior fingerprints in `provider_ids["_prior_fps"]` (up to 4, cleared on content `changed` or junk-to-trusted promotion, so in-flight `settle`/`settle_if_pending_ids`/`merge_attention` writes still land safely on the relocated row while rejecting stale junk-era settlements and preventing non-`resolved` `settle/2` writes from overwriting an item already closed as `resolved`/`replied`): `in_your_junk_folder` → trusted promotions reset `baseline: false` and `attention: nil` to re-judge (bypassing `lane_baselines`); unjudged, retryable, scheduled (`deferred`/`waiting` with `next_at`/`due_at`), and `quiet` `due_at` rows keep their `attention` and wakeups intact; expired legacy budget deferrals strip schedules and baseline instead of reviving; and terminal/baselined rows (including Outlook Snooze returning to Inbox, matching Gmail) retain their outcome with schedules stripped. Trusted mail relationship-only transitions (`awaiting_your_reply` / `in_your_mail_folder` / `replied_in_your_thread` / `your_recent_inbox_and_upcoming_events`) rebase in place without clearing `attention` or prior URL/fingerprint aliases.
 
-When a core source (`gmail`, `outlook`, `slack`, `googlecalendar`) completes its very first baseline during a proactive collection (`MemberSourceIngest`, `proactive: true`) for a sole-owner workspace with automatic messages enabled, `MemberSourceIngest` atomically enqueues `CommaWeb.ProactiveFirstAudit` inside the same profile-locked `Repo.transaction` (rolling back the baseline stamp if job insertion fails so no first-baseline audit is silently lost). `ProactiveFirstAudit` runs one zero-provider-API, zero-tool read-only scan over the just-pooled 7-day items ordered newest-first by source timestamp (excluding untrusted/junk rows via `ProactiveTrust.untrusted?/1`, terminal rows, and fresh or historical verification codes including hyphenated/spaced codes and digitless OTP-titled mail subjects, while stripping Slack angle-bracket links/mentions and PUA artifacts), selects at most 3 genuinely actionable items with server-verified URLs (staying silent when none qualify, cancelling without retry on billing refusals or permanent provider errors via `ProactiveSourceError`), and delivers one idempotent (`client_request_id` `proactive-first-audit:<source_id>`, without adding an active `MailInteraction` entry) Home-only summary with self-healing `no_wake` `router_context` (repaired from the committed winning Home message after re-verifying owner, source enablement, and committed `seq`, returning retryable errors on uncommitted `seq: nil` reservations, with no unread IM fallback). Likewise, when a scheduled Routine run (`run.trigger == "schedule"`) publishes, `RecommendationRuntime` fail-open enqueues a retryable `CommaWeb.ProactiveMorningBrief` Oban job pinned to the owner's local calendar date (unique on `(profile_id, local_date)`, never blocking or failing Routine publication). For sole-owner workspaces with automatic messages enabled, `ProactiveMorningBrief` refreshes the profile and aggregates four local sources (zero extra provider reads) — enabled-source non-code, non-`signal`, non-`prep` active Home matters (24h), today's remaining non-solo trusted meetings (`MemberSourceItems.current_calendar_items/5`, strictly filtered to the owner's local date), actionable non-OTP open `Comma.OpenThreads` (deduplicated against `pending_decisions` URLs, and without the threads that share `(source_id, url)` with a matter still deferred), and past-24h `scope_brief_only` downgraded items (filtering out disconnected sources and digitless OTP-titled mail subjects before polishing, before posting, and before repairing any committed message's `router_context`) — lists no deferred matter (quiet hours, a meeting or a legacy budget deferral), which normal delivery handles when the deferral ends, stays strictly silent on empty days, and otherwise delivers one idempotent (`client_request_id` `proactive-morning-brief:<local_date>`, without adding an active `MailInteraction` entry) `<= 900`-character Home-only morning brief with a self-healing `no_wake` `router_context` and no unread IM fallback.
-The brief checks links against the final selection. It uses a template if model text is empty, unsafe, or based on extra review context.
-The template reserves space for irreversible pending decisions, then selected follow-ups.
-It then tries one row per other section per round, with shorter rows first.
+For a sole-owner workspace with automatic messages enabled, the first proactive baseline of each core source starts a first audit.
+Core sources are `gmail`, `outlook`, `slack` and `googlecalendar`.
+`MemberSourceIngest` with `proactive: true` queues `CommaWeb.ProactiveFirstAudit` in the same profile-locked `Repo.transaction`.
+A queue failure rolls back the baseline stamp.
+
+The audit reads seven days of local items once, newest source timestamp first. It uses no provider APIs or tools.
+It skips untrusted or junk rows (`ProactiveTrust.untrusted?/1`), terminal rows and current or historical verification codes.
+This includes spaced or hyphenated codes and mail subjects that identify a code without giving its digits.
+It removes Slack markup for links and mentions, and private-use characters.
+The audit selects up to three actionable items with verified URLs. No selection means no message.
+
+The audit cancels without retry on billing refusals or permanent provider errors (`ProactiveSourceError`).
+It sends one Home summary with `client_request_id` set to `proactive-first-audit:<source_id>`.
+A retry can repair the `no_wake` Router context from the committed message after checking the owner, enabled source and committed `seq`.
+An uncommitted reservation with `seq: nil` returns a retryable error. There is no unread IM fallback.
+
+When a scheduled Routine publishes (`run.trigger == "schedule"`), `RecommendationRuntime` queues a retryable `CommaWeb.ProactiveMorningBrief` Oban job.
+The job is unique per profile and local date. Queue failure does not block Routine publication.
+For sole-owner workspaces with automatic messages enabled, the job refreshes the profile and reads four local sources without provider calls.
+
+- Active Home matters from the last 24 hours exclude codes, signals and meeting preparation.
+- `MemberSourceItems.current_calendar_items/5` supplies trusted meetings with other people that remain today in the owner's time zone.
+- Actionable `Comma.OpenThreads` exclude codes and duplicate pending decision URLs.
+- The current page supplies quiet `briefing` actions with role `act`, even when older than 24 hours.
+
+The 24-hour window applies to `attention.at` for quiet signals and explicit `scope_brief_only` items.
+For eligible off-page actions, it applies to `last_seen_at`.
+
+Source and code filters exclude disconnected sources and mail subjects that identify a verification code without giving digits.
+A deferral for quiet hours, a meeting or a legacy budget leaves delivery to the usual process when the hold ends.
+The brief also excludes matching deferred threads by source and URL. An empty brief stays silent.
+
+The audit and brief create no active `MailInteraction` entry.
+The brief uses `client_request_id` `proactive-morning-brief:<local_date>` for one Home message without an unread IM fallback.
+A retry can repair the `no_wake` Router context from the committed message.
+The server checks access before posting and before repair.
 
 With waiting items, the consumer screens each matter in its own model call, at most eight calls at once and 24 matters for each check, each with 2.4 KB of Home history and without a Router turn. A batch call reasons over every item and outlasts the timeout, so matters are not batched. To keep provider KV-cache prefixes reusable across matters in a batch that share the same owner context (including mixed-source batches whose `allowed_research_sources` differ in `contentSchema`, across every investigation round, and across checks), `ProactiveCheck.Pipeline` pins one batch timestamp, warms up concurrent multi-matter batches (`screen_concurrency > 1`) via a single-slot exclusive gate capped at 15 seconds per leading matter (resetting the 15-second window after each non-`:llm_screen` settlement, across at most 4 leading locally-settled matters, ending early on `:llm_screen`, `:timeout`, or batch abort) inside a caller-linked `Task.Supervisor` that keeps any still-running warm-up task in flight under its original per-item `screen_timeout_ms` while opening the remaining slots up to `screen_concurrency` (reclaiming slots as tasks finish, preserving exact input order, and honoring billing abort without re-executing tasks).
 
@@ -4126,7 +4155,38 @@ Within the same account and source reference, screening accepts an earlier finge
 A dismissal does not block a changed deadline, a new risk or a direct mention.
 Only explicit scope rules mute a scope. Card feedback never counts as a copy or link open.
 
-Strong proactive interaction receipts (`copied`, `link_opened`) are values stored on the owner's Home Conversation under `metadata.proactive.<owner>.interaction_receipts` without adding a database table (`SalixIM.MailInteraction.record_interaction_receipt/5`, `interaction_receipts/3`, written only through `ConversationServer.record_proactive_interaction_receipt/4` -> `ConversationActor`). Clients post strictly `%{"action" => "copied" | "link_opened"}` (no extra keys, restricted sessions rejected with `403`) to `POST /v1/comma/groups/:group_id/conversations/:conversation_id/messages/:message_id/interactions` (`CommaWeb.Proactive.record_interaction_receipt/6`); the server verifies owner Home membership and derives `key` (bounded to 600 bytes) and `pool` solely from the canonical agent message's metadata (`mail_source` or `proactive_morning_brief: true`, inherited onto Router visible replies by `SalixIM.Provider.Internal` only when all proactive source events in `source_message_ids` agree on one `{proactive_owner, mail_source}` pair; `action: "copied"` is restricted to verification-code messages via `422` otherwise). Receipts deduplicate idempotently by `"#{message_id}:#{action}"` (preserving `first_at`, leaving `updated_at` untouched when nothing expired, and returning `204 No Content`), prune entries older than 14 days, and cap retention at 200 entries (evicting oldest `first_at`). `CommaWeb.MemberPortrait.delivery_engagement/7` aggregates 14-day confirmed `"notify"` non-pending automatic deliveries and strong engagement receipts (strictly matched by `home_message_id`, with `otp.copied` counting only `"copied"` receipts, Router deliveries without `home_message_id` or targets outside the hydrated coverage window excluded from unengaged/negative counts, cross-window and archived Home replies hydrated via bounded `ConversationPGStore.reply_window_for_targets/2` and evaluated through the single `MemberPortrait.owner_replied_home_ids/2` rule, and verification codes separated under `otp` so OTPs never enter noise buckets or check-ins), provides bounded `deliveryEngagement` as read-only portrait context while keeping Jev-gated `feedbackSignals` as the sole negative-feedback evidence source for `preference`/`exclusion` entries, admits high-frequency zero-engagement (`unengaged >= 4`, `engaged == 0`) non-redline buckets into the existing Jev `ignored_automatic` gate while keeping `named`/DM (`direct_message: true`, Slack `D*` URLs, Feishu `p2p`)/irreversible/due items protected, preserves model importance ordering for the owner's top 3–5 active `ongoing` priorities ahead of secondary `duty` in both portrait dedup and `select_for_pregate/2` alongside key collaborators, and `CommaWeb.MemberPortrait.borderline_noise_candidates/6` supplies at most one uncovered borderline routine bucket (filtering unsafe display labels via `MemberPortrait.safe_reflection_label?/1` before `Enum.take(1)`, emitting an opaque `scope:<hash>` deduplication token separated from the sanitized display `label`, 30-day deduplicated via bounded PG lookup of committed morning briefs' `metadata.proactive_reflection_bucket` and active `scope_rules` / `prompted_until_ms` cooldowns, with disabled reflection sources degrading cleanly to the core brief) for a single plain-text check-in line appended to non-empty morning briefs when it fits within the 900-character limit.
+The owner's Home conversation stores strong interaction receipts (`copied`, `link_opened`) at `metadata.proactive.<owner>.interaction_receipts` without a separate table.
+`SalixIM.MailInteraction.record_interaction_receipt/5` and `interaction_receipts/3` manage these values.
+Only `ConversationServer.record_proactive_interaction_receipt/4` through `ConversationActor` writes them.
+
+Clients send only `%{"action" => "copied" | "link_opened"}` to `POST /v1/comma/groups/:group_id/conversations/:conversation_id/messages/:message_id/interactions`.
+`CommaWeb.Proactive.record_interaction_receipt/6` checks owner Home membership and rejects restricted sessions with 403.
+Only verification-code messages accept `copied`. Other messages return 422 for this action.
+The server derives the key (up to 600 bytes) and pool from canonical agent message metadata (`mail_source` or `proactive_morning_brief: true`).
+`SalixIM.Provider.Internal` copies the source to visible Router replies only if all proactive events in `source_message_ids` agree on one `{proactive_owner, mail_source}` pair.
+
+Receipts use `#{message_id}:#{action}` for deduplication and preserve `first_at`.
+A duplicate returns 204 and leaves `updated_at` unchanged if nothing expired.
+Home removes entries older than 14 days and retains up to 200 entries, oldest `first_at` removed first.
+
+`CommaWeb.MemberPortrait.delivery_engagement/7` matches confirmed, non-pending automatic `notify` deliveries to receipts by `home_message_id` over 14 days.
+Only `copied` counts toward `otp.copied`. Verification codes stay in `otp` and never enter noise buckets or check-ins.
+Router deliveries without `home_message_id` and targets outside the hydrated window contribute no negative or unengaged counts.
+`ConversationPGStore.reply_window_for_targets/2` reads a bounded set of archived and cross-window Home replies.
+`MemberPortrait.owner_replied_home_ids/2` determines which targets the owner answered.
+
+The portrait uses bounded `deliveryEngagement` as read-only context.
+Only Jev-approved `feedbackSignals` supply negative evidence for `preference` or `exclusion` entries.
+The Jev `ignored_automatic` gate considers routine buckets with `unengaged >= 4` and `engaged == 0`.
+It protects named items, direct messages (`direct_message: true`, Slack `D*` URLs, Feishu `p2p`), irreversible decisions and due items.
+Portrait deduplication and `select_for_pregate/2` retain key collaborators and model order for the top 3 to 5 active `ongoing` priorities before secondary `duty` entries.
+
+`MemberPortrait.borderline_noise_candidates/6` checks labels with `MemberPortrait.safe_reflection_label?/1` before selecting at most one uncovered borderline routine bucket.
+An opaque `scope:<hash>` token stays separate from the sanitized display label.
+A bounded 30-day lookup of committed `metadata.proactive_reflection_bucket` values, active `scope_rules` and `prompted_until_ms` cooldowns prevents repeated questions.
+A nonempty brief can include one plain-text check-in if its source remains enabled and the combined message passes both limits and link checks.
+Otherwise Home receives the core brief alone.
+
 The value holds current message, owner, generation, handled state, one Schedule, optional Task, an exact pending command while in flight, and a compact idempotency witness (`action`, `generation`, `request_id`, and canonical command digest) for finalized replay and conflict checks. An automatic handoff adds its assessment and the earlier matter it continues.
 ConversationServer and ConversationActor serialize actions. They reserve, perform idempotent effects, append a Message or app event, and finalize.
 A failed operation remains pending. The owner can resume it after reload. Due retries resume their saved result before stale-generation checks.
@@ -4248,26 +4308,46 @@ If the thread is due, the query ignores timestamps beyond the next local midnigh
 The next extraction recalculates the timestamp.
 Age alone never qualifies a thread.
 
-The [morning brief](../../systems/apps/comma_web/lib/comma_web/proactive_morning_brief.ex) and `review_due_threads/4` share the ledger review and closure checks below.
-Only the morning brief asks the model for one ordered list of IDs (`show`) across decisions, meetings, open threads and updates.
-The server can shorten link labels to keep the message within 900 graphemes. It keeps each verified URL intact.
-Only visible items receive consecutive numbers. Home replies use the same numbered list. Review coverage is separate.
-The review considers actions the owner can still take today, the cost of delay, and the owner's promises.
-It skips missed opportunities without a remaining action or new consequence. Omission never resolves a thread.
-The selection applies only to unchanged versions from the review input. The brief ignores closed IDs and keeps the other selections in order.
-New or changed threads remain eligible even when the model selects nothing. An empty selection can leave the brief silent.
-The morning brief input and fallback favor promises, blockers, and active Home risks marked irreversible, then imminent deadlines and evidence after the due date.
-The brief checks the selection independently of the closure list. It uses the current ledger summaries and original links. Before posting, it rechecks the eligibility and versions of visible threads and quiet actions.
+The [morning brief](../../systems/apps/comma_web/lib/comma_web/proactive_morning_brief.ex) and `review_due_threads/4` share ledger review and closure checks.
+Only the morning brief asks for one ordered list of IDs (`show`) across decisions, meetings, open threads and updates.
+The model should favor actions the owner can take today, consequences of delay and personal promises.
+It should omit general instructions, promotions and expired opportunities without a remaining obligation or consequence.
+It should retain direct requests and renewal choices even without a stated cost. These preferences do not guarantee selection.
+
+A valid empty selection can omit any reviewed item. Omission never resolves a thread.
+The server keeps selected unchanged items in order and ignores closed IDs. New or changed threads remain eligible.
+If selection fails, the server tries irreversible decisions, promises and blockers, meetings, other threads, remaining decisions and updates in that order.
+This fallback can include general instructions.
+
+In the same response, the model can propose a complete short field (`points`) for a selected action.
+The text must match the entire original decision reason or thread quote from that unchanged item.
+The server accepts 1 to 56 graphemes and rejects fragments, ellipses and text changed by cleanup.
+Existing OTP checks govern items and headings, while optional details, points and display names omit suspected codes without dropping the item.
+An invalid or duplicate point affects only that line and cannot change selection or closure.
+
+For mail pool items, the server can use a display name from `sender` or `from`.
+It also cleans thread counterpart names and omits bare addresses. A display name does not establish a verified brand.
+The server adds available meeting times and due dates. A linked item without usable text gets a neutral label.
+Before posting, the server checks visible Home keys, generations, observations, states, content and mute rules against the latest Home read.
+It also checks the current versions of visible quiet actions and open threads.
+
+The brief, including any check-in, permits 900 visible graphemes and 8,192 UTF-8 bytes.
+The server can shorten or omit a row to fit. Only visible items receive consecutive numbers, which Home replies reuse.
+Each linked row ends with one fixed label and its item's original verified HTTPS URL of at most 512 bytes.
+Only the label counts toward visible length. All Markdown and URL bytes count toward the byte limit.
+The server rejects links outside their assigned rows.
+
 The due review checks for duplicate links against the three most recent eligible Home decisions and today's meetings.
-It requests only `closes`. Each closure gives a thread ID, a reason, and an exact evidence URL from recent activity.
+It requests only `closes`. Each closure gives a thread ID, a reason and an exact evidence URL from recent activity.
 After the final access checks, `review_due_threads/4` reads the threads again.
 It returns only unchanged, eligible threads due today or overdue. It neither schedules jobs nor posts messages.
+
+The server checks closure independently of selection. The morning brief also considers recent undated threads.
 After Home accepts a brief, due threads shown or verified in that review wait until the next local day.
-A complete review requires a `closes` list. Each entry must include a thread ID and an evidence URL. An empty list is valid.
-If the review fails or the list is missing or malformed, only threads shown in the final message count.
+A complete review requires a `closes` list with a thread ID and evidence URL in each entry. An empty list is valid.
+If review fails or the list is missing or malformed, only threads shown in the final message count.
 Home stores up to 12 thread version digests with the brief date.
 A same-day retry uses the committed digests to restore missing cooldowns only for matching versions under the profile lock.
-The brief keeps its wider selection, including recent undated threads.
 
 On each periodic collection, [MemberSourceIngest](../../systems/apps/comma_web/lib/comma_web/member_source_ingest.ex) checks for due threads in the pending item query.
 The query checks one profile and skips sources with read failures.

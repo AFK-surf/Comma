@@ -1,0 +1,2617 @@
+// Cross-platform deterministic real-loopback tests for `StationMeshTransport`.
+// Uses real `comma_mesh` QUIC/iroh client + server endpoints over UDP loopback (127.0.0.1:<port>)
+// with deterministic test clocks, fixed seeds, bounded wait timeouts, and zero sleep calls.
+
+import "base_codec"
+import "comma_mesh"
+import "json"
+
+let TR_TIMEOUT_MS : Int64 = 5000L
+
+fn tr_hold(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("station_mesh transport test failed: " + msg)
+  }
+}
+
+fn tr_seed(b : Int) -> Bytes {
+  let out = Bytes::new(32)
+  for i in 0..<32 {
+    out[i] = ((b + i * 7) & 0xFF).to_byte()
+  }
+  out
+}
+
+fn tr_grant_key(seed : Bytes, kid : String) -> GrantKey {
+  match grant_key_from_seed(seed, Some(kid)) {
+    Ok(k) => k
+    Err(e) => panic("grant_key_from_seed failed: " + e)
+  }
+}
+
+fn tr_make_cred(
+  sign_seed : Bytes,
+  kid : String,
+  ws : String,
+  device : String,
+  sub : String,
+  sid : String,
+  iat : Int64,
+  exp : Int64,
+) -> String {
+  let claims = base_codec::json_obj([
+    ("iss", base_codec::json_str("comma")),
+    ("ws", base_codec::json_str(ws)),
+    ("device", base_codec::json_str(device)),
+    ("sub", base_codec::json_str(sub)),
+    ("email", base_codec::json_str("lin@example.com")),
+    ("name", base_codec::json_str("Lin")),
+    ("role", base_codec::json_str("member")),
+    ("sid", base_codec::json_str(sid)),
+    ("iat", base_codec::json_int64(iat)),
+    ("exp", base_codec::json_int64(exp)),
+  ])
+  match sign_member_credential(sign_seed, Some(kid), "comma-member+jwt", claims) {
+    Ok(tok) => tok
+    Err(e) => panic("sign_member_credential failed: " + e)
+  }
+}
+
+fn tr_encode(frame : base_codec::Json) -> Bytes {
+  match mesh_encode_frame(frame) {
+    Ok(b) => b
+    Err(e) => panic("mesh_encode_frame failed: " + e.message)
+  }
+}
+
+fn tr_op_ok(transport : StationMeshTransport, op : String, args : json::Json, bytes : Option[Bytes]) -> comma_mesh::MeshAnswer {
+  match transport.exec_op_timeout(op, args, bytes, TR_TIMEOUT_MS) {
+    Some(a) if a.error == "" => a
+    Some(a) => panic(op + " failed: " + a.error)
+    None => panic(op + " timed out or transport closed")
+  }
+}
+
+fn tr_recv_bool(ch : Channel[Bool], label : String) -> Bool {
+  match ch.recv_timeout(TR_TIMEOUT_MS) {
+    Ok(Some(v)) => v
+    Ok(None) => panic("channel closed before value: " + label)
+    Err(_) => panic("channel timed out: " + label)
+  }
+}
+
+fn tr_recv_i64(ch : Channel[Int64], label : String) -> Int64 {
+  match ch.recv_timeout(TR_TIMEOUT_MS) {
+    Ok(Some(v)) => v
+    Ok(None) => panic("channel closed before value: " + label)
+    Err(_) => panic("channel timed out: " + label)
+  }
+}
+
+fn tr_wait_snapshot(transport : StationMeshTransport, pred : (TransportSnapshot) -> Bool, max_iters : Int) -> Bool {
+  let wait_ch : Channel[Unit] = Channel::new(1)
+  for _ in 0..<max_iters {
+    match transport.snapshot() {
+      Some(snap) if pred(snap) => return true
+      _ => ()
+    }
+    let _ = wait_ch.recv_timeout(10L)
+  }
+  false
+}
+
+struct LoopbackClient {
+  ep_handle : Int64
+  endpoint_id : String
+  conn_id : Int64
+  control_stream : Int64
+}
+
+fn tr_connect_client_exp(
+  transport : StationMeshTransport,
+  client_seed : Bytes,
+  sign_seed : Bytes,
+  kid : String,
+  ws : String,
+  sub : String,
+  sid : String,
+  iat_sec : Int64,
+  exp_sec : Int64,
+) -> LoopbackClient {
+  let bind_args = json::Json::obj([
+    ("relayUrls", json::Json::Array([])),
+    ("salixRelay", json::Json::Bool(false)),
+  ])
+  let bound = tr_op_ok(transport, "mesh.bind", bind_args, Some(client_seed))
+  let ep_handle = j_answer_int64(bound, "id")
+  let endpoint_id = j_answer_str(bound, "endpoint")
+  tr_hold(ep_handle > 0L && endpoint_id != "", "client bind succeeded")
+
+  let addr = json::Json::obj([
+    ("id", json::Json::Str(transport.endpoint_id)),
+    ("relays", json::Json::Array([])),
+    ("ips", json::Json::Array([json::Json::Str("127.0.0.1:" + transport.port.to_string())])),
+    ("salix", json::Json::Bool(false)),
+  ])
+  let conn_args = json::Json::obj([
+    ("id", json::Json::Int(ep_handle)),
+    ("addr", addr),
+  ])
+  let connected = tr_op_ok(transport, "mesh.connect", conn_args, Some(MESH_ALPN.to_bytes()))
+  let conn_id = j_answer_int64(connected, "id")
+  tr_hold(conn_id > 0L, "client connected over loopback")
+
+  let cred = tr_make_cred(sign_seed, kid, ws, endpoint_id, sub, sid, iat_sec, exp_sec)
+  let hello_bytes = tr_encode(mesh_control_json(MeshControl::Hello(cred)))
+  let opened = tr_op_ok(transport, "mesh.openBi", j_id(conn_id), Some(hello_bytes))
+  let control_stream = j_answer_int64(opened, "id")
+  tr_hold(control_stream > 0L, "client opened control stream")
+
+  let reader = MeshFrameReader::new()
+  let mut got_welcome = false
+  for _ in 0..<16 {
+    let r = tr_op_ok(transport, "mesh.read", j_id(control_stream), None)
+    match r.bytes {
+      Some(b) => reader.feed(b)
+      None => ()
+    }
+    if j_answer_is_end(r) {
+      reader.end()
+    }
+    match reader.next_frame() {
+      Ok(MeshRead::Frame(v)) => {
+        match mesh_control_frame(v) {
+          Ok(MeshControl::Welcome) => {
+            got_welcome = true
+            break
+          }
+          Ok(_) => panic("unexpected control frame")
+          Err(e) => panic("control frame parse failed: " + e.message)
+        }
+      }
+      Ok(MeshRead::NeedMore) => ()
+      Ok(MeshRead::Ended) => panic("control stream ended before welcome")
+      Err(e) => panic("control stream error: " + e.message)
+    }
+  }
+  tr_hold(got_welcome, "client received welcome")
+  LoopbackClient::{ ep_handle, endpoint_id, conn_id, control_stream }
+}
+
+fn tr_connect_client(
+  transport : StationMeshTransport,
+  client_seed : Bytes,
+  sign_seed : Bytes,
+  kid : String,
+  ws : String,
+  sub : String,
+  sid : String,
+  now_sec : Int64,
+) -> LoopbackClient {
+  tr_connect_client_exp(transport, client_seed, sign_seed, kid, ws, sub, sid, now_sec - 10L, now_sec + 3600L)
+}
+
+fn tr_open_request(
+  transport : StationMeshTransport,
+  conn_id : Int64,
+  method : String,
+  path : String,
+  body : Bytes,
+) -> Int64 {
+  let req_frame = tr_encode(mesh_request_json(MeshRequest::{ method, path, headers: [] }))
+  let payload = if body.length() > 0 { req_frame.concat(body) } else { req_frame }
+  let args = json::Json::obj([
+    ("id", json::Json::Int(conn_id)),
+    ("finish", json::Json::Bool(true)),
+  ])
+  let opened = tr_op_ok(transport, "mesh.openBi", args, Some(payload))
+  let stream_id = j_answer_int64(opened, "id")
+  tr_hold(stream_id > 0L, "opened request stream for " + path)
+  stream_id
+}
+
+fn tr_read_response_header(
+  transport : StationMeshTransport,
+  stream_id : Int64,
+) -> (Int, Bytes, Bool) {
+  let reader = MeshFrameReader::new()
+  for _ in 0..<32 {
+    let r = tr_op_ok(transport, "mesh.read", j_id(stream_id), None)
+    let ended = j_answer_is_end(r)
+    match r.bytes {
+      Some(b) => reader.feed(b)
+      None => ()
+    }
+    if ended {
+      reader.end()
+    }
+    match reader.next_frame() {
+      Ok(MeshRead::Frame(v)) => {
+        match mesh_reply_frame(v) {
+          Ok(MeshReply::Response(status, _)) => return (status, reader.take_rest(), ended)
+          Ok(MeshReply::Failed(e)) => panic("mesh reply error: " + e.code + ": " + e.message)
+          Err(e) => panic("reply frame parse error: " + e.message)
+        }
+      }
+      Ok(MeshRead::NeedMore) => ()
+      Ok(MeshRead::Ended) => panic("stream ended before response header")
+      Err(e) => panic("response frame error: " + e.message)
+    }
+  }
+  panic("did not receive response header")
+}
+
+fn tr_read_all_body(transport : StationMeshTransport, stream_id : Int64, initial : Bytes, already_ended : Bool) -> Bytes {
+  let mut out = initial
+  if already_ended {
+    return out
+  }
+  for _ in 0..<512 {
+    let r = tr_op_ok(transport, "mesh.read", j_id(stream_id), None)
+    match r.bytes {
+      Some(b) if b.length() > 0 => out = out.concat(b)
+      _ => ()
+    }
+    if j_answer_is_end(r) {
+      return out
+    }
+  }
+  panic("stream did not finish body")
+}
+
+test "transport loopback 1: control handshake, buffered HTTP + large buffered slice, and streaming chunks + finish" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(1)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(2)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: Some("http://127.0.0.1:4000") }],
+      clock_override: Some(Mutex::new(now_ms)),
+      // Small streaming queue cap to prove large Buffered responses slice cleanly without self-resetting.
+      max_stream_queue_bytes: 16384,
+      max_stream_queue_chunks: 4,
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.code + ": " + e.message)
+    }
+    tr_hold(transport.port > 0 && transport.endpoint_id != "", "server bound UDP port and endpoint id")
+
+    // Single-owner guard: starting a second concurrent instance fails closed.
+    match StationMeshTransport::start(w, s, TransportConfig::for_device_mesh(tr_seed(99))) {
+      Err(e) => tr_hold(e.code == "already_running", "second concurrent transport rejected: " + e.code)
+      Ok(_) => panic("second concurrent transport must be rejected")
+    }
+
+    let sse_stream_ch : Channel[Int64] = Channel::new(1)
+    let sse_cancelled_ch : Channel[Bool] = Channel::new(1)
+    let req_ch = transport.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            if req.clean_path == "/overview" {
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Buffered(
+                  200,
+                  [("content-type", "application/json")].to_imm(),
+                  "{\"ok\":true,\"peer\":\"loopback\"}".to_bytes().to_imm(),
+                ),
+              )
+            } else if req.clean_path == "/chats" {
+              // 160 KiB buffered reply (> max_stream_queue_bytes = 16 KiB) must slice cleanly.
+              let big = Bytes::new(163840)
+              for i in 0..<163840 {
+                big[i] = (66).to_byte()
+              }
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Buffered(200, [("content-type", "application/octet-stream")].to_imm(), big.to_imm()),
+              )
+            } else if req.clean_path == "/events" {
+              let _ = sse_stream_ch.try_send(req.stream_id)
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Streaming(
+                  200,
+                  [("content-type", "text/event-stream")].to_imm(),
+                  Some(sse_cancelled_ch),
+                ),
+              )
+            } else {
+              let _ = transport.complete_request(req.stream_id, TransportReply::Error("not_found", "not found"))
+            }
+          }
+        }
+      }
+    })
+
+    let cli = tr_connect_client(transport, tr_seed(3), sign_seed, "k1", "ws_1", "u_owner", "sid_1", now_sec)
+
+    // 1. Buffered GET /overview
+    let st_overview = tr_open_request(transport, cli.conn_id, "GET", "/overview", Bytes::new(0))
+    let (status1, rest1, end1) = tr_read_response_header(transport, st_overview)
+    let body1 = tr_read_all_body(transport, st_overview, rest1, end1)
+    tr_hold(status1 == 200, "overview status 200")
+    tr_hold(body1.to_string() == "{\"ok\":true,\"peer\":\"loopback\"}", "overview JSON body matched")
+
+    // 2. Large Buffered GET /chats (160 KiB > 16 KiB streaming cap) succeeds with 0 backpressure resets.
+    let st_big = tr_open_request(transport, cli.conn_id, "GET", "/chats", Bytes::new(0))
+    let (status_big, rest_big, end_big) = tr_read_response_header(transport, st_big)
+    let body_big = tr_read_all_body(transport, st_big, rest_big, end_big)
+    tr_hold(status_big == 200 && body_big.length() == 163840, "160 KiB buffered reply delivered intact")
+
+    // 3. Streaming GET /events with push_stream_chunk + finish_stream
+    let st_events = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (status2, rest2, end2) = tr_read_response_header(transport, st_events)
+    tr_hold(status2 == 200 && !end2, "events streaming header 200")
+
+    let srv_stream_id = tr_recv_i64(sse_stream_ch, "server stream_id")
+    tr_hold(transport.push_stream_chunk(srv_stream_id, "data: c1\n\n".to_bytes()), "push chunk 1")
+    tr_hold(transport.push_stream_chunk(srv_stream_id, "data: c2\n\n".to_bytes()), "push chunk 2")
+    tr_hold(transport.push_stream_chunk(srv_stream_id, "data: c3\n\n".to_bytes()), "push chunk 3")
+    tr_hold(transport.finish_stream(srv_stream_id), "finish stream")
+
+    let body2 = tr_read_all_body(transport, st_events, rest2, end2)
+    tr_hold(body2.to_string() == "data: c1\n\ndata: c2\n\ndata: c3\n\n", "all 3 streamed chunks delivered in order")
+    tr_hold(tr_recv_bool(sse_cancelled_ch, "SSE cleanup hook"), "SSE cleanup hook fired on finish_stream")
+
+    // 4. set_relays surfaces driver errors on bad URLs without polluting synced_relays.
+    let relays_before = match transport.snapshot() {
+      Some(s) => s.synced_relays
+      None => panic("snapshot before bad set_relays failed")
+    }
+    match transport.set_relays(["ftp://invalid-relay/"]) {
+      Err(msg) => tr_hold(msg != "", "set_relays surfaced error: " + msg)
+      Ok(()) => panic("invalid relay URL must fail")
+    }
+
+    match transport.snapshot() {
+      Some(snap) => {
+        tr_hold(snap.backpressure_resets == 0, "0 backpressure resets on large buffered + normal SSE")
+        tr_hold(snap.synced_relays == relays_before, "failed set_relays must not pollute synced_relays")
+        tr_hold(snap.relay_sync_errors >= 1, "failed set_relays increments relay_sync_errors")
+      }
+      None => panic("snapshot failed")
+    }
+
+    transport.stop()
+    transport.stop()
+    tr_hold(transport.is_stopped(), "transport marked stopped")
+
+    // Stopped complete_request immediately signals Streaming cancel_ch.
+    let late_cancel_ch : Channel[Bool] = Channel::new(1)
+    let ok_late = transport.complete_request(
+      999L,
+      TransportReply::Streaming(200, [].to_imm(), Some(late_cancel_ch)),
+    )
+    tr_hold(!ok_late, "complete_request rejected after stop")
+    tr_hold(tr_recv_bool(late_cancel_ch, "late cancel_ch"), "stopped complete_request cleaned up Streaming cancel_ch")
+  })
+}
+
+test "transport loopback 2: idle stream STOP_SENDING triggers stream_reset via mesh.sendStopped without disturbing other streams" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(11)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(12)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    let sse_cancelled_ch : Channel[Bool] = Channel::new(1)
+    let req_ch = transport.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            if req.clean_path == "/events" {
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Streaming(
+                  200,
+                  [("content-type", "text/event-stream")].to_imm(),
+                  Some(sse_cancelled_ch),
+                ),
+              )
+            } else if req.clean_path == "/overview" {
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Buffered(
+                  200,
+                  [("content-type", "application/json")].to_imm(),
+                  "{\"alive\":true}".to_bytes().to_imm(),
+                ),
+              )
+            }
+          }
+        }
+      }
+    })
+
+    let cli = tr_connect_client(transport, tr_seed(13), sign_seed, "k1", "ws_1", "u_owner", "sid_1", now_sec)
+
+    let st_sse = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (status_sse, _, ended_sse) = tr_read_response_header(transport, st_sse)
+    tr_hold(status_sse == 200 && !ended_sse, "idle SSE header received")
+
+    let _ = tr_op_ok(transport, "mesh.stop", j_id_code(st_sse, 7), None)
+    tr_hold(tr_recv_bool(sse_cancelled_ch, "STOP_SENDING cancel"), "server observed STOP_SENDING on idle stream")
+
+    let st_ok = tr_open_request(transport, cli.conn_id, "GET", "/overview", Bytes::new(0))
+    let (status_ok, rest_ok, end_ok) = tr_read_response_header(transport, st_ok)
+    let body_ok = tr_read_all_body(transport, st_ok, rest_ok, end_ok)
+    tr_hold(status_ok == 200 && body_ok.to_string() == "{\"alive\":true}", "other stream on same connection healthy")
+
+    match transport.snapshot() {
+      Some(snap) => {
+        tr_hold(snap.send_stopped_events >= 1, "send_stopped_events incremented")
+        tr_hold(snap.active_conns == 1, "connection still active")
+        tr_hold(snap.active_streams == 1, "only control stream remains open (zero leaked request streams)")
+      }
+      None => panic("snapshot failed")
+    }
+
+    transport.stop()
+  })
+}
+
+test "transport loopback 3: atomic replace_facts, revocation kick, deterministic full data_q + finish_stream + stop, and clean restart" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(21)
+    let gk = tr_grant_key(sign_seed, "k1")
+
+    let facts_ws1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [gk],
+      revocations: [],
+      owner: "u_owner_1",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let facts_ws2 = DeviceMeshFacts::{
+      workspace: "ws_2",
+      workspace_was: [],
+      grant_keys: [gk],
+      revocations: [],
+      owner: "u_owner_2",
+      relay_urls: [],
+      route_policy: None,
+    }
+
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(22)),
+      initial_facts: [
+        TransportFactsEntry::{ run_id: 1L, facts: Some(facts_ws1), host: None },
+        TransportFactsEntry::{ run_id: 2L, facts: Some(facts_ws2), host: None },
+      ],
+      clock_override: Some(Mutex::new(now_ms)),
+      data_queue_cap: 8,
+      data_batch_limit: 1,
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    let sse1_id_ch : Channel[Int64] = Channel::new(1)
+    let sse1_cancelled_ch : Channel[Bool] = Channel::new(1)
+    let sse2_cancelled_ch : Channel[Bool] = Channel::new(1)
+    let req_ch = transport.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            if req.clean_path == "/events" {
+              if req.admitted.viewer.workspace == "ws_1" {
+                let _ = sse1_id_ch.try_send(req.stream_id)
+                let _ = transport.complete_request(
+                  req.stream_id,
+                  TransportReply::Streaming(
+                    200,
+                    [("content-type", "text/event-stream")].to_imm(),
+                    Some(sse1_cancelled_ch),
+                  ),
+                )
+              } else {
+                let _ = transport.complete_request(
+                  req.stream_id,
+                  TransportReply::Streaming(
+                    200,
+                    [("content-type", "text/event-stream")].to_imm(),
+                    Some(sse2_cancelled_ch),
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+    })
+
+    let cli1 = tr_connect_client(transport, tr_seed(23), sign_seed, "k1", "ws_1", "u_owner_1", "sid_a", now_sec)
+    let cli2 = tr_connect_client(transport, tr_seed(24), sign_seed, "k1", "ws_2", "u_owner_2", "sid_b", now_sec)
+
+    let st1 = tr_open_request(transport, cli1.conn_id, "GET", "/events", Bytes::new(0))
+    let (s1, _, _) = tr_read_response_header(transport, st1)
+    tr_hold(s1 == 200, "cli1 SSE opened")
+    let srv_sse1 = tr_recv_i64(sse1_id_ch, "srv_sse1")
+
+    let st2 = tr_open_request(transport, cli2.conn_id, "GET", "/events", Bytes::new(0))
+    let (s2, _, _) = tr_read_response_header(transport, st2)
+    tr_hold(s2 == 200, "cli2 SSE opened")
+
+    // Atomic batch replace_facts: swap ws_1 run_id 1 -> 10 while revoking ws_2 sid_b.
+    let facts_ws2_revoked = DeviceMeshFacts::{
+      ..facts_ws2,
+      revocations: [Revocation::{ kind: "sid", id: "sid_b", at: now_sec }],
+    }
+    let replaced = transport.replace_facts_sync(
+      [
+        TransportFactsEntry::{ run_id: 10L, facts: Some(facts_ws1), host: None },
+        TransportFactsEntry::{ run_id: 2L, facts: Some(facts_ws2_revoked), host: None },
+      ],
+      remove_others=true,
+    )
+    tr_hold(replaced, "replace_facts_sync succeeded")
+    tr_hold(tr_recv_bool(sse2_cancelled_ch, "cli2 revoked"), "revoked cli2 SSE kicked immediately")
+    let sse1_not_kicked = match sse1_cancelled_ch.try_recv() {
+      Ok(Some(_)) => false
+      _ => true
+    }
+    tr_hold(sse1_not_kicked, "valid cli1 SSE NOT kicked during atomic via swap")
+
+    // Verify cli1 SSE still receives chunks cleanly after via swap.
+    tr_hold(transport.push_stream_chunk(srv_sse1, "data: still-alive\n\n".to_bytes()), "push to cli1 after swap")
+    let r1 = tr_op_ok(transport, "mesh.read", j_id(st1), None)
+    tr_hold(r1.bytes == Some("data: still-alive\n\n".to_bytes()), "cli1 received live SSE chunk after swap")
+
+    // Deterministically fill data_q BEFORE stop() and assert push_stream_chunk returns false BEFORE stop().
+    let mut saw_full_before_stop = false
+    for _ in 0..<256 {
+      if !transport.push_stream_chunk(srv_sse1, "x".to_bytes()) {
+        saw_full_before_stop = true
+        break
+      }
+    }
+    tr_hold(saw_full_before_stop, "data_q reached full capacity and rejected push_stream_chunk BEFORE stop()")
+    // P1-5: finish_stream is exempt from data_queue_cap and succeeds even when data_q is full.
+    tr_hold(transport.finish_stream(srv_sse1), "finish_stream accepted even when data_q is full")
+
+    // Concurrent flood + 2 concurrent stop() threads must converge promptly without deadlock.
+    let flood_done : Channel[Bool] = Channel::new(1)
+    let stop1_done : Channel[Bool] = Channel::new(1)
+    let stop2_done : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      for _ in 0..<256 {
+        let _ = transport.push_stream_chunk(srv_sse1, "x".to_bytes())
+      }
+      let _ = flood_done.try_send(true)
+      flood_done.close()
+    })
+    spawn(s, fn() -> Unit {
+      transport.stop()
+      let _ = stop1_done.try_send(true)
+      stop1_done.close()
+    })
+    spawn(s, fn() -> Unit {
+      transport.stop()
+      let _ = stop2_done.try_send(true)
+      stop2_done.close()
+    })
+    tr_hold(tr_recv_bool(stop1_done, "stop() #1 under full data_q"), "stop() #1 converged promptly under data_q load")
+    tr_hold(tr_recv_bool(stop2_done, "stop() #2 under full data_q"), "stop() #2 converged promptly under data_q load")
+    tr_hold(tr_recv_bool(flood_done, "flood thread"), "flood thread finished")
+    tr_hold(transport.is_stopped(), "transport marked stopped")
+
+    // Clean restart after stop().
+    let cfg2 = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(25)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts_ws1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+    let transport2 = match StationMeshTransport::start(w, s, cfg2) {
+      Ok(t) => t
+      Err(e) => panic("transport restart failed: " + e.message)
+    }
+    let req_ch2 = transport2.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch2.recv() {
+          None => break
+          Some(req) => {
+            let _ = transport2.complete_request(
+              req.stream_id,
+              TransportReply::Buffered(
+                200,
+                [("content-type", "application/json")].to_imm(),
+                "{\"restarted\":true}".to_bytes().to_imm(),
+              ),
+            )
+          }
+        }
+      }
+    })
+    // P1-2: 20 spurious mesh_wake() calls + repeated stop() on already-stopped old transport
+    // must NOT falsely shut down the running transport2.
+    for _ in 0..<20 {
+      comma_mesh::mesh_wake()
+    }
+    transport.stop()
+    transport.stop()
+    match transport2.snapshot() {
+      Some(snap) => tr_hold(snap.running, "transport2 still running after 20 mesh_wake() + old stop()")
+      None => panic("transport2 was falsely stopped")
+    }
+    let cli3 = tr_connect_client(transport2, tr_seed(26), sign_seed, "k1", "ws_1", "u_owner_1", "sid_c", now_sec)
+    let st3 = tr_open_request(transport2, cli3.conn_id, "GET", "/overview", Bytes::new(0))
+    let (s3, rest3, end3) = tr_read_response_header(transport2, st3)
+    let body3 = tr_read_all_body(transport2, st3, rest3, end3)
+    tr_hold(s3 == 200 && body3.to_string() == "{\"restarted\":true}", "restarted transport serves requests cleanly")
+    transport2.stop()
+  })
+}
+
+test "transport loopback 4: slow consumer triggers per-stream backpressure reset with sub-cap chunks while fast stream delivers equal bytes" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(31)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(32)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+      max_stream_queue_bytes: 8192,
+      max_stream_queue_chunks: 64,
+      data_queue_cap: 2048,
+      data_batch_limit: 32,
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    let stream_id_ch : Channel[Int64] = Channel::new(4)
+    let slow_cancelled_ch : Channel[Bool] = Channel::new(1)
+    let fast_cancelled_ch : Channel[Bool] = Channel::new(1)
+    let stream_seq = AtomicInt::new(0)
+    let req_ch = transport.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            if req.clean_path == "/events" {
+              let idx = stream_seq.load()
+              stream_seq.store(idx + 1)
+              let _ = stream_id_ch.try_send(req.stream_id)
+              let cch = if idx == 0 { slow_cancelled_ch } else { fast_cancelled_ch }
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Streaming(200, [("content-type", "text/event-stream")].to_imm(), Some(cch)),
+              )
+            }
+          }
+        }
+      }
+    })
+
+    let cli = tr_connect_client(transport, tr_seed(33), sign_seed, "k1", "ws_1", "u_owner", "sid_1", now_sec)
+
+    // 1. Slow stream: read 200 header first, then stop reading while server pushes 2 KiB chunks (< 8 KiB cap).
+    let st_slow = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (status_slow, _, end_slow) = tr_read_response_header(transport, st_slow)
+    tr_hold(status_slow == 200 && !end_slow, "slow stream received 200 response header")
+    let srv_slow_id = tr_recv_i64(stream_id_ch, "slow stream id")
+
+    let chunk = Bytes::new(2048)
+    for i in 0..<2048 {
+      chunk[i] = (65).to_byte()
+    }
+    let mut cancelled = false
+    for _ in 0..<1024 {
+      if slow_cancelled_ch.try_recv() == Ok(Some(true)) {
+        cancelled = true
+        break
+      }
+      let _ = transport.push_stream_chunk(srv_slow_id, chunk)
+    }
+    if !cancelled {
+      tr_hold(tr_recv_bool(slow_cancelled_ch, "slow stream reset"), "slow stream fail-closed reset fired on_cancel")
+    }
+
+    let resets_after_slow = match transport.snapshot() {
+      Some(snap) => {
+        tr_hold(snap.backpressure_resets >= 1, "backpressure_resets >= 1 after slow stream")
+        snap.backpressure_resets
+      }
+      None => panic("snapshot failed")
+    }
+
+    // Client resumes reading slow stream and observes real stream reset error.
+    let mut reset_err = ""
+    for _ in 0..<512 {
+      match transport.exec_op_timeout("mesh.read", j_id(st_slow), None, TR_TIMEOUT_MS) {
+        Some(a) if a.error != "" => {
+          reset_err = a.error
+          break
+        }
+        Some(a) if j_answer_is_end(a) => break
+        Some(_) => ()
+        None => panic("slow stream read timed out")
+      }
+    }
+    tr_hold(reset_err.contains("reset"), "client observed specific QUIC stream reset error: " + reset_err)
+
+    // 2. Fast consumer control stream on the same connection: sends 32 * 2 KiB = 64 KiB with 0 additional resets.
+    let st_fast = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (status_fast, rest_fast, end_fast) = tr_read_response_header(transport, st_fast)
+    tr_hold(status_fast == 200 && !end_fast, "fast stream received 200 header")
+    let srv_fast_id = tr_recv_i64(stream_id_ch, "fast stream id")
+
+    let fast_total = 32 * 2048
+    let mut received = rest_fast.length()
+    for i in 0..<32 {
+      tr_hold(transport.push_stream_chunk(srv_fast_id, chunk), "push 2 KiB chunk to fast stream")
+      // Read immediately to keep fast consumer draining without tripping the 8 KiB per-stream cap.
+      let target = (i + 1) * 2048
+      while received < target {
+        let r = tr_op_ok(transport, "mesh.read", j_id(st_fast), None)
+        match r.bytes {
+          Some(b) => received = received + b.length()
+          None => ()
+        }
+        if j_answer_is_end(r) {
+          break
+        }
+      }
+    }
+    tr_hold(transport.finish_stream(srv_fast_id), "finish fast stream")
+    let tail_fast = tr_read_all_body(transport, st_fast, Bytes::new(0), false)
+    received = received + tail_fast.length()
+    tr_hold(received == fast_total, "fast stream received all 64 KiB intact")
+    tr_hold(tr_recv_bool(fast_cancelled_ch, "fast stream finish cleanup"), "fast stream cleaned up on finish")
+
+    match transport.snapshot() {
+      Some(snap) => tr_hold(snap.backpressure_resets == resets_after_slow, "0 additional resets on fast stream")
+      None => panic("snapshot failed")
+    }
+
+    transport.stop()
+  })
+}
+
+test "transport loopback 5: P1-1 disconnect partial-body zero delivery, P1-3 error/empty-FIN zero leak, and 503 when requests full" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(41)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(42)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+      request_queue_cap: 1,
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    // P1-1: Client sends request frame + partial body WITHOUT FIN, confirm server accepted the stream
+    // (entered ReadingBody), then close connection and wait until connection is reclaimed before asserting 0 requests.
+    let cli_drop = tr_connect_client(transport, tr_seed(43), sign_seed, "k1", "ws_1", "u_owner", "sid_drop", now_sec)
+    let partial_req = tr_encode(mesh_request_json(MeshRequest::{ method: "POST", path: "/sessions", headers: [] })).concat(
+      "partial-body".to_bytes(),
+    )
+    let open_partial_args = json::Json::obj([
+      ("id", json::Json::Int(cli_drop.conn_id)),
+      ("finish", json::Json::Bool(false)),
+    ])
+    let _ = tr_op_ok(transport, "mesh.openBi", open_partial_args, Some(partial_req))
+    let saw_partial_stream = tr_wait_snapshot(transport, fn(snap : TransportSnapshot) -> Bool { snap.active_streams >= 2 }, 300)
+    tr_hold(saw_partial_stream, "server accepted partial-body stream before disconnect")
+    // Immediately close connection without sending stream FIN.
+    let _ = tr_op_ok(transport, "mesh.close", j_close_conn(cli_drop.conn_id, 0, "abrupt"), None)
+    let drop_reclaimed = tr_wait_snapshot(transport, fn(snap : TransportSnapshot) -> Bool { snap.active_conns == 0 }, 300)
+    tr_hold(drop_reclaimed, "disconnected partial-body connection reclaimed")
+
+    // Verify 0 partial requests arrived in requests_ch.
+    let no_partial = match transport.requests().try_recv() {
+      Ok(Some(_)) => false
+      _ => true
+    }
+    tr_hold(no_partial, "P1-1: disconnected partial-body stream delivered 0 requests")
+
+    // Now open a healthy client for 503 and P1-3 tests.
+    let cli = tr_connect_client(transport, tr_seed(44), sign_seed, "k1", "ws_1", "u_owner", "sid_main", now_sec)
+
+    // P1-6: request_queue_cap = 1 -> fill requests_ch with st_q1, then send st_q2 and verify
+    // st_q2 immediately gets HTTP 503 BEFORE draining st_q1 from requests_ch.
+    let st_q1 = tr_open_request(transport, cli.conn_id, "GET", "/overview", Bytes::new(0))
+    // Wait until st_q1 is accepted and queued (active_streams == 2: control + st_q1).
+    let q1_entered = tr_wait_snapshot(transport, fn(snap : TransportSnapshot) -> Bool { snap.active_streams >= 2 }, 300)
+    tr_hold(q1_entered, "st_q1 entered server")
+    let st_q2 = tr_open_request(transport, cli.conn_id, "GET", "/overview", Bytes::new(0))
+    // Read 503 response on st_q2 BEFORE draining st_q1 from requests_ch!
+    let (s_q2, r_q2, e_q2) = tr_read_response_header(transport, st_q2)
+    let _ = tr_read_all_body(transport, st_q2, r_q2, e_q2)
+    tr_hold(s_q2 == 503, "full requests_ch immediately returned 503 before draining queued request")
+    // Now drain st_q1 from requests_ch and complete it with 200.
+    let req1 = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected queued req1")
+    }
+    tr_hold(
+      transport.complete_request(
+        req1.stream_id,
+        TransportReply::Buffered(200, [].to_imm(), "ok1".to_bytes().to_imm()),
+      ),
+      "complete req1",
+    )
+    let (s_q1, r_q1, e_q1) = tr_read_response_header(transport, st_q1)
+    let _ = tr_read_all_body(transport, st_q1, r_q1, e_q1)
+    tr_hold(s_q1 == 200, "queued req1 succeeded with 200")
+
+    // P1-3: Record baseline pending_ops on idle single-connection server.
+    let baseline = match transport.snapshot() {
+      Some(snap) => {
+        tr_hold(snap.active_conns == 1 && snap.active_streams == 1, "baseline: 1 conn, 1 control stream")
+        snap.pending_ops
+      }
+      None => panic("baseline snapshot failed")
+    }
+
+    // (a) Read error: open stream with partial frame, then reset from client.
+    let st_rerr = j_answer_int64(
+      tr_op_ok(
+        transport,
+        "mesh.openBi",
+        json::Json::obj([("id", json::Json::Int(cli.conn_id)), ("finish", json::Json::Bool(false))]),
+        Some("ab".to_bytes()),
+      ),
+      "id",
+    )
+    let _ = tr_op_ok(transport, "mesh.reset", j_id_code(st_rerr, 1), None)
+
+    // (b) Empty request FIN: open stream with finish=true and 0 bytes.
+    let _st_empty = tr_op_ok(
+      transport,
+      "mesh.openBi",
+      json::Json::obj([("id", json::Json::Int(cli.conn_id)), ("finish", json::Json::Bool(true))]),
+      Some(Bytes::new(0)),
+    )
+
+    // (c) Write error: open SSE stream, reply Streaming, client sends STOP_SENDING.
+    let st_werr = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let req_werr = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected werr request")
+    }
+    let werr_cancel_ch : Channel[Bool] = Channel::new(1)
+    tr_hold(
+      transport.complete_request(
+        req_werr.stream_id,
+        TransportReply::Streaming(200, [].to_imm(), Some(werr_cancel_ch)),
+      ),
+      "complete werr stream",
+    )
+    let (s_werr, _, _) = tr_read_response_header(transport, st_werr)
+    tr_hold(s_werr == 200, "werr stream 200")
+    let _ = tr_op_ok(transport, "mesh.stop", j_id_code(st_werr, 9), None)
+    tr_hold(tr_recv_bool(werr_cancel_ch, "werr cancel"), "werr stream reset observed")
+
+    // Sync round-trip to ensure all async reset/reap actions completed on the server loop.
+    let st_sync = tr_open_request(transport, cli.conn_id, "GET", "/overview", Bytes::new(0))
+    let req_sync = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected sync request")
+    }
+    tr_hold(
+      transport.complete_request(
+        req_sync.stream_id,
+        TransportReply::Buffered(200, [].to_imm(), "sync".to_bytes().to_imm()),
+      ),
+      "complete sync",
+    )
+    let (s_sync, r_sync, e_sync) = tr_read_response_header(transport, st_sync)
+    let _ = tr_read_all_body(transport, st_sync, r_sync, e_sync)
+    tr_hold(s_sync == 200, "sync request 200")
+
+    match transport.snapshot() {
+      Some(snap) => {
+        tr_hold(snap.active_streams == 1, "P1-3: zero leaked streams after read-err, empty-FIN, and write-err")
+        tr_hold(snap.pending_ops == baseline, "P1-3: pending_ops returned to exact baseline")
+      }
+      None => panic("final snapshot failed")
+    }
+
+    transport.stop()
+  })
+}
+
+test "transport loopback 6: P1-2 credential exp expiry and cross-connection grace expiry kick live SSE" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let t0_ms = 1700000100000L
+    let t0_sec = t0_ms / 1000L
+    let clock = Mutex::new(t0_ms)
+    let sign_seed = tr_seed(51)
+    let gk = tr_grant_key(sign_seed, "k1")
+
+    let facts_ws1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [gk],
+      revocations: [],
+      owner: "u_owner_1",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let facts_ws2 = DeviceMeshFacts::{
+      workspace: "ws_2",
+      workspace_was: [],
+      grant_keys: [gk],
+      revocations: [],
+      owner: "u_owner_2",
+      relay_urls: [],
+      route_policy: None,
+    }
+
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(52)),
+      initial_facts: [
+        TransportFactsEntry::{ run_id: 1L, facts: Some(facts_ws1), host: None },
+        TransportFactsEntry::{ run_id: 2L, facts: Some(facts_ws2), host: None },
+      ],
+      clock_override: Some(clock),
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    // Part A: Single connection credential `exp` expiry with zero other updates.
+    let cli_exp = tr_connect_client_exp(
+      transport,
+      tr_seed(53),
+      sign_seed,
+      "k1",
+      "ws_1",
+      "u_owner_1",
+      "sid_exp",
+      t0_sec - 10L,
+      t0_sec + 5L,
+    )
+    let st_exp = tr_open_request(transport, cli_exp.conn_id, "GET", "/events", Bytes::new(0))
+    let req_exp = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected exp SSE request")
+    }
+    let exp_cancel_ch : Channel[Bool] = Channel::new(1)
+    tr_hold(
+      transport.complete_request(
+        req_exp.stream_id,
+        TransportReply::Streaming(200, [].to_imm(), Some(exp_cancel_ch)),
+      ),
+      "complete exp SSE",
+    )
+    let (s_exp, _, _) = tr_read_response_header(transport, st_exp)
+    tr_hold(s_exp == 200, "exp SSE 200")
+
+    // Advance virtual clock past exp (+6s) and wake loop (no replace_facts, no check_admissions call).
+    let _ = clock.replace_with(fn(_ : Int64) -> (Int64, Unit) { (t0_ms + 6000L, ()) })
+    comma_mesh::mesh_wake()
+    tr_hold(tr_recv_bool(exp_cancel_ch, "exp SSE kicked"), "P1-2a: live SSE kicked on credential exp")
+
+    // Part B: Cross-connection grace expiry consumed by conn B's `admit()` internal `step()`.
+    let t1_ms = t0_ms + 6000L
+    let t1_sec = t1_ms / 1000L
+    let cli_a = tr_connect_client_exp(
+      transport,
+      tr_seed(54),
+      sign_seed,
+      "k1",
+      "ws_1",
+      "u_owner_1",
+      "sid_a",
+      t1_sec - 10L,
+      t1_sec + 3600L,
+    )
+    let st_a = tr_open_request(transport, cli_a.conn_id, "GET", "/events", Bytes::new(0))
+    let req_a = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected cli_a SSE request")
+    }
+    let a_cancel_ch : Channel[Bool] = Channel::new(1)
+    tr_hold(
+      transport.complete_request(req_a.stream_id, TransportReply::Streaming(200, [].to_imm(), Some(a_cancel_ch))),
+      "complete cli_a SSE",
+    )
+    let (s_a, _, _) = tr_read_response_header(transport, st_a)
+    tr_hold(s_a == 200, "cli_a SSE 200")
+
+    // Put ws_1 (run_id = 1) into 1000ms grace window; cli_a stays alive during grace.
+    tr_hold(transport.drop_run_sync(1L, 1000L), "drop_run_sync 1000ms grace")
+    let a_alive_in_grace = match a_cancel_ch.try_recv() {
+      Ok(Some(_)) => false
+      _ => true
+    }
+    tr_hold(a_alive_in_grace, "cli_a stays alive during grace window")
+
+    // Advance virtual clock past grace (+2000ms), then connect cli_b on ws_2 (whose hello calls
+    // `admissions.admit()` -> internal `admissions.step()`, consuming run 1's grace deadline).
+    let t2_ms = t1_ms + 2000L
+    let t2_sec = t2_ms / 1000L
+    let _ = clock.replace_with(fn(_ : Int64) -> (Int64, Unit) { (t2_ms, ()) })
+    let _cli_b = tr_connect_client_exp(
+      transport,
+      tr_seed(55),
+      sign_seed,
+      "k1",
+      "ws_2",
+      "u_owner_2",
+      "sid_b",
+      t2_sec - 10L,
+      t2_sec + 3600L,
+    )
+    tr_hold(
+      tr_recv_bool(a_cancel_ch, "cli_a kicked after cross-conn grace expiry"),
+      "P1-2b: cli_a SSE kicked even when cli_b's admit() consumed grace step()",
+    )
+
+    transport.stop()
+  })
+}
+
+test "transport loopback 7: R3 P1-1 single-batch Streaming FIFO (complete->push->finish) and R3 P1-4 exec_op_timeout cancel" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(61)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(62)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    let cli = tr_connect_client(transport, tr_seed(63), sign_seed, "k1", "ws_1", "u_owner", "sid_r3", now_sec)
+
+    // R3 P1-1: Back-to-back complete_request(Streaming) -> push_stream_chunk -> finish_stream
+    // without waiting for response header must execute in strict FIFO in data_q.
+    let st_fifo = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let req_fifo = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected fifo SSE request")
+    }
+    let fifo_cancel_ch : Channel[Bool] = Channel::new(2)
+    tr_hold(
+      transport.complete_request(
+        req_fifo.stream_id,
+        TransportReply::Streaming(200, [("content-type", "text/event-stream")].to_imm(), Some(fifo_cancel_ch)),
+      ),
+      "complete_request(Streaming)",
+    )
+    tr_hold(transport.push_stream_chunk(req_fifo.stream_id, "chunk-A|".to_bytes()), "push chunk-A immediately")
+    tr_hold(transport.push_stream_chunk(req_fifo.stream_id, "chunk-B".to_bytes()), "push chunk-B immediately")
+    tr_hold(transport.finish_stream(req_fifo.stream_id), "finish_stream immediately")
+
+    let (status_fifo, rest_fifo, end_fifo) = tr_read_response_header(transport, st_fifo)
+    let body_fifo = tr_read_all_body(transport, st_fifo, rest_fifo, end_fifo)
+    tr_hold(status_fifo == 200, "single-batch streaming status 200")
+    tr_hold(body_fifo.to_string() == "chunk-A|chunk-B", "single-batch streaming delivered full body + EOF")
+    tr_hold(tr_recv_bool(fifo_cancel_ch, "fifo cancel once"), "cancel_ch fired once")
+    // Verify cancel_ch closed after firing exactly once (no second value).
+    tr_hold(fifo_cancel_ch.recv_timeout(TR_TIMEOUT_MS) == Ok(None), "cancel_ch fired exactly once then closed")
+
+    // R3 P1-4: exec_op_timeout cancels in-flight driver op on timeout so pending_ops returns to baseline
+    // and next mesh.read receives the first chunk intact (not swallowed by the timed-out read).
+    let st_idle = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let req_idle = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected idle SSE request")
+    }
+    let idle_cancel_ch : Channel[Bool] = Channel::new(1)
+    tr_hold(
+      transport.complete_request(
+        req_idle.stream_id,
+        TransportReply::Streaming(200, [("content-type", "text/event-stream")].to_imm(), Some(idle_cancel_ch)),
+      ),
+      "complete idle SSE",
+    )
+    let (status_idle, _, end_idle) = tr_read_response_header(transport, st_idle)
+    tr_hold(status_idle == 200 && !end_idle, "idle SSE header 200")
+
+    let baseline_ops = match transport.snapshot() {
+      Some(snap) => snap.pending_ops
+      None => panic("baseline snapshot failed")
+    }
+    // Issue a mesh.read on the idle stream with short timeout -> must time out and emit CancelExec.
+    let timed_out = transport.exec_op_timeout("mesh.read", j_id(st_idle), None, 25L)
+    tr_hold(timed_out is None, "idle mesh.read timed out")
+    // Snapshot runs on ctrl_q AFTER CancelExec -> pending_ops must be back at baseline!
+    match transport.snapshot() {
+      Some(snap) => tr_hold(snap.pending_ops == baseline_ops, "pending_ops returned to baseline after CancelExec")
+      None => panic("post-cancel snapshot failed")
+    }
+    // Now server writes first chunk -> subsequent mesh.read must receive it intact!
+    tr_hold(transport.push_stream_chunk(req_idle.stream_id, "after-timeout-chunk".to_bytes()), "push after timeout")
+    let got_chunk = tr_op_ok(transport, "mesh.read", j_id(st_idle), None)
+    tr_hold(
+      got_chunk.bytes == Some("after-timeout-chunk".to_bytes()),
+      "next mesh.read received first chunk intact without being swallowed by timed-out read",
+    )
+
+    transport.stop()
+  })
+}
+
+fn tr_make_salix_initial(transport : StationMeshTransport, s : Scope, cli_seed : Bytes) -> (String, Bytes) {
+  let cli_bind = tr_op_ok(
+    transport,
+    "mesh.bind",
+    json::Json::obj([("relayUrls", json::Json::Array([])), ("salixRelay", json::Json::Bool(true))]),
+    Some(cli_seed),
+  )
+  let cli_ep = j_answer_int64(cli_bind, "id")
+  let cli_hex = j_answer_str(cli_bind, "endpoint")
+  let ops_before = match transport.snapshot() {
+    Some(snap) => snap.pending_ops
+    None => panic("snapshot failed")
+  }
+  let started_ch : Channel[Bool] = Channel::new(1)
+  let cli_init_ch : Channel[ImmBytes] = Channel::new(1)
+  spawn(s, fn() -> Unit {
+    let _ = started_ch.try_send(true)
+    started_ch.close()
+    let cli_out = tr_op_ok(transport, "mesh.salixOut", j_id(cli_ep), None)
+    match cli_out.bytes {
+      Some(b) if b.length() > 0 => {
+        let _ = cli_init_ch.try_send(b.to_imm())
+      }
+      _ => ()
+    }
+    cli_init_ch.close()
+  })
+  tr_hold(tr_recv_bool(started_ch, "salixOut worker started"), "salixOut worker started")
+  let armed = tr_wait_snapshot(transport, fn(snap : TransportSnapshot) -> Bool { snap.pending_ops > ops_before }, 300)
+  tr_hold(armed, "client mesh.salixOut armed before dial")
+  let connect_done_ch : Channel[Bool] = Channel::new(1)
+  let srv_ep_id = transport.endpoint_id
+  spawn(s, fn() -> Unit {
+    let cli_addr = json::Json::obj([
+      ("id", json::Json::Str(srv_ep_id)),
+      ("relays", json::Json::Array([])),
+      ("ips", json::Json::Array([])),
+      ("salix", json::Json::Bool(true)),
+    ])
+    let _ = transport.exec_op_timeout(
+      "mesh.connect",
+      json::Json::obj([("id", json::Json::Int(cli_ep)), ("addr", cli_addr)]),
+      Some(MESH_ALPN.to_bytes()),
+      80L,
+    )
+    let _ = connect_done_ch.try_send(true)
+    connect_done_ch.close()
+  })
+  let init_pkt = match cli_init_ch.recv_timeout(TR_TIMEOUT_MS) {
+    Ok(Some(b)) => b.to_bytes()
+    _ => panic("expected client Initial Salix packet")
+  }
+  tr_hold(tr_recv_bool(connect_done_ch, "temp dial finished"), "temp dial finished")
+  let _ = tr_op_ok(transport, "mesh.endpointClose", j_id(cli_ep), None)
+  (cli_hex, init_pkt)
+}
+
+test "transport loopback 8: R3 P1-3 salix_out_ch full drops datagram and keeps polling while closed stops arming mesh.salixOut" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let sign_seed = tr_seed(71)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let salix_out_ch : Channel[(String, ImmBytes)] = Channel::new(1)
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(72)),
+      salix_relay: true,
+      salix_out_ch: Some(salix_out_ch),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    // Generate 3 independent QUIC Initial packets (distinct clients & SCIDs) so each triggers
+    // a guaranteed fresh Server Initial response datagram over mesh.salixOut.
+    let (peer1, pkt1_in) = tr_make_salix_initial(transport, s, tr_seed(73))
+    let (peer2, pkt2_in) = tr_make_salix_initial(transport, s, tr_seed(74))
+    let (peer3, pkt3_in) = tr_make_salix_initial(transport, s, tr_seed(75))
+
+    // 1. Pre-fill 1-slot salix_out_ch and feed peer1 -> wait until Err(()) full drop is genuinely observed before draining dummy.
+    tr_hold(salix_out_ch.try_send(("dummy", "x".to_bytes().to_imm())) == Ok(true), "pre-fill 1-slot salix_out_ch")
+    tr_hold(transport.salix_in(peer1, pkt1_in), "salix_in peer1 while salix_out_ch full")
+    let saw_drop = tr_wait_snapshot(transport, fn(snap : TransportSnapshot) -> Bool { snap.salix_out_drops >= 1 }, 300)
+    tr_hold(saw_drop, "P1-3: observed genuine salix_out_ch full drop before draining dummy")
+    // Drain dummy item.
+    let _ = salix_out_ch.recv_timeout(TR_TIMEOUT_MS)
+
+    // 2. Feed peer2 -> mesh.salixOut MUST still be armed after Err(()) full drop and deliver peer2 reply!
+    tr_hold(transport.salix_in(peer2, pkt2_in), "salix_in peer2 after freeing salix_out_ch")
+    let mut got_peer2 = false
+    for _ in 0..<8 {
+      match salix_out_ch.recv_timeout(TR_TIMEOUT_MS) {
+        Ok(Some(p)) => {
+          if p.0 == peer2 && p.1.to_bytes().length() > 0 {
+            got_peer2 = true
+            break
+          }
+        }
+        _ => break
+      }
+    }
+    tr_hold(got_peer2, "P1-3: mesh.salixOut kept polling after Err(()) full drop and delivered peer2")
+
+    // 3. Close salix_out_ch and feed peer3 -> verify salix_out_armed becomes false via tr_wait_snapshot.
+    salix_out_ch.close()
+    tr_hold(transport.salix_in(peer3, pkt3_in), "salix_in peer3 after closing salix_out_ch")
+    let salix_stopped = tr_wait_snapshot(transport, fn(snap : TransportSnapshot) -> Bool { !snap.salix_out_armed }, 300)
+    tr_hold(salix_stopped, "P1-3: mesh.salixOut stopped re-arming once salix_out_ch closed (Ok(false))")
+
+    transport.stop()
+  })
+}
+
+test "transport 9: has_prefix exact segment matching and pre_allowlist_prefixes=[\"/screens\"] vs /screensaver 403" (w : World) {
+  let prefixes = ["/screens"].to_imm()
+  tr_hold(has_prefix("/screens", prefixes), "has_prefix must match /screens")
+  tr_hold(has_prefix("/screens?devices=1", prefixes), "has_prefix must match /screens?devices=1")
+  tr_hold(has_prefix("/screens/s1", prefixes), "has_prefix must match /screens/s1")
+  tr_hold(!has_prefix("/screensaver", prefixes), "has_prefix must NOT match /screensaver")
+  tr_hold(!has_prefix("/screensaver?x=1", prefixes), "has_prefix must NOT match /screensaver?x=1")
+  let slash_prefixes = ["/screens/"].to_imm()
+  tr_hold(!has_prefix("/screens", slash_prefixes), "trailing-slash prefix must NOT match /screens")
+  tr_hold(has_prefix("/screens/s1", slash_prefixes), "trailing-slash prefix must match /screens/s1")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let now_sec = 1700000200L
+    let now_ms = now_sec * 1000L
+    let sign_seed = tr_seed(81)
+    let facts = DeviceMeshFacts::{
+      workspace: "ws_screens",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(82)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts), host: Some("salix:ws_screens") }],
+      pre_allowlist_prefixes: ["/screens"],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+    let cli = tr_connect_client(transport, tr_seed(83), sign_seed, "k1", "ws_screens", "u_owner", "sid_s", now_sec)
+
+    // /screens, /screens?devices=1, /screens/s1 must reach requests() via pre_allowlist and return 404 from handler.
+    for path in ["/screens", "/screens?devices=1", "/screens/s1"] {
+      let sid = tr_open_request(transport, cli.conn_id, "GET", path, Bytes::new(0))
+      let req = match transport.requests().recv_timeout(TR_TIMEOUT_MS) {
+        Ok(Some(r)) => r
+        _ => panic("expected pre_allowlist dispatch for " + path)
+      }
+      tr_hold(req.pre_allowlist && req.path == path, "pre_allowlist flag and path match for " + path)
+      tr_hold(
+        transport.complete_request(
+          req.stream_id,
+          TransportReply::Buffered(404, [("content-type", "application/json")].to_imm(), "{\"error\":\"not found\"}".to_bytes().to_imm()),
+        ),
+        "complete 404 for " + path,
+      )
+      let (status, _, _) = tr_read_response_header(transport, sid)
+      tr_hold(status == 404, path + " must receive 404, got " + status.to_string())
+    }
+
+    // /screensaver must NOT match pre_allowlist; served_to_owner rejects it with 403 directly.
+    let bad_sid = tr_open_request(transport, cli.conn_id, "GET", "/screensaver", Bytes::new(0))
+    let (bad_status, _, _) = tr_read_response_header(transport, bad_sid)
+    tr_hold(bad_status == 403, "/screensaver must receive 403, got " + bad_status.to_string())
+
+    let _ = tr_op_ok(transport, "mesh.close", j_close_conn(cli.conn_id, MESH_CLOSE_DONE, "done"), None)
+    let _ = tr_op_ok(transport, "mesh.endpointClose", j_id(cli.ep_handle), None)
+    transport.stop()
+  })
+}
+
+fn tr_expect_receipt(ch : Channel[Bool], expected : Bool, label : String) -> Unit {
+  let got = tr_recv_bool(ch, label)
+  tr_hold(got == expected, label + " expected " + expected.to_string() + ", got " + got.to_string())
+  tr_hold(ch.recv_timeout(TR_TIMEOUT_MS) == Ok(None), label + " receipt channel closed after single delivery")
+}
+
+fn tr_expect_receipt_any(ch : Channel[Bool], label : String) -> Bool {
+  let got = tr_recv_bool(ch, label)
+  tr_hold(ch.recv_timeout(TR_TIMEOUT_MS) == Ok(None), label + " receipt channel closed after single delivery")
+  got
+}
+
+fn tr_expect_receipt_sync(ch : Channel[Bool], expected : Bool, label : String) -> Unit {
+  tr_hold(ch.try_recv() == Ok(Some(expected)), label + " expected immediate " + expected.to_string())
+  tr_hold(ch.try_recv() == Ok(None), label + " receipt channel closed immediately after delivery")
+}
+
+fn tr_make_unit_loop(
+  w : World,
+  data_queue_cap : Int,
+  enter_streaming : Bool,
+) -> (StationMeshTransport, LoopState, Int64, Int64, Channel[Bool]) {
+  let now_ms = 1700000100000L
+  let now_sec = now_ms / 1000L
+  let sign_seed = tr_seed(111)
+  let facts = DeviceMeshFacts::{
+    workspace: "ws_unit",
+    workspace_was: [],
+    grant_keys: [tr_grant_key(sign_seed, "k1")],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  let admissions = DeviceMeshAdmissions::new(false, STALE_MS)
+  admissions.set(1L, Some(facts), None, now_ms)
+
+  let stopped = AtomicInt::new(0)
+  let next_exec_id = AtomicInt::new(1)
+  let ctrl_q : Mutex[CtrlQueue] = Mutex::new(CtrlQueue::{ closed: false, items: [] })
+  let data_q : Mutex[DataQueue] = Mutex::new(DataQueue::{
+    closed: false,
+    head: 0,
+    chunk_count: 0,
+    items: [],
+    pending_complete_sids: Map::new(),
+    pending_finish_sids: Map::new(),
+    pending_reset_sids: Map::new(),
+  })
+  let salix_in_q : Mutex[SalixInQueue] = Mutex::new(SalixInQueue::{ closed: false, head: 0, items: [] })
+  let requests_ch : Channel[TransportRequest] = Channel::new(8)
+  let done_ch : Channel[Bool] = Channel::new(1)
+  let inbound_budget = InboundByteBudget::new(MESH_MAX_INBOUND_BYTES)
+  let send_cfg = SendConfig::{
+    seed: tr_seed(112).to_imm(),
+    relay_urls: [].to_imm(),
+    alpns: [MESH_ALPN].to_imm(),
+    salix_relay: false,
+    route_policy: "",
+    lookup: false,
+    looks: false,
+    stale_ms: STALE_MS,
+    initial_facts: [].to_imm(),
+    max_stream_queue_bytes: TRANSPORT_MAX_STREAM_QUEUE_BYTES,
+    max_stream_queue_chunks: TRANSPORT_MAX_STREAM_QUEUE_CHUNKS,
+    data_batch_limit: TRANSPORT_DATA_BATCH_LIMIT,
+    max_body_bytes: MESH_MAX_BODY_BYTES,
+    inbound_budget,
+    clock_override: Some(Mutex::new(now_ms)),
+    station_up: AtomicInt::new(1),
+    station_removed: AtomicInt::new(0),
+    pre_allowlist_prefixes: [].to_imm(),
+    salix_out_ch: None,
+    idle_stop_ms: 0L,
+    on_request_enqueued: None,
+    on_conn_closed: None,
+  }
+  let pending_cancel_q : Mutex[PendingCancelQueue] = Mutex::new(PendingCancelQueue::{
+    closed: false,
+    overflowed: false,
+    items: [],
+  })
+  let pending_cancel_wake : Channel[Unit] = Channel::new(1)
+  let state = LoopState::{
+    w,
+    caller: comma_mesh::MeshCaller::new(),
+    endpoint_handle: 1L,
+    endpoint_id: "ep_unit",
+    port: 0,
+    cfg: send_cfg,
+    admissions,
+    requests_ch,
+    pending_cancel_q,
+    pending_cancel_wake,
+    pending_cancel_flags: Map::new(),
+    stopped,
+    ctrl_q,
+    data_q,
+    salix_in_q,
+    conns: Map::new(),
+    stream_to_conn: Map::new(),
+    ops: Map::new(),
+    exec_ops: Map::new(),
+    accept_op: 0L,
+    salix_out_op: 0L,
+    salix_out_closed: false,
+    salix_out_drops: 0,
+    last_checked_rev: admissions.revision(),
+    synced_relays: [],
+    pending_relays: None,
+    pending_relays_op: 0L,
+    relay_sync_errors: 0,
+    idle_deadline_ms: None,
+    backpressure_resets: 0,
+    send_stopped_events: 0,
+  }
+  let transport = StationMeshTransport::{
+    endpoint_id: "ep_unit",
+    port: 0,
+    stopped,
+    next_exec_id,
+    ctrl_q,
+    data_q,
+    salix_in_q,
+    data_queue_cap,
+    requests_ch,
+    pending_cancel_q,
+    pending_cancel_wake,
+    done_ch,
+    inbound_budget,
+  }
+
+  let conn_id = 100L
+  let ctrl_sid = 101L
+  let req_sid = 102L
+  let peer = "peer_unit"
+  let core = MeshServerConn::new(peer, state.make_policy())
+  let conn = TransportConn::{
+    conn_id,
+    peer,
+    core,
+    accept_bi_op: 0L,
+    closed_op: 0L,
+    streams: Map::new(),
+    closed: false,
+  }
+  state.conns.set(conn_id, conn)
+
+  // Register control stream and authenticate peer via Hello.
+  let ctrl_st = TransportStream::{
+    stream_id: ctrl_sid,
+    conn_id,
+    read_op: 0L,
+    send_stopped_op: 0L,
+    write_op: 0L,
+    write_op_is_finish: false,
+    write_op_ack: None,
+    out_q: [],
+    out_bytes: 0,
+    finish_queued: false,
+    read_done: false,
+    closed: false,
+  }
+  conn.streams.set(ctrl_sid, ctrl_st)
+  state.stream_to_conn.set(ctrl_sid, conn_id)
+  conn.core.accept_stream(ctrl_sid)
+  let cred = tr_make_cred(sign_seed, "k1", "ws_unit", peer, "u_owner", "sid_u", now_sec - 10L, now_sec + 3600L)
+  conn.core.stream_data(ctrl_sid, tr_encode(mesh_control_json(MeshControl::Hello(cred))), false, now_ms)
+  state.drain_actions(conn)
+  // Complete Welcome write so control stream write_op is idle.
+  if ctrl_st.write_op != 0L {
+    state.handle_answer(
+      comma_mesh::MeshAnswer::{ id: ctrl_st.write_op, json: json::Json::Null, error: "", bytes: None },
+      now_ms,
+    )
+  }
+
+  // Register request stream and drive it to PendingResponse.
+  let req_st = TransportStream::{
+    stream_id: req_sid,
+    conn_id,
+    read_op: 0L,
+    send_stopped_op: 0L,
+    write_op: 0L,
+    write_op_is_finish: false,
+    write_op_ack: None,
+    out_q: [],
+    out_bytes: 0,
+    finish_queued: false,
+    read_done: false,
+    closed: false,
+  }
+  conn.streams.set(req_sid, req_st)
+  state.stream_to_conn.set(req_sid, conn_id)
+  conn.core.accept_stream(req_sid)
+  let req_bytes = tr_encode(mesh_request_json(MeshRequest::{ method: "GET", path: "/events", headers: [] }))
+  conn.core.stream_data(req_sid, req_bytes, true, now_ms)
+  state.drain_actions(conn)
+  let _ = requests_ch.try_recv()
+
+  let cancel_ch : Channel[Bool] = Channel::new(1)
+  if enter_streaming {
+    tr_hold(
+      transport.complete_request(req_sid, TransportReply::Streaming(200, [].to_imm(), Some(cancel_ch))),
+      "unit fixture complete_request(Streaming)",
+    )
+    let _ = state.drain_data_batch()
+    // Complete response header write so req_st.write_op == 0L before chunk tests begin.
+    tr_hold(req_st.write_op != 0L, "unit fixture started response header write")
+    state.handle_answer(
+      comma_mesh::MeshAnswer::{ id: req_st.write_op, json: json::Json::Null, error: "", bytes: None },
+      now_ms,
+    )
+    tr_hold(req_st.write_op == 0L && req_st.out_q.length() == 0, "unit fixture ready in StreamingOut")
+  }
+
+  (transport, state, conn_id, req_sid, cancel_ch)
+}
+
+test "transport loopback 9: push_stream_chunk_ack sliding-window credit streams 9 MiB over UDP loopback with 0 backpressure resets" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(81)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(82)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    let stream_id_ch : Channel[Int64] = Channel::new(1)
+    let cancel_ch : Channel[Bool] = Channel::new(1)
+    let req_ch = transport.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            if req.clean_path == "/events" {
+              let _ = stream_id_ch.try_send(req.stream_id)
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Streaming(
+                  200,
+                  [("content-type", "application/octet-stream")].to_imm(),
+                  Some(cancel_ch),
+                ),
+              )
+            }
+          }
+        }
+      }
+    })
+
+    let cli = tr_connect_client(transport, tr_seed(83), sign_seed, "k1", "ws_1", "u_owner", "sid_big", now_sec)
+    let st_big = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (status_big, rest_big, end_big) = tr_read_response_header(transport, st_big)
+    tr_hold(status_big == 200 && !end_big, "9 MiB stream received 200 header")
+    let srv_sid = tr_recv_i64(stream_id_ch, "9 MiB server stream_id")
+
+    // 72 * 128 KiB = 9 MiB (> 8 MiB, 9x default 1 MiB per-stream queue cap) with MAX_INFLIGHT = 4.
+    let total_chunks = 72
+    let chunk_size = 131072
+    let total_bytes = total_chunks * chunk_size
+    let max_inflight = 4
+    let producer_done : Channel[Bool] = Channel::new(1)
+    let reader_done : Channel[(Int, String)] = Channel::new(1)
+
+    spawn(s, fn() -> Unit {
+      let receipts : Array[Channel[Bool]] = []
+      for idx in 0..<total_chunks {
+        while receipts.length() >= max_inflight {
+          let head = receipts.remove(0)
+          tr_expect_receipt(head, true, "9 MiB sliding-window write receipt")
+        }
+        let buf = Bytes::new(chunk_size)
+        let base_b = (idx * 31 + 13) & 0xFF
+        for j in 0..<chunk_size {
+          buf[j] = ((base_b + j) & 0xFF).to_byte()
+        }
+        match transport.push_stream_chunk_ack(srv_sid, buf) {
+          Some(ch) => receipts.push(ch)
+          None => panic("push_stream_chunk_ack unexpectedly returned None")
+        }
+      }
+      for head in receipts {
+        tr_expect_receipt(head, true, "9 MiB tail write receipt")
+      }
+      tr_hold(transport.finish_stream(srv_sid), "finish_stream after 9 MiB")
+      let _ = producer_done.try_send(true)
+      producer_done.close()
+    })
+
+    // Client reader runs under one shared monotonic total deadline (15s) via `reader_done.recv_timeout`.
+    let rest_imm = rest_big.to_imm()
+    spawn(s, fn() -> Unit {
+      let mut received = 0
+      let mut err_msg = ""
+      let verify_slice = fn(b : Bytes) -> Unit {
+        if err_msg != "" {
+          return
+        }
+        let n = b.length()
+        for i in 0..<n {
+          let pos = received + i
+          let idx = pos / chunk_size
+          let off = pos % chunk_size
+          let expected = (((idx * 31 + 13) & 0xFF) + off) & 0xFF
+          if b[i].to_int() != expected {
+            err_msg = "9 MiB byte mismatch at offset " + pos.to_string()
+            return
+          }
+        }
+        received = received + n
+      }
+      let init_bytes = rest_imm.to_bytes()
+      if init_bytes.length() > 0 {
+        verify_slice(init_bytes)
+      }
+      let mut got_eof = end_big
+      while !got_eof && err_msg == "" {
+        match transport.exec_op_timeout("mesh.read", j_id(st_big), None, TR_TIMEOUT_MS) {
+          Some(r) if r.error != "" => {
+            err_msg = "mesh.read failed: " + r.error
+            break
+          }
+          Some(r) => {
+            match r.bytes {
+              Some(b) if b.length() > 0 => verify_slice(b)
+              _ => ()
+            }
+            if j_answer_is_end(r) {
+              got_eof = true
+            }
+          }
+          None => {
+            err_msg = "mesh.read timed out or transport stopped"
+            break
+          }
+        }
+      }
+      let _ = reader_done.try_send((received, err_msg))
+      reader_done.close()
+    })
+
+    let (received, read_err) = match reader_done.recv_timeout(15000L) {
+      Ok(Some(v)) => v
+      Ok(None) => {
+        transport.stop()
+        panic("9 MiB reader closed without result")
+      }
+      Err(_) => {
+        transport.stop()
+        panic("9 MiB reader exceeded shared 15s total deadline")
+      }
+    }
+    tr_hold(read_err == "", "9 MiB reader completed without error: " + read_err)
+    tr_hold(received == total_bytes, "9 MiB stream delivered exact byte count: " + received.to_string())
+    tr_hold(tr_recv_bool(producer_done, "9 MiB producer done"), "9 MiB producer completed cleanly")
+    tr_hold(tr_recv_bool(cancel_ch, "9 MiB finish cleanup"), "9 MiB stream cancel_ch fired on finish")
+
+    match transport.snapshot() {
+      Some(snap) => {
+        tr_hold(snap.backpressure_resets == 0, "0 backpressure resets across 9 MiB sliding-window stream")
+      }
+      None => panic("snapshot failed")
+    }
+
+    transport.stop()
+  })
+}
+
+test "transport loopback 10: explicit reset_stream aborts mid-stream with exact reset error and no false EOF" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(91)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(92)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    let stream_id_ch : Channel[Int64] = Channel::new(1)
+    let cancel_ch : Channel[Bool] = Channel::new(2)
+    let req_ch = transport.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            if req.clean_path == "/events" {
+              let _ = stream_id_ch.try_send(req.stream_id)
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Streaming(
+                  200,
+                  [("content-type", "application/octet-stream")].to_imm(),
+                  Some(cancel_ch),
+                ),
+              )
+            } else if req.clean_path == "/overview" {
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Buffered(
+                  200,
+                  [("content-type", "application/json")].to_imm(),
+                  "{\"ok\":true}".to_bytes().to_imm(),
+                ),
+              )
+            }
+          }
+        }
+      }
+    })
+
+    let cli = tr_connect_client(transport, tr_seed(93), sign_seed, "k1", "ws_1", "u_owner", "sid_rst", now_sec)
+    let st_rst = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (status_rst, rest_rst, end_rst) = tr_read_response_header(transport, st_rst)
+    tr_hold(status_rst == 200 && !end_rst, "reset_stream target received 200 header")
+    let srv_sid = tr_recv_i64(stream_id_ch, "reset_stream server stream_id")
+
+    // Write first body segment and confirm client receives it before resetting mid-stream.
+    let rc1 = match transport.push_stream_chunk_ack(srv_sid, "part-1|".to_bytes()) {
+      Some(ch) => ch
+      None => panic("push part-1 rejected")
+    }
+    tr_expect_receipt(rc1, true, "part-1 receipt")
+
+    // Run first-segment read, mid-stream reset_stream, and post-reset error read under
+    // one shared 5s monotonic total deadline (`flow_done.recv_timeout(TR_TIMEOUT_MS)`).
+    let rest_imm = rest_rst.to_imm()
+    let flow_done : Channel[(Bool, String)] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let mut got_part1 = rest_imm.to_bytes()
+      while got_part1.length() < 7 {
+        match transport.exec_op_timeout("mesh.read", j_id(st_rst), None, TR_TIMEOUT_MS) {
+          Some(r) if r.error != "" => {
+            let _ = flow_done.try_send((false, "unexpected error before part-1: " + r.error))
+            flow_done.close()
+            return
+          }
+          Some(r) => {
+            match r.bytes {
+              Some(b) if b.length() > 0 => got_part1 = got_part1.concat(b)
+              _ => ()
+            }
+            if j_answer_is_end(r) {
+              let _ = flow_done.try_send((true, "unexpected EOF while reading part-1"))
+              flow_done.close()
+              return
+            }
+          }
+          None => {
+            let _ = flow_done.try_send((false, "timed out reading part-1"))
+            flow_done.close()
+            return
+          }
+        }
+      }
+      if got_part1.to_string() != "part-1|" {
+        let _ = flow_done.try_send((false, "part-1 mismatch: " + got_part1.to_string()))
+        flow_done.close()
+        return
+      }
+
+      // Enqueue second segment and immediately reset_stream (never call finish_stream).
+      let rc2 = match transport.push_stream_chunk_ack(srv_sid, "part-2|".to_bytes()) {
+        Some(ch) => ch
+        None => {
+          let _ = flow_done.try_send((false, "push part-2 rejected"))
+          flow_done.close()
+          return
+        }
+      }
+      if !transport.reset_stream(srv_sid) {
+        let _ = flow_done.try_send((false, "reset_stream rejected"))
+        flow_done.close()
+        return
+      }
+      let _ = tr_expect_receipt_any(rc2, "part-2 receipt settled after reset_stream")
+      tr_hold(tr_recv_bool(cancel_ch, "reset_stream cancel_ch"), "reset_stream fired cancel_ch")
+      tr_hold(cancel_ch.recv_timeout(TR_TIMEOUT_MS) == Ok(None), "cancel_ch closed after firing once")
+
+      let mut saw_error = ""
+      let mut saw_clean_eof = false
+      while true {
+        match transport.exec_op_timeout("mesh.read", j_id(st_rst), None, TR_TIMEOUT_MS) {
+          Some(a) if a.error != "" => {
+            saw_error = a.error
+            break
+          }
+          Some(a) if j_answer_is_end(a) => {
+            saw_clean_eof = true
+            break
+          }
+          Some(_) => ()
+          None => break
+        }
+      }
+      let _ = flow_done.try_send((saw_clean_eof, saw_error))
+      flow_done.close()
+    })
+    let (saw_clean_eof, saw_error) = match flow_done.recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(v)) => v
+      _ => {
+        transport.stop()
+        panic("loopback 10 part-1 + reset_stream read exceeded shared 5s total deadline")
+      }
+    }
+    let expected_reset_err = "stream reset by peer: error " + MESH_STREAM_CANCELLED.to_string()
+    tr_hold(
+      !saw_clean_eof && saw_error == expected_reset_err,
+      "client observed exact reset error (" + expected_reset_err + "): " + saw_error,
+    )
+
+    // Subsequent push_stream_chunk_ack after reset resolves to Some(false) then None.
+    let rc_late = match transport.push_stream_chunk_ack(srv_sid, "late-chunk".to_bytes()) {
+      Some(ch) => ch
+      None => panic("late push unexpectedly returned None")
+    }
+    tr_expect_receipt(rc_late, false, "late push after reset_stream")
+
+    // Duplicate reset_stream on already-closed stream is a safe no-op; connection stays healthy.
+    let _ = transport.reset_stream(srv_sid)
+    let st_ok = tr_open_request(transport, cli.conn_id, "GET", "/overview", Bytes::new(0))
+    let (s_ok, r_ok, e_ok) = tr_read_response_header(transport, st_ok)
+    let b_ok = tr_read_all_body(transport, st_ok, r_ok, e_ok)
+    tr_hold(s_ok == 200 && b_ok.to_string() == "{\"ok\":true}", "connection remained healthy after reset_stream")
+
+    transport.stop()
+  })
+}
+
+test "transport loopback 11: control-stream reset guard, client STOP_SENDING, and transport.stop() receipt settlement" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let now_ms = 1700000100000L
+    let now_sec = now_ms / 1000L
+    let sign_seed = tr_seed(101)
+    let facts1 = DeviceMeshFacts::{
+      workspace: "ws_1",
+      workspace_was: [],
+      grant_keys: [tr_grant_key(sign_seed, "k1")],
+      revocations: [],
+      owner: "u_owner",
+      relay_urls: [],
+      route_policy: None,
+    }
+    // Use generous per-stream queue cap so stop/cancel paths never conflate with backpressure resets.
+    let cfg = TransportConfig::{
+      ..TransportConfig::for_device_mesh(tr_seed(102)),
+      initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts1), host: None }],
+      clock_override: Some(Mutex::new(now_ms)),
+      max_stream_queue_bytes: 1048576,
+      max_stream_queue_chunks: 256,
+    }
+
+    let transport = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+
+    let stream_id_ch : Channel[Int64] = Channel::new(4)
+    let cancel_ch_1 : Channel[Bool] = Channel::new(1)
+    let cancel_ch_2 : Channel[Bool] = Channel::new(1)
+    let stream_seq = AtomicInt::new(0)
+    let req_ch = transport.requests()
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            if req.clean_path == "/events" {
+              let idx = stream_seq.fetch_add(1)
+              let _ = stream_id_ch.try_send(req.stream_id)
+              let cch = if idx == 0 { cancel_ch_1 } else { cancel_ch_2 }
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Streaming(200, [("content-type", "application/octet-stream")].to_imm(), Some(cch)),
+              )
+            } else if req.clean_path == "/overview" {
+              let _ = transport.complete_request(
+                req.stream_id,
+                TransportReply::Buffered(
+                  200,
+                  [("content-type", "application/json")].to_imm(),
+                  "{\"still_up\":true}".to_bytes().to_imm(),
+                ),
+              )
+            }
+          }
+        }
+      }
+    })
+
+    let cli = tr_connect_client(transport, tr_seed(103), sign_seed, "k1", "ws_1", "u_owner", "sid_edge", now_sec)
+
+    // 1. Control-stream reset_stream guard: must be a safe no-op and keep connection alive.
+    let ctrl_sids = transport.control_stream_ids()
+    tr_hold(ctrl_sids.length() == 1, "found exactly one active server control stream")
+    let _ = transport.reset_stream(ctrl_sids[0])
+    let st_probe = tr_open_request(transport, cli.conn_id, "GET", "/overview", Bytes::new(0))
+    let (s_probe, r_probe, e_probe) = tr_read_response_header(transport, st_probe)
+    let b_probe = tr_read_all_body(transport, st_probe, r_probe, e_probe)
+    tr_hold(
+      s_probe == 200 && b_probe.to_string() == "{\"still_up\":true}",
+      "control stream reset_stream did not close connection",
+    )
+
+    // 2. Client mid-stream STOP_SENDING: every returned receipt settles once and closes.
+    let st_s1 = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (s1, _, e1) = tr_read_response_header(transport, st_s1)
+    tr_hold(s1 == 200 && !e1, "stream 1 received 200 header")
+    let srv_s1 = tr_recv_i64(stream_id_ch, "stream 1 server id")
+
+    let payload = Bytes::new(4096)
+    for i in 0..<4096 {
+      payload[i] = (77).to_byte()
+    }
+    let mid_receipts : Array[Channel[Bool]] = []
+    for _ in 0..<4 {
+      match transport.push_stream_chunk_ack(srv_s1, payload) {
+        Some(ch) => mid_receipts.push(ch)
+        None => panic("mid-stream push unexpectedly returned None")
+      }
+    }
+    let _ = tr_op_ok(transport, "mesh.stop", j_id_code(st_s1, 11), None)
+    tr_hold(tr_recv_bool(cancel_ch_1, "stream 1 STOP_SENDING cancel"), "stream 1 cancelled on STOP_SENDING")
+    for ch in mid_receipts {
+      let _ = tr_expect_receipt_any(ch, "pre-stop receipt settled")
+    }
+    // Post-cancel pushes must strictly resolve to Some(false) then None.
+    for _ in 0..<3 {
+      match transport.push_stream_chunk_ack(srv_s1, payload) {
+        Some(ch) => tr_expect_receipt(ch, false, "post-STOP_SENDING receipt")
+        None => panic("post-STOP_SENDING push unexpectedly returned None")
+      }
+    }
+
+    // 3. transport.stop() settles all pending receipts without backpressure resets and rejects late pushes with None.
+    let st_s2 = tr_open_request(transport, cli.conn_id, "GET", "/events", Bytes::new(0))
+    let (s2, _, e2) = tr_read_response_header(transport, st_s2)
+    tr_hold(s2 == 200 && !e2, "stream 2 received 200 header")
+    let srv_s2 = tr_recv_i64(stream_id_ch, "stream 2 server id")
+
+    let stop_receipts : Array[Channel[Bool]] = []
+    for _ in 0..<8 {
+      match transport.push_stream_chunk_ack(srv_s2, payload) {
+        Some(ch) => stop_receipts.push(ch)
+        None => panic("pre-stop push unexpectedly returned None")
+      }
+    }
+    match transport.snapshot() {
+      Some(snap) => tr_hold(snap.backpressure_resets == 0, "0 backpressure resets before transport.stop()")
+      None => panic("snapshot failed before stop")
+    }
+    transport.stop()
+    tr_hold(tr_recv_bool(cancel_ch_2, "stream 2 stop cancel"), "stream 2 cancelled on transport.stop()")
+    for ch in stop_receipts {
+      let _ = tr_expect_receipt_any(ch, "stop-drained receipt settled")
+    }
+    tr_hold(
+      transport.push_stream_chunk_ack(srv_s2, "after-stop".to_bytes()) is None,
+      "push_stream_chunk_ack returns None after transport.stop()",
+    )
+  })
+}
+
+test "transport unit 12: deterministic receipt settlement across write_op_ack, out_q, stopped drain_data_batch, and shutdown data_q" (w : World) {
+  let now_ms = 1700000100000L
+
+  // (a) + (b): In-flight write_op_ack is NOT signaled on enqueue; resolves true only on StreamWrite answer,
+  // and both in-flight write_op_ack + queued out_q chunks resolve false + close on ResetStream.
+  let (t1, s1, cid1, sid1, cancel1) = tr_make_unit_loop(w, 16, true)
+  let rc1 = match t1.push_stream_chunk_ack(sid1, "inflight-ok".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc1 rejected")
+  }
+  let _ = s1.drain_data_batch()
+  let st1 = match s1.conns.get(cid1) {
+    Some(c) => match c.streams.get(sid1) {
+      Some(st) => st
+      None => panic("missing st1")
+    }
+    None => panic("missing conn1")
+  }
+  tr_hold(st1.write_op != 0L && st1.write_op_ack is Some(_), "chunk 1 is in-flight on write_op")
+  // Refute enqueue-time ack: receipt channel must still be empty until StreamWrite finishes.
+  tr_hold(rc1.try_recv() == Err(()), "in-flight chunk receipt must NOT fire before StreamWrite completes")
+  s1.handle_answer(
+    comma_mesh::MeshAnswer::{ id: st1.write_op, json: json::Json::Null, error: "", bytes: None },
+    now_ms,
+  )
+  tr_expect_receipt_sync(rc1, true, "(a) StreamWrite success receipt")
+
+  // Now stage one in-flight chunk (write_op_ack) and two queued chunks (out_q), then ResetStream.
+  let rc2_inflight = match t1.push_stream_chunk_ack(sid1, "inflight-cancel".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc2 rejected")
+  }
+  let rc3_outq = match t1.push_stream_chunk_ack(sid1, "outq-1".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc3 rejected")
+  }
+  let rc4_outq = match t1.push_stream_chunk_ack(sid1, "outq-2".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc4 rejected")
+  }
+  let _ = s1.drain_data_batch()
+  tr_hold(st1.write_op != 0L && st1.out_q.length() == 2, "1 chunk in-flight + 2 chunks queued in out_q")
+  tr_hold(rc2_inflight.try_recv() == Err(()), "in-flight chunk still pending before reset")
+  tr_hold(rc3_outq.try_recv() == Err(()), "out_q chunk 1 still pending before reset")
+  tr_hold(rc4_outq.try_recv() == Err(()), "out_q chunk 2 still pending before reset")
+
+  tr_hold(t1.reset_stream(sid1), "reset_stream accepted")
+  let _ = s1.drain_data_batch()
+  tr_expect_receipt_sync(rc2_inflight, false, "(a) in-flight write_op_ack cancelled by ResetStream")
+  tr_expect_receipt_sync(rc3_outq, false, "(b) out_q chunk 1 cancelled by ResetStream")
+  tr_expect_receipt_sync(rc4_outq, false, "(b) out_q chunk 2 cancelled by ResetStream")
+  tr_expect_receipt_sync(cancel1, true, "ResetStream fired stream cancel_ch")
+
+  // (c) drain_data_batch when stopped != 0 drops taken batch PushChunk with false + close.
+  let (t2, s2, _, sid2, _) = tr_make_unit_loop(w, 16, true)
+  let rc_stopped_batch = match t2.push_stream_chunk_ack(sid2, "stopped-batch".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc_stopped_batch rejected")
+  }
+  s2.stopped.store(1)
+  let _ = s2.drain_data_batch()
+  tr_expect_receipt_sync(rc_stopped_batch, false, "(c) drain_data_batch stopped branch")
+
+  // (d) shutdown drains in-flight write_op_ack, queued out_q, AND un-dequeued data_q PushChunk with false + close.
+  let (t3, s3, cid3, sid3, cancel3) = tr_make_unit_loop(w, 16, true)
+  let rc_sd_inflight = match t3.push_stream_chunk_ack(sid3, "sd-inflight".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc_sd_inflight rejected")
+  }
+  let rc_sd_outq = match t3.push_stream_chunk_ack(sid3, "sd-outq".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc_sd_outq rejected")
+  }
+  let _ = s3.drain_data_batch()
+  let st3 = match s3.conns.get(cid3) {
+    Some(c) => match c.streams.get(sid3) {
+      Some(st) => st
+      None => panic("missing st3")
+    }
+    None => panic("missing conn3")
+  }
+  tr_hold(st3.write_op != 0L && st3.out_q.length() == 1, "staged 1 in-flight + 1 out_q before shutdown")
+  let rc_sd_dataq = match t3.push_stream_chunk_ack(sid3, "sd-dataq".to_bytes()) {
+    Some(ch) => ch
+    None => panic("rc_sd_dataq rejected")
+  }
+  s3.shutdown()
+  tr_expect_receipt_sync(rc_sd_inflight, false, "(d) shutdown in-flight write_op_ack")
+  tr_expect_receipt_sync(rc_sd_outq, false, "(d) shutdown queued out_q")
+  tr_expect_receipt_sync(rc_sd_dataq, false, "(d) shutdown un-dequeued data_q")
+  tr_expect_receipt_sync(cancel3, true, "(d) shutdown fired stream cancel_ch")
+}
+
+test "transport unit 13: deterministic boundaries for data_queue_cap, reset_stream exempt+dedup, non-StreamingOut, and empty chunk" (w : World) {
+  // 1. data_queue_cap full -> push_stream_chunk_ack returns None; reset_stream is exempt and deduped.
+  let (t1, s1, _, sid1, cancel1) = tr_make_unit_loop(w, 2, true)
+  let rc_cap1 = match t1.push_stream_chunk_ack(sid1, "c1".to_bytes()) {
+    Some(ch) => ch
+    None => panic("cap slot 1 must succeed")
+  }
+  let rc_cap2 = match t1.push_stream_chunk_ack(sid1, "c2".to_bytes()) {
+    Some(ch) => ch
+    None => panic("cap slot 2 must succeed")
+  }
+  tr_hold(
+    t1.push_stream_chunk_ack(sid1, "c3-overflow".to_bytes()) is None,
+    "push_stream_chunk_ack returns None when data_queue_cap is full",
+  )
+  tr_hold(t1.reset_stream(sid1), "reset_stream succeeds even when data_queue_cap is full (exempt)")
+  tr_hold(!t1.reset_stream(sid1), "duplicate queued reset_stream for same stream_id is deduped (returns false)")
+  let _ = s1.drain_data_batch()
+  tr_expect_receipt_sync(rc_cap1, false, "queued c1 cancelled by FIFO reset_stream")
+  tr_expect_receipt_sync(rc_cap2, false, "queued c2 cancelled by FIFO reset_stream")
+  tr_expect_receipt_sync(cancel1, true, "exempt reset_stream fired cancel_ch")
+
+  // 2. Non-StreamingOut phases: PendingResponse, unknown stream_id, and finished stream all resolve false + close.
+  let (t2, s2, _, sid2_pending, _) = tr_make_unit_loop(w, 16, false)
+  let rc_pending = match t2.push_stream_chunk_ack(sid2_pending, "too-early".to_bytes()) {
+    Some(ch) => ch
+    None => panic("pending phase push should enqueue")
+  }
+  let rc_unknown = match t2.push_stream_chunk_ack(999999L, "unknown-sid".to_bytes()) {
+    Some(ch) => ch
+    None => panic("unknown stream_id push should enqueue")
+  }
+  let _ = s2.drain_data_batch()
+  tr_expect_receipt_sync(rc_pending, false, "PendingResponse phase push resolves false")
+  tr_expect_receipt_sync(rc_unknown, false, "unknown stream_id push resolves false")
+
+  // 3. Empty chunk on live StreamingOut stream resolves true + close without starting write_op;
+  //    push after finish_stream resolves false + close.
+  let (t3, s3, cid3, sid3, _) = tr_make_unit_loop(w, 16, true)
+  let rc_empty = match t3.push_stream_chunk_ack(sid3, Bytes::new(0)) {
+    Some(ch) => ch
+    None => panic("empty chunk push should enqueue")
+  }
+  let _ = s3.drain_data_batch()
+  tr_expect_receipt_sync(rc_empty, true, "empty chunk on live StreamingOut resolves true")
+  let st3 = match s3.conns.get(cid3) {
+    Some(c) => match c.streams.get(sid3) {
+      Some(st) => st
+      None => panic("missing st3")
+    }
+    None => panic("missing conn3")
+  }
+  tr_hold(st3.write_op == 0L, "empty chunk did not start a driver write_op")
+
+  tr_hold(t3.finish_stream(sid3), "finish_stream accepted")
+  let rc_after_fin = match t3.push_stream_chunk_ack(sid3, "after-fin".to_bytes()) {
+    Some(ch) => ch
+    None => panic("after-fin push should enqueue")
+  }
+  let _ = s3.drain_data_batch()
+  tr_expect_receipt_sync(rc_after_fin, false, "push after finish_stream resolves false")
+}
+
+test "transport_unit: P1-A/P1-7 remove_stream -> scope cancel consumer + bounded 256 overflow sweep" (w : World) {
+  // 1. Real `remove_stream` -> `scope` -> `drain_pending_cancels()` path with controlled barrier.
+  let (t1, s1, cid1, sid1, _) = tr_make_unit_loop(w, 16, false)
+  let flag1 = AtomicInt::new(0)
+  s1.pending_cancel_flags.set(sid1, flag1)
+  let conn1 = match s1.conns.get(cid1) {
+    Some(c) => c
+    None => panic("missing conn1")
+  }
+  let st1 = match conn1.streams.get(sid1) {
+    Some(st) => st
+    None => panic("missing st1")
+  }
+  let ready_ch : Channel[Unit] = Channel::new(1)
+  let got_ch : Channel[Int64] = Channel::new(4)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let _ = ready_ch.send(())
+      while true {
+        match t1.drain_pending_cancels() {
+          Some(batch) => {
+            for id in batch.stream_ids {
+              let _ = got_ch.send(id)
+            }
+          }
+          None => break
+        }
+      }
+    })
+    let _ = ready_ch.recv()
+    s1.remove_stream(conn1, st1)
+    tr_hold(flag1.load() == 1, "remove_stream must set req.cancelled flag to 1")
+    let received_sid = match got_ch.recv() {
+      Some(id) => id
+      None => panic("cancel consumer exited before delivering sid1")
+    }
+    tr_hold(received_sid == sid1, "cancel consumer must receive exact removed stream_id")
+    close_pending_cancels(s1.pending_cancel_q, s1.pending_cancel_wake)
+  })
+  tr_hold(t1.drain_pending_cancels() is None, "closed empty pending_cancel_q must return None")
+
+  // 2. Bounded 256 cap + overflow `sweep_all: true` without unbounded memory growth.
+  let (t2, s2, _, _, _) = tr_make_unit_loop(w, 16, false)
+  for i in 1..401 {
+    push_pending_cancel(s2.pending_cancel_q, s2.pending_cancel_wake, i.to_int64())
+  }
+  let batch = t2.try_drain_pending_cancels()
+  tr_hold(
+    batch.stream_ids.length() == TRANSPORT_MAX_PENDING_CANCELS,
+    "pending_cancel_q must stay bounded at 256 entries, got " + batch.stream_ids.length().to_string(),
+  )
+  tr_hold(batch.sweep_all, "overflow past 256 must set sweep_all=true")
+  tr_hold(batch.stream_ids[0] == 1L && batch.stream_ids[255] == 256L, "first 256 stream IDs preserved in FIFO order")
+  let empty_after = t2.try_drain_pending_cancels()
+  tr_hold(empty_after.stream_ids.length() == 0 && !empty_after.sweep_all, "drain resets items and sweep_all")
+  close_pending_cancels(s2.pending_cancel_q, s2.pending_cancel_wake)
+  tr_hold(t2.drain_pending_cancels() is None, "closed empty pending_cancel_q must return None")
+}
+
+test "transport loopback 14: cross-connection inbound byte budget 503, disconnect-during-queue/handler lease, and stop release" (w : World) {
+  let now_ms = 1700001000000L
+  let clock = Mutex::new(now_ms)
+  let server_seed = tr_seed(201)
+  let sign_seed = tr_seed(202)
+  let gk = tr_grant_key(sign_seed, "k1")
+  let facts = DeviceMeshFacts::{
+    workspace: "ws_inb",
+    workspace_was: [],
+    grant_keys: [gk],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  let enqueued_ch : Channel[Int64] = Channel::new(16)
+  let closed_ch : Channel[Int64] = Channel::new(16)
+  let cfg = TransportConfig::{
+    ..TransportConfig::for_device_mesh(server_seed),
+    initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts), host: Some("salix:inb") }],
+    clock_override: Some(clock),
+    max_body_bytes: 12288,
+    max_inbound_bytes: 20480L,
+    on_request_enqueued: Some(enqueued_ch),
+    on_conn_closed: Some(closed_ch),
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let tr = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+    let c1 = tr_connect_client_exp(tr, tr_seed(203), sign_seed, "k1", "ws_inb", "u_owner", "s1", 1700000900L, 1700002000L)
+    let c2 = tr_connect_client_exp(tr, tr_seed(204), sign_seed, "k1", "ws_inb", "u_owner", "s2", 1700000900L, 1700002000L)
+    // 10 KiB body (peak 20 KiB during `to_imm()` fits inside 20 KiB budget, settles to 10 KiB);
+    // competing 8 KiB body (alone peak 16 KiB <= 20 KiB, concurrent 10 + 16 = 26 KiB > 20 KiB)
+    // deterministically triggers 503 only under contention and succeeds once drained.
+    let body10k = Bytes::new(10240)
+    for i in 0..<10240 {
+      body10k[i] = (65 + (i % 26)).to_byte()
+    }
+    let body8k = Bytes::new(8192)
+    for i in 0..<8192 {
+      body8k[i] = (97 + (i % 26)).to_byte()
+    }
+    let req_frame = tr_encode(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=p1.bin", headers: [] }))
+
+    // Scenario A (P0-1 + P1-1): multi-chunk 10 KiB request enters `requests_ch` (deterministic
+    // `on_request_enqueued` barrier), then client disconnects while it sits queued.
+    let opened1 = tr_op_ok(
+      tr,
+      "mesh.openBi",
+      json::Json::obj([("id", json::Json::Int(c1.conn_id)), ("finish", json::Json::Bool(false))]),
+      Some(req_frame.concat(body10k.slice(0, 5120))),
+    )
+    let sid1_cli = j_answer_int64(opened1, "id")
+    let _ = tr_op_ok(tr, "mesh.write", json::Json::obj([("id", json::Json::Int(sid1_cli))]), Some(body10k.slice(5120, 10240)))
+    let _ = tr_op_ok(tr, "mesh.finish", json::Json::obj([("id", json::Json::Int(sid1_cli))]), None)
+    let _ = tr_recv_i64(enqueued_ch, "req1 enqueued")
+    tr_hold(tr.inbound_bytes_used() == 10240L, "req1 multi-chunk enqueued and settled to 10240B")
+    let _ = tr_op_ok(tr, "mesh.close", json::Json::obj([("id", json::Json::Int(c1.conn_id)), ("code", json::Json::Int(0L))]), None)
+    let _ = tr_recv_i64(closed_ch, "c1 closed")
+    tr_hold(tr.inbound_bytes_used() == 10240L, "disconnect while queued does NOT release lease early")
+    let opened2_early = tr_op_ok(
+      tr,
+      "mesh.openBi",
+      json::Json::obj([("id", json::Json::Int(c2.conn_id)), ("finish", json::Json::Bool(true))]),
+      Some(req_frame.concat(body8k)),
+    )
+    let sid2_early = j_answer_int64(opened2_early, "id")
+    let (st2_e, hdrs2_e, b2e_first, b2e_end) = match tr.loopback_read_header(sid2_early, timeout_ms=TR_TIMEOUT_MS) {
+      Ok(v) => v
+      Err(e) => panic("read header 2 early failed: " + e)
+    }
+    let b2e = match tr.loopback_read_all(sid2_early, b2e_first, b2e_end, timeout_ms=TR_TIMEOUT_MS) {
+      Ok(v) => v
+      Err(e) => panic("read body 2 early failed: " + e)
+    }
+    tr_hold(st2_e == 503 && b2e.to_string() == "{\"error\":\"server busy\"}", "c2 8KiB gets 503 while cancelled req1 still queued")
+    for h in hdrs2_e {
+      tr_hold(h.0 != "comma-station-idempotent" && h.0 != "stillfail-idempotent", "transport 503 has no idempotent headers")
+    }
+    let req1 = match tr.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected queued req1")
+    }
+    tr_hold(req1.is_cancelled(), "queued req1 marked cancelled after c1 disconnect")
+    req1.release_budget()
+    req1.release_budget() // idempotent one-shot release (must not underflow)
+    tr_hold(tr.inbound_bytes_used() == 0L, "dropping cancelled queued req1 releases budget strictly once to 0")
+
+    // Scenario B (P0-1): request is actively being processed behind a barrier when client disconnects.
+    let c3 = tr_connect_client_exp(tr, tr_seed(205), sign_seed, "k1", "ws_inb", "u_owner", "s3", 1700000900L, 1700002000L)
+    let in_handler : Channel[Unit] = Channel::new(1)
+    let release_handler : Channel[Unit] = Channel::new(1)
+    let handler_done : Channel[Unit] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let req2 = match tr.requests().recv_timeout(TR_TIMEOUT_MS) {
+        Ok(Some(r)) => r
+        _ => panic("expected req2 in worker")
+      }
+      let _ = in_handler.try_send(())
+      let _ = release_handler.recv()
+      let _ = req2.body.length()
+      req2.release_budget()
+      let _ = tr.complete_request(req2.stream_id, TransportReply::Buffered(200, [].to_imm(), "ok".to_bytes().to_imm()))
+      let _ = handler_done.try_send(())
+    })
+    let _ = tr_op_ok(
+      tr,
+      "mesh.openBi",
+      json::Json::obj([("id", json::Json::Int(c2.conn_id)), ("finish", json::Json::Bool(true))]),
+      Some(req_frame.concat(body10k)),
+    )
+    let _ = tr_recv_i64(enqueued_ch, "req2 enqueued")
+    tr_hold(in_handler.recv_timeout(TR_TIMEOUT_MS) == Ok(Some(())), "worker entered handler with req2")
+    let _ = tr_op_ok(tr, "mesh.close", json::Json::obj([("id", json::Json::Int(c2.conn_id)), ("code", json::Json::Int(0L))]), None)
+    let _ = tr_recv_i64(closed_ch, "c2 closed")
+    tr_hold(tr.inbound_bytes_used() == 10240L, "budget remains 10240L while handler still holds body")
+    let opened3_blocked = tr_op_ok(
+      tr,
+      "mesh.openBi",
+      json::Json::obj([("id", json::Json::Int(c3.conn_id)), ("finish", json::Json::Bool(true))]),
+      Some(req_frame.concat(body8k)),
+    )
+    let sid3_blocked = j_answer_int64(opened3_blocked, "id")
+    let (st3_b, _, b3b_first, b3b_end) = match tr.loopback_read_header(sid3_blocked, timeout_ms=TR_TIMEOUT_MS) {
+      Ok(v) => v
+      Err(e) => panic("read header 3 blocked failed: " + e)
+    }
+    let _ = tr.loopback_read_all(sid3_blocked, b3b_first, b3b_end, timeout_ms=TR_TIMEOUT_MS)
+    tr_hold(st3_b == 503, "c3 8KiB rejected with 503 while disconnected c2 handler still running")
+    let _ = release_handler.try_send(())
+    tr_hold(handler_done.recv_timeout(TR_TIMEOUT_MS) == Ok(Some(())), "handler finished")
+    tr_hold(tr.inbound_bytes_used() == 0L, "late handler completion releases budget strictly to 0")
+
+    // Proves 8 KiB alone (peak 16 KiB <= 20 KiB) succeeds once contention is drained.
+    let sid3_retry = j_answer_int64(
+      tr_op_ok(
+        tr,
+        "mesh.openBi",
+        json::Json::obj([("id", json::Json::Int(c3.conn_id)), ("finish", json::Json::Bool(true))]),
+        Some(req_frame.concat(body8k)),
+      ),
+      "id",
+    )
+    let _ = tr_recv_i64(enqueued_ch, "req3 retry 8k enqueued")
+    let req3_retry = match tr.requests().recv_timeout(TR_TIMEOUT_MS) {
+      Ok(Some(r)) => r
+      _ => panic("expected queued req3_retry")
+    }
+    req3_retry.release_budget()
+    let _ = tr.complete_request(req3_retry.stream_id, TransportReply::Buffered(200, [].to_imm(), "ok".to_bytes().to_imm()))
+    let (st3_ok, _, b3ok_f, b3ok_e) = match tr.loopback_read_header(sid3_retry, timeout_ms=TR_TIMEOUT_MS) {
+      Ok(v) => v
+      Err(e) => panic("read header 3 retry failed: " + e)
+    }
+    let _ = tr.loopback_read_all(sid3_retry, b3ok_f, b3ok_e, timeout_ms=TR_TIMEOUT_MS)
+    tr_hold(st3_ok == 200 && tr.inbound_bytes_used() == 0L, "c3 8KiB succeeds after drain and releases budget to 0")
+
+    // Scenario C: request sits queued in `requests_ch` when `tr.stop()` is called -> shutdown drains & releases to 0.
+    let _ = tr_op_ok(
+      tr,
+      "mesh.openBi",
+      json::Json::obj([("id", json::Json::Int(c3.conn_id)), ("finish", json::Json::Bool(true))]),
+      Some(req_frame.concat(body10k)),
+    )
+    let _ = tr_recv_i64(enqueued_ch, "req3 enqueued")
+    tr_hold(tr.inbound_bytes_used() == 10240L, "c3 retry succeeded and sits queued in requests_ch")
+    tr.stop()
+    tr_hold(tr.inbound_bytes_used() == 0L, "transport stop drains queued requests_ch and releases budget to 0")
+  })
+}
+
+test "transport loopback 15: 8 KiB inbound byte budget concurrent contention, 503 rejection, and exact 0 release" (w : World) {
+  let now_ms = 1700001100000L
+  let clock = Mutex::new(now_ms)
+  let server_seed = tr_seed(211)
+  let sign_seed = tr_seed(212)
+  let gk = tr_grant_key(sign_seed, "k1")
+  let facts = DeviceMeshFacts::{
+    workspace: "ws_8k",
+    workspace_was: [],
+    grant_keys: [gk],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  let enqueued_ch : Channel[Int64] = Channel::new(16)
+  let cfg = TransportConfig::{
+    ..TransportConfig::for_device_mesh(server_seed),
+    initial_facts: [TransportFactsEntry::{ run_id: 1L, facts: Some(facts), host: Some("salix:8k") }],
+    clock_override: Some(clock),
+    max_body_bytes: 8192,
+    max_inbound_bytes: 8192L,
+    on_request_enqueued: Some(enqueued_ch),
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let tr = match StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start failed: " + e.message)
+    }
+    let c1 = tr_connect_client_exp(tr, tr_seed(213), sign_seed, "k1", "ws_8k", "u_owner", "s1", 1700001000L, 1700002000L)
+    let c2 = tr_connect_client_exp(tr, tr_seed(214), sign_seed, "k1", "ws_8k", "u_owner", "s2", 1700001000L, 1700002000L)
+    let c3 = tr_connect_client_exp(tr, tr_seed(215), sign_seed, "k1", "ws_8k", "u_owner", "s3", 1700001000L, 1700002000L)
+
+    // 2 KiB (2048 B) each for req1 & req2: req1 peaks 4 KiB <= 8 KiB -> settles 2 KiB;
+    // req2 peaks 2 + 4 = 6 KiB <= 8 KiB -> settles 4 KiB. Competing 3 KiB (3072 B) req3
+    // peaks 4 + 6 = 10 KiB > 8 KiB -> 503, while alone 3 KiB peaks 6 KiB <= 8 KiB -> 200.
+    let body2k = Bytes::new(2048)
+    for i in 0..<2048 {
+      body2k[i] = (65 + (i % 26)).to_byte()
+    }
+    let body3k = Bytes::new(3072)
+    for i in 0..<3072 {
+      body3k[i] = (97 + (i % 26)).to_byte()
+    }
+    let req_frame = tr_encode(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=c.bin", headers: [] }))
+
+    // First two concurrent 2 KiB requests occupy 4096 B inside the 8 KiB budget.
+    let sid1 = j_answer_int64(
+      tr_op_ok(
+        tr,
+        "mesh.openBi",
+        json::Json::obj([("id", json::Json::Int(c1.conn_id)), ("finish", json::Json::Bool(true))]),
+        Some(req_frame.concat(body2k)),
+      ),
+      "id",
+    )
+    let _ = tr_recv_i64(enqueued_ch, "8k req1 enqueued")
+    let sid2 = j_answer_int64(
+      tr_op_ok(
+        tr,
+        "mesh.openBi",
+        json::Json::obj([("id", json::Json::Int(c2.conn_id)), ("finish", json::Json::Bool(true))]),
+        Some(req_frame.concat(body2k)),
+      ),
+      "id",
+    )
+    let _ = tr_recv_i64(enqueued_ch, "8k req2 enqueued")
+    tr_hold(tr.inbound_bytes_used() == 4096L, "two 2 KiB queued requests must hold 4096B of 8192B budget")
+
+    // Third competing 3 KiB request (4 + 6 = 10 KiB > 8 KiB) is deterministically rejected 503.
+    let sid3 = j_answer_int64(
+      tr_op_ok(
+        tr,
+        "mesh.openBi",
+        json::Json::obj([("id", json::Json::Int(c3.conn_id)), ("finish", json::Json::Bool(true))]),
+        Some(req_frame.concat(body3k)),
+      ),
+      "id",
+    )
+    let (st3, hdrs3, b3_first, b3_end) = match tr.loopback_read_header(sid3, timeout_ms=TR_TIMEOUT_MS) {
+      Ok(v) => v
+      Err(e) => panic("8k req3 read header failed: " + e)
+    }
+    let b3 = match tr.loopback_read_all(sid3, b3_first, b3_end, timeout_ms=TR_TIMEOUT_MS) {
+      Ok(v) => v
+      Err(e) => panic("8k req3 read body failed: " + e)
+    }
+    tr_hold(st3 == 503 && b3.to_string() == "{\"error\":\"server busy\"}", "3rd 3 KiB request must get 503 under 8 KiB budget")
+    for h in hdrs3 {
+      tr_hold(h.0 != "comma-station-idempotent" && h.0 != "stillfail-idempotent", "503 must have no idempotent headers")
+    }
+    tr_hold(tr.inbound_bytes_used() == 4096L, "rejected 503 must leave budget unchanged at 4096B")
+
+    // Drain & complete req1 and req2 -> budget returns strictly to 0.
+    let r1 = match tr.requests().recv_timeout(TR_TIMEOUT_MS) { Ok(Some(r)) => r; _ => panic("missing r1") }
+    let r2 = match tr.requests().recv_timeout(TR_TIMEOUT_MS) { Ok(Some(r)) => r; _ => panic("missing r2") }
+    r1.release_budget()
+    let _ = tr.complete_request(r1.stream_id, TransportReply::Buffered(200, [].to_imm(), "ok1".to_bytes().to_imm()))
+    r2.release_budget()
+    let _ = tr.complete_request(r2.stream_id, TransportReply::Buffered(200, [].to_imm(), "ok2".to_bytes().to_imm()))
+    let (st1, _, b1f, b1e) = match tr.loopback_read_header(sid1, timeout_ms=TR_TIMEOUT_MS) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = tr.loopback_read_all(sid1, b1f, b1e, timeout_ms=TR_TIMEOUT_MS)
+    let (st2, _, b2f, b2e) = match tr.loopback_read_header(sid2, timeout_ms=TR_TIMEOUT_MS) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = tr.loopback_read_all(sid2, b2f, b2e, timeout_ms=TR_TIMEOUT_MS)
+    tr_hold(st1 == 200 && st2 == 200, "first two requests succeeded 200")
+    tr_hold(tr.inbound_bytes_used() == 0L, "budget must return strictly to 0 after release")
+
+    // Retry on c3 (3 KiB alone, peak 6 KiB <= 8 KiB) now succeeds 200 and returns budget to 0.
+    let sid4 = j_answer_int64(
+      tr_op_ok(
+        tr,
+        "mesh.openBi",
+        json::Json::obj([("id", json::Json::Int(c3.conn_id)), ("finish", json::Json::Bool(true))]),
+        Some(req_frame.concat(body3k)),
+      ),
+      "id",
+    )
+    let _ = tr_recv_i64(enqueued_ch, "8k req4 enqueued")
+    let r4 = match tr.requests().recv_timeout(TR_TIMEOUT_MS) { Ok(Some(r)) => r; _ => panic("missing r4") }
+    r4.release_budget()
+    let _ = tr.complete_request(r4.stream_id, TransportReply::Buffered(200, [].to_imm(), "ok4".to_bytes().to_imm()))
+    let (st4, _, b4f, b4e) = match tr.loopback_read_header(sid4, timeout_ms=TR_TIMEOUT_MS) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = tr.loopback_read_all(sid4, b4f, b4e, timeout_ms=TR_TIMEOUT_MS)
+    tr_hold(st4 == 200 && tr.inbound_bytes_used() == 0L, "c3 retry succeeds 200 and budget returns to 0")
+    tr.stop()
+  })
+}

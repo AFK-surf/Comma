@@ -1,0 +1,261 @@
+// Pure-Pion device-mesh thread mark handlers executed serially on `StationTasksRuntime`'s single
+// `TaskEngine` actor (KR3 Batch 2a-2A):
+// - `PUT /threads/:id/status` (`marks.ts:52,154-161`, `store.ts:setTaskStatus`)
+// - `PUT /threads/:id/labels` (`marks.ts:163-173`, `store.ts:setTaskLabels`)
+// - `PUT /threads/:id/title`  (`marks.ts:39-42,147-152`, `store.ts:setThreadTitle`, returns `threadView`)
+// - `PUT /threads/:id/read`   (`marks.ts:55-58,142-146`, `store.ts:setRead`, allowed for `read_only`)
+
+import "base_codec"
+import "json"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+enum MeshThreadMarkKind {
+  Status
+  Labels
+  Title
+  Read
+}
+
+/// Whole number `>= min` within JavaScript's safe integer range (`marks.ts:whole`).
+/// Enforces `<= MESH_JS_MAX_SAFE_INT` (`9007199254740991`, `Number.MAX_SAFE_INTEGER`) so `/read`
+/// rejects integers above JS's exact 53-bit integer boundary.
+fn mesh_mark_whole_i64(obj : json::JsonValue, key : String, min : Int64) -> Option[Int64] {
+  match json_get_field(obj, key) {
+    Some(json::JsonValue::JInt(n)) if n >= min && n <= MESH_JS_MAX_SAFE_INT => Some(n)
+    Some(json::JsonValue::JFloat(f)) =>
+    if !f.is_nan() && f.floor() == f && f >= min.to_double() && f <= 9007199254740991.0 {
+      Some(f.to_int64())
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+/// Trimmed title capped at 80 Unicode code points; missing/non-string/blank becomes `None` (`marks.ts:title`).
+/// Uses ECMAScript `js_trim` (`meeting_methods.pion`) so Unicode whitespace such as `U+3000` is trimmed.
+fn mesh_mark_title(obj : json::JsonValue) -> Option[String] {
+  match json_get_str(obj, "title") {
+    Some(s) => {
+      let t = js_trim(s)
+      if t == "" { None } else { Some(mesh_take_chars(t, 80)) }
+    }
+    None => None
+  }
+}
+
+fn mesh_mark_parse_status(obj : json::JsonValue) -> Result[Option[String], (Int, String)] {
+  match json_get_str(obj, "status") {
+    Some("done") => Ok(Some("done"))
+    Some("cancelled") => Ok(Some("cancelled"))
+    Some("in_progress") => Ok(None)
+    _ => Err((400, "status must be done, cancelled, or in_progress"))
+  }
+}
+
+fn mesh_mark_parse_labels(obj : json::JsonValue) -> Result[Array[String], (Int, String)] {
+  let items = match json_get_field(obj, "labels") {
+    Some(json::JsonValue::JArr(xs)) => xs
+    _ => return Err((400, "labels must be an array of at most " + station_store::TASK_LABELS_MAX.to_string() + " non-empty strings"))
+  }
+  if items.length() > station_store::TASK_LABELS_MAX {
+    return Err((400, "labels must be an array of at most " + station_store::TASK_LABELS_MAX.to_string() + " non-empty strings"))
+  }
+  let out : Array[String] = []
+  for item in items {
+    match item {
+      json::JsonValue::JStr(s) if s != "" && mesh_utf16_len(s) <= 128 => out.push(s)
+      _ => return Err((400, "labels must be an array of at most " + station_store::TASK_LABELS_MAX.to_string() + " non-empty strings"))
+    }
+  }
+  Ok(out)
+}
+
+/// Drop an oversize `PUT /threads/:id/*` body before queueing on the actor channel so
+/// `body_too_large` preserves 404/400/413 precedence without retaining >1 MiB payloads in memory.
+fn mesh_strip_oversize_mark_req(
+  req : station_mesh::TransportRequest,
+  body_too_large : Bool,
+) -> station_mesh::TransportRequest {
+  if body_too_large {
+    station_mesh::TransportRequest::{ ..req, body: Bytes::new(0).to_imm() }
+  } else {
+    req
+  }
+}
+
+fn handle_put_thread_mark_in_actor(
+  w : World,
+  data_dir : String,
+  config_lock : Mutex[Unit],
+  db : sql_db::Db,
+  archive_dir : String,
+  now : Int64,
+  req : station_mesh::TransportRequest,
+  host : String,
+  thread_id : Int64,
+  kind : MeshThreadMarkKind,
+  body_too_large : Bool,
+) -> (Int, station_mesh::TransportReply, Option[MeshReplayTarget]) {
+  let viewer = req.admitted.viewer
+  let is_en = mesh_req_is_en(req)
+  let read_cfg = match kind {
+    MeshThreadMarkKind::Title => Some(load_mesh_read_config(w, StationMeshHttpContext::{ data_dir, config_lock }))
+    _ => None
+  }
+
+  let tx_res : Result[(base_codec::Json, ImmArray[String]), (Int, String)] = db.tx_err(fn(
+    d : sql_db::Db,
+  ) -> Result[(base_codec::Json, ImmArray[String]), (Int, String)] {
+    let borrowed = station_store::Store::from_borrowed_db(d, archive_dir, fn() { now })
+    let t = match borrowed.get_thread(thread_id) {
+      Ok(Some(row)) => row
+      Ok(None) => return Err((404, "unknown thread"))
+      Err(e) => return Err((500, e.message))
+    }
+    match borrowed.thread_host_of(thread_id) {
+      Ok(Some(h)) if h == host => ()
+      Ok(_) => return Err((404, "unknown thread"))
+      Err(e) => return Err((500, e.message))
+    }
+
+    match kind {
+      MeshThreadMarkKind::Status => {
+        if t.surface != station_store::COMMA_STATION_SURFACE {
+          return Err((400, "status can only be set on Comma chats"))
+        }
+        if body_too_large {
+          return Err((413, "request too large"))
+        }
+        let input = mesh_parse_json_object_body(req.body)?
+        let mark = mesh_mark_parse_status(input)?
+        let status_opt = match station_store::db_set_task_status_in_tx(w, d, archive_dir, thread_id, mark) {
+          Ok(st) => st
+          Err(e) => return Err((500, e.message))
+        }
+        let status_json = match status_opt {
+          Some(s) => base_codec::json_str(s)
+          None => base_codec::json_null()
+        }
+        Ok((
+          base_codec::json_obj([
+            ("thread", base_codec::json_int64(t.id)),
+            ("status", status_json),
+          ]),
+          [].to_imm(),
+        ))
+      }
+      MeshThreadMarkKind::Labels => {
+        if t.surface != station_store::COMMA_STATION_SURFACE {
+          return Err((400, "labels can only be set on Comma chats"))
+        }
+        if body_too_large {
+          return Err((413, "request too large"))
+        }
+        let input = mesh_parse_json_object_body(req.body)?
+        let labels = mesh_mark_parse_labels(input)?
+        let kept_opt = match station_store::db_set_task_labels_in_tx(w, d, archive_dir, thread_id, labels) {
+          Ok(v) => v
+          Err(e) => return Err((500, e.message))
+        }
+        let labels_json = match kept_opt {
+          Some(xs) => {
+            let arr : Array[base_codec::Json] = []
+            for lbl in xs {
+              arr.push(base_codec::json_str(lbl))
+            }
+            base_codec::json_arr(arr)
+          }
+          None => base_codec::json_null()
+        }
+        Ok((
+          base_codec::json_obj([
+            ("thread", base_codec::json_int64(t.id)),
+            ("labels", labels_json),
+          ]),
+          [].to_imm(),
+        ))
+      }
+      MeshThreadMarkKind::Title => {
+        if t.surface != station_store::COMMA_STATION_SURFACE {
+          return Err((400, "only Comma chats can be renamed"))
+        }
+        if body_too_large {
+          return Err((413, "request too large"))
+        }
+        let input = mesh_parse_json_object_body(req.body)?
+        let new_title = mesh_mark_title(input)
+        match borrowed.set_thread_title(t.id, new_title) {
+          Ok(()) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        match station_store::db_index_task_in_tx(w, d, archive_dir, t.id) {
+          Ok(()) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        let updated = match borrowed.get_thread(t.id) {
+          Ok(Some(row)) => row
+          Ok(None) => return Err((404, "unknown thread"))
+          Err(e) => return Err((500, e.message))
+        }
+        let cfg = match read_cfg {
+          Some(c) => c
+          None => load_mesh_read_config(w, StationMeshHttpContext::{ data_dir, config_lock })
+        }
+        let view = match mesh_thread_view_json(borrowed, w, updated, viewer, cfg, host, is_en) {
+          Ok(v) => v
+          Err(e) => return Err((500, e.message))
+        }
+        let raw_members = match borrowed.thread_sessions(t.id) {
+          Ok(ms) => ms
+          Err(e) => return Err((500, e.message))
+        }
+        let vis_members : Array[String] = []
+        for m in raw_members {
+          match borrowed.session_host_of(m.session) {
+            Ok(Some(sh)) if sh == host => vis_members.push(m.session)
+            Ok(_) => ()
+            Err(e) => return Err((500, e.message))
+          }
+        }
+        match validate_mesh_thread_view(view) {
+          Ok(_) => Ok((view, vis_members.to_imm()))
+          Err(msg) => Err((500, "protocol boundary violation: " + msg))
+        }
+      }
+      MeshThreadMarkKind::Read => {
+        if body_too_large {
+          return Err((413, "request too large"))
+        }
+        let input = mesh_parse_json_object_body(req.body)?
+        let n = match mesh_mark_whole_i64(input, "n", 0L) {
+          Some(v) => v
+          None => return Err((400, "n must be a non-negative integer"))
+        }
+        let updated_n = match borrowed.set_read(viewer.email, t.id, n) {
+          Ok(v) => v
+          Err(e) => return Err((500, e.message))
+        }
+        Ok((
+          base_codec::json_obj([
+            ("viewer", base_codec::json_str(viewer.email)),
+            ("thread", base_codec::json_int64(t.id)),
+            ("n", base_codec::json_int64(updated_n)),
+          ]),
+          [].to_imm(),
+        ))
+      }
+    }
+  }, fn(e : sql_db::SqlError) -> (Int, String) { (500, e.message) })
+
+  match tx_res {
+    Ok((payload, vis_members)) => (
+      200,
+      mesh_base_json_reply(200, payload),
+      Some(MeshReplayTarget::ThreadMark(thread_id, vis_members)),
+    )
+    Err((st, msg)) => (st, mesh_http_error_reply(st, msg), None)
+  }
+}

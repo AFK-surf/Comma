@@ -228,7 +228,7 @@ test "dock: Router Chat's open question leads it with Question, Answer and +N; A
   let prompt = "Want me to look into the stuck workspaces?"
   let label = prompt
   let focus = t.get(view::Role::Button, label~).rect
-  debug_assert(hf_count(t, msg("chat_dock_action_answer")) == 1 && hf_count(t, msg("chat_dock_card_question")) == 1 && hf_count(t, "+1") == 1, "the question's bubble with its kind, action and +1 (the Task to review): " + hf_words(t).join(" | "))
+  debug_assert(hf_count(t, msg("chat_dock_action_answer")) == 1 && hf_count(t, msg("chat_dock_card_question")) == 0 && hf_count(t, "+1") == 1, "the question's bubble omits kind and keeps action and +1 (the Task to review): " + hf_words(t).join(" | "))
   // (the question's bubble before `1 running`, on the composer's line)
   let pill = hf_drawn_rect(t, "1 in progress")
   debug_assert(hf_right(focus) <= pill.0 && (focus.1 + focus.3 / 2.0 - (pill.1 + pill.3 / 2.0)).abs() < 4.0, "beside 1 running: \{hf_r(focus)} \{hf_r(pill)}")
@@ -240,7 +240,7 @@ test "dock: Router Chat's open question leads it with Question, Answer and +N; A
   t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")]))
   t.run_for(400.0)
   debug_assert(t.query(view::Role::Button, label=msg("tasks_open", args=[("title", "Approve the outage summary")])) is Some(_), "the Task to review in the popover: " + hf_words(t).join(" | "))
-  debug_assert(hf_count(t, msg("chat_dock_card_question")) == 1, "popover card row omits kind label (only focus bar keeps it): " + hf_words(t).join(" | "))
+  debug_assert(hf_count(t, msg("chat_dock_card_question")) == 0, "focus bar and popover card row both omit kind label: " + hf_words(t).join(" | "))
   // (answered: the Task takes the focus bar back)
   m.act(comma_app_state::AppAction::CardsLoaded([comma_app_state::CardMark::{ id: "q1", state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Picked("yes") } }]))
   t.run_for(400.0)
@@ -248,7 +248,7 @@ test "dock: Router Chat's open question leads it with Question, Answer and +N; A
   t.dispose()
 }
 
-test "dock: in a narrow chat the question's title gives way; its kind, Answer and +N keep their room" {
+test "dock: in a narrow chat the question's title gives way; Answer and +N keep their room" {
   hf_reset()
   let review = comma_app_state::TaskItem::{ id: "t-r", title: "Approve the outage summary", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
   let running = comma_app_state::TaskItem::{ id: "t-run", title: "Recover the stalled turns", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
@@ -257,11 +257,11 @@ test "dock: in a narrow chat the question's title gives way; its kind, Answer an
   t.run_for(400.0)
   m.act(comma_app_state::AppAction::ChatLoaded("home", hf_question_chat()))
   t.run_for(600.0)
-  let kind = hf_drawn_rect(t, msg("chat_dock_card_question"))
   let answer = hf_drawn_rect(t, msg("chat_dock_action_answer"))
   let more = hf_drawn_rect(t, "+1")
   let pill = hf_drawn_rect(t, "1 in progress")
-  debug_assert(hf_right(kind) <= answer.0 && hf_right(answer) <= more.0 && hf_right(more) <= pill.0, "kind, Answer, +1 and the pill in order, apart: \{hf_r(kind)} \{hf_r(answer)} \{hf_r(more)} \{hf_r(pill)}")
+  debug_assert(hf_count(t, msg("chat_dock_card_question")) == 0, "focus bar omits kind label: " + hf_words(t).join(" | "))
+  debug_assert(hf_right(answer) <= more.0 && hf_right(more) <= pill.0, "Answer, +1 and the pill in order, apart: \{hf_r(answer)} \{hf_r(more)} \{hf_r(pill)}")
   t.dispose()
 }
 
@@ -291,5 +291,36 @@ fn hf_long_brief() -> comma_app_state::RoutineItem {
       }),
     },
   }
+}
+
+test "composer shapes Chinese text at Comma regular weight (450 + 25) with default CJK companion" {
+  hf_reset()
+  let shaped : Array[(String, Int, Int)] = []
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0, begun=fn() {
+    let h = hostapi::host()
+    h.face_add_family = fn(face : Int, family : String) -> Bool {
+      face == hostapi::face_ui_cjk && family == "PingFang SC"
+    }
+    let orig_shape = h.shape
+    h.shape = fn(s, size, weight, style, out) {
+      shaped.push((s, (style >> 8) & 31, weight))
+      orig_shape(s, size, weight, style, out)
+    }
+    let _ = comma_ui::apply_default_cjk_face()
+  })
+  t.run_for(400.0)
+  let _ = t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("我登好了")
+  t.run_for(200.0)
+  let mut saw_cjk = false
+  for item in shaped {
+    if item.0.contains("我登好了") {
+      saw_cjk = true
+      debug_assert(item.1 == hostapi::face_ui_cjk && item.2 == comma_tokens::weight_regular + 25, "composer CJK uses 475, got face=\{item.1} weight=\{item.2}")
+    }
+  }
+  debug_assert(saw_cjk, "composer shaped Chinese input text")
+  t.dispose()
 }
 

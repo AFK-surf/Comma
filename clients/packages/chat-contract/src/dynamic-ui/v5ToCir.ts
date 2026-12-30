@@ -27,6 +27,7 @@ import {
   type DeclarativeUiPayload,
   type ViewAction,
   type ViewNode,
+  type ViewPerson,
   type ViewSvgShape,
   type ViewTableCell,
 } from "./viewTree";
@@ -94,7 +95,10 @@ function compileWhen(b: Builder, when: string | undefined): number | undefined {
   if (sizeMatch) {
     const names = sizeMatch[2]!
       .split("|")
-      .map((s) => s.trim())
+      .map((s) => {
+        const t = s.trim();
+        return t === "regular" ? "small" : t;
+      })
       .filter((s) => s.length > 0);
     const checks: CirExpr[] = names.map((name) => ["eq", ["env", "size"], name]);
     const matched: CirExpr =
@@ -401,6 +405,8 @@ function compileAction(b: Builder, action: ViewAction): number {
     ops.push(["openUrl", b.addExpr(["const", b.addConst(action.openUrl)])]);
   } else if ("expand" in action && action.expand === true) {
     ops.push(["expand"]);
+  } else if ("refresh" in action && action.refresh === true) {
+    ops.push(["refresh"]);
   }
   return b.addHandler(ops);
 }
@@ -461,6 +467,10 @@ function compileNode(b: Builder, node: ViewNode): number {
   const base = when !== undefined ? { when } : {};
   const mapChildren = (list: readonly ViewNode[]) => list.map((c) => compileNode(b, c));
   const words = (template: string) => compileTemplate(b, template);
+  const person = (p: ViewPerson) =>
+    typeof p === "string"
+      ? words(p)
+      : { name: words(p.name), ...(p.src !== undefined ? { src: p.src } : {}) };
   const cell = (value: ViewTableCell) => {
     if (typeof value === "string") return words(value);
     if (value === null || typeof value !== "object") return value;
@@ -488,7 +498,7 @@ function compileNode(b: Builder, node: ViewNode): number {
             ? { badge: compileTemplate(b, node.badge) }
             : {}),
           ...(node.status ? { status: node.status } : {}),
-          ...(node.people ? { people: node.people.map(words) } : {}),
+          ...(node.people ? { people: node.people.map(person) } : {}),
           ...(node.tone ? { tone: node.tone } : {}),
           ...(node.source ? { source: words(node.source) } : {}),
           ...(node.observedAt ? { observedAt: node.observedAt } : {}),
@@ -680,7 +690,7 @@ function compileNode(b: Builder, node: ViewNode): number {
                 : {}),
               ...(item.icon ? { icon: item.icon } : {}),
               ...(item.status ? { status: item.status } : {}),
-              ...(item.people ? { people: item.people.map(words) } : {}),
+              ...(item.people ? { people: item.people.map(person) } : {}),
               ...(item.tone ? { tone: item.tone } : {}),
               ...(item.meta !== undefined
                 ? { meta: compileTemplate(b, item.meta) }

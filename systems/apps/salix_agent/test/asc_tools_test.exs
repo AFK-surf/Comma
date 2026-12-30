@@ -68,7 +68,8 @@ defmodule SalixAgent.Tools.AppStoreConnectTest do
 
   test "zero-config public tools are always disclosed, connect_from_browser requires plugin, and credentialed tools require active account",
        %{tenant: tenant, group: group, pem: pem} do
-    uninstalled = ToolDisclosure.materialize("worker", :internal, tool_ctx(tenant, group, false))
+    ctx = tool_ctx(tenant, group, false)
+    uninstalled = ToolDisclosure.materialize("worker", :internal, ctx)
     names_off = for %{"callable" => true, "name" => n} <- uninstalled["tools"], do: n
 
     assert "asc.public_market" in names_off
@@ -76,6 +77,10 @@ defmodule SalixAgent.Tools.AppStoreConnectTest do
     assert "asc.aso_nudge" in names_off
     refute "asc.connect_from_browser" in names_off
     refute "asc.list_apps" in names_off
+
+    ctx = Map.put(ctx, :tool_disclosure, uninstalled)
+    help = SalixAgent.Tools.help(%{"tool" => "asc.public_market"}, ctx) |> Jason.decode!()
+    assert "category_rankings" in help["input_schema"]["properties"]["action"]["enum"]
 
     installed = ToolDisclosure.materialize("worker", :internal, tool_ctx(tenant, group, true))
     names_on = for %{"callable" => true, "name" => n} <- installed["tools"], do: n
@@ -100,6 +105,54 @@ defmodule SalixAgent.Tools.AppStoreConnectTest do
     assert "asc.list_apps" in names_conn
     assert "asc.get_metadata" in names_conn
     assert "asc.upload_screenshot" in names_conn
+  end
+
+  test "the tool keeps the first rank when the remaining budget runs out", %{
+    tenant: tenant,
+    group: group
+  } do
+    ctx = tool_ctx(tenant, group, false)
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    now = SystemsClock.monotonic_time(:millisecond)
+    ctx = Map.put(ctx, :tool_deadline_ms, now + 2_000)
+    caller = self()
+
+    SystemsRuntime.put_env(:salix_agent, :asc_http_client, fn %{url: url, opts: opts} ->
+      path = URI.parse(url).path
+      send(caller, {:requested, path, opts[:deadline_ms], opts[:receive_timeout]})
+
+      body =
+        case path do
+          "/lookup" ->
+            SystemsClock.advance(250)
+            %{"results" => [%{"trackId" => 42, "primaryGenreId" => 6007}]}
+
+          "/jp/rss/topfreeapplications/limit=200/genre=6007/json" ->
+            SystemsClock.advance(750)
+            %{"feed" => %{"entry" => %{"id" => %{"attributes" => %{"im:id" => "42"}}}}}
+        end
+
+      {:ok, %{status: 200, headers: [], body: body}}
+    end)
+
+    args = %{"action" => "category_rankings", "app_id" => "42", "country" => "jp"}
+    result = AscTools.public_market(args, ctx) |> Jason.decode!()
+    deadline = now + 1_000
+    assert_received {:requested, "/lookup", ^deadline, 1_000}
+
+    assert_received {:requested, "/jp/rss/topfreeapplications/limit=200/genre=6007/json",
+                     ^deadline, 750}
+
+    refute_received {:requested, _, _, _}
+    assert %{"rank" => 1, "status" => "ok"} = result["iphone"]
+    assert %{"status" => "unavailable", "reason" => "request_failed"} = result["ipad"]
+
+    expired = Map.put(ctx, :tool_deadline_ms, now)
+    result = AscTools.public_market(Map.put(args, "genre_id", "6007"), expired) |> Jason.decode!()
+    assert result["iphone"]["status"] == "unavailable"
+    assert result["ipad"]["status"] == "unavailable"
+    refute_received {:requested, _, _, _}
   end
 
   test "credentialed tool returns no_asc_account when plugin is enabled but no account is linked",

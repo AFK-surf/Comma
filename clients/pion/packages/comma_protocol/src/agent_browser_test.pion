@@ -1,0 +1,40 @@
+// Unit tests for Cloud Browser protocol helpers (`comma_protocol/src/agent_browser.pion`):
+// full JPEG structural validation and optional dialog.id decoding.
+
+import "json"
+
+let PROTO_VALID_JPEG : String = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+
+test "protocol browser: is_valid_jpeg_bytes accepts complete JPEG and rejects truncated headers or missing EOI" {
+  let good = decode_agent_browser_b64(PROTO_VALID_JPEG)
+  debug_assert(is_valid_jpeg_bytes(good), "complete JPEG accepted")
+  debug_assert(!is_valid_jpeg_bytes(decode_agent_browser_b64("")), "empty rejected")
+  debug_assert(!is_valid_jpeg_bytes(decode_agent_browser_b64("/9j/")), "3-byte FF D8 FF rejected")
+  debug_assert(!is_valid_jpeg_bytes(decode_agent_browser_b64("/9j/4AAQ")), "truncated header rejected")
+  debug_assert(!is_valid_jpeg_bytes(decode_agent_browser_b64("AAAA")), "non-JPEG rejected")
+  // Truncating EOI (last 2 bytes) from a valid JPEG must be rejected.
+  let no_eoi = Bytes::new(good.length() - 2)
+  for i in 0..<no_eoi.length() {
+    no_eoi[i] = good[i]
+  }
+  debug_assert(!is_valid_jpeg_bytes(no_eoi), "JPEG missing EOI rejected")
+}
+
+test "protocol browser: decode_browser_dialog_opt parses string and integer dialog ids" {
+  let j1 = match json::parse("{\"dialog\":{\"id\":\"dlg-42\",\"type\":\"prompt\",\"message\":\"Code\",\"default_prompt\":\"0000\"}}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  match decode_browser_dialog_opt(j1, "$") {
+    Ok(Some(d)) => debug_assert(d.id == "dlg-42" && d.kind == "prompt" && d.message == "Code" && d.default_prompt == "0000", "string id parsed")
+    _ => debug_assert(false, "expected dialog")
+  }
+  let j2 = match json::parse("{\"dialog\":{\"id\":7,\"type\":\"alert\",\"message\":\"Hi\"}}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  match decode_browser_dialog_opt(j2, "$") {
+    Ok(Some(d)) => debug_assert(d.id == "7" && d.kind == "alert", "integer id parsed as string")
+    _ => debug_assert(false, "expected dialog")
+  }
+}

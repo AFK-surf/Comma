@@ -136,6 +136,7 @@ test "sync gate: idle syncs move nothing; Tasks, Inbox marks, together, language
   // Another language, then a change under it.
   host.cmd(comma_core::CoreCmd::SetLocale(comma_core::LocalePref::Zh))
   settle()
+  debug_assert(host.core.page_language() == "zh-CN", "browser returns follow a language change before sign-in")
   debug_assert(svg_ids(m) == "t-a1,t-a2" && svg_inbox(m).0 == "t-a1,t-a2", "the language keeps the Tasks and the Inbox")
   list("g_a", [svg_task("t-a3", "active", 300), svg_task("t-a1", "needs_review", 200)])
   debug_assert(svg_ids(m) == "t-a3,t-a1" && svg_inbox(m).0 == "t-a3,t-a1", "a change after it shows: \{svg_ids(m)}")

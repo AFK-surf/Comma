@@ -1,0 +1,43 @@
+///| Port abstractions decoupling `comma_airdrop` from `apple_network` and wall-clock time
+///| so the full protocol state machine runs deterministically in Linux unit tests.
+
+///| Monotonic and wall-clock time source.
+pub struct ClockPort {
+  pub now_ms : () -> Int64
+  pub unix_sec : () -> Int64
+}
+
+///| Cryptographically strong random byte source.
+pub struct RandomPort {
+  pub random_bytes : (Int) -> Result[Bytes, AirDropError]
+}
+
+///| Bidirectional TLS connection. `peer_cert_sha256` returns the outbound
+///| certificate digest or the receiver adapter's certificate/IP identity key.
+///| `read(max_bytes, timeout_ms)` returns empty `Bytes` on clean EOF, `Err(Timeout)` on idle timeout,
+///| or `Err(PeerBadCertificate(...))` when the peer rejects our certificate.
+///| `write(data)` MUST implement write-all semantics: return `Ok(())` only after every byte in
+///| `data` has been accepted/written (host adapters backed by `apple_network` should chunk writes
+///| to <= 256 KiB and await the `Written` event for each chunk before returning).
+pub struct ConnPort {
+  pub peer_cert_sha256 : () -> String
+  pub read : (Int, Int64) -> Result[Bytes, AirDropError]
+  pub write : (Bytes) -> Result[Unit, AirDropError]
+  pub close : () -> Unit
+}
+
+///| Discovery, advertisement, and TLS transport port.
+pub struct TransportPort {
+  pub dial : (DiscoveredService, PeerIdentity, Int64) -> Result[ConnPort, AirDropError]
+  pub advertise : (String, Int, UInt) -> Result[Int, AirDropError]
+  pub unadvertise : () -> Unit
+  pub browse_next : (Int64) -> Result[Option[DiscoveredService], AirDropError]
+  pub stop_browse : () -> Unit
+}
+
+///| Complete set of injected ports for Receiver and Sender.
+pub struct AirDropPorts {
+  pub clock : ClockPort
+  pub random : RandomPort
+  pub transport : TransportPort
+}

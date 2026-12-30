@@ -41,16 +41,23 @@ defmodule BridgeForTeams.ModelsHostedTest do
   end
 
   test "an override narrows the platform models; the org's own models stay", %{org: org} do
-    sol = %{"kind" => "platform", "tier" => "worker", "model" => "gpt-6.1-sol"}
-    dsf = %{"kind" => "platform", "tier" => "worker", "model" => "deepseek-flash"}
-    byo = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => true}
-
     # Without an override the CFT class is unrestricted: behavior is unchanged.
     assert {:ok, %{"mode" => "unrestricted"}} = Models.hosted_policy(org)
     {:ok, all} = Models.platform_catalog()
     assert {:ok, ^all} = Models.platform_catalog(org)
-    assert Enum.any?(all, &(&1["id"] == "gpt-6.1-sol"))
-    assert {:ok, ^sol} = Models.choose(org, sol, {:ok, []})
+
+    other_id =
+      all
+      |> Enum.map(& &1["id"])
+      |> Enum.find(&(&1 != "deepseek-flash"))
+
+    assert is_binary(other_id)
+
+    other = %{"kind" => "platform", "tier" => "worker", "model" => other_id}
+    dsf = %{"kind" => "platform", "tier" => "worker", "model" => "deepseek-flash"}
+    byo = %{"kind" => "catalog", "model" => other_id, "allow_paid" => true}
+
+    assert {:ok, ^other} = Models.choose(org, other, {:ok, []})
 
     {:ok, _row} =
       BillingCore.HostedModels.put(
@@ -63,7 +70,7 @@ defmodule BridgeForTeams.ModelsHostedTest do
     assert Enum.map(offered, & &1["id"]) == ["deepseek-flash"]
 
     # A platform model outside the override cannot be stored; one inside can.
-    assert {:error, :model_not_in_plan} = Models.choose(org, sol, {:ok, []})
+    assert {:error, :model_not_in_plan} = Models.choose(org, other, {:ok, []})
     assert {:ok, ^dsf} = Models.choose(org, dsf, {:ok, []})
 
     # The org's own pay-per-use catalog choice is not a platform model.

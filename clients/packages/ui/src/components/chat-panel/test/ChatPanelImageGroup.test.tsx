@@ -1,7 +1,8 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import userEvent from "@testing-library/user-event";
 import { fireEvent, render, screen, waitFor, within } from "@comma/test-utils/render";
 import { stubProperty } from "@comma/test-utils/stub-property";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { ChatPanelImageGroup, stackSlotForDistance } from "../ChatPanelImageGroup";
 import type { ChatPanelMediaDownloadCapability } from "../ChatPanelMediaDownload";
 
@@ -626,3 +627,35 @@ describe("ChatPanelImageGroup", () => {
     }
   });
 });
+
+it.each(["en", "zh-CN"] as const)(
+  "announces copy success and failure in %s",
+  async (locale) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const zh = locale === "zh-CN";
+    const user = userEvent.setup();
+    const onCopy = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    render(
+      <ChatPanelImageGroup
+        align="start"
+        images={sampleImages(1).map((image) => ({ ...image, onCopy }))}
+      />
+    );
+    const button = screen.getByRole("button", { name: zh ? "复制图片" : "Copy image" });
+    await user.click(button);
+    expect(
+      await screen.findByText(zh ? "图片已复制。" : "Image copied.")
+    ).toBeInTheDocument();
+    expect(button).toHaveAttribute("title", zh ? "已复制" : "Copied");
+    await user.click(button);
+    expect(
+      await screen.findByText(zh ? "无法复制图片。" : "Could not copy the image.")
+    ).toBeInTheDocument();
+    expect(button).toHaveAccessibleName(
+      zh ? "复制图片失败，请重试" : "Copy image failed. Try again"
+    );
+  }
+);

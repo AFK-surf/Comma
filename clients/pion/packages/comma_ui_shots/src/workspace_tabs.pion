@@ -1,0 +1,237 @@
+// Offscreen 3x Metal GPU specimens and 1x 60fps interactive motion film for Comma Desktop's 36pt Workspace Multi-Tab
+// WindowBar (`comma_app::app_root(..., traffic_lights=true, workspace_tabs=true)`).
+//
+// Run selectively via:
+//   COMMA_SHOTS=<dir> COMMA_SHOTS_ONLY=workspace-tabs COMMA_SHOTS_FILM=1 ...
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "ui"
+import "view"
+
+// Standard macOS AppKit traffic-light fills rendered in offscreen Metal specimens (matching real host `window_buttons_down_for(0, -4.0, 0.0)`
+// geometry: `12pt` circles at `x = 16pt`, `y = 12pt` (`space_lg`), `8pt` (`space_md`) gap -> red close center `(22.0pt, 18.0pt)`).
+let mac_close_fill : Int64 = 0xFF5F57FFL
+let mac_mini_fill : Int64 = 0xFEBC2EFFL
+let mac_zoom_fill : Int64 = 0x28C840FFL
+
+fn workspace_tabs_traffic_lights(root : view::View) -> Unit {
+  let _ = root.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .over(view::Live::Is(true), edges=(Some(comma_ui::desktop_traffic_lights_inset), Some(comma_tokens::space_lg), None, None))
+    .points(view::Live::Is(false))
+    .row(view::Live::Is(true))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    for c in [mac_close_fill, mac_mini_fill, mac_zoom_fill] {
+      let _ = row.box(fn(d : view::View) -> Unit {
+        let _ = d
+        .width(view::Live::Is(Some(comma_ui::tw(3.0))))
+        .height(view::Live::Is(Some(comma_ui::tw(3.0))))
+        .radius(view::Live::Is(comma_ui::tw(1.5)))
+        .ground(view::Live::Is(c))
+      })
+    }
+  })
+}
+
+fn build_workspace_tabs_specimen_model(overflow~ : Bool = false) -> comma_app_state::AppModel {
+  let now = comma_app_state::fixture_now_ms
+  let tasks : Array[comma_app_state::TaskItem] = [
+    comma_app_state::TaskItem::{
+      id: "t-wt-1",
+      title: "Release notes v2.4",
+      state: comma_app_state::TaskState::InProgress,
+      assignee: "Lin",
+      priority: 1,
+      updated_ms: now - 120000L,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-wt-2",
+      title: "Staging credit top-up",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "Kai",
+      priority: 1,
+      updated_ms: now - 360000L,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-wt-3",
+      title: "Design token audit",
+      state: comma_app_state::TaskState::Done,
+      assignee: "Lin",
+      priority: 0,
+      updated_ms: now - 900000L,
+      report: "",
+    },
+  ]
+  if overflow {
+    for i in 4..<13 {
+      tasks.push(comma_app_state::TaskItem::{
+        id: "t-wt-\{i}",
+        title: "Sprint backlog item #\{i}",
+        state: if i % 2 == 0 { comma_app_state::TaskState::Done } else { comma_app_state::TaskState::NeedsReview },
+        assignee: "Lin",
+        priority: 0,
+        updated_ms: now - (i * 300000).to_int64(),
+        report: "",
+      })
+    }
+  }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    tasks~,
+    w=1440.0,
+    h=900.0,
+  )
+  m.set_workspace_tabs_enabled(true)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    home_spaces_enabled: true,
+  })))
+  m.inbox_unread.set(["t-wt-2"])
+
+  // Pin Inbox (`28×28px` with unread pip) and keep active `Home` as normal[0] (`200px` elevated card) beside
+  // `52%` inactive `200px` normal tabs (`Release notes v2.4`, `Staging credit top-up`, `Design token audit`, `Drive`)
+  let home_id = m.workspace_tabs.active_id.get()
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)),
+    true,
+  )))
+  let inbox_id = m.normal_workspace_tabs()[1].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::TogglePin(inbox_id)))
+
+  for tid in ["t-wt-1", "t-wt-2", "t-wt-3"] {
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(tid))),
+      true,
+    )))
+  }
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Drive)),
+    true,
+  )))
+  if overflow {
+    for i in 4..<12 {
+      m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+        comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-wt-\{i}"))),
+        true,
+      )))
+    }
+  }
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(home_id)))
+  m
+}
+
+fn take_workspace_tabs_3x(
+  dir : String,
+  wanted : (String) -> Bool,
+  name : String,
+  dark : Bool,
+  overflow~ : Bool = false,
+  drag_preview~ : Option[(Int, Int, Double)] = None,
+  script~ : String = "",
+) -> Int {
+  if !wanted(name) {
+    return 0
+  }
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let path = "\{dir}/\{name}.png"
+  let ok = film::picture(
+    fn(root : view::View) {
+      let m = build_workspace_tabs_specimen_model(overflow~)
+      comma_app::app_root(root, m, traffic_lights=true, workspace_tabs=true, drag_preview~)
+      comma_ui::set_chrome_mode(if dark { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight })
+      workspace_tabs_traffic_lights(root)
+    },
+    path~,
+    w=1440.0,
+    h=900.0,
+    scale=3.0,
+    platform=0,
+    inset=false,
+    dark~,
+    script~,
+    at=1500.0,
+    theme=comma_ui::ui_theme,
+  )
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+  film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+  if ok { 0 } else { 1 }
+}
+
+fn workspace_tabs_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let (w, h) = (1440.0, 900.0)
+  let mut failed = 0
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let search_label = comma_app::msg("nav_search")
+
+  // 1 & 2. Mid-Drag 100% Opaque Solid Overlap (Light & Dark):
+  // Normal[1] ("Release notes v2.4") dragged +98pt rightwards directly across Normal[2] ("Staging credit top-up"),
+  // proving 100% opaque solid drag fill, crisp 0.5px border + shadow_sm lift, and zero neighbor bleed-through!
+  failed += take_workspace_tabs_3x(dir, wanted, "workspace-tabs-01-drag-solid-light-3x", false, drag_preview=Some((1, 1, 98.0)))
+  failed += take_workspace_tabs_3x(dir, wanted, "workspace-tabs-02-drag-solid-dark-3x", true, drag_preview=Some((1, 1, 98.0)))
+  // Active tab dragged over inactive neighbor in Light mode as well:
+  failed += take_workspace_tabs_3x(dir, wanted, "workspace-tabs-03-active-drag-solid-light-3x", false, drag_preview=Some((0, 0, 108.0)))
+
+  // 3 & 4. Resting + Hover Hierarchy + LeftRail Search (⌘K) tooltip below Plugins (`x=22, y=306`) (Light & Dark)
+  failed += take_workspace_tabs_3x(dir, wanted, "workspace-tabs-04-resting-light-3x", false, script="move 22 306\nwait 450")
+  failed += take_workspace_tabs_3x(dir, wanted, "workspace-tabs-05-resting-dark-3x", true, script="move 715 18\nwait 400")
+
+  // 5. Context Menu on background atomic Task tab ("Design token audit") showing `Open in split view`
+  failed += take_workspace_tabs_3x(dir, wanted, "workspace-tabs-06-context-menu-light-3x", false, script="rightclick Design token audit\nwait 450")
+
+  // 6. Folded PageSidebar (`⌘B` via WindowBar `[◧]` at `98, 18`) + 12-tab horizontal overflow (`112px` min-width, `[‹ ›] [+]`)
+  failed += take_workspace_tabs_3x(dir, wanted, "workspace-tabs-07-folded-overflow-light-3x", false, overflow=true, script="tapxy 98 18\nmove 700 500\nwait 1100")
+
+  // 7. Interactive 1x 60fps real-speed motion video (solid drag over neighbors, tab switch, [+] new tab, LeftRail Search -> ⌘K, ⌘B fold)
+  let film_name = "workspace-tabs-08-motion-1x-60fps"
+  if comma_ui_shots_film() && wanted(film_name) {
+    comma_app::set_locale(comma_i18n::Locale::En)
+    comma_ui::set_dark(Some(false))
+    ui::set_pointing(Some(ui::Pointing::Mouse))
+    let out = "\{dir}/\{film_name}.mp4"
+    let motion_script =
+      "move 715 18\nwait 350\n" +
+      "drag 715 18 935 18 750\nwait 500\n" +
+      "tap Design token audit\nwait 550\n" +
+      "tapxy 515 18\nwait 450\n" +
+      "tap " + comma_app::msg("chat_browser_new_tab") + "\nwait 550\n" +
+      "tap " + search_label + "\nwait 650\n" +
+      "tapxy 120 80\nwait 450\n" +
+      "tapxy 98 18\nwait 750\n" +
+      "tapxy 98 18\nwait 750\n"
+    let ok = film::film(
+      fn(root : view::View) {
+        let m = build_workspace_tabs_specimen_model()
+        comma_app::app_root(root, m, traffic_lights=true, workspace_tabs=true)
+        comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
+        workspace_tabs_traffic_lights(root)
+      },
+      script=motion_script,
+      out~,
+      w~,
+      h~,
+      scale=1.0,
+      dark=false,
+      fps=60,
+      prepare="wait 800",
+      theme=comma_ui::ui_theme,
+    )
+    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+    ui::set_pointing(None)
+    film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  failed
+}

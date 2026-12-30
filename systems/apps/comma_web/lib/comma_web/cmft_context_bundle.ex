@@ -29,7 +29,7 @@ defmodule CommaWeb.CmftContextBundle do
 
   @cloud_loop_controls ~w(wait_for end_turn call help)
   @default_runtime "claude"
-  @runtimes ~w(claude codex)
+  @runtimes ~w(claude codex agy)
 
   @type target_kind :: :station | :workspace
 

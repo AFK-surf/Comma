@@ -79,7 +79,7 @@ test "label proposals: Home's reply carries its card, Approve decides its propos
   t.run_for(800.0)
   debug_assert(shows(t, msg("chat_label_proposal_create")) && shows(t, "Bug"), "the card under the reply")
   debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "1")])) is None, "one card, no +N")
-  debug_assert(shows(t, msg("chat_dock_card_labels")), "the dock names it a label card")
+  debug_assert(!shows(t, msg("chat_dock_card_labels")) && shows(t, attention_action_label("labels")), "the dock omits kind label and keeps the review action")
   let fx = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ResolveLabelProposals(["p1"], true, true))))
   debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ResolveLabelProposals(["p1"], true, true))), "the decision goes to the host")
   t.click(view::Role::Button, label=msg("settings_labels_proposal_approve"))

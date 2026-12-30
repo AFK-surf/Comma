@@ -64,7 +64,10 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
   end
 
   def request_otp(conn, token) do
-    request_attrs = %{"remote_ip" => remote_ip(conn)}
+    request_attrs = %{
+      "request_locale" => Comma.Locale.resolve(nil, conn),
+      "remote_ip" => remote_ip(conn)
+    }
 
     case CollaborationGuests.request_otp(token, body(conn), request_attrs) do
       {:ok, payload} ->

@@ -2103,7 +2103,7 @@ fn team_exhaustion_words(of : String, other : String) -> String {
 }
 
 fn start_refusal_words(code : String, detail : String) -> String {
-  if (code == "refused" || code == "machine_offline") && detail != "" {
+  if code == "refused" && detail != "" {
     detail
   } else if code == "machine_offline" {
     comma_app::msg("station_task_machine_offline")

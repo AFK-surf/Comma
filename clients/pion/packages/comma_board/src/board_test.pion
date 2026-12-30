@@ -1185,3 +1185,81 @@ test "failed_card_label_visible and failed_toast_targets: all branches match Ele
   copy_live.push("mutated")
   debug_assert(src_live.length() == 1, "live return is a defensive copy")
 }
+
+test "sync_video_media_metadata heals 1000x duration skew (84:02 -> 00:05), clamps trim, heals portrait 1280x720, and set_video_poster_path validates uploads" {
+  let doc = BoardDoc::new("b_vheal", "Video Heal", "t1", 1000L)
+  let eng = BoardEngine::new(doc)
+  // Historical 1000x corrupted video node: 5.042s stored as 5,042,000ms ("84:02") + hardcoded 1280x720 placeholder
+  let v_corrupt = BoardNode::new_video(
+    "v1",
+    "clip.mp4",
+    100.0,
+    100.0,
+    360.0,
+    202.5,
+    1280,
+    720,
+    1,
+    BoardAsset::{ ..BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-clip.mp4", mime_type: "video/mp4" },
+    BoardVideoMeta::{
+      duration_ms: 5042000,
+      trim_start_ms: Some(1000),
+      trim_end_ms: Some(5042000),
+      poster_path: None,
+      muted: false,
+      playback_rate: 1.0,
+      loop_play: true,
+    },
+    1000L,
+  )
+  let _ = eng.add_node(v_corrupt, select=true, 1000L)
+  let undo_before = eng.undo_stack.length()
+  let old_cx = 100.0 + 360.0 * 0.5
+  let old_cy = 100.0 + 202.5 * 0.5
+
+  // Self-heal with real decoded portrait 544x960 and 5042ms
+  let healed = eng.sync_video_media_metadata("v1", 5042, 544, 960, 2000L)
+  debug_assert(healed, "sync_video_media_metadata heals skewed duration & portrait dims")
+  debug_assert(eng.dirty, "engine marked dirty")
+  debug_assert(eng.undo_stack.length() == undo_before, "metadata self-heal does not pollute Undo stack")
+  match eng.find_node("v1") {
+    Some(n) => {
+      debug_assert(n.natural_w == 544 && n.natural_h == 960, "natural dims healed to 544x960, got \{n.natural_w}x\{n.natural_h}")
+      debug_assert(n.h > n.w, "portrait card shape restored: \{n.w}x\{n.h}")
+      let new_cx = n.x + n.w * 0.5
+      let new_cy = n.y + n.h * 0.5
+      debug_assert(abs_d(new_cx - old_cx) < 0.5 && abs_d(new_cy - old_cy) < 0.5, "center preserved")
+      match n.video {
+        Some(v) => {
+          debug_assert(v.duration_ms == 5042, "duration healed to 5042ms, got \{v.duration_ms}")
+          debug_assert(v.trim_start_ms == Some(1000) && v.trim_end_ms == Some(5042), "trim safely clamped to [1000, 5042]")
+        }
+        None => debug_assert(false, "video meta missing")
+      }
+    }
+    None => debug_assert(false, "v1 missing")
+  }
+
+  // Second call with same real values is a no-op
+  debug_assert(!eng.sync_video_media_metadata("v1", 5042, 544, 960, 2100L), "idempotent once healed")
+
+  // set_video_poster_path rejects non-upload paths and accepts strict /uploads/<22>-<name>
+  debug_assert(!eng.set_video_poster_path("v1", "mem:local-key", 2200L), "rejects non-upload poster path")
+  debug_assert(eng.set_video_poster_path("v1", "/uploads/bbbbbbbbbbbbbbbbbbbbbb-clip-poster.png", 2200L), "accepts valid upload poster path")
+  debug_assert(!eng.set_video_poster_path("v1", "/uploads/bbbbbbbbbbbbbbbbbbbbbb-clip-poster.png", 2300L), "idempotent poster path")
+  debug_assert(eng.undo_stack.length() == undo_before, "poster backfill does not pollute Undo stack")
+}
+
+///|
+test "hit_trim_part keeps interior free for playhead scrub and grabs handles asymmetrically" {
+  // 5000ms clip across 500pt track, trimmed to [1200, 2800] => x0=120, x1=280, lx=120..130, rx=270..280
+  debug_assert(hit_trim_part(115.0, 500.0, 1200, 2800, 5000, false) == TrimPart::TrimIn, "outer slop grabs in handle")
+  debug_assert(hit_trim_part(125.0, 500.0, 1200, 2800, 5000, false) == TrimPart::TrimIn, "center of in handle")
+  debug_assert(hit_trim_part(135.0, 500.0, 1200, 2800, 5000, false) == TrimPart::TrimHead, "5pt inside in handle scrubs playhead")
+  debug_assert(hit_trim_part(200.0, 500.0, 1200, 2800, 5000, false) == TrimPart::TrimHead, "middle scrubs playhead")
+  debug_assert(hit_trim_part(265.0, 500.0, 1200, 2800, 5000, false) == TrimPart::TrimHead, "5pt inside out handle scrubs playhead")
+  debug_assert(hit_trim_part(275.0, 500.0, 1200, 2800, 5000, false) == TrimPart::TrimOut, "center of out handle")
+  debug_assert(hit_trim_part(285.0, 500.0, 1200, 2800, 5000, false) == TrimPart::TrimOut, "outer slop grabs out handle")
+  // Locked clip never grabs trim handles
+  debug_assert(hit_trim_part(125.0, 500.0, 1200, 2800, 5000, true) == TrimPart::TrimHead, "locked clip always scrubs")
+}

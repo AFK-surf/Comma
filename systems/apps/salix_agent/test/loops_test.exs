@@ -875,6 +875,77 @@ defmodule SalixAgent.LoopsTest do
     assert record["session_id"] == ctx.session_id
   end
 
+  test "live_preset_exists? and live_preset_cadences require a real Task Loop with boolean preset flag",
+       %{ctx: ctx, sha: sha} do
+    {:ok, agent} = SalixAgent.Control.get(ctx.agent_id)
+    tenant_id = agent["tenant_id"]
+
+    # 1. A non-Task agent Loop with config.preset=true must NEVER spoof a built-in preset.
+    spoof = create!(ctx, sha, %{"name" => "User spoofed reflection"})
+    spoof_id = spoof["loop_id"]
+
+    {:ok, _} =
+      Store.update(spoof_id, fn row ->
+        {:ok, Map.put(row, "config", %{"preset" => true, "cadence" => "2h"})}
+      end)
+
+    refute Store.live_preset_exists?(group_id(ctx), "2h")
+    assert {:ok, []} = Store.live_preset_cadences(group_id(ctx), ["2h"])
+
+    # 2. A Task Loop with string "preset" => "true" (not JSONB boolean true) is also ignored.
+    str_task_id = "cnv_preset_str_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    str_loop_id = SalixStore.Ids.new_loop_id()
+
+    {:ok, _} =
+      Store.create(%{
+        "id" => str_loop_id,
+        "tenant_id" => tenant_id,
+        "group_id" => group_id(ctx),
+        "agent_id" => ctx.agent_id,
+        "session_id" => ctx.session_id,
+        "task_conversation_id" => str_task_id,
+        "name" => "String preset",
+        "elf_sha256" => sha,
+        "elf_path" => "/loops/main.elf",
+        "config" => %{"preset" => "true", "cadence" => "2h"},
+        "ifc" => %{"creator" => SalixAgent.Principal.encode!(:system)},
+        "status" => "active",
+        "created_at" => SystemsClock.system_time(:millisecond)
+      })
+
+    refute Store.live_preset_exists?(group_id(ctx), "2h")
+    assert {:ok, []} = Store.live_preset_cadences(group_id(ctx), ["2h"])
+
+    # 3. A genuine Task Loop with boolean preset=true is recognized and fenced.
+    task_id = "cnv_preset_real_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    real_id = SalixStore.Ids.new_loop_id()
+
+    {:ok, _} =
+      Store.create(%{
+        "id" => real_id,
+        "tenant_id" => tenant_id,
+        "group_id" => group_id(ctx),
+        "agent_id" => ctx.agent_id,
+        "session_id" => ctx.session_id,
+        "task_conversation_id" => task_id,
+        "name" => "Proactive reflection",
+        "elf_sha256" => sha,
+        "elf_path" => "/loops/main.elf",
+        "config" => %{"preset" => true, "cadence" => "2h"},
+        "ifc" => %{"creator" => SalixAgent.Principal.encode!(:system)},
+        "status" => "active",
+        "created_at" => SystemsClock.system_time(:millisecond)
+      })
+
+    assert Store.live_preset_exists?(group_id(ctx), "2h")
+    refute Store.live_preset_exists?(group_id(ctx), "2h", real_id)
+    assert {:ok, ["2h"]} = Store.live_preset_cadences(group_id(ctx), ["2h"])
+
+    {:ok, _} = Loops.end_owned(ctx.agent_id, real_id)
+    refute Store.live_preset_exists?(group_id(ctx), "2h")
+    assert {:ok, []} = Store.live_preset_cadences(group_id(ctx), ["2h"])
+  end
+
   test "a Loop acts for the person whose message created it", %{ctx: ctx, sha: sha} do
     loop = create!(%{ctx | acting: {:person, person_origin("u2"), nil}}, sha)
 

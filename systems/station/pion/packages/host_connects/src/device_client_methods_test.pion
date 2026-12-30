@@ -1427,13 +1427,47 @@ test "S11 R2 P1-03 & P1-06 & P1-07 & P1-09: credential presence, workspace nulli
     )
     let j_ga = host_runtime::encode_message_json(out_ga.reply)
     assert(j_ga.contains("\"signed_in\":true"), "grok account_source must report signed_in=true: " + j_ga)
+    // Persisted `grok` models remain stored in `config.json` and scoped to `ws-a`, while
+    // `capabilities.task_models` omits unimplemented runtimes (`grok`).
+    let g_doc = match read_config_doc(w, fs::join(g_data, "config.json")) {
+      Ok(d) => d
+      Err(e) => panic("read grok config.json failed: " + e)
+    }
+    let g_profiles = task_profiles(g_doc)
+    let g_same = eligible_task_profiles(g_doc, g_profiles, false, true, "salix:b", "ws-a", "grok")
+    let g_other = eligible_task_profiles(g_doc, g_profiles, false, true, "salix:c", "ws-c", "grok")
+    assert(g_same.length() == 1 && g_other.length() == 0, "grok profile workspace isolation mismatch")
+    let g_models : Array[String] = []
+    collect_profile_models(g_same[0], g_models)
+    assert(
+      g_models.length() == 2 && g_models[0] == "model-one" && g_models[1] == "model-two",
+      "persisted grok models mismatch",
+    )
     let tm_ga = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_ga, st_ga.config_lock))
     let tm_gb = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_gb_same, st_ga.config_lock))
     let tm_gc = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_gc_other, st_ga.config_lock))
-    assert(tm_ga == "{\"grok\":[\"model-one\",\"model-two\"]}", "caller task_models mismatch: " + tm_ga)
-    assert(tm_gb == "{\"grok\":[\"model-one\",\"model-two\"]}", "same-workspace sibling task_models mismatch: " + tm_gb)
-    assert(tm_gc == "{\"grok\":[]}", "other-workspace sibling must not get ws-a local models: " + tm_gc)
+    assert(tm_ga == "{}", "unimplemented grok must not appear in caller task_models: " + tm_ga)
+    assert(tm_gb == "{}", "unimplemented grok must not appear in same-workspace task_models: " + tm_gb)
+    assert(tm_gc == "{}", "unimplemented grok must not appear in other-workspace task_models: " + tm_gc)
   }
+
+  // Supported runtime (`codex`) positive control for `compute_task_models_for_config`
+  // cross-workspace isolation: caller and same-workspace sibling see models, other workspace sees [].
+  let c_data = fs::join(tmp, "cdata")
+  let c_inst = fs::join(fs::join(c_data, "connector"), "instances")
+  let _ = fs::create_dir_all(w, c_inst)
+  let c_cfg_json = "{\"accountSources\":{\"ws-a\":{\"codex\":{\"source\":\"local\"}}},\"profiles\":[{\"id\":\"machine-codex\",\"home\":\"homes/machine-codex\",\"runtime\":\"codex\",\"credential\":\"machine\",\"workspaces\":[\"ws-a\"],\"models\":[\"codex-model-1\"]}]}\n"
+  let _ = fs::write_atomic(w, fs::join(c_data, "config.json"), c_cfg_json.to_bytes())
+  let cfg_ca = make_s11_desktop_cfg(c_data, "a", "ws-a", [])
+  let cfg_cb_same = make_s11_desktop_cfg(c_data, "b", "ws-a", [])
+  let cfg_cc_other = make_s11_desktop_cfg(c_data, "c", "ws-c", [])
+  let st_ca = init_runtime_scope_state(w, cfg_ca)
+  let tm_ca = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_ca, st_ca.config_lock))
+  let tm_cb = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_cb_same, st_ca.config_lock))
+  let tm_cc = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_cc_other, st_ca.config_lock))
+  assert(tm_ca == "{\"codex\":[\"codex-model-1\"]}", "codex caller task_models mismatch: " + tm_ca)
+  assert(tm_cb == "{\"codex\":[\"codex-model-1\"]}", "codex same-workspace sibling task_models mismatch: " + tm_cb)
+  assert(tm_cc == "{\"codex\":[]}", "codex other-workspace sibling must not get ws-a models: " + tm_cc)
 
   // P1-09: Concurrent `execute_station_mesh_for_flag` updates must never publish a stale `seq`
   // into `admissions` after a higher `seq` won `active_facts`.

@@ -8,9 +8,11 @@ pub enum FileCardOwner { Proactivity; Explicit }
 pub enum FileCardSlotEvent { Host(FileCardHostMessage); Exited }
 struct FileCardSlot { owner : FileCardOwner; card_id : String; wire_card_id : String; host_gen : Int; mut dragging : Bool; on_event : Option[(FileCardSlotEvent) -> Unit] }
 fn emit_slot_closed(cb : Option[(FileCardSlotEvent) -> Unit], id : String, reason : String) -> Unit { if cb is Some(f) { f(FileCardSlotEvent::Host(FileCardHostMessage::Closed(id, reason))) } }
+let FILE_CARD_WIN_GEN : Int = 1
 pub struct FileCardPresenter {
   pub supported : Bool; sans_io : Bool; pub host_state : FileCardHostState; pub arbiter : ActiveProposalArbiter
   worker : Option[ui::Worker[FileCardWorkerCmd, FileCardWorkerEv]]
+  win_host : Option[FileCardWinHost]
   mut prog : String; mut active_link : Option[(Int, ProactivityChildLink)]
   mut explicit_seq : Int; mut proactivity_held : Bool; mut disposed : Bool
   mut slot : Option[FileCardSlot]; mut proposals_up : Bool
@@ -18,15 +20,22 @@ pub struct FileCardPresenter {
   mut on_proposal_event : Option[(FileCardHostMessage) -> Unit]; mut on_ocr_result : Option[(String, Option[String]) -> Unit]
   mut on_host_exited : Option[() -> Unit]
 }
-pub fn FileCardPresenter::new(worker : Option[ui::Worker[FileCardWorkerCmd, FileCardWorkerEv]], supported~ : Bool = desktop_os() == DesktopOs::MacOS, arbiter~ : Option[ActiveProposalArbiter] = None, sans_io~ : Bool = false) -> FileCardPresenter {
-  FileCardPresenter::{ supported, sans_io, host_state: FileCardHostState::new(), arbiter: arbiter.unwrap_or(ActiveProposalArbiter::new()), worker: if supported { worker } else { None }, prog: "", active_link: None, explicit_seq: 0, proactivity_held: false, disposed: false, slot: None, proposals_up: false, on_hide_proactivity_card: None, on_preempt_proposals: None, on_proposal_event: None, on_ocr_result: None, on_host_exited: None }
+pub fn FileCardPresenter::new(worker : Option[ui::Worker[FileCardWorkerCmd, FileCardWorkerEv]], supported~ : Bool = desktop_os() == DesktopOs::MacOS, arbiter~ : Option[ActiveProposalArbiter] = None, sans_io~ : Bool = false, win_host~ : Option[FileCardWinHost] = None) -> FileCardPresenter {
+  let wh = if supported { win_host } else { None }
+  let p = FileCardPresenter::{ supported, sans_io, host_state: FileCardHostState::new(), arbiter: arbiter.unwrap_or(ActiveProposalArbiter::new()), worker: if supported && wh.is_none() { worker } else { None }, win_host: wh, prog: "", active_link: None, explicit_seq: 0, proactivity_held: false, disposed: false, slot: None, proposals_up: false, on_hide_proactivity_card: None, on_preempt_proposals: None, on_proposal_event: None, on_ocr_result: None, on_host_exited: None }
+  match p.win_host {
+    Some(h) => h.set_on_message(fn(msg : FileCardHostMessage) { p.route_event(FILE_CARD_WIN_GEN, msg) })
+    None => ()
+  }
+  p
 }
-fn FileCardPresenter::can_spawn(self : FileCardPresenter) -> Bool { !self.disposed && self.supported && (self.sans_io || (self.prog != "" && self.worker.is_some())) }
+fn FileCardPresenter::can_spawn(self : FileCardPresenter) -> Bool { !self.disposed && self.supported && (self.sans_io || self.win_host.is_some() || (self.prog != "" && self.worker.is_some())) }
 pub fn FileCardPresenter::set_helper_path(self : FileCardPresenter, prog : String) -> Unit { if self.supported { self.prog = prog } }
 pub fn FileCardPresenter::active_owner(self : FileCardPresenter) -> Option[FileCardOwner] { match self.slot { Some(s) => Some(s.owner); None => None } }
 pub fn FileCardPresenter::active_card_id(self : FileCardPresenter) -> Option[String] { match self.slot { Some(s) => Some(s.card_id); None => None } }
-pub fn FileCardPresenter::is_host_running(self : FileCardPresenter) -> Bool { self.host_state.is_running() }
-pub fn FileCardPresenter::prewarm(self : FileCardPresenter) -> Unit { if self.can_spawn() { self.proactivity_held = true; self.apply_effects(self.host_state.prewarm()) } }
+pub fn FileCardPresenter::is_host_running(self : FileCardPresenter) -> Bool { match self.win_host { Some(h) => h.wid > 0 || h.phase != FileCardWinPhase::Hidden; None => self.host_state.is_running() } }
+fn FileCardPresenter::dispatch_host(self : FileCardPresenter, cmd : MainToFileCardHost) -> Unit { match self.win_host { Some(h) => h.handle(cmd); None => self.apply_effects(self.host_state.send(cmd)) } }
+pub fn FileCardPresenter::prewarm(self : FileCardPresenter) -> Unit { if self.can_spawn() && self.win_host.is_none() { self.proactivity_held = true; self.apply_effects(self.host_state.prewarm()) } }
 pub fn FileCardPresenter::attach_proactivity(self : FileCardPresenter, on_hide : (String) -> Unit, on_preempt : () -> Unit, on_prop : (FileCardHostMessage) -> Unit, on_ocr : (String, Option[String]) -> Unit, on_exit : () -> Unit) -> Unit { self.on_hide_proactivity_card = Some(on_hide); self.on_preempt_proposals = Some(on_preempt); self.on_proposal_event = Some(on_prop); self.on_ocr_result = Some(on_ocr); self.on_host_exited = Some(on_exit) }
 pub fn FileCardPresenter::detach_proactivity(self : FileCardPresenter) -> Unit { self.on_hide_proactivity_card = None; self.on_preempt_proposals = None; self.on_proposal_event = None; self.on_ocr_result = None; self.on_host_exited = None }
 pub fn FileCardPresenter::send_host(self : FileCardPresenter, cmd : MainToFileCardHost) -> Unit {
@@ -54,28 +63,50 @@ pub fn FileCardPresenter::present_explicit_file(self : FileCardPresenter, card :
   if self.proposals_up { self.proposals_up = false; self.apply_effects(self.host_state.send(MainToFileCardHost::HideProposals(true))) }
   let prev = self.slot; self.slot = None; self.explicit_seq += 1
   let wire_id = "exp:" + self.explicit_seq.to_string()
-  let fx = self.host_state.send(MainToFileCardHost::Show(FileCardShow::{ ..card, card_id: wire_id }))
-  self.slot = Some(FileCardSlot::{ owner: FileCardOwner::Explicit, card_id: card.card_id, wire_card_id: wire_id, host_gen: self.host_state.current_generation(), dragging: false, on_event })
-  self.apply_effects(fx)
+  let wired = FileCardShow::{ ..card, card_id: wire_id }
+  match self.win_host {
+    Some(h) => {
+      self.slot = Some(FileCardSlot::{ owner: FileCardOwner::Explicit, card_id: card.card_id, wire_card_id: wire_id, host_gen: FILE_CARD_WIN_GEN, dragging: false, on_event })
+      h.handle(MainToFileCardHost::Show(wired))
+      // Synchronous `Skipped` (e.g. `no_room`) clears `self.slot`; reconcile atomically so an existing card is never
+      // orphaned and `CallDeliveryPresenter` never records a skipped card as active.
+      if !(self.slot is Some(cur) && cur.wire_card_id == wire_id) {
+        match prev {
+          Some(p) if h.active_wire_card_id() == Some(p.wire_card_id) => {
+            self.slot = Some(p)
+            if p.owner == FileCardOwner::Explicit { let _ = self.arbiter.request_explicit_file_card() }
+          }
+          Some(p) => emit_slot_closed(p.on_event, p.card_id, if p.owner == FileCardOwner::Explicit { "replaced" } else { "explicit_surface" })
+          None => ()
+        }
+        return false
+      }
+    }
+    None => {
+      let fx = self.host_state.send(MainToFileCardHost::Show(wired))
+      self.slot = Some(FileCardSlot::{ owner: FileCardOwner::Explicit, card_id: card.card_id, wire_card_id: wire_id, host_gen: self.host_state.current_generation(), dragging: false, on_event })
+      self.apply_effects(fx)
+    }
+  }
   if prev is Some(p) { emit_slot_closed(p.on_event, p.card_id, if p.owner == FileCardOwner::Explicit { "replaced" } else { "explicit_surface" }) }; true
 }
 fn FileCardPresenter::clear_slot(self : FileCardPresenter) -> Option[FileCardSlot] { let prev = self.slot; self.slot = None; if prev is Some(s) && s.owner == FileCardOwner::Explicit { self.arbiter.explicit_file_card_hidden() }; prev }
-fn FileCardPresenter::maybe_quit_idle_host(self : FileCardPresenter) -> Unit { if !self.proactivity_held && self.slot.is_none() && !self.proposals_up { self.apply_effects(self.host_state.send(MainToFileCardHost::Quit)) } }
+fn FileCardPresenter::maybe_quit_idle_host(self : FileCardPresenter) -> Unit { if self.win_host.is_none() && !self.proactivity_held && self.slot.is_none() && !self.proposals_up { self.apply_effects(self.host_state.send(MainToFileCardHost::Quit)) } }
 fn FileCardPresenter::close_explicit(self : FileCardPresenter, card_id : Option[String], immediate : Bool, reason : Option[String]) -> Bool {
   let s = match self.slot { Some(cur) if cur.owner == FileCardOwner::Explicit && (card_id.is_none() || card_id == Some(cur.card_id)) => cur; _ => return false }
-  let _ = self.clear_slot(); self.apply_effects(self.host_state.send(MainToFileCardHost::Hide(s.wire_card_id, immediate)))
+  let _ = self.clear_slot(); self.dispatch_host(MainToFileCardHost::Hide(s.wire_card_id, immediate))
   self.maybe_quit_idle_host(); emit_slot_closed(s.on_event, s.card_id, reason.unwrap_or("cancelled")); true
 }
 pub fn FileCardPresenter::hide_file(self : FileCardPresenter, owner : FileCardOwner, card_id : String, immediate~ : Bool = false, keep_slot~ : Bool = false) -> Bool {
   if owner == FileCardOwner::Explicit && !keep_slot { return self.close_explicit(Some(card_id), immediate, None) }
   let s = match self.slot { Some(cur) if cur.owner == owner && cur.card_id == card_id => cur; _ => return false }
   if !keep_slot { let _ = self.clear_slot() }
-  self.apply_effects(self.host_state.send(MainToFileCardHost::Hide(s.wire_card_id, immediate))); true
+  self.dispatch_host(MainToFileCardHost::Hide(s.wire_card_id, immediate)); true
 }
 pub fn FileCardPresenter::hide_explicit_file(self : FileCardPresenter, card_id~ : Option[String] = None, immediate~ : Bool = true, reason~ : Option[String] = None) -> Bool { self.close_explicit(card_id, immediate, reason) }
-pub fn FileCardPresenter::reposition_file(self : FileCardPresenter, o : FileCardOwner, id : String, r : SensorRect, p : Option[FileCardPlacement]) -> Unit { if self.slot is Some(s) && s.owner == o && s.card_id == id { self.apply_effects(self.host_state.send(MainToFileCardHost::Reposition(s.wire_card_id, r, p))) } }
-pub fn FileCardPresenter::update_mode(self : FileCardPresenter, o : FileCardOwner, id : String, l : String, n : String) -> Unit { if self.slot is Some(s) && s.owner == o && s.card_id == id { self.apply_effects(self.host_state.send(MainToFileCardHost::UpdateMode(s.wire_card_id, l, n))) } }
-pub fn FileCardPresenter::update_thumbnail(self : FileCardPresenter, o : FileCardOwner, id : String, png : String) -> Unit { if self.slot is Some(s) && s.owner == o && s.card_id == id { self.apply_effects(self.host_state.send(MainToFileCardHost::UpdateThumbnail(s.wire_card_id, png))) } }
+pub fn FileCardPresenter::reposition_file(self : FileCardPresenter, o : FileCardOwner, id : String, r : SensorRect, p : Option[FileCardPlacement]) -> Unit { if self.slot is Some(s) && s.owner == o && s.card_id == id { self.dispatch_host(MainToFileCardHost::Reposition(s.wire_card_id, r, p)) } }
+pub fn FileCardPresenter::update_mode(self : FileCardPresenter, o : FileCardOwner, id : String, l : String, n : String) -> Unit { if self.slot is Some(s) && s.owner == o && s.card_id == id { self.dispatch_host(MainToFileCardHost::UpdateMode(s.wire_card_id, l, n)) } }
+pub fn FileCardPresenter::update_thumbnail(self : FileCardPresenter, o : FileCardOwner, id : String, png : String) -> Unit { if self.slot is Some(s) && s.owner == o && s.card_id == id { self.dispatch_host(MainToFileCardHost::UpdateThumbnail(s.wire_card_id, png)) } }
 pub fn FileCardPresenter::set_explicit_surface(self : FileCardPresenter, surface : String, active : Bool) -> Unit {
   let (hide_fc, hide_exp, preempt_pf) = self.arbiter.set_explicit(surface, active)
   if hide_fc && self.on_hide_proactivity_card is Some(cb) { cb("explicit_surface") }
@@ -93,12 +124,21 @@ pub fn FileCardPresenter::dispose(self : FileCardPresenter) -> Unit {
   if !self.supported { return }
   self.disposed = true; self.proactivity_held = false
   let slot = self.clear_slot(); self.proposals_up = false
-  if self.active_link is Some((_, link)) { link.write(encode_main_to_file_card_host(MainToFileCardHost::Quit) + "\n"); link.end(); self.active_link = None }
-  let _ = self.host_state.send(MainToFileCardHost::Quit); if self.worker is Some(w) { w.close() }
+  match self.win_host {
+    Some(h) => h.dispose()
+    None => {
+      if self.active_link is Some((_, link)) { link.write(encode_main_to_file_card_host(MainToFileCardHost::Quit) + "\n"); link.end(); self.active_link = None }
+      let _ = self.host_state.send(MainToFileCardHost::Quit); if self.worker is Some(w) { w.close() }
+    }
+  }
   if slot is Some(s) && s.owner == FileCardOwner::Explicit { emit_slot_closed(s.on_event, s.card_id, "quit") }
 }
 pub fn FileCardPresenter::drain(self : FileCardPresenter) -> Unit {
-  if self.supported && self.worker is Some(w) { let _ = w.drain(fn(ev : FileCardWorkerEv) { match ev { FileCardWorkerEv::Line(g, l) => self.on_stdout_line(g, l); FileCardWorkerEv::Exited(g, _) => self.on_exited(g); FileCardWorkerEv::Diag(_, l) => hostapi::log("[file-card-host] " + l) } }) }
+  if !self.supported { return }
+  match self.win_host {
+    Some(h) => h.tick()
+    None => if self.worker is Some(w) { let _ = w.drain(fn(ev : FileCardWorkerEv) { match ev { FileCardWorkerEv::Line(g, l) => self.on_stdout_line(g, l); FileCardWorkerEv::Exited(g, _) => self.on_exited(g); FileCardWorkerEv::Diag(_, l) => hostapi::log("[file-card-host] " + l) } }) }
+  }
 }
 pub fn FileCardPresenter::on_stdout_line(self : FileCardPresenter, gen : Int, line : String) -> Unit { self.apply_effects(self.host_state.on_stdout_line(gen, line), event_gen=gen) }
 pub fn FileCardPresenter::on_exited(self : FileCardPresenter, gen : Int) -> Unit { self.apply_effects(self.host_state.on_exited(gen), event_gen=gen) }

@@ -683,16 +683,13 @@ fn BrowserAgentHost::open(self : BrowserAgentHost, op : AgentOp) -> Unit {
   if (self.now_ms)() >= op.expires { return failed(ba_time_up) }
   if !ui::browser_isolated_world_supported() { return failed("In-app browser automation requires an isolated script world.") }
   if signals::untracked(fn() { ui::window_put_away_of(0) }) { return failed("Comma's main window is unavailable for a browser tab.") }
-  let ui_state = self.bridge.model.ui
-  let before = signals::untracked(fn() { ui_state.browser_at.get() })
-  self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
-  let tab = signals::untracked(fn() { ui_state.browser_at.get() })
-  if tab == before || browser_agent_files.length() == 0 {
-    return failed("Opening an in-app browser tab is unavailable.")
-  }
+  if browser_agent_files.length() == 0 { return failed("Opening an in-app browser tab is unavailable.") }
+  // Reserve the tab id and create the native WebView before mutating AppModel so a failed creation leaves zero sidebar/tab disturbance.
+  let tab = self.bridge.model.reserve_browser_tab_id()
   let t = self.tab(tab, true)
   match browser_view_at(self.bridge, tab, url, browser_agent_files[0]) {
     Some(_) => {
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTabAt(tab, url)))
       op.phase = 1
       op.deadline = self.by(op, BA_OPEN_MS)
       t.op = Some(op)

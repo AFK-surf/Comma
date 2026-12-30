@@ -30,10 +30,10 @@ pub enum TrayClickRoute {
 
 ///|
 /// Pure routing table for tray icon activation (`hostapi::TrayActivate::kind`):
-/// - macOS + signed in: `"secondary"` (right click) -> existing tray menu; everything else -> chat panel.
-/// - macOS + signed out, or Windows / Linux: existing tray menu unchanged.
-pub fn tray_click_route(mac : Bool, signed_in : Bool, kind : String) -> TrayClickRoute {
-  if mac && signed_in {
+/// - macOS or Windows + signed in: `"secondary"` (right click) -> existing tray menu; everything else -> chat panel.
+/// - Signed out, guest, or Linux: existing tray menu unchanged.
+pub fn tray_click_route(mac : Bool, signed_in : Bool, kind : String, windows~ : Bool = false) -> TrayClickRoute {
+  if (mac || windows) && signed_in {
     if kind == "secondary" {
       TrayClickRoute::TrayMenu
     } else {
@@ -242,10 +242,9 @@ pub fn tray_chat_ports() -> TrayChatPorts {
 }
 
 ///|
-/// The ports the menu bar chat panel is installed with on `os`: macOS's alone. Elsewhere no panel host is made
-/// and the tray keeps its menu on either click.
+/// The ports the tray chat panel is installed with on `os`: macOS and Windows. Linux keeps its tray menu on either click.
 pub fn tray_chat_ports_for(os : DesktopOs) -> Option[TrayChatPorts] {
-  if os == DesktopOs::MacOS { Some(tray_chat_ports()) } else { None }
+  if os == DesktopOs::MacOS || os == DesktopOs::Windows { Some(tray_chat_ports()) } else { None }
 }
 
 let tray_chat_click_through : Array[(Double, Double, Double, Double)] = [(0.0, 0.0, 0.0, 0.0)]
@@ -268,14 +267,30 @@ struct TrayCallFly {
 }
 
 ///|
-/// Desktop host controller managing the macOS menu bar chat panel lifecycle, placement, hit rects, and status-item updates.
+/// Desktop host controller managing the macOS menu bar & Windows tray chat panel lifecycle, placement, hit rects, and
+/// (on macOS) status-item updates.
 pub struct TrayChatHost {
   pub mut wid : Int
   pub mut open : Bool
   pub mut closing : Bool
+  pub mut windows : Bool
   mut close_began_ms : Int64
   pub mut last_close_waited_ms : Int64
   pub mut blur_closed_at_ms : Int64
+  pub mut opened_at_ms : Int64
+  pub mut win_focus_granted : Bool
+  pub mut win_ever_focused : Bool
+  pub mut win_focus_checked : Bool
+  pub mut win_pointer_inside : Bool
+  mut win_no_fg_since_ms : Int64
+  pub mut win_live_scale : Double
+  mut win_scale_latched : Bool
+  mut win_env_seen : Option[(Double, Double, Double, Double, Double)]
+  mut win_env_probe : (Int) -> Option[(Double, Double, Double, Double, Double)]
+  mut win_move_to_cursor : (Int) -> Bool
+  mut win_focus_no_activate : Option[(Int) -> Bool]
+  mut on_open_changed : (Bool) -> Unit
+  mut explicit_reported : Bool
   pub mut last_frame : (Double, Double, Double, Double)
   pub mut last_activate_reason : String
   pub mut last_place_log : String
@@ -294,26 +309,44 @@ pub struct TrayChatHost {
   pub open_sig : signals::Signal[Bool]
   pub open_rev_sig : signals::Signal[Int]
   pub placement_sig : signals::Signal[comma_app::TrayChatPlacement]
+  pub win_placement_sig : signals::Signal[comma_app::TrayChatWinPlacement]
   pub call_mini_sig : signals::Signal[Option[(Double, Double, Double)]]
   ports : TrayChatPorts
 }
 
-pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports()) -> TrayChatHost {
+pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports(), windows~ : Bool = false) -> TrayChatHost {
   let open_sig = signals::signal(false)
   open_sig.set_broadcast(true)
   let open_rev_sig = signals::signal(0)
   open_rev_sig.set_broadcast(true)
   let placement_sig = signals::signal(comma_app::tray_chat_placement_default)
   placement_sig.set_broadcast(true)
+  let win_placement_sig = signals::signal(comma_app::tray_chat_win_placement_default)
+  win_placement_sig.set_broadcast(true)
   let call_mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(None)
   call_mini_sig.set_broadcast(true)
   TrayChatHost::{
     wid: 0,
     open: false,
     closing: false,
+    windows,
     close_began_ms: -1L,
     last_close_waited_ms: 0L,
     blur_closed_at_ms: -1L,
+    opened_at_ms: -1L,
+    win_focus_granted: false,
+    win_ever_focused: false,
+    win_focus_checked: false,
+    win_pointer_inside: false,
+    win_no_fg_since_ms: -1L,
+    win_live_scale: 0.0,
+    win_scale_latched: false,
+    win_env_seen: None,
+    win_env_probe: fn(_wid : Int) { None },
+    win_move_to_cursor: fn(_wid : Int) { false },
+    win_focus_no_activate: None,
+    on_open_changed: fn(_active : Bool) { () },
+    explicit_reported: false,
     last_frame: (0.0, 0.0, 0.0, 0.0),
     last_activate_reason: "",
     last_place_log: "",
@@ -331,9 +364,188 @@ pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports()) -> TrayChat
     open_sig,
     open_rev_sig,
     placement_sig,
+    win_placement_sig,
     call_mini_sig,
     ports,
   }
+}
+
+fn TrayChatHost::report_open_changed(self : TrayChatHost, active : Bool) -> Unit {
+  if self.explicit_reported != active {
+    self.explicit_reported = active
+    (self.on_open_changed)(active)
+  }
+}
+
+///|
+/// Switches the host between macOS status-bar flight mode (`false`) and Windows tray panel mode (`true`).
+pub fn TrayChatHost::set_windows(self : TrayChatHost, on : Bool) -> Unit {
+  self.windows = on
+}
+
+///|
+/// Registers a callback invoked whenever the panel transitions between open and closed (used on Windows to register
+/// `"tray_chat"` with `ActiveProposalArbiter::set_explicit`).
+pub fn TrayChatHost::set_on_open_changed(self : TrayChatHost, f : (Bool) -> Unit) -> Unit {
+  self.on_open_changed = f
+}
+
+///|
+/// Registers a per-frame environment probe returning `(work_x, work_y, work_w, work_h, scale)` for `wid` on Windows.
+pub fn TrayChatHost::set_win_env_probe(self : TrayChatHost, f : (Int) -> Option[(Double, Double, Double, Double, Double)]) -> Unit {
+  self.win_env_probe = f
+}
+
+///|
+/// Registers the hidden-phase monitor-landing hook (`ui::window_move_to_cursor_screen`) used on Windows before
+/// probing the target monitor's work area and committing final mixed-DPI frame coordinates.
+pub fn TrayChatHost::set_win_move_to_cursor(self : TrayChatHost, f : (Int) -> Bool) -> Unit {
+  self.win_move_to_cursor = f
+}
+
+///|
+/// Registers the Windows `ui::window_focus_no_activate(wid) -> Bool` hook so the host retains whether Windows
+/// actually granted foreground activation (when refused, `stepDownOnResign` drops `WS_EX_TOPMOST` and the 10 s
+/// no-foreground countdown runs whenever the pointer is outside the card).
+pub fn TrayChatHost::set_win_focus_no_activate(self : TrayChatHost, f : (Int) -> Bool) -> Unit {
+  self.win_focus_no_activate = Some(f)
+}
+
+///|
+/// Records the real pixel scale observed by `tray_chat_win_tree` on the secondary window's first real frame (and any
+/// subsequent DPI update), feeding `tray_chat_win_live_env` and latching the baseline scale in `win_env_seen`.
+pub fn TrayChatHost::on_win_scale(self : TrayChatHost, scale : Double) -> Unit {
+  if scale <= 0.0 {
+    return
+  }
+  self.win_live_scale = scale
+  if self.open && !self.win_scale_latched {
+    self.win_scale_latched = true
+    match self.win_env_seen {
+      Some((wx, wy, ww, wh, base_s)) if base_s <= 0.0 => self.win_env_seen = Some((wx, wy, ww, wh, scale))
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Records that the pointer entered the open Windows Tray Chat panel, pausing the 10 s no-foreground auto-close
+/// timer only while the pointer remains inside the card.
+pub fn TrayChatHost::on_pointer_entered(self : TrayChatHost) -> Unit {
+  if self.open {
+    self.win_pointer_inside = true
+    self.win_no_fg_since_ms = -1L
+  }
+}
+
+///|
+/// Records that the pointer left the open Windows Tray Chat panel: if Windows refused foreground activation,
+/// immediately resumes a fresh 10 s auto-close countdown so the panel never stays pinned on screen indefinitely.
+pub fn TrayChatHost::on_pointer_left(self : TrayChatHost, mono_ms : Int64) -> Unit {
+  if self.open {
+    self.win_pointer_inside = false
+    if !self.win_ever_focused {
+      self.win_no_fg_since_ms = mono_ms
+      (self.ports.wake_after)(TRAY_WIN_NO_FG_AUTOCLOSE_MS.to_double() + 20.0)
+    }
+  }
+}
+
+///|
+/// Immediately hides the Windows Tray Chat panel in 0 ms (e.g. display, DPI, lock screen, or taskbar work-area
+/// changed while open) so the next click recomputes placement cleanly.
+pub fn TrayChatHost::close_instant(self : TrayChatHost, reason~ : String = "env_changed") -> Unit {
+  if !self.open && !self.closing {
+    return
+  }
+  self.open = false
+  self.closing = false
+  self.close_began_ms = -1L
+  self.opened_at_ms = -1L
+  self.win_focus_granted = false
+  self.win_pointer_inside = false
+  self.win_no_fg_since_ms = -1L
+  self.win_scale_latched = false
+  self.win_env_seen = None
+  self.last_activate_reason = reason
+  self.report_open_changed(false)
+  if signals::untracked(fn() { self.open_sig.get() }) {
+    comma_ui::cause(fn() { self.open_sig.set(false) })
+  }
+  if self.wid > 0 {
+    (self.ports.set_hit_rects)(self.wid, tray_chat_click_through)
+    (self.ports.ignores_mouse)(self.wid, true)
+    (self.ports.set_visible)(self.wid, false)
+  }
+}
+
+///|
+/// Per-frame Windows watchdog while the panel is open:
+/// - closes in 0 ms when display / DPI / taskbar work area changes;
+/// - checks foreground activation after 300 ms without re-stealing focus, pauses the 10 s auto-close timer only while
+///   the pointer is inside the card, and resumes it on pointer leave so an unfocused panel never stays pinned on screen.
+/// Returns `true` when this call closed the panel.
+pub fn TrayChatHost::win_watch(self : TrayChatHost, mono_ms : Int64) -> Bool {
+  if !self.windows || !self.open {
+    return false
+  }
+  if self.wid > 0 {
+    match (self.win_env_probe)(self.wid) {
+      Some(cur) => match self.win_env_seen {
+        Some(base) => {
+          if base.4 <= 0.0 && cur.4 > 0.0 {
+            self.win_env_seen = Some((base.0, base.1, base.2, base.3, cur.4))
+            self.win_scale_latched = true
+            if tray_chat_win_env_changed((base.0, base.1, base.2, base.3, 0.0), cur) {
+              self.close_instant(reason="env_changed")
+              return true
+            }
+          } else if tray_chat_win_env_changed(base, cur) {
+            self.close_instant(reason="env_changed")
+            return true
+          }
+        }
+        None => {
+          self.win_env_seen = Some(cur)
+          if cur.4 > 0.0 {
+            self.win_scale_latched = true
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if self.focused() {
+    self.win_ever_focused = true
+    self.win_focus_granted = true
+    self.win_no_fg_since_ms = -1L
+  }
+  if !self.win_ever_focused && self.opened_at_ms >= 0L {
+    let since_open = mono_ms - self.opened_at_ms
+    if !self.win_focus_checked && since_open >= TRAY_WIN_FOCUS_CHECK_MS {
+      self.win_focus_checked = true
+    }
+    if !self.win_pointer_inside {
+      if self.win_no_fg_since_ms < 0L {
+        self.win_no_fg_since_ms = mono_ms
+      }
+      let idle = mono_ms - self.win_no_fg_since_ms
+      if idle >= TRAY_WIN_NO_FG_AUTOCLOSE_MS {
+        self.last_activate_reason = "no_focus_timeout"
+        self.begin_close()
+        return true
+      }
+      let rem_close = TRAY_WIN_NO_FG_AUTOCLOSE_MS - idle
+      let next_wait = if !self.win_focus_checked {
+        let rem_check = TRAY_WIN_FOCUS_CHECK_MS - since_open
+        if rem_check < rem_close { rem_check } else { rem_close }
+      } else {
+        rem_close
+      }
+      (self.ports.wake_after)((if next_wait > 0L { next_wait } else { 1L }).to_double() + 20.0)
+    }
+  }
+  false
 }
 
 ///|
@@ -581,8 +793,26 @@ pub fn TrayChatHost::begin_close(self : TrayChatHost) -> Unit {
     return
   }
   self.close_began_ms = -1L
+  self.opened_at_ms = -1L
+  self.win_focus_granted = false
+  self.win_pointer_inside = false
+  self.win_no_fg_since_ms = -1L
+  self.win_scale_latched = false
+  self.win_env_seen = None
   self.open = false
   self.closing = true
+  self.report_open_changed(false)
+  if self.windows {
+    // On Windows, keep the card hit rect & `ignores_mouse=false` active during the 80 ms fade-out tail so clicks are
+    // swallowed (zero click-through to underlying apps) while `tray_chat_win_tree` disables internal actions; hit rects
+    // and mouse pass-through are cleared in `on_close_finished` / `close_instant`.
+    comma_ui::cause(fn() {
+      if signals::untracked(fn() { self.open_sig.get() }) {
+        self.open_sig.set(false)
+      }
+    })
+    return
+  }
   if self.wid > 0 {
     (self.ports.set_hit_rects)(self.wid, tray_chat_click_through)
     (self.ports.ignores_mouse)(self.wid, true)
@@ -690,18 +920,20 @@ pub fn TrayChatHost::on_close_finished(self : TrayChatHost) -> Unit {
     return
   }
   self.closing = false
-  match self.fly {
-    Some(fl) => {
-      self.fly = None
-      self.fly_restored = false
-      self.commit_call_landed(fl, Some(false))
-    }
-    None => if self.fly_restored {
-      self.fly_restored = false
-    } else if self.call_shown is Some(_) {
-      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(pressed=false))
-    } else {
-      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+  if !self.windows {
+    match self.fly {
+      Some(fl) => {
+        self.fly = None
+        self.fly_restored = false
+        self.commit_call_landed(fl, Some(false))
+      }
+      None => if self.fly_restored {
+        self.fly_restored = false
+      } else if self.call_shown is Some(_) {
+        let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(pressed=false))
+      } else {
+        let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+      }
     }
   }
   if self.wid > 0 {
@@ -709,7 +941,7 @@ pub fn TrayChatHost::on_close_finished(self : TrayChatHost) -> Unit {
     (self.ports.ignores_mouse)(self.wid, true)
     (self.ports.set_visible)(self.wid, false)
   }
-  if signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
+  if !self.windows && signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
     comma_ui::cause(fn() { self.call_mini_sig.set(None) })
   }
 }
@@ -722,6 +954,12 @@ pub fn TrayChatHost::close_panel(self : TrayChatHost) -> Unit {
   let had_capsule = self.call_shown is Some(_) || self.fly is Some(_)
   self.open = false
   self.closing = false
+  self.opened_at_ms = -1L
+  self.win_focus_granted = false
+  self.win_pointer_inside = false
+  self.win_no_fg_since_ms = -1L
+  self.win_scale_latched = false
+  self.win_env_seen = None
   self.call_shown = None
   self.call_shown_w = 0.0
   self.fly = None
@@ -730,10 +968,11 @@ pub fn TrayChatHost::close_panel(self : TrayChatHost) -> Unit {
   self.call_tries = 0
   self.call_retry_at = 0L
   self.call_refused = false
+  self.report_open_changed(false)
   if signals::untracked(fn() { self.open_sig.get() }) {
     self.open_sig.set(false)
   }
-  if signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
+  if !self.windows && signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
     self.call_mini_sig.set(None)
   }
   if self.wid > 0 {
@@ -743,10 +982,12 @@ pub fn TrayChatHost::close_panel(self : TrayChatHost) -> Unit {
     (self.ports.close)(self.wid)
   }
   self.wid = 0
-  if had_capsule {
-    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=false))
-  } else if was_active {
-    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+  if !self.windows {
+    if had_capsule {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=false))
+    } else if was_active {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+    }
   }
 }
 
@@ -761,6 +1002,12 @@ pub fn TrayChatHost::host_closed(self : TrayChatHost, wid : Int) -> Unit {
   self.wid = 0
   self.open = false
   self.closing = false
+  self.opened_at_ms = -1L
+  self.win_focus_granted = false
+  self.win_pointer_inside = false
+  self.win_no_fg_since_ms = -1L
+  self.win_scale_latched = false
+  self.win_env_seen = None
   self.call_shown = None
   self.call_shown_w = 0.0
   self.fly = None
@@ -769,16 +1016,19 @@ pub fn TrayChatHost::host_closed(self : TrayChatHost, wid : Int) -> Unit {
   self.call_tries = 0
   self.call_retry_at = 0L
   self.call_refused = false
+  self.report_open_changed(false)
   if signals::untracked(fn() { self.open_sig.get() }) {
     self.open_sig.set(false)
   }
-  if signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
+  if !self.windows && signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
     self.call_mini_sig.set(None)
   }
-  if had_capsule {
-    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=false))
-  } else if was_active {
-    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+  if !self.windows {
+    if had_capsule {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=false))
+    } else if was_active {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+    }
   }
 }
 
@@ -795,10 +1045,153 @@ pub fn TrayChatHost::on_blur(self : TrayChatHost, wid : Int, now_ms : Int64) -> 
 }
 
 ///|
-/// Handles left-click activation on the macOS status item: toggles the chat panel open/closed with blur debounce,
-/// and smoothly reverses mid-close clicks back to open without jumping.
+/// Handles left-click / keyboard activation on the tray icon: toggles the chat panel open/closed with blur debounce
+/// (and 500 ms double-click guard on Windows), reversing mid-close clicks back to open without jumping.
 pub fn TrayChatHost::on_activate(self : TrayChatHost, ev : hostapi::TrayActivate, now_ms : Int64) -> Bool {
   let since = if self.blur_closed_at_ms >= 0L { now_ms - self.blur_closed_at_ms } else { -1L }
+  if self.windows {
+    if self.open {
+      if self.opened_at_ms >= 0L && now_ms - self.opened_at_ms < TRAY_WIN_DOUBLE_CLICK_GUARD_MS {
+        self.last_activate_reason = "double_click_ignored"
+        return false
+      }
+      self.last_activate_reason = "toggled_closed"
+      self.begin_close()
+      return false
+    }
+    if since >= 0L && since < TRAY_RECLICK_DEBOUNCE_MS {
+      self.last_activate_reason = "debounced"
+      return false
+    }
+    let was_closing = self.closing
+    let has_ev_work = ev.work_w > 0.0 && ev.work_h > 0.0
+    let mut p = if was_closing && !has_ev_work {
+      signals::untracked(fn() { self.win_placement_sig.get() })
+    } else {
+      tray_chat_placement_win(ev)
+    }
+    let (open_x, open_y) = tray_chat_win_safe_open_origin(p, ev)
+    let open_origin_clamped = (open_x - p.win_x).abs() > 1e-6 || (open_y - p.win_y).abs() > 1e-6
+    let mut just_opened = false
+    if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
+      self.wid = (self.ports.open)(tray_chat_win_spec(open_x, open_y, p.win_w, p.win_h))
+      just_opened = true
+    }
+    if self.wid <= 0 {
+      self.last_activate_reason = "open_failed"
+      return false
+    }
+    // Reset prior session's observed live scale before probing so a previous monitor's DPI never poisons this open.
+    self.win_live_scale = 0.0
+    self.win_scale_latched = false
+    // Hidden-phase mixed-DPI landing ONLY when the panel is not already visible in its 80 ms closing tail, activation
+    // was not keyboard-driven, and `ev` does not already carry icon-screen work area (prevents keyboard activation on
+    // primary monitor from jumping to a secondary monitor holding the cursor, and prevents closing-tail reopens from
+    // flashing to `(0, 0)`).
+    let need_cursor_land = !was_closing && ev.kind != "keyboard" && !tray_chat_win_icon_on_work(ev)
+    let mut moved = false
+    let mut probed_env : Option[(Double, Double, Double, Double, Double)] = None
+    let mut ev_eff = ev
+    if need_cursor_land {
+      moved = (self.win_move_to_cursor)(self.wid)
+      probed_env = (self.win_env_probe)(self.wid)
+      match probed_env {
+        Some(pe) => {
+          ev_eff = tray_chat_win_reconcile_ev(ev, pe)
+          p = tray_chat_placement_win(ev_eff)
+        }
+        None => ()
+      }
+    } else if !was_closing && !has_ev_work {
+      // Keyboard activation without work area: probe current window monitor without moving to cursor.
+      probed_env = (self.win_env_probe)(self.wid)
+      match probed_env {
+        Some(pe) => {
+          ev_eff = tray_chat_win_reconcile_ev(ev, pe)
+          p = tray_chat_placement_win(ev_eff)
+        }
+        None => ()
+      }
+    }
+    let frame = (p.win_x, p.win_y, p.win_w, p.win_h)
+    let (land_x, land_y) = tray_chat_win_safe_open_origin(p, ev_eff)
+    let land_clamped = (land_x - p.win_x).abs() > 1e-6 || (land_y - p.win_y).abs() > 1e-6
+    let raw_compact = comma_app::TRAY_CHAT_HEADER_HEIGHT + comma_app::TRAY_CHAT_COMPOSER_DEFAULT_H + comma_app::TRAY_CHAT_COMPOSER_PAD
+    let init_compact_h = if raw_compact > p.expanded_h { p.expanded_h } else { raw_compact }
+    let init_top = comma_app::tray_chat_win_shell_top(p.panel_y, p.expanded_h, init_compact_h, p.anchor_bottom)
+    // On warm hidden reopen across monitors, if outer shadow padding puts `(win_x, win_y)` outside `ev_eff.work`,
+    // first land inside the target work area so `panel_dip_scale` hits `tray_last_mon` and moves the HWND onto the
+    // target monitor's DPI before applying the final shadow-padded frame.
+    let mut warm_landed = false
+    if !just_opened && !was_closing && !moved && land_clamped && ev_eff.work_w > 0.0 && ev_eff.work_h > 0.0 {
+      (self.ports.set_frame)(self.wid, land_x, land_y, p.win_w, p.win_h)
+      warm_landed = true
+    }
+    if (just_opened && (open_origin_clamped || moved || probed_env is Some(_))) ||
+      (!just_opened && (warm_landed || moved || frame != self.last_frame)) {
+      (self.ports.set_frame)(self.wid, p.win_x, p.win_y, p.win_w, p.win_h)
+    }
+    (self.ports.set_hit_rects)(self.wid, [(p.panel_x, init_top, p.panel_w, init_compact_h)])
+    (self.ports.set_visible)(self.wid, true)
+    (self.ports.ignores_mouse)(self.wid, false)
+    let focus_ok = match self.win_focus_no_activate {
+      Some(f) => f(self.wid)
+      None => {
+        (self.ports.focus_no_activate)(self.wid)
+        self.focused()
+      }
+    }
+    self.open = true
+    self.closing = false
+    self.blur_closed_at_ms = -1L
+    self.opened_at_ms = now_ms
+    self.win_focus_granted = focus_ok
+    self.win_ever_focused = focus_ok && self.focused()
+    self.win_focus_checked = false
+    self.win_pointer_inside = false
+    self.win_no_fg_since_ms = if self.win_ever_focused { -1L } else { now_ms }
+    // Anchor `win_env_seen` to `win_env_probe(wid)`'s own post-frame reading so `win_watch` compares apples to apples
+    // (never false-closing on frame 1 when `TrayActivate`'s work area differs from `screen_work_area(wid)`).
+    let base_env = match probed_env {
+      Some(env) => Some(env)
+      None => (self.win_env_probe)(self.wid)
+    }
+    self.win_env_seen = match base_env {
+      Some(env) => {
+        if env.4 > 0.0 {
+          self.win_scale_latched = true
+        }
+        Some(env)
+      }
+      None => if ev_eff.work_w > 0.0 && ev_eff.work_h > 0.0 {
+        Some((ev_eff.work_x, ev_eff.work_y, ev_eff.work_w, ev_eff.work_h, 0.0))
+      } else {
+        None
+      }
+    }
+    self.last_frame = frame
+    self.last_activate_reason = if was_closing { "reopened_mid_close" } else { "opened" }
+    self.last_place_log = "tray_chat_win_place ev=" + tray_fmt_rect4(ev_eff.x, ev_eff.y, ev_eff.w, ev_eff.h)
+      + " work=" + tray_fmt_rect4(ev_eff.work_x, ev_eff.work_y, ev_eff.work_w, ev_eff.work_h)
+      + " win=" + tray_fmt_rect4(p.win_x, p.win_y, p.win_w, p.win_h)
+      + " anchor_bottom=" + p.anchor_bottom.to_string()
+    self.report_open_changed(true)
+    comma_ui::cause(fn() {
+      signals::batch(fn() {
+        if signals::untracked(fn() { self.win_placement_sig.get() }) != p {
+          self.win_placement_sig.set(p)
+        }
+        self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
+        if !signals::untracked(fn() { self.open_sig.get() }) {
+          self.open_sig.set(true)
+        }
+      })
+    })
+    if !self.win_ever_focused {
+      (self.ports.wake_after)(TRAY_WIN_FOCUS_CHECK_MS.to_double() + 20.0)
+    }
+    return true
+  }
   if self.open {
     self.last_activate_reason = "toggled_closed"
     self.begin_close()

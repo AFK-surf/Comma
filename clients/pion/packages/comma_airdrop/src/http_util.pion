@@ -1,0 +1,391 @@
+///| Streaming HTTP/1.1 framing helpers over `ConnPort` using `pion-packages/http1`.
+///| Enforces 16 KiB header cap, CL+TE smuggling rejection, and bounded control body reads.
+
+import "http1"
+
+pub struct BufferedConn {
+  pub conn : ConnPort
+  priv mut buf : Bytes
+  priv mut pos : Int
+}
+
+pub fn BufferedConn::new(conn : ConnPort) -> BufferedConn {
+  BufferedConn::{ conn: conn, buf: Bytes::new(0), pos: 0 }
+}
+
+pub fn BufferedConn::buffered_len(self : BufferedConn) -> Int {
+  self.buf.length() - self.pos
+}
+
+pub fn BufferedConn::take_buffered(self : BufferedConn, max_bytes : Int) -> Bytes {
+  let avail = self.buf.length() - self.pos
+  if avail <= 0 || max_bytes <= 0 {
+    return Bytes::new(0)
+  }
+  let take = if avail < max_bytes { avail } else { max_bytes }
+  let out = self.buf.slice(self.pos, self.pos + take)
+  self.pos = self.pos + take
+  if self.pos >= self.buf.length() {
+    self.buf = Bytes::new(0)
+    self.pos = 0
+  }
+  out
+}
+
+pub fn BufferedConn::read_more(
+  self : BufferedConn,
+  max_bytes : Int,
+  timeout_ms : Int64,
+) -> Result[Bytes, AirDropError] {
+  let avail = self.buf.length() - self.pos
+  if avail > 0 {
+    return Ok(self.take_buffered(max_bytes))
+  }
+  (self.conn.read)(max_bytes, timeout_ms)
+}
+
+fn BufferedConn::append_bytes(self : BufferedConn, data : Bytes) -> Unit {
+  let avail = self.buf.length() - self.pos
+  if avail <= 0 {
+    self.buf = data
+    self.pos = 0
+    return ()
+  }
+  let out = Bytes::new(avail + data.length())
+  self.buf.blit_to(out, self.pos, 0, avail)
+  data.blit_to(out, 0, avail, data.length())
+  self.buf = out
+  self.pos = 0
+}
+
+fn airdrop_http_limits() -> http1::Limits {
+  http1::Limits::{
+    max_headers: 64,
+    max_header_bytes: MAX_HEADER_BYTES.to_int64(),
+    max_uri_bytes: 2048L,
+    max_chunk_size: MAX_UPLOAD_BYTES,
+    max_chunk_ext_bytes: 1024L,
+    max_trailers: 16,
+    max_sse_event_bytes: 65536L,
+    max_sse_line_bytes: 16384L,
+  }
+}
+
+///| Read and parse an HTTP/1.1 request head (max 16 KiB).
+///| Returns `Ok(None)` on clean EOF before any bytes of the next request arrive.
+pub fn BufferedConn::read_request_head(
+  self : BufferedConn,
+  timeout_ms : Int64,
+) -> Result[Option[http1::Request], AirDropError] {
+  let limits = airdrop_http_limits()
+  while true {
+    let avail = self.buf.length() - self.pos
+    if avail > 0 {
+      let slice = if self.pos == 0 { self.buf } else { self.buf.slice(self.pos, self.buf.length()) }
+      match http1::parse_request_with_limits(slice, limits) {
+        Ok(http1::ParseStatus::Complete(req, consumed)) => {
+          self.pos = self.pos + consumed
+          if self.pos >= self.buf.length() {
+            self.buf = Bytes::new(0)
+            self.pos = 0
+          }
+          return Ok(Some(req))
+        }
+        Ok(http1::ParseStatus::Partial) => {
+          if avail >= MAX_HEADER_BYTES {
+            return Err(AirDropError::InvalidProtocol("HTTP request header exceeds 16 KiB"))
+          }
+        }
+        Err(http1::HttpError::HeaderTooLarge) =>
+          return Err(AirDropError::InvalidProtocol("HTTP request header exceeds 16 KiB"))
+        Err(http1::HttpError::AmbiguousFraming) =>
+          return Err(AirDropError::InvalidProtocol("ambiguous Content-Length and Transfer-Encoding"))
+        Err(e) =>
+          return Err(AirDropError::InvalidProtocol(http1::http_error_string(e)))
+      }
+    }
+    let chunk = (self.conn.read)(4096, timeout_ms)?
+    if chunk.length() == 0 {
+      if self.buffered_len() == 0 {
+        return Ok(None)
+      }
+      return Err(AirDropError::InvalidProtocol("unexpected EOF while reading HTTP request header"))
+    }
+    self.append_bytes(chunk)
+    if self.buffered_len() > MAX_HEADER_BYTES + 4096 {
+      return Err(AirDropError::InvalidProtocol("HTTP request header exceeds 16 KiB"))
+    }
+  }
+  Ok(None)
+}
+
+///| Read and parse an HTTP/1.1 response head (max 16 KiB), skipping any `100 Continue` interim responses.
+pub fn BufferedConn::read_response_head(
+  self : BufferedConn,
+  timeout_ms : Int64,
+) -> Result[http1::Response, AirDropError] {
+  let limits = airdrop_http_limits()
+  while true {
+    let avail = self.buf.length() - self.pos
+    if avail > 0 {
+      let slice = if self.pos == 0 { self.buf } else { self.buf.slice(self.pos, self.buf.length()) }
+      match http1::parse_response_with_limits(slice, limits) {
+        Ok(http1::ParseStatus::Complete(resp, consumed)) => {
+          self.pos = self.pos + consumed
+          if self.pos >= self.buf.length() {
+            self.buf = Bytes::new(0)
+            self.pos = 0
+          }
+          if resp.status == 100 {
+            continue
+          }
+          return Ok(resp)
+        }
+        Ok(http1::ParseStatus::Partial) => {
+          if avail >= MAX_HEADER_BYTES {
+            return Err(AirDropError::InvalidProtocol("HTTP response header exceeds 16 KiB"))
+          }
+        }
+        Err(e) =>
+          return Err(AirDropError::InvalidProtocol(http1::http_error_string(e)))
+      }
+    }
+    let chunk = (self.conn.read)(4096, timeout_ms)?
+    if chunk.length() == 0 {
+      return Err(AirDropError::InvalidProtocol("unexpected EOF while reading HTTP response header"))
+    }
+    self.append_bytes(chunk)
+  }
+  Err(AirDropError::InvalidProtocol("unreachable"))
+}
+
+fn concat_parts(parts : Array[Bytes], total : Int) -> Bytes {
+  let out = Bytes::new(total)
+  let mut off = 0
+  for p in parts {
+    p.blit_to(out, 0, off, p.length())
+    off = off + p.length()
+  }
+  out
+}
+
+///| Read a bounded HTTP message body (Content-Length, Chunked, or empty) up to `max_bytes`.
+pub fn BufferedConn::read_bounded_body(
+  self : BufferedConn,
+  framing : http1::Framing,
+  max_bytes : Int,
+  timeout_ms : Int64,
+) -> Result[Bytes, AirDropError] {
+  match framing {
+    http1::Framing::None => Ok(Bytes::new(0))
+    http1::Framing::ContentLength(cl) => {
+      if cl < 0L {
+        return Err(AirDropError::InvalidProtocol("negative Content-Length"))
+      }
+      if cl > max_bytes.to_int64() {
+        return Err(AirDropError::SizeLimitExceeded("body exceeds limit"))
+      }
+      let want = cl.to_int()
+      let parts : Array[Bytes] = []
+      let mut got = 0
+      while got < want {
+        let need = want - got
+        let take = if need < 65536 { need } else { 65536 }
+        let chunk = self.read_more(take, timeout_ms)?
+        if chunk.length() == 0 {
+          return Err(AirDropError::InvalidProtocol("unexpected EOF reading Content-Length body"))
+        }
+        parts.push(chunk)
+        got = got + chunk.length()
+      }
+      Ok(concat_parts(parts, got))
+    }
+    http1::Framing::Chunked => {
+      let dec = http1::ChunkedDecoder::with_limits(airdrop_http_limits())
+      let parts : Array[Bytes] = []
+      let mut total = 0
+      while !dec.is_done() {
+        let step = match dec.next() {
+          Ok(s) => s
+          Err(e) => return Err(AirDropError::InvalidProtocol(http1::http_error_string(e)))
+        }
+        match step {
+          http1::ChunkStep::Data(d) => {
+            if total + d.length() > max_bytes {
+              return Err(AirDropError::SizeLimitExceeded("chunked body exceeds limit"))
+            }
+            if d.length() > 0 {
+              parts.push(d)
+              total = total + d.length()
+            }
+          }
+          http1::ChunkStep::Done(_) => {
+            let rem = dec.take_remaining()
+            if rem.length() > 0 {
+              self.prepend_bytes(rem)
+            }
+            break
+          }
+          http1::ChunkStep::NeedMore => {
+            let chunk = self.read_more(16384, timeout_ms)?
+            if chunk.length() == 0 {
+              return Err(AirDropError::InvalidProtocol("unexpected EOF reading chunked body"))
+            }
+            dec.feed(chunk)
+          }
+        }
+      }
+      Ok(concat_parts(parts, total))
+    }
+  }
+}
+
+fn BufferedConn::prepend_bytes(self : BufferedConn, data : Bytes) -> Unit {
+  if data.length() == 0 {
+    return ()
+  }
+  let avail = self.buf.length() - self.pos
+  let out = Bytes::new(data.length() + avail)
+  data.blit_to(out, 0, 0, data.length())
+  if avail > 0 {
+    self.buf.blit_to(out, self.pos, data.length(), avail)
+  }
+  self.buf = out
+  self.pos = 0
+}
+
+pub fn http_reason(status : Int) -> String {
+  match status {
+    100 => "Continue"
+    200 => "OK"
+    400 => "Bad Request"
+    401 => "Unauthorized"
+    403 => "Forbidden"
+    404 => "Not Found"
+    405 => "Method Not Allowed"
+    413 => "Payload Too Large"
+    415 => "Unsupported Media Type"
+    422 => "Unprocessable Entity"
+    500 => "Internal Server Error"
+    _ => "Error"
+  }
+}
+
+pub fn send_http_response(
+  conn : ConnPort,
+  status : Int,
+  content_type : Option[String],
+  body : Bytes,
+  close : Bool,
+) -> Result[Unit, AirDropError] {
+  let headers : Array[http1::Header] = []
+  if status != 100 {
+    headers.push(http1::Header::new("Content-Length", body.length().to_string()))
+    match content_type {
+      Some(ct) => headers.push(http1::Header::new("Content-Type", ct))
+      None => ()
+    }
+    if close {
+      headers.push(http1::Header::new("Connection", "close"))
+    } else {
+      headers.push(http1::Header::new("Connection", "keep-alive"))
+    }
+  }
+  let head = match http1::encode_response(http1::Version::Http11, status, http_reason(status), headers) {
+    Ok(b) => b
+    Err(e) => return Err(AirDropError::InvalidProtocol(http1::http_error_string(e)))
+  }
+  (conn.write)(head)?
+  if body.length() > 0 && status != 100 {
+    (conn.write)(body)?
+  }
+  Ok(())
+}
+
+pub fn send_http_request(
+  conn : ConnPort,
+  method : String,
+  path : String,
+  extra_headers : Array[http1::Header],
+  body : Bytes,
+) -> Result[Unit, AirDropError] {
+  let headers : Array[http1::Header] = [
+    http1::Header::new("Host", "localhost"),
+    http1::Header::new("User-Agent", "AirDrop/1.0"),
+  ]
+  let mut has_te = false
+  for h in extra_headers {
+    if ascii_lower(h.name) == "transfer-encoding" {
+      has_te = true
+    }
+    headers.push(h)
+  }
+  if !has_te {
+    headers.push(http1::Header::new("Content-Length", body.length().to_string()))
+  }
+  let head = match http1::encode_request(method, path, http1::Version::Http11, headers) {
+    Ok(b) => b
+    Err(e) => return Err(AirDropError::InvalidProtocol(http1::http_error_string(e)))
+  }
+  (conn.write)(head)?
+  if body.length() > 0 {
+    (conn.write)(body)?
+  }
+  Ok(())
+}
+
+fn int_to_hex_lower(n : Int) -> String {
+  if n == 0 {
+    return "0"
+  }
+  let digits : Array[Byte] = []
+  let mut v = n
+  while v > 0 {
+    digits.push(hex_nibble(v & 0x0F))
+    v = v >> 4
+  }
+  let len = digits.length()
+  let out = Bytes::new(len)
+  let mut i = 0
+  while i < len {
+    out[i] = digits[len - 1 - i]
+    i = i + 1
+  }
+  out.to_string()
+}
+
+pub fn send_http_chunk(conn : ConnPort, data : Bytes) -> Result[Unit, AirDropError] {
+  if data.length() == 0 {
+    return Ok(())
+  }
+  let prefix = (int_to_hex_lower(data.length()) + "\r\n").to_bytes()
+  (conn.write)(prefix)?
+  (conn.write)(data)?
+  (conn.write)("\r\n".to_bytes())
+}
+
+pub fn send_http_chunk_end(conn : ConnPort) -> Result[Unit, AirDropError] {
+  (conn.write)("0\r\n\r\n".to_bytes())
+}
+
+pub fn strip_media_type(raw : String) -> String {
+  let len = raw.length()
+  let mut end = len
+  let mut i = 0
+  while i < len {
+    if raw.code_unit_at(i) == 59 { // ';'
+      end = i
+      break
+    }
+    i = i + 1
+  }
+  // Trim ASCII whitespace
+  let mut start = 0
+  while start < end && (raw.code_unit_at(start) == 32 || raw.code_unit_at(start) == 9) {
+    start = start + 1
+  }
+  while end > start && (raw.code_unit_at(end - 1) == 32 || raw.code_unit_at(end - 1) == 9) {
+    end = end - 1
+  }
+  ascii_lower(raw.slice(start, end))
+}

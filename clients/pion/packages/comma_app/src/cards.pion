@@ -398,6 +398,7 @@ fn other_row(parent : view::View, m : comma_app_state::AppModel, id : String, mu
             }
           },
           size_by=fn() { role.size },
+          weight=comma_tokens::weight_regular,
           line=role.line,
           colors_by=fn() {
             let c = comma_ui::colors()
@@ -1146,6 +1147,7 @@ fn secret_input_node(
           edited=edited,
           submitted=submitted,
           size_by=fn() { comma_tokens::type_small.size },
+          weight=comma_tokens::weight_regular,
           line=comma_tokens::type_small.line,
           colors_by=fn() {
             let c = comma_ui::colors()
@@ -1537,6 +1539,8 @@ fn ask_fields(
   })
 }
 
+let ab_card_mount_serial : signals::Ref[Int] = signals::ref_new(0)
+
 fn card_browser_site_label(url : String) -> String {
   let trimmed = url.trim()
   if trimmed == "" {
@@ -1764,22 +1768,48 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
               Some(h) if h.agent_id == agent_id && h.session_id == session_id && h.workspace_id != "" => Some(h)
               _ => match st.binding {
                 Some(b) if b.agent_id == agent_id && b.session_id == session_id && b.workspace_id != "" => Some(b)
-                _ => None
+                _ => {
+                  let ws = m.ui.workspace_id.get()
+                  if ws == "" {
+                    None
+                  } else {
+                    let conv_id = match m.route.get() {
+                      comma_app_state::Route::Tasks(_, _, Some(tid)) => tid
+                      comma_app_state::Route::InboxOpen(cid) => cid
+                      comma_app_state::Route::Home => m.more.home_conversation.get()
+                      _ => ""
+                    }
+                    Some(comma_app_state::AgentBrowserBinding::{
+                      workspace_id: ws,
+                      agent_id,
+                      session_id,
+                      conversation_id: conv_id,
+                      participant_id: "",
+                      shared_storage: false,
+                    })
+                  }
+                }
               }
             }
           }
+          ab_card_mount_serial.v = ab_card_mount_serial.v + 1
+          let my_mount_id = ab_card_mount_serial.v
           let opened_binding : signals::Ref[Option[comma_app_state::AgentBrowserBinding]] = signals::ref_new(None)
           card.reacts(
             fn() { find_binding(m.agent_browser.get()) },
             fn(found : Option[comma_app_state::AgentBrowserBinding]) -> Unit {
               match found {
                 Some(b) => {
-                  if opened_binding.v != Some(b) {
+                  let same_key = match opened_binding.v {
+                    Some(prev) => prev.key() == b.key()
+                    None => false
+                  }
+                  if !same_key {
                     opened_binding.v = Some(b)
-                    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b)))
+                    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b, my_mount_id)))
                   }
                 }
-                None => ()
+                None => opened_binding.v = None
               }
             },
           )
@@ -1787,19 +1817,19 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
             match opened_binding.v {
               Some(b) => {
                 opened_binding.v = None
-                m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseInline(b)))
+                m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseInline(b, my_mount_id)))
               }
               None => ()
             }
           })
-          // 0 = inline live browser, 1 = popped out in floating/docked host, 2 = closed or waiting for binding
+          // 0 = inline live browser owned by THIS mounted card, 1 = popped out in floating/docked host, 2 = closed or owned by another card
           let browser_mode = fn() -> Int {
             let st = m.agent_browser.get()
             let same = match st.binding {
               Some(b) => b.agent_id == agent_id && b.session_id == session_id
               None => false
             }
-            if same && st.place == comma_app_state::AgentBrowserPlace::Inline {
+            if same && st.place == comma_app_state::AgentBrowserPlace::Inline && st.active_inline_mount_id == my_mount_id {
               0
             } else if same && (st.place == comma_app_state::AgentBrowserPlace::Floating || st.place == comma_app_state::AgentBrowserPlace::Docked) {
               1
@@ -1830,7 +1860,7 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
                       m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Inline)))
                     } else {
                       match find_binding(signals::untracked(fn() { m.agent_browser.get() })) {
-                        Some(b) => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b)))
+                        Some(b) => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b, my_mount_id)))
                         None => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
                       }
                     }

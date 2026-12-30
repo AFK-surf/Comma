@@ -1,0 +1,251 @@
+// Windows system tray floating chat panel host helpers (`comma_desktop`):
+// - Pure geometry & fixed-edge placement (`tray_chat_placement_win`): reuses `tray_popup_frame` for bottom/top/left/right
+//   taskbars and overflow point anchors, clamps inside work area with 8 pt margin, pixel-snaps to `ev.scale`, and outputs
+//   `anchor_bottom` (bottom edge fixed growing up vs top edge fixed growing down);
+// - Borderless clear non-activating status-level window spec (`tray_chat_win_spec`) carrying `cornerRadius: 8` so the
+//   Windows host accepts Win11 Acrylic (`hostapi::set_window_backdrop_rect`);
+// - Windows watchdog timing constants and display/DPI/work-area change detector (`tray_chat_win_env_changed`).
+
+import "comma_app"
+import "hostapi"
+import "ui"
+
+///|
+/// Double-click guard window on Windows (ms): ignores a second activation within 500 ms of opening so a double-click
+/// on the system tray icon does not open and immediately close the panel (Design §2 ③).
+pub let TRAY_WIN_DOUBLE_CLICK_GUARD_MS : Int64 = 500L
+
+///|
+/// Elapsed time after opening on Windows before confirming whether foreground activation succeeded without re-stealing
+/// focus (Design §2 ③: 300 ms).
+pub let TRAY_WIN_FOCUS_CHECK_MS : Int64 = 300L
+
+///|
+/// Auto-close timeout when Windows refuses foreground activation and the pointer never enters the panel (Design §2 ③:
+/// 10 s, preventing a stuck panel that can never receive `window_blur`).
+pub let TRAY_WIN_NO_FG_AUTOCLOSE_MS : Int64 = 10_000L
+
+fn win_snap_px(v : Double, s : Double) -> Double {
+  (v * s).round() / s
+}
+
+///|
+/// Computes the fixed-size window frame, window-local expanded card placement, and fixed growth edge (`anchor_bottom`)
+/// for the Windows Tray Chat panel from `ev` (`hostapi::TrayActivate`).
+/// Reuses `tray_popup_frame(ev, 340, expanded_h, pad=12)` for all four taskbar edges and overflow point anchors,
+/// pixel-aligns the card origin to `ev.scale`, and keeps the card strictly within `[work_x + 8, work_x + work_w - 8]`
+/// and `[work_y + 8, work_y + work_h - 8]` across multi-DPI and negative-origin monitors.
+pub fn tray_chat_placement_win(ev : hostapi::TrayActivate) -> comma_app::TrayChatWinPlacement {
+  let pad = comma_app::TRAY_SHADOW_PAD
+  let s = if ev.scale > 0.0 { ev.scale } else { 1.0 }
+  let has_work = ev.work_w > 0.0 && ev.work_h > 0.0
+  // Clamp both width and expanded height strictly within `work - 2*8` so ultra-small DIP work areas (e.g. 320x192)
+  // never overflow past the 8 pt screen margin.
+  let avail_w = if has_work {
+    let a = ev.work_w - TRAY_SCREEN_MARGIN * 2.0
+    if a > 1.0 { a } else { 1.0 }
+  } else {
+    comma_app::TRAY_CHAT_WIDTH
+  }
+  let raw_panel_w = if comma_app::TRAY_CHAT_WIDTH > avail_w { avail_w } else { comma_app::TRAY_CHAT_WIDTH }
+  let panel_w = {
+    let snapped = (raw_panel_w * s).floor() / s
+    if snapped > 1.0 { snapped } else { raw_panel_w }
+  }
+  let avail_h = if has_work {
+    let a = ev.work_h - TRAY_SCREEN_MARGIN * 2.0
+    if a > 1.0 { a } else { 1.0 }
+  } else {
+    comma_app::TRAY_CHAT_EXPANDED_HEIGHT
+  }
+  let raw_expanded_h = if comma_app::TRAY_CHAT_EXPANDED_HEIGHT > avail_h {
+    avail_h
+  } else {
+    comma_app::TRAY_CHAT_EXPANDED_HEIGHT
+  }
+  let (raw_wx, raw_wy, _raw_ww, raw_wh) = tray_popup_frame(ev, panel_w, raw_expanded_h, pad=pad)
+  let icon_cy = ev.y + ev.h * 0.5
+  let anchor_bottom = if !has_work {
+    false
+  } else if ev.y + ev.h <= ev.work_y + 24.0 {
+    // Top taskbar: top edge fixed at work_y + 8, grows downward.
+    false
+  } else if ev.y >= ev.work_y + ev.work_h - 24.0 {
+    // Bottom taskbar (Windows default): bottom edge fixed at work_bottom - 8, grows upward.
+    true
+  } else {
+    // Left/right taskbar or overflow tray point anchor inside work area: lower half -> bottom fixed, else top fixed.
+    icon_cy > ev.work_y + ev.work_h * 0.5
+  }
+  let raw_eff_h = {
+    let h0 = raw_wh - pad * 2.0
+    if has_work && h0 > avail_h { avail_h } else { h0 }
+  }
+  let eff_h = {
+    let snapped = (raw_eff_h * s).floor() / s
+    if snapped > 1.0 { snapped } else { raw_eff_h }
+  }
+  let mut card_x = win_snap_px(raw_wx + pad, s)
+  let mut card_y = win_snap_px(raw_wy + pad, s)
+  if has_work {
+    let min_x = ev.work_x + TRAY_SCREEN_MARGIN
+    let max_x = ev.work_x + ev.work_w - panel_w - TRAY_SCREEN_MARGIN
+    let min_y = ev.work_y + TRAY_SCREEN_MARGIN
+    let max_y = ev.work_y + ev.work_h - eff_h - TRAY_SCREEN_MARGIN
+    let step = 1.0 / s
+    if max_x >= min_x {
+      card_x = win_snap_px(clamp_d(raw_wx + pad, min_x, max_x), s)
+      if card_x < min_x && card_x + step <= max_x + 1e-9 {
+        card_x = card_x + step
+      } else if card_x > max_x && card_x - step >= min_x - 1e-9 {
+        card_x = card_x - step
+      }
+    }
+    if max_y >= min_y {
+      card_y = win_snap_px(clamp_d(raw_wy + pad, min_y, max_y), s)
+      if card_y < min_y && card_y + step <= max_y + 1e-9 {
+        card_y = card_y + step
+      } else if card_y > max_y && card_y - step >= min_y - 1e-9 {
+        card_y = card_y - step
+      }
+    }
+  }
+  let win_x = (card_x - pad).floor()
+  let win_y = (card_y - pad).floor()
+  let panel_x = card_x - win_x
+  let panel_y = card_y - win_y
+  let win_w = (panel_x + panel_w + pad).ceil()
+  let win_h = (panel_y + eff_h + pad).ceil()
+  comma_app::TrayChatWinPlacement::{
+    win_x,
+    win_y,
+    win_w,
+    win_h,
+    panel_x,
+    panel_y,
+    panel_w,
+    expanded_h: eff_h,
+    anchor_bottom,
+    scale: s,
+  }
+}
+
+///|
+/// JSON spec for the Windows Tray Chat floating panel: carries `cornerRadius: 8` (`TRAY_CARD_RADIUS_WINDOWS`) so
+/// the Windows host enables Win11 Acrylic (`hostapi::set_window_backdrop_rect`), and `stepDownOnResign: true` so a
+/// panel whose foreground activation was refused by Windows strips `WS_EX_TOPMOST` instead of pinning over other apps.
+pub fn tray_chat_win_spec(x : Double, y : Double, w : Double, h : Double) -> String {
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + TRAY_CHAT_WHAT + "\",\"role\":\"tray_chat\",\"title\":\"Comma\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"stepDownOnResign\":true,\"level\":\"status\",\"visible\":false,\"ignoresMouseEvents\":true,\"dismissOnOutsideClick\":true,\"cornerRadius\":" + n(comma_app::TRAY_CARD_RADIUS_WINDOWS) + ",\"minW\":1,\"minH\":1,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+}
+
+///|
+/// Whether the display work area `(work_x, work_y, work_w, work_h)` or scale changed enough to trigger an immediate
+/// 0 ms close while the Windows Tray Chat panel is open (Design §2 ③).
+pub fn tray_chat_win_env_changed(
+  base : (Double, Double, Double, Double, Double),
+  cur : (Double, Double, Double, Double, Double),
+) -> Bool {
+  (base.0 - cur.0).abs() > 0.5
+    || (base.1 - cur.1).abs() > 0.5
+    || (base.2 - cur.2).abs() > 0.5
+    || (base.3 - cur.3).abs() > 0.5
+    || (base.4 > 0.0 && cur.4 > 0.0 && (base.4 - cur.4).abs() > 0.01)
+}
+
+///|
+/// Probes the live work area for `wid` via `ui::screen_work_area(wid)` and attaches the secondary window's real
+/// observed pixel scale (`scale`, latched from `root.pixel_scale()` on frame 1 so `win_watch` sees live DPI too).
+pub fn tray_chat_win_live_env(wid : Int, scale~ : Double = 0.0) -> Option[(Double, Double, Double, Double, Double)] {
+  if wid <= 0 {
+    return None
+  }
+  let (wx, wy, ww, wh) = ui::screen_work_area(wid)
+  if ww > 0.0 && wh > 0.0 {
+    Some((wx, wy, ww, wh, if scale > 0.0 { scale } else { 0.0 }))
+  } else {
+    None
+  }
+}
+
+fn win_dist_to_rect(px : Double, py : Double, rx : Double, ry : Double, rw : Double, rh : Double) -> Double {
+  let dx = if px < rx { rx - px } else if px > rx + rw { px - (rx + rw) } else { 0.0 }
+  let dy = if py < ry { ry - py } else if py > ry + rh { py - (ry + rh) } else { 0.0 }
+  dx + dy
+}
+
+///|
+/// Whether `ev` already carries a valid work area whose monitor contains (or directly borders, e.g. taskbar edge)
+/// the tray icon coordinates `(ev.x, ev.y)`. When `true`, Windows placement can use `ev` directly without teleporting
+/// the hidden window onto whichever monitor happens to hold the mouse cursor.
+pub fn tray_chat_win_icon_on_work(ev : hostapi::TrayActivate) -> Bool {
+  ev.work_w > 0.0
+    && ev.work_h > 0.0
+    && win_dist_to_rect(ev.x, ev.y, ev.work_x, ev.work_y, ev.work_w, ev.work_h) <= 96.0
+}
+
+///|
+/// Reconciles a `TrayActivate` event against the target monitor's live `(work_x, work_y, work_w, work_h, scale)`
+/// probed after landing the hidden Windows panel on the cursor's monitor (`ui::window_move_to_cursor_screen`).
+/// On mixed-DPI setups (e.g. 100% primary + 200% negative-origin left secondary), first-open tray coordinates
+/// emitted under the primary window's DPI are rescaled into the target monitor's DIP space and clamped against
+/// the target monitor's real work area before `set_frame` and `set_visible(true)`.
+pub fn tray_chat_win_reconcile_ev(
+  ev : hostapi::TrayActivate,
+  probed : (Double, Double, Double, Double, Double),
+) -> hostapi::TrayActivate {
+  let (pwx, pwy, pww, pwh, psc) = probed
+  if pww <= 0.0 || pwh <= 0.0 {
+    return ev
+  }
+  let eff_scale = if psc > 0.0 { psc } else if ev.scale > 0.0 { ev.scale } else { 1.0 }
+  let mut x = ev.x
+  let mut y = ev.y
+  let mut w = ev.w
+  let mut h = ev.h
+  if ev.scale > 0.0 && psc > 0.0 && (ev.scale - psc).abs() > 0.01 {
+    let ratio = ev.scale / psc
+    let sx = ev.x * ratio
+    let sy = ev.y * ratio
+    let raw_d = win_dist_to_rect(ev.x, ev.y, pwx, pwy, pww, pwh)
+    let scaled_d = win_dist_to_rect(sx, sy, pwx, pwy, pww, pwh)
+    if scaled_d + 1.0 < raw_d {
+      x = sx
+      y = sy
+      w = ev.w * ratio
+      h = ev.h * ratio
+    }
+  }
+  hostapi::TrayActivate::{
+    ..ev,
+    x,
+    y,
+    w,
+    h,
+    work_x: pwx,
+    work_y: pwy,
+    work_w: pww,
+    work_h: pwh,
+    scale: eff_scale,
+  }
+}
+
+///|
+/// Clamps a hidden window's initial open/landing origin `(win_x, win_y)` strictly inside the target monitor's work
+/// area `[work_x, work_x + work_w - 1] × [work_y, work_y + work_h - 1]`. Invar's `win_app.c` `panel_dip_scale` checks
+/// only the window's top-left corner against `tray_last_mon`'s `rcMonitor` when picking DPI during hidden window
+/// creation; without clamping, outer shadow padding extending past a short/edge monitor (e.g. `win_y = -4` on a
+/// `(0, 0)` 200% display) misses `tray_last_mon` and falls back to the main window's DPI, creating a half-size HWND.
+pub fn tray_chat_win_safe_open_origin(
+  p : comma_app::TrayChatWinPlacement,
+  ev : hostapi::TrayActivate,
+) -> (Double, Double) {
+  if ev.work_w <= 0.0 || ev.work_h <= 0.0 {
+    return (p.win_x, p.win_y)
+  }
+  let max_x = ev.work_x + (if ev.work_w > 1.0 { ev.work_w - 1.0 } else { 0.0 })
+  let max_y = ev.work_y + (if ev.work_h > 1.0 { ev.work_h - 1.0 } else { 0.0 })
+  let ox = if p.win_x < ev.work_x { ev.work_x } else if p.win_x > max_x { max_x } else { p.win_x }
+  let oy = if p.win_y < ev.work_y { ev.work_y } else if p.win_y > max_y { max_y } else { p.win_y }
+  (ox, oy)
+}

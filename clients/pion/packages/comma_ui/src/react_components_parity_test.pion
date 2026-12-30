@@ -232,8 +232,8 @@ test "image group: no pictures, no card, no pill and nothing read out" {
   let t = layered(fn(p : view::View, _layer : Layer) {
     let _ = image_group_node(p, [])
   })
-  debug_assert(t.query(view::Role::Group, label="0 images") is None, "no 0 images figure")
-  debug_assert(t.query(view::Role::Button, label="0 images") is None && t.query(view::Role::Button, label="Next image") is None, "no pill, no chevrons")
+  debug_assert(t.query(view::Role::Group, label="0 Images") is None, "no 0 images figure")
+  debug_assert(t.query(view::Role::Button, label="0 Images") is None && t.query(view::Role::Button, label="Next image") is None, "no pill, no chevrons")
   t.dispose()
 }
 
@@ -248,7 +248,7 @@ test "image group: three pictures are a plain row, every card pressable, no pill
   let (x3, _, _, _) = rect_of(t, view::Role::Button, "Three")
   debug_assert((y1 - y2).abs() < 0.5 && x1 < x2 && x2 < x3, "side by side in order")
   debug_assert((x2 - x1 - image_card_width - comma_tokens::space_md).abs() < 0.5, "gap-md between cards: \{x2 - x1}")
-  debug_assert(t.query(view::Role::Button, label="3 images") is None && t.query(view::Role::Button, label="Next image") is None, "no controls")
+  debug_assert(t.query(view::Role::Button, label="3 Images") is None && t.query(view::Role::Button, label="Next image") is None, "no controls")
   t.dispose()
 }
 
@@ -305,7 +305,7 @@ test "image group: the pill lays the deck out as a row of every card, Hide gathe
   let opened = signals::ref_new(-1)
   let t = deck(4, opened)
   debug_assert(t.query(view::Role::Button, label="Photo 2") is None, "in the deck only the front card is pressable")
-  t.click(view::Role::Button, label="4 images")
+  t.click(view::Role::Button, label="4 Images")
   t.run_shown(400.0)
   for i in 1..<5 {
     debug_assert(t.query(view::Role::Button, label="Photo \{i}") is Some(_), "Photo \{i} laid out")
@@ -314,7 +314,7 @@ test "image group: the pill lays the deck out as a row of every card, Hide gathe
   debug_assert(opened.v == 2, "a laid-out card opens its own index")
   t.click(view::Role::Button, label="Hide")
   t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Button, label="Photo 2") is None && t.query(view::Role::Button, label="4 images") is Some(_), "gathered into the deck")
+  debug_assert(t.query(view::Role::Button, label="Photo 2") is None && t.query(view::Role::Button, label="4 Images") is Some(_), "gathered into the deck")
   t.dispose()
 }
 

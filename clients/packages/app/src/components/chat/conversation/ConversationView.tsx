@@ -27,9 +27,10 @@ import {
 } from "../../file-preview/useMediaContextMenu";
 import { measureImageBlobDimensions } from "../../whiteboard/cropExport";
 import {
-  decodeVideoMetadataAndPoster,
+  captureLoadedVideoSnapshot,
   detectBlobImageMime,
   inferVideoMimeType,
+  type DecodedVideoInfo,
 } from "../../whiteboard/mediaDrop";
 import { createCoreWhiteboardClient } from "../../whiteboard/whiteboardApi";
 import {
@@ -43,6 +44,7 @@ import {
   isMediaSourceOnLoadedWhiteboard,
   isWhiteboardBatchApplying,
   isWhiteboardPanelActive,
+  patchIncomingVideoPoster,
   recordWhiteboardSendToChat,
   subscribeLoadedWhiteboardIndex,
   subscribeWhiteboardBatchApplying,
@@ -1185,36 +1187,66 @@ export const ConversationView = memo(function ConversationView({
           : undefined
       );
 
+      const initialRawMimeType =
+        source.attachment?.mimeType || resolvedBlob?.type || "image/png";
+      const isVideo =
+        source.kind === "video" ||
+        Boolean(source.video) ||
+        initialRawMimeType.startsWith("video/");
+
       let filePath = "";
       let blob = resolvedBlob;
+      let videoSnapshot: DecodedVideoInfo | null = null;
 
       try {
         if (source.attachment) {
-          const pinned = await boardClient.pinMessageAttachment(
-            targetGroupId,
-            source.attachment.conversationId,
-            source.attachment.messageId,
-            source.attachment.attachmentIndex
-          );
-          filePath = pinned.path;
-          if (!blob) {
-            const resolved = await source.resolve().catch(() => undefined);
-            if (resolved && resolved.size > 0) {
-              blob = resolved;
+          if (isVideo) {
+            const [pinned, snapshot] = await Promise.all([
+              boardClient.pinMessageAttachment(
+                targetGroupId,
+                source.attachment.conversationId,
+                source.attachment.messageId,
+                source.attachment.attachmentIndex
+              ),
+              source.video
+                ? captureLoadedVideoSnapshot(source.video).catch(() => null)
+                : Promise.resolve(null),
+            ]);
+            filePath = pinned.path;
+            videoSnapshot = snapshot;
+          } else {
+            const pinned = await boardClient.pinMessageAttachment(
+              targetGroupId,
+              source.attachment.conversationId,
+              source.attachment.messageId,
+              source.attachment.attachmentIndex
+            );
+            filePath = pinned.path;
+            if (!blob) {
+              const resolved = await source.resolve().catch(() => undefined);
+              if (resolved && resolved.size > 0) {
+                blob = resolved;
+              }
+            }
+            if (!blob) {
+              blob =
+                (await boardClient.fetchGroupFileBlob(targetGroupId, filePath)) ??
+                undefined;
             }
           }
-          if (!blob) {
-            blob =
-              (await boardClient.fetchGroupFileBlob(targetGroupId, filePath)) ??
-              undefined;
-          }
         } else if (blob) {
-          const uploaded = await boardClient.uploadGroupFile(
-            targetGroupId,
-            blob,
-            source.fileName || "image.png"
-          );
+          const [uploaded, snapshot] = await Promise.all([
+            boardClient.uploadGroupFile(
+              targetGroupId,
+              blob,
+              source.fileName || (isVideo ? "video.mp4" : "image.png")
+            ),
+            isVideo && source.video
+              ? captureLoadedVideoSnapshot(source.video).catch(() => null)
+              : Promise.resolve(null),
+          ]);
           filePath = uploaded.path;
+          videoSnapshot = snapshot;
         }
       } catch {
         whiteboardFly.cancel(flightId);
@@ -1230,10 +1262,6 @@ export const ConversationView = memo(function ConversationView({
 
       const rawMimeType =
         source.attachment?.mimeType || resolvedBlob?.type || blob?.type || "image/png";
-      const isVideo =
-        source.kind === "video" ||
-        Boolean(source.video) ||
-        rawMimeType.startsWith("video/");
       const mimeType = isVideo
         ? inferVideoMimeType(source.fileName || "video.mp4", rawMimeType)
         : blob
@@ -1243,41 +1271,16 @@ export const ConversationView = memo(function ConversationView({
       let naturalWidth = 1024;
       let naturalHeight = 1024;
       let durationMs = source.durationMs;
-      let posterPath = source.posterPath;
+      const posterPath = source.posterPath;
       let posterBlob: Blob | undefined;
 
       if (isVideo) {
-        const videoInfo = blob
-          ? await decodeVideoMetadataAndPoster(blob).catch(() => ({
-              width: 1280,
-              height: 720,
-              durationMs: source.durationMs ?? 0,
-              posterBlob: null,
-            }))
-          : {
-              width: 1280,
-              height: 720,
-              durationMs: source.durationMs ?? 0,
-              posterBlob: null,
-            };
-        naturalWidth = videoInfo.width;
-        naturalHeight = videoInfo.height;
+        naturalWidth = videoSnapshot?.width ?? 1280;
+        naturalHeight = videoSnapshot?.height ?? 720;
         if (durationMs === undefined) {
-          durationMs = videoInfo.durationMs;
+          durationMs = videoSnapshot?.durationMs ?? 0;
         }
-        if (!posterPath && videoInfo.posterBlob) {
-          try {
-            const posterUp = await boardClient.uploadGroupFile(
-              targetGroupId,
-              videoInfo.posterBlob,
-              `${(source.fileName || "video").replace(/\.[^.]+$/, "")}-poster.png`
-            );
-            posterPath = posterUp.path;
-            posterBlob = videoInfo.posterBlob;
-          } catch {
-            /* Keep video playable even if poster upload fails. */
-          }
-        }
+        posterBlob = videoSnapshot?.posterBlob ?? undefined;
       } else {
         const dims = blob
           ? await measureImageBlobDimensions(blob)
@@ -1310,9 +1313,29 @@ export const ConversationView = memo(function ConversationView({
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(posterPath !== undefined ? { posterPath } : {}),
         ...(posterBlob !== undefined ? { posterBlob } : {}),
-        blob,
+        ...(isVideo ? {} : { blob }),
         ...(flightId !== undefined ? { flightId } : {}),
       });
+
+      if (isVideo && !posterPath && posterBlob) {
+        const capturedPosterBlob = posterBlob;
+        const posterFileName = `${(source.fileName || "video").replace(/\.[^.]+$/, "")}-poster.png`;
+        void boardClient
+          .uploadGroupFile(targetGroupId, capturedPosterBlob, posterFileName)
+          .then((posterUp) => {
+            if (!posterUp.path) return;
+            patchIncomingVideoPoster({
+              groupId: targetGroupId,
+              boardId: targetBoardId,
+              filePath,
+              posterPath: posterUp.path,
+              posterBlob: capturedPosterBlob,
+            });
+          })
+          .catch(() => {
+            /* Keep video playable with local poster even if upload fails. */
+          });
+      }
     },
     [
       callCore,
@@ -1367,6 +1390,7 @@ export const ConversationView = memo(function ConversationView({
         ...(target.blobUuid ? { blobUuid: target.blobUuid } : {}),
         ...(target.durationMs !== undefined ? { durationMs: target.durationMs } : {}),
         ...(target.posterPath !== undefined ? { posterPath: target.posterPath } : {}),
+        ...(target.video ? { video: target.video } : {}),
         attachment: {
           groupId: target.groupId,
           conversationId: target.conversationId,
@@ -2895,12 +2919,25 @@ export const ConversationView = memo(function ConversationView({
     [handleSend, isTask, openSettings, workspaceId]
   );
 
+  const errorParticipants = (
+    state.participantStatuses ??
+    (state.participantStatus ? [state.participantStatus] : [])
+  ).filter((status) => status.state === "error");
+  const onlyErrorParticipant =
+    errorParticipants.length === 1 ? errorParticipants[0] : undefined;
+  const hasParticipantSwitchModelNotice =
+    onlyErrorParticipant !== undefined &&
+    onlyErrorParticipant.actorRole === "worker" &&
+    (onlyErrorParticipant.issue === "model_unavailable" ||
+      onlyErrorParticipant.issue === "quota_exhausted" ||
+      onlyErrorParticipant.issue === "provider_quota_exhausted");
+
   const taskTurnFailure = useMemo(
     () =>
       isTask && (state.taskTurnFailed?.messageId || openRunSwitch)
         ? {
             failedMessageId: state.taskTurnFailed?.messageId,
-            openSwitch: openRunSwitch,
+            openSwitch: hasParticipantSwitchModelNotice ? undefined : openRunSwitch,
             ...(stationUpdateDeviceId
               ? {
                   updateRuntime: (runtime: "claude" | "codex" | "cursor" | "copilot") =>
@@ -2926,6 +2963,7 @@ export const ConversationView = memo(function ConversationView({
         : undefined,
     [
       callCore,
+      hasParticipantSwitchModelNotice,
       isTask,
       locale,
       openRunSwitch,
@@ -3227,13 +3265,26 @@ export const ConversationView = memo(function ConversationView({
   const browser = browserClosedLocally ? undefined : rawBrowser;
   const browserKey = browser ? rawBrowserKey : undefined;
   const browserPlace = useAgentBrowserPlace(browserKey);
+  const [inlineBrowserOpen, setInlineBrowserOpen] = useState<
+    { key: string; source: "auto" | "user" } | undefined
+  >(undefined);
+  const inlineBrowserOpenKey = inlineBrowserOpen?.key;
+  const [collapsedRequestId, setCollapsedRequestId] = useState<string | undefined>(
+    undefined
+  );
+  const inlineTailBrowserRef = useRef<HTMLDivElement | null>(null);
+  const matchingBrowserRequestIdRef = useRef<string | undefined>(undefined);
   // A browser that closed, or another one in its place, starts hidden the next time; leaving the chat hides a
   // floating one, while a docked tab stays in the sidebar.
   const shownBrowserKey = useRef<string | undefined>(undefined);
   useEffect(() => {
     const previous = shownBrowserKey.current;
     shownBrowserKey.current = browserKey;
-    if (previous && previous !== browserKey) setAgentBrowserPlace(previous, "closed");
+    if (previous && previous !== browserKey) {
+      setAgentBrowserPlace(previous, "closed");
+      setInlineBrowserOpen(undefined);
+      setCollapsedRequestId(undefined);
+    }
   }, [browserKey]);
   useEffect(
     () => () => {
@@ -3294,35 +3345,71 @@ export const ConversationView = memo(function ConversationView({
   ]);
   const openAgentBrowser = useCallback(
     (target?: { agentId: string; sessionId: string }) => {
-      const key =
-        browserKey ??
-        (target && workspaceId
-          ? agentBrowserId(workspaceId, {
-              agent_id: target.agentId,
-              session_id: target.sessionId,
-            })
-          : undefined);
-      if (!key) {
+      if (target) {
+        if (!workspaceId) {
+          refreshBrowser();
+          return;
+        }
+        const matchesDiscovered =
+          browser &&
+          browser.agent_id === target.agentId &&
+          browser.session_id === target.sessionId;
+        if (!matchesDiscovered) {
+          // Do not open a stale/unrelated browser in place of the requested target.
+          refreshBrowser();
+          return;
+        }
+        const targetKey = agentBrowserId(workspaceId, {
+          agent_id: target.agentId,
+          session_id: target.sessionId,
+        });
+        const currentPlace = agentBrowserPlace(targetKey);
+        if (
+          currentPlace === "docked" &&
+          dockedBrowser.current?.id === targetKey &&
+          sidebar
+        ) {
+          sidebar.selectAgentBrowser(dockedBrowser.current.host, targetKey);
+        } else {
+          setInlineBrowserOpen({ key: targetKey, source: "user" });
+          setCollapsedRequestId(undefined);
+        }
+        return;
+      }
+      if (!browserKey || !browser) {
         refreshBrowser();
         return;
       }
-      const currentPlace = agentBrowserPlace(key);
-      if (!target && currentPlace !== "closed") {
-        // Clicking the TaskDetailsPanel toggle while already open closes it
-        // so `aria-pressed` behaves as a true toggle.
-        setAgentBrowserPlace(key, "closed");
-      } else if (
-        currentPlace === "docked" &&
-        dockedBrowser.current?.id === key &&
-        sidebar
-      ) {
-        sidebar.selectAgentBrowser(dockedBrowser.current.host, key);
+      const matchingRequestId = matchingBrowserRequestIdRef.current;
+      const currentPlace = agentBrowserPlace(browserKey);
+      const isCurrentlyOpen =
+        currentPlace !== "closed" ||
+        (matchingRequestId !== undefined
+          ? collapsedRequestId !== matchingRequestId
+          : inlineBrowserOpenKey === browserKey);
+      if (isCurrentlyOpen) {
+        if (currentPlace !== "closed") setAgentBrowserPlace(browserKey, "closed");
+        if (matchingRequestId !== undefined) {
+          setCollapsedRequestId(matchingRequestId);
+          setInlineBrowserOpen((prev) => (prev?.key === browserKey ? undefined : prev));
+        } else {
+          setInlineBrowserOpen(undefined);
+        }
+      } else if (matchingRequestId !== undefined) {
+        setCollapsedRequestId(undefined);
       } else {
-        setAgentBrowserPlace(key, "floating");
+        setInlineBrowserOpen({ key: browserKey, source: "user" });
       }
-      if (!browser) refreshBrowser();
     },
-    [browser, browserKey, refreshBrowser, sidebar, workspaceId]
+    [
+      browser,
+      browserKey,
+      collapsedRequestId,
+      inlineBrowserOpenKey,
+      refreshBrowser,
+      sidebar,
+      workspaceId,
+    ]
   );
 
   // Task Properties Whiteboard section state & atomic batch-apply handler
@@ -3493,10 +3580,11 @@ export const ConversationView = memo(function ConversationView({
             );
             if (!pinned.path) continue;
 
-            const blob =
-              (await boardClient.fetchGroupFileBlob(taskGroupId, pinned.path)) ??
-              undefined;
             const isVideo = item.kind === "video";
+            const blob = isVideo
+              ? undefined
+              : ((await boardClient.fetchGroupFileBlob(taskGroupId, pinned.path)) ??
+                undefined);
             const mimeType = isVideo
               ? inferVideoMimeType(item.fileName || "video.mp4", item.mimeType)
               : blob
@@ -3505,38 +3593,9 @@ export const ConversationView = memo(function ConversationView({
 
             let naturalWidth = isVideo ? 1280 : 1024;
             let naturalHeight = isVideo ? 720 : 1024;
-            let durationMs: number | undefined;
-            let posterPath: string | undefined;
-            let posterBlob: Blob | undefined;
+            const durationMs = isVideo ? 0 : undefined;
 
-            if (isVideo) {
-              if (blob) {
-                const videoInfo = await decodeVideoMetadataAndPoster(blob).catch(
-                  () => ({
-                    width: 1280,
-                    height: 720,
-                    durationMs: 0,
-                    posterBlob: null,
-                  })
-                );
-                naturalWidth = videoInfo.width;
-                naturalHeight = videoInfo.height;
-                durationMs = videoInfo.durationMs;
-                if (videoInfo.posterBlob) {
-                  try {
-                    const posterUp = await boardClient.uploadGroupFile(
-                      taskGroupId,
-                      videoInfo.posterBlob,
-                      `${(item.fileName || "video").replace(/\.[^.]+$/, "")}-poster.png`
-                    );
-                    posterPath = posterUp.path;
-                    posterBlob = videoInfo.posterBlob;
-                  } catch {
-                    /* Keep video playable even if poster upload fails. */
-                  }
-                }
-              }
-            } else if (blob) {
+            if (!isVideo && blob) {
               const dims = await measureImageBlobDimensions(blob);
               naturalWidth = dims.width;
               naturalHeight = dims.height;
@@ -3563,9 +3622,7 @@ export const ConversationView = memo(function ConversationView({
               naturalWidth,
               naturalHeight,
               ...(durationMs !== undefined ? { durationMs } : {}),
-              ...(posterPath !== undefined ? { posterPath } : {}),
-              ...(posterBlob !== undefined ? { posterBlob } : {}),
-              blob,
+              ...(blob ? { blob } : {}),
             };
           } catch {
             /* Graceful per-item skip so one failure never blocks the batch. */
@@ -3618,7 +3675,11 @@ export const ConversationView = memo(function ConversationView({
           activityWorking: taskAgentWorking,
           browser:
             browser && browserKey
-              ? { control: browser.control, open: browserPlace !== "closed" }
+              ? {
+                  control: browser.control,
+                  open:
+                    browserPlace !== "closed" || inlineBrowserOpenKey === browserKey,
+                }
               : undefined,
           conversation: {
             ...presentation,
@@ -3760,15 +3821,16 @@ export const ConversationView = memo(function ConversationView({
   );
   const screenLive = useCodingScreenLive(sandboxScreen !== undefined, state.messages);
   const delegatedMedia = useDelegatedMediaGeneration({
+    conversationKey: selectedConversationId ?? state.conversation?.id ?? "",
     createdTasks,
     enabled: followsTasks,
-    groupId: threadGroupId,
     messages: state.messages,
     participantStatus: state.participantStatus,
     activityFocus,
   });
   const { awaited: awaitedMedia, landings: mediaLandings } = useMediaGeneration({
     conversationKey: selectedConversationId ?? state.conversation?.id ?? "",
+    enabled: followsTasks,
     messages: state.messages,
     activity: state.activity,
     participantStatus: state.participantStatus,
@@ -3933,7 +3995,9 @@ export const ConversationView = memo(function ConversationView({
     threadsFolded: threadHost?.folded === true,
   });
   const pendingBrowserRequest = useMemo(() => {
-    let latest: (typeof allLiveAgentRequests)[number] | undefined;
+    let latest:
+      | Extract<(typeof allLiveAgentRequests)[number], { type: "browser_control" }>
+      | undefined;
     for (const request of allLiveAgentRequests) {
       if (request.type === "browser_control" && request.status === "pending") {
         latest = request;
@@ -3974,10 +4038,37 @@ export const ConversationView = memo(function ConversationView({
       });
     }
   }, [allLiveAgentRequests, conversationId]);
+  const hasMatchingBrowserRequest = Boolean(
+    pendingBrowserRequest &&
+    browser &&
+    pendingBrowserRequest.browser.agentId === browser.agent_id &&
+    pendingBrowserRequest.browser.sessionId === browser.session_id
+  );
+  const matchingBrowserRequestId = hasMatchingBrowserRequest
+    ? pendingBrowserRequest?.id
+    : undefined;
+  matchingBrowserRequestIdRef.current = matchingBrowserRequestId;
+  const conflictingPendingRequest = Boolean(
+    pendingBrowserRequest && !hasMatchingBrowserRequest
+  );
+  const autoFallbackSuppressed = Boolean(
+    conflictingPendingRequest && inlineBrowserOpen?.source === "auto"
+  );
+  useEffect(() => {
+    if (conflictingPendingRequest) {
+      setInlineBrowserOpen((prev) => (prev?.source === "auto" ? undefined : prev));
+    }
+  }, [conflictingPendingRequest]);
+  const browserOpen =
+    browserPlace !== "closed" ||
+    (browserKey !== undefined &&
+      (matchingBrowserRequestId !== undefined
+        ? collapsedRequestId !== matchingBrowserRequestId
+        : inlineBrowserOpenKey === browserKey && !autoFallbackSuppressed));
   const browserRequestContext = useMemo<AgentBrowserRequestContextValue>(
     () => ({
       onOpenBrowser: workspaceId ? openAgentBrowser : undefined,
-      browserOpen: browserPlace !== "closed",
+      browserOpen,
       inlineBrowser:
         browser && browserKey && live && workspaceId
           ? {
@@ -3987,6 +4078,10 @@ export const ConversationView = memo(function ConversationView({
               canDock: Boolean(sidebar && taskConversationId),
               activeRequestId: pendingBrowserRequest?.id,
               animateEntranceIds: liveBrowserRequestIds,
+              collapsed:
+                matchingBrowserRequestId !== undefined &&
+                collapsedRequestId === matchingBrowserRequestId,
+              onExpandInline: () => setCollapsedRequestId(undefined),
               onRefresh: refreshBrowser,
               onPlace: (place: "closed" | "floating" | "docked") =>
                 setAgentBrowserPlace(browserKey, place),
@@ -3996,9 +4091,12 @@ export const ConversationView = memo(function ConversationView({
     [
       browser,
       browserKey,
+      browserOpen,
       browserPlace,
+      collapsedRequestId,
       live,
       liveBrowserRequestIds,
+      matchingBrowserRequestId,
       openAgentBrowser,
       pendingBrowserRequest?.id,
       refreshBrowser,
@@ -4008,7 +4106,7 @@ export const ConversationView = memo(function ConversationView({
     ]
   );
   // A pending browser_control request arrives over SSE immediately: refresh the
-  // 10s-polled sessionBrowser binding once so the live browser mounts inline right away.
+  // 10s-polled sessionBrowser binding once when missing or mismatched so the live browser mounts inline.
   const refreshedForBrowserRequest = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!pendingBrowserRequest) {
@@ -4017,15 +4115,14 @@ export const ConversationView = memo(function ConversationView({
     }
     if (
       refreshedForBrowserRequest.current !== pendingBrowserRequest.id &&
-      (!browser || browser.control !== "handoff_pending")
+      (!browser || !hasMatchingBrowserRequest || browser.control !== "handoff_pending")
     ) {
       refreshedForBrowserRequest.current = pendingBrowserRequest.id;
       refreshBrowser();
     }
-  }, [browser, pendingBrowserRequest, refreshBrowser]);
-  // Fallback auto-open only when a legacy session enters `handoff_pending`
-  // without a `browser_control` inline card; tracked at module level so
-  // switching away and returning to the same conversation never re-pops it.
+  }, [browser, hasMatchingBrowserRequest, pendingBrowserRequest, refreshBrowser]);
+  // Open inline in chat when a legacy session enters `handoff_pending` without
+  // any pending `browser_control` card; never auto-float or hijack a mismatched pending card.
   const browserHandoffKey =
     !pendingBrowserRequest && browser?.control === "handoff_pending" && browserKey
       ? `binding:${browserKey}`
@@ -4042,7 +4139,7 @@ export const ConversationView = memo(function ConversationView({
     }
     markAgentBrowserAutoOpened(browserHandoffKey);
     if (agentBrowserPlace(browserKey) === "closed") {
-      setAgentBrowserPlace(browserKey, "floating");
+      setInlineBrowserOpen({ key: browserKey, source: "auto" });
     }
   }, [browserHandoffKey, browserKey, live, surfaceActive]);
   const anchoredTails = useMemo(
@@ -4052,9 +4149,67 @@ export const ConversationView = memo(function ConversationView({
         : [...(labelProposalsTails ?? []), ...requestTails],
     [labelProposalsTails, requestTails]
   );
+  const inlineTailBrowser = useMemo(
+    () =>
+      !hasMatchingBrowserRequest &&
+      !autoFallbackSuppressed &&
+      browser &&
+      browserKey &&
+      live &&
+      workspaceId &&
+      browserPlace === "closed" &&
+      inlineBrowserOpenKey === browserKey ? (
+        <div
+          className="comma-agent-browser-inline"
+          data-testid="agent-browser-inline-tail"
+          ref={inlineTailBrowserRef}
+        >
+          <AgentBrowserPanel
+            key={browserKey}
+            binding={browser}
+            canDock={Boolean(sidebar && taskConversationId)}
+            canHide
+            id={browserPanelId}
+            onClosed={() => {
+              markAgentBrowserClosed(browserKey, browser.updated_at);
+              setInlineBrowserOpen(undefined);
+              setAgentBrowserPlace(browserKey, "closed");
+            }}
+            onPlace={(place) => {
+              if (place === "floating" && inlineTailBrowserRef.current) {
+                recordAgentBrowserOrigin(
+                  browserKey,
+                  inlineTailBrowserRef.current.getBoundingClientRect()
+                );
+              }
+              if (place === "closed") setInlineBrowserOpen(undefined);
+              setAgentBrowserPlace(browserKey, place);
+            }}
+            onRefresh={refreshBrowser}
+            place="inline"
+            workspaceId={workspaceId}
+          />
+        </div>
+      ) : null,
+    [
+      autoFallbackSuppressed,
+      browser,
+      browserKey,
+      browserPanelId,
+      browserPlace,
+      hasMatchingBrowserRequest,
+      inlineBrowserOpenKey,
+      live,
+      refreshBrowser,
+      sidebar,
+      taskConversationId,
+      workspaceId,
+    ]
+  );
   const transcriptTail = useMemo(
     () => (
       <>
+        {inlineTailBrowser}
         {showTaskPanel ? null : taskReviewAction}
         {!isArchived && suggestionItems.length > 0 ? (
           <ChatSuggestionChips
@@ -4066,6 +4221,7 @@ export const ConversationView = memo(function ConversationView({
       </>
     ),
     [
+      inlineTailBrowser,
       isTask,
       responseFeedback,
       showTaskPanel,
@@ -4512,21 +4668,21 @@ export const ConversationView = memo(function ConversationView({
       </div>
     );
 
+  const resolvedTaskPanelProps = taskPanelProps
+    ? {
+        ...taskPanelProps,
+        browser:
+          browser && browserKey
+            ? { control: browser.control, open: browserOpen }
+            : undefined,
+      }
+    : undefined;
   const browserTrigger =
     browser && browserKey ? (
       <AgentBrowserTrigger
-        open={browserPlace !== "closed"}
+        open={browserOpen}
         panelId={browserPanelId}
-        onToggle={() =>
-          setAgentBrowserPlace(
-            browserKey,
-            browserPlace === "closed"
-              ? sidebar && taskConversationId
-                ? "docked"
-                : "floating"
-              : "closed"
-          )
-        }
+        onToggle={() => openAgentBrowser()}
       />
     ) : null;
   const browserPanel =
@@ -4538,6 +4694,8 @@ export const ConversationView = memo(function ConversationView({
           onRefresh={refreshBrowser}
           onClosed={() => {
             markAgentBrowserClosed(browserKey, browser.updated_at);
+            setInlineBrowserOpen(undefined);
+            setCollapsedRequestId(undefined);
             setAgentBrowserPlace(browserKey, "closed");
           }}
           id={browserPanelId}
@@ -4545,7 +4703,10 @@ export const ConversationView = memo(function ConversationView({
           place="floating"
           canDock={Boolean(sidebar && taskConversationId)}
           onPlace={(place) => {
-            if (place === "closed" && pendingBrowserRequest) {
+            if (
+              place === "closed" &&
+              (hasMatchingBrowserRequest || inlineBrowserOpenKey === browserKey)
+            ) {
               const floatingEl = routeRef.current?.querySelector<HTMLElement>(
                 "[data-agent-browser-floating]"
               );
@@ -4655,11 +4816,11 @@ export const ConversationView = memo(function ConversationView({
                     ) : null}
                   </div>
                   {headerTrailing}
-                  {!taskPanelProps ? browserTrigger : null}
-                  {variant !== "rail" && taskPanelProps ? (
+                  {!resolvedTaskPanelProps ? browserTrigger : null}
+                  {variant !== "rail" && resolvedTaskPanelProps ? (
                     <TaskPanelToggle
                       fold={taskPanelFold}
-                      panel={taskPanelProps}
+                      panel={resolvedTaskPanelProps}
                       panelId={taskPanelId}
                     />
                   ) : null}
@@ -4699,7 +4860,7 @@ export const ConversationView = memo(function ConversationView({
                   }
                   floatingTrigger={variant === "rail"}
                   fold={taskPanelFold}
-                  panel={taskPanelProps}
+                  panel={resolvedTaskPanelProps}
                   panelId={taskPanelId}
                 >
                   {conversationContent}

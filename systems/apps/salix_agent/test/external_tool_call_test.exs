@@ -1920,8 +1920,13 @@ defmodule SalixAgent.ExternalToolCallTest do
     def provider_manual(_), do: {:error, :unsupported}
 
     @impl true
-    def call_api(_agent_id, _connect_id, "internal.task.create", _params),
-      do: {:ok, %{"created" => true, "conversation_id" => "cnv_settled_task"}}
+    def call_api(_agent_id, _connect_id, "internal.task.create", params) do
+      if pid = SystemsRuntime.get_env(:salix_agent, :external_tool_call_test_pid) do
+        SystemsRuntime.Proc.send(pid, {:external_im_call, "internal.task.create", params})
+      end
+
+      {:ok, %{"created" => true, "conversation_id" => "cnv_settled_task"}}
+    end
 
     def call_api(_agent_id, _connect_id, "slack.reply_message", params) do
       {:ok,
@@ -2041,6 +2046,90 @@ defmodule SalixAgent.ExternalToolCallTest do
 
       assert {:ok, %{"status" => "idle", "unsettled" => []}} =
                AgentActor.external_activity(agent_id, @session, "idle", nil)
+    end
+
+    test "ExternalToolCall router propagates target_widget_ids and target_widget_id into im_api.internal.task.create tool_context",
+         %{agent_id: agent_id} do
+      prev_im = SystemsRuntime.fetch_env(:salix_agent, :im_provider_mod)
+      prev_pid = SystemsRuntime.get_env(:salix_agent, :external_tool_call_test_pid)
+      SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SettlementImProvider)
+      SystemsRuntime.put_env(:salix_agent, :external_tool_call_test_pid, self())
+
+      on_exit(fn ->
+        case prev_im do
+          {:ok, v} -> SystemsRuntime.put_env(:salix_agent, :im_provider_mod, v)
+          :error -> SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+        end
+
+        if prev_pid,
+          do: SystemsRuntime.put_env(:salix_agent, :external_tool_call_test_pid, prev_pid),
+          else: SystemsRuntime.delete_env(:salix_agent, :external_tool_call_test_pid)
+      end)
+
+      {:ok, agent} = SalixAgent.AgentControl.get_record(agent_id)
+      group_id = agent["group_id"]
+      widget_id = "hwg_00000000-0000-4000-8000-000000000123"
+
+      internal_origin = %{
+        "provider" => "internal",
+        "source_actor_type" => "user",
+        "source_message_id" => "src_ext_widget_1",
+        "agent_group_id" => group_id,
+        "target_widget_id" => widget_id
+      }
+
+      stage(agent_id, "src_ext_widget_1", "T_ext", origin: internal_origin)
+
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "im_api.internal.task.create",
+                 %{
+                   "connect_id" => "internal",
+                   "content" => "Monitor card every 15m"
+                 },
+                 role: "router",
+                 source_message_ids: ["src_ext_widget_1"],
+                 requester_source_message_ids: ["src_ext_widget_1"],
+                 origins: %{"src_ext_widget_1" => internal_origin}
+               )
+
+      assert_received {:external_im_call, "internal.task.create", call_params}
+      assert call_params["tool_context"]["target_widget_id"] == widget_id
+      assert call_params["tool_context"]["target_widget_ids"] == [widget_id]
+
+      # Multi-widget origin sealed by ConversationDelivery propagates full target_widget_ids without forcing a single target_widget_id
+      widget_id_2 = "hwg_00000000-0000-4000-8000-000000000456"
+
+      multi_origin = %{
+        "provider" => "internal",
+        "source_actor_type" => "user",
+        "source_message_id" => "src_ext_widget_multi",
+        "agent_group_id" => group_id,
+        "target_widget_ids" => [widget_id, widget_id_2]
+      }
+
+      stage(agent_id, "src_ext_widget_multi", "T_ext_multi", origin: multi_origin)
+
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "im_api.internal.task.create",
+                 %{
+                   "connect_id" => "internal",
+                   "content" => "Monitor cards every 15m"
+                 },
+                 role: "router",
+                 source_message_ids: ["src_ext_widget_multi"],
+                 requester_source_message_ids: ["src_ext_widget_multi"],
+                 origins: %{"src_ext_widget_multi" => multi_origin}
+               )
+
+      assert_received {:external_im_call, "internal.task.create", multi_params}
+      assert is_nil(multi_params["tool_context"]["target_widget_id"])
+      assert multi_params["tool_context"]["target_widget_ids"] == [widget_id, widget_id_2]
     end
   end
 end

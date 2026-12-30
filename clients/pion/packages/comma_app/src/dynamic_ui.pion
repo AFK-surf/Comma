@@ -103,12 +103,12 @@ pub fn slot_in_view_state(v : view::View) -> Int {
 /// drawings take where they name no tone, and its accent too.
 /// `expand` opens a tile's widget as a workspace. A host whose widget changes as it is shown takes `ui_widget_live_node`.
 /// The node.
-pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size~ : ViewSize = ViewSize::Chat, themed~ : Bool = false, expand? : () -> Unit) -> view::View {
-  ui_widget_kept_node(parent, m, w, size, themed, expand, DuvKept::new())
+pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size~ : ViewSize = ViewSize::Chat, themed~ : Bool = false, expand? : () -> Unit, refresh? : () -> Unit) -> view::View {
+  ui_widget_kept_node(parent, m, w, size, themed, expand, DuvKept::new(), refresh?=refresh)
 }
 
 // (`kept`: what its view carries over from the version before, `ui_widget_live_node`)
-fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size : ViewSize, themed : Bool, expand : Option[() -> Unit], kept : DuvKept, widget_id~ : () -> String = fn() { "" }, static_preview~ : Bool = false) -> view::View {
+fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size : ViewSize, themed : Bool, expand : Option[() -> Unit], kept : DuvKept, refresh? : () -> Unit, widget_id~ : () -> String = fn() { "" }, static_preview~ : Bool = false) -> view::View {
   let load_scope = w.state_key + "\n" + w.id
   parent.box(fn(n : view::View) -> Unit {
     let _ = n.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
@@ -119,10 +119,10 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
     let proposal = signals::signal("")
     match parse_declarative_view(w.payload_json) {
       DeclarativeParse::Cir(cir_doc) => {
-        cir_ui_view_node(n, m, w, cir_doc, proposal, kept, size~, themed~, expand?=expand, widget_id~, static_preview~)
+        cir_ui_view_node(n, m, w, cir_doc, proposal, kept, size~, themed~, expand?=expand, refresh?=refresh, widget_id~, static_preview~)
       }
       DeclarativeParse::Declarative(view_root, init_state) => {
-        declarative_ui_view_node(n, m, w, view_root, init_state, proposal, kept, size~, themed~, expand?=expand, widget_id~, static_preview~)
+        declarative_ui_view_node(n, m, w, view_root, init_state, proposal, kept, size~, themed~, expand?=expand, refresh?=refresh, widget_id~, static_preview~)
       }
       // (a view this client cannot draw: its summary and the failure notice, as DeclarativeUiView.tsx's budget
       // failure shows; never the host's web view)
@@ -231,7 +231,7 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
           m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: wid })))
           m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft(wid, words)))
         } else {
-          let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words)))
+          let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words, msg("chat_ui_continue_original"))))
         }
         proposal.set("")
       }, size=comma_ui::Size::Small)

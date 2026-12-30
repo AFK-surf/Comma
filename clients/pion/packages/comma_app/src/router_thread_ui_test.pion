@@ -277,3 +277,40 @@ test "thread pane: Escape leaves the composer first, then closes the thread; the
   debug_assert(m.rt_open_root() == "", "closed")
   t.run_shown(700.0)
 }
+
+test "thread pane: a message's words are picked by the hand and copied, its bubble's menu copies it, and neither offers what the thread cannot do" {
+  let m = rtu_model()
+  let t = page(m)
+  t.run_shown(300.0)
+  let pane = comma_app_state::ThreadPane::{
+    ..rtu_pane("u-q4"),
+    replies: [
+      comma_app_state::Message::{ id: "u-q4-r1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Revenue came in at 4.82M")] },
+      comma_app_state::Message::{ id: "u-q4-r2", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Thanks for the numbers")] },
+    ],
+    streaming: Some(comma_app_state::Message::{ id: "draft:q4", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Still writing this one")] }),
+  }
+  rtu_open(m, t, "u-q4", pane)
+  for words in ["Root u-q4", "Revenue came in at 4.82M", "Thanks for the numbers", "Still writing this one"] {
+    let (x, y, w, h) = match t.shown_of(words) {
+      Some(r) => r
+      None => { debug_assert(false, "\"\{words}\" drawn"); return }
+    }
+    t.drag(x + 1.0, y + h * 0.5, x + w - 0.5, y + h * 0.5)
+    t.run_for(50.0)
+    t.key(ui::key_code_copy, mods=ui::mod_cmd)
+    t.run_for(50.0)
+    debug_assert(t.clipboard() == words, "picked and copied: [\{t.clipboard()}], not [\{words}]")
+    // (the words picked let go of, so the menu is the whole message's)
+    t.tap(x + w * 0.5, y + h * 0.5)
+    t.run_for(600.0)
+    ui::clipboard_set("")
+    t.right_click(x + w * 0.5, y + h * 0.5)
+    t.run_for(300.0)
+    debug_assert(cmn_menu(t) == msg("common_copy"), "\"\{words}\": its menu is Copy alone: [\{cmn_menu(t)}]")
+    cmn_choose(t, msg("common_copy"))
+    debug_assert(t.clipboard() == words, "the whole message copied: [\{t.clipboard()}]")
+    t.run_for(400.0)
+  }
+  t.dispose()
+}

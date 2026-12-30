@@ -43,6 +43,44 @@ defmodule Comma.AuthChallengesHardeningTest do
     :ok
   end
 
+  test "a known account's language takes priority over the browser for email codes" do
+    email = "locale@example.com"
+    {:ok, user} = Comma.Accounts.create_user(%{"email" => email})
+    {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => "zh-CN"})
+
+    assert {:ok, _} =
+             Comma.AuthAbuseTestSupport.request_email_login(%{
+               "email" => email,
+               "request_locale" => "en"
+             })
+
+    assert_received {:delivery_language, ^email, "zh-CN"}
+  end
+
+  test "an empty or unsupported request language falls back to the supplied locale" do
+    for {request_locale, email} <- [{"", "empty@example.com"}, {"fr", "unsupported@example.com"}] do
+      assert {:ok, _} =
+               Comma.AuthAbuseTestSupport.request_email_login(%{
+                 "email" => email,
+                 "request_locale" => request_locale,
+                 "locale" => "zh"
+               })
+
+      assert_received {:delivery_language, ^email, "zh-CN"}
+    end
+  end
+
+  test "Google and Apple link challenges use the account language" do
+    email = "link@example.com"
+    {:ok, user} = Comma.Accounts.create_user(%{"email" => email})
+    {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => "zh-CN"})
+    state = %{"user_id" => user["id"], "email" => email, "request_locale" => "en"}
+    assert {:ok, _} = AuthChallenges.request_google_link_verification(state)
+    assert_received {:delivery_language, ^email, "zh-CN"}
+    assert {:ok, _} = AuthChallenges.request_apple_link_verification(state)
+    assert_received {:delivery_language, ^email, "zh-CN"}
+  end
+
   test "missing dedicated secrets fail without falling back to the admin credential" do
     current = SystemsRuntime.fetch_env!(:comma_core, :auth)
 
@@ -106,6 +144,11 @@ defmodule Comma.AuthChallengesHardeningTest do
 
     @impl true
     def send_login_code(email, code, opts) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:comma_core, :email_delivery_test_pid),
+        {:delivery_language, email, opts.locale}
+      )
+
       SystemsRuntime.Proc.send(
         SystemsRuntime.fetch_env!(:comma_core, :email_delivery_test_pid),
         {:login_code_delivery, email, code, opts[:challenge_id], opts[:purpose]}

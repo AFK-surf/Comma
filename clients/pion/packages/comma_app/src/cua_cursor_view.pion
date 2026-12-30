@@ -1,0 +1,604 @@
+// Windows AI real-time control floating cursor: pure runway geometry, analytical animation sampling (1:1 parity with
+// `comma_desktop/native/cua_cursor_mac.m`, Y-axis flipped for top-down screen coordinates), and pure vector Invar view.
+// Placed in `comma_app` so both `comma_desktop` (Windows runtime) and `comma_ui_shots` (offscreen PNG/MP4 evidence)
+// render the exact same geometry, vector asset, and animation curves through the single `cua_cursor_node` view.
+
+import "motion"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// macOS reference cursor size (`cua_cursor_mac.m`: `static const CGFloat size = 30.8`).
+pub let cua_cursor_size : Double = 30.8
+
+///|
+/// Polygon unit (`size / 101.0`, matching `cua_cursor_mac.m`).
+pub let cua_cursor_unit : Double = 30.8 / 101.0
+
+///|
+/// Capsule pill center distance above the work-area bottom:
+/// 4 pt window gap (`quick_cua_frame`) + 20 pt (`CUA_MARGIN`) + 21 pt (`CUA_PILL_H / 2`).
+pub let cua_cursor_origin_above_bottom : Double = 45.0
+
+///|
+/// Margin around the flight arc inside the runway window (logical pt).
+pub let cua_cursor_runway_pad : Double = 32.0
+
+///|
+/// Runway quadratic Bezier leftward control-point factor (`-0.22 * D`, bulge `0.11 * D`).
+pub let cua_cursor_arc_factor : Double = 0.22
+
+///|
+/// Arrow sprite box dimension (logical pt), centered on tip `(0, 0)` at `(32, 32)`.
+pub let cua_cursor_sprite_box : Double = 64.0
+
+///|
+/// Half of `cua_cursor_sprite_box`, locating the arrow tip and ripple center inside the sprite box.
+pub let cua_cursor_sprite_half : Double = 32.0
+
+///|
+/// Ripple ring centerline radius (`size * 0.45 = 13.86`, matching `cua_cursor_mac.m`).
+pub let cua_cursor_ripple_radius : Double = 30.8 * 0.45
+
+///|
+/// Ripple ring stroke width (`1.2`, matching `cua_cursor_mac.m`).
+pub let cua_cursor_ripple_stroke_w : Double = 1.2
+
+///|
+/// Peak tilt angle in radians clockwise (`0.32 rad ≈ 18.3346°`, matching `cua_cursor_mac.m`).
+pub let cua_cursor_tilt_rad : Double = 0.32
+
+///|
+/// Arrival fade-in duration (linear `0 -> 1`).
+pub let cua_cursor_arrive_fade_ms : Double = 140.0
+
+///|
+/// Arrival flight & tilt duration (`560ms`).
+pub let cua_cursor_arrive_fly_ms : Double = 560.0
+
+///|
+/// Landing ripple start delay (`459ms`, `560 * 0.82 = 459.2ms`).
+pub let cua_cursor_ripple_delay_ms : Double = 459.0
+
+///|
+/// Landing ripple duration (`500ms`).
+pub let cua_cursor_ripple_dur_ms : Double = 500.0
+
+///|
+/// Total arrival active duration until resting (`459 + 500 = 959ms`).
+pub let cua_cursor_arrive_total_ms : Double = 959.0
+
+///|
+/// Flight leave duration (`320ms`).
+pub let cua_cursor_leave_ms : Double = 320.0
+
+///|
+/// Reduced-motion / display-change in-place fade duration (`160ms`).
+pub let cua_cursor_reduced_ms : Double = 160.0
+
+///|
+/// Cursor blue fill `sRGB(16, 64, 242)` (`#1040F2`) with ripple fill (`0.08`) and stroke (`0.45`) alpha.
+let cua_cursor_ripple_fill : Int64 = 0x1040F214L
+
+let cua_cursor_ripple_stroke : Int64 = 0x1040F273L
+
+///|
+/// Arrow polygon vertices relative to tip `(0, 0)` in top-down screen coordinates (`cua_cursor_mac.m`, Y flipped).
+pub fn cua_cursor_arrow_vertices() -> Array[(Double, Double)] {
+  let u = cua_cursor_unit
+  [(0.0, 0.0), (58.0 * u, 23.0 * u), (30.0 * u, 33.0 * u), (21.0 * u, 62.0 * u)]
+}
+
+///|
+/// Outer white halo stroke width (`4.8 * 30.8 / 28.0 = 5.28`, matching `cua_cursor_mac.m`).
+pub let cua_cursor_outer_stroke_w : Double = 4.8 * 30.8 / 28.0
+
+///|
+/// Inner blue stroke width (`1.6`, matching `cua_cursor_mac.m`).
+pub let cua_cursor_inner_stroke_w : Double = 1.6
+
+fn cua_svg_num(v : Double) -> String {
+  let rounded = (v * 10000.0).round() / 10000.0
+  let s = rounded.to_string()
+  if s == "-0" || s == "-0.0" { "0" } else { s }
+}
+
+///|
+/// SVG `d` path string generated directly from `cua_cursor_arrow_vertices()` so tests and production rendering share
+/// one single geometry source of truth.
+pub fn cua_cursor_arrow_path_d() -> String {
+  let verts = cua_cursor_arrow_vertices()
+  let b = StringBuilder::new()
+  for i, pt in verts {
+    b.write_string(if i == 0 { "M" } else { " L" })
+    b.write_string(cua_svg_num(pt.0))
+    b.write_string(",")
+    b.write_string(cua_svg_num(pt.1))
+  }
+  b.write_string(" Z")
+  b.to_string()
+}
+
+///|
+/// Static vector SVG of the blue AI cursor arrow with rounded white halo, inner blue stroke, and drop shadow
+/// (`opacity 0.32`, `blur 1.6`, `dy +1.5`). Built directly from `cua_cursor_arrow_vertices()` and shared stroke/box
+/// constants; tip `(0, 0)` sits at the exact center of the `64x64` viewBox `[-32, 32]`.
+pub fn cua_cursor_arrow_svg() -> String {
+  let d = cua_cursor_arrow_path_d()
+  let box_s = cua_svg_num(cua_cursor_sprite_box)
+  let neg_half = cua_svg_num(-cua_cursor_sprite_half)
+  let outer_w = cua_svg_num(cua_cursor_outer_stroke_w)
+  let inner_w = cua_svg_num(cua_cursor_inner_stroke_w)
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + box_s + "\" height=\"" + box_s +
+  "\" viewBox=\"" + neg_half + " " + neg_half + " " + box_s + " " + box_s + "\">" +
+  "<defs><filter id=\"cua-cursor-shadow\" filterUnits=\"userSpaceOnUse\" x=\"" + neg_half +
+  "\" y=\"" + neg_half + "\" width=\"" + box_s + "\" height=\"" + box_s + "\">" +
+  "<feDropShadow dx=\"0\" dy=\"1.5\" stdDeviation=\"1.6\" flood-color=\"#000000\" flood-opacity=\"0.32\"/>" +
+  "</filter></defs>" +
+  "<g filter=\"url(#cua-cursor-shadow)\">" +
+  "<path d=\"" + d + "\" fill=\"#1040F2\" stroke=\"#FFFFFF\" stroke-width=\"" + outer_w + "\" stroke-linejoin=\"round\"/>" +
+  "</g>" +
+  "<path d=\"" + d + "\" fill=\"#1040F2\" stroke=\"#1040F2\" stroke-width=\"" + inner_w + "\" stroke-linejoin=\"round\"/>" +
+  "</svg>"
+}
+
+///|
+/// Runway window placement and quadratic Bezier points in both screen logical coordinates and window-local coordinates.
+#derive(Eq)
+pub struct CuaCursorRunway {
+  pub scale : Double
+  pub win_x : Double
+  pub win_y : Double
+  pub win_w : Double
+  pub win_h : Double
+  pub origin_x : Double
+  pub origin_y : Double
+  pub land_x : Double
+  pub land_y : Double
+  pub ctrl_x : Double
+  pub ctrl_y : Double
+  pub local_origin_x : Double
+  pub local_origin_y : Double
+  pub local_land_x : Double
+  pub local_land_y : Double
+  pub local_ctrl_x : Double
+  pub local_ctrl_y : Double
+}
+
+fn cua_snap(v : Double, s : Double) -> Double {
+  (v * s).round() / s
+}
+
+fn cua_snap_floor(v : Double, s : Double) -> Double {
+  (v * s).floor() / s
+}
+
+fn cua_snap_ceil(v : Double, s : Double) -> Double {
+  (v * s).ceil() / s
+}
+
+fn cua_min(a : Double, b : Double) -> Double {
+  if a < b { a } else { b }
+}
+
+fn cua_max(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+fn cua_clamp01(v : Double) -> Double {
+  if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+}
+
+///|
+/// Computes the pixel-aligned runway window frame and quadratic Bezier flight arc for the sampled display `work` area
+/// `(wx, wy, ww, wh)` and DPI `scale`. Supports standard, 4K HiDPI (100/125/150/200/300%), ultrawide, short, and
+/// negative-coordinate secondary monitors.
+pub fn cua_cursor_runway(work : (Double, Double, Double, Double), scale : Double) -> CuaCursorRunway {
+  let (wx, wy, ww, wh) = work
+  let s = if scale > 0.0 { scale } else { 1.0 }
+  let safe_w = if ww > 0.0 { ww } else { 0.0 }
+  let safe_h = if wh > 0.0 { wh } else { 0.0 }
+  let land_x = cua_snap(wx + safe_w * 0.5, s)
+  let land_y = cua_snap(wy + safe_h * 0.5, s)
+  let origin_x = land_x
+  let origin_y = cua_snap(wy + safe_h - cua_cursor_origin_above_bottom, s)
+  let d = origin_y - land_y
+  let mid_x = (origin_x + land_x) * 0.5
+  let mid_y = (origin_y + land_y) * 0.5
+  let ctrl_x = mid_x - cua_cursor_arc_factor * d
+  let ctrl_y = mid_y
+  // Quadratic Bezier extremum at t = 0.5 shifts horizontally by -0.11 * d from land_x.
+  let arc_peak_x = land_x - 0.11 * d
+  let min_x = cua_min(land_x, arc_peak_x) - cua_cursor_runway_pad
+  let max_x = cua_max(land_x, arc_peak_x) + cua_cursor_runway_pad
+  let min_y = cua_min(land_y, origin_y) - cua_cursor_runway_pad
+  let max_y = cua_max(land_y, origin_y) + cua_cursor_runway_pad
+  let win_x = cua_snap_floor(min_x, s)
+  let win_y = cua_snap_floor(min_y, s)
+  let win_right = cua_snap_ceil(max_x, s)
+  let win_bottom = cua_snap_ceil(max_y, s)
+  let win_w = cua_max(1.0, win_right - win_x)
+  let win_h = cua_max(1.0, win_bottom - win_y)
+  CuaCursorRunway::{
+    scale: s,
+    win_x,
+    win_y,
+    win_w,
+    win_h,
+    origin_x,
+    origin_y,
+    land_x,
+    land_y,
+    ctrl_x,
+    ctrl_y,
+    local_origin_x: origin_x - win_x,
+    local_origin_y: origin_y - win_y,
+    local_land_x: land_x - win_x,
+    local_land_y: land_y - win_y,
+    local_ctrl_x: ctrl_x - win_x,
+    local_ctrl_y: ctrl_y - win_y,
+  }
+}
+
+///|
+/// Command emitted by `CuaCursorHost` (or tests/shots) into the cursor view tree.
+#derive(Eq)
+pub enum CuaCursorAction {
+  Hide
+  Arrive(CuaCursorRunway, Bool)
+  // Updates the runway geometry for initial DPI calibration while keeping the in-flight timeline/progress intact.
+  Reanchor(CuaCursorRunway)
+  Leave(Bool)
+}
+
+///|
+/// Versioned command so repeated identical actions with a newer generation always restart cleanly.
+#derive(Eq)
+pub struct CuaCursorCommand {
+  pub gen : Int
+  pub action : CuaCursorAction
+}
+
+pub fn cua_cursor_cmd_hide(gen~ : Int = 0) -> CuaCursorCommand {
+  CuaCursorCommand::{ gen, action: CuaCursorAction::Hide }
+}
+
+///|
+/// Internal timeline phase for analytical sampling.
+#derive(Eq)
+pub enum CuaCursorTimelineKind {
+  TlHidden
+  TlArriving
+  TlLeaving
+  TlReducedIn
+  TlReducedOut
+}
+
+///|
+/// Deterministic animation timeline captured at a tree clock timestamp `start_ms`.
+#derive(Eq)
+pub struct CuaCursorTimeline {
+  pub kind : CuaCursorTimelineKind
+  pub runway : CuaCursorRunway
+  pub start_ms : Double
+  pub end_ms : Double
+  pub from_x : Double
+  pub from_y : Double
+  pub from_tilt : Double
+  pub from_alpha : Double
+}
+
+///|
+/// Sampled frame state in runway-window local coordinates.
+#derive(Eq)
+pub struct CuaCursorSample {
+  pub x : Double
+  pub y : Double
+  pub tilt_rad : Double
+  pub arrow_alpha : Double
+  pub ripple_scale : Double
+  pub ripple_alpha : Double
+}
+
+fn cua_cursor_hidden_timeline(runway : CuaCursorRunway) -> CuaCursorTimeline {
+  CuaCursorTimeline::{
+    kind: CuaCursorTimelineKind::TlHidden,
+    runway,
+    start_ms: 0.0,
+    end_ms: -1.0,
+    from_x: runway.local_land_x,
+    from_y: runway.local_land_y,
+    from_tilt: 0.0,
+    from_alpha: 0.0,
+  }
+}
+
+///|
+/// Transitions `prev` to the next timeline at clock timestamp `now_ms`, sampling the in-flight position/tilt/alpha
+/// on mid-flight interrupts so `Leave` smoothly departs from the current cursor location.
+pub fn cua_cursor_transition(prev : CuaCursorTimeline, action : CuaCursorAction, now_ms : Double) -> CuaCursorTimeline {
+  match action {
+    CuaCursorAction::Hide => cua_cursor_hidden_timeline(prev.runway)
+    CuaCursorAction::Arrive(runway, in_place) =>
+      if in_place {
+        CuaCursorTimeline::{
+          kind: CuaCursorTimelineKind::TlReducedIn,
+          runway,
+          start_ms: now_ms,
+          end_ms: now_ms + cua_cursor_reduced_ms,
+          from_x: runway.local_land_x,
+          from_y: runway.local_land_y,
+          from_tilt: 0.0,
+          from_alpha: 0.0,
+        }
+      } else {
+        CuaCursorTimeline::{
+          kind: CuaCursorTimelineKind::TlArriving,
+          runway,
+          start_ms: now_ms,
+          end_ms: now_ms + cua_cursor_arrive_total_ms,
+          from_x: runway.local_origin_x,
+          from_y: runway.local_origin_y,
+          from_tilt: cua_cursor_tilt_rad,
+          from_alpha: 0.0,
+        }
+      }
+    CuaCursorAction::Reanchor(runway) =>
+      if prev.kind == CuaCursorTimelineKind::TlHidden {
+        cua_cursor_hidden_timeline(runway)
+      } else {
+        CuaCursorTimeline::{ ..prev, runway }
+      }
+    CuaCursorAction::Leave(reduced) => {
+      if prev.kind == CuaCursorTimelineKind::TlHidden {
+        return prev
+      }
+      let cur = cua_cursor_sample(prev, now_ms)
+      if reduced {
+        CuaCursorTimeline::{
+          kind: CuaCursorTimelineKind::TlReducedOut,
+          runway: prev.runway,
+          start_ms: now_ms,
+          end_ms: now_ms + cua_cursor_reduced_ms,
+          from_x: cur.x,
+          from_y: cur.y,
+          from_tilt: 0.0,
+          from_alpha: cur.arrow_alpha,
+        }
+      } else {
+        CuaCursorTimeline::{
+          kind: CuaCursorTimelineKind::TlLeaving,
+          runway: prev.runway,
+          start_ms: now_ms,
+          end_ms: now_ms + cua_cursor_leave_ms,
+          from_x: cur.x,
+          from_y: cur.y,
+          from_tilt: cur.tilt_rad,
+          from_alpha: cur.arrow_alpha,
+        }
+      }
+    }
+  }
+}
+
+fn cua_ease_arrive(p : Double) -> Double {
+  motion::cubic_bezier(0.2, 0.9, 0.25, 1.0)(p)
+}
+
+fn cua_ease_leave(p : Double) -> Double {
+  motion::cubic_bezier(0.55, 0.0, 0.8, 0.3)(p)
+}
+
+fn cua_ease_ripple(p : Double) -> Double {
+  motion::cubic_bezier(0.2, 0.7, 0.3, 1.0)(p)
+}
+
+fn cua_ease_in_out(p : Double) -> Double {
+  motion::cubic_bezier(0.42, 0.0, 0.58, 1.0)(p)
+}
+
+fn cua_quad_bezier(p0 : Double, p1 : Double, p2 : Double, t : Double) -> Double {
+  let u = 1.0 - t
+  u * u * p0 + 2.0 * u * t * p1 + t * t * p2
+}
+
+///|
+/// Evaluates the arrival tilt curve in radians clockwise (`+18.3° -> +9.2° @ 55% -> -2.2° @ 85% -> 0°`), piecewise
+/// ease-in-out per segment (`cua_cursor_mac.m`).
+pub fn cua_cursor_arrive_tilt(p_raw : Double) -> Double {
+  let p = cua_clamp01(p_raw)
+  let a0 = cua_cursor_tilt_rad
+  let a1 = cua_cursor_tilt_rad * 0.5
+  let a2 = -cua_cursor_tilt_rad * 0.12
+  if p <= 0.55 {
+    let u = cua_ease_in_out(p / 0.55)
+    a0 + (a1 - a0) * u
+  } else if p <= 0.85 {
+    let u = cua_ease_in_out((p - 0.55) / 0.30)
+    a1 + (a2 - a1) * u
+  } else {
+    let u = cua_ease_in_out((p - 0.85) / 0.15)
+    a2 + (0.0 - a2) * u
+  }
+}
+
+///|
+/// Analytically samples the cursor transform, arrow opacity, and landing ripple at `now_ms`.
+/// When `now_ms >= tl.end_ms` (including `+inf` from `View::drawn_while` after settling), clamps cleanly to the
+/// terminal resting or hidden pose.
+pub fn cua_cursor_sample(tl : CuaCursorTimeline, now_ms : Double) -> CuaCursorSample {
+  let rw = tl.runway
+  let duration = tl.end_ms - tl.start_ms
+  let elapsed = if now_ms <= tl.start_ms {
+    0.0
+  } else if now_ms >= tl.end_ms {
+    if duration > 0.0 { duration } else { 0.0 }
+  } else {
+    now_ms - tl.start_ms
+  }
+  match tl.kind {
+    CuaCursorTimelineKind::TlHidden =>
+      CuaCursorSample::{
+        x: rw.local_land_x,
+        y: rw.local_land_y,
+        tilt_rad: 0.0,
+        arrow_alpha: 0.0,
+        ripple_scale: 0.3,
+        ripple_alpha: 0.0,
+      }
+    CuaCursorTimelineKind::TlArriving => {
+      let arrow_alpha = cua_clamp01(elapsed / cua_cursor_arrive_fade_ms)
+      let fly_p = cua_clamp01(elapsed / cua_cursor_arrive_fly_ms)
+      let arc_t = cua_ease_arrive(fly_p)
+      let x = cua_quad_bezier(rw.local_origin_x, rw.local_ctrl_x, rw.local_land_x, arc_t)
+      let y = cua_quad_bezier(rw.local_origin_y, rw.local_ctrl_y, rw.local_land_y, arc_t)
+      let tilt_rad = cua_cursor_arrive_tilt(fly_p)
+      let (ripple_scale, ripple_alpha) = if elapsed < cua_cursor_ripple_delay_ms {
+        (0.3, 0.0)
+      } else if elapsed >= cua_cursor_arrive_total_ms {
+        (1.7, 0.0)
+      } else {
+        let rp = cua_clamp01((elapsed - cua_cursor_ripple_delay_ms) / cua_cursor_ripple_dur_ms)
+        let g = cua_ease_ripple(rp)
+        let sc = 0.3 + (1.7 - 0.3) * g
+        let al = if g <= 0.15 { g / 0.15 } else { 1.0 - (g - 0.15) / 0.85 }
+        (sc, cua_clamp01(al))
+      }
+      CuaCursorSample::{ x, y, tilt_rad, arrow_alpha, ripple_scale, ripple_alpha }
+    }
+    CuaCursorTimelineKind::TlLeaving => {
+      let p = cua_clamp01(elapsed / cua_cursor_leave_ms)
+      let e = cua_ease_leave(p)
+      let x = tl.from_x + (rw.local_origin_x - tl.from_x) * e
+      let y = tl.from_y + (rw.local_origin_y - tl.from_y) * e
+      let tilt_rad = tl.from_tilt + (-cua_cursor_tilt_rad - tl.from_tilt) * p
+      let fade = if p <= 0.35 { 1.0 } else { 1.0 - (p - 0.35) / 0.65 }
+      CuaCursorSample::{
+        x,
+        y,
+        tilt_rad,
+        arrow_alpha: tl.from_alpha * cua_clamp01(fade),
+        ripple_scale: 0.3,
+        ripple_alpha: 0.0,
+      }
+    }
+    CuaCursorTimelineKind::TlReducedIn => {
+      let p = cua_clamp01(elapsed / cua_cursor_reduced_ms)
+      CuaCursorSample::{
+        x: rw.local_land_x,
+        y: rw.local_land_y,
+        tilt_rad: 0.0,
+        arrow_alpha: p,
+        ripple_scale: 0.3,
+        ripple_alpha: 0.0,
+      }
+    }
+    CuaCursorTimelineKind::TlReducedOut => {
+      let p = cua_clamp01(elapsed / cua_cursor_reduced_ms)
+      CuaCursorSample::{
+        x: tl.from_x,
+        y: tl.from_y,
+        tilt_rad: 0.0,
+        arrow_alpha: tl.from_alpha * (1.0 - p),
+        ripple_scale: 0.3,
+        ripple_alpha: 0.0,
+      }
+    }
+  }
+}
+
+///|
+/// Builds the single pure vector cursor view inside `parent`. All animation updates run through `.Place`/`.Paint`
+/// bindings (`drawn_off(exact=true)`, `turn`, `scale`, `alpha`) for zero relayout during flight, and
+/// `View::drawn_while` automatically stops requesting frames once settled or hidden.
+pub fn cua_cursor_node(
+  parent : view::View,
+  cmd : () -> CuaCursorCommand,
+  on_scale~ : Option[(Double) -> Unit] = None,
+) -> Unit {
+  let init_rw = cua_cursor_runway((0.0, 0.0, 1280.0, 720.0), 1.0)
+  let timeline : signals::Signal[CuaCursorTimeline] = signals::signal(cua_cursor_hidden_timeline(init_rw))
+  let last_gen = signals::ref_new(-1)
+  parent.reacts(cmd, fn(c : CuaCursorCommand) {
+    if c.gen == last_gen.v && last_gen.v >= 0 {
+      return
+    }
+    last_gen.v = c.gen
+    let now = parent.cause_at()
+    let prev = timeline.untracked()
+    timeline.set(cua_cursor_transition(prev, c.action, now))
+  })
+  match on_scale {
+    Some(cb) => {
+      // Wait for the first drawn frame (`ui::after_drawn_frame`) before reading `pixel_scale()` so a secondary
+      // window's pre-frame default `Ctx.scale_sig` (2.0) is never committed ahead of the real OS backing scale.
+      // Subsequent runtime DPI changes also flush via `ui::after_drawn_frame`, deduplicated against `last_scale`.
+      let ready = signals::ref_new(false)
+      let pending = signals::ref_new(false)
+      let last_scale = signals::ref_new(0.0)
+      let flush_scale = fn() {
+        pending.v = false
+        ready.v = true
+        let s = parent.pixel_scale()
+        if s > 0.0 && s != last_scale.v {
+          last_scale.v = s
+          cb(s)
+        }
+      }
+      pending.v = true
+      ui::after_drawn_frame(flush_scale)
+      parent.reacts(fn() { parent.pixel_scale() }, fn(s : Double) {
+        if ready.v && !pending.v && s > 0.0 && s != last_scale.v {
+          pending.v = true
+          ui::after_drawn_frame(flush_scale)
+        }
+      })
+    }
+    None => ()
+  }
+  let sample_now = fn() -> CuaCursorSample {
+    let tl = timeline.get()
+    if tl.kind == CuaCursorTimelineKind::TlHidden {
+      return cua_cursor_sample(tl, 0.0)
+    }
+    let t = parent.drawn_while(fn(now : Double) { now < tl.end_ms })
+    cua_cursor_sample(tl, t)
+  }
+  // Ripple outer radius includes half stroke width so stroke centerline matches `cua_cursor_ripple_radius` (13.86 pt).
+  let r_outer = cua_cursor_ripple_radius + cua_cursor_ripple_stroke_w * 0.5
+  let r_diam = r_outer * 2.0
+  let r_inset = cua_cursor_sprite_half - r_outer
+  let arrow_svg = cua_cursor_arrow_svg()
+  let _ = parent.box(fn(tip : view::View) {
+    let _ = tip
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::Is(Some(cua_cursor_sprite_box)))
+      .height(view::Live::Is(Some(cua_cursor_sprite_box)))
+      .points(view::Live::Is(false))
+      .drawn_off(view::Live::By(fn() {
+        let s = sample_now()
+        (s.x - cua_cursor_sprite_half, s.y - cua_cursor_sprite_half)
+      }), exact=true)
+    // Landing ripple circle centered at `(32, 32)` (the arrow tip), scaled GPU-side without relayout.
+    let _ = tip.box(fn(ring : view::View) {
+      let _ = ring
+        .over(view::Live::Is(true), edges=(Some(r_inset), Some(r_inset), None, None))
+        .width(view::Live::Is(Some(r_diam)))
+        .height(view::Live::Is(Some(r_diam)))
+        .radius(view::Live::Is(r_outer))
+        .ground(view::Live::Is(cua_cursor_ripple_fill))
+        .edge(view::Live::Is((cua_cursor_ripple_stroke_w, cua_cursor_ripple_stroke)))
+        .points(view::Live::Is(false))
+        .scale(view::Live::By(fn() { sample_now().ripple_scale }), about=view::Pivot::At(0.5, 0.5))
+        .alpha(view::Live::By(fn() { sample_now().ripple_alpha }))
+    })
+    // Vector arrow centered on tip `(0, 0)` inside the `64x64` SVG box, rotated around its center (= exact tip).
+    let _ = ui_svg::svg_node(tip, view::Live::Is(arrow_svg), width=cua_cursor_sprite_box, height=cua_cursor_sprite_box)
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .points(view::Live::Is(false))
+      .turn(view::Live::By(fn() { sample_now().tilt_rad }))
+      .alpha(view::Live::By(fn() { sample_now().arrow_alpha }))
+  })
+}

@@ -49,9 +49,41 @@ fn widget_open_panel(p : view::View, f : Frame, id : String) -> Unit {
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::End))
+      .gap(view::Live::Is(comma_tokens::space_xs))
       .height(view::Live::Is(Some(comma_tokens::space_4xl)))
       .shrink(view::Live::Is(0.0))
       .padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+      let can_refresh = fn() -> Bool {
+        match widget() {
+          Some(w) => !w.making() && !(w.kind is comma_app_state::HomeWidgetKind::HomeBuiltin(_))
+          None => false
+        }
+      }
+      let refreshing = fn() -> Bool { m.home_widget_refreshing(id) }
+      line.show(can_refresh, at_once=true, fn(slot : view::View) -> Unit {
+        let btn = comma_ui::button_node(
+          slot,
+          fn() { msg("home_widget_refresh") },
+          fn() {
+            if signals::untracked(refreshing) {
+              return
+            }
+            match signals::untracked(widget) {
+              Some(w) if !w.making() && !(w.kind is comma_app_state::HomeWidgetKind::HomeBuiltin(_)) =>
+                m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefresh(w.id, "")))
+              _ => ()
+            }
+          },
+          hierarchy=comma_ui::Hierarchy::TertiaryGray,
+          size=comma_ui::Size::Small,
+          leading=ic("ReloadIcon"),
+          icon_only=true,
+          disabled=refreshing,
+          spinning=refreshing,
+          spin_ms=widget_refresh_spin_ms,
+        )
+        comma_ui::tooltip_node(f.layer, btn, fn() { msg("home_widget_refresh") })
+      })
       line.show(fn() { match widget() { Some(w) => !w.making(); None => false } }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = comma_ui::button_node(slot, fn() { msg("chat_share_image_dialog_title") }, fn() {
           match signals::untracked(widget) {
@@ -70,7 +102,7 @@ fn widget_open_panel(p : view::View, f : Frame, id : String) -> Unit {
           let _ = row.box(fn(c : view::View) -> Unit {
             let _ = c.width(view::Live::Is(Some(open_most))).max_width(view::Live::Is(Some(open_most)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             match kind {
-              Some(comma_app_state::HomeWidgetKind::HomeBuiltin("meetings")) => MeetingsCard::new(c, f, app_ink(c)).whole(c)
+              Some(comma_app_state::HomeWidgetKind::HomeBuiltin("meetings")) => MeetingsCard::new(c, f, app_ink(c), request_people=false).whole(c)
               Some(comma_app_state::HomeWidgetKind::HomeBuiltin(_)) => HomeCollabs::new(c, m).large(c, f, app_ink(c), fn() { 0.0 })
               Some(comma_app_state::HomeWidgetKind::HomePage) => page_live(c, m, widget, ViewSize::Expanded, None)
               // (a Loop's opens as its Task)

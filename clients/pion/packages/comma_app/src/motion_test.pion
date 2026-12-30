@@ -33,10 +33,9 @@ test "Chat Sidebar: slides in from the panel's edge over panel-enter and back ou
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = moving(m)
   t.run_shown(600.0)
-  // (a page open in it: its tab in the sidebar's strip)
+  // (a page open in it: its tab in the sidebar's strip, opening the sidebar)
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("example.com")))
   let label = "example.com"
-  m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_shown(50.0)
   let (mid, _) = drawn_of(t, label)
   t.run_shown(400.0)

@@ -323,7 +323,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "write",
       "required_scopes" => ["chat:write"],
       "description" =>
-        "Start a new top-level Slack topic only when you are certain a channel post is intended; otherwise use slack.reply_message. Never use this operation for an existing request or Task reply, or as a fallback when its source is unclear. Requires an explicit channel and rejects thread_ts. Send standard Markdown or an optional declarative view, not raw Block Kit JSON; the provider owns rendering. Use dedicated operations for map, stock, and weather cards.",
+        "Start a new Slack post only when clearly intended (text or view, plus optional question card). Otherwise use slack.reply_message. Never use this operation for an existing request or Task reply, or as a fallback when its source is unclear. Requires an explicit channel and rejects thread_ts. Prefer declarative view (with short notification text) for multi-item status/alert briefings, metric comparisons, tables, or structured multi-section summaries; use plain Markdown text for routine short notices or one-line replies. Never pass raw Block Kit JSON; reserve question strictly for blocking human decisions. Use dedicated operations for map, stock, and weather cards.",
       "required_params" => ["channel"],
       "parameters" => %{
         "channel" =>
@@ -342,7 +342,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "write",
       "required_scopes" => ["chat:write"],
       "description" =>
-        "Reply in the original request or Task source thread, not the latest unrelated thread. Requires explicit channel and thread_ts; recover missing source coordinates rather than posting to the channel. Send standard Markdown or an optional declarative view, not raw Block Kit JSON; the provider owns rendering. Use dedicated operations for map, stock, and weather cards.",
+        "Reply in the source request or Task Slack thread (text or view, plus optional question card). Always target the original source thread, not the latest unrelated thread. Requires explicit channel and thread_ts; recover missing source coordinates rather than posting to the channel. Prefer declarative view (with short notification text) for multi-item status/alert briefings, metric comparisons, tables, or structured multi-section summaries; use plain Markdown text for routine short notices or one-line replies. Never pass raw Block Kit JSON; reserve question strictly for blocking human decisions. Use dedicated operations for map, stock, and weather cards.",
       "required_params" => ["channel", "thread_ts"],
       "parameters" => %{
         "channel" =>
@@ -361,7 +361,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "method" => "conversations.open+chat.postMessage",
       "safety" => "write",
       "description" =>
-        "Open or resume a DM with a Slack user and send a message. When the target is named by handle or display name instead of user ID, resolve it with slack.list_users, paginate with next_cursor when needed, and use the returned id; ask for clarification if the match remains ambiguous or absent. A DM channel ID is not a user ID. The message is refused, unsent, when user_id is not the recipient.",
+        "Open or resume a Slack DM and send a message (supports declarative view or text). Prefer declarative view (with short notification text) for multi-item briefings, metric comparisons, tables, or structured summaries; use plain Markdown text for routine short notices. When the target is named by handle or display name instead of user ID, resolve it with slack.list_users, paginate with next_cursor when needed, and use the returned id; ask for clarification if the match remains ambiguous or absent. A DM channel ID is not a user ID. The message is refused, unsent, when user_id is not the recipient.",
       "required_params" => ["user_id", "recipient"],
       "parameters" => %{
         "user_id" =>

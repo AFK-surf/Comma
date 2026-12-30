@@ -52,7 +52,8 @@ defmodule SalixAgent.WorkerTaskFailureReport do
               source_id,
               origin,
               conversation_id,
-              text(reason, detail, loop_state(origin, conversation_id))
+              text(reason, detail, loop_state(origin, conversation_id)),
+              failure_detail(reason, detail)
             )
 
           log_model_stop(reason, detail, session, origin, conversation_id, sent)
@@ -77,7 +78,17 @@ defmodule SalixAgent.WorkerTaskFailureReport do
       :failed
   end
 
-  defp send_report(session, config, runtime_context, source_ids, source_id, origin, cid, text) do
+  defp send_report(
+         session,
+         config,
+         runtime_context,
+         source_ids,
+         source_id,
+         origin,
+         cid,
+         text,
+         detail
+       ) do
     session_id = InternalSession.session_id(session)
 
     ctx =
@@ -90,6 +101,7 @@ defmodule SalixAgent.WorkerTaskFailureReport do
       # The Task's message is marked as the report it is (`worker_task_failure`):
       # a Task that goes into review by itself takes it for no result.
       |> Map.put(:worker_task_failure, true)
+      |> Map.put(:worker_task_failure_detail, detail)
 
     call = %{
       id: "worker-task-failure:#{session_id}:#{SystemsRuntime.Proc.unique_integer([:positive])}",
@@ -410,6 +422,86 @@ defmodule SalixAgent.WorkerTaskFailureReport do
                     insufficient_credits account_inactive missing_account)
 
   @idle " Nothing more will happen on this Task until it receives a new message."
+
+  @doc false
+  def failure_detail(:guard, detail) do
+    guard = if is_map(detail), do: detail["guard"] || detail[:guard]
+    base = %{"reason" => "guard_parked"}
+
+    if is_binary(guard) and guard != "",
+      do: Map.put(base, "guard", guard),
+      else: base
+  end
+
+  def failure_detail(:model, %{} = detail) do
+    billing_reason = field(detail, :reason)
+
+    if field(detail, :error_class) == "billing_unavailable" and billing_reason in @billing_stops do
+      base = %{"reason" => billing_reason}
+
+      case billing_reason do
+        "quota_exhausted" ->
+          funding = field(detail, :funding)
+
+          case if(is_map(funding), do: field(funding, :reset_at)) do
+            reset_at when is_integer(reset_at) -> Map.put(base, "reset_at", reset_at)
+            _ -> base
+          end
+
+        "model_unavailable" ->
+          if field(detail, :pay_per_use_required) == true,
+            do: Map.put(base, "pay_per_use_required", true),
+            else: base
+
+        _ ->
+          base
+      end
+    else
+      model_failure_detail(detail)
+    end
+  end
+
+  def failure_detail(:model, _detail), do: %{"reason" => "model_failed"}
+
+  defp model_failure_detail(detail) do
+    status = integer_field(detail, :status)
+
+    valid_status =
+      if is_integer(status) and status >= 100 and status <= 599, do: status, else: nil
+
+    category = text_field(detail, :category)
+
+    cause =
+      case detail["message"] || detail[:message] do
+        msg when is_binary(msg) and msg != "" -> redacted(msg, 200)
+        _ -> nil
+      end
+
+    reason =
+      cond do
+        valid_status == 429 or category == "rate_limit" or
+            (valid_status == nil and is_binary(cause) and Regex.match?(~r/\bHTTP\s+429\b/i, cause)) ->
+          "rate_limit"
+
+        is_binary(cause) and String.contains?(cause, "the model was still producing output") ->
+          "timeout_producing"
+
+        category == "timeout" or
+            (is_binary(cause) and String.contains?(cause, "the model did not answer in time")) ->
+          "timeout"
+
+        true ->
+          "model_failed"
+      end
+
+    %{"reason" => reason}
+    |> then(fn map ->
+      if valid_status != nil, do: Map.put(map, "http_status", valid_status), else: map
+    end)
+    |> then(fn map ->
+      if is_binary(cause) and cause != "", do: Map.put(map, "cause", cause), else: map
+    end)
+  end
 
   # Why the work was cut, for `salix.tasks.interrupted.total`.
   defp interruption(:guard, _detail), do: :guard_parked

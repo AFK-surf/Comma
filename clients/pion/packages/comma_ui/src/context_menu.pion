@@ -307,7 +307,7 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
             None => -1.0
           }
         }
-        panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, shadow, from=if bloom { 0.88 } else { comma_tokens::motion_scale_menu_enter }, exit_from=if bloom { 0.92 } else { comma_tokens::motion_scale_menu_exit }, open~, rise=if bloom { 8.0 } else { 0.0 }, rise_dir~, pivot=bloom_pivot, ground_first~)
+        panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, shadow, from=if bloom { 0.88 } else { comma_tokens::motion_scale_menu_enter }, exit_from=if bloom { 0.92 } else { comma_tokens::motion_scale_menu_exit }, open~, rise=if bloom { 8.0 } else if under is Some(_) { comma_tokens::motion_distance_menu_enter } else { 0.0 }, rise_dir~, pivot=bloom_pivot, ground_first~)
         let words = fn() { if ground_first { words_share(e.shown(m)) } else { 1.0 } }
         let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
         subs.clear()

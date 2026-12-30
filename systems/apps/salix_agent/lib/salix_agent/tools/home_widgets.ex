@@ -6,7 +6,7 @@ defmodule SalixAgent.Tools.HomeWidgets do
   in the workspace (list, create, update, reorder, delete non-default spaces;
   list, pin, update, move, resize, remove, and read persistent records of widgets).
   Deleting a non-default HomeSpace moves its widgets to the default HomeSpace.
-  Workers have read access plus `home.widget.pin`.
+  Workers have read access plus `home.widget.pin` and `home.widget.update`.
   """
 
   alias SalixAgent.AgentWorkspace
@@ -143,12 +143,12 @@ defmodule SalixAgent.Tools.HomeWidgets do
         "widget_id" => %{
           "type" => "string",
           "description" =>
-            "Optional existing working placeholder HomeWidget ID to fill in place (atomically writes ui_ref/title and transitions phase to \"pinned\" while preserving locked space_id and grid placement)."
+            "Optional existing working placeholder or pinned non-builtin HomeWidget ID to fill or replace in place (atomically writes ui_ref/title and transitions phase to \"pinned\" while preserving locked space_id and grid placement)."
         },
         "target_widget_id" => %{
           "type" => "string",
           "description" =>
-            "Alias for widget_id: existing working placeholder HomeWidget ID to fill in place."
+            "Alias for widget_id: existing working placeholder or pinned non-builtin HomeWidget ID to fill or replace in place."
         },
         "space_id" => %{
           "type" => "string",
@@ -167,9 +167,9 @@ defmodule SalixAgent.Tools.HomeWidgets do
         },
         "size" => %{
           "type" => "string",
-          "enum" => ["regular", "large"],
+          "enum" => ["small", "medium", "large"],
           "description" =>
-            "Initial card size: \"regular\" (1x1 square, 1 column) or \"large\" (full 2-column row, auto height 1-2 cells). Default \"regular\"."
+            "Initial card size: \"small\" (1x1 square, ~154x154), \"medium\" (2x1 wide card, ~320x154), or \"large\" (2x2 large square, ~320x320). Legacy \"regular\" aliases \"small\". Default \"small\"."
         },
         "title" => %{
           "type" => "string",
@@ -206,6 +206,11 @@ defmodule SalixAgent.Tools.HomeWidgets do
         "state_json" => %{
           "type" => "object",
           "description" => "Optional initial structured state JSON (<= 32 KiB)."
+        },
+        "base_view_rev" => %{
+          "type" => "integer",
+          "description" =>
+            "Expected view_rev when replacing an existing widget in place (prevents overwriting concurrent edits)."
         }
       }
     }
@@ -221,13 +226,13 @@ defmodule SalixAgent.Tools.HomeWidgets do
         "title" => %{"type" => "string"},
         "icon" => %{"type" => "string"},
         "phase" => %{"type" => "string", "enum" => ["working", "pinned", "done"]},
-        "size" => %{"type" => "string", "enum" => ["regular", "large"]},
+        "size" => %{"type" => "string", "enum" => ["small", "medium", "large"]},
         "space_id" => %{"type" => "string", "description" => "Move widget to another HomeSpace."},
         "sort_order" => %{"type" => "integer", "description" => "Updated row sort order."},
         "col" => %{
           "type" => "integer",
           "enum" => [0, 1],
-          "description" => "Column index (0 or 1) for regular widgets."
+          "description" => "Column index (0 or 1) for small (1x1) widgets."
         },
         "ui_ref" => %{
           "type" => "string",
@@ -375,35 +380,59 @@ defmodule SalixAgent.Tools.HomeWidgets do
       widget_id = resolve_pin_target_widget_id(workspace_id, args, ctx)
 
       pin_result =
-        if is_binary(widget_id) do
-          effective_payload = maybe_default_bound_ui_payload(vfs_payload, args)
+        with :ok <- authorize_worker_source_refs(args, ctx) do
+          if is_binary(widget_id) do
+            with {:ok, authorized_widget, auth_mode} <-
+                   authorize_widget_write_with_mode(
+                     workspace_id,
+                     widget_id,
+                     ctx,
+                     allow_sealed_content_only?: content_only_widget_mutation?(args)
+                   ) do
+              if auth_mode == :content_only do
+                raw_patch =
+                  build_content_only_update_patch(args, authorized_widget,
+                    workspace_id: workspace_id,
+                    ui_payload: vfs_payload
+                  )
 
-          fill_attrs =
-            args
-            |> Map.take(~w(title icon phase ui_ref loop_id schedule_id owns_source state_json))
-            |> Map.merge(%{
-              "require_known_ui_ref" => true,
-              "source_conversation_id" => source_conversation_id,
-              "source_message_id" => source_message_id
-            })
-            |> maybe_put_ui_payload(effective_payload)
+                with {:ok, patch} <- fence_authorized_revision(raw_patch, authorized_widget),
+                     {:ok, widget} <- HomeWidgets.update(workspace_id, widget_id, patch) do
+                  {:ok, widget, nil}
+                end
+              else
+                effective_payload = maybe_default_bound_ui_payload(vfs_payload, args)
 
-          case HomeWidgets.pin_working_placeholder(workspace_id, widget_id, fill_attrs) do
-            {:ok, widget} ->
-              {:ok, widget, nil}
+                raw_fill_attrs =
+                  args
+                  |> Map.take(
+                    ~w(title icon phase ui_ref loop_id schedule_id owns_source state_json base_view_rev expected_revision)
+                  )
+                  |> Map.merge(%{
+                    "require_known_ui_ref" => true,
+                    "source_conversation_id" => source_conversation_id,
+                    "source_message_id" => source_message_id
+                  })
+                  |> maybe_put_ui_payload(effective_payload)
 
-            {:error, reason} ->
-              {:error, reason}
+                with {:ok, fill_attrs} <-
+                       fence_authorized_revision(raw_fill_attrs, authorized_widget),
+                     {:ok, widget} <-
+                       HomeWidgets.pin_working_placeholder(workspace_id, widget_id, fill_attrs) do
+                  {:ok, widget, nil}
+                end
+              end
+            end
+          else
+            create_new_pinned_widget(
+              workspace_id,
+              args,
+              vfs_payload,
+              source_conversation_id,
+              source_message_id,
+              ctx
+            )
           end
-        else
-          create_new_pinned_widget(
-            workspace_id,
-            args,
-            vfs_payload,
-            source_conversation_id,
-            source_message_id,
-            ctx
-          )
         end
 
       case pin_result do
@@ -489,7 +518,7 @@ defmodule SalixAgent.Tools.HomeWidgets do
             "role" => "caption",
             "muted" => true,
             "text" => subtitle,
-            "when" => "$size!=regular"
+            "when" => "$size!=small"
           }
         ]
       }
@@ -507,14 +536,105 @@ defmodule SalixAgent.Tools.HomeWidgets do
 
   defp maybe_default_bound_ui_payload(payload, _args), do: payload
 
-  @target_widget_id_marker_re ~r/\btarget_widget_id\s*:\s*(hwg_[A-Za-z0-9_-]{16,36})(?![A-Za-z0-9_-])/i
+  @widget_action_reply_re ~r/\bwidget_action\s*:\s*reply\b/i
   @widget_id_re ~r/^hwg_[A-Za-z0-9_-]{16,36}$/
 
   @doc false
-  @spec resolve_implicit_target_widget_id(map() | nil, map() | nil) :: String.t() | nil
-  def resolve_implicit_target_widget_id(args, ctx) do
-    explicit_target_widget_id(args) || implicit_target_widget_id_from_ctx(ctx)
+  @spec resolve_implicit_target_widget_ids(map() | nil) :: [String.t()]
+  def resolve_implicit_target_widget_ids(ctx) when is_map(ctx) do
+    if worker_role?(ctx) do
+      # Workers NEVER scan turn_text/user_message/input_text/attached_texts or bare ctx[:target_widget_id].
+      # Only server-sealed trusted_origin fields on agent_task or home_widget_refresh are trusted.
+      sealed_worker_target_widget_ids(ctx, nil)
+    else
+      direct_list =
+        (Map.get(ctx, :target_widget_ids) || Map.get(ctx, "target_widget_ids") || [])
+        |> List.wrap()
+        |> Enum.map(&valid_widget_id/1)
+        |> Enum.reject(&is_nil/1)
+
+      direct_single =
+        valid_widget_id(
+          Map.get(ctx, :target_widget_id) || Map.get(ctx, "target_widget_id") ||
+            Map.get(ctx, :widget_id) || Map.get(ctx, "widget_id") ||
+            Map.get(ctx, :home_widget_id) || Map.get(ctx, "home_widget_id")
+        )
+
+      origin_ids = router_target_widget_ids_from_origins(ctx)
+
+      text_ids =
+        if router_text_scannable?(ctx) do
+          target_widget_ids_from_texts(ctx_text_entries(ctx))
+        else
+          []
+        end
+
+      (direct_list ++ List.wrap(direct_single) ++ origin_ids ++ text_ids)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+    end
   end
+
+  def resolve_implicit_target_widget_ids(_ctx), do: []
+
+  @doc false
+  @spec resolve_sealed_worker_widget_target(map() | nil, String.t() | nil) ::
+          {:ok, String.t(), :full | :content_only} | :none
+  def resolve_sealed_worker_widget_target(ctx, task_conv_id \\ nil)
+
+  def resolve_sealed_worker_widget_target(ctx, task_conv_id) when is_map(ctx) do
+    matching_origins =
+      ctx
+      |> all_ctx_origins()
+      |> Enum.filter(fn origin ->
+        sealed_worker_origin?(origin, task_conv_id) and
+          not is_nil(valid_widget_id(origin["target_widget_id"] || origin["home_widget_id"]))
+      end)
+
+    ids =
+      matching_origins
+      |> Enum.map(fn origin ->
+        valid_widget_id(origin["target_widget_id"] || origin["home_widget_id"])
+      end)
+      |> Enum.uniq()
+
+    case ids do
+      [single_id] ->
+        mode =
+          if Enum.any?(matching_origins, &(&1["home_widget_write_mode"] == "content_only")),
+            do: :content_only,
+            else: :full
+
+        {:ok, single_id, mode}
+
+      _ ->
+        :none
+    end
+  end
+
+  def resolve_sealed_worker_widget_target(_ctx, _task_conv_id), do: :none
+
+  @doc false
+  @spec sealed_worker_target_widget_id(map() | nil, String.t() | nil) :: String.t() | nil
+  def sealed_worker_target_widget_id(ctx, task_conv_id \\ nil)
+
+  def sealed_worker_target_widget_id(ctx, task_conv_id) when is_map(ctx) do
+    case resolve_sealed_worker_widget_target(ctx, task_conv_id) do
+      {:ok, single, _mode} -> single
+      :none -> nil
+    end
+  end
+
+  def sealed_worker_target_widget_id(_ctx, _task_conv_id), do: nil
+
+  @doc false
+  @spec home_widget_context?(map() | nil) :: boolean()
+  def home_widget_context?(ctx) when is_map(ctx) do
+    resolve_implicit_target_widget_ids(ctx) != [] or
+      (not worker_role?(ctx) and widget_reply_marker_in_ctx?(ctx))
+  end
+
+  def home_widget_context?(_ctx), do: false
 
   @doc false
   @spec resolve_pin_target_widget_id(String.t(), map() | nil, map() | nil) :: String.t() | nil
@@ -524,19 +644,32 @@ defmodule SalixAgent.Tools.HomeWidgets do
         id
 
       nil ->
-        case implicit_target_widget_id_from_ctx(ctx) do
-          id when is_binary(id) ->
-            case HomeWidgets.get(workspace_id, id) do
-              {:ok, %{"phase" => phase, "kind" => kind}}
-              when phase in ["working", "pinned"] and kind != "builtin" ->
-                id
-
-              _ ->
-                nil
+        if worker_role?(ctx) do
+          task_id =
+            case resolve_worker_scope(ctx) do
+              {:ok, %{task: task}} -> task
+              _ -> nil
             end
 
-          nil ->
-            nil
+          case resolve_sealed_worker_widget_target(ctx, task_id) do
+            {:ok, id, _mode} -> id
+            :none -> nil
+          end
+        else
+          case resolve_implicit_target_widget_ids(ctx) do
+            [id] ->
+              case HomeWidgets.get(workspace_id, id) do
+                {:ok, %{"phase" => phase, "kind" => kind}}
+                when phase in ["working", "pinned"] and kind != "builtin" ->
+                  id
+
+                _ ->
+                  nil
+              end
+
+            _ ->
+              nil
+          end
         end
     end
   end
@@ -550,67 +683,225 @@ defmodule SalixAgent.Tools.HomeWidgets do
 
   defp explicit_target_widget_id(_args), do: nil
 
-  defp implicit_target_widget_id_from_ctx(ctx) when is_map(ctx) do
-    direct =
-      valid_widget_id(
-        Map.get(ctx, :target_widget_id) || Map.get(ctx, "target_widget_id") ||
-          Map.get(ctx, :widget_id) || Map.get(ctx, "widget_id")
-      )
-
-    direct ||
-      target_widget_id_from_origin(ActingPerson.origin(ctx)) ||
-      target_widget_id_from_origin(Map.get(ctx, :origin) || Map.get(ctx, "origin")) ||
-      target_widget_id_from_texts(
-        List.wrap(Map.get(ctx, :attached_texts) || Map.get(ctx, "attached_texts")) ++
-          [
-            Map.get(ctx, :user_message) || Map.get(ctx, "user_message"),
-            Map.get(ctx, :input_text) || Map.get(ctx, "input_text"),
-            Map.get(ctx, :turn_text) || Map.get(ctx, "turn_text")
-          ]
-      ) ||
-      unique_target_widget_id_from_trusted_origins(ctx)
+  defp worker_role?(ctx) when is_map(ctx) do
+    Map.get(ctx, :role) == "worker" or Map.get(ctx, "role") == "worker"
   end
 
-  defp implicit_target_widget_id_from_ctx(_ctx), do: nil
+  defp worker_role?(_ctx), do: false
 
-  defp target_widget_id_from_origin(origin) when is_map(origin) do
-    valid_widget_id(origin["target_widget_id"] || origin["widget_id"] || origin["home_widget_id"]) ||
-      target_widget_id_from_texts(
-        List.wrap(origin["attached_texts"]) ++
-          [origin["command"], origin["text"], origin["message_text"]]
-      )
+  defp all_ctx_origins(ctx) when is_map(ctx) do
+    raw_trusted = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+    trusted = if is_map(raw_trusted), do: Map.values(raw_trusted), else: List.wrap(raw_trusted)
+
+    ([
+       ActingPerson.origin(ctx),
+       Map.get(ctx, :origin) || Map.get(ctx, "origin")
+     ] ++ trusted)
+    |> Enum.filter(&is_map/1)
   end
 
-  defp target_widget_id_from_origin(_origin), do: nil
+  defp sealed_worker_target_widget_ids(ctx, task_conv_id) when is_map(ctx) do
+    ctx
+    |> all_ctx_origins()
+    |> Enum.filter(&sealed_worker_origin?(&1, task_conv_id))
+    |> Enum.map(fn origin ->
+      valid_widget_id(origin["target_widget_id"] || origin["home_widget_id"])
+    end)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
 
-  defp unique_target_widget_id_from_trusted_origins(ctx) when is_map(ctx) do
-    raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
-    origins = if is_map(raw), do: Map.values(raw), else: List.wrap(raw)
+  @doc false
+  @spec internal_human_widget_origin?(map() | term()) :: boolean()
+  def internal_human_widget_origin?(origin) when is_map(origin) do
+    provider = origin["provider"]
 
-    ids =
-      origins
-      |> Enum.map(&target_widget_id_from_origin/1)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.uniq()
+    provider != "loop" and
+      origin["home_widget_refresh"] != true and
+      (is_nil(provider) or provider == "internal") and
+      origin["conversation_kind"] != "agent_task" and
+      origin["source_actor_type"] not in ["agent", "bot", "system", "worker"]
+  end
 
-    case ids do
-      [single] -> single
-      _ -> nil
+  def internal_human_widget_origin?(_origin), do: false
+
+  defp sealed_worker_origin?(origin, task_conv_id) when is_map(origin) do
+    provider = origin["provider"]
+
+    widget_refresh_match? =
+      origin["home_widget_refresh"] == true or
+        origin["source"] == "home_widget_refresh" or
+        origin["widget_action"] == "refresh"
+
+    cond do
+      provider == "loop" ->
+        false
+
+      widget_refresh_match? and (is_nil(provider) or provider in ["internal", "schedule"]) ->
+        true
+
+      (is_nil(provider) or provider == "internal") and
+        origin["conversation_kind"] == "agent_task" and
+          (is_nil(task_conv_id) or task_conv_id == "" or
+             origin["conversation_id"] == task_conv_id) ->
+        true
+
+      true ->
+        false
     end
   end
 
-  defp target_widget_id_from_texts(texts) when is_list(texts) do
-    Enum.find_value(texts, fn
+  defp sealed_worker_origin?(_origin, _task_conv_id), do: false
+
+  defp router_target_widget_ids_from_origins(ctx) when is_map(ctx) do
+    ctx
+    |> all_ctx_origins()
+    |> Enum.flat_map(&router_target_widget_ids_from_origin/1)
+    |> Enum.uniq()
+  end
+
+  defp router_target_widget_ids_from_origin(origin) when is_map(origin) do
+    provider = origin["provider"]
+
+    cond do
+      provider == "loop" ->
+        []
+
+      origin["home_widget_refresh"] == true and
+          (is_nil(provider) or provider in ["internal", "schedule"]) ->
+        List.wrap(valid_widget_id(origin["target_widget_id"]))
+
+      is_binary(provider) and provider != "internal" ->
+        []
+
+      true ->
+        direct_list =
+          (origin["target_widget_ids"] || [])
+          |> List.wrap()
+          |> Enum.map(&valid_widget_id/1)
+          |> Enum.reject(&is_nil/1)
+
+        direct_single =
+          valid_widget_id(
+            origin["target_widget_id"] || origin["widget_id"] || origin["home_widget_id"]
+          )
+
+        text_ids =
+          if internal_human_widget_origin?(origin) do
+            target_widget_ids_from_texts(origin_text_entries(origin))
+          else
+            []
+          end
+
+        (direct_list ++ List.wrap(direct_single) ++ text_ids) |> Enum.uniq()
+    end
+  end
+
+  defp router_target_widget_ids_from_origin(_origin), do: []
+
+  defp router_text_scannable?(ctx) when is_map(ctx) do
+    has_origin_keys? =
+      Enum.any?(
+        [:trusted_origins, "trusted_origins", :origin, "origin", :acting, "acting"],
+        &Map.has_key?(ctx, &1)
+      )
+
+    if not has_origin_keys? do
+      true
+    else
+      ctx
+      |> all_ctx_origins()
+      |> Enum.any?(&internal_human_widget_origin?/1)
+    end
+  end
+
+  defp ctx_text_entries(ctx) do
+    List.wrap(Map.get(ctx, :attached_texts) || Map.get(ctx, "attached_texts")) ++
+      List.wrap(Map.get(ctx, :texts) || Map.get(ctx, "texts")) ++
+      [
+        Map.get(ctx, :user_message) || Map.get(ctx, "user_message"),
+        Map.get(ctx, :input_text) || Map.get(ctx, "input_text"),
+        Map.get(ctx, :turn_text) || Map.get(ctx, "turn_text")
+      ]
+  end
+
+  defp origin_text_entries(origin) do
+    List.wrap(origin["attached_texts"]) ++
+      List.wrap(origin["texts"]) ++
+      [origin["command"], origin["text"], origin["message_text"]]
+  end
+
+  defp target_widget_ids_from_texts(texts) when is_list(texts) do
+    texts
+    |> Enum.flat_map(fn entry ->
+      case extract_entry_text(entry) do
+        text when is_binary(text) ->
+          HomeWidgets.extract_target_widget_ids_from_content(text)
+
+        _ ->
+          []
+      end
+    end)
+    |> Enum.uniq()
+  end
+
+  defp widget_reply_marker_in_ctx?(ctx) when is_map(ctx) do
+    text_entries = if router_text_scannable?(ctx), do: ctx_text_entries(ctx), else: []
+
+    entries =
+      text_entries ++
+        origin_entries_for_reply(ActingPerson.origin(ctx)) ++
+        origin_entries_for_reply(Map.get(ctx, :origin) || Map.get(ctx, "origin")) ++
+        trusted_origin_entries_for_reply(ctx)
+
+    Enum.any?(entries, &widget_reply_entry?/1)
+  end
+
+  defp origin_entries_for_reply(origin) when is_map(origin) do
+    provider = origin["provider"]
+
+    cond do
+      provider == "loop" or (is_binary(provider) and provider != "internal") ->
+        []
+
+      origin["source"] == "home_widget" or origin["widget_action"] == "reply" ->
+        [origin]
+
+      origin["conversation_kind"] != "agent_task" ->
+        origin_text_entries(origin)
+
+      true ->
+        []
+    end
+  end
+
+  defp origin_entries_for_reply(_), do: []
+
+  defp trusted_origin_entries_for_reply(ctx) do
+    raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+    origins = if is_map(raw), do: Map.values(raw), else: List.wrap(raw)
+    Enum.flat_map(origins, &origin_entries_for_reply/1)
+  end
+
+  defp widget_reply_entry?(%{"source" => "home_widget"}), do: true
+  defp widget_reply_entry?(%{source: "home_widget"}), do: true
+  defp widget_reply_entry?(%{"widget_action" => "reply"}), do: true
+  defp widget_reply_entry?(%{widget_action: "reply"}), do: true
+
+  defp widget_reply_entry?(entry) do
+    case extract_entry_text(entry) do
       text when is_binary(text) ->
-        case Regex.run(@target_widget_id_marker_re, text, capture: :all_but_first) do
-          [id] -> valid_widget_id(id)
-          _ -> nil
-        end
+        String.contains?(text, "widget_action") and Regex.match?(@widget_action_reply_re, text)
 
       _ ->
-        nil
-    end)
+        false
+    end
   end
+
+  defp extract_entry_text(text) when is_binary(text), do: text
+  defp extract_entry_text(%{"text" => text}) when is_binary(text), do: text
+  defp extract_entry_text(%{text: text}) when is_binary(text), do: text
+  defp extract_entry_text(_), do: nil
 
   defp valid_widget_id(val) when is_binary(val) do
     trimmed = String.trim(val)
@@ -625,15 +916,23 @@ defmodule SalixAgent.Tools.HomeWidgets do
 
     with :ok <- ensure_allowed(ctx, "home.widget.update"),
          {:ok, workspace_id} <- workspace_id(ctx),
-         :ok <- ensure_worker_update_scope(workspace_id, widget_id, ctx),
+         {:ok, authorized_widget} <-
+           authorize_widget_write(
+             workspace_id,
+             widget_id,
+             ctx,
+             allow_sealed_content_only?: content_only_widget_mutation?(args)
+           ),
+         :ok <- authorize_worker_source_refs(args, ctx),
          vfs_payload <- resolve_vfs_ui_payload(ctx, args["ui_ref"]),
-         patch <-
+         raw_patch <-
            args
            |> Map.take(
              ~w(title icon phase size space_id sort_order col ui_ref loop_id schedule_id owns_source state_json base_view_rev expected_revision)
            )
            |> Map.put("require_known_ui_ref", true)
            |> maybe_put_ui_payload(vfs_payload),
+         {:ok, patch} <- fence_authorized_revision(raw_patch, authorized_widget),
          {:ok, updated} <- HomeWidgets.update(workspace_id, widget_id, patch) do
       Jason.encode!(%{"widget" => Map.delete(updated, "ui_payload")})
     else
@@ -653,6 +952,7 @@ defmodule SalixAgent.Tools.HomeWidgets do
     widget_id = Map.get(args || %{}, "widget_id")
 
     with :ok <- ensure_allowed(ctx, "home.widget.remove"),
+         :ok <- if(worker_role?(ctx), do: {:error, :forbidden}, else: :ok),
          {:ok, workspace_id} <- workspace_id(ctx),
          {:ok, meta} <- HomeWidgets.delete_with_meta(workspace_id, widget_id) do
       payload =
@@ -715,39 +1015,405 @@ defmodule SalixAgent.Tools.HomeWidgets do
     end
   end
 
-  defp ensure_worker_update_scope(workspace_id, widget_id, ctx) do
-    if Map.get(ctx, :role) == "worker" or Map.get(ctx, "role") == "worker" do
-      implicit_target = implicit_target_widget_id_from_ctx(ctx)
-      origin = ActingPerson.origin(ctx) || %{}
+  @doc false
+  @spec fence_authorized_revision(map(), map() | nil) ::
+          {:ok, map()} | {:error, {:conflict, map()}}
+  def fence_authorized_revision(attrs, nil) when is_map(attrs), do: {:ok, attrs}
 
-      worker_task_conv_id =
-        present_string(
-          Map.get(ctx, :task_conversation_id) || Map.get(ctx, "task_conversation_id") ||
-            origin["conversation_id"]
-        )
+  def fence_authorized_revision(attrs, %{"revision" => rev} = authorized_widget)
+      when is_map(attrs) and is_integer(rev) and rev >= 1 do
+    case Map.get(attrs, "expected_revision") do
+      nil ->
+        {:ok, Map.put(attrs, "expected_revision", rev)}
 
-      cond do
-        is_binary(implicit_target) and implicit_target == widget_id ->
-          :ok
+      ^rev ->
+        {:ok, attrs}
 
-        is_binary(worker_task_conv_id) ->
-          case HomeWidgets.get(workspace_id, widget_id) do
-            {:ok, %{"source_conversation_id" => ^worker_task_conv_id}} -> :ok
-            {:error, :not_found} -> {:error, :not_found}
-            _ -> {:error, :forbidden}
+      other when is_integer(other) ->
+        {:error, {:conflict, authorized_widget}}
+
+      _non_integer ->
+        {:ok, attrs}
+    end
+  end
+
+  def fence_authorized_revision(attrs, _widget) when is_map(attrs), do: {:ok, attrs}
+
+  @non_content_widget_mutation_keys MapSet.new([
+                                      "loop_id",
+                                      :loop_id,
+                                      "schedule_id",
+                                      :schedule_id,
+                                      "owns_source",
+                                      :owns_source,
+                                      "space_id",
+                                      :space_id,
+                                      "sort_order",
+                                      :sort_order,
+                                      "col",
+                                      :col,
+                                      "size",
+                                      :size,
+                                      "phase",
+                                      :phase,
+                                      "kind",
+                                      :kind,
+                                      "builtin_type",
+                                      :builtin_type,
+                                      "source_conversation_id",
+                                      :source_conversation_id,
+                                      "source_message_id",
+                                      :source_message_id
+                                    ])
+
+  @doc false
+  def content_only_widget_mutation?(attrs) when is_map(attrs) do
+    not Enum.any?(Map.keys(attrs), &MapSet.member?(@non_content_widget_mutation_keys, &1))
+  end
+
+  def content_only_widget_mutation?(_attrs), do: true
+
+  @content_only_update_allowed_keys ~w(title icon ui_ref state_json base_view_rev expected_revision)
+
+  @doc false
+  @spec build_content_only_update_patch(map(), map() | nil, keyword()) :: map()
+  def build_content_only_update_patch(args, authorized_widget, opts \\ [])
+      when is_map(args) and is_list(opts) do
+    patch =
+      args
+      |> Map.take(@content_only_update_allowed_keys)
+      |> then(fn map ->
+        if Map.has_key?(map, "ui_ref") and is_nil(Map.get(map, "ui_ref")),
+          do: Map.delete(map, "ui_ref"),
+          else: map
+      end)
+      |> then(fn map ->
+        case Keyword.get(opts, :ui_ref) do
+          ref when is_binary(ref) and ref != "" -> Map.put(map, "ui_ref", ref)
+          _ -> map
+        end
+      end)
+      |> merge_content_only_state_json(authorized_widget)
+      |> maybe_derive_content_only_title(opts)
+
+    patch =
+      if Keyword.get(opts, :require_known_ui_ref, false) or Map.has_key?(patch, "ui_ref") do
+        Map.put(patch, "require_known_ui_ref", true)
+      else
+        patch
+      end
+
+    case Keyword.get(opts, :ui_payload) do
+      nil -> patch
+      payload -> maybe_put_ui_payload(patch, payload)
+    end
+  end
+
+  defp merge_content_only_state_json(patch, authorized_widget) do
+    case Map.get(patch, "state_json") do
+      extra_state when is_map(extra_state) ->
+        existing_state =
+          case authorized_widget do
+            %{"state_json" => state} when is_map(state) -> Map.delete(state, "owns_source")
+            _ -> %{}
           end
+
+        Map.put(patch, "state_json", Map.merge(existing_state, extra_state))
+
+      _ ->
+        patch
+    end
+  end
+
+  defp maybe_derive_content_only_title(patch, opts) do
+    title_omitted? = not Map.has_key?(patch, "title") or is_nil(Map.get(patch, "title"))
+
+    if title_omitted? do
+      view_payload =
+        case Keyword.get(opts, :ui_payload) do
+          payload when is_map(payload) ->
+            payload
+
+          _ ->
+            workspace_id = Keyword.get(opts, :workspace_id)
+            ui_ref = Map.get(patch, "ui_ref")
+
+            if is_binary(workspace_id) and workspace_id != "" and is_binary(ui_ref) and
+                 ui_ref != "" do
+              case HomeWidgets.get_ui_view(workspace_id, ui_ref) do
+                {:ok, payload} when is_map(payload) -> payload
+                _ -> nil
+              end
+            else
+              nil
+            end
+        end
+
+      case derive_title_from_ui_payload(view_payload) do
+        title when is_binary(title) and title != "" -> Map.put(patch, "title", title)
+        _ -> patch
+      end
+    else
+      patch
+    end
+  end
+
+  defp derive_title_from_ui_payload(ui_payload) when is_map(ui_payload) do
+    cond do
+      SalixStore.IntelligentUI.Compiler.cir_payload?(ui_payload) ->
+        present_string(SalixStore.IntelligentUI.Compiler.extract_title(ui_payload))
+
+      is_map(ui_payload["view"]) ->
+        present_string(SalixStore.DynamicUIView.extract_title(ui_payload["view"]))
+
+      is_binary(ui_payload["summary"]) and String.trim(ui_payload["summary"]) != "" ->
+        String.slice(String.trim(ui_payload["summary"]), 0, 80)
+
+      true ->
+        nil
+    end
+  end
+
+  defp derive_title_from_ui_payload(_), do: nil
+
+  @doc false
+  @spec authorize_widget_write(String.t(), String.t() | nil, map(), keyword()) ::
+          {:ok, map() | nil} | {:error, term()}
+  def authorize_widget_write(workspace_id, widget_id, ctx, opts \\ []) do
+    case authorize_widget_write_with_mode(workspace_id, widget_id, ctx, opts) do
+      {:ok, widget, _mode} -> {:ok, widget}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc false
+  @spec authorize_widget_write_with_mode(String.t(), String.t() | nil, map(), keyword()) ::
+          {:ok, map() | nil, :full | :content_only} | {:error, term()}
+  def authorize_widget_write_with_mode(workspace_id, widget_id, ctx, opts \\ []) do
+    if worker_role?(ctx) do
+      if is_binary(widget_id) and widget_id != "" do
+        with {:ok, scope} <- resolve_worker_scope(ctx) do
+          case HomeWidgets.get(workspace_id, widget_id) do
+            {:error, :not_found} ->
+              {:error, :not_found}
+
+            {:error, reason} ->
+              {:error, reason}
+
+            {:ok, %{"kind" => "builtin"}} ->
+              {:error, :forbidden}
+
+            {:ok, widget} ->
+              authorize_worker_against_widget(workspace_id, widget_id, widget, scope, ctx, opts)
+          end
+        else
+          :error -> {:error, :forbidden}
+        end
+      else
+        {:error, :forbidden}
+      end
+    else
+      {:ok, nil, :full}
+    end
+  end
+
+  defp authorize_worker_against_widget(workspace_id, widget_id, widget, scope, ctx, opts) do
+    allow_sealed_content_only? = Keyword.get(opts, :allow_sealed_content_only?, false) == true
+    sealed = resolve_sealed_worker_widget_target(ctx, scope.task)
+
+    with {:ok, live_loop} <- live_loop_for_widget(workspace_id, widget["loop_id"]),
+         {:ok, live_sched} <- live_schedule_for_widget(widget["schedule_id"]) do
+      cond do
+        is_map(live_loop) ->
+          cond do
+            worker_owns_loop?(live_loop["id"], scope) ->
+              {:ok, widget, :full}
+
+            allow_sealed_content_only? and sealed == {:ok, widget_id, :content_only} ->
+              {:ok, widget, :content_only}
+
+            true ->
+              {:error, :forbidden}
+          end
+
+        is_map(live_sched) ->
+          cond do
+            worker_owns_schedule?(live_sched["id"], scope) ->
+              {:ok, widget, :full}
+
+            allow_sealed_content_only? and sealed == {:ok, widget_id, :content_only} ->
+              {:ok, widget, :content_only}
+
+            true ->
+              {:error, :forbidden}
+          end
+
+        sealed == {:ok, widget_id, :content_only} ->
+          if allow_sealed_content_only?,
+            do: {:ok, widget, :content_only},
+            else: {:error, :forbidden}
+
+        sealed == {:ok, widget_id, :full} ->
+          {:ok, widget, :full}
+
+        is_binary(scope.task) and scope.task != "" and
+            (widget["source_conversation_id"] == scope.task or
+               widget["source_loop_task_id"] == scope.task) ->
+          {:ok, widget, :full}
 
         true ->
           {:error, :forbidden}
+      end
+    end
+  end
+
+  defp live_loop_for_widget(workspace_id, loop_id)
+       when is_binary(workspace_id) and workspace_id != "" and is_binary(loop_id) and
+              loop_id != "" do
+    case SalixStore.Loops.get_group_owned(loop_id, workspace_id) do
+      {:ok, %{"status" => status} = loop} when status in ["pending", "active", "paused"] ->
+        {:ok, loop}
+
+      {:ok, _ended} ->
+        {:ok, nil}
+
+      {:error, :not_found} ->
+        {:ok, nil}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp live_loop_for_widget(_workspace_id, _loop_id), do: {:ok, nil}
+
+  defp live_schedule_for_widget(sched_id) when is_binary(sched_id) and sched_id != "" do
+    case SalixStore.Schedules.get(sched_id) do
+      {:ok, %{"status" => status} = sched} when status in ["active", "paused"] ->
+        {:ok, sched}
+
+      {:ok, _other} ->
+        {:ok, nil}
+
+      {:error, :not_found} ->
+        {:ok, nil}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp live_schedule_for_widget(_sched_id), do: {:ok, nil}
+
+  @doc false
+  @spec authorize_worker_source_refs(map(), map()) :: :ok | {:error, :forbidden}
+  def authorize_worker_source_refs(attrs, ctx) when is_map(attrs) do
+    if worker_role?(ctx) do
+      kind = present_string(Map.get(attrs, "kind") || Map.get(attrs, :kind))
+
+      builtin_type =
+        present_string(Map.get(attrs, "builtin_type") || Map.get(attrs, :builtin_type))
+
+      loop_id = present_string(Map.get(attrs, "loop_id") || Map.get(attrs, :loop_id))
+      schedule_id = present_string(Map.get(attrs, "schedule_id") || Map.get(attrs, :schedule_id))
+
+      cond do
+        kind == "builtin" or is_binary(builtin_type) ->
+          {:error, :forbidden}
+
+        is_binary(loop_id) or is_binary(schedule_id) ->
+          case resolve_worker_scope(ctx) do
+            {:ok, scope} ->
+              loop_ok? = is_nil(loop_id) or worker_owns_loop?(loop_id, scope)
+              sched_ok? = is_nil(schedule_id) or worker_owns_schedule?(schedule_id, scope)
+
+              if loop_ok? and sched_ok?, do: :ok, else: {:error, :forbidden}
+
+            :error ->
+              {:error, :forbidden}
+          end
+
+        true ->
+          :ok
       end
     else
       :ok
     end
   end
 
+  def authorize_worker_source_refs(_attrs, _ctx), do: :ok
+
+  @doc false
+  @spec resolve_worker_scope(map()) :: {:ok, map()} | :error
+  def resolve_worker_scope(ctx) when is_map(ctx) do
+    agent_id = present_string(Map.get(ctx, :agent_id) || Map.get(ctx, "agent_id"))
+
+    session_id =
+      present_string(
+        Map.get(ctx, :session_id) || Map.get(ctx, "session_id") ||
+          Map.get(ctx, :task_worker_session_id) || Map.get(ctx, "task_worker_session_id")
+      )
+
+    task_conv_id =
+      present_string(Map.get(ctx, :task_conversation_id) || Map.get(ctx, "task_conversation_id"))
+
+    if is_binary(agent_id) do
+      normalized =
+        ctx
+        |> Map.put(:agent_id, agent_id)
+        |> Map.put(:role, "worker")
+        |> then(&if(is_binary(session_id), do: Map.put(&1, :session_id, session_id), else: &1))
+        |> then(
+          &if(is_binary(task_conv_id),
+            do: Map.put(&1, :task_conversation_id, task_conv_id),
+            else: &1
+          )
+        )
+
+      case SalixAgent.Loops.scope(normalized) do
+        {:ok, scope} -> {:ok, scope}
+        _ -> :error
+      end
+    else
+      :error
+    end
+  end
+
+  def resolve_worker_scope(_ctx), do: :error
+
+  defp worker_owns_loop?(loop_id, %{agent_id: agent_id} = scope)
+       when is_binary(loop_id) and loop_id != "" and is_binary(agent_id) and agent_id != "" do
+    case SalixAgent.Loops.fetch(scope, loop_id) do
+      {:ok, loop} ->
+        if is_nil(scope.task) do
+          is_binary(scope.session_id) and scope.session_id != "" and
+            loop["session_id"] == scope.session_id
+        else
+          true
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp worker_owns_loop?(_loop_id, _scope), do: false
+
+  defp worker_owns_schedule?(sched_id, %{agent_id: agent_id, session_id: session_id})
+       when is_binary(sched_id) and sched_id != "" and is_binary(agent_id) and agent_id != "" and
+              is_binary(session_id) and session_id != "" do
+    case SalixStore.Schedules.get_agent_owned(sched_id, agent_id) do
+      {:ok, %{"session_id" => ^session_id}} -> true
+      _ -> false
+    end
+  end
+
+  defp worker_owns_schedule?(_sched_id, _scope), do: false
+
   defp ensure_allowed(ctx, tool_name) do
     if SalixAgent.GuestPolicy.allowed_tool?(ctx, tool_name) and
-         SalixAgent.HomeSpaces.allowed_tool?(ctx, tool_name) do
+         SalixAgent.HomeSpaces.allowed_tool?(ctx, tool_name) and
+         SalixAgent.CollaborationPolicy.allowed_tool?(ctx, tool_name) do
       :ok
     else
       {:error, :forbidden}
@@ -766,7 +1432,8 @@ defmodule SalixAgent.Tools.HomeWidgets do
       with {:ok, %AgentWorkspace.State{vfs: vfs}} <- AgentWorkspace.read_state(agent_id),
            %{"ref" => ref} <- find_vfs_ui_entry(vfs, trimmed_ref),
            {:ok, body} <- Blob.get(agent_id, ref),
-           {:ok, %{"view" => %{} = _} = payload} <- Jason.decode(body) do
+           {:ok, payload} <- Jason.decode(body),
+           true <- valid_vfs_ui_payload?(payload) do
         payload
       else
         _ -> nil
@@ -781,6 +1448,13 @@ defmodule SalixAgent.Tools.HomeWidgets do
   end
 
   defp resolve_vfs_ui_payload(_ctx, _ui_ref), do: nil
+
+  defp valid_vfs_ui_payload?(%{"view" => %{}}), do: true
+
+  defp valid_vfs_ui_payload?(payload) when is_map(payload),
+    do: SalixStore.IntelligentUI.Compiler.cir_payload?(payload)
+
+  defp valid_vfs_ui_payload?(_), do: false
 
   defp find_vfs_ui_entry(vfs, ui_ref) when is_map(vfs) do
     Enum.find_value(vfs, fn
@@ -864,23 +1538,19 @@ defmodule SalixAgent.Tools.HomeWidgets do
   end
 
   defp implicit_marker_from_ctx(ctx, regex) when is_map(ctx) do
-    texts =
-      List.wrap(Map.get(ctx, :attached_texts) || Map.get(ctx, "attached_texts")) ++
-        [
-          Map.get(ctx, :user_message) || Map.get(ctx, "user_message"),
-          Map.get(ctx, :input_text) || Map.get(ctx, "input_text"),
-          Map.get(ctx, :turn_text) || Map.get(ctx, "turn_text")
-        ]
+    ctx
+    |> ctx_text_entries()
+    |> Enum.find_value(fn entry ->
+      case extract_entry_text(entry) do
+        text when is_binary(text) ->
+          case Regex.run(regex, text, capture: :all_but_first) do
+            [val] -> present_string(val)
+            _ -> nil
+          end
 
-    Enum.find_value(texts, fn
-      text when is_binary(text) ->
-        case Regex.run(regex, text, capture: :all_but_first) do
-          [val] -> present_string(val)
-          _ -> nil
-        end
-
-      _ ->
-        nil
+        _ ->
+          nil
+      end
     end)
   end
 
@@ -938,7 +1608,15 @@ defmodule SalixAgent.Tools.HomeWidgets do
     Jason.encode!(%{"error" => "invalid_field", "field" => field, "reason" => message})
   end
 
-  defp encode_error(reason) do
+  defp encode_error({:conflict, latest}) when is_map(latest) do
+    Jason.encode!(%{"error" => "conflict", "latest" => Map.delete(latest, "ui_payload")})
+  end
+
+  defp encode_error(reason) when is_binary(reason) or is_atom(reason) do
     Jason.encode!(%{"error" => to_string(reason)})
+  end
+
+  defp encode_error(reason) do
+    Jason.encode!(%{"error" => inspect(reason)})
   end
 end

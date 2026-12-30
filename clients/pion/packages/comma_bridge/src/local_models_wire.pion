@@ -700,8 +700,30 @@ pub fn Bridge::workspace_local_computers(self : Bridge, ws : String) -> Bool {
   self.ports.core.workspace_local_computers(ws)
 }
 
-pub fn Bridge::local_models_loaded(self : Bridge, feed : comma_app_state::LocalModelsFeed) -> Unit {
-  self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(feed)))
+pub fn Bridge::local_models_loaded(self : Bridge, feed : comma_app_state::LocalModelsFeed, ws~ : String = "", refresh_profiles~ : Bool = false) -> Unit {
+  let cur_ws = self.ports.core.current_workspace().unwrap_or("")
+  let same_ws = ws == "" || ws == cur_ws
+  if same_ws {
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(feed)))
+  }
+  if refresh_profiles && feed.action_error == "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::InvalidateStationProfiles(ws))
+    if same_ws {
+      self.follow.computer_asked = ""
+      let active_station = match signals::untracked(fn() { self.model.new_task_place_now() }) {
+        comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) => s
+        _ => ""
+      }
+      if active_station != "" && !signals::untracked(fn() { self.model.workspace_team.get() }) {
+        self.follow.computer_asked = active_station
+        (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles(ws, active_station))
+      }
+      let req_station = self.model.more.request_runs.untracked().station
+      if req_station != "" && req_station != active_station {
+        (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles(ws, req_station))
+      }
+    }
+  }
 }
 
 fn Bridge::local_models_from_core(self : Bridge) -> Unit {

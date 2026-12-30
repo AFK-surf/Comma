@@ -441,3 +441,30 @@ test "caBLE run: the request's keys are wiped when it ends" {
   debug_assert(run.identity == Bytes::new(32) && run.ephemeral == Bytes::new(32) && run.qr.qr_secret == Bytes::new(16) && run.qr.eid_key == Bytes::new(64), "zeros")
   debug_assert(run.take() == [CableDo::Scan(true), CableDo::Scan(false)], "the scan stopped")
 }
+
+test "caBLE passkeys: late joiner inherits cached Bluetooth state while shared scan is active, cleared when scan stops" {
+  let bp = BrowserPasskeys::new(test_keys)
+  bp.ask(1, "d1", 1, test_origin, test_origin, signing, false, true)
+  let _ = bp.take()
+  bp.bluetooth(comma_app::BrowserPasskeyBluetooth::BluetoothOff)
+  match bp.prompt(1) {
+    Some(p) => debug_assert(p.bluetooth == comma_app::BrowserPasskeyBluetooth::BluetoothOff, "tab 1 sees BluetoothOff")
+    None => abort("no prompt for tab 1")
+  }
+  // (popup slot -2 joins while shared scan is already running: immediately inherits BluetoothOff)
+  bp.ask(-2, "d2", 2, test_origin, test_origin, signing, false, true)
+  match bp.prompt(-2) {
+    Some(p) => debug_assert(p.bluetooth == comma_app::BrowserPasskeyBluetooth::BluetoothOff, "late joiner inherits BluetoothOff")
+    None => abort("no prompt for popup -2")
+  }
+  // (once all scanning requests end, cache is cleared so the next request starts Pending)
+  bp.dismiss(1)
+  bp.dismiss(-2)
+  let _ = bp.take()
+  let _ = bp.take_settled()
+  bp.ask(3, "d3", 3, test_origin, test_origin, signing, false, true)
+  match bp.prompt(3) {
+    Some(p) => debug_assert(p.bluetooth == comma_app::BrowserPasskeyBluetooth::BluetoothPending, "cache cleared after scan stopped")
+    None => abort("no prompt for tab 3")
+  }
+}

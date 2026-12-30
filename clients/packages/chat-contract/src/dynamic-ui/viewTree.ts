@@ -57,7 +57,7 @@ export type ViewState = Record<string, ViewStateScalar>;
  * (`expanded`) or a chat message (`chat`). The host names it and a
  * `when` reads it as `$size`; it is never part of the saved state.
  */
-export const VIEW_SIZES = ["regular", "large", "expanded", "chat"] as const;
+export const VIEW_SIZES = ["small", "medium", "large", "expanded", "chat"] as const;
 export type ViewSize = (typeof VIEW_SIZES)[number];
 
 export type ViewDensity = "compact" | "comfortable";
@@ -81,6 +81,16 @@ export const VIEW_ICONS = [
   "airplane",
   "car",
   "shopping-bag",
+  "git-pr",
+  "git-merge",
+  "git-commit",
+  "git-branch",
+  "circle-dot",
+  "file-text",
+  "users",
+  "message-square",
+  "check-circle",
+  "alert-circle",
 ] as const;
 
 /** The services an `icon` can name instead: each is drawn as its own logo, in its colours. */
@@ -104,6 +114,7 @@ export const VIEW_BRANDS = [
   "feishu",
   "dropbox",
   "hubspot",
+  "jira",
 ] as const;
 export type ViewGlyph = (typeof VIEW_ICONS)[number];
 export type ViewBrand = (typeof VIEW_BRANDS)[number];
@@ -169,7 +180,8 @@ export type ViewAction =
   | { inc: string; by?: number; min?: number; max?: number }
   | { request: string }
   | { openUrl: string }
-  | { expand: true };
+  | { expand: true }
+  | { refresh: true };
 
 export type ViewDelta = {
   value: string;
@@ -214,6 +226,9 @@ export type ViewTabItem = {
   body: ViewNode[];
 };
 
+/** A person in `people`: either a display name or `{ name, src? }` with an optional safe avatar URL. */
+export type ViewPerson = string | { name: string; src?: string };
+
 export type ViewListItem = {
   title: string;
   subtitle?: string;
@@ -222,8 +237,8 @@ export type ViewListItem = {
   icon?: ViewIcon;
   /** Its glyph leads the row, or ends it where an icon or a bar leads. */
   status?: ViewStatus;
-  /** Who it is about, by name: a lone face leads the row, several end it. */
-  people?: string[];
+  /** Who it is about: a lone face leads the row, several end it. */
+  people?: ViewPerson[];
   /** The row's dot when nothing else leads it, its icon, its bar and its badge. */
   tone?: ViewTone;
   /** Short text at the row's end. */
@@ -300,7 +315,7 @@ export type ViewNode =
       /** Its glyph stands in the badge, or in the head alone. */
       status?: ViewStatus;
       /** Whose it is, by name: their faces stand in the head. */
-      people?: string[];
+      people?: ViewPerson[];
       tone?: ViewTone;
       source?: string;
       observedAt?: string;
@@ -659,17 +674,56 @@ const SIZE_WHEN_RE = /^\$size\s*(!=|=)([\s\S]*)$/;
  * - `"key!=value"` (stringified inequality)
  * - `"$size=large|expanded"`, `"$size!=regular"` (where the view is drawn)
  */
+/**
+ * Single source of truth for `$size` token matching across v5 `when` and CIR `eq`/`neq`.
+ * Normalizes legacy `"regular"` to `"small"`; when a payload declares no explicit `"medium"`
+ * branch, `"medium"` falls back to matching `"small"`/`"regular"` so legacy 2-size cards
+ * render cleanly instead of blanking out.
+ */
+export function viewSizeMatches(
+  actual: ViewSize,
+  candidate: string,
+  hasExplicitMedium = false
+): boolean {
+  const norm = candidate === "regular" ? "small" : candidate;
+  if (norm === actual) return true;
+  return actual === "medium" && !hasExplicitMedium && norm === "small";
+}
+
+/** Single source of truth for `Match.cases` size fallback order. */
+export const MATCH_CASE_FALLBACK: Readonly<Record<ViewSize, readonly string[]>> = {
+  small: ["small", "regular", "default"],
+  medium: ["medium", "regular", "small", "default", "large"],
+  large: ["large", "default"],
+  expanded: ["expanded", "default", "large"],
+  chat: ["chat", "default", "expanded", "large"],
+};
+
+export function resolveMatchCase<T>(
+  cases: Readonly<Record<string, T>> | undefined,
+  size: ViewSize
+): T | undefined {
+  if (!cases) return undefined;
+  for (const key of MATCH_CASE_FALLBACK[size]) {
+    if (cases[key] !== undefined) return cases[key];
+  }
+  return undefined;
+}
+
 export function evaluateWhen(
   when: string | undefined,
   state: ViewState,
-  size: ViewSize = "chat"
+  size: ViewSize = "chat",
+  hasExplicitMedium = false
 ): boolean {
   if (when === undefined) return true;
   const trimmed = when.trim();
   if (trimmed.length === 0 || trimmed.length > 80) return true;
   const sized = SIZE_WHEN_RE.exec(trimmed);
   if (sized) {
-    const named = sized[2]!.split("|").some((name) => name.trim() === size);
+    const named = sized[2]!
+      .split("|")
+      .some((name) => viewSizeMatches(size, name.trim(), hasExplicitMedium));
     return sized[1] === "!=" ? !named : named;
   }
   const neqIdx = trimmed.indexOf("!=");
@@ -702,17 +756,20 @@ export function evaluateWhen(
  */
 export function tileParts(
   nodes: readonly ViewNode[],
-  size: ViewSize
+  size: ViewSize,
+  hasExplicitMedium = false
 ): readonly ViewNode[] {
   const sized = (node: ViewNode) => SIZE_WHEN_RE.test(node.when?.trim() ?? "");
   const standing = nodes.filter(
-    (node) => !sized(node) || evaluateWhen(node.when, {}, size)
+    (node) => !sized(node) || evaluateWhen(node.when, {}, size, hasExplicitMedium)
   );
   const only = standing[0];
   if (standing.length !== 1 || only?.type !== "stack") return nodes;
   if (only.when !== undefined && !sized(only)) return nodes;
   const { align } = only;
-  if (!align || align === "stretch") return tileParts(only.children, size);
+  if (!align || align === "stretch") {
+    return tileParts(only.children, size, hasExplicitMedium);
+  }
   return only.children.map((child) => ({
     type: "stack",
     align,
@@ -1027,6 +1084,7 @@ export type ActionOutcome = {
   request?: string;
   openUrl?: string;
   expand?: true;
+  refresh?: true;
 };
 
 /**
@@ -1110,12 +1168,25 @@ export function applyViewAction(action: ViewAction, state: ViewState): ActionOut
   }
   if ("expand" in action && action.expand === true)
     return { nextState: state, stateChanged: false, expand: true };
+  if ("refresh" in action && action.refresh === true)
+    return { nextState: state, stateChanged: false, refresh: true };
   return { nextState: state, stateChanged: false };
 }
 
-/** Whether the action has anywhere to go: only a tile opens into a workspace. */
-export const showsAction = (action: ViewAction | undefined, size: ViewSize): boolean =>
-  !action || !("expand" in action) || isTileSize(size);
+export interface ActionDisplayCapabilities {
+  readonly canExpand?: boolean;
+  readonly canRefresh?: boolean;
+}
+
+/** Whether the action has anywhere to go: tiles expand; Home widgets refresh. */
+export const showsAction = (
+  action: ViewAction | undefined,
+  size: ViewSize,
+  capabilities?: ActionDisplayCapabilities
+): boolean =>
+  !action ||
+  ((!("expand" in action) || (capabilities?.canExpand ?? isTileSize(size))) &&
+    (!("refresh" in action) || (capabilities?.canRefresh ?? size !== "chat")));
 
 /**
  * The most lines a text takes: what its author says, else what a tile has room

@@ -1226,7 +1226,14 @@ export const deviceRunnersSchema = z.object({
 });
 
 export const noticeSchema = z.object({ notice: z.string() });
-export const stillfailLineSchema = z.object({ line: z.string() });
+export const stillfailLineSchema = z.object({
+  line: z.string(),
+  device_id: z.string().optional(),
+});
+export const stillfailAttachSchema = z.object({
+  server: z.string(),
+  device_id: z.string(),
+});
 
 export const larkRegistrationSchema = z.object({
   url: z.string(),
@@ -1465,6 +1472,16 @@ export const agentScheduleFormSchema = z.object({
 /** `unknown`: asked for in a chat that was not recorded (made before chats were). */
 export const scheduleKindValues = ["enterprise", "personal", "unknown"] as const;
 
+export const missingPresetLoopSchema = z.object({
+  key: z.string(),
+  name: z.string(),
+  recurrence: z.string().catch(""),
+  project: z.string(),
+  swarm_name: nullableText.catch(null),
+});
+
+export type BftMissingPresetLoop = z.infer<typeof missingPresetLoopSchema>;
+
 /**
  * The swarm's schedules (at most 200, the next to fire first), one-shot
  * reminders included; the recurrence is localized. `source` says where one
@@ -1525,6 +1542,7 @@ export const swarmSchedulesSchema = z.object({
   /** Reads the next page; `null` on the last. */
   next_cursor: nullableText.catch(null),
   loops_status: z.enum(["ok", "unavailable"]).catch("ok"),
+  missing_presets: z.array(missingPresetLoopSchema).catch([]),
 });
 
 const swarmRefSchema = z.object({ id: z.string(), name: z.string() });
@@ -1552,6 +1570,7 @@ export const orgSchedulesSchema = z.object({
   unavailable: z.array(swarmRefSchema).catch([]),
   /** Swarms whose schedules are listed but whose Loops could not be read. */
   loops_unavailable: z.array(swarmRefSchema).catch([]),
+  missing_presets: z.array(missingPresetLoopSchema).catch([]),
   more: z.array(swarmRefSchema.extend({ cursor: z.string() })).catch([]),
   next_swarm_cursor: nullableText.catch(null),
   page_of: nullableText.catch(null),
@@ -2316,6 +2335,15 @@ export const swarmStillfailSchema = z.object({
       workspace_id: z.string().nullable().optional(),
       connected: z.boolean(),
       connected_at: z.number().nullable(),
+      shared: z.boolean().optional(),
+      workspace: z
+        .object({
+          name: z.string(),
+          station: nullableText.optional(),
+        })
+        .passthrough()
+        .nullable()
+        .optional(),
     })
   ),
   tasks: z.array(swarmStillfailTaskSchema).default([]),
@@ -3712,6 +3740,12 @@ export interface BftApi {
     loopId: string,
     action: (typeof loopActions)[number]
   ): Promise<unknown>;
+  /** Restores one missing built-in preset Loop of the swarm. */
+  restorePresetLoop(
+    org: string,
+    project: string,
+    presetKey: string
+  ): Promise<{ status: string }>;
   /** Pauses or resumes one agent schedule; answers the refreshed list. */
   setSchedulePaused(
     org: string,
@@ -4144,7 +4178,16 @@ export interface BftApi {
     station?: string
   ): Promise<BftSwarmStillfail>;
   /** A new still.fail station's line, `comma <server> <token>`, pasted into the station's Comma connect. */
-  stillfailLine(org: string, project: string): Promise<{ line: string }>;
+  stillfailLine(
+    org: string,
+    project: string
+  ): Promise<{ line: string; device_id?: string | undefined }>;
+  stillfailAttach(
+    org: string,
+    project: string,
+    tokenHash: string,
+    replaceDeviceId?: string | null
+  ): Promise<{ server: string; device_id: string }>;
   /**
    * Turns the Monoid takeover on (with the connected station `device_id` that
    * becomes the swarm's Router) or off (the Router runs in the cloud again).
@@ -4160,7 +4203,8 @@ export interface BftApi {
   removeStillfailStation(
     org: string,
     project: string,
-    station: string
+    station: string,
+    opts?: { pendingOnly?: boolean }
   ): Promise<{ notice: string }>;
   swarmSkill(
     org: string,
@@ -4651,6 +4695,7 @@ interface Write<T> {
   idempotencyKey?: string;
   body?: unknown;
   changes?: boolean | ((data: T) => boolean);
+  keepalive?: boolean;
 }
 
 /** `?query=…` for a non-blank Agent Swarms filter, else nothing. */
@@ -4684,7 +4729,14 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
     path: string,
     schema: z.ZodType<T>,
     signal: AbortSignal | undefined,
-    write: { method: WriteMethod; body?: unknown; idempotencyKey?: string } | undefined,
+    write:
+      | {
+          method: WriteMethod;
+          body?: unknown;
+          idempotencyKey?: string;
+          keepalive?: boolean;
+        }
+      | undefined,
     direct = false
   ): Promise<T> {
     const init: RequestInit = {
@@ -4693,6 +4745,7 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       ...(write
         ? {
             method: write.method,
+            ...(write.keepalive ? { keepalive: true } : {}),
             headers: {
               ...writeHeaders(readCsrfToken(), write.body !== undefined),
               ...(write.idempotencyKey
@@ -5093,6 +5146,16 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         "POST",
         swarmPath(org, project, `/loops/${encodeURIComponent(loopId)}/${action}`),
         z.unknown()
+      ),
+    restorePresetLoop: (org, project, presetKey) =>
+      send(
+        "POST",
+        swarmPath(
+          org,
+          project,
+          `/loops/presets/${encodeURIComponent(presetKey)}/restore`
+        ),
+        z.object({ status: z.string() })
       ),
     setSchedulePaused: (org, project, scheduleId, paused) =>
       send(
@@ -5569,6 +5632,16 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       ),
     stillfailLine: (org, project) =>
       send("POST", swarmPath(org, project, "/stillfail/line"), stillfailLineSchema),
+    stillfailAttach: (org, project, tokenHash, replaceDeviceId) =>
+      send(
+        "POST",
+        swarmPath(org, project, "/stillfail/attach"),
+        stillfailAttachSchema,
+        {
+          token_hash: tokenHash,
+          ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
+        }
+      ),
     setStillfailTakeover: (org, project, takeover) =>
       send(
         "PUT",
@@ -5578,10 +5651,14 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       ),
     removeStillfail: (org, project) =>
       send("DELETE", swarmPath(org, project, "/stillfail/stations"), noticeSchema),
-    removeStillfailStation: (org, project, station) =>
+    removeStillfailStation: (org, project, station, opts) =>
       send(
         "DELETE",
-        swarmPath(org, project, `/stillfail/stations/${encodeURIComponent(station)}`),
+        swarmPath(
+          org,
+          project,
+          `/stillfail/stations/${encodeURIComponent(station)}${opts?.pendingOnly ? "/pending" : ""}`
+        ),
         noticeSchema
       ),
     swarmSkill: (org, project, skillId, signal) =>
@@ -6125,7 +6202,10 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         false
       ),
     completeWizard: (org) =>
-      send("POST", onboardingPath("/complete", org), wizardFinishSchema),
+      request(onboardingPath("/complete", org), wizardFinishSchema, undefined, {
+        method: "POST",
+        keepalive: true,
+      }),
     skipWizard: (org) => send("POST", onboardingPath("/skip", org), wizardFinishSchema),
   };
 }

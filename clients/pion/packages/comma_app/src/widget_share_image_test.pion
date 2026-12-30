@@ -12,7 +12,7 @@ test "share_qr_svg caches identical SVG strings across calls" {
 }
 
 test "widget_share_poster_height stays balanced for regular and large widgets" {
-  let h_reg = widget_share_poster_height(comma_app_state::WidgetSize::Regular)
+  let h_reg = widget_share_poster_height(comma_app_state::WidgetSize::Small)
   let h_large = widget_share_poster_height(comma_app_state::WidgetSize::Large)
   assert(h_reg >= 520.0, "regular poster height >= 520")
   assert(h_large >= h_reg, "large poster height >= regular")
@@ -23,7 +23,7 @@ test "open_widget_share_image ignores making widgets and opens ready widgets" {
   reset_share_image()
   let m = comma_app_state::AppModel::new()
   let making_w = comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new("w-making", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Loading"),
+    ..comma_app_state::HomeWidget::new("w-making", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Loading"),
     asked: Some(comma_app_state::HomeWidgetAsk::{ text: "weather", sent: "weather", at_ms: 1000L, failed: false, thread: "home" }),
   }
   open_widget_share_image(m, making_w, 1798514600000L)
@@ -64,7 +64,7 @@ test "widget_share_poster_node enforces Space theme_scope across App Dark + Ligh
       "w-surface",
       "home",
       comma_app_state::HomeWidgetKind::HomePage,
-      comma_app_state::WidgetSize::Regular,
+      comma_app_state::WidgetSize::Small,
       title="Weather",
     ),
     page: Some(comma_app_state::UiWidget::{
@@ -87,6 +87,13 @@ test "widget_share_poster_node enforces Space theme_scope across App Dark + Ligh
   let dark_ground = widget_share_poster_ground(wp_dark)
   assert(light_ground != dark_ground, "light and dark Space poster grounds must differ")
   assert(dark_ground != sh_paper, "dark Space poster ground must not fall back to white sh_paper")
+  let (light_qr_plate, light_qr_ink) = widget_share_poster_qr_colors(wp_light)
+  let (dark_qr_plate, dark_qr_ink) = widget_share_poster_qr_colors(wp_dark)
+  assert(light_qr_plate == 0xFFFFFFFFL && light_qr_ink == "#1A1B1E", "light poster QR must stay white plate + dark ink")
+  assert(dark_qr_plate != 0xFFFFFFFFL && dark_qr_ink == "#F4F5F7", "dark poster QR must adapt to dark plate + light ink")
+  let wp_plain_dark = WidgetSharePayload::{ widget: w, title: "Weather", space_name: "", theme: comma_app_state::SpaceTheme::plain(), is_dark: true }
+  let (plain_dark_plate, plain_dark_ink) = widget_share_poster_qr_colors(wp_plain_dark)
+  assert(plain_dark_plate == 0x1E2025FFL && plain_dark_ink == "#F4F5F7", "plain dark poster QR must match dark card surface")
   assert(page_is_card(w), "surface declarative widget should report page_is_card=true for single border")
 
   // Verify theme_scope resolves Light for Light Space even under App Dark, and Dark for Dark Space even under App Light.
@@ -165,7 +172,7 @@ test "switching widget poster background color repaints with zero layout reflow 
       "w-laid-zero",
       "home",
       comma_app_state::HomeWidgetKind::HomePage,
-      comma_app_state::WidgetSize::Regular,
+      comma_app_state::WidgetSize::Small,
       title="Weather",
     ),
     page: Some(comma_app_state::UiWidget::{

@@ -48,31 +48,35 @@ extern "C" fn comma_local_ipc_connect(addr : Ptr, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_write(h : Int, buf : Ptr, len : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_read(h : Int, buf : Ptr, cap : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_close(h : Int) -> Unit
-extern "C" fn comma_local_ipc_listen(addr : Ptr) -> Int
-extern "C" fn comma_local_ipc_listen_private(addr : Ptr) -> Int
-extern "C" fn comma_local_ipc_accept(lh : Int, timeout_ms : Int) -> Int
-extern "C" fn comma_local_ipc_listener_close(lh : Int) -> Unit
-extern "C" fn comma_local_ipc_serve_once_async(lh : Int, resp : Ptr, resp_len : Int, delay_ms : Int, out_req : Ptr, out_cap : Int, out_len : Ptr) -> Int
+extern "C" fn comma_local_ipc_close_bounded(h : Int, timeout_ms : Int) -> Unit
+extern "C" fn comma_local_ipc_listen(addr : Ptr) -> Int64
+extern "C" fn comma_local_ipc_listen_private(addr : Ptr) -> Int64
+extern "C" fn comma_local_ipc_accept(lh : Int64, timeout_ms : Int) -> Int
+extern "C" fn comma_local_ipc_listener_close(lh : Int64) -> Unit
+extern "C" fn comma_local_ipc_listener_alive(lh : Int64) -> Int
+extern "C" fn comma_local_ipc_listener_stop(lh : Int64) -> Unit
+extern "C" fn comma_local_ipc_serve_once_async(lh : Int64, resp : Ptr, resp_len : Int, delay_ms : Int, out_req : Ptr, out_cap : Int, out_len : Ptr) -> Int
 
-// A cancel that reaches a socket blocked in a read, and a name lookup or connect under way. One per connection; fired at
-// most once matters.
+// A cancel that reaches a socket blocked in a read, a local IPC listener accept, and a name lookup or connect under way.
+// One per connection or listener; fired at most once matters.
 pub struct Interrupt {
-  // [the open socket (-1: none), fired (0/1), a second socket (-1: none; a nested TLS's proxy connection), then the
-  // cancel (`comma_cancel_new`) of each lookup or connect under way]: a socket is shut down, and a cancel fired, only
-  // while it is registered here, under this lock, so a descriptor already closed (and perhaps reused by another
-  // connection) is never touched.
+  // [the open socket (-1: none), fired (0/1), a second socket (-1: none; a nested TLS's proxy connection),
+  //  a local IPC listener generational handle (0: none), then the cancel (`comma_cancel_new`) of each lookup or connect
+  //  under way]: a socket is shut down, a listener stopped, and a cancel fired only while registered here under this
+  //  lock, so a descriptor or handle already closed (and perhaps reused) is never touched.
   state : Mutex[Array[Int64]]
 }
 
-// Where the cancels of what is under way begin in `Interrupt::state`.
-let WAITS_AT : Int = 3
+// Local IPC listener generational handle slot and where active cancels begin in `Interrupt::state`.
+let IPC_LISTENER_AT : Int = 3
+let WAITS_AT : Int = 4
 
 pub fn Interrupt::new() -> Interrupt {
-  let s : Array[Int64] = [-1L, 0L, -1L]
+  let s : Array[Int64] = [-1L, 0L, -1L, 0L]
   Interrupt::{ state: Mutex::new(move s) }
 }
 
-// Ends the connection's lookup, connect, read or write under way now; one asked for after this does not begin.
+// Ends the connection's lookup, connect, read, write or listener accept under way now; one asked for after this does not begin.
 pub fn Interrupt::fire(self : Interrupt) -> Unit {
   self.state.with_lock(fn(s : Array[Int64]) -> Unit {
     s[1] = 1L
@@ -80,6 +84,9 @@ pub fn Interrupt::fire(self : Interrupt) -> Unit {
       if s[i] >= 0L {
         let _ = unsafe { comma_sock_shutdown(s[i].to_int()) }
       }
+    }
+    if s[IPC_LISTENER_AT] != 0L {
+      unsafe { comma_local_ipc_listener_stop(s[IPC_LISTENER_AT]) }
     }
     for i in WAITS_AT..<s.length() {
       unsafe { comma_cancel_fire(s[i]) }
@@ -149,9 +156,27 @@ pub fn Interrupt::attach(self : Interrupt, fd : Int) -> Bool {
   ok
 }
 
-// Before the socket is closed.
+// Registers a local IPC listener generational handle; false when the interrupt already fired.
+fn Interrupt::attach_ipc_listener(self : Interrupt, token : Int64) -> Bool {
+  if token <= 0L {
+    return false
+  }
+  let mut ok = false
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit {
+    if s[1] == 0L {
+      s[IPC_LISTENER_AT] = token
+      ok = true
+    }
+  })
+  ok
+}
+
+// Before the socket or listener is closed.
 pub fn Interrupt::detach(self : Interrupt) -> Unit {
-  self.state.with_lock(fn(s : Array[Int64]) -> Unit { s[0] = -1L })
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit {
+    s[0] = -1L
+    s[IPC_LISTENER_AT] = 0L
+  })
 }
 
 pub struct SecureConn {
@@ -963,7 +988,7 @@ pub struct LocalIpcConn {
 }
 
 pub struct LocalIpcListener {
-  handle : Int
+  handle : Int64
 }
 
 pub fn local_ipc_connect(addr : String, timeout_ms : Int) -> Result[LocalIpcConn, String] {
@@ -1012,17 +1037,24 @@ pub fn LocalIpcConn::read(self : LocalIpcConn, cap : Int, timeout_ms : Int) -> R
   }
 }
 
-extern "C" fn comma_local_ipc_listener_fd(h : Int) -> Int
-
-/// Wake a Unix listener on shutdown. The owner detaches before closing.
+/// Wake a local IPC listener on shutdown (Unix self-pipe or Windows manual-reset event).
+/// The owner detaches `stop` before closing the listener.
 pub fn LocalIpcListener::interrupt_with(self : LocalIpcListener, stop : Interrupt) -> Bool {
-  let fd = unsafe { comma_local_ipc_listener_fd(self.handle) }
-  fd >= 0 && stop.attach(fd)
+  if unsafe { comma_local_ipc_listener_alive(self.handle) } == 0 {
+    return false
+  }
+  stop.attach_ipc_listener(self.handle)
+}
+
+/// Immediately stop accepting and wake any blocked `accept()` call on this listener.
+pub fn LocalIpcListener::stop(self : LocalIpcListener) -> Unit {
+  unsafe { comma_local_ipc_listener_stop(self.handle) }
 }
 
 extern "C" fn comma_local_ipc_hung_up(h : Int) -> Int
 
-/// Unix only. Observe a full disconnect without consuming request bytes.
+/// Observe a full peer disconnect without consuming unread request bytes (Unix socket or Windows Named Pipe).
+/// On Unix, a request-side half-close (`shutdown(SHUT_WR)`) is not reported as a hang-up.
 pub fn LocalIpcConn::hung_up(self : LocalIpcConn) -> Bool {
   unsafe { comma_local_ipc_hung_up(self.handle) } != 0
 }
@@ -1038,6 +1070,19 @@ extern "C" fn comma_test_local_ipc_path_mode(addr : Ptr) -> Int
 extern "C" fn comma_test_local_ipc_temp_dir(out : Ptr, cap : Int) -> Int
 extern "C" fn comma_test_local_ipc_touch_file(path : Ptr) -> Int
 extern "C" fn comma_test_local_ipc_cleanup(path : Ptr) -> Unit
+extern "C" fn comma_test_local_ipc_listener_wait_accept(lh : Int64, min_seq : Int, timeout_ms : Int) -> Int
+extern "C" fn comma_test_local_ipc_listener_slot(lh : Int64) -> Int
+
+/// For tests. Wait until `accept()` on `l` has entered its native blocking wait (`poll` / `WaitForMultipleObjects`)
+/// at least `min_seq` times, with `timeout_ms` as a hang-safety fallback.
+pub fn test_local_ipc_listener_wait_accept(l : LocalIpcListener, min_seq : Int, timeout_ms : Int) -> Bool {
+  unsafe { comma_test_local_ipc_listener_wait_accept(l.handle, min_seq, timeout_ms) } != 0
+}
+
+/// For tests. Return the slot index encoded inside a generational listener handle, or `-1`.
+pub fn test_local_ipc_listener_slot(l : LocalIpcListener) -> Int {
+  unsafe { comma_test_local_ipc_listener_slot(l.handle) }
+}
 
 /// For tests, Unix only. Return the bound Unix socket's permission bits (`mode & 0o777`), or `-1`.
 pub fn test_local_ipc_path_mode(addr : String) -> Int {
@@ -1072,10 +1117,17 @@ pub fn LocalIpcConn::close(self : LocalIpcConn) -> Unit {
   unsafe { comma_local_ipc_close(self.handle) }
 }
 
+/// Close a local IPC connection with a flush wait budget (`timeout_ms`) before triggering cancellation/disconnect.
+/// On Windows server Named Pipes, waits up to `timeout_ms` before cancelling `FlushFileBuffers` and disconnecting
+/// (`timeout_ms <= 0` skips flushing altogether). On Unix, closes immediately while preserving kernel buffer drain.
+pub fn LocalIpcConn::close_bounded(self : LocalIpcConn, timeout_ms : Int) -> Unit {
+  unsafe { comma_local_ipc_close_bounded(self.handle, timeout_ms) }
+}
+
 pub fn local_ipc_listen(addr : String) -> Result[LocalIpcListener, String] {
   let lh = unsafe { comma_local_ipc_listen(addr.as_cstr()) }
   let _ = addr.length()
-  if lh > 0 {
+  if lh > 0L {
     Ok(LocalIpcListener::{ handle: lh })
   } else {
     Err("listen_failed")
@@ -1090,7 +1142,7 @@ pub fn local_ipc_listen(addr : String) -> Result[LocalIpcListener, String] {
 pub fn local_ipc_listen_private(addr : String) -> Result[LocalIpcListener, String] {
   let lh = unsafe { comma_local_ipc_listen_private(addr.as_cstr()) }
   let _ = addr.length()
-  if lh > 0 {
+  if lh > 0L {
     Ok(LocalIpcListener::{ handle: lh })
   } else {
     Err("listen_failed")

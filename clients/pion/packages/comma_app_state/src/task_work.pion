@@ -1317,6 +1317,9 @@ fn AppModel::work_ended(self : AppModel, e : WorkEnd) -> Array[Effect] {
           }
           _ => ()
         }
+        for x in self.workspace_tabs_drop_task(e.task) {
+          fx.push(x)
+        }
         return fx
       } else {
         bad("task_requests_failed", [], "")

@@ -746,6 +746,111 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     refute text =~ "Nothing more will happen"
   end
 
+  test "worker_task_failure_detail is attached in tool_context for 429 rate_limit, generic model failure, billing_unavailable, and guard stops",
+       %{agent: agent} do
+    # 1. 429 rate_limit
+    {:error, meta_429} = SalixAgent.LLM.Error.http("openrouter", 429, "rate limited")
+    Mock.script(List.duplicate({:error, Map.put(meta_429, "retryable", false)}, 6))
+    deliver_task_message(agent)
+    run(agent)
+
+    assert [{"internal", "internal.send_message", %{"tool_context" => tc_429}}] = im_calls(agent)
+    assert tc_429["worker_task_failure"] == true
+
+    assert %{
+             "reason" => "rate_limit",
+             "http_status" => 429,
+             "cause" => "LLM provider returned HTTP 429"
+           } = tc_429["worker_task_failure_detail"]
+
+    # 2. Generic model failure (redacted cause + http_status)
+    assert %{
+             "reason" => "model_failed",
+             "http_status" => 503,
+             "cause" => cause_503
+           } =
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "status" => 503,
+               "message" => "Upstream error Authorization: Bearer sk-live-secret-9"
+             })
+
+    refute cause_503 =~ "sk-live-secret-9"
+
+    # 3. Rate limit via category or message containing HTTP 429; avoid substring 429 false positives
+    assert %{"reason" => "rate_limit"} =
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "category" => "rate_limit",
+               "message" => "Too many requests"
+             })
+
+    assert %{"reason" => "rate_limit"} =
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "message" => "LLM provider returned HTTP 429"
+             })
+
+    assert %{
+             "reason" => "model_failed",
+             "http_status" => 503,
+             "cause" => "request 14290 failed"
+           } ==
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "status" => 503,
+               "message" => "request 14290 failed"
+             })
+
+    # 3b. Timeout classifications and out-of-range status omission
+    assert %{"reason" => "timeout_producing"} =
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "status" => 0,
+               "message" =>
+                 "the model was still producing output (its answer or reasoning) when the time limit for one request ended it"
+             })
+
+    refute Map.has_key?(
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "status" => 999,
+               "message" => "the model did not answer in time"
+             }),
+             "http_status"
+           )
+
+    assert %{"reason" => "timeout"} =
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "category" => "timeout",
+               "message" => "the model did not answer in time"
+             })
+
+    # 4. Billing stops
+    assert %{"reason" => "quota_exhausted", "reset_at" => 1_795_000_000} =
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "error_class" => "billing_unavailable",
+               "reason" => "quota_exhausted",
+               "funding" => %{"reset_at" => 1_795_000_000}
+             })
+
+    assert %{"reason" => "model_unavailable", "pay_per_use_required" => true} =
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "error_class" => "billing_unavailable",
+               "reason" => "model_unavailable",
+               "pay_per_use_required" => true
+             })
+
+    assert %{"reason" => "insufficient_credits"} ==
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:model, %{
+               "error_class" => "billing_unavailable",
+               "reason" => "insufficient_credits"
+             })
+
+    # 5. Guard stop
+    assert %{"reason" => "guard_parked", "guard" => "runaway_guard_parked"} ==
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:guard, %{
+               "guard" => "runaway_guard_parked"
+             })
+
+    assert %{"reason" => "guard_parked"} ==
+             SalixAgent.WorkerTaskFailureReport.failure_detail(:guard, nil)
+  end
+
   defp billing_stop(reason),
     do: %{"error_class" => "billing_unavailable", "reason" => reason, "retryable" => false}
 

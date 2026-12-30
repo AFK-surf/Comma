@@ -1069,8 +1069,19 @@ defmodule CommaWeb.RouterCreatedWorkersTest do
 
     # The settings path's validation: the model's efforts, and a pinned
     # Profile that serves the model.
+    valid_efforts =
+      effortful
+      |> SalixAgent.Models.get()
+      |> then(fn {:ok, entry} -> List.wrap(entry["efforts"]) end)
+
+    bad_effort =
+      Enum.find(
+        ["minimal", "none", "ultra", "invalid_effort"],
+        &(&1 not in valid_efforts)
+      )
+
     for {bad, call} <- [
-          {%{model | "reasoning_effort" => "ultra"}, "bad-effort"},
+          {%{model | "reasoning_effort" => bad_effort}, "bad-effort"},
           {Map.put(model, "profile_id", anthropic["id"]), "bad-profile"}
         ] do
       assert {:error, %{"code" => "invalid_model_configuration"}} =

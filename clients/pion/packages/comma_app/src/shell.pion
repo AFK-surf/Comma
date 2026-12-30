@@ -28,6 +28,7 @@ fn rail_items(
   home_dot~ : () -> Bool = fn() { false },
   order~ : Array[comma_app_state::Nav] = rail_default_order(),
   tip? : (comma_app_state::Nav, view::View, view::View) -> Unit,
+  middle? : (comma_app_state::Nav) -> Unit,
 ) -> Array[(comma_app_state::Nav, comma_ui::RailItem)] {
   let no = fn() { false }
   let item = fn(n : comma_app_state::Nav, rest : String, filled : String, badge : () -> Bool) {
@@ -36,7 +37,11 @@ fn rail_items(
       Some(f) => Some(fn(node : view::View, slot : view::View) { f(n, node, slot) })
       None => None
     }
-    (n, comma_ui::rail_item_by(fn() { msg(key) }, ic(rest), badge=badge, filled=ic(filled), on_icon?=on_icon))
+    let on_middle : Option[() -> Unit] = match middle {
+      Some(f) => Some(fn() { f(n) })
+      None => None
+    }
+    (n, comma_ui::rail_item_by(fn() { msg(key) }, ic(rest), badge=badge, filled=ic(filled), on_icon?=on_icon, on_middle?=on_middle))
   }
   let out : Array[(comma_app_state::Nav, comma_ui::RailItem)] = []
   for n in order {
@@ -576,7 +581,19 @@ pub fn edit_menu_words() -> Array[String] {
 /// The app in `root` for `m`: the frame, the route's page and Settings over it. `page` makes a route's page in the
 /// content panel (the app's router; the pictures give a fixed one); `traffic_lights` leaves room for the macOS window
 /// controls at the window bar's start (the desktop host's own window).
-pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view::View, Frame) -> Unit, traffic_lights~ : Bool = false, show_history~ : Bool = true, layer? : comma_ui::Layer) -> Unit {
+pub fn app_frame(
+  root : view::View,
+  m : comma_app_state::AppModel,
+  page : (view::View, Frame) -> Unit,
+  traffic_lights~ : Bool = false,
+  show_history~ : Bool = true,
+  workspace_tabs~ : Bool = false,
+  drag_preview~ : Option[(Int, Int, Double)] = None,
+  layer? : comma_ui::Layer,
+) -> Unit {
+  if workspace_tabs {
+    m.set_workspace_tabs_enabled(true)
+  }
   let layer = own_layer(root, layer)
   let frame = Frame::{ layer, model: m }
   task_preview_layer.provide(root, view::Live::Is(Some(layer)))
@@ -616,8 +633,18 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
       m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("incoming_requests"))))
     }
   }, at_start=false)
-  let can_back = signals::computed(fn(_) { let _ = m.route.get(); m.can_back() })
-  let can_forward = signals::computed(fn(_) { let _ = m.route.get(); m.can_forward() })
+  let can_back = signals::computed(fn(_) {
+    let _ = m.route.get()
+    let _ = m.workspace_tabs.rev.get()
+    let _ = m.workspace_tabs.active_id.get()
+    m.can_back()
+  })
+  let can_forward = signals::computed(fn(_) {
+    let _ = m.route.get()
+    let _ = m.workspace_tabs.rev.get()
+    let _ = m.workspace_tabs.active_id.get()
+    m.can_forward()
+  })
   let is_nav = root.selected(fn() { match m.route.get().nav() { Some(n) => Some(n.message_key()); None => None } })
   let binding_caps = fn(s : comma_app_state::Shortcut) {
     fn() {
@@ -666,37 +693,58 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         .blur(view::Live::By(fn() { comma_tokens::space_3xl * veil.shown(win) }))
         .saturation(view::Live::By(fn() { 1.0 - (1.0 - reel_backdrop_saturate) * veil.shown(win) }))
         let chrome = pager.ground(win)
-        let bar = comma_ui::window_bar_node(
-          win,
-          fn() { search_hint(m) },
-          fn() { m.act(comma_app_state::AppAction::Back) },
-          fn() { m.act(comma_app_state::AppAction::Forward) },
-          traffic_lights~,
-          show_history~,
-          can_back=fn() { can_back.get() },
-          can_forward=fn() { can_forward.get() },
-          search=fn() { m.act(comma_app_state::AppAction::OpenPalette) },
-          search_ground=fn() { Some(space_card_ground(chrome())) },
-          sidebar=comma_ui::bar_sidebar(
-            there=fn() { m.page_side.get() is Some(_) },
-            shown=fn() { match m.page_side.get() { Some(side) => side.shown; None => false } },
-            crowded=fn() { match m.page_side.get() { Some(side) => side.crowded; None => false } },
-            label=fn() { match split.now() { Some(p) => msg(p.page.label_key()); None => "" } },
-            press=fold_page,
-            shortcut_by=binding_caps(comma_app_state::Shortcut::TogglePageSidebar),
-          ),
-          middle=fn(mid : view::View) { guest_banner(mid, m) },
-          middle_there=fn() { m.more.guest_session.get() },
-          loc=locale,
-          layer=frame.layer,
-          back_shortcut_by=binding_caps(comma_app_state::Shortcut::HistoryBack),
-          forward_shortcut_by=binding_caps(comma_app_state::Shortcut::HistoryForward),
-          trailing=fn(t : view::View) {
-            let toggle_label = fn() { msg("settings_toggle_right_sidebar") }
-            let toggle_btn = comma_ui::shell_icon_button_node_toggle(t, fades=comma_tokens::ms_panel_enter, ic("PanelRightIcon"), ic("SidebarSimpleRightSquareFilledIcon"), fn() { m.right_sidebar_open.get() }, toggle_label, fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
-            comma_ui::tooltip_node(frame.layer, toggle_btn, toggle_label, side=view::Side::Bottom, shortcut_by=binding_caps(comma_app_state::Shortcut::ToggleRightSidebar))
-          },
-        )
+        let bar = if workspace_tabs {
+          if traffic_lights {
+            win.reacts(fn() { !filled() && m.route.get() != comma_app_state::Route::Login }, fn(compact_bar : Bool) {
+              ui::window_buttons_down_for(0, if compact_bar { comma_ui::desktop_traffic_lights_buttons_down } else { 0.0 }, 0.0)
+            })
+          }
+          workspace_window_bar_node(
+            win,
+            frame,
+            split,
+            chrome,
+            fold_page,
+            traffic_lights,
+            show_history,
+            fn() { can_back.get() },
+            fn() { can_forward.get() },
+            binding_caps,
+            drag_preview~,
+          )
+        } else {
+          comma_ui::window_bar_node(
+            win,
+            fn() { search_hint(m) },
+            fn() { m.act(comma_app_state::AppAction::Back) },
+            fn() { m.act(comma_app_state::AppAction::Forward) },
+            traffic_lights~,
+            show_history~,
+            can_back=fn() { can_back.get() },
+            can_forward=fn() { can_forward.get() },
+            search=fn() { m.act(comma_app_state::AppAction::OpenPalette) },
+            search_ground=fn() { Some(space_card_ground(chrome())) },
+            sidebar=comma_ui::bar_sidebar(
+              there=fn() { m.page_side.get() is Some(_) },
+              shown=fn() { match m.page_side.get() { Some(side) => side.shown; None => false } },
+              crowded=fn() { match m.page_side.get() { Some(side) => side.crowded; None => false } },
+              label=fn() { match split.now() { Some(p) => msg(p.page.label_key()); None => "" } },
+              press=fold_page,
+              shortcut_by=binding_caps(comma_app_state::Shortcut::TogglePageSidebar),
+            ),
+            middle=fn(mid : view::View) { guest_banner(mid, m) },
+            middle_there=fn() { m.more.guest_session.get() },
+            loc=locale,
+            layer=frame.layer,
+            back_shortcut_by=binding_caps(comma_app_state::Shortcut::HistoryBack),
+            forward_shortcut_by=binding_caps(comma_app_state::Shortcut::HistoryForward),
+            trailing=fn(t : view::View) {
+              let toggle_label = fn() { msg("settings_toggle_right_sidebar") }
+              let toggle_btn = comma_ui::shell_icon_button_node_toggle(t, fades=comma_tokens::ms_panel_enter, ic("PanelRightIcon"), ic("SidebarSimpleRightSquareFilledIcon"), fn() { m.right_sidebar_open.get() }, toggle_label, fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
+              comma_ui::tooltip_node(frame.layer, toggle_btn, toggle_label, side=view::Side::Bottom, shortcut_by=binding_caps(comma_app_state::Shortcut::ToggleRightSidebar))
+            },
+          )
+        }
         let _ = bar.laid_nowhere(view::Live::By(filled))
         let inbox_dot = signals::computed(fn(_) { m.inbox_tab_unread() })
         let home_dot = signals::computed(fn(_) { !m.floating_router_on() && m.router_unread.get() > 0L })
@@ -704,9 +752,18 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::By(fn() { if filled() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, comma_tokens::space_xs, comma_tokens::space_xs) } }))
           let _ = body.box(fn(slot : view::View) -> Unit {
             let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_app_state::left_rail_width))).laid_nowhere(view::Live::By(filled))
-            slot.switch_by(order, fn(rail : view::View, places : Array[comma_app_state::Nav]) -> Unit {
+            slot.switch_by(fn() { (order(), workspace_tabs && !m.more.guest_session.get()) }, fn(rail : view::View, cfg : (Array[comma_app_state::Nav], Bool)) -> Unit {
+              let (places, show_rail_search) = cfg
               let _ = rail.row(view::Live::Is(true))
-              let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places, tip=fn(n : comma_app_state::Nav, node : view::View, icon_slot : view::View) {
+              let mid_open : Option[(comma_app_state::Nav) -> Unit] = if show_rail_search {
+                Some(fn(nav : comma_app_state::Nav) {
+                  let r = comma_app_state::route_of_nav(nav, view=signals::untracked(fn() { m.tasks_view.get() }))
+                  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(comma_app_state::WorkspaceTabTarget::TabRoute(r), true)))
+                })
+              } else {
+                None
+              }
+              let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places, middle?=mid_open, tip=fn(n : comma_app_state::Nav, node : view::View, icon_slot : view::View) {
                 for i in 0..<places.length() {
                   if places[i] == n {
                     let _ = rail_shift(node, i, dragging)
@@ -724,12 +781,43 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
               for e in items {
                 rail_list.push(e.1)
               }
+              let nav_len = items.length()
+              if show_rail_search {
+                rail_list.push(comma_ui::rail_item_by(
+                  fn() { msg("nav_search") },
+                  ic("SearchIcon"),
+                  on_icon=fn(node : view::View, icon_slot : view::View) {
+                    comma_ui::tooltip_node(
+                      frame.layer,
+                      node,
+                      fn() { msg("nav_search") },
+                      side=view::Side::Right,
+                      delay=0.0,
+                      shortcut_by=binding_caps(comma_app_state::Shortcut::GoSearch),
+                      disabled=fn() { dragging.get() != None || m.palette.get() is Some(_) },
+                      beside=icon_slot,
+                    )
+                  },
+                ))
+              }
               let r = comma_ui::left_rail_of(
                 rail,
                 rail_list,
-                fn(i : Int) { is_nav(items[i].0.message_key()) },
                 fn(i : Int) {
-                  m.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(items[i].0, view=signals::untracked(fn() { m.tasks_view.get() }))))
+                  if i < nav_len {
+                    is_nav(items[i].0.message_key())
+                  } else {
+                    m.palette.get() is Some(_)
+                  }
+                },
+                fn(i : Int) {
+                  if i < nav_len {
+                    click_open_route(m, comma_app_state::route_of_nav(items[i].0, view=signals::untracked(fn() { m.tasks_view.get() })))
+                  } else if signals::untracked(fn() { m.palette.get() }) is Some(_) {
+                    m.act(comma_app_state::AppAction::ClosePalette)
+                  } else {
+                    m.act(comma_app_state::AppAction::OpenPalette)
+                  }
                 },
                 foot=fn(r : view::View) {
                   let _ = r.box(fn(col : view::View) -> Unit {
@@ -738,10 +826,9 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
                     workspace_switcher(col, frame, unified=true)
                   })
                 },
-                label=msg("nav_primary"),
                 unified=true,
-              )
-              rail_drag(r, m, items.length(), dragging, unified=true)
+              ).says(view::Live::By(fn() { Some(view::said(view::Role::Navigation, label=msg("nav_primary"))) }))
+              rail_drag(r, m, nav_len, dragging, unified=true)
             })
           })
           let _ = body.box(fn(panel : view::View) -> Unit { comma_ui::in_app_theme(fn() {
@@ -774,6 +861,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
               },
               fn(side : view::View) { panel_card(side, fn(inner : view::View) { chat_sidebar_node(inner, frame) }, whole=filled) },
               resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
+              max_width=fn() { m.max_sidebar_width() },
               tip=(layer, fn() { msg("shell_sidebar_drag_to_resize") }),
               split=true,
               whole=filled,
@@ -1146,7 +1234,17 @@ pub fn route_page(inner : view::View, f : Frame) -> Unit {
 ///|
 /// The whole app in `root` for `m`: Login while signed out, else the frame and its router (`traffic_lights` as
 /// `app_frame` takes it).
-pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights~ : Bool = false, show_history~ : Bool = true) -> Unit {
+pub fn app_root(
+  root : view::View,
+  m : comma_app_state::AppModel,
+  traffic_lights~ : Bool = false,
+  show_history~ : Bool = true,
+  workspace_tabs~ : Bool = false,
+  drag_preview~ : Option[(Int, Int, Double)] = None,
+) -> Unit {
+  if workspace_tabs {
+    m.set_workspace_tabs_enabled(true)
+  }
   follow_device_prefs(root, m)
   // (the window come to the front: the sign-in an install waits on in the browser is checked at once, PluginNotices'
   // `focus`, pluginInstall.tsx:345-350, mounted by AppLayout.tsx:220 and OnboardingWindowApp.tsx:68)
@@ -1169,7 +1267,7 @@ pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights
     // (signed in, the workspace comes in as the iOS app's does (CommaApp.swift: `CommaMotion.stageExit`, the login
     // stage's exit on surface-smooth-out))
     page_enter_chat(root, v, ms=comma_tokens::ms_login_stage_exit)
-    app_frame(v, m, route_page, traffic_lights~, show_history~, layer~)
+    app_frame(v, m, route_page, traffic_lights~, show_history~, workspace_tabs~, drag_preview~, layer~)
     people_results_node(v, m)
     // (someone nearby asked to connect: the connect card, nearby.pion)
     nearby_card_node(layer, m)

@@ -3,6 +3,7 @@ import "host_runtime"
 import "ioerr"
 import "json"
 import "os"
+import "station_vmm"
 
 fn is_win_drive_abs(path : String) -> Bool {
   if path.length() < 3 {
@@ -377,6 +378,55 @@ pub fn dispatch_request_with_stream_and_cancel_and_prereserved(
     let reply = match execute_read_ref(w, cfg.local_file_index_root, stream_session, conn_gen, id, params) {
       Ok(res) => host_runtime::response_message(id, res)
       Err(msg) => host_runtime::error_message(id, "read_ref: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "vmm.stream_open" {
+    let reply = match execute_vmm_stream_open(w, stream_session, conn_gen, stop, id, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      // Always emit a top-level `error` frame on `vmm.stream_open` failure (including dom0 Faults)
+      // so Cloud `ConnectorSocket` never treats `type:"response"` as an opened stream.
+      Err(msg) => host_runtime::error_message(id, "vmm.stream_open: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "vmm.stream_close" {
+    let target_id = {
+      let explicit = match json::obj_get(params, "stream_id") {
+        Some(v) => json::as_str(v).unwrap_or("")
+        None => ""
+      }
+      if explicit != "" { explicit } else { id }
+    }
+    let reason = {
+      let r = match json::obj_get(params, "reason") {
+        Some(v) => json::as_str(v).unwrap_or("")
+        None => ""
+      }
+      if r != "" { r } else { "closed" }
+    }
+    let closed = stream_session.vmm_streams.close_for_gen(target_id, conn_gen, reason)
+    let reply = host_runtime::response_message(
+      id,
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("stream_id", json::JsonValue::JStr(target_id)),
+        json::field("closed", json::JsonValue::JBool(closed)),
+      ]),
+    )
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if station_vmm::is_vmm_method(method) {
+    let reply = match station_vmm::dispatch_vmm_request_with_stop(
+      w,
+      stream_session.vmm_service(),
+      id,
+      method,
+      params,
+      Some(stop),
+    ) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => vmm_error_message(id, method, msg)
     }
     return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
   }

@@ -101,7 +101,7 @@ pub fn mac_plugin(m : comma_app_state::AppModel) -> Option[comma_app_state::Plug
         description: msg("plugins_mac_description"),
         icon: mac_icon(m, "mac"),
         kind: comma_app_state::PluginKind::Account,
-        category: "plugins_mac",
+        category: "Mac",
         status: p.status, installed: p.installed,
         tools: [],
         mcp_ids: [],

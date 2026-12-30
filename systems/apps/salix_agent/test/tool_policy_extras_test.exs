@@ -354,6 +354,39 @@ defmodule SalixAgent.ToolPolicyExtrasTest do
     assert res.content =~ "connect not found"
   end
 
+  test "im.provider_apis_list infers provider from visible connect_id and rejects invisible or mismatched connects" do
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, FakeIMProvider)
+
+    # Infer provider when only connect_id is supplied.
+    inferred = run_tool("im.provider_apis_list", %{"connect_id" => "sl1"})
+    refute inferred.error
+
+    %{"provider" => "slack", "connect_id" => "sl1", "apis" => apis} =
+      Jason.decode!(inferred.content)
+
+    assert Enum.any?(apis, &(&1["operation_id"] == "im_api.slack.post_message"))
+
+    # Unknown connect_id without provider is still rejected.
+    unknown = run_tool("im.provider_apis_list", %{"connect_id" => "missing-connect"})
+    assert unknown.error
+    assert unknown.content =~ "connect not found"
+
+    # Explicit provider that disagrees with connect_id is rejected.
+    mismatch =
+      run_tool("im.provider_apis_list", %{
+        "provider" => "internal",
+        "connect_id" => "sl1"
+      })
+
+    assert mismatch.error
+    assert mismatch.content =~ "connect not found"
+
+    # Omitting both provider and connect_id returns a clear required-argument error.
+    missing_both = run_tool("im.provider_apis_list", %{})
+    assert missing_both.error
+    assert missing_both.content =~ "provider or connect_id is required"
+  end
+
   test "workers discover and dispatch only granted Slack operations" do
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, FakeIMProvider)
 

@@ -1030,10 +1030,10 @@
               "visible": false
             },
             "browser.panel": {
-              "x": 700.0,
-              "y": 102.0,
-              "w": 720.0,
-              "h": 404.0,
+              "x": 400.0,
+              "y": 417.37,
+              "w": 640.0,
+              "h": 364.0,
               "visible": true
             },
             "focused.active": {
@@ -1132,10 +1132,10 @@
               "visible": false
             },
             "browser.panel": {
-              "x": 700.0,
-              "y": 102.0,
-              "w": 720.0,
-              "h": 447.56,
+              "x": 400.0,
+              "y": 373.5,
+              "w": 640.0,
+              "h": 407.56,
               "visible": true
             },
             "focused.active": {

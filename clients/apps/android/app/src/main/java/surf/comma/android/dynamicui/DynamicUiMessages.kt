@@ -1,5 +1,6 @@
 package surf.comma.android.dynamicui
 
+import androidx.annotation.StringRes
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -94,6 +95,7 @@ sealed interface DynamicUiFrame {
     data object Connected : DynamicUiFrame
     data object Started : DynamicUiFrame
     data class Failed(val reason: String) : DynamicUiFrame
+    data class HostFailure(@StringRes val message: Int) : DynamicUiFrame
     data class Event(val event: DynamicUiEvent) : DynamicUiFrame
 
     companion object {

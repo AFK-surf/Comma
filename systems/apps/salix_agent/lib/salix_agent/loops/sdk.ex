@@ -132,7 +132,7 @@ defmodule SalixAgent.Loops.Sdk do
   | any SSH tool (`ssh.*`) | that tool's arguments from `help ssh` | the same envelope. Parse `content` as JSON for the SSH result. |
   | `decide` | `{"state", "questions"}` as in `help decide` | the tool envelope; parse `content` as JSON and check `error` before reading `answers` |
   | `web.http_request` | `{"url", "method", "headers", "query", "body", "credential_env", "timeout_ms", "max_response_bytes"}` as in the tool schema | the same envelope; `content` is the JSON text `{"status", "ok", "headers", "body" or "body_text", "truncated", "duration_ms"}` |
-  | `home.widget.refresh` | `{"view": declarative UI view, "state": optional object, "title": optional string, "summary": optional string}` | `{"status": "refreshed" | "no_bound_widget", "updated": integer, "ui_ref": uuid}` (updates only active Home Widgets bound to this Loop's `loop_id` without waking the LLM) |
+  | `home.widget.refresh` | `{"view": declarative UI view, "state": optional object, ...}` or (when Intelligent UI is enabled) `{"code": JSX source, "data": optional object, ...}` or data-only `{"data": object, "expected_ui_ref": optional uuid, "title": optional string}` | `{"status": "refreshed" | "no_bound_widget", "updated": integer, "ui_ref" | "mode": ...}` (updates only active Home Widgets bound to this Loop's `loop_id` without waking the LLM) |
   | `home.widget.read_state` | `{"widget_id": optional string}` | `{"status": "ok" | "no_bound_widget", "widget_id": string | null, "state_json": object, "records": list}` (strictly reads only active Home Widgets bound to this Loop's `loop_id` in its own workspace; cross-Loop and cross-tenant reads are rejected) |
 
   * `agent.notify` wakes this Session with a message that starts with the

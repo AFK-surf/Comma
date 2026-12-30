@@ -1,0 +1,781 @@
+// Single-file pure-Pion device-mesh HTTP dispatcher (KR3 Batch 0).
+// Consumes `StationMeshTransport::requests()` directly without duplicating queues, caches, or auth state.
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/api/admin.ts (`GET /overview`, idempotent headers)
+// - AFK-surf/Cue: systems/station/src/api/overview.ts (`overview`)
+// - AFK-surf/Cue: systems/station/src/accounts/index.ts (`profilesView`)
+// - AFK-surf/Cue: systems/station/src/accounts/sources.ts (`eligible`, `workspaceOfHost`)
+// - AFK-surf/Cue: clients/pion/packages/comma_protocol/src/stations.pion (`decode_station_profiles`)
+
+import "fs"
+import "host_runtime"
+import "json"
+import "station_mesh"
+
+/// Read-only context for the pure-Pion device-mesh HTTP dispatcher.
+pub struct StationMeshHttpContext {
+  pub data_dir : String
+  pub config_lock : Mutex[Unit]
+}
+
+pub fn station_mesh_http_context_empty() -> StationMeshHttpContext {
+  StationMeshHttpContext::{ data_dir: "", config_lock: Mutex::new(()) }
+}
+
+pub fn station_mesh_http_context_for_hub(hub : StationDataHub) -> StationMeshHttpContext {
+  StationMeshHttpContext::{ data_dir: hub.data_dir, config_lock: hub.config_lock }
+}
+
+fn mesh_http_json_headers() -> ImmArray[(String, String)] {
+  [
+    ("content-type", "application/json"),
+    ("comma-station-idempotent", "1"),
+    ("stillfail-idempotent", "1"),
+  ].to_imm()
+}
+
+fn mesh_http_json_reply(status : Int, body : json::JsonValue) -> station_mesh::TransportReply {
+  station_mesh::TransportReply::Buffered(
+    status,
+    mesh_http_json_headers(),
+    host_runtime::stringify_ecma_json(body).to_bytes().to_imm(),
+  )
+}
+
+fn mesh_http_error_reply(status : Int, msg : String) -> station_mesh::TransportReply {
+  mesh_http_json_reply(
+    status,
+    json::JsonValue::JObj([json::field("error", json::JsonValue::JStr(msg))]),
+  )
+}
+
+fn profile_is_borrowed_doc(p : json::JsonValue) -> Bool {
+  match json_get_field(p, "share") {
+    Some(sh) => json_get_bool(sh, "borrowed") == Some(true)
+    None => false
+  }
+}
+
+/// Resolve the current workspace ID for `host` (supporting `workspace_was` renames).
+/// Strictly reads `<data_dir>/connector/instances/<inst_id>.json`'s `workspace_id` for any
+/// `"salix:<inst_id>"` host (including `"salix:device"` -> `device.json`), matching Node
+/// `AccountSources::workspaceOfHost`. Returns `""` when missing/unreadable/empty (never falls
+/// back to `viewer.workspace` or `inst_id`), so `eligible_task_profiles` keeps only same-host
+/// borrowed profiles and excludes local profiles.
+fn resolve_mesh_overview_workspace(w : World, data_dir : String, host : String) -> String {
+  if !host.starts_with("salix:") || data_dir == "" {
+    return ""
+  }
+  let inst_id = host.slice(6, host.length())
+  if inst_id == "" {
+    return ""
+  }
+  for file in scan_regular_instance_files(w, fs::join(data_dir, "connector/instances")).unwrap_or([]) {
+    if file.id == inst_id {
+      match json::parse(file.raw) {
+        Ok(instance) => {
+          let ws_id = extract_workspace_id_from_instance_doc(instance)
+          if ws_id != "" {
+            return ws_id
+          }
+        }
+        Err(_) => ()
+      }
+      break
+    }
+  }
+  ""
+}
+
+/// Project `config.json` profiles for `GET /overview`, reusing `eligible_task_profiles` across
+/// supported task runtimes (`claude`/`codex`/`agy`) to enforce strict host/workspace isolation
+/// (matching Node `profilesView` + `AccountSources::eligible`) and whitelist-only fields (zero secrets).
+fn project_mesh_overview_profiles(
+  doc : json::JsonValue,
+  host : String,
+  resolved_ws : String,
+) -> Result[Array[json::JsonValue], String] {
+  let profiles = task_profiles(doc)
+  let seen_all : Map[String, Bool] = Map::new()
+  for p in profiles {
+    let id = profile_id_doc(p)
+    if id == "" {
+      continue
+    }
+    if seen_all.get(id) is Some(_) {
+      return Err("duplicate profile id in station config")
+    }
+    seen_all.set(id, true)
+  }
+  let supported_rts = ["claude", "codex", "agy"]
+  let eligible_rts_by_id : Map[String, Array[String]] = Map::new()
+  for rt in supported_rts {
+    for p in eligible_task_profiles(doc, profiles, false, true, host, resolved_ws, rt) {
+      let id = profile_id_doc(p)
+      if id == "" {
+        continue
+      }
+      // Fail-closed guard: borrowed profiles with empty or mismatched host are never exposed.
+      if profile_is_borrowed_doc(p) && profile_borrowed_host_doc(p) != host {
+        continue
+      }
+      match eligible_rts_by_id.get(id) {
+        Some(rts) =>
+        if !arr_contains_str(rts, rt) {
+          rts.push(rt)
+        }
+        None => eligible_rts_by_id.set(id, [rt])
+      }
+    }
+  }
+  let out : Array[json::JsonValue] = []
+  let seen : Map[String, Bool] = Map::new()
+  for p in profiles {
+    let id = profile_id_doc(p)
+    if id == "" || seen.get(id) is Some(_) {
+      continue
+    }
+    let kept_runtimes = match eligible_rts_by_id.get(id) {
+      Some(rts) if rts.length() > 0 => rts
+      _ => continue
+    }
+    seen.set(id, true)
+    let declared_rt = json_get_str(p, "runtime").unwrap_or("")
+    let runtime = if arr_contains_str(kept_runtimes, declared_rt) {
+      declared_rt
+    } else {
+      kept_runtimes[0]
+    }
+    let name = match json_get_str(p, "name") {
+      Some(s) if s != "" => s
+      _ => id
+    }
+    let runtimes_json : Array[json::JsonValue] = []
+    for rt in kept_runtimes {
+      runtimes_json.push(json::JsonValue::JStr(rt))
+    }
+    let model_json = match json_get_str(p, "model") {
+      Some(m) if m != "" => json::JsonValue::JStr(m)
+      _ => json::JsonValue::JNull
+    }
+    let models_list : Array[String] = []
+    collect_profile_models(p, models_list)
+    let models_json : Array[json::JsonValue] = []
+    for m in models_list {
+      models_json.push(json::JsonValue::JStr(m))
+    }
+    out.push(
+      json::JsonValue::JObj([
+        json::field("id", json::JsonValue::JStr(id)),
+        json::field("name", json::JsonValue::JStr(name)),
+        json::field("runtime", json::JsonValue::JStr(runtime)),
+        json::field("runtimes", json::JsonValue::JArr(runtimes_json)),
+        json::field("model", model_json),
+        json::field("models", json::JsonValue::JArr(models_json)),
+        json::field("check", json::JsonValue::JNull),
+      ]),
+    )
+  }
+  Ok(out)
+}
+
+fn handle_mesh_overview(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+) -> station_mesh::TransportReply {
+  let doc = if ctx.data_dir != "" {
+    let config_path = fs::join(ctx.data_dir, "config.json")
+    match ctx.config_lock.with_lock(fn(_) { read_config_doc(w, config_path) }) {
+      Ok(d) => d
+      Err(_) => return mesh_http_error_reply(500, "failed to read station config")
+    }
+  } else {
+    json::JsonValue::JObj([])
+  }
+  let resolved_ws = resolve_mesh_overview_workspace(w, ctx.data_dir, host)
+  let profiles = match project_mesh_overview_profiles(doc, host, resolved_ws) {
+    Ok(ps) => ps
+    Err(msg) => return mesh_http_error_reply(500, msg)
+  }
+  let viewer = json::JsonValue::JObj([
+    json::field("via", json::JsonValue::JStr("mesh")),
+    json::field("sub", json::JsonValue::JStr(req.admitted.viewer.sub)),
+    json::field("email", json::JsonValue::JStr(req.admitted.viewer.email)),
+    json::field("name", json::JsonValue::JStr(req.admitted.viewer.name)),
+    json::field("role", json::JsonValue::JStr(req.admitted.viewer.role)),
+    json::field("workspace", json::JsonValue::JStr(req.admitted.viewer.workspace)),
+    json::field("device", json::JsonValue::JStr(req.admitted.viewer.device)),
+  ])
+  // Keep `counts` zero in `GET /overview`; `sql_db` handles are single-thread owned and
+  // read routes open short-lived `Store::open_readonly` connections per request rather than
+  // sharing `TaskEngine`'s writable `Db` across threads.
+  let counts = json::JsonValue::JObj([
+    json::field("sessions", json::JsonValue::JInt(0L)),
+    json::field("running", json::JsonValue::JInt(0L)),
+    json::field("warm", json::JsonValue::JInt(0L)),
+  ])
+  let body = json::JsonValue::JObj([
+    json::field("viewer", viewer),
+    json::field("profiles", json::JsonValue::JArr(profiles)),
+    json::field("updates", json::JsonValue::JArr([])),
+    json::field("counts", counts),
+    json::field("connects", json::JsonValue::JArr([])),
+    json::field("processes", json::JsonValue::JArr([])),
+    json::field("sharing", json::JsonValue::JBool(false)),
+  ])
+  mesh_http_json_reply(200, body)
+}
+
+fn mesh_read_only_may(method_upper : String, clean_path : String) -> Bool {
+  if method_upper == "GET" || method_upper == "HEAD" {
+    return true
+  }
+  if method_upper == "PUT" {
+    let segs = mesh_path_segments(clean_path)
+    if segs.length() >= 3 && segs[0] == "threads" {
+      let mark = segs[2]
+      return mark == "read" || mark == "dismissed" || mark == "closed-card"
+    }
+  }
+  false
+}
+
+fn mesh_http_now_ms(w : World, hub : StationDataHub) -> Int64 {
+  match hub.mesh_write_clock_ms.with_lock(fn(c) { c }) {
+    Some(a) => a.load().to_int64()
+    None => clock_now_ms(w)
+  }
+}
+
+fn submit_http_mesh_write_op(
+  w : World,
+  hub : StationDataHub,
+  req : station_mesh::TransportRequest,
+  host : String,
+  method : String,
+  norm_path : String,
+  kind : MeshHttpWriteKind,
+  sink : MeshWriteSink,
+) -> Option[station_mesh::TransportReply] {
+  let skip_idem = match kind {
+    MeshHttpWriteKind::PutThreadMark(_, _, body_too_large) => body_too_large
+    _ => {
+      // P1-7: Enforce body size limit BEFORE touching the idempotency table.
+      if req.body.length() > MESH_MAX_BODY_BYTES {
+        return Some(mesh_http_error_reply(413, "request too large"))
+      }
+      false
+    }
+  }
+  let now = mesh_http_now_ms(w, hub)
+  let composite_key_opt = if skip_idem {
+    None
+  } else {
+    match mesh_request_idem_key(req) {
+      Some(ik) => Some(mesh_idem_composite_key(
+        req.admitted.viewer.email,
+        req.admitted.viewer.workspace,
+        host,
+        method,
+        norm_path,
+        ik,
+      ))
+      None => None
+    }
+  }
+  hub.admit_http_mesh_write(now, composite_key_opt, req, host, kind, sink)
+}
+
+fn dispatch_mesh_upload_with_idem(
+  w : World,
+  ctx : StationMeshHttpContext,
+  uploads : UploadPartsBook,
+  req : station_mesh::TransportRequest,
+  host : String,
+  method : String,
+  norm_path : String,
+  is_parts : Bool,
+  sink : MeshWriteSink,
+) -> Option[station_mesh::TransportReply] {
+  if uploads.starting.load() != 0 || ctx.data_dir == "" {
+    return Some(mesh_http_error_reply(503, "station starting"))
+  }
+  let hub_opt = lookup_station_data_hub_for_data_dir(ctx.data_dir)
+  let idem_key_opt = mesh_request_idem_key(req)
+  match (hub_opt, idem_key_opt) {
+    (Some(hub), Some(ik)) => {
+      let ck = mesh_idem_composite_key(
+        req.admitted.viewer.email,
+        req.admitted.viewer.workspace,
+        host,
+        method,
+        norm_path,
+        ik,
+      )
+      let now_fn = fn() -> Int64 {
+        match uploads.cfg.clock_override {
+          Some(mu) => mu.with_lock(fn(v) { v })
+          None => mesh_http_now_ms(w, hub)
+        }
+      }
+      match mesh_idem_begin(hub.mesh_idem, now_fn(), ck, req, host, sink) {
+        MeshIdemBegin::Hit(cached, _) => Some(mesh_buffered_to_transport(cached))
+        MeshIdemBegin::Joined => None
+        MeshIdemBegin::Cancelled => Some(mesh_http_error_reply(499, "client cancelled"))
+        MeshIdemBegin::Overloaded => Some(mesh_http_error_reply(503, "server busy"))
+        MeshIdemBegin::Lead => {
+          let lead_reply = if is_parts {
+            uploads.handle_upload_part(w, ctx, req, host)
+          } else {
+            uploads.handle_upload(w, ctx, req, host)
+          }
+          let lead_buf = mesh_transport_to_buffered(lead_reply)
+          let (waiters, next_retry0) = mesh_idem_finish(hub.mesh_idem, now_fn(), ck, lead_buf.status, lead_buf)
+          for waiter in waiters {
+            mesh_write_sink_send(waiter.sink, lead_buf)
+          }
+          let mut next_opt = next_retry0
+          while true {
+            match next_opt {
+              None => break
+              Some(nw) => {
+                let nr = if is_parts {
+                  uploads.handle_upload_part(w, ctx, nw.req, nw.host)
+                } else {
+                  uploads.handle_upload(w, ctx, nw.req, nw.host)
+                }
+                nw.req.release_budget()
+                let nb = mesh_transport_to_buffered(nr)
+                let (ws2, nr2) = mesh_idem_finish(hub.mesh_idem, now_fn(), ck, nb.status, nb)
+                mesh_write_sink_send(nw.sink, nb)
+                for w2 in ws2 {
+                  mesh_write_sink_send(w2.sink, nb)
+                }
+                next_opt = nr2
+              }
+            }
+          }
+          Some(lead_reply)
+        }
+      }
+    }
+    _ => {
+      let reply = if is_parts {
+        uploads.handle_upload_part(w, ctx, req, host)
+      } else {
+        uploads.handle_upload(w, ctx, req, host)
+      }
+      Some(reply)
+    }
+  }
+}
+
+fn dispatch_station_mesh_http_async_full(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  events : Option[MeshEventsHub],
+  uploads_override : Option[UploadPartsBook],
+  write_sink : MeshWriteSink,
+) -> Option[MeshHttpDispatch] {
+  let (norm_path, segs) = mesh_normalize_path(req.clean_path)
+  if norm_path == "/screens" || norm_path.starts_with("/screens/") {
+    return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(404, "not found")))
+  }
+  let host = match req.host {
+    Some(h) if h.trim() != "" => h.trim()
+    _ => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(403, "workspace host missing")))
+  }
+  let method = ascii_upper(req.method)
+  if station_mesh::read_only(req.admitted.viewer) && !mesh_read_only_may(method, norm_path) {
+    return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(403, "read-only members cannot change this station")))
+  }
+  if method == "GET" {
+    if norm_path == "/overview" {
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_overview(w, ctx, req, host)))
+    }
+    if norm_path == "/chats" {
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_chats(w, ctx, req, host)))
+    }
+    if norm_path == "/events" {
+      return match events {
+        Some(hub) => Some(MeshHttpDispatch::StreamEvents(req, host, hub))
+        None => Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(503, "events hub unavailable")))
+      }
+    }
+    let raw_segs = mesh_path_segments(req.clean_path)
+    if segs.length() == 2 && segs[0] == "threads" {
+      let raw_id = if raw_segs.length() == 2 { raw_segs[1] } else { segs[1] }
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_thread(w, ctx, req, host, raw_id)))
+    }
+    if segs.length() == 3 && segs[0] == "threads" && segs[2] == "entries" {
+      let raw_id = if raw_segs.length() == 3 { raw_segs[1] } else { segs[1] }
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_thread_entries(w, ctx, req, host, raw_id)))
+    }
+    if segs.length() == 3 && segs[0] == "sessions" && segs[2] == "files" {
+      let raw_key = if raw_segs.length() == 3 { raw_segs[1] } else { segs[1] }
+      return Some(handle_mesh_session_file(w, ctx, req, host, raw_key))
+    }
+    if segs.length() == 3 && segs[0] == "sessions" && segs[2] == "parts" {
+      let raw_key = if raw_segs.length() == 3 { raw_segs[1] } else { segs[1] }
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_session_part(w, ctx, req, host, raw_key)))
+    }
+  }
+  if method == "POST" {
+    if norm_path == "/uploads" || norm_path == "/uploads/parts" {
+      let uploads = match uploads_override {
+        Some(u) => u
+        None => match lookup_station_data_hub_for_data_dir(ctx.data_dir) {
+          Some(h) => h.uploads
+          None => UploadPartsBook::new()
+        }
+      }
+      let is_parts = norm_path == "/uploads/parts"
+      return match dispatch_mesh_upload_with_idem(w, ctx, uploads, req, host, method, norm_path, is_parts, write_sink) {
+        Some(reply) => Some(MeshHttpDispatch::Immediate(reply))
+        None => None
+      }
+    }
+    if segs.length() == 1 && segs[0] == "sessions" {
+      let hub = match lookup_station_data_hub_for_data_dir(ctx.data_dir) {
+        Some(h) => h
+        None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(503, "station write actor unavailable")))
+      }
+      return match submit_http_mesh_write_op(w, hub, req, host, method, norm_path, MeshHttpWriteKind::CreateSession, write_sink) {
+        Some(reply) => Some(MeshHttpDispatch::Immediate(reply))
+        None => None
+      }
+    }
+    if segs.length() == 3 && segs[0] == "threads" && segs[2] == "messages" {
+      let tid = match mesh_parse_js_safe_i64(segs[1]) {
+        Some(id) => id
+        None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(404, "unknown thread")))
+      }
+      let hub = match lookup_station_data_hub_for_data_dir(ctx.data_dir) {
+        Some(h) => h
+        None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(503, "station write actor unavailable")))
+      }
+      return match submit_http_mesh_write_op(w, hub, req, host, method, norm_path, MeshHttpWriteKind::PostThreadMessage(tid), write_sink) {
+        Some(reply) => Some(MeshHttpDispatch::Immediate(reply))
+        None => None
+      }
+    }
+  }
+  if method == "POST" || method == "DELETE" {
+    let act_opt : Option[MeshActionTarget] = if segs.length() == 3 && segs[0] == "threads" && segs[2] == "archive" {
+      match mesh_parse_js_safe_i64(segs[1]) {
+        Some(id) => Some(MeshActionTarget::ArchiveThread(id, method == "POST"))
+        None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(404, "unknown thread " + segs[1])))
+      }
+    } else if segs.length() == 3 && segs[0] == "sessions" && segs[2] == "archive" {
+      Some(MeshActionTarget::ArchiveSession(segs[1], method == "POST"))
+    } else if method == "POST" && segs.length() == 3 && segs[0] == "sessions" && segs[2] == "settings" {
+      Some(MeshActionTarget::SessionSettings(segs[1]))
+    } else if method == "POST" && segs.length() == 3 && segs[0] == "sessions" && segs[2] == "stop" {
+      Some(MeshActionTarget::SessionStop(segs[1]))
+    } else if method == "POST" && segs.length() == 3 && segs[0] == "threads" && segs[2] == "run" {
+      match mesh_parse_js_safe_i64(segs[1]) {
+        Some(id) => Some(MeshActionTarget::RunThread(id))
+        None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(404, "unknown thread " + segs[1])))
+      }
+    } else {
+      None
+    }
+    match act_opt {
+      Some(act) => {
+        let hub = match lookup_station_data_hub_for_data_dir(ctx.data_dir) {
+          Some(h) => h
+          None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(503, "station write actor unavailable")))
+        }
+        return match submit_http_mesh_write_op(w, hub, req, host, method, norm_path, MeshHttpWriteKind::Action(act), write_sink) {
+          Some(reply) => Some(MeshHttpDispatch::Immediate(reply))
+          None => None
+        }
+      }
+      None => ()
+    }
+  }
+  if method == "PUT" {
+    if segs.length() >= 3 && segs[0] == "threads" {
+      let mark_kind_opt = match segs[2] {
+        "status" => Some(MeshThreadMarkKind::Status)
+        "labels" => Some(MeshThreadMarkKind::Labels)
+        "title" => Some(MeshThreadMarkKind::Title)
+        "read" => Some(MeshThreadMarkKind::Read)
+        _ => None
+      }
+      match mark_kind_opt {
+        Some(kind) => {
+          let tid = match mesh_parse_js_safe_i64(segs[1]) {
+            Some(id) => id
+            None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(404, "unknown thread")))
+          }
+          let hub = match lookup_station_data_hub_for_data_dir(ctx.data_dir) {
+            Some(h) => h
+            None => return Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(503, "station write actor unavailable")))
+          }
+          let body_too_large = req.body.length() > MESH_MAX_BODY_BYTES
+          let queued_req = mesh_strip_oversize_mark_req(req, body_too_large)
+          return match submit_http_mesh_write_op(
+            w,
+            hub,
+            queued_req,
+            host,
+            method,
+            norm_path,
+            MeshHttpWriteKind::PutThreadMark(tid, kind, body_too_large),
+            write_sink,
+          ) {
+            Some(reply) => Some(MeshHttpDispatch::Immediate(reply))
+            None => None
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  Some(MeshHttpDispatch::Immediate(mesh_http_error_reply(501, "not implemented")))
+}
+
+fn dispatch_station_mesh_http_async(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  events : Option[MeshEventsHub],
+  write_sink : MeshWriteSink,
+) -> Option[MeshHttpDispatch] {
+  dispatch_station_mesh_http_async_full(w, ctx, req, events, None, write_sink)
+}
+
+/// Dispatch one authorized `TransportRequest` into an immediate reply, streaming file job, or SSE event stream.
+fn dispatch_station_mesh_http_with_events(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  events : Option[MeshEventsHub],
+) -> MeshHttpDispatch {
+  let reply_ch : Channel[MeshBufferedReply] = Channel::new(1)
+  match dispatch_station_mesh_http_async_full(w, ctx, req, events, None, MeshWriteSink::ReplyCh(reply_ch)) {
+    Some(d) => d
+    None => match reply_ch.recv() {
+      Some(buf) => MeshHttpDispatch::Immediate(mesh_buffered_to_transport(buf))
+      None => MeshHttpDispatch::Immediate(mesh_http_error_reply(503, "station write actor closed"))
+    }
+  }
+}
+
+fn dispatch_station_mesh_http_inner(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+) -> MeshHttpDispatch {
+  dispatch_station_mesh_http_with_events(w, ctx, req, lookup_mesh_events_for_data_dir(ctx.data_dir))
+}
+
+/// Dispatch one authorized `TransportRequest` synchronously using an explicit `UploadPartsBook`
+/// (enables multi-part upload state across calls and deterministic clock/disk-free injection in tests).
+pub fn dispatch_station_mesh_http_with_uploads(
+  w : World,
+  ctx : StationMeshHttpContext,
+  uploads : UploadPartsBook,
+  req : station_mesh::TransportRequest,
+) -> station_mesh::TransportReply {
+  let reply_ch : Channel[MeshBufferedReply] = Channel::new(1)
+  let dispatched = match dispatch_station_mesh_http_async_full(
+    w,
+    ctx,
+    req,
+    lookup_mesh_events_for_data_dir(ctx.data_dir),
+    Some(uploads),
+    MeshWriteSink::ReplyCh(reply_ch),
+  ) {
+    Some(d) => d
+    None => match reply_ch.recv() {
+      Some(buf) => MeshHttpDispatch::Immediate(mesh_buffered_to_transport(buf))
+      None => MeshHttpDispatch::Immediate(mesh_http_error_reply(503, "station write actor closed"))
+    }
+  }
+  match dispatched {
+    MeshHttpDispatch::Immediate(reply) => reply
+    MeshHttpDispatch::StreamFile(job) => {
+      let _ = fs::close(w, job.file)
+      panic("dispatch_station_mesh_http does not serve streaming replies; use run_station_mesh_http_loop")
+    }
+    MeshHttpDispatch::StreamEvents(_, _, _) =>
+    panic("dispatch_station_mesh_http does not serve streaming replies; use run_station_mesh_http_loop")
+  }
+}
+
+/// Dispatch one authorized `TransportRequest` synchronously (non-streaming routes only).
+/// Streaming replies must be served via `run_station_mesh_http_loop` (or inspected via
+/// `dispatch_station_mesh_http_inner`) so no orphan `Streaming` reply is ever produced.
+pub fn dispatch_station_mesh_http(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+) -> station_mesh::TransportReply {
+  match dispatch_station_mesh_http_inner(w, ctx, req) {
+    MeshHttpDispatch::Immediate(reply) => reply
+    MeshHttpDispatch::StreamFile(job) => {
+      let _ = fs::close(w, job.file)
+      panic("dispatch_station_mesh_http does not serve streaming replies; use run_station_mesh_http_loop")
+    }
+    MeshHttpDispatch::StreamEvents(_, _, _) =>
+    panic("dispatch_station_mesh_http does not serve streaming replies; use run_station_mesh_http_loop")
+  }
+}
+
+fn run_station_mesh_http_loop_full(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  ctx : StationMeshHttpContext,
+  hooks : Option[MeshFileStreamHooks],
+  events : Option[MeshEventsHub],
+  uploads_override : Option[UploadPartsBook],
+) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let stop_ch : Channel[Unit] = Channel::new(1)
+    match events {
+      Some(hub) =>
+      spawn(s, fn() -> Unit {
+        run_mesh_events_coordinator(w, tr, ctx, hub, stop_ch)
+      })
+      None => ()
+    }
+    // P1-A / P1-7: Drain pending-stream cancel notifications on an independent task so
+    // disconnected idempotency waiters are removed immediately (and overflow sweeps all canceled).
+    spawn(s, fn() -> Unit {
+      while true {
+        match tr.drain_pending_cancels() {
+          Some(batch) => match lookup_station_data_hub_for_data_dir(ctx.data_dir) {
+            Some(hub) => {
+              if batch.sweep_all {
+                let _ = mesh_idem_sweep_cancelled(hub.mesh_idem)
+              } else {
+                for sid in batch.stream_ids {
+                  let _ = mesh_idem_remove_waiter(hub.mesh_idem, sid)
+                }
+              }
+            }
+            None => ()
+          }
+          None => break
+        }
+      }
+    })
+    let req_ch = tr.requests()
+    while true {
+      match req_ch.recv() {
+        Some(req) => {
+          if req.is_cancelled() {
+            req.release_budget()
+            continue
+          }
+          let sid = req.stream_id
+          let dispatched = dispatch_station_mesh_http_async_full(
+            w,
+            ctx,
+            req,
+            events,
+            uploads_override,
+            MeshWriteSink::Transport(tr, sid),
+          )
+          match dispatched {
+            None => ()
+            Some(MeshHttpDispatch::Immediate(reply)) => {
+              req.release_budget()
+              let _ = tr.complete_request(sid, reply)
+            }
+            Some(MeshHttpDispatch::StreamFile(job)) => {
+              req.release_budget()
+              let cancel_ch : Channel[Bool] = Channel::new(2)
+              let reply = station_mesh::TransportReply::Streaming(200, job.headers, Some(cancel_ch))
+              if tr.complete_request(sid, reply) {
+                let hk = hooks
+                spawn(s, fn() -> Unit {
+                  pump_mesh_file_stream_with_hooks(w, tr, sid, job.file, job.expected_size, cancel_ch, hk)
+                })
+              } else {
+                let close_ok = fs::close(w, job.file) is Ok(_)
+                signal_stream_handle_closed(hooks, close_ok)
+              }
+            }
+            Some(MeshHttpDispatch::StreamEvents(ev_req, host, hub)) => {
+              req.release_budget()
+              match hub.open_stream(w, tr, ctx, ev_req, host) {
+                Ok(opened) => {
+                  let cancel_ch : Channel[Bool] = Channel::new(2)
+                  let reply = station_mesh::TransportReply::Streaming(200, opened.headers, Some(cancel_ch))
+                  if tr.complete_request(ev_req.stream_id, reply) {
+                    let sub = opened.sub
+                    let init_slot = opened.initial_frames
+                    spawn(s, fn() -> Unit {
+                      pump_mesh_event_stream(w, tr, hub, sub, init_slot, cancel_ch)
+                    })
+                  } else {
+                    hub.unregister_subscriber(w, opened.sub.id)
+                  }
+                }
+                Err(msg) => {
+                  let _ = tr.complete_request(
+                    ev_req.stream_id,
+                    mesh_http_error_reply(503, "events baseline unavailable: " + msg),
+                  )
+                }
+              }
+            }
+          }
+        }
+        None => break
+      }
+    }
+    stop_ch.close()
+    match events {
+      Some(hub) => hub.close_all_subscribers(w)
+      None => ()
+    }
+  })
+}
+
+fn run_station_mesh_http_loop_with_hooks(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  ctx : StationMeshHttpContext,
+  hooks : Option[MeshFileStreamHooks],
+) -> Unit {
+  run_station_mesh_http_loop_full(w, tr, ctx, hooks, lookup_mesh_events_for_data_dir(ctx.data_dir), None)
+}
+
+/// Run the HTTP loop with an explicit `MeshEventsHub` override (or `None` for 503 readiness testing).
+pub fn run_station_mesh_http_loop_with_events(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  ctx : StationMeshHttpContext,
+  events : Option[MeshEventsHub],
+) -> Unit {
+  run_station_mesh_http_loop_full(w, tr, ctx, None, events, None)
+}
+
+/// Run the HTTP loop with an explicit `UploadPartsBook` override for deterministic upload tests.
+pub fn run_station_mesh_http_loop_with_uploads(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  ctx : StationMeshHttpContext,
+  uploads : UploadPartsBook,
+  events : Option[MeshEventsHub],
+) -> Unit {
+  run_station_mesh_http_loop_full(w, tr, ctx, None, events, Some(uploads))
+}
+
+/// Consume `tr.requests()` until the transport closes its request channel, completing every request.
+/// Streaming responses are spawned into independent structured tasks so file/SSE I/O never blocks
+/// concurrent `/overview` or `/chats` dispatch, and all handles/subscribers are cleaned up before return.
+pub fn run_station_mesh_http_loop(
+  w : World,
+  tr : station_mesh::StationMeshTransport,
+  ctx : StationMeshHttpContext,
+) -> Unit {
+  run_station_mesh_http_loop_full(w, tr, ctx, None, lookup_mesh_events_for_data_dir(ctx.data_dir), None)
+}

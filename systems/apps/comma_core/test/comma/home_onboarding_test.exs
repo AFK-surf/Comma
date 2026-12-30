@@ -79,7 +79,7 @@ defmodule Comma.HomeOnboardingTest do
       for {slug, expected_key} <- [{"figma", "app:figma"}, {"zoom", "app:zoom"}] do
         assert {:ok, [w]} = HomeOnboarding.seed_for_plugin(ws, slug)
         assert w["seed_key"] == expected_key
-        assert w["size"] == "regular"
+        assert w["size"] == "small"
         refute Enum.any?(w["ui_payload"]["view"]["children"], &(&1["type"] == "button"))
         assert :ok = DynamicUIView.validate(w["ui_payload"]["view"], w["ui_payload"]["state"])
       end
@@ -272,12 +272,22 @@ defmodule Comma.HomeOnboardingTest do
       {:ok, layout1} = HomeWidgets.get_layout(group_id1)
       assert is_nil(layout1["defaults_seeded_at"])
 
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
       assert {:seeded, inserted} =
                HomeOnboarding.reconcile_layout(ws1, layout1, Geo.default("US"),
-                 installed_plugin_ids: ["google-workspace", "linear"]
+                 installed_plugin_ids: ["google-workspace", "linear"],
+                 fetcher: weather_stub(counter),
+                 now: ~U[2026-12-30 08:00:00Z]
                )
 
-      assert Enum.sort(Enum.map(inserted, & &1["seed_key"])) == ["app:gmail", "app:linear"]
+      assert Enum.sort(Enum.map(inserted, & &1["seed_key"])) == [
+               "app:gmail",
+               "app:linear",
+               "default:next_holiday",
+               "default:weather"
+             ]
+
       {:ok, layout1_after} = HomeWidgets.get_layout(group_id1)
       assert is_integer(layout1_after["defaults_seeded_at"])
 
@@ -568,6 +578,109 @@ defmodule Comma.HomeOnboardingTest do
 
       assert edited_holiday["ui_payload"]["view"]["title"] == "My Custom Holiday"
       assert :ok = SystemsClock.NodeTimers.check!()
+    end
+
+    test "seed_for_plugin before first reconcile_layout still coexists with weather & holiday without duplicating app cards" do
+      ws = unique_workspace()
+      group_id = ws["default_group_id"]
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      assert {:ok, [gh]} = HomeOnboarding.seed_for_plugin(ws, "github")
+      assert gh["seed_key"] == "app:github"
+
+      {:ok, layout_before} = HomeWidgets.get_layout(group_id)
+      assert is_nil(layout_before["defaults_seeded_at"])
+
+      assert {:seeded, inserted} =
+               HomeOnboarding.reconcile_layout(ws, layout_before, Geo.default("US"),
+                 installed_plugin_ids: ["github", "linear"],
+                 fetcher: weather_stub(counter),
+                 now: ~U[2026-12-30 08:00:00Z]
+               )
+
+      assert Enum.sort(Enum.map(inserted, & &1["seed_key"])) == [
+               "app:linear",
+               "default:next_holiday",
+               "default:weather"
+             ]
+
+      {:ok, layout_after} = HomeWidgets.get_layout(group_id)
+      assert is_integer(layout_after["defaults_seeded_at"])
+      assert Enum.count(layout_after["widgets"], &(&1["seed_key"] == "app:github")) == 1
+    end
+
+    test "app starter cards emit native refresh action, expose seed_refresh_spec/1, and upgrade legacy request buttons lazily" do
+      for slug <- ~w(google-workspace github slack linear notion feishu lark figma zoom) do
+        specs = HomeOnboarding.plugin_specs(slug)
+        app_spec = Enum.find(specs, &String.starts_with?(&1["seed_key"] || "", "app:"))
+        assert is_map(app_spec)
+        assert {:ok, refresh_spec} = HomeOnboarding.seed_refresh_spec(app_spec["seed_key"])
+        assert is_binary(refresh_spec.request) and refresh_spec.request != ""
+
+        assert :ok =
+                 DynamicUIView.validate(
+                   app_spec["ui_payload"]["view"],
+                   app_spec["ui_payload"]["state"]
+                 )
+
+        children = app_spec["ui_payload"]["view"]["children"] || []
+        buttons = Enum.filter(children, &(&1["type"] == "button"))
+
+        if app_spec["size"] == "large" do
+          assert [%{"action" => %{"refresh" => true}}] = buttons
+        end
+      end
+
+      assert :error == HomeOnboarding.seed_refresh_spec("default:weather")
+      assert :error == HomeOnboarding.seed_refresh_spec(nil)
+
+      # Legacy app:* card (view_rev == 1 with request button) upgrades in memory without touching lazy geo
+      {:ok, geo_calls} = Agent.start_link(fn -> 0 end)
+
+      legacy_layout = %{
+        "widgets" => [
+          %{
+            "id" => "hwg_legacy_github",
+            "seed_key" => "app:github",
+            "view_rev" => 1,
+            "phase" => "pinned",
+            "ui_payload" => %{
+              "version" => 5,
+              "summary" => "GitHub",
+              "view" => %{
+                "type" => "surface",
+                "title" => "GitHub",
+                "children" => [
+                  %{"type" => "text", "text" => "Tap Update now"},
+                  %{
+                    "type" => "button",
+                    "label" => "Update now",
+                    "variant" => "secondary",
+                    "action" => %{"request" => "Show my GitHub PRs"}
+                  }
+                ]
+              },
+              "state" => %{}
+            }
+          }
+        ]
+      }
+
+      upgraded =
+        HomeOnboarding.refresh_ephemeral_layout(legacy_layout, fn ->
+          Agent.update(geo_calls, &(&1 + 1))
+          Geo.default("US")
+        end)
+
+      assert Agent.get(geo_calls, & &1) == 0
+
+      [upgraded_btn] =
+        upgraded["widgets"]
+        |> hd()
+        |> get_in(["ui_payload", "view", "children"])
+        |> Enum.filter(&(&1["type"] == "button"))
+
+      assert upgraded_btn["action"] == %{"refresh" => true}
     end
   end
 end

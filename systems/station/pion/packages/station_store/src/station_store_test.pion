@@ -631,3 +631,212 @@ test "dual :memory: stores isolate archives and clean up only owned temp dirs on
   expect_w(w, path_exists(w, caller_dir), "caller-owned archive dir preserved on close")
   let _ = fs::remove_all(w, caller_dir)
 }
+
+test "jobs and job_notices CRUD round-trip and ordering" (w : World) {
+  let mut now = 1700000300000L
+  let store = unwrap_open(w, Store::open(w, ":memory:", None, fn() -> Int64 { now }), "open :memory: for jobs")
+  let j1 = JobRow::{
+    id: "job_aaa11111",
+    session_key: "sess-a",
+    name: "build",
+    command: "echo hi",
+    cwd: "/tmp/ws",
+    port: None,
+    token: "tok_1111",
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: 1700000300000L,
+    ended_at: None,
+    restarts: 0L,
+    log: "/tmp/jobs/logs/job_aaa11111.log",
+    watch: false,
+  }
+  let j2 = JobRow::{
+    id: "job_bbb22222",
+    session_key: "sess-a",
+    name: "web",
+    command: "python3 -m http.server",
+    cwd: "/tmp/ws",
+    port: Some(8080L),
+    token: "tok_2222",
+    state: "running",
+    pgid: Some(4242L),
+    exit_code: None,
+    started_at: 1700000300500L,
+    ended_at: None,
+    restarts: 0L,
+    log: "/tmp/jobs/logs/job_bbb22222.log",
+    watch: false,
+  }
+  let j3 = JobRow::{
+    id: "job_ccc33333",
+    session_key: "sess-b",
+    name: "watcher",
+    command: "sleep 60",
+    cwd: "/tmp/ws2",
+    port: None,
+    token: "tok_3333",
+    state: "running",
+    pgid: Some(5151L),
+    exit_code: None,
+    started_at: 1700000301000L,
+    ended_at: None,
+    restarts: 0L,
+    log: "/tmp/jobs/logs/job_ccc33333.log",
+    watch: true,
+  }
+  let _ = unwrap_ok(store.insert_job(j1), "insert j1")
+  let _ = unwrap_ok(store.insert_job(j2), "insert j2")
+  let _ = unwrap_ok(store.insert_job(j3), "insert j3")
+
+  let _ = unwrap_ok(store.job_started("job_aaa11111", 3131L, false), "job_started j1")
+  let got1 = match unwrap_ok(store.get_job("job_aaa11111"), "get j1") {
+    Some(r) => r
+    None => { expect_w(w, false, "j1 missing"); store.close(w); return }
+  }
+  expect_w(w, got1.pgid == Some(3131L) && got1.restarts == 0L, "j1 pgid updated")
+
+  let by_tok = match unwrap_ok(store.job_by_token("tok_2222"), "job_by_token") {
+    Some(r) => r
+    None => { expect_w(w, false, "j2 by token missing"); store.close(w); return }
+  }
+  expect_w(w, by_tok.id == "job_bbb22222" && by_tok.port == Some(8080L), "job_by_token matches j2")
+
+  let list_a = unwrap_ok(store.list_jobs(Some("sess-a")), "list sess-a")
+  expect_w(w, list_a.length() == 2 && list_a[0].id == "job_bbb22222" && list_a[1].id == "job_aaa11111", "list_jobs newest first for sess-a")
+  let list_all = unwrap_ok(store.list_jobs(None), "list all")
+  expect_w(w, list_all.length() == 3 && list_all[0].id == "job_ccc33333", "list_jobs all newest first")
+
+  now = 1700000302000L
+  let _ = unwrap_ok(store.job_ended("job_aaa11111", "exited", Some(0L)), "job_ended j1")
+  let ended1 = match unwrap_ok(store.get_job("job_aaa11111"), "get ended j1") {
+    Some(r) => r
+    None => { expect_w(w, false, "ended j1 missing"); store.close(w); return }
+  }
+  expect_w(w, ended1.state == "exited" && ended1.exit_code == Some(0L) && ended1.ended_at == Some(1700000302000L) && ended1.pgid == None, "job_ended clears pgid and records exit_code")
+
+  // P2-3: terminal state must not be overwritten by a subsequent job_ended call
+  now = 1700000302500L
+  let _ = unwrap_ok(store.job_ended("job_aaa11111", "stopped", None), "second job_ended is no-op")
+  let still_exited = match unwrap_ok(store.get_job("job_aaa11111"), "get still_exited j1") {
+    Some(r) => r
+    None => { expect_w(w, false, "still_exited j1 missing"); store.close(w); return }
+  }
+  expect_w(w, still_exited.state == "exited" && still_exited.exit_code == Some(0L), "job_ended must not overwrite terminal exited state")
+
+  now = 1700000303000L
+  let _ = unwrap_ok(store.add_job_notice("job_bbb22222", "listening on 8080"), "notice 1")
+  now = 1700000304000L
+  let _ = unwrap_ok(store.add_job_notice("job_bbb22222", "ready"), "notice 2")
+  let notices = unwrap_ok(store.job_notices("job_bbb22222", 10L), "job_notices")
+  expect_w(w, notices.length() == 2 && notices[0].text == "ready" && notices[1].text == "listening on 8080", "notices newest first")
+
+  let jjson = base_codec::json_stringify(job_row_to_json(ended1))
+  expect_w(w, jjson.contains("\"session\":\"sess-a\"") && !jjson.contains("tok_1111"), "job_row_to_json omits token and maps session_key")
+
+  // Port service exited -> db_job_stop transitions to stopped and frees port, while non-port exited stays exited.
+  now = 1700000305000L
+  let _ = unwrap_ok(store.job_ended("job_bbb22222", "exited", Some(1L)), "port job exited")
+  let conflict_res = db_create_job_checked(store.db(), JobRow::{
+    id: "job_ddd44444",
+    session_key: "sess-a",
+    name: "reuse-port",
+    command: "sleep 1",
+    cwd: "/tmp",
+    port: Some(8080L),
+    token: "tok_4444",
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: now,
+    ended_at: None,
+    restarts: 0L,
+    log: "/tmp/jobs/logs/job_ddd44444.log",
+    watch: false,
+  }, 20)
+  expect_w(w, conflict_res is Err(_), "exited port service still holds port before stop")
+
+  // Non-port exited job must NOT be overwritten by db_job_stop.
+  now = 1700000306000L
+  let _ = unwrap_ok(store.job_stop("job_aaa11111", None), "job_stop on non-port exited is no-op")
+  let still_nonport = match unwrap_ok(store.get_job("job_aaa11111"), "get non-port after job_stop") {
+    Some(r) => r
+    None => { expect_w(w, false, "j1 missing"); store.close(w); return }
+  }
+  expect_w(w, still_nonport.state == "exited" && still_nonport.exit_code == Some(0L), "job_stop must preserve non-port terminal exited state")
+
+  // Port service exited -> job_stop transitions atomically to stopped, preserves exit_code, frees port.
+  let _ = unwrap_ok(store.job_stop("job_bbb22222", None), "job_stop on exited port service")
+  let stopped_svc = match unwrap_ok(store.get_job("job_bbb22222"), "get stopped port service") {
+    Some(r) => r
+    None => { expect_w(w, false, "j2 missing"); store.close(w); return }
+  }
+  expect_w(w, stopped_svc.state == "stopped" && stopped_svc.exit_code == Some(1L) && stopped_svc.pgid == None, "job_stop transitions exited port service to stopped and preserves exit_code")
+
+  // Stopped port service cannot be resurrected by db_job_started.
+  let started_stopped = unwrap_ok(db_job_started(store.db(), "job_bbb22222", 9999L, true, started_at=Some(1700000307000L)), "job_started on stopped returns false")
+  expect_w(w, !started_stopped, "db_job_started on stopped port service must return false")
+  let still_stopped = match unwrap_ok(store.get_job("job_bbb22222"), "get still_stopped") {
+    Some(r) => r
+    None => { expect_w(w, false, "j2 missing"); store.close(w); return }
+  }
+  expect_w(w, still_stopped.state == "stopped" && still_stopped.pgid == None, "db_job_started must not resurrect stopped port service")
+  expect_w(w, unwrap_ok(db_get_process_started_at(store.db(), 9999L), "no process row for rejected start") is None, "rejected db_job_started must not insert processes row")
+
+  // Port 8080 is immediately reusable after job_stop.
+  let reuse_res = db_create_job_checked(store.db(), JobRow::{
+    id: "job_ddd44444",
+    session_key: "sess-a",
+    name: "reuse-port",
+    command: "sleep 1",
+    cwd: "/tmp",
+    port: Some(8080L),
+    token: "tok_4444",
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: now,
+    ended_at: None,
+    restarts: 0L,
+    log: "/tmp/jobs/logs/job_ddd44444.log",
+    watch: false,
+  }, 20)
+  expect_w(w, reuse_res is Ok(()), "port 8080 must be immediately reusable after job_stop")
+
+  // P1-4: db_job_started records processes row; db_job_ended / db_job_restart_failed clean it up.
+  let started_j4 = unwrap_ok(db_job_started(store.db(), "job_ddd44444", 4444L, false, started_at=Some(1700000308000L)), "j4 started")
+  expect_w(w, started_j4, "db_job_started on running job must return true")
+  expect_w(w, unwrap_ok(db_get_process_started_at(store.db(), 4444L), "get process 4444") == Some(1700000308000L), "db_job_started must sync processes.started_at")
+
+  // Port service exited -> db_job_ended clears processes row, and exited port service counts toward max_running cap (P1-6).
+  let _ = unwrap_ok(store.job_ended("job_ddd44444", "exited", Some(2L)), "j4 exited")
+  expect_w(w, unwrap_ok(db_get_process_started_at(store.db(), 4444L), "process 4444 cleared on exit") is None, "db_job_ended must delete processes row")
+  let cap_res = db_create_job_checked(store.db(), JobRow::{
+    id: "job_cap_check",
+    session_key: "sess-a",
+    name: "cap-check",
+    command: "sleep 1",
+    cwd: "/tmp",
+    port: None,
+    token: "tok_cap",
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: now,
+    ended_at: None,
+    restarts: 0L,
+    log: "/tmp/jobs/logs/job_cap_check.log",
+    watch: false,
+  }, 1)
+  expect_w(w, cap_res is Err(_), "exited port service must count toward per-session max_running cap")
+
+  let _ = unwrap_ok(store.job_restart_failed("job_ddd44444"), "j4 restart failed")
+  let failed_svc = match unwrap_ok(store.get_job("job_ddd44444"), "get failed j4") {
+    Some(r) => r
+    None => { expect_w(w, false, "j4 missing"); store.close(w); return }
+  }
+  expect_w(w, failed_svc.state == "failed" && failed_svc.pgid == None, "db_job_restart_failed marks exited port service failed")
+
+  store.close(w)
+}

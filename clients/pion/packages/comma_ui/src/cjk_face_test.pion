@@ -128,3 +128,47 @@ test "set_font_family yields CJK companion to user-chosen font and restores it o
   app_face_back.v = prev_back
   font_family_said.v = prev_fam
 }
+
+test "input_node and ai_input_node shape CJK placeholder and text at Comma regular weight (450 + 25)" {
+  let prev_back = app_face_back.v
+  let prev_fam = font_family_said.v
+  let shaped : Array[(String, Int, Int)] = []
+  let f_ph = ui::Field::new()
+  let f_val = ui::Field::new(text="已输入中文")
+  let f_ai = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = input_node(root, f_ph, placeholder="我登好了", label="ph")
+    let _ = input_node(root, f_val, placeholder="hint", label="val")
+    let _ = ai_input_node(root, f_ai, fn(_s : String) { () }, placeholder="发送中文消息")
+  }, w=600.0, h=300.0, theme=ui_theme, platform=0, begun=fn() {
+    let h = hostapi::host()
+    h.face_add_family = fn(face : Int, family : String) -> Bool {
+      face == hostapi::face_ui_cjk && family == "PingFang SC"
+    }
+    let orig_shape = h.shape
+    h.shape = fn(s, size, weight, style, out) {
+      shaped.push((s, (style >> 8) & 31, weight))
+      orig_shape(s, size, weight, style, out)
+    }
+    let _ = apply_default_cjk_face()
+  })
+  let mut saw_ph = false
+  let mut saw_val = false
+  let mut saw_ai = false
+  for item in shaped {
+    if item.0.contains("我登好了") {
+      saw_ph = true
+      debug_assert(item.1 == hostapi::face_ui_cjk && item.2 == comma_tokens::weight_regular + 25, "input placeholder CJK uses 475, got face=\{item.1} weight=\{item.2}")
+    } else if item.0.contains("已输入中文") {
+      saw_val = true
+      debug_assert(item.1 == hostapi::face_ui_cjk && item.2 == comma_tokens::weight_regular + 25, "input value CJK uses 475, got face=\{item.1} weight=\{item.2}")
+    } else if item.0.contains("发送中文消息") {
+      saw_ai = true
+      debug_assert(item.1 == hostapi::face_ui_cjk && item.2 == comma_tokens::weight_regular + 25, "ai input placeholder CJK uses 475, got face=\{item.1} weight=\{item.2}")
+    }
+  }
+  debug_assert(saw_ph && saw_val && saw_ai, "all three CJK field runs shaped: ph=\{saw_ph} val=\{saw_val} ai=\{saw_ai}")
+  t.dispose()
+  app_face_back.v = prev_back
+  font_family_said.v = prev_fam
+}

@@ -1,0 +1,1867 @@
+// Background jobs manager and 4 MCP tools (`job_start`, `job_list`, `job_log`, `job_stop`)
+// plus `POST /jobs/notify` for the pure-Pion Comma Station.
+//
+// Ported from `AFK-surf/monoid@1bdc949028faa8676ba0971e9923d93b2622963c`:
+// - `pion/station-host/host_sessions/src/jobs.pion` (bounded 64 KiB UTF-8-safe `read_single_log_tail_ro_with`,
+//   `decode_utf8_tail_bytes`, `rust_lines`, `job_named_of`, MCP tool validation)
+// - `pion/station-main/packages/station_jobs/src/{jobs.pion, jobs_endpoints.pion}` (`with_windows_utf8_env`,
+//   `notify_said`)
+// Aligned with Cue Node `systems/station/src/tools/jobs.ts`, `systems/station/src/jobs/jobs.ts`,
+// and `systems/station/src/read/jobs.ts`. All persistent state lives in `station.db` (`jobs` &
+// `job_notices` tables) accessed exclusively on the `TaskEngine` owner thread via `TasksRuntimeCmd`.
+
+import "base_codec"
+import "fs"
+import "json"
+import "os"
+import "proc"
+import "rand"
+import "station_fs_ops"
+import "station_store"
+import "station_sys"
+import "station_tasks_core"
+import "thread"
+
+pub let JOB_MAX_RUNNING : Int = 20
+pub let JOB_LOG_DEFAULT_LINES : Int = 50
+pub let JOB_LOG_MAX_LINES : Int = 1000
+pub let JOB_LOG_READ_CAP : Int64 = 65536L
+pub let JOB_NOTIFY_BODY_LIMIT : Int = 65536
+pub let JOB_NOTIFY_TEXT_MAX_CHARS : Int = 4000
+pub let JOB_STOP_GRACE_MS : Int = 5000
+pub let JOB_RESTART_STEADY_MS : Int64 = 60000L
+pub let JOB_RESTART_BASE_MS : Int64 = 1000L
+pub let JOB_RESTART_MAX_PAUSE_MS : Int64 = 60000L
+pub let JOB_COMMAND_NAME : String = "comma-job"
+
+pub let JOB_START_DESCRIPTION : String =
+"Start a background job: a shell command the station runs apart from your turns, with its output kept in a log. You are told when it ends, and whatever it says on the way: inside the job, `comma-job notify <words>` sends you a message (use it for milestones or problems in a long run). Give a port for a web service: it is kept up (automatically restarted with backoff if it ends, until stopped) and gets PORT in its environment. Jobs keep running across your turns (on POSIX, running jobs survive station restarts). Set watch for a long-running monitor job (mutually exclusive with port) that checks and notifies on changes via `comma-job notify`."
+
+/// Exponential backoff pause before restarting a port service (aligned with Cue `jobs.ts`
+/// `restartPause` and `monoid` `admit::restart_pause`): immediate after a steady run, else
+/// `base_ms * 2^min(restarts, 6)` capped at `max_pause_ms`.
+pub fn job_restart_pause_ms(
+  restarts : Int64,
+  ran_ms : Int64,
+  base_ms : Int64 = JOB_RESTART_BASE_MS,
+  max_pause_ms : Int64 = JOB_RESTART_MAX_PAUSE_MS,
+  steady_ms : Int64 = JOB_RESTART_STEADY_MS,
+) -> Int64 {
+  if ran_ms >= steady_ms { return 0L }
+  let shift = if restarts < 0L { 0 } else if restarts > 6L { 6 } else { restarts.to_int() }
+  let mut delay = base_ms
+  for _ in 0..<shift {
+    if delay >= max_pause_ms { return max_pause_ms }
+    delay = delay * 2L
+  }
+  if delay > max_pause_ms { max_pause_ms } else { delay }
+}
+
+let JOB_COMMAND_SCRIPT : String =
+"#!/bin/sh\n" +
+"# comma-job notify <words>: tells the agent that started this job (the words, or stdin's).\n" +
+"token=${COMMA_STATION_JOB_TOKEN:-${EMBER_JOB_TOKEN:-}}\n" +
+"notify=${COMMA_STATION_JOB_NOTIFY:-${EMBER_JOB_NOTIFY:-}}\n" +
+"case \"$1\" in\n" +
+"  notify)\n" +
+"    shift\n" +
+"    if [ \"$#\" -gt 0 ]; then printf '%s' \"$*\"; else cat; fi |\n" +
+"      curl -fsS -X POST -H \"Authorization: Bearer $token\" -H \"content-type: text/plain; charset=utf-8\" --data-binary @- \"$notify\" >/dev/null\n" +
+"    ;;\n" +
+"  *) echo \"usage: comma-job notify <words>\" >&2; exit 2 ;;\n" +
+"esac\n"
+
+struct ActiveTaskJob {
+  id : String
+  session_key : String
+  name : String
+  port : Option[Int64]
+  log_path : String
+  exit_path : String
+  bin_dir : String
+  child : Mutex[Option[proc::Child]]
+  has_child : AtomicInt
+  pgid : AtomicInt
+  run_started_at : Mutex[Int64]
+  leader_verified : AtomicInt
+  starting : AtomicInt
+  start_done_sent : AtomicInt
+  start_done_ch : Channel[Unit]
+  stopping : AtomicInt
+  reaped : AtomicInt
+  closed : AtomicInt
+  settled : AtomicInt
+  settled_sent : AtomicInt
+  settled_ch : Channel[Unit]
+  cancel_sent : AtomicInt
+  cancel_ch : Channel[Unit]
+  mon_done : AtomicInt
+}
+
+fn ActiveTaskJob::signal_cancel(self : ActiveTaskJob) -> Unit {
+  if self.cancel_sent.fetch_add(1) == 0 {
+    let _ = self.cancel_ch.send(())
+  }
+}
+
+fn ActiveTaskJob::finish_starting(self : ActiveTaskJob) -> Unit {
+  self.starting.store(0)
+  if self.start_done_sent.fetch_add(1) == 0 {
+    let _ = self.start_done_ch.send(())
+  }
+}
+
+fn ActiveTaskJob::wait_start_done(self : ActiveTaskJob, timeout_ms : Int64) -> Unit {
+  if self.starting.load() == 0 { return }
+  match self.start_done_ch.recv_timeout(timeout_ms) {
+    Ok(Some(())) => { let _ = self.start_done_ch.send(()) }
+    _ => ()
+  }
+}
+
+fn ActiveTaskJob::mark_settled(self : ActiveTaskJob) -> Unit {
+  self.settled.store(1)
+  if self.settled_sent.fetch_add(1) == 0 {
+    let _ = self.settled_ch.send(())
+  }
+}
+
+fn ActiveTaskJob::wait_settled(self : ActiveTaskJob, timeout_ms : Int64) -> Unit {
+  if self.settled.load() != 0 { return }
+  match self.settled_ch.recv_timeout(timeout_ms) {
+    Ok(Some(())) => { let _ = self.settled_ch.send(()) }
+    _ => ()
+  }
+}
+
+fn active_task_job_new(
+  id : String,
+  session_key : String,
+  name : String,
+  port : Option[Int64],
+  log_path : String,
+  exit_path : String,
+  bin_dir : String,
+  pgid : Int,
+  run_started_at : Int64,
+  leader_verified : Bool,
+  starting : Bool,
+  closed : Bool,
+) -> ActiveTaskJob {
+  ActiveTaskJob::{
+    id,
+    session_key,
+    name,
+    port,
+    log_path,
+    exit_path,
+    bin_dir,
+    child: Mutex::new(None),
+    has_child: AtomicInt::new(0),
+    pgid: AtomicInt::new(pgid),
+    run_started_at: Mutex::new(run_started_at),
+    leader_verified: AtomicInt::new(if leader_verified { 1 } else { 0 }),
+    starting: AtomicInt::new(if starting { 1 } else { 0 }),
+    start_done_sent: AtomicInt::new(if starting { 0 } else { 1 }),
+    start_done_ch: Channel::new(1),
+    stopping: AtomicInt::new(0),
+    reaped: AtomicInt::new(0),
+    closed: AtomicInt::new(if closed { 1 } else { 0 }),
+    settled: AtomicInt::new(0),
+    settled_sent: AtomicInt::new(0),
+    settled_ch: Channel::new(1),
+    cancel_sent: AtomicInt::new(0),
+    cancel_ch: Channel::new(1),
+    mon_done: AtomicInt::new(0),
+  }
+}
+
+pub struct TaskJobsManager {
+  data_dir : String
+  notify_url : Mutex[String]
+  active : Mutex[Map[String, ActiveTaskJob]]
+  retired_threads : Mutex[Array[(AtomicInt, thread::Thread)]]
+  pending_stop_threads : Mutex[Array[(AtomicInt, thread::Thread)]]
+  closing : AtomicInt
+  stop_grace_ms : AtomicInt
+  restart_base_ms : AtomicInt
+  restart_max_ms : AtomicInt
+  restart_steady_ms : AtomicInt
+  test_events : Mutex[Option[Channel[String]]]
+  test_stop_after_spawn : AtomicInt
+  test_last_spawned_pgid : AtomicInt
+  test_close_on_stop : AtomicInt
+  test_pause_after_db_started : AtomicInt
+  test_resume_ch : Channel[Unit]
+  test_force_inline_stop : AtomicInt
+}
+
+pub fn task_jobs_manager_new(data_dir : String) -> TaskJobsManager {
+  TaskJobsManager::{
+    data_dir,
+    notify_url: Mutex::new(""),
+    active: Mutex::new(Map::new()),
+    retired_threads: Mutex::new([]),
+    pending_stop_threads: Mutex::new([]),
+    closing: AtomicInt::new(0),
+    stop_grace_ms: AtomicInt::new(JOB_STOP_GRACE_MS),
+    restart_base_ms: AtomicInt::new(JOB_RESTART_BASE_MS.to_int()),
+    restart_max_ms: AtomicInt::new(JOB_RESTART_MAX_PAUSE_MS.to_int()),
+    restart_steady_ms: AtomicInt::new(JOB_RESTART_STEADY_MS.to_int()),
+    test_events: Mutex::new(None),
+    test_stop_after_spawn: AtomicInt::new(0),
+    test_last_spawned_pgid: AtomicInt::new(0),
+    test_close_on_stop: AtomicInt::new(0),
+    test_pause_after_db_started: AtomicInt::new(0),
+    test_resume_ch: Channel::new(4),
+    test_force_inline_stop: AtomicInt::new(0),
+  }
+}
+
+pub fn TaskJobsManager::enable_events_for_test(self : TaskJobsManager) -> Channel[String] {
+  let ch : Channel[String] = Channel::new(64)
+  let _ = self.test_events.replace_with(fn(_) { (Some(ch), ()) })
+  ch
+}
+
+fn TaskJobsManager::emit_test_event(self : TaskJobsManager, ev : String) -> Unit {
+  let ch_opt = self.test_events.with_lock(fn(c) { c })
+  match ch_opt {
+    Some(ch) => { let _ = ch.send(ev) }
+    None => ()
+  }
+}
+
+pub fn TaskJobsManager::set_stop_after_spawn_for_test(self : TaskJobsManager, on : Bool) -> Unit {
+  self.test_stop_after_spawn.store(if on { 1 } else { 0 })
+}
+
+pub fn TaskJobsManager::last_spawned_pgid_for_test(self : TaskJobsManager) -> Int {
+  self.test_last_spawned_pgid.load()
+}
+
+pub fn TaskJobsManager::set_close_on_stop_for_test(self : TaskJobsManager, on : Bool) -> Unit {
+  self.test_close_on_stop.store(if on { 1 } else { 0 })
+}
+
+pub fn TaskJobsManager::set_pause_after_db_started_for_test(self : TaskJobsManager, on : Bool) -> Unit {
+  self.test_pause_after_db_started.store(if on { 1 } else { 0 })
+}
+
+pub fn TaskJobsManager::resume_after_db_started_for_test(self : TaskJobsManager) -> Unit {
+  let _ = self.test_resume_ch.send(())
+}
+
+pub fn TaskJobsManager::set_force_inline_stop_for_test(self : TaskJobsManager, on : Bool) -> Unit {
+  self.test_force_inline_stop.store(if on { 1 } else { 0 })
+}
+
+pub fn TaskJobsManager::reset_for_start(self : TaskJobsManager) -> Unit {
+  self.closing.store(0)
+}
+
+pub fn TaskJobsManager::set_notify_url(self : TaskJobsManager, url : String) -> Unit {
+  let _ = self.notify_url.replace_with(fn(_) { (url, ()) })
+}
+
+pub fn TaskJobsManager::set_stop_grace_ms_for_test(self : TaskJobsManager, ms : Int) -> Unit {
+  self.stop_grace_ms.store(if ms < 50 { 50 } else { ms })
+}
+
+pub fn TaskJobsManager::set_restart_backoff_ms_for_test(
+  self : TaskJobsManager,
+  base_ms : Int,
+  max_ms : Int,
+  steady_ms : Int = 60000,
+) -> Unit {
+  self.restart_base_ms.store(if base_ms < 0 { 0 } else { base_ms })
+  self.restart_max_ms.store(if max_ms < 0 { 0 } else { max_ms })
+  self.restart_steady_ms.store(if steady_ms < 0 { 0 } else { steady_ms })
+}
+
+pub fn TaskJobsManager::wait_settled_for_test(self : TaskJobsManager, id : String, timeout_ms : Int64 = 5000L) -> Bool {
+  let entry_opt : Option[ActiveTaskJob] = self.active.with_lock(fn(m) { m.get(id) })
+  match entry_opt {
+    Some(e) => {
+      e.wait_settled(timeout_ms)
+      true
+    }
+    None => true
+  }
+}
+
+fn TaskJobsManager::reap_retired_threads(self : TaskJobsManager) -> Unit {
+  let done_list : Array[thread::Thread] = []
+  self.retired_threads.with_lock(fn(list) {
+    let mut i = list.length()
+    while i > 0 {
+      i = i - 1
+      if list[i].0.load() != 0 {
+        done_list.push(list[i].1)
+        list[i] = list[list.length() - 1]
+        let _ = list.pop()
+      }
+    }
+  })
+  for th in done_list {
+    th.join()
+  }
+}
+
+fn TaskJobsManager::reap_pending_stop_threads(self : TaskJobsManager) -> Unit {
+  let done_list : Array[thread::Thread] = []
+  self.pending_stop_threads.with_lock(fn(list) {
+    let mut i = list.length()
+    while i > 0 {
+      i = i - 1
+      if list[i].0.load() != 0 {
+        done_list.push(list[i].1)
+        list[i] = list[list.length() - 1]
+        let _ = list.pop()
+      }
+    }
+  })
+  for th in done_list {
+    th.join()
+  }
+}
+
+/// Joins all in-flight asynchronous batch stop threads (`CancelPeer` / `task.leave`) while
+/// `TaskEngine` is still alive and `closing == 0`, so every accepted stop completes and persists
+/// `stopped` before shutdown tears down monitors and the engine.
+pub fn TaskJobsManager::join_pending_stops(self : TaskJobsManager) -> Unit {
+  while true {
+    let to_join : Array[thread::Thread] = []
+    self.pending_stop_threads.with_lock(fn(list) {
+      while list.length() > 0 {
+        match list.pop() {
+          Some(pair) => to_join.push(pair.1)
+          None => ()
+        }
+      }
+    })
+    if to_join.length() == 0 { break }
+    for th in to_join {
+      th.join()
+    }
+  }
+}
+
+/// Shuts down job monitors cleanly without leaking threads.
+/// On POSIX, detached process groups survive station restart (`keep_tree_on_close: true`).
+/// On Windows, closing each child handle inside its monitor thread (`keep_tree_on_close: false`)
+/// terminates the OS Job Object tree directly by handle with zero raw-PID `taskkill` race, and
+/// remaining `state='running'` rows are marked `"stopped"` after all monitors join.
+pub fn TaskJobsManager::shutdown(
+  self : TaskJobsManager,
+  w : Option[World] = None,
+  cmd : Option[Channel[TasksRuntimeCmd]] = None,
+) -> Unit {
+  let win_entries : Array[ActiveTaskJob] = []
+  let is_win = fs::is_windows()
+  self.active.with_lock(fn(m) {
+    self.closing.store(1)
+    for k in m.keys() {
+      match m.get(k) {
+        Some(e) => {
+          if is_win && e.has_child.load() != 0 {
+            e.stopping.store(1)
+            win_entries.push(e)
+          }
+          e.signal_cancel()
+        }
+        None => ()
+      }
+    }
+  })
+  let to_join : Array[thread::Thread] = []
+  self.retired_threads.with_lock(fn(list) {
+    self.closing.store(1)
+    while list.length() > 0 {
+      match list.pop() {
+        Some(pair) => to_join.push(pair.1)
+        None => ()
+      }
+    }
+  })
+  for th in to_join {
+    th.join()
+  }
+  self.join_pending_stops()
+  if is_win {
+    match (w, cmd) {
+      (Some(world), Some(ch)) => {
+        for e in win_entries {
+          let _ = job_db_stop(ch, e.id, None, clock_now_ms(world))
+        }
+      }
+      _ => ()
+    }
+  }
+  self.active.with_lock(fn(m) { m.clear() })
+}
+
+// ---------------------------------------------------------------------------
+// Startup reconciliation, POSIX PID identity check, & exit-file parsing
+// ---------------------------------------------------------------------------
+
+/// Verifies that POSIX process group `pgid` is still alive and belongs to the job started at
+/// `job_started_at` (aligned with Cue `systems/station/src/jobs/group.ts:27-32` `stillOurs`).
+/// Fail-closed: returns `false` when `pgid <= 0`, OS start time is unavailable, or the start-time
+/// delta is >= 5000 ms (preventing signals to a recycled PID).
+pub fn still_ours_posix(pgid : Int, job_started_at : Int64) -> Bool {
+  if pgid <= 0 { return false }
+  let proc_started = match station_sys::proc_start_time_ms(pgid) {
+    Some(ts) => ts
+    None => return false
+  }
+  let delta = if proc_started >= job_started_at {
+    proc_started - job_started_at
+  } else {
+    job_started_at - proc_started
+  }
+  delta < 5000L && station_sys::proc_kill(pgid, 0, false) == 0
+}
+
+fn read_job_exit_file(w : World, path : String) -> Option[Int64] {
+  let bytes = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let text = station_fs_ops::lossy(bytes).trim().to_string()
+  if text == "" { return None }
+  let b = text.to_bytes()
+  let mut idx = 0
+  let mut neg = false
+  if b[0] == b'-' {
+    neg = true
+    idx = 1
+  } else if b[0] == b'+' {
+    idx = 1
+  }
+  if idx >= b.length() { return None }
+  let mut acc = 0L
+  while idx < b.length() {
+    let c = b[idx].to_int() & 0xFF
+    if c < 48 || c > 57 { return None }
+    acc = acc * 10L + (c - 48).to_int64()
+    idx = idx + 1
+  }
+  Some(if neg { -acc } else { acc })
+}
+
+fn TaskJobsManager::reconcile_on_start_for_platform(
+  self : TaskJobsManager,
+  w : World,
+  engine : station_tasks_core::TaskEngine,
+  is_win : Bool,
+) -> Unit {
+  let rows = match engine.list_jobs(None) {
+    Ok(xs) => xs
+    Err(_) => return
+  }
+  let now = clock_now_ms(w)
+  let path_is_win = fs::is_windows()
+  let exit_dir = join_for_platform(
+    join_for_platform(self.data_dir, "jobs", path_is_win),
+    "exit",
+    path_is_win,
+  )
+  for j in rows {
+    if j.state != "running" { continue }
+    let tracked = self.active.with_lock(fn(m) { m.contains(j.id) })
+    if tracked { continue }
+    let exit_path = join_for_platform(exit_dir, j.id, path_is_win)
+    if is_win {
+      // On Windows, an untracked Job Object cannot be re-adopted after restart and must
+      // never be re-run or misclassified as `exited` from a stale exit file; mark failed
+      // and best-effort remove any stale exit file.
+      let _ = engine.mark_job_ended(j.id, "failed", None, now)
+      let _ = fs::remove_file(w, exit_path)
+      continue
+    }
+    match read_job_exit_file(w, exit_path) {
+      Some(code) => {
+        let _ = engine.mark_job_ended(j.id, "exited", Some(code), now)
+      }
+      None => {
+        match j.pgid {
+          Some(p) if still_ours_posix(p.to_int(), j.started_at) => ()
+          _ => {
+            let _ = engine.mark_job_ended(j.id, "failed", None, now)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Reconciles `state='running'` rows in `station.db` that are not tracked in `self.active`
+/// (e.g., after a station restart). Must be called on the `TaskEngine` owner thread.
+pub fn TaskJobsManager::reconcile_on_start(
+  self : TaskJobsManager,
+  w : World,
+  engine : station_tasks_core::TaskEngine,
+) -> Unit {
+  self.reconcile_on_start_for_platform(w, engine, fs::is_windows())
+}
+
+// ---------------------------------------------------------------------------
+// Formatting, naming, UTF-8 truncation, and bounded 64 KiB log tailing
+// ---------------------------------------------------------------------------
+
+pub fn job_named_of(name : String, id : String, port : Option[Int64]) -> String {
+  match port {
+    Some(p) => "Service \"" + name + "\" (" + id + ", port " + p.to_string() + ")"
+    None => "Job \"" + name + "\" (" + id + ")"
+  }
+}
+
+pub fn job_named(j : station_store::JobRow) -> String {
+  job_named_of(j.name, j.id, j.port)
+}
+
+pub fn job_view_json(j : station_store::JobRow) -> base_codec::Json {
+  let base = station_store::job_row_to_json(j)
+  match j.port {
+    None => base
+    Some(_) => match base {
+      base_codec::Json::Obj(fields) => {
+        let out = fields.copy()
+        out.push(("link", base_codec::json_null()))
+        base_codec::json_obj(out)
+      }
+      _ => base
+    }
+  }
+}
+
+/// Truncate UTF-8 string to at most `max_chars` Unicode scalar values.
+pub fn job_truncate_utf8_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 { return "" }
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut i = 0
+  let mut chars = 0
+  while i < n && chars < max_chars {
+    let lead = b[i].to_int() & 0xFF
+    let step = if lead < 0x80 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+    if i + step > n { break }
+    i = i + step
+    chars = chars + 1
+  }
+  if i >= n { s } else { station_fs_ops::lossy(b.slice(0, i)) }
+}
+
+pub fn job_default_name(name : String, command : String) -> String {
+  let trimmed = name.trim().to_string()
+  if trimmed != "" {
+    return job_truncate_utf8_chars(trimmed, 60)
+  }
+  let cmd = command.trim().to_string()
+  if cmd == "" { return "job" }
+  let b = cmd.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c == 32 || c == 9 || c == 10 || c == 13 { break }
+    i = i + 1
+  }
+  if i == 0 { "job" } else { job_truncate_utf8_chars(station_fs_ops::lossy(b.slice(0, i)), 60) }
+}
+
+/// Port of `monoid` `rust_lines` / `Cue` `systems/station/src/read/jobs.ts` `rustLines`:
+/// split at `\n` (stripping `\r` before `\n`), dropping at most one trailing empty line.
+pub fn job_rust_lines(text : String) -> Array[String] {
+  if text == "" { return [] }
+  let parts = text.split("\n")
+  let ended = parts.length() > 0 && parts[parts.length() - 1] == ""
+  let count = if ended { parts.length() - 1 } else { parts.length() }
+  let out : Array[String] = []
+  for i in 0..<count {
+    let l = parts[i]
+    if (i < count - 1 || ended) && l.ends_with("\r") {
+      out.push(l.slice(0, l.length() - 1))
+    } else {
+      out.push(l)
+    }
+  }
+  out
+}
+
+/// Port of `monoid` `decode_utf8_tail_bytes`: advance past leading UTF-8 continuation bytes
+/// (`10xxxxxx`) when a tail slice starts mid-character so 64 KiB truncation never emits
+/// orphaned continuation bytes.
+pub fn job_decode_utf8_tail_bytes(chunk : Bytes, sliced : Bool) -> String {
+  let mut start = 0
+  while sliced && start < chunk.length() && (chunk[start].to_int() & 0xC0) == 0x80 {
+    start = start + 1
+  }
+  station_fs_ops::lossy(if start == 0 { chunk } else { chunk.slice(start, chunk.length()) })
+}
+
+fn job_read_at_all(w : World, f : fs::File, offset : Int64, len : Int64) -> Option[Bytes] {
+  if offset < 0L || len <= 0L || len > JOB_LOG_READ_CAP { return Some(Bytes::new(0)) }
+  let buf = Bytes::new(len.to_int())
+  let mut done = match fs::read_at(w, f, offset, buf) {
+    Ok(n) => n
+    Err(_) => return None
+  }
+  if done == buf.length() { return Some(buf) }
+  if done == 0 { return Some(Bytes::new(0)) }
+  while done < buf.length() {
+    let dst = Bytes::new(buf.length() - done)
+    let n = match fs::read_at(w, f, offset + done.to_int64(), dst) {
+      Ok(k) => k
+      Err(_) => return Some(buf.slice(0, done))
+    }
+    if n == 0 { return Some(buf.slice(0, done)) }
+    dst.blit_to(buf, 0, done, n)
+    done = done + n
+  }
+  Some(buf)
+}
+
+/// Port of `monoid` `read_single_log_tail_ro_with`: read at most the last 64 KiB of a regular
+/// (non-symlink) log file, decode cleanly on UTF-8 boundaries, and return the last `lines` lines.
+pub fn read_job_log_tail(w : World, log_path : String, lines : Int) -> Result[String, String] {
+  if lines <= 0 { return Ok("") }
+  let meta = match fs::lstat(w, log_path) {
+    Ok(m) => m
+    Err(_) => return Ok("")
+  }
+  match meta.kind {
+    fs::FileKind::File => ()
+    _ => return Err("refusing non-regular log file")
+  }
+  if meta.size <= 0L { return Ok("") }
+  let clamped = if meta.size > JOB_LOG_READ_CAP { JOB_LOG_READ_CAP } else { meta.size }
+  let off = meta.size - clamped
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: true,
+    write: false,
+    nofollow: true,
+    nonblock: !fs::is_windows(),
+  }
+  let f = match fs::open(w, log_path, opts) {
+    Ok(v) => v
+    Err(_) => return Ok("")
+  }
+  let chunk_opt = job_read_at_all(w, f, off, clamped)
+  let _ = fs::close(w, f)
+  let chunk = match chunk_opt {
+    Some(b) => b
+    None => return Ok("")
+  }
+  let all = job_rust_lines(job_decode_utf8_tail_bytes(chunk, off > 0L))
+  let start = if all.length() > lines { all.length() - lines } else { 0 }
+  let sb = StringBuilder::new()
+  for i in start..<all.length() {
+    if i > start { sb.write_byte(b'\n') }
+    sb.write_string(all[i])
+  }
+  Ok(sb.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform shell / environment / wrapper construction
+// ---------------------------------------------------------------------------
+
+/// Port of `monoid` `with_windows_utf8_env`: ensures `PYTHONUTF8=1` and
+/// `PYTHONIOENCODING=utf-8` on Windows unless the caller already set them.
+pub fn job_with_windows_utf8_env(env : Array[(String, String)], is_win : Bool) -> Array[(String, String)] {
+  if !is_win { return env }
+  let mut has_utf8 = false
+  let mut has_io = false
+  for pair in env {
+    let up = ascii_upper(pair.0)
+    if up == "PYTHONUTF8" { has_utf8 = true }
+    if up == "PYTHONIOENCODING" { has_io = true }
+  }
+  let out = env.copy()
+  if !has_utf8 { out.push(("PYTHONUTF8", "1")) }
+  if !has_io { out.push(("PYTHONIOENCODING", "utf-8")) }
+  out
+}
+
+pub fn job_wrapper_script(is_win : Bool) -> String {
+  if is_win {
+    "exec >>\"$3\" 2>&1; sh -c \"$1\"; code=$?; printf '%s' \"$code\" > \"$2\"; exit \"$code\""
+  } else {
+    "exec >>\"$3\" 2>&1; [ -w /proc/self/oom_score_adj ] && printf 300 > /proc/self/oom_score_adj 2>/dev/null || true; /bin/sh -c \"$1\"; code=$?; printf '%s' \"$code\" > \"$2\"; exit \"$code\""
+  }
+}
+
+pub fn job_spawn_argv(
+  shell : String,
+  command : String,
+  exit_path : String,
+  log_path : String,
+  is_win : Bool,
+) -> Array[String] {
+  [shell, "-c", job_wrapper_script(is_win), JOB_COMMAND_NAME, command, exit_path, log_path]
+}
+
+fn job_is_abs_path(p : String, is_win : Bool) -> Bool {
+  if p.starts_with("/") { return true }
+  if !is_win { return false }
+  let b = p.to_bytes()
+  if b.length() >= 2 && b[0] == b'\\' && b[1] == b'\\' { return true }
+  if b.length() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+    let c = b[0].to_int() & 0xFF
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+  }
+  false
+}
+
+pub fn job_resolve_cwd(workspace : String, given : String, is_win : Bool) -> String {
+  let trimmed = given.trim().to_string()
+  if trimmed == "" { return workspace }
+  if job_is_abs_path(trimmed, is_win) { trimmed } else { join_for_platform(workspace, trimmed, is_win) }
+}
+
+fn job_build_env(
+  w : World,
+  bin_dir : String,
+  job : station_store::JobRow,
+  notify_url : String,
+  is_win : Bool,
+) -> Map[String, String] {
+  let path_sep = if is_win { ";" } else { ":" }
+  let out : Array[(String, String)] = []
+  let mut found_path = false
+  for pair in os::environ(w) {
+    let k = pair.0
+    let v = pair.1
+    let is_path = if is_win { ascii_upper(k) == "PATH" } else { k == "PATH" }
+    if is_path {
+      found_path = true
+      let nv = if v == "" { bin_dir } else { bin_dir + path_sep + v }
+      out.push((k, nv))
+    } else {
+      out.push((k, v))
+    }
+  }
+  if !found_path {
+    out.push(("PATH", bin_dir))
+  }
+  let extra : Array[(String, String)] = [
+    ("COMMA_STATION_JOB_ID", job.id),
+    ("COMMA_STATION_JOB_TOKEN", job.token),
+    ("COMMA_STATION_JOB_NOTIFY", notify_url),
+    ("EMBER_JOB_ID", job.id),
+    ("EMBER_JOB_TOKEN", job.token),
+    ("EMBER_JOB_NOTIFY", notify_url),
+  ]
+  match job.port {
+    Some(p) => extra.push(("PORT", p.to_string()))
+    None => ()
+  }
+  for kv in extra {
+    out.push(kv)
+  }
+  let final_env = job_with_windows_utf8_env(out, is_win)
+  let lookup : Map[String, String] = Map::new()
+  for pair in final_env {
+    lookup.set(pair.0, pair.1)
+  }
+  lookup
+}
+
+fn job_prepare_files(w : World, data_dir : String, job_id : String, is_win : Bool) -> Result[(String, String, String), String] {
+  let jobs_dir = join_for_platform(data_dir, "jobs", is_win)
+  let logs_dir = join_for_platform(jobs_dir, "logs", is_win)
+  let bin_dir = join_for_platform(jobs_dir, "bin", is_win)
+  let exit_dir = join_for_platform(jobs_dir, "exit", is_win)
+  match fs::create_dir_all(w, logs_dir) { Ok(_) => (); Err(e) => return Err("mkdir logs: " + e.message) }
+  match fs::create_dir_all(w, bin_dir) { Ok(_) => (); Err(e) => return Err("mkdir bin: " + e.message) }
+  match fs::create_dir_all(w, exit_dir) { Ok(_) => (); Err(e) => return Err("mkdir exit: " + e.message) }
+
+  // Atomic install of `comma-job` helper: skip if unchanged; otherwise write temp + rename
+  // so running jobs never observe a half-written or truncated script.
+  let script_path = join_for_platform(bin_dir, JOB_COMMAND_NAME, is_win)
+  let script_bytes = JOB_COMMAND_SCRIPT.to_bytes()
+  let needs_write = match fs::read_file(w, script_path) {
+    Ok(cur) => cur != script_bytes
+    Err(_) => true
+  }
+  if needs_write {
+    let tmp_path = join_for_platform(bin_dir, "." + JOB_COMMAND_NAME + "." + job_id + ".tmp", is_win)
+    let script_opts = fs::OpenOptions::{
+      ..fs::open_options(),
+      read: false,
+      write: true,
+      create: true,
+      truncate: true,
+      mode: 493,
+      nofollow: !is_win,
+    }
+    match fs::open(w, tmp_path, script_opts) {
+      Ok(f) => {
+        let wrote = fs::write_all(w, f, script_bytes).is_ok()
+        let _ = fs::close(w, f)
+        if wrote {
+          if fs::rename(w, tmp_path, script_path) is Err(_) {
+            let _ = fs::remove_file(w, tmp_path)
+          }
+        } else {
+          let _ = fs::remove_file(w, tmp_path)
+        }
+      }
+      Err(_) => ()
+    }
+  }
+
+  let log_path = join_for_platform(logs_dir, job_id + ".log", is_win)
+  let log_opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    append: true,
+    create: true,
+    mode: 384,
+    nofollow: !is_win,
+  }
+  match fs::open(w, log_path, log_opts) {
+    Ok(f) => { let _ = fs::close(w, f) }
+    Err(e) => return Err("open job log " + log_path + ": " + e.message)
+  }
+
+  let exit_path = join_for_platform(exit_dir, job_id, is_win)
+  let _ = fs::remove_file(w, exit_path)
+  Ok((bin_dir, log_path, exit_path))
+}
+
+// ---------------------------------------------------------------------------
+// Engine-thread SQLite RPC helpers (strict single-owner-thread access)
+// ---------------------------------------------------------------------------
+
+fn job_db_create(
+  cmd : Channel[TasksRuntimeCmd],
+  job : station_store::JobRow,
+  cancel : Option[AtomicInt] = None,
+) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobCreate(job, cancel, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_started(
+  cmd : Channel[TasksRuntimeCmd],
+  id : String,
+  pgid : Int64,
+  restarted : Bool,
+  started_at : Option[Int64] = None,
+) -> Result[Bool, String] {
+  let reply : Channel[Result[Bool, String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobStarted(id, pgid, restarted, started_at, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_ended(cmd : Channel[TasksRuntimeCmd], id : String, state : String, exit_code : Option[Int64], ended_at : Int64) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobEnded(id, state, exit_code, ended_at, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_stop(cmd : Channel[TasksRuntimeCmd], id : String, exit_code : Option[Int64], ended_at : Int64) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobStop(id, exit_code, ended_at, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_restart_failed(cmd : Channel[TasksRuntimeCmd], id : String, ended_at : Int64) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobRestartFailed(id, ended_at, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_get(cmd : Channel[TasksRuntimeCmd], id : String) -> Result[Option[station_store::JobRow], String] {
+  let reply : Channel[Result[Option[station_store::JobRow], String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobGet(id, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_by_token(cmd : Channel[TasksRuntimeCmd], token : String) -> Result[Option[station_store::JobRow], String] {
+  let reply : Channel[Result[Option[station_store::JobRow], String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobByToken(token, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_list(cmd : Channel[TasksRuntimeCmd], session : Option[String]) -> Result[ImmArray[station_store::JobRow], String] {
+  let reply : Channel[Result[ImmArray[station_store::JobRow], String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobList(session, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_add_notice(cmd : Channel[TasksRuntimeCmd], id : String, at : Int64, text : String) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobAddNotice(id, at, text, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+fn job_db_deliver(cmd : Channel[TasksRuntimeCmd], session : String, text : String) -> Result[Bool, String] {
+  if session.starts_with("remote:") { return Ok(false) }
+  let reply : Channel[Result[Bool, String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::JobDeliver(session, text, reply)) { return Err("station stopped") }
+  match reply.recv() { Some(r) => r; None => Err("station stopped") }
+}
+
+// ---------------------------------------------------------------------------
+// POSIX process-group termination helper (used for both tracked and untracked jobs)
+// ---------------------------------------------------------------------------
+
+fn wait_posix_group_gone(w : World, pgid : Int, max_ms : Int64) -> Bool {
+  if pgid <= 0 { return true }
+  let deadline = clock_now_ms(w) + max_ms
+  let sleeper : Channel[Unit] = Channel::new(1)
+  while station_sys::proc_kill(pgid, 0, true) == 0 {
+    if clock_now_ms(w) >= deadline { return false }
+    let _ = sleeper.recv_timeout(25L)
+  }
+  true
+}
+
+fn stop_posix_group(w : World, pgid : Int, grace_ms : Int64) -> Unit {
+  if pgid <= 0 { return }
+  if station_sys::proc_kill(pgid, 0, true) != 0 { return }
+  let _ = station_sys::proc_kill(pgid, station_sys::SIG_TERM, true)
+  if !wait_posix_group_gone(w, pgid, grace_ms) {
+    let _ = station_sys::proc_kill(pgid, station_sys::SIG_KILL, true)
+    let _ = wait_posix_group_gone(w, pgid, 2000L)
+  }
+}
+
+/// Safely signals a POSIX process group after dynamically checking owned-child / PID identity
+/// both before `SIGTERM` and before escalating to `SIGKILL`, so a PID recycled after `mon_job`
+/// reaps the child during the grace period is never signaled.
+fn safe_signal_posix_group_entry(
+  w : World,
+  entry : ActiveTaskJob,
+  pgid : Int,
+  run_started_at : Int64,
+  grace_ms : Int64,
+) -> Unit {
+  if pgid <= 0 { return }
+  let can_signal = fn() -> Bool {
+    if entry.has_child.load() != 0 && entry.reaped.load() == 0 { return true }
+    if station_sys::proc_kill(pgid, 0, false) == 0 {
+      still_ours_posix(pgid, run_started_at)
+    } else {
+      entry.leader_verified.load() != 0 && station_sys::proc_kill(pgid, 0, true) == 0
+    }
+  }
+  if !can_signal() { return }
+  let _ = station_sys::proc_kill(pgid, station_sys::SIG_TERM, true)
+  if !wait_posix_group_gone(w, pgid, grace_ms) {
+    if can_signal() {
+      let _ = station_sys::proc_kill(pgid, station_sys::SIG_KILL, true)
+      let _ = wait_posix_group_gone(w, pgid, 2000L)
+    }
+  }
+}
+
+fn job_spawn_child(
+  w : World,
+  bin_dir : String,
+  job : station_store::JobRow,
+  notify_url : String,
+  exit_path : String,
+  log_path : String,
+  is_win : Bool,
+) -> Result[proc::Child, String] {
+  let log_opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    append: true,
+    create: true,
+    mode: 384,
+    nofollow: !is_win,
+  }
+  match fs::open(w, log_path, log_opts) {
+    Ok(f) => { let _ = fs::close(w, f) }
+    Err(e) => return Err("open job log " + log_path + ": " + e.message)
+  }
+  let _ = fs::remove_file(w, exit_path)
+  let env_map = job_build_env(w, bin_dir, job, notify_url, is_win)
+  let shell = if is_win {
+    match find_git_shell_in_env(w, env_map) {
+      Some(sh) => sh
+      None => return Err("POSIX shell (sh.exe) not found on Windows")
+    }
+  } else {
+    "/bin/sh"
+  }
+  let argv = job_spawn_argv(shell, job.command, exit_path, log_path, is_win)
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    cwd: job.cwd,
+    env_set: env_map,
+    clear_env: true,
+    new_process_group: true,
+    kill_group_on_reap: is_win,
+    keep_tree_on_close: !is_win,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Null,
+    stderr: proc::Stdio::Null,
+  }
+  match proc::start(w, argv, opts) {
+    Ok(c) => Ok(c)
+    Err(e) => Err("spawn job failed: " + e.message)
+  }
+}
+
+fn kill_and_close_spawned_child(w : World, child : proc::Child, is_win : Bool) -> Unit {
+  let pgid = child.pid
+  if !is_win && pgid > 0 {
+    let _ = station_sys::proc_kill(pgid, station_sys::SIG_KILL, true)
+  }
+  kill_child_tree_force(w, child)
+  let _ = proc::child_wait_timeout(w, child, 1000)
+  proc::child_close(w, child)
+  if !is_win && pgid > 0 {
+    let _ = wait_posix_group_gone(w, pgid, 2000L)
+  }
+}
+
+/// Registers `entry` in `self.active` and spawns a single tracked monitor thread that follows
+/// the owned `proc::Child` through exit and, for port services, cancellable exponential-backoff
+/// auto-restarts.
+fn TaskJobsManager::start_job_monitor(
+  self : TaskJobsManager,
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  entry : ActiveTaskJob,
+  initial_run_started_at : Int64,
+  initial_restarts : Int64,
+) -> Result[Unit, String] {
+  let registered = self.active.with_lock(fn(m) {
+    if self.closing.load() != 0 {
+      false
+    } else {
+      m.set(entry.id, entry)
+      true
+    }
+  })
+  if !registered {
+    let is_win = fs::is_windows()
+    let _ = entry.child.replace_with(fn(c_opt) {
+      match c_opt {
+        Some(c) => kill_and_close_spawned_child(w, c, is_win)
+        None => ()
+      }
+      (None, ())
+    })
+    entry.has_child.store(0)
+    entry.finish_starting()
+    entry.mark_settled()
+    return Err("station stopped")
+  }
+
+  let mgr_mon = self
+  let w_mon = w
+  let cmd_mon = cmd
+  let e_mon = entry
+  let started_res : Result[Unit, String] = self.retired_threads.with_lock(fn(list) {
+    if self.closing.load() != 0 {
+      return Err("station stopped")
+    }
+    let mon_job = fn() {
+      let mut run_started_at = initial_run_started_at
+      let mut restarts = initial_restarts
+      let is_win_os = fs::is_windows()
+      while mgr_mon.closing.load() == 0 {
+        let mut exit_code : Option[Int64] = None
+        while mgr_mon.closing.load() == 0 {
+          let polled : Option[Option[Int]] = e_mon.child.with_lock(fn(c_opt) {
+            match c_opt {
+              Some(c) => {
+                if e_mon.reaped.load() != 0 { return Some(None) }
+                match proc::child_wait_timeout(w_mon, c, 100) {
+                  Ok(Some(st)) => {
+                    e_mon.reaped.store(1)
+                    Some(st.code())
+                  }
+                  _ => None
+                }
+              }
+              None => Some(None)
+            }
+          })
+          match polled {
+            Some(code_opt) => {
+              exit_code = match code_opt { Some(c) => Some(c.to_int64()); None => None }
+              break
+            }
+            None => ()
+          }
+        }
+        let _ = e_mon.child.replace_with(fn(c_opt) {
+          match c_opt {
+            Some(c) => {
+              e_mon.closed.store(1)
+              proc::child_close(w_mon, c)
+            }
+            None => ()
+          }
+          (None, ())
+        })
+        e_mon.has_child.store(0)
+
+        if mgr_mon.closing.load() != 0 {
+          break
+        }
+
+        // Single cleanup responsibility: check `stopping` BEFORE clearing `pgid`.
+        // When `was_stopping` is true, leave `pgid` intact for `stop_job_row` to finish
+        // group cleanup so neither side drops descendant termination on leader-exit races.
+        let was_stopping = e_mon.stopping.load() != 0
+        let old_pgid = e_mon.pgid.load()
+        if !was_stopping {
+          if !is_win_os && old_pgid > 0 {
+            let grace = mgr_mon.stop_grace_ms.load().to_int64()
+            let cleanup_grace = if grace < 500L { grace } else { 500L }
+            safe_signal_posix_group_entry(w_mon, e_mon, old_pgid, run_started_at, cleanup_grace)
+          }
+          e_mon.pgid.store(0)
+        }
+        let now_end = clock_now_ms(w_mon)
+        if was_stopping {
+          let _ = job_db_stop(cmd_mon, e_mon.id, exit_code, now_end)
+          break
+        }
+        let _ = job_db_ended(cmd_mon, e_mon.id, "exited", exit_code, now_end)
+        let said = match exit_code {
+          Some(c) => "exit code " + c.to_string()
+          None => "a signal"
+        }
+        let tail_lines = match read_job_log_tail(w_mon, e_mon.log_path, 20) {
+          Ok(s) => s
+          Err(_) => ""
+        }
+        let last = if tail_lines == "" { "" } else { "\nIts last lines:\n```\n" + tail_lines + "\n```" }
+        match e_mon.port {
+          None => {
+            let notice = job_named_of(e_mon.name, e_mon.id, None) + " ended with " + said + "." + last
+            let _ = job_db_deliver(cmd_mon, e_mon.session_key, notice)
+            break
+          }
+          Some(_) => {
+            let ran_ms = if now_end >= run_started_at { now_end - run_started_at } else { 0L }
+            let pause_ms = job_restart_pause_ms(
+              restarts,
+              ran_ms,
+              base_ms=mgr_mon.restart_base_ms.load().to_int64(),
+              max_pause_ms=mgr_mon.restart_max_ms.load().to_int64(),
+              steady_ms=mgr_mon.restart_steady_ms.load().to_int64(),
+            )
+            let in_str = if pause_ms == 0L { "" } else { " in " + (pause_ms / 1000L).to_string() + " s" }
+            let notice = job_named_of(e_mon.name, e_mon.id, e_mon.port) + " ended with " + said + "; the station starts it again" + in_str + "." + last
+            let _ = job_db_deliver(cmd_mon, e_mon.session_key, notice)
+
+            if pause_ms > 0L && e_mon.stopping.load() == 0 && mgr_mon.closing.load() == 0 {
+              mgr_mon.emit_test_event("backoff:" + e_mon.id)
+              let _ = e_mon.cancel_ch.recv_timeout(pause_ms)
+            }
+          }
+        }
+
+        if mgr_mon.closing.load() != 0 {
+          break
+        }
+        if e_mon.stopping.load() != 0 {
+          let _ = job_db_stop(cmd_mon, e_mon.id, exit_code, clock_now_ms(w_mon))
+          break
+        }
+        let latest = match job_db_get(cmd_mon, e_mon.id) {
+          Ok(Some(row)) if row.state == "exited" => row
+          _ => break
+        }
+        let notify_url = mgr_mon.notify_url.with_lock(fn(u) { u })
+        match job_spawn_child(w_mon, e_mon.bin_dir, latest, notify_url, e_mon.exit_path, e_mon.log_path, is_win_os) {
+          Err(err_msg) => {
+            let _ = job_db_restart_failed(cmd_mon, e_mon.id, clock_now_ms(w_mon))
+            let _ = job_db_deliver(
+              cmd_mon,
+              e_mon.session_key,
+              job_named_of(e_mon.name, e_mon.id, e_mon.port) + " could not be started again: " + err_msg,
+            )
+            break
+          }
+          Ok(new_child) => {
+            let new_pgid = new_child.pid
+            let new_started_at = station_sys::proc_start_time_ms(new_pgid).unwrap_or(clock_now_ms(w_mon))
+            if e_mon.stopping.load() != 0 || mgr_mon.closing.load() != 0 {
+              kill_and_close_spawned_child(w_mon, new_child, is_win_os)
+              if e_mon.stopping.load() != 0 {
+                let _ = job_db_stop(cmd_mon, e_mon.id, exit_code, clock_now_ms(w_mon))
+              }
+              break
+            }
+            match job_db_started(cmd_mon, e_mon.id, new_pgid.to_int64(), true, started_at=Some(new_started_at)) {
+              Err(_) => {
+                kill_and_close_spawned_child(w_mon, new_child, is_win_os)
+                let _ = job_db_restart_failed(cmd_mon, e_mon.id, clock_now_ms(w_mon))
+                break
+              }
+              Ok(false) => {
+                kill_and_close_spawned_child(w_mon, new_child, is_win_os)
+                break
+              }
+              Ok(true) => ()
+            }
+            e_mon.reaped.store(0)
+            e_mon.closed.store(0)
+            let _ = e_mon.run_started_at.replace_with(fn(_) { (new_started_at, ()) })
+            e_mon.leader_verified.store(1)
+            e_mon.pgid.store(new_pgid)
+            e_mon.has_child.store(1)
+            let _ = e_mon.child.replace_with(fn(_) { (Some(new_child), ()) })
+            // Post-publish race check: if stop/shutdown raced with pgid publication,
+            // ensure the newly spawned child is terminated immediately.
+            if e_mon.stopping.load() != 0 || mgr_mon.closing.load() != 0 {
+              let _ = e_mon.child.replace_with(fn(c_opt) {
+                match c_opt {
+                  Some(c) => {
+                    e_mon.reaped.store(1)
+                    e_mon.closed.store(1)
+                    kill_and_close_spawned_child(w_mon, c, is_win_os)
+                  }
+                  None => ()
+                }
+                (None, ())
+              })
+              e_mon.has_child.store(0)
+              e_mon.pgid.store(0)
+              if e_mon.stopping.load() != 0 {
+                let _ = job_db_stop(cmd_mon, e_mon.id, exit_code, clock_now_ms(w_mon))
+              } else {
+                let _ = job_db_ended(cmd_mon, e_mon.id, "failed", None, clock_now_ms(w_mon))
+              }
+              break
+            }
+            run_started_at = new_started_at
+            restarts = restarts + 1L
+            mgr_mon.emit_test_event("restarted:" + e_mon.id)
+          }
+        }
+      }
+      let _ = e_mon.child.replace_with(fn(c_opt) {
+        match c_opt {
+          Some(c) => {
+            if e_mon.closed.load() == 0 {
+              e_mon.closed.store(1)
+              let _ = proc::child_close(w_mon, c)
+            }
+          }
+          None => ()
+        }
+        (None, ())
+      })
+      e_mon.has_child.store(0)
+      mgr_mon.active.with_lock(fn(m) { let _ = m.remove(e_mon.id) })
+      e_mon.mark_settled()
+      mgr_mon.emit_test_event("settled:" + e_mon.id)
+      e_mon.mon_done.store(1)
+    }
+    match thread::start(move mon_job) {
+      Ok(th) => {
+        list.push((e_mon.mon_done, th))
+        Ok(())
+      }
+      Err(_) => Err("failed to start job monitor thread")
+    }
+  })
+  match started_res {
+    Ok(()) => {
+      entry.finish_starting()
+      Ok(())
+    }
+    Err(err_msg) => {
+      let is_win = fs::is_windows()
+      let _ = entry.child.replace_with(fn(c_opt) {
+        match c_opt {
+          Some(c) => kill_and_close_spawned_child(w, c, is_win)
+          None => ()
+        }
+        (None, ())
+      })
+      self.active.with_lock(fn(m) { let _ = m.remove(entry.id) })
+      entry.finish_starting()
+      entry.mark_settled()
+      Err(err_msg)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSON argument helpers & ownership check
+// ---------------------------------------------------------------------------
+
+fn job_arg_u64(args : json::JsonValue, key : String) -> Option[Int64] {
+  match json_get_field(args, key) {
+    Some(json::JsonValue::JInt(n)) if n >= 0L => Some(n)
+    Some(json::JsonValue::JFloat(f)) if f >= 0.0 => {
+      let n = f.to_int64()
+      if n.to_double() == f { Some(n) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn job_owned(cmd : Channel[TasksRuntimeCmd], session : String, args : json::JsonValue) -> Result[station_store::JobRow, String] {
+  let id = json_get_str(args, "id").unwrap_or("").trim().to_string()
+  let job = match job_db_get(cmd, id)? {
+    Some(j) => j
+    None => return Err("no job " + id + ": job_list names this session's")
+  }
+  if job.session_key != session {
+    return Err("job " + id + " is another session's")
+  }
+  Ok(job)
+}
+
+// ---------------------------------------------------------------------------
+// 4 MCP tool implementations: job_start, job_list, job_log, job_stop
+// ---------------------------------------------------------------------------
+
+pub fn TaskJobsManager::run_tool(
+  self : TaskJobsManager,
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  session : String,
+  workspace : String,
+  name : String,
+  args : json::JsonValue,
+  cancel : Option[AtomicInt] = None,
+) -> Result[String, String] {
+  self.reap_retired_threads()
+  if name == "job_start" {
+    self.tool_start(w, cmd, session, workspace, args, cancel=cancel)
+  } else if name == "job_list" {
+    self.tool_list(cmd, session)
+  } else if name == "job_log" {
+    self.tool_log(w, cmd, session, args)
+  } else if name == "job_stop" {
+    self.tool_stop(w, cmd, session, args)
+  } else {
+    Err("unknown tool")
+  }
+}
+
+fn TaskJobsManager::tool_start(
+  self : TaskJobsManager,
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  session : String,
+  workspace : String,
+  args : json::JsonValue,
+  cancel : Option[AtomicInt] = None,
+) -> Result[String, String] {
+  if workspace == "" { return Err("unknown session") }
+  let command = json_get_str(args, "command").unwrap_or("")
+  if command.trim().to_string() == "" { return Err("command is empty") }
+
+  let is_win = fs::is_windows()
+  let cwd = job_resolve_cwd(workspace, json_get_str(args, "cwd").unwrap_or(""), is_win)
+  match fs::stat(w, cwd) {
+    Ok(m) if m.kind is fs::FileKind::Dir => ()
+    _ => return Err("no such directory: " + cwd)
+  }
+
+  let mut port : Option[Int64] = None
+  match json_get_field(args, "port") {
+    None | Some(json::JsonValue::JNull) => ()
+    Some(_) => {
+      match job_arg_u64(args, "port") {
+        Some(p) if p <= 65535L => {
+          if p < 1024L { return Err("a service's port is 1024 or above") }
+          port = Some(p)
+        }
+        _ => return Err("port must be a number from 1024 to 65535")
+      }
+    }
+  }
+
+  let watch = match json_get_field(args, "watch") {
+    Some(json::JsonValue::JBool(true)) => true
+    _ => false
+  }
+  if watch && port.is_some() {
+    return Err("a watch is a job, not a web service: give it no port")
+  }
+
+  let id_hex = match rand::random_hex(w, 4) {
+    Ok(h) => h
+    Err(e) => return Err("failed to generate job id: " + e.message)
+  }
+  let tok_hex = match rand::random_hex(w, 16) {
+    Ok(h) => h
+    Err(e) => return Err("failed to generate job token: " + e.message)
+  }
+  let job_id = "job_" + id_hex
+  let shown_name = job_default_name(json_get_str(args, "name").unwrap_or(""), command)
+  let base_dir = if self.data_dir != "" { self.data_dir } else { workspace }
+  let (bin_dir, log_path, exit_path) = job_prepare_files(w, base_dir, job_id, is_win)?
+
+  let now = clock_now_ms(w)
+  let entry = active_task_job_new(
+    job_id, session, shown_name, port, log_path, exit_path, bin_dir,
+    0, now, true, true, false,
+  )
+  // Occupy `self.active` BEFORE inserting into SQLite so any concurrent `job_stop`,
+  // `task.leave`, or `CancelPeer` is guaranteed to hit `entry` from 0 ns of DB visibility.
+  let closed_now = self.active.with_lock(fn(m) {
+    if self.closing.load() != 0 {
+      true
+    } else {
+      m.set(job_id, entry)
+      false
+    }
+  })
+  if closed_now {
+    return Err("station stopped")
+  }
+  let release_placeholder = fn() {
+    self.active.with_lock(fn(m) { let _ = m.remove(job_id) })
+    entry.finish_starting()
+    entry.mark_settled()
+  }
+
+  let job = station_store::JobRow::{
+    id: job_id,
+    session_key: session,
+    name: shown_name,
+    command,
+    cwd,
+    port,
+    token: tok_hex,
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: now,
+    ended_at: None,
+    restarts: 0L,
+    log: log_path,
+    watch,
+  }
+  // Atomic cap (<= JOB_MAX_RUNNING) + port conflict check + binding cancel check + insert on TaskEngine owner thread.
+  match job_db_create(cmd, job, cancel=cancel) {
+    Ok(()) => ()
+    Err(e) => {
+      release_placeholder()
+      return Err(e)
+    }
+  }
+
+  if entry.stopping.load() != 0 {
+    let _ = job_db_stop(cmd, job_id, None, clock_now_ms(w))
+    release_placeholder()
+    let saved = match job_db_get(cmd, job_id)? {
+      Some(r) => r
+      None => station_store::JobRow::{ ..job, state: "stopped", pgid: None }
+    }
+    return Ok(base_codec::json_stringify(job_view_json(saved)))
+  }
+  if self.closing.load() != 0 {
+    let _ = job_db_ended(cmd, job_id, "failed", None, clock_now_ms(w))
+    release_placeholder()
+    return Err("station stopped")
+  }
+
+  let notify_url = self.notify_url.with_lock(fn(u) { u })
+  let child = match job_spawn_child(w, bin_dir, job, notify_url, exit_path, log_path, is_win) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = job_db_ended(cmd, job_id, "failed", None, clock_now_ms(w))
+      release_placeholder()
+      return Err(e)
+    }
+  }
+
+  let pgid = child.pid
+  self.test_last_spawned_pgid.store(pgid)
+  if self.test_stop_after_spawn.load() != 0 {
+    // Deterministic test barrier: simulate concurrent stop landing after spawn, before db_job_started.
+    let _ = job_db_stop(cmd, job_id, None, clock_now_ms(w))
+  }
+  let run_started_at = station_sys::proc_start_time_ms(pgid).unwrap_or(now)
+  match job_db_started(cmd, job_id, pgid.to_int64(), false, started_at=Some(run_started_at)) {
+    Err(db_err) => {
+      kill_and_close_spawned_child(w, child, is_win)
+      let _ = job_db_ended(cmd, job_id, "failed", None, clock_now_ms(w))
+      release_placeholder()
+      return Err(db_err)
+    }
+    Ok(false) => {
+      kill_and_close_spawned_child(w, child, is_win)
+      release_placeholder()
+      let saved = match job_db_get(cmd, job_id)? {
+        Some(r) => r
+        None => station_store::JobRow::{ ..job, state: "stopped", pgid: None }
+      }
+      return Ok(base_codec::json_stringify(job_view_json(saved)))
+    }
+    Ok(true) => ()
+  }
+
+  if self.test_pause_after_db_started.load() != 0 {
+    // Deterministic test barrier: pause right after `db_job_started` commits `Ok(true)` so a
+    // concurrent `stop_job_row` (with stale `pgid=None` snapshot) or `shutdown` can interleave.
+    self.emit_test_event("after_db_started:" + job_id)
+    let _ = self.test_resume_ch.recv_timeout(5000L)
+  }
+
+  // Atomically check `stopping` / `closing` and publish `(pgid, child, has_child)` under `self.active`
+  // lock (the same lock held by `stop_jobs_async` when marking a batch `stopping=1`). Either
+  // `stop_jobs_async` marks `stopping=1` before publication (so `tool_start` cleans up the spawned
+  // child itself), or `tool_start` publishes first (so `stop_jobs_async`—async or inline fallback—
+  // observes non-zero `pgid`/`has_child` and terminates it).
+  // Return code: 0 = published, 1 = stopped, 2 = closing.
+  let pub_state : Int = self.active.with_lock(fn(m) {
+    if entry.stopping.load() != 0 {
+      let _ = m.remove(job_id)
+      entry.finish_starting()
+      1
+    } else if self.closing.load() != 0 {
+      let _ = m.remove(job_id)
+      entry.finish_starting()
+      2
+    } else {
+      let _ = entry.run_started_at.replace_with(fn(_) { (run_started_at, ()) })
+      entry.leader_verified.store(1)
+      entry.pgid.store(pgid)
+      entry.has_child.store(1)
+      let _ = entry.child.replace_with(fn(_) { (Some(child), ()) })
+      entry.finish_starting()
+      0
+    }
+  })
+  if pub_state == 1 {
+    kill_and_close_spawned_child(w, child, is_win)
+    let _ = job_db_stop(cmd, job_id, None, clock_now_ms(w))
+    entry.mark_settled()
+    let saved = match job_db_get(cmd, job_id)? {
+      Some(r) => r
+      None => station_store::JobRow::{ ..job, state: "stopped", pgid: None }
+    }
+    return Ok(base_codec::json_stringify(job_view_json(saved)))
+  }
+  if pub_state == 2 {
+    kill_and_close_spawned_child(w, child, is_win)
+    let _ = job_db_ended(cmd, job_id, "failed", None, clock_now_ms(w))
+    entry.mark_settled()
+    return Err("station stopped")
+  }
+  match self.start_job_monitor(w, cmd, entry, run_started_at, 0L) {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = job_db_ended(cmd, job_id, "failed", None, clock_now_ms(w))
+      return Err(e)
+    }
+  }
+
+  let saved = match job_db_get(cmd, job_id)? {
+    Some(r) => r
+    None => station_store::JobRow::{ ..job, pgid: Some(pgid.to_int64()), started_at: run_started_at }
+  }
+  Ok(base_codec::json_stringify(job_view_json(saved)))
+}
+
+fn TaskJobsManager::tool_list(
+  self : TaskJobsManager,
+  cmd : Channel[TasksRuntimeCmd],
+  session : String,
+) -> Result[String, String] {
+  let _ = self
+  let list = job_db_list(cmd, Some(session))?
+  if list.length() == 0 { return Ok("No jobs.") }
+  let items : Array[base_codec::Json] = []
+  for j in list { items.push(job_view_json(j)) }
+  Ok(base_codec::json_stringify(base_codec::json_arr(items)))
+}
+
+fn TaskJobsManager::tool_log(
+  self : TaskJobsManager,
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  session : String,
+  args : json::JsonValue,
+) -> Result[String, String] {
+  let _ = self
+  let job = job_owned(cmd, session, args)?
+  let lines = match job_arg_u64(args, "lines") {
+    Some(n) => {
+      if n < 1L { 1 } else if n > JOB_LOG_MAX_LINES.to_int64() { JOB_LOG_MAX_LINES } else { n.to_int() }
+    }
+    None => JOB_LOG_DEFAULT_LINES
+  }
+  let log = read_job_log_tail(w, job.log, lines)?
+  if log == "" {
+    Ok(job_named(job) + " has written nothing yet.")
+  } else {
+    Ok(log)
+  }
+}
+
+fn TaskJobsManager::stop_job_row(
+  self : TaskJobsManager,
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  job : station_store::JobRow,
+  pre_entry : Option[ActiveTaskJob] = None,
+) -> Unit {
+  let grace_ms = self.stop_grace_ms.load().to_int64()
+  let active_opt = match pre_entry {
+    Some(e) => Some(e)
+    None => self.active.with_lock(fn(m) { m.get(job.id) })
+  }
+  match active_opt {
+    Some(entry) => {
+      entry.stopping.store(1)
+      entry.signal_cancel()
+      self.emit_test_event("stop_entered:" + job.id)
+      // If `tool_start` is still in flight (placeholder entry), wait until it either aborts
+      // cleanly (`settled=1`) or finishes publishing `pgid` + monitor (`starting=0`).
+      if entry.starting.load() != 0 {
+        entry.wait_start_done(5000L)
+      }
+      if self.test_close_on_stop.load() != 0 {
+        // Deterministic test barrier: simulate shutdown interleaving right as stop waits on monitor.
+        self.closing.store(1)
+      }
+      let is_win = fs::is_windows()
+      let cur_pgid = entry.pgid.load()
+      if entry.settled.load() != 0 {
+        // Already converged (e.g. `tool_start` aborted on `stopping`, or monitor just exited).
+        // On POSIX, if `cur_pgid > 0` (monitor broke early after seeing `stopping`), ensure group cleanup.
+        if !is_win && cur_pgid > 0 {
+          let run_started = entry.run_started_at.with_lock(fn(t) { t })
+          safe_signal_posix_group_entry(w, entry, cur_pgid, run_started, grace_ms)
+          entry.pgid.store(0)
+        }
+      } else if cur_pgid <= 0 {
+        // In service backoff wait (no live child): wait briefly for monitor thread to settle.
+        entry.wait_settled(3000L)
+      } else if is_win {
+        if entry.has_child.load() != 0 && entry.reaped.load() == 0 && entry.closed.load() == 0 {
+          entry.child.with_lock(fn(c_opt) {
+            match c_opt {
+              Some(c) if entry.reaped.load() == 0 && entry.closed.load() == 0 => {
+                kill_child_tree_force(w, c)
+              }
+              _ => ()
+            }
+          })
+        }
+        entry.wait_settled(3000L)
+      } else {
+        let run_started = entry.run_started_at.with_lock(fn(t) { t })
+        safe_signal_posix_group_entry(w, entry, cur_pgid, run_started, grace_ms)
+        entry.wait_settled(3000L)
+        if entry.has_child.load() != 0 && entry.reaped.load() == 0 && entry.closed.load() == 0 {
+          entry.child.with_lock(fn(c_opt) {
+            match c_opt {
+              Some(c) if entry.reaped.load() == 0 && entry.closed.load() == 0 => {
+                kill_child_tree_force(w, c)
+              }
+              _ => ()
+            }
+          })
+        }
+        let after_pgid = entry.pgid.load()
+        if after_pgid > 0 {
+          let after_started = entry.run_started_at.with_lock(fn(t) { t })
+          safe_signal_posix_group_entry(w, entry, after_pgid, after_started, 200L)
+          entry.pgid.store(0)
+        }
+      }
+      // Unconditionally run idempotent `job_db_stop`: if `mon_job` already persisted `stopped`
+      // with the real exit code this is a 0-row no-op; if `shutdown()` caused `mon_job` to break
+      // early before writing DB, this guarantees `stopped` is persisted and Node will not resurrect.
+      let _ = job_db_stop(cmd, job.id, job.exit_code, clock_now_ms(w))
+      self.emit_test_event("stopped_db:" + job.id)
+    }
+    None => {
+      if job.state == "running" {
+        if !fs::is_windows() {
+          match job.pgid {
+            Some(p) if still_ours_posix(p.to_int(), job.started_at) => stop_posix_group(w, p.to_int(), grace_ms)
+            _ => ()
+          }
+        }
+        let _ = job_db_stop(cmd, job.id, job.exit_code, clock_now_ms(w))
+        self.emit_test_event("stopped_db:" + job.id)
+      } else if job.state == "exited" && job.port.is_some() {
+        // Untracked exited port service (e.g., from an earlier station or DB): atomically
+        // transition to stopped without signaling any stale pgid, releasing the port.
+        let _ = job_db_stop(cmd, job.id, job.exit_code, clock_now_ms(w))
+        self.emit_test_event("stopped_db:" + job.id)
+      }
+    }
+  }
+}
+
+fn TaskJobsManager::tool_stop(
+  self : TaskJobsManager,
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  session : String,
+  args : json::JsonValue,
+) -> Result[String, String] {
+  let job = job_owned(cmd, session, args)?
+  self.stop_job_row(w, cmd, job)
+  let updated = match job_db_get(cmd, job.id)? {
+    Some(r) => r
+    None => job
+  }
+  Ok(job_named(updated) + " is " + updated.state + ".")
+}
+
+fn TaskJobsManager::stop_job_row_inline_engine(
+  self : TaskJobsManager,
+  w : World,
+  engine : station_tasks_core::TaskEngine,
+  job : station_store::JobRow,
+  pre_entry : Option[ActiveTaskJob],
+) -> Unit {
+  let grace_ms = self.stop_grace_ms.load().to_int64()
+  let is_win = fs::is_windows()
+  match pre_entry {
+    Some(entry) => {
+      entry.stopping.store(1)
+      entry.signal_cancel()
+      let cur_pgid = entry.pgid.load()
+      if is_win {
+        if entry.has_child.load() != 0 && entry.reaped.load() == 0 && entry.closed.load() == 0 {
+          entry.child.with_lock(fn(c_opt) {
+            match c_opt {
+              Some(c) if entry.reaped.load() == 0 && entry.closed.load() == 0 => {
+                kill_child_tree_force(w, c)
+              }
+              _ => ()
+            }
+          })
+        }
+      } else if cur_pgid > 0 {
+        let run_started = entry.run_started_at.with_lock(fn(t) { t })
+        safe_signal_posix_group_entry(w, entry, cur_pgid, run_started, grace_ms)
+        entry.pgid.store(0)
+      }
+      let _ = station_store::db_job_stop(engine.db().db(), job.id, job.exit_code, clock_now_ms(w))
+      self.emit_test_event("stopped_db:" + job.id)
+    }
+    None => {
+      if job.state == "running" {
+        if !is_win {
+          match job.pgid {
+            Some(p) if still_ours_posix(p.to_int(), job.started_at) => stop_posix_group(w, p.to_int(), grace_ms)
+            _ => ()
+          }
+        }
+        let _ = station_store::db_job_stop(engine.db().db(), job.id, job.exit_code, clock_now_ms(w))
+        self.emit_test_event("stopped_db:" + job.id)
+      } else if job.state == "exited" && job.port.is_some() {
+        let _ = station_store::db_job_stop(engine.db().db(), job.id, job.exit_code, clock_now_ms(w))
+        self.emit_test_event("stopped_db:" + job.id)
+      }
+    }
+  }
+}
+
+/// Stops all running/exited-port jobs in `rows` asynchronously on a tracked thread so callers on the
+/// `TaskEngine` owner thread (e.g. `CancelPeer` / `task.leave`) never deadlock on `cmd`.
+/// Synchronously marks every matching active entry `stopping=1` + `signal_cancel()` BEFORE
+/// returning so backoff services in the batch cannot restart while earlier jobs wait for grace.
+pub fn TaskJobsManager::stop_jobs_async(
+  self : TaskJobsManager,
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  rows : ImmArray[station_store::JobRow],
+  engine_opt : Option[station_tasks_core::TaskEngine] = None,
+) -> Unit {
+  if rows.length() == 0 { return }
+  self.reap_pending_stop_threads()
+  let pairs : Array[(station_store::JobRow, Option[ActiveTaskJob])] = []
+  self.active.with_lock(fn(m) {
+    for i in 0..<rows.length() {
+      let r = rows[i]
+      let e_opt = m.get(r.id)
+      match e_opt {
+        Some(e) => {
+          e.stopping.store(1)
+          e.signal_cancel()
+        }
+        None => ()
+      }
+      pairs.push((r, e_opt))
+    }
+  })
+  let imm_pairs = pairs.to_imm()
+  let done = AtomicInt::new(0)
+  let mgr = self
+  let w_s = w
+  let cmd_s = cmd
+  let ps = imm_pairs
+  let mut fallback = false
+  self.pending_stop_threads.with_lock(fn(list) {
+    if self.closing.load() != 0 { return }
+    let stop_job = fn() {
+      for i in 0..<ps.length() {
+        mgr.stop_job_row(w_s, cmd_s, ps[i].0, pre_entry=ps[i].1)
+      }
+      done.store(1)
+    }
+    if self.test_force_inline_stop.load() != 0 {
+      fallback = true
+    } else {
+      match thread::start(move stop_job) {
+        Ok(th) => list.push((done, th))
+        Err(_) => { fallback = true }
+      }
+    }
+  })
+  if fallback {
+    for i in 0..<imm_pairs.length() {
+      match engine_opt {
+        Some(eng) => self.stop_job_row_inline_engine(w, eng, imm_pairs[i].0, imm_pairs[i].1)
+        None => self.stop_job_row(w, cmd, imm_pairs[i].0, pre_entry=imm_pairs[i].1)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POST /jobs/notify endpoint (matching `jobs.ts` `notifyEndpoint` & `jobs_endpoints.pion`)
+// ---------------------------------------------------------------------------
+
+pub fn handle_job_notify_request(
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  req : ParsedCallbackReq,
+) -> MeetingHttpResp {
+  if req.method != "POST" { return meeting_resp_empty(405) }
+  if req.body.length() > JOB_NOTIFY_BODY_LIMIT {
+    return meeting_resp_json(400, json::JsonValue::JObj([json::field("error", json::JsonValue::JStr("length limit exceeded"))]))
+  }
+  let auth = req.headers.get("authorization").unwrap_or("")
+  let token = meeting_bearer_token(auth)
+  let job = match job_db_by_token(cmd, token) {
+    Ok(Some(j)) => j
+    Ok(None) => return meeting_resp_json(400, json::JsonValue::JObj([json::field("error", json::JsonValue::JStr("unknown job token"))]))
+    Err(e) => return meeting_resp_json(500, json::JsonValue::JObj([json::field("error", json::JsonValue::JStr(e))]))
+  }
+  let said = job_truncate_utf8_chars(station_fs_ops::lossy(req.body).trim().to_string(), JOB_NOTIFY_TEXT_MAX_CHARS)
+  if said == "" {
+    return meeting_resp_json(400, json::JsonValue::JObj([json::field("error", json::JsonValue::JStr("nothing to say"))]))
+  }
+  match job_db_add_notice(cmd, job.id, clock_now_ms(w), said) {
+    Ok(_) => {
+      let _ = job_db_deliver(cmd, job.session_key, job_named(job) + " says:\n" + said)
+      meeting_resp_json(200, json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+    }
+    Err(e) => meeting_resp_json(500, json::JsonValue::JObj([json::field("error", json::JsonValue::JStr(e))]))
+  }
+}

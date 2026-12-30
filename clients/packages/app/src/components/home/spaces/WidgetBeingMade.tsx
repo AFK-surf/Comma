@@ -147,7 +147,7 @@ export function WidgetMakingGrid({
     if (lands) making.current!.land();
   }, [lands]);
 
-  const { columns } = motionWidgetGrid[stood];
+  const { columns } = motionWidgetGrid[stood === "small" ? "regular" : "large"];
   const { rows } = motionWidgetGrid;
   return (
     <div

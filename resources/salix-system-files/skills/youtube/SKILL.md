@@ -6,18 +6,36 @@ activation: per-message
 
 Shared procedure: `/.runtime/skills/service-access/SKILL.md`.
 
-## Data API
+## Public discovery without OAuth
 
-Use the Composio `youtube` toolkit (Google OAuth) for search, video and channel
-details, playlists, comments, captions list, and uploads, for example
-`YOUTUBE_SEARCH_YOU_TUBE` and `YOUTUBE_CREATE_PLAYLIST`. Search costs 100
-units of the daily quota, so do not repeat searches without need.
+Start with public search in an allowed browser. Try local aliases.
+Search local category terms without the brand. Check Shorts and regular
+videos separately. Even if the title omits the name, open relevant videos
+with many views. Expand the description. Verify the official domain, app ID
+or other identifying evidence. Record the video ID, publication date,
+visible counts and observation time. At a sign-in or verification prompt,
+stop that check. Report the coverage gap.
 
-Keyless metadata through `web.http_request`:
+`web.http_request` caps responses at 256 KiB. A successful response can omit
+results or the description. Use these endpoints only for known IDs. A channel
+feed can omit older videos that have gained views recently.
+
 - `https://www.youtube.com/oembed?url=<video-url>&format=json` (title, author,
   thumbnail).
 - `https://www.youtube.com/feeds/videos.xml?channel_id=<UC...>` (latest
   uploads, XML).
+
+## Data API
+
+If available, use the Composio `youtube` toolkit (Google OAuth) for
+additional results. It supports search (`YOUTUBE_SEARCH_YOU_TUBE`), video and
+channel details, playlists (`YOUTUBE_CREATE_PLAYLIST`), comments, caption
+lists and uploads.
+
+By default, `search.list` has a [separate daily quota](https://developers.google.com/youtube/data/determine_quota_cost)
+of 100 calls per project. Each page uses one call. The quota resets at
+midnight Pacific time. Users of the same managed OAuth project share
+this quota. Avoid duplicate searches.
 
 ## Downloads and transcripts
 

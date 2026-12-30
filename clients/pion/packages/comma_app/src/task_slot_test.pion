@@ -63,7 +63,7 @@ test "task line: who works by name, the Router first, a face each" {
   tsl_fed(m, Some([claude, codex, router]))
   debug_assert(tsl_line(m).0 == "Comma and 2 workers are thinking" && tsl_line(m).1.length() == 3, "the Router and two: \{tsl_line(m).0}")
   tsl_fed(m, Some([claude, codex, tsl_person("p-b", "Router", "worker")]))
-  debug_assert(tsl_line(m).0 == "3 workers are thinking" && tsl_line(m).2 == "Codex · Working\nAgent · Working\nClaude · Working", "three Workers, one with no name of its own: \{tsl_line(m).2}")
+  debug_assert(tsl_line(m).0 == "3 workers are thinking" && tsl_line(m).2 == "Codex · Working\nWorker · Working\nClaude · Working", "three Workers, one with no name of its own: \{tsl_line(m).2}")
   tsl_fed(m, Some([claude, tsl_person("p-z", "Router", "router", state="stopped")]))
   debug_assert(tsl_line(m).0 == "Claude is thinking" && tsl_line(m).1.length() == 1, "one who stopped shows nothing")
 }
@@ -288,6 +288,75 @@ test "task line: a turn that failed as the last word leaves no line of who works
   let msgs = cas_messages(3)
   msgs.push(failed)
   debug_assert(slot_line(m, "t-line", msgs) is SlotLine::SlotNone, "its turn failed")
+}
+
+test "task line: a turn that failed preserves a participant error stop card and normalizes Task agent name" {
+  let m = tsl_model()
+  tsl_fed(m, Some([tsl_person("p-w", "Task agent", "worker", state="error", issue="model_unavailable")]))
+  let failed = comma_app_state::Message::{ id: "f-2", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TurnFailed(comma_app_state::TurnFailure::{ reason: "failed", error: "", code: "worker_model_unavailable" })] }
+  let msgs = cas_messages(3)
+  msgs.push(failed)
+  debug_assert(slot_line(m, "t-line", msgs) is SlotLine::SlotTaskStop(_, Some(_), "Worker", _), "error stop preserved and Task agent normalized to Worker")
+
+  tsl_fed(m, Some([tsl_person("p-w", "Default workspace Task agent", "worker", state="error", issue="model_unavailable")]))
+  debug_assert(slot_line(m, "t-line", msgs) is SlotLine::SlotTaskStop(_, Some(_), "Worker", _), "Default workspace Task agent normalized to Worker")
+
+  tsl_fed(m, Some([tsl_person("p-w", "Codex Worker", "worker", state="error", issue="model_unavailable")]))
+  debug_assert(slot_line(m, "t-line", msgs) is SlotLine::SlotTaskStop(_, Some(_), "Codex Worker", _), "custom worker name preserved")
+}
+
+test "turn failure: worker_* codes map to localized titles and details" {
+  let tf_429 = comma_app_state::TurnFailure::{ reason: "rate_limit", error: "HTTP 429", code: "worker_rate_limit" }
+  debug_assert(turn_failure_title(tf_429) == msg("task_turn_failed_rate_limit_title"), "rate_limit title")
+  debug_assert(turn_failure_detail(tf_429) == msg("task_turn_failed_model_detail_with_cause", args=[("cause", "HTTP 429")]), "rate_limit detail with cause")
+
+  let tf_guard = comma_app_state::TurnFailure::{ reason: "no_result", error: "", code: "worker_guard_parked" }
+  debug_assert(turn_failure_title(tf_guard) == msg("task_turn_failed_no_result_title"), "guard title")
+  debug_assert(turn_failure_detail(tf_guard) == msg("task_turn_failed_guard_detail"), "guard detail")
+
+  let tf_credits = comma_app_state::TurnFailure::{ reason: "failed", error: "", code: "worker_insufficient_credits" }
+  debug_assert(turn_failure_title(tf_credits) == msg("billing_out_of_credits_title"), "credits title")
+  debug_assert(turn_failure_detail(tf_credits) == msg("billing_out_of_credits_detail"), "credits detail")
+
+  let tf_timeout = comma_app_state::TurnFailure::{ reason: "failed", error: "", code: "worker_timeout" }
+  debug_assert(turn_failure_title(tf_timeout) == msg("task_turn_failed_model_title"), "timeout title")
+  debug_assert(turn_failure_detail(tf_timeout) == msg("task_turn_failed_timeout_detail"), "timeout detail")
+
+  let tf_timeout_prod = comma_app_state::TurnFailure::{ reason: "failed", error: "", code: "worker_timeout_producing" }
+  debug_assert(turn_failure_title(tf_timeout_prod) == msg("task_turn_failed_model_title"), "timeout_producing title")
+  debug_assert(turn_failure_detail(tf_timeout_prod) == msg("task_turn_failed_timeout_producing_detail"), "timeout_producing detail")
+}
+
+test "turn failure: Switch model button deduplicates precisely against participant stop notices" {
+  let count_switch = fn(tf : comma_app_state::TurnFailure, people : Array[comma_app_state::TaskLinePerson]) -> Int {
+    set_locale(comma_i18n::Locale::En)
+    let failed = comma_app_state::Message::{ id: "f-dedup", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TurnFailed(tf)] }
+    let msgs = cas_messages(3)
+    msgs.push(failed)
+    let m = cas_task_model("t-line", msgs)
+    let run = comma_app_state::TaskRunView::{ place: "salix", device_id: "", place_name: "", sandbox_state: "", repo: "", model_kind: "platform", model_name: "", model_provider: "", vendor: "anthropic", task_models: [] }
+    tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-line"), run: Some(run), turn_failed: Some(("f-dedup", tf)) })
+    tsl_fed(m, Some(people))
+    let (t, _) = cas_tester(m)
+    t.run_for(200.0)
+    let label = msg("task_run_switch")
+    let mut n = 0
+    for node in t.all(view::Role::Button) {
+      if node.label == label {
+        n = n + 1
+      }
+    }
+    cas_done(t)
+    n
+  }
+
+  let tf_429 = comma_app_state::TurnFailure::{ reason: "rate_limit", error: "HTTP 429", code: "worker_rate_limit" }
+  let tf_credits = comma_app_state::TurnFailure::{ reason: "failed", error: "", code: "worker_insufficient_credits" }
+  debug_assert(count_switch(tf_429, [tsl_person("p-w", "Task agent", "worker", state="error", issue="model_unavailable")]) == 1, "worker_rate_limit + model_unavailable renders exactly 1 Switch model button")
+  debug_assert(count_switch(tf_429, [tsl_person("p-w", "Task agent", "worker", state="error", issue="rate_limited")]) == 1, "worker_rate_limit + rate_limited renders exactly 1 Switch model button")
+  debug_assert(count_switch(tf_credits, [tsl_person("p-w", "Task agent", "worker", state="error", issue="insufficient_credits")]) == 0, "worker_insufficient_credits + insufficient_credits renders 0 Switch model buttons")
+  debug_assert(count_switch(tf_429, [tsl_person("p-w", "Task agent", "worker", state="error", issue="model_unavailable"), tsl_person("p-r", "Comma", "router", state="error", issue="runtime_failed")]) == 1, "dual error (worker model_unavailable + router runtime_failed) keeps 1 Switch model button on failure card")
+  debug_assert(count_switch(tf_429, [tsl_person("p-r", "Comma", "router", state="error", issue="model_unavailable")]) == 1, "router-only model_unavailable keeps 1 Switch model button on failure card")
 }
 
 test "task line: a gap of under 180ms between two reports does not take the line away" {

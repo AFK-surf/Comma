@@ -2,6 +2,9 @@ package surf.comma.android.dynamicui
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.text.TextUtils
@@ -19,6 +22,7 @@ import kotlinx.coroutines.launch
 import surf.comma.android.BuildConfig
 import surf.comma.android.R
 import surf.comma.android.auth.AuthGraph
+import surf.comma.android.scroll.widget.ScrollContainer
 import surf.comma.android.settings.SettingsDialog
 import surf.comma.android.ui.AppearanceStore
 import surf.comma.android.ui.kit.ActivityIndicator
@@ -31,9 +35,10 @@ import surf.comma.android.ui.theme.DesignTypography.Level
 import surf.comma.android.workspace.WorkspaceGraph
 
 /**
- * One chat widget in a full-height sheet, after a tap, as on iOS: one isolated runtime per sheet, destroyed when the
- * sheet closes. A proposal reaches the chat's draft only through Add to draft, and is sent later by the member; a link
- * opens only after the member confirms it.
+ * One chat widget in a full-height sheet, after a tap: renders CIR v1 and legacy v4/v5 payloads
+ * natively in Kotlin via [CirCardView], falling back to [DynamicUiWebHost] only for legacy
+ * script/HTML widgets. Proposals reach the chat draft only through Add to draft; links open
+ * only after member confirmation.
  */
 class DynamicUiSheet private constructor(
     activity: ComponentActivity,
@@ -57,6 +62,7 @@ class DynamicUiSheet private constructor(
         setPadding(margin, margin, margin, margin)
         isVisible = false
     }
+    private var nativeHost: ScrollContainer? = null
     private var host: DynamicUiWebHost? = null
     private var linkDialog: SettingsDialog? = null
     private var shownLink: String? = null
@@ -96,19 +102,24 @@ class DynamicUiSheet private constructor(
 
     override fun onShown() {
         model.start()
+        DynamicUiInlineStore.get().consumeInlineEvent(model.target.id)?.let(model::receive)
         scope.launch { model.state.collect(::render) }
     }
 
     private fun render(state: DynamicUiModel.State) {
         val ui = state.ui
-        if (host == null && ui != null && state.stateLoaded && state.unavailable == null && !state.failed) startRuntime()
+        if (nativeHost == null && host == null && ui != null && state.stateLoaded && state.unavailable == null && state.failure == null) {
+            val cir = V5ToCir.normalize(ui)
+            if (cir != null) startNativeCir(cir, state.savedState) else startWebFallback()
+        }
         val reason = when {
-            state.failed -> state.failure ?: activity.getString(R.string.dynamic_ui_failed)
-            state.unavailable != null -> state.unavailable.ifEmpty { activity.getString(R.string.dynamic_ui_load_failed) }
+            state.failure != null -> activity.getString(state.failure)
+            state.unavailable != null -> activity.getString(state.unavailable)
             else -> null
         }
         failure.text = reason
         failure.isVisible = reason != null
+        nativeHost?.isVisible = reason == null
         host?.webView?.isVisible = reason == null
         progress.isVisible = reason == null && !state.runtimeReady
         proposalText.text = state.proposal
@@ -123,10 +134,53 @@ class DynamicUiSheet private constructor(
         }
     }
 
-    private fun startRuntime() {
+    private fun startNativeCir(cir: CirPayload, savedState: Any?) {
+        val dark = AppearanceStore.isNight(activity)
+        val margin = activity.resources.getDimensionPixelSize(R.dimen.spacing_xl)
+        val initState = CirVm.initState(cir, CirJson.decodeStateMap(savedState))
+        val cirView = CirCardView(activity).apply {
+            setPadding(margin, margin, margin, margin)
+            bind(
+                payload = cir,
+                size = CirSize.EXPANDED,
+                state = initState,
+                nowMs = DynamicUiInlineStore.get().nowMs(),
+                dark = dark,
+                accountId = DynamicUiInlineStore.get().activeAccountId(activity),
+                callbacks = CirCallbacks(
+                    onStateChanged = { next ->
+                        DynamicUiInlineStore.get().saveState(
+                            context = activity,
+                            stateKey = model.stateKey,
+                            payload = cir,
+                            nextState = next,
+                            onError = { model.fail() },
+                        )
+                    },
+                    onCopy = { text ->
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("comma", text))
+                    },
+                    onRequest = { text -> model.receive(DynamicUiEvent.Request(text)) },
+                    onOpenUrl = { url ->
+                        if (DynamicUiEvent.isOpenableLink(url)) model.receive(DynamicUiEvent.OpenLink(url))
+                    },
+                ),
+            )
+        }
+        val scroller = ScrollContainer(activity).apply {
+            orientation = ScrollContainer.VERTICAL
+            addView(cirView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+        nativeHost = scroller
+        stage.addView(scroller, 0, FrameLayout.LayoutParams(-1, -1))
+        model.receive(DynamicUiEvent.Ready)
+    }
+
+    private fun startWebFallback() {
         val dark = AppearanceStore.isNight(activity)
         val runtime = runCatching { DynamicUiWebHost(activity) { frame -> receive(frame) } }.getOrElse {
-            model.fail(activity.getString(R.string.dynamic_ui_runtime_missing))
+            model.fail(R.string.dynamic_ui_runtime_missing)
             return
         }
         host = runtime
@@ -137,7 +191,8 @@ class DynamicUiSheet private constructor(
     private fun receive(frame: DynamicUiFrame) {
         when (frame) {
             is DynamicUiFrame.Event -> model.receive(frame.event)
-            is DynamicUiFrame.Failed -> model.fail(frame.reason.ifEmpty { null })
+            is DynamicUiFrame.Failed -> model.fail()
+            is DynamicUiFrame.HostFailure -> model.fail(frame.message)
             DynamicUiFrame.Started, DynamicUiFrame.Connected -> Unit
         }
     }
@@ -151,8 +206,11 @@ class DynamicUiSheet private constructor(
     }
 
     override fun onRemoved() {
+        DynamicUiInlineStore.get().clearSaveErrorCallback(model.stateKey)
         linkDialog?.dismiss()
         linkDialog = null
+        nativeHost?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        nativeHost = null
         host?.let { (it.webView.parent as? android.view.ViewGroup)?.removeView(it.webView) }
         host?.stop()
         host = null
@@ -187,7 +245,7 @@ class DynamicUiSheet private constructor(
                 kotlinx.coroutines.Dispatchers.Main.immediate)
             val model = DynamicUiModel(core, target, workspace.groupId,
                 DynamicUiModel.stateKey(BuildConfig.BACKEND_BASE_URL, account, workspace.id, target.id), current, scope,
-                onSaved = DynamicUiPictures.get()::changed)
+                onSaved = DynamicUiInlineStore.get()::changed)
             DynamicUiSheet(activity, model, scope, fillDraft).show()
         }
     }

@@ -1,0 +1,716 @@
+// Read-only query helpers for device-mesh admin API views (`/chats`, `/threads/:id`, `/threads/:id/entries`)
+// and `r.host` workspace-instance isolation.
+// Reference sources:
+// - `systems/station/src/store/store.ts:247-259` (`sessionHostOf`, `threadHostOf`)
+// - `systems/station/src/read/store.ts` (`runsElsewhere`, `routerRequests`, `answered`, `sessionStats`,
+//   `pendingCard`, `askingMessage`, `archiveSuggested`, `archiveVerdict`, `pins`, `keptChats`, `dismissed`,
+//   `slackIdentities`, `unreadCount`, `threadPeople`, `firstText`, `watching`)
+
+import "base_codec"
+import "sql_db"
+
+/// Where a Task runs when moved to another station (`task_runs` + latest `task_sessions`).
+pub struct RunsElsewhere {
+  pub station : String
+  pub session : Option[String]
+  pub runtime : Option[String]
+  pub model : Option[String]
+}
+
+/// Latest turn summary row for a session (`read/store.ts:turnSummary`).
+pub struct TurnSummaryRow {
+  pub kind : String
+  pub outcome : Option[String]
+  pub declared : Option[String]
+  pub wait_seconds : Option[Int64]
+  pub wait_for : Option[String]
+  pub need : Option[String]
+  pub about_thread : Option[Int64]
+  pub about_n : Option[Int64]
+  pub about_ts : Option[String]
+  pub detail : Option[String]
+  pub started_at : Int64
+  pub ended_at : Option[Int64]
+}
+
+/// Per-session aggregate stats (`read/store.ts:sessionStats`, scoped to needed keys).
+pub struct SessionStatsRow {
+  pub pending : Int64
+  pub last_turn : Option[TurnSummaryRow]
+}
+
+/// Legacy `declared` spelling (`final`, `block`, `waiting`).
+pub fn said_before(declared : String) -> String {
+  if declared == "all_done" {
+    "final"
+  } else if declared == "need_decision" || declared == "need_help" {
+    "block"
+  } else {
+    declared
+  }
+}
+
+/// Current `ending` spelling (`all_done`, `need_help`, `waiting`).
+pub fn ending_of(declared : String) -> String {
+  if declared == "final" {
+    "all_done"
+  } else if declared == "block" || declared == "need_decision" {
+    "need_help"
+  } else {
+    declared
+  }
+}
+
+fn non_empty_opt_str(v : Option[String]) -> Option[String] {
+  match v {
+    Some(s) if s.length() > 0 => Some(s)
+    _ => None
+  }
+}
+
+fn take_utf8_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let mut count = 0
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    if (b & 0xC0) != 0x80 {
+      if count >= max_chars {
+        return s.slice(0, i)
+      }
+      count = count + 1
+    }
+    i = i + 1
+  }
+  s
+}
+
+/// The workspace instance host (`salix:<id>`) this session belongs to; `None` when NULL or empty.
+/// Exact port of `systems/station/src/store/store.ts:sessionHostOf`.
+pub fn Store::session_host_of(self : Store, key : String) -> Result[Option[String], StoreError] {
+  let mut host : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT host FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      host = non_empty_opt_str(cur.opt_str(0))
+    },
+  ) {
+    Ok(_) => Ok(host)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// The workspace instance host (`salix:<id>`) owning a thread's home/primary session; `None` when unscoped.
+/// Rules (aligned with `systems/station/src/store/store.ts:threadHostOf`, with deterministic tie-breaking):
+/// 1. Missing thread -> `None`.
+/// 2. Non-empty `home` -> `session_host_of(home)` ONLY (never falls back to `thread_sessions`).
+/// 3. NULL/empty `home` -> first `thread_sessions` row ordered deterministically by
+///    `ORDER BY ts.joined_at ASC, ts.rowid ASC LIMIT 1` (tightened over Node `store.ts:257`'s
+///    unordered `LIMIT 1`) where `s.host IS NOT NULL` (SQL intentionally omits `AND s.host != ''`
+///    so an empty-string host row does not fall through to another host).
+pub fn Store::thread_host_of(self : Store, thread : Int64) -> Result[Option[String], StoreError] {
+  let mut found = false
+  let mut home : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT home FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      home = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !found {
+    return Ok(None)
+  }
+  match non_empty_opt_str(home) {
+    Some(h) => return self.session_host_of(h)
+    None => ()
+  }
+  let mut host : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT s.host FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.host IS NOT NULL ORDER BY ts.joined_at ASC, ts.rowid ASC LIMIT 1",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      host = non_empty_opt_str(cur.opt_str(0))
+    },
+  ) {
+    Ok(_) => Ok(host)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// Where a Task runs when moved to another station (`read/store.ts:runsElsewhere`).
+/// `task_runs` and `task_sessions` are mandatory v12 schema tables: missing tables propagate `Err`.
+pub fn Store::runs_elsewhere(self : Store, thread : Int64) -> Result[Option[RunsElsewhere], StoreError] {
+  let mut station : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT station FROM task_runs WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      station = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let st = match station {
+    Some(s) => s
+    None => return Ok(None)
+  }
+  let mut session : Option[String] = None
+  let mut start_raw : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT session, start FROM task_sessions WHERE thread = ? AND station = ? ORDER BY joined_at DESC LIMIT 1",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(st)],
+    fn(cur : sql_db::RowCursor) {
+      session = cur.opt_str(0)
+      start_raw = cur.opt_str(1)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let mut runtime : Option[String] = None
+  let mut model : Option[String] = None
+  match parsed_json(start_raw) {
+    Some(start_doc) => {
+      runtime = non_empty_opt_str(json_opt_str(start_doc, "runtime"))
+      model = non_empty_opt_str(json_opt_str(start_doc, "model"))
+    }
+    None => ()
+  }
+  Ok(Some(RunsElsewhere::{
+    station: st,
+    session: session,
+    runtime: runtime,
+    model: model,
+  }))
+}
+
+/// Entry numbers written by Salix's Router (`task_posts` with `session = 'task.say'`).
+/// `task_posts` is a mandatory v12 schema table: missing table propagates `Err`.
+pub fn Store::router_requests(self : Store, thread : Int64) -> Result[Map[Int64, Bool], StoreError] {
+  let out : Map[Int64, Bool] = Map::new()
+  match self.db.each_row_args(
+    "SELECT n FROM task_posts WHERE thread = ? AND session = 'task.say'",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      out.set(cur.raw_i64(0), true)
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// For each agent post `(n, author, at)`, find the latest delivered entry `n` handed to that session before `at`.
+pub fn Store::answered_entries(
+  self : Store,
+  thread : Int64,
+  posts : Array[(Int64, String, Int64)],
+) -> Result[Map[Int64, Int64], StoreError] {
+  let out : Map[Int64, Int64] = Map::new()
+  for post in posts {
+    let mut handed : Option[Int64] = None
+    match self.db.each_row_args(
+      "SELECT n FROM deliveries WHERE thread = ? AND n < ? AND session = ? AND delivered_at IS NOT NULL AND delivered_at <= ? ORDER BY n DESC LIMIT 1",
+      [
+        sql_db::SqlArg::I64(thread),
+        sql_db::SqlArg::I64(post.0),
+        sql_db::SqlArg::Str(post.1),
+        sql_db::SqlArg::I64(post.2),
+      ],
+      fn(cur : sql_db::RowCursor) {
+        handed = Some(cur.raw_i64(0))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    match handed {
+      Some(hn) => out.set(post.0, hn)
+      None => ()
+    }
+  }
+  Ok(out)
+}
+
+pub fn Store::slack_identities(self : Store, viewer : String) -> Result[Array[String], StoreError] {
+  let out : Array[String] = []
+  match self.db.each_row_args(
+    "SELECT slack_user FROM identities WHERE viewer = ? ORDER BY at",
+    [sql_db::SqlArg::Str(viewer)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(cur.str(0))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn str_list_contains(xs : Array[String], target : String) -> Bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+/// Count messages after `read_pos` that are not authored by `viewer` (or their linked Slack identities).
+pub fn Store::unread_count(
+  self : Store,
+  w : World,
+  viewer : String,
+  thread : Int64,
+  surface : String,
+  read_pos : Int64,
+) -> Result[Int64, StoreError] {
+  let selves : Array[String] = [viewer]
+  if surface != COMMA_STATION_SURFACE {
+    for su in self.slack_identities(viewer)? {
+      selves.push(su)
+    }
+  }
+  if self.is_thread_archived(thread)? {
+    let msgs = merge_entries(self.archived_entries(w, thread)?)
+    let mut count = 0L
+    for m in msgs {
+      if m.n > read_pos && !(m.author_kind == "person" && str_list_contains(selves, m.author)) {
+        count = count + 1L
+      }
+    }
+    return Ok(count)
+  }
+  let mut count = 0L
+  let selves_json = base_codec::json_stringify(str_array_to_json(selves))
+  match self.db.each_row_args(
+    "SELECT COUNT(*) AS c FROM entries WHERE thread = ? AND n > ? AND kind = 'message' AND NOT (author_kind = 'person' AND author IN (SELECT value FROM json_each(?)))",
+    [
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::I64(read_pos),
+      sql_db::SqlArg::Str(selves_json),
+    ],
+    fn(cur : sql_db::RowCursor) {
+      count = cur.raw_i64(0)
+    },
+  ) {
+    Ok(_) => Ok(count)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// Everyone who wrote in a thread as creator references, earliest first (`read/store.ts:threadPeople`).
+pub fn Store::thread_people(
+  self : Store,
+  w : World,
+  thread : Int64,
+  surface : String,
+) -> Result[Array[String], StoreError] {
+  let mut connect : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT MIN(connect) AS c FROM thread_sessions WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      connect = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let authors : Array[String] = []
+  if self.is_thread_archived(thread)? {
+    let seen : Map[String, Bool] = Map::new()
+    for e in self.archived_entries(w, thread)? {
+      if e.kind == "message" && e.author_kind == "person" && seen.get(e.author) is None {
+        seen.set(e.author, true)
+        authors.push(e.author)
+      }
+    }
+  } else {
+    match self.db.each_row_args(
+      "SELECT author, MIN(n) AS first FROM entries WHERE thread = ? AND kind = 'message' AND author_kind = 'person' GROUP BY author ORDER BY first",
+      [sql_db::SqlArg::I64(thread)],
+      fn(cur : sql_db::RowCursor) {
+        authors.push(cur.str(0))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  if surface == COMMA_STATION_SURFACE {
+    return Ok(authors)
+  }
+  match connect {
+    None => Ok([])
+    Some(c) => {
+      let out : Array[String] = []
+      for a in authors {
+        out.push("slack:" + c + ":" + a)
+      }
+      Ok(out)
+    }
+  }
+}
+
+/// First text written by a person in `thread` (up to 300 characters).
+pub fn db_is_thread_archived(d : sql_db::Db, thread : Int64) -> Result[Bool, StoreError] {
+  let mut archived = false
+  match d.each_row_args(
+    "SELECT archived_at IS NOT NULL FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      archived = cur.is_one(0)
+    },
+  ) {
+    Ok(_) => Ok(archived)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn db_first_person_text_merged(d : sql_db::Db, thread : Int64) -> Result[Option[String], StoreError] {
+  let mut text : Option[String] = None
+  match d.each_row_args(
+    "SELECT substr(text, 1, 300) AS t FROM merged WHERE thread = ? AND author_kind = 'person' ORDER BY n LIMIT 1",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      text = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => Ok(text)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn db_first_person_text(
+  w : World,
+  d : sql_db::Db,
+  archive_dir : String,
+  thread : Int64,
+) -> Result[Option[String], StoreError] {
+  if db_is_thread_archived(d, thread)? {
+    let entries = if archive_dir == "" {
+      []
+    } else {
+      let path = thread_file(archive_dir, thread)
+      match fs::try_stat(w, path) {
+        Ok(Some(_)) => read_archive(w, path)?
+        Ok(None) => []
+        Err(e) => return Err(StoreError::{ code: "io", message: "stat archived thread: " + e.to_string() })
+      }
+    }
+    for m in merge_entries(entries) {
+      if m.author_kind == "person" {
+        return Ok(Some(take_utf8_chars(m.text, 300)))
+      }
+    }
+    return Ok(None)
+  }
+  db_first_person_text_merged(d, thread)
+}
+
+pub fn Store::first_person_text(self : Store, w : World, thread : Int64) -> Result[Option[String], StoreError] {
+  if db_is_thread_archived(self.db, thread)? {
+    let entries = self.archived_entries(w, thread)?
+    for m in merge_entries(entries) {
+      if m.author_kind == "person" {
+        return Ok(Some(take_utf8_chars(m.text, 300)))
+      }
+    }
+    return Ok(None)
+  }
+  db_first_person_text_merged(self.db, thread)
+}
+
+pub fn Store::reads_for_viewer(self : Store, viewer : String) -> Result[Map[Int64, Int64], StoreError] {
+  let out : Map[Int64, Int64] = Map::new()
+  match self.db.each_row_args(
+    "SELECT thread, n FROM reads WHERE viewer = ?",
+    [sql_db::SqlArg::Str(viewer)],
+    fn(cur : sql_db::RowCursor) {
+      out.set(cur.raw_i64(0), cur.raw_i64(1))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::pins_for_viewer(self : Store, viewer : String) -> Result[Map[String, Int64], StoreError] {
+  let out : Map[String, Int64] = Map::new()
+  match self.db.each_row_args(
+    "SELECT session, at FROM pins WHERE viewer = ?",
+    [sql_db::SqlArg::Str(viewer)],
+    fn(cur : sql_db::RowCursor) {
+      out.set(cur.str(0), cur.raw_i64(1))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::dismissed_for_viewer(self : Store, viewer : String) -> Result[Map[String, Bool], StoreError] {
+  let out : Map[String, Bool] = Map::new()
+  match self.db.each_row_args(
+    "SELECT thread, n FROM dismissed WHERE viewer = ?",
+    [sql_db::SqlArg::Str(viewer)],
+    fn(cur : sql_db::RowCursor) {
+      let key = cur.raw_i64(0).to_string() + ":" + cur.raw_i64(1).to_string()
+      out.set(key, true)
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::kept_chats_for_viewer(self : Store, viewer : String) -> Result[Map[Int64, Bool], StoreError] {
+  let out : Map[Int64, Bool] = Map::new()
+  match self.db.each_row_args(
+    "SELECT DISTINCT thread FROM kept_chats WHERE viewer = ?",
+    [sql_db::SqlArg::Str(viewer)],
+    fn(cur : sql_db::RowCursor) {
+      out.set(cur.raw_i64(0), true)
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::archive_suggested(self : Store, thread : Int64, last_n : Int64) -> Result[Bool, StoreError] {
+  let mut version : Option[Int64] = None
+  match self.db.each_row_args(
+    "SELECT version FROM archive_suggestions WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      version = cur.opt_i64(0)
+    },
+  ) {
+    Ok(_) => Ok(version == Some(last_n))
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::archive_verdict(
+  self : Store,
+  thread : Int64,
+  last_n : Int64,
+) -> Result[Option[base_codec::Json], StoreError] {
+  let mut found = false
+  let mut version = 0L
+  let mut at = 0L
+  let mut raw_verdict : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT version, at, verdict FROM archive_verdicts WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      version = cur.raw_i64(0)
+      at = cur.raw_i64(1)
+      raw_verdict = cur.opt_str(2)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !found || version != last_n {
+    return Ok(None)
+  }
+  match parsed_json(raw_verdict) {
+    Some(base_codec::Json::Obj(fields)) => {
+      let out : Array[(String, base_codec::Json)] = []
+      let mut replaced = false
+      for f in fields {
+        if f.0 == "at" {
+          out.push(("at", base_codec::json_int64(at)))
+          replaced = true
+        } else {
+          out.push(f)
+        }
+      }
+      if !replaced {
+        out.push(("at", base_codec::json_int64(at)))
+      }
+      Ok(Some(base_codec::json_obj(out)))
+    }
+    _ => Ok(None)
+  }
+}
+
+/// Pending card on `thread`, if any (`read/store.ts:pendingCard`).
+/// Clock-free pending card lookup directly on an open `sql_db::Db` (usable inside transactions).
+pub fn db_pending_card(d : sql_db::Db, thread : Int64) -> Result[Option[(MessageRow, base_codec::Json)], StoreError] {
+  if db_is_thread_archived(d, thread)? {
+    return Ok(None)
+  }
+  let mut best_n : Option[Int64] = None
+  let mut best_card : Option[String] = None
+  let mut best_options : Option[String] = None
+  for col in ["card", "options"] {
+    match d.each_row_args(
+      "SELECT n, card, options FROM entries WHERE thread = ? AND kind = 'message' AND " + col + " IS NOT NULL ORDER BY n DESC LIMIT 1",
+      [sql_db::SqlArg::I64(thread)],
+      fn(cur : sql_db::RowCursor) {
+        let n = cur.raw_i64(0)
+        let take = match best_n {
+          None => true
+          Some(prev) => n > prev
+        }
+        if take {
+          best_n = Some(n)
+          best_card = cur.opt_str(1)
+          best_options = cur.opt_str(2)
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  let asked_n = match best_n {
+    Some(n) => n
+    None => return Ok(None)
+  }
+  let mut answered = false
+  match d.each_row_args(
+    "SELECT 1 FROM entries WHERE thread = ? AND kind = 'message' AND author_kind = 'person' AND n > ? LIMIT 1",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(asked_n)],
+    fn(_cur : sql_db::RowCursor) {
+      answered = true
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if answered {
+    return Ok(None)
+  }
+  let mut closed = false
+  match d.each_row_args(
+    "SELECT 1 FROM closed_cards WHERE thread = ? AND n = ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(asked_n)],
+    fn(_cur : sql_db::RowCursor) {
+      closed = true
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if closed {
+    return Ok(None)
+  }
+  let card = match card_of(best_card, best_options) {
+    Some(c) => c
+    None => return Ok(None)
+  }
+  let mut msg : Option[MessageRow] = None
+  match d.each_row_args(
+    "SELECT " + MERGED_COLS + " FROM merged WHERE thread = ? AND n = ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(asked_n)],
+    fn(cur : sql_db::RowCursor) {
+      msg = Some(read_message_cursor(cur))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  match msg {
+    Some(m) => Ok(Some((m, card)))
+    None => Ok(None)
+  }
+}
+
+pub fn Store::pending_card(self : Store, thread : Int64) -> Result[Option[(MessageRow, base_codec::Json)], StoreError] {
+  db_pending_card(self.db, thread)
+}
+
+/// Agent message asking for help without a card (`read/store.ts:askingMessage`).
+pub fn Store::asking_message(
+  self : Store,
+  w : World,
+  thread : Int64,
+  about : Option[Int64],
+  started_at : Int64,
+  ended_at : Int64,
+) -> Result[Option[(MessageRow, Array[MessageRow])], StoreError] {
+  if self.is_thread_archived(thread)? {
+    return Ok(None)
+  }
+  let target_n = match about {
+    Some(n) => Some(n)
+    None => {
+      let mut found_n : Option[Int64] = None
+      match self.db.each_row_args(
+        "SELECT MAX(n) AS n FROM entries WHERE thread = ? AND kind = 'message' AND author_kind = 'agent' AND at >= ? AND at <= ?",
+        [
+          sql_db::SqlArg::I64(thread),
+          sql_db::SqlArg::I64(started_at),
+          sql_db::SqlArg::I64(ended_at),
+        ],
+        fn(cur : sql_db::RowCursor) {
+          found_n = cur.opt_i64(0)
+        },
+      ) {
+        Ok(_) => found_n
+        Err(e) => return Err(sql_err(e))
+      }
+    }
+  }
+  let n = match target_n {
+    Some(v) => v
+    None => return Ok(None)
+  }
+  let mut answered = false
+  match self.db.each_row_args(
+    "SELECT 1 FROM entries WHERE thread = ? AND kind = 'message' AND author_kind = 'person' AND n > ? LIMIT 1",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(n)],
+    fn(_cur : sql_db::RowCursor) {
+      answered = true
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if answered {
+    return Ok(None)
+  }
+  let mut carded = false
+  match self.db.each_row_args(
+    "SELECT 1 FROM entries WHERE thread = ? AND n = ? AND (card IS NOT NULL OR options IS NOT NULL)",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(n)],
+    fn(_cur : sql_db::RowCursor) {
+      carded = true
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if carded {
+    return Ok(None)
+  }
+  let upper = if n == I64_MAX { None } else { Some(n + 1L) }
+  let msgs = self.messages_before(w, thread, upper, 3)?
+  if msgs.length() == 0 {
+    return Ok(None)
+  }
+  let last = msgs[msgs.length() - 1]
+  if last.n != n || last.author_kind != "agent" {
+    return Ok(None)
+  }
+  let earlier : Array[MessageRow] = []
+  for i in 0..<(msgs.length() - 1) {
+    earlier.push(msgs[i])
+  }
+  Ok(Some((last, earlier)))
+}

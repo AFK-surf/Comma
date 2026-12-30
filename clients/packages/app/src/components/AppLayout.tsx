@@ -1,4 +1,3 @@
-import { LocalComputeLoginEntry } from "./LocalComputeLoginEntry";
 import { PluginNotices } from "./plugins/pluginInstall";
 import { useCommaMessages } from "@comma/i18n/react";
 import {
@@ -134,7 +133,7 @@ export function CommaRootLayout() {
 // Home starter).
 export function CommaAuthenticatedLayout() {
   return (
-    <CommaAuthGate localManagementEntry={<LocalComputeLoginEntry />}>
+    <CommaAuthGate>
       <CommaAuthenticatedSession />
     </CommaAuthGate>
   );

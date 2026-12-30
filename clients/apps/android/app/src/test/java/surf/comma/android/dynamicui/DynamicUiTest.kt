@@ -22,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import surf.comma.android.R
 import surf.comma.android.core.CoreApi
 import surf.comma.android.core.TopicValue
 
@@ -174,8 +175,15 @@ class DynamicUiTest {
         model.receive(DynamicUiEvent.Save("state", "1"))
         assertNull(model.state.value.proposal)
         assertTrue(core.calls.value.isEmpty())
-        assertFalse(model.state.value.failed)
+        assertNull(model.state.value.failure)
         scope.cancel()
+    }
+
+    @Test
+    fun runtimeErrorsUseTheAppsLanguage() = runBlocking {
+        val model = model(Core(), this)
+        model.receive(DynamicUiEvent.Error("Internal runtime detail"))
+        assertEquals(R.string.dynamic_ui_failed, model.state.value.failure)
     }
 
     @Test

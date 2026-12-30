@@ -1,0 +1,676 @@
+///| AirDrop HTTP/1.1 Sender (`find`, `send_files`, `send_url`).
+///| Enforces:
+///| - Find: 5s candidate intake cutoff, 25s hard deadline, max 64 candidates, up to 4 concurrent
+///|   `/Discover` queries, streams base candidates first, marks `truncated` on limit/timeout.
+///| - Connection isolation: `/Discover` ALWAYS uses its own dedicated connection and closes it;
+///|   `/Ask` opens a fresh connection AFTER `cpio.gz` is pre-built to a bounded temp file, and
+///|   reuses that `/Ask` connection for chunked `/Upload`.
+///| - URL send: `flags & 1 != 0` uses `TransferType: {"links": {}}`, else `.webloc` file fallback.
+///| - Basename NFC + ASCII-case-insensitive deduplication ` (1)` and 15-entry static UTI table.
+
+import "bplist"
+import "cpio"
+import "flate"
+import "fs_ops"
+import "http1"
+
+pub struct SenderConfig {
+  pub sender_name : String
+  pub sender_model : String
+  pub sender_id : String
+  pub bundle_id : String
+  pub scan_window_ms : Int64
+  pub hard_deadline_ms : Int64
+  pub discover_timeout_ms : Int64
+  pub transfer_timeout_ms : Int64
+}
+
+pub fn SenderConfig::default(sender_name : String, sender_id : String) -> SenderConfig {
+  SenderConfig::{
+    sender_name: sender_name,
+    sender_model: "Comma",
+    sender_id: sender_id,
+    bundle_id: "surf.comma.desktop",
+    scan_window_ms: FIND_SCAN_WINDOW_MS,
+    hard_deadline_ms: FIND_HARD_DEADLINE_MS,
+    discover_timeout_ms: FIND_DISCOVER_TIMEOUT_MS,
+    transfer_timeout_ms: TRANSFER_TIMEOUT_MS,
+  }
+}
+
+pub struct AirDropSender {
+  pub config : SenderConfig
+  pub ports : AirDropPorts
+  pub identity : PeerIdentity
+}
+
+pub fn AirDropSender::new(
+  config : SenderConfig,
+  ports : AirDropPorts,
+  identity : PeerIdentity,
+) -> AirDropSender {
+  AirDropSender::{ config: config, ports: ports, identity: identity }
+}
+
+///| Query `POST /Discover` on a dedicated connection and immediately close it.
+pub fn AirDropSender::discover_peer(
+  self : AirDropSender,
+  service : DiscoveredService,
+) -> DiscoveredPeer {
+  let conn = match (self.ports.transport.dial)(service, self.identity, self.config.discover_timeout_ms) {
+    Ok(c) => c
+    Err(e) => {
+      return DiscoveredPeer::{
+        id: service.id,
+        name: None,
+        model: None,
+        flags: service.flags,
+        error: Some(e.to_string()),
+      }
+    }
+  }
+  let res = discover_on_conn(conn, service, self.config.discover_timeout_ms)
+  (conn.close)()
+  res
+}
+
+fn discover_on_conn(
+  conn : ConnPort,
+  service : DiscoveredService,
+  timeout_ms : Int64,
+) -> DiscoveredPeer {
+  let empty_dict = match bplist::encode(bplist::PlistValue::Dict([])) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+  let req_headers = [
+    http1::Header::new("Content-Type", "application/x-apple-binary-plist"),
+    http1::Header::new("Connection", "close"),
+  ]
+  match send_http_request(conn, "POST", "/Discover", req_headers, empty_dict) {
+    Ok(_) => ()
+    Err(e) => {
+      return DiscoveredPeer::{
+        id: service.id,
+        name: None,
+        model: None,
+        flags: service.flags,
+        error: Some(e.to_string()),
+      }
+    }
+  }
+  let bconn = BufferedConn::new(conn)
+  let resp = match bconn.read_response_head(timeout_ms) {
+    Ok(r) => r
+    Err(e) => {
+      return DiscoveredPeer::{
+        id: service.id,
+        name: None,
+        model: None,
+        flags: service.flags,
+        error: Some(e.to_string()),
+      }
+    }
+  }
+  if resp.status != 200 {
+    return DiscoveredPeer::{
+      id: service.id,
+      name: None,
+      model: None,
+      flags: service.flags,
+      error: Some("Discover returned HTTP " + resp.status.to_string()),
+    }
+  }
+  let body = match bconn.read_bounded_body(resp.framing, MAX_CONTROL_BODY_BYTES, timeout_ms) {
+    Ok(b) => b
+    Err(e) => {
+      return DiscoveredPeer::{
+        id: service.id,
+        name: None,
+        model: None,
+        flags: service.flags,
+        error: Some(e.to_string()),
+      }
+    }
+  }
+  let plist = match bplist::decode(body) {
+    Ok(v) => v
+    Err(e) => {
+      return DiscoveredPeer::{
+        id: service.id,
+        name: None,
+        model: None,
+        flags: service.flags,
+        error: Some(e.to_string()),
+      }
+    }
+  }
+  let name = plist_get_string(plist, "ReceiverComputerName")
+  let model = plist_get_string(plist, "ReceiverModelName")
+  DiscoveredPeer::{
+    id: service.id,
+    name: name,
+    model: model,
+    flags: service.flags,
+    error: None,
+  }
+}
+
+///| Browse nearby `_airdrop._tcp` receivers with 5s intake cutoff, 25s hard deadline,
+///| max 64 candidates, and bounded `/Discover` queries (each on its own connection).
+pub fn AirDropSender::find(
+  self : AirDropSender,
+  on_event : (SenderEvent) -> Unit,
+) -> (Array[DiscoveredPeer], Bool) {
+  let start_ms = (self.ports.clock.now_ms)()
+  let scan_deadline = start_ms + self.config.scan_window_ms
+  let hard_deadline = start_ms + self.config.hard_deadline_ms
+  let candidates : Array[DiscoveredService] = []
+  let seen_ids : Map[String, Bool] = Map::new()
+  let mut truncated = false
+
+  while true {
+    let now = (self.ports.clock.now_ms)()
+    if now >= scan_deadline || now >= hard_deadline {
+      if now >= hard_deadline {
+        truncated = true
+      }
+      break
+    }
+    if candidates.length() >= FIND_MAX_PEERS {
+      truncated = true
+      break
+    }
+    match (self.ports.transport.browse_next)(scan_deadline) {
+      Ok(Some(svc)) => {
+        if !seen_ids.contains(svc.id) {
+          seen_ids.set(svc.id, true)
+          candidates.push(svc)
+          // Stream base candidate immediately before `/Discover`.
+          on_event(SenderEvent::Peer(DiscoveredPeer::{
+            id: svc.id,
+            name: None,
+            model: None,
+            flags: svc.flags,
+            error: None,
+          }))
+          if candidates.length() >= FIND_MAX_PEERS {
+            truncated = true
+            break
+          }
+        }
+      }
+      Ok(None) => break
+      Err(_) => break
+    }
+  }
+
+  let results : Array[DiscoveredPeer] = []
+  let mut idx = 0
+  while idx < candidates.length() {
+    let now = (self.ports.clock.now_ms)()
+    if now >= hard_deadline {
+      truncated = true
+      break
+    }
+    let peer = self.discover_peer(candidates[idx])
+    results.push(peer)
+    on_event(SenderEvent::Peer(peer))
+    idx = idx + 1
+  }
+
+  (self.ports.transport.stop_browse)()
+  on_event(SenderEvent::ScanCompleted(results.length(), truncated))
+  (results, truncated)
+}
+
+struct PreparedFile {
+  real_path : String
+  wire_name : String
+  size : Int64
+  uti : String
+}
+
+fn prepare_outgoing_files(file_paths : Array[String]) -> Result[Array[PreparedFile], AirDropError] {
+  if file_paths.length() == 0 || file_paths.length() > MAX_ITEMS_PER_OFFER {
+    return Err(AirDropError::InvalidProtocol("must send between 1 and 50 files"))
+  }
+  let seen_paths : Map[String, Bool] = Map::new()
+  let raw_names : Array[String] = []
+  let real_paths : Array[String] = []
+  let sizes : Array[Int64] = []
+  let mut total = 0L
+
+  for p in file_paths {
+    let lst = match fs_ops::lstat(p) {
+      Ok(st) => st
+      Err(e) => return Err(AirDropError::Io("lstat " + p + ": " + e.message()))
+    }
+    match lst.kind {
+      fs_ops::FileKind::File => ()
+      _ => return Err(AirDropError::InvalidProtocol("only regular non-symlink files can be sent: " + p))
+    }
+    let rp = match fs_ops::realpath(p) {
+      Ok(r) => r
+      Err(e) => return Err(AirDropError::Io("realpath " + p + ": " + e.message()))
+    }
+    if seen_paths.contains(rp) {
+      continue
+    }
+    seen_paths.set(rp, true)
+    if lst.size < 0L || total > MAX_SEND_TOTAL_BYTES - lst.size {
+      return Err(AirDropError::SizeLimitExceeded("total outgoing file size exceeds 1 GiB"))
+    }
+    total = total + lst.size
+    let base = path_basename(rp)
+    if !is_safe_component(base) {
+      return Err(AirDropError::InvalidProtocol("unsafe outgoing basename: " + base))
+    }
+    real_paths.push(rp)
+    raw_names.push(base)
+    sizes.push(lst.size)
+  }
+
+  if real_paths.length() == 0 {
+    return Err(AirDropError::InvalidProtocol("no valid outgoing files"))
+  }
+  let deduped = deduplicate_basenames(raw_names)
+  let out : Array[PreparedFile] = []
+  let mut i = 0
+  while i < real_paths.length() {
+    out.push(PreparedFile::{
+      real_path: real_paths[i],
+      wire_name: deduped[i],
+      size: sizes[i],
+      uti: uti_for_filename(deduped[i]),
+    })
+    i = i + 1
+  }
+  Ok(out)
+}
+
+///| Stream outgoing files into a gzip-compressed POSIX ODC CPIO archive on disk (`temp_dir`),
+///| never buffering the full archive in memory.
+fn build_cpio_gz_tempfile(
+  files : Array[PreparedFile],
+  temp_dir : String,
+  archive_name : String,
+) -> Result[Int64, AirDropError] {
+  match fs_ops::mkdir_p(temp_dir, 448) {
+    Ok(_) => ()
+    Err(e) => return Err(AirDropError::Io("mkdir temp_dir: " + e.message()))
+  }
+  let out_file = match fs_ops::create_excl_open_under_nofollow(temp_dir, archive_name, 384) {
+    Ok(f) => f
+    Err(e) => return Err(AirDropError::Io("create archive temp file: " + e.message()))
+  }
+  let gz = match flate::GzipStreamEncoder::new(6) {
+    Ok(g) => g
+    Err(e) => {
+      let _ = out_file.close()
+      let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+      return Err(AirDropError::Io("init gzip encoder: " + e.to_string()))
+    }
+  }
+  let mut out_offset = 0L
+  let writer = cpio::OdcWriter::new(fn(chunk : Bytes) -> Result[Unit, String] {
+    let compressed = match gz.write(chunk) {
+      Ok(b) => b
+      Err(e) => return Err(e.to_string())
+    }
+    if compressed.length() > 0 {
+      match out_file.pwrite(compressed, out_offset) {
+        Ok(_) => out_offset = out_offset + compressed.length().to_int64()
+        Err(e) => return Err(e.message())
+      }
+    }
+    Ok(())
+  })
+
+  let buf = Bytes::new(65536)
+  for f in files {
+    let entry_name = ("./" + f.wire_name).to_bytes()
+    // 0100644 = 33188
+    match writer.write_header(entry_name, 33188L, f.size) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = out_file.close()
+        let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+        return Err(AirDropError::Io("cpio header: " + e.to_string()))
+      }
+    }
+    let src = match fs_ops::open_ro(f.real_path, true) {
+      Ok(s) => s
+      Err(e) => {
+        let _ = out_file.close()
+        let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+        return Err(AirDropError::Io("open outgoing file: " + e.message()))
+      }
+    }
+    let mut read_off = 0L
+    let mut rem = f.size
+    let mut read_err : Option[AirDropError] = None
+    while rem > 0L {
+      let want = if rem < 65536L { rem.to_int() } else { 65536 }
+      match src.pread(buf, read_off, want) {
+        Ok(n) => {
+          if n <= 0 {
+            read_err = Some(AirDropError::Io("unexpected EOF reading outgoing file"))
+            break
+          }
+          let slice = buf.slice(0, n)
+          match writer.write_data(slice) {
+            Ok(_) => ()
+            Err(e) => {
+              read_err = Some(AirDropError::Io("cpio write_data: " + e.to_string()))
+              break
+            }
+          }
+          read_off = read_off + n.to_int64()
+          rem = rem - n.to_int64()
+        }
+        Err(e) => {
+          read_err = Some(AirDropError::Io("pread outgoing file: " + e.message()))
+          break
+        }
+      }
+    }
+    let _ = src.close()
+    match read_err {
+      Some(e) => {
+        let _ = out_file.close()
+        let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+        return Err(e)
+      }
+      None => ()
+    }
+  }
+
+  match writer.finish() {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = out_file.close()
+      let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+      return Err(AirDropError::Io("cpio finish: " + e.to_string()))
+    }
+  }
+  let tail = match gz.finish() {
+    Ok(b) => b
+    Err(e) => {
+      let _ = out_file.close()
+      let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+      return Err(AirDropError::Io("gzip finish: " + e.to_string()))
+    }
+  }
+  if tail.length() > 0 {
+    match out_file.pwrite(tail, out_offset) {
+      Ok(_) => out_offset = out_offset + tail.length().to_int64()
+      Err(e) => {
+        let _ = out_file.close()
+        let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+        return Err(AirDropError::Io("write gzip tail: " + e.message()))
+      }
+    }
+  }
+  let _ = out_file.close()
+  Ok(out_offset)
+}
+
+///| Send 1..50 regular files to `service`.
+///| Pre-builds `cpio.gz` into `temp_dir` BEFORE opening the `/Ask` connection, then reuses
+///| that exact `/Ask` connection for chunked `/Upload`.
+pub fn AirDropSender::send_files(
+  self : AirDropSender,
+  service : DiscoveredService,
+  file_paths : Array[String],
+  temp_dir : String,
+  on_event : (SenderEvent) -> Unit,
+) -> Result[Unit, AirDropError] {
+  let prepared = prepare_outgoing_files(file_paths)?
+  let transfer_id = generate_uuid_v4(self.ports.random)?
+  let archive_name = ".comma-airdrop-send-" + transfer_id + ".cpio.gz"
+
+  on_event(SenderEvent::Progress("preparing archive"))
+  let archive_size = build_cpio_gz_tempfile(prepared, temp_dir, archive_name)?
+
+  let result = self.send_prepared_archive(service, prepared, transfer_id, temp_dir, archive_name, archive_size, on_event)
+  let _ = fs_ops::unlink_under_nofollow(temp_dir, archive_name)
+  match result {
+    Ok(_) => {
+      on_event(SenderEvent::SendCompleted(service.id))
+      Ok(())
+    }
+    Err(e) => {
+      on_event(SenderEvent::OperationFailed(e.to_string()))
+      Err(e)
+    }
+  }
+}
+
+fn AirDropSender::send_prepared_archive(
+  self : AirDropSender,
+  service : DiscoveredService,
+  prepared : Array[PreparedFile],
+  transfer_id : String,
+  temp_dir : String,
+  archive_name : String,
+  archive_size : Int64,
+  on_event : (SenderEvent) -> Unit,
+) -> Result[Unit, AirDropError] {
+  // Open a FRESH connection for `/Ask` (never reusing `/Discover`), and keep it alive for `/Upload`.
+  let conn = (self.ports.transport.dial)(service, self.identity, self.config.transfer_timeout_ms)?
+  let res = self.ask_and_upload_on_conn(conn, prepared, transfer_id, temp_dir, archive_name, archive_size, on_event)
+  (conn.close)()
+  res
+}
+
+fn AirDropSender::ask_and_upload_on_conn(
+  self : AirDropSender,
+  conn : ConnPort,
+  prepared : Array[PreparedFile],
+  transfer_id : String,
+  temp_dir : String,
+  archive_name : String,
+  archive_size : Int64,
+  on_event : (SenderEvent) -> Unit,
+) -> Result[Unit, AirDropError] {
+  let file_dicts : Array[bplist::PlistValue] = []
+  for f in prepared {
+    file_dicts.push(bplist::PlistValue::Dict([
+      ("FileName", bplist::PlistValue::String(f.wire_name)),
+      ("FileBomPath", bplist::PlistValue::String("./" + f.wire_name)),
+      ("FileIsDirectory", bplist::PlistValue::Bool(false)),
+      ("FileSize", bplist::PlistValue::Int(f.size)),
+      ("FileType", bplist::PlistValue::String(f.uti)),
+    ]))
+  }
+  let ask_plist = bplist::PlistValue::Dict([
+    ("SenderComputerName", bplist::PlistValue::String(self.config.sender_name)),
+    ("SenderModelName", bplist::PlistValue::String(self.config.sender_model)),
+    ("SenderID", bplist::PlistValue::String(self.config.sender_id)),
+    ("BundleID", bplist::PlistValue::String(self.config.bundle_id)),
+    ("TransferID", bplist::PlistValue::String(transfer_id)),
+    ("Files", bplist::PlistValue::Array(file_dicts)),
+  ])
+  let ask_body = match bplist::encode(ask_plist) {
+    Ok(b) => b
+    Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+  }
+  on_event(SenderEvent::Progress("waiting for approval"))
+  send_http_request(
+    conn,
+    "POST",
+    "/Ask",
+    [
+      http1::Header::new("Content-Type", "application/x-apple-binary-plist"),
+      http1::Header::new("Connection", "keep-alive"),
+    ],
+    ask_body,
+  )?
+  let bconn = BufferedConn::new(conn)
+  let ask_resp = bconn.read_response_head(self.config.transfer_timeout_ms)?
+  let _ = bconn.read_bounded_body(ask_resp.framing, MAX_CONTROL_BODY_BYTES, self.config.transfer_timeout_ms)?
+  if ask_resp.status == 401 {
+    return Err(AirDropError::Declined)
+  }
+  if ask_resp.status != 200 {
+    return Err(AirDropError::InvalidProtocol("Ask failed with HTTP " + ask_resp.status.to_string()))
+  }
+
+  // Reuse the SAME connection for chunked `/Upload`.
+  on_event(SenderEvent::Progress("uploading"))
+  send_http_request(
+    conn,
+    "POST",
+    "/Upload",
+    [
+      http1::Header::new("Content-Type", "application/x-cpio"),
+      http1::Header::new("Transfer-Encoding", "chunked"),
+      http1::Header::new("TransferID", transfer_id),
+      http1::Header::new("TotalBytes", archive_size.to_string()),
+      http1::Header::new("Connection", "close"),
+    ],
+    Bytes::new(0),
+  )?
+
+  let arc_file = match fs_ops::open_ro_under_nofollow(temp_dir, archive_name) {
+    Ok(f) => f
+    Err(e) => return Err(AirDropError::Io("reopen archive temp file: " + e.message()))
+  }
+  let buf = Bytes::new(65536)
+  let mut sent = 0L
+  let mut send_err : Option[AirDropError] = None
+  while sent < archive_size {
+    let rem = archive_size - sent
+    let want = if rem < 65536L { rem.to_int() } else { 65536 }
+    match arc_file.pread(buf, sent, want) {
+      Ok(n) => {
+        if n <= 0 {
+          send_err = Some(AirDropError::Io("unexpected EOF reading archive temp file"))
+          break
+        }
+        match send_http_chunk(conn, buf.slice(0, n)) {
+          Ok(_) => ()
+          Err(e) => {
+            send_err = Some(e)
+            break
+          }
+        }
+        sent = sent + n.to_int64()
+        let frac = if archive_size > 0L { sent.to_double() / archive_size.to_double() } else { 1.0 }
+        on_event(SenderEvent::TransferProgress(frac, sent, archive_size))
+      }
+      Err(e) => {
+        send_err = Some(AirDropError::Io("pread archive temp file: " + e.message()))
+        break
+      }
+    }
+  }
+  let _ = arc_file.close()
+  match send_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  send_http_chunk_end(conn)?
+
+  let up_resp = bconn.read_response_head(self.config.transfer_timeout_ms)?
+  let _ = bconn.read_bounded_body(up_resp.framing, MAX_CONTROL_BODY_BYTES, self.config.transfer_timeout_ms)?
+  if up_resp.status != 200 {
+    return Err(AirDropError::InvalidProtocol("Upload failed with HTTP " + up_resp.status.to_string()))
+  }
+  Ok(())
+}
+
+///| Send an HTTP/HTTPS link to `service`.
+///| If `service.flags & 1 != 0`, sends direct `TransferType: {"links": {}}` via `/Ask` (no `/Upload`).
+///| Otherwise generates an XML `.webloc` file in `temp_dir` and sends via `send_files`.
+pub fn AirDropSender::send_url(
+  self : AirDropSender,
+  service : DiscoveredService,
+  raw_url : String,
+  temp_dir : String,
+  on_event : (SenderEvent) -> Unit,
+) -> Result[Unit, AirDropError] {
+  let valid_url = validate_http_url(raw_url)?
+  if (service.flags & AIRDROP_FLAG_URL) != 0U {
+    let transfer_id = generate_uuid_v4(self.ports.random)?
+    let ask_plist = bplist::PlistValue::Dict([
+      ("SenderComputerName", bplist::PlistValue::String(self.config.sender_name)),
+      ("SenderModelName", bplist::PlistValue::String(self.config.sender_model)),
+      ("SenderID", bplist::PlistValue::String(self.config.sender_id)),
+      ("BundleID", bplist::PlistValue::String(self.config.bundle_id)),
+      ("TransferID", bplist::PlistValue::String(transfer_id)),
+      ("TransferType", bplist::PlistValue::Dict([("links", bplist::PlistValue::Dict([]))])),
+      ("Files", bplist::PlistValue::Array([])),
+      ("Items", bplist::PlistValue::Array([bplist::PlistValue::String(valid_url)])),
+    ])
+    let ask_body = match bplist::encode(ask_plist) {
+      Ok(b) => b
+      Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+    }
+    let conn = (self.ports.transport.dial)(service, self.identity, self.config.transfer_timeout_ms)?
+    let send_res = send_url_on_conn(conn, ask_body, self.config.transfer_timeout_ms)
+    (conn.close)()
+    match send_res {
+      Ok(_) => {
+        on_event(SenderEvent::SendCompleted(service.id))
+        return Ok(())
+      }
+      Err(e) => {
+        on_event(SenderEvent::OperationFailed(e.to_string()))
+        return Err(e)
+      }
+    }
+  }
+  // Fallback: generate `.webloc` XML file and send through the file path.
+  let xml_bytes = encode_webloc_xml(valid_url)?
+  let webloc_name = webloc_filename_for_url(valid_url)
+  match fs_ops::mkdir_p(temp_dir, 448) {
+    Ok(_) => ()
+    Err(e) => return Err(AirDropError::Io("mkdir temp_dir: " + e.message()))
+  }
+  let tok = generate_uuid_v4(self.ports.random)?
+  let sub_dir = join_path(temp_dir, ".comma-airdrop-url-" + tok)
+  match fs_ops::mkdir_mode(sub_dir, 448) {
+    Ok(_) => ()
+    Err(e) => return Err(AirDropError::Io("mkdir url temp dir: " + e.message()))
+  }
+  let webloc_path = join_path(sub_dir, webloc_name)
+  match fs_ops::write_file_atomic(webloc_path, xml_bytes, 420, false) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs_ops::remove(sub_dir, true)
+      return Err(AirDropError::Io("write temp webloc: " + e.message()))
+    }
+  }
+  let res = self.send_files(service, [webloc_path], temp_dir, on_event)
+  let _ = fs_ops::remove(sub_dir, true)
+  res
+}
+
+fn send_url_on_conn(
+  conn : ConnPort,
+  ask_body : Bytes,
+  timeout_ms : Int64,
+) -> Result[Unit, AirDropError] {
+  send_http_request(
+    conn,
+    "POST",
+    "/Ask",
+    [
+      http1::Header::new("Content-Type", "application/x-apple-binary-plist"),
+      http1::Header::new("Connection", "close"),
+    ],
+    ask_body,
+  )?
+  let bconn = BufferedConn::new(conn)
+  let resp = bconn.read_response_head(timeout_ms)?
+  let _ = bconn.read_bounded_body(resp.framing, MAX_CONTROL_BODY_BYTES, timeout_ms)?
+  if resp.status == 401 {
+    return Err(AirDropError::Declined)
+  }
+  if resp.status != 200 {
+    return Err(AirDropError::InvalidProtocol("Ask (URL) failed with HTTP " + resp.status.to_string()))
+  }
+  Ok(())
+}

@@ -1,6 +1,11 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
-import type { HomeLayoutValue, HomeSpace, HomeWidget } from "../src/contract.ts";
+import type {
+  HomeLayoutValue,
+  HomeSpace,
+  HomeWidget,
+  ProfileValue,
+} from "../src/contract.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -33,7 +38,7 @@ const sampleWidget: HomeWidget = {
   workspace_id: wsId,
   space_id: "hsp_default",
   kind: "custom_ui",
-  size: "regular",
+  size: "small",
   sort_order: 0,
   col: 0,
   title: "Morning Brief",
@@ -111,6 +116,99 @@ async function openWithStream(widgets: HomeWidget[], revision = 1) {
 }
 
 describe("HomeLayout core reactive source & optimistic mutations", () => {
+  it("refreshes the Home card and its button request once per language change", async () => {
+    const t = setup();
+    const view = t.watch<HomeLayoutValue>(topic);
+    await t.time.pass(100);
+    let count = 0;
+    for (const locale of ["en", "zh-CN", "en"]) {
+      await t.client.call("chat.locale", { locale });
+      await t.time.pass(100);
+      if (count > 0)
+        expect(view().widgets[0]?.title).toBe(locale === "en" ? "收件箱" : "Inbox");
+      const stream = t.api.open(eventsPath)!;
+      const requests = t.api.requests.filter((r) => r.path === eventsPath);
+      expect(requests).toHaveLength(++count);
+      expect(requests.at(-1)?.headers).toContainEqual(["accept-language", locale]);
+      const title = locale === "en" ? "Inbox" : "收件箱";
+      const label = locale === "en" ? "Update now" : "立即更新";
+      const request = locale === "en" ? "Read mail" : "阅读邮件";
+      const button = { type: "button", label, action: { request } };
+      const ui_payload = { version: 5, view: { children: [button] } };
+      stream.named("snapshot", {
+        workspace_id: wsId,
+        revision: 1,
+        spaces: [defaultSpace],
+        widgets: [{ ...sampleWidget, title, ui_payload }],
+      });
+      await t.time.pass(50);
+      expect(view().widgets[0]).toMatchObject({ title, ui_payload });
+      await t.client.call("chat.locale", { locale });
+      await t.time.pass(50);
+      expect(t.api.open(eventsPath)).toBe(stream);
+    }
+  });
+
+  it("keeps Home on the saved language until the profile PATCH succeeds", async () => {
+    const t = setup();
+    const path = "/v1/comma/me/profile";
+    const account = { id: "usr_1", email: "lin@example.com", locale: "en" };
+    t.api.on("GET", path, account);
+    const view = t.watch<HomeLayoutValue>(topic);
+    await t.time.pass(100);
+    const firstReader = t.api.open(eventsPath);
+    const profile = t.watch<ProfileValue>({ topic: "profile" });
+    await t.time.pass(100);
+    expect(t.api.open(eventsPath)).toBe(firstReader);
+    const snapshot = (saved: string) => {
+      const title = saved === "en" ? "Inbox" : "收件箱";
+      const request = saved === "en" ? "Read mail" : "阅读邮件";
+      const label = saved === "en" ? "Update now" : "立即更新";
+      const ui_payload = {
+        version: 5,
+        view: { children: [{ type: "button", label, action: { request } }] },
+      };
+      t.api.open(eventsPath)!.named("snapshot", {
+        workspace_id: wsId,
+        revision: 1,
+        spaces: [defaultSpace],
+        widgets: [{ ...sampleWidget, title, ui_payload }],
+      });
+    };
+    snapshot(account.locale);
+    await t.time.pass(50);
+    const original = t.api.open(eventsPath);
+    const saved = { ...account, locale: "zh-CN" };
+    t.api.on("PATCH", path, saved);
+    const release = t.api.hold("PATCH", path);
+    const result = t.client.call("profile.update", { locale: saved.locale });
+    await t.time.pass(50);
+    const optimistic = profile().profile?.locale;
+    expect(optimistic).toBe("zh-CN");
+    await t.client.call("chat.locale", { locale: optimistic });
+    await t.time.pass(50);
+    expect(t.api.open(eventsPath)).toBe(original);
+    const cache = () =>
+      t.core.session.current()?.doc<{ locale: string }>(`homeLayout:${wsId}`)?.value;
+    expect(cache()?.locale).toBe("en");
+    release();
+    await result;
+    await t.time.pass(50);
+    expect(t.api.open(eventsPath)).not.toBe(original);
+    expect(view().widgets[0]?.title).toBe("Inbox");
+    expect(cache()).toBeUndefined();
+    snapshot(saved.locale);
+    await t.time.pass(50);
+    expect(view().widgets[0]).toMatchObject({
+      title: "收件箱",
+      ui_payload: {
+        view: { children: [{ label: "立即更新", action: { request: "阅读邮件" } }] },
+      },
+    });
+    expect(cache()?.locale).toBe("zh-CN");
+    expect(t.api.requests.filter((r) => r.path === eventsPath)).toHaveLength(2);
+  });
+
   it("asks for nothing of Home until a window shows it", async () => {
     const t = setup();
     await t.time.pass(120_000);
@@ -800,7 +898,7 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
       workspace: wsId,
       spaceId: "hsp_default",
       kind: "custom_ui",
-      size: "regular",
+      size: "small",
       sortOrder: 2,
       col: 1,
       title: "Placed Card",

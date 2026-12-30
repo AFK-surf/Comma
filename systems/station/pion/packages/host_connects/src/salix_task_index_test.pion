@@ -1,0 +1,807 @@
+// Deterministic unit tests for `salix_task_index.pion` (zero wall clock, sleep, or os_random).
+
+import "fs"
+import "host_runtime"
+import "json"
+import "station_store"
+import "thread"
+
+fn repeat_str(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    sb.write_string(s)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "salix_task_index: UTF-8 boundary truncation, wire row encoding, and label filtering" {
+  // 3-byte CJK & 4-byte emoji truncation never splits a codepoint.
+  assert(cut_utf8_bytes("你好世界", 7) == "你好", "CJK 7 bytes -> 6 bytes (2 chars)")
+  assert(cut_utf8_bytes("你好世界", 6) == "你好", "CJK 6 bytes -> 2 chars")
+  assert(cut_utf8_bytes("🚀a", 3) == "", "4-byte emoji with 3-byte budget -> empty")
+  assert(cut_utf8_bytes("🚀a", 4) == "🚀", "4-byte emoji with 4-byte budget -> emoji")
+  assert(take_utf8_chars("你好🚀世界", 3) == "你好🚀", "take_utf8_chars counts scalar values")
+
+  let long_label = repeat_str("x", 129)
+  let ok_labels = StringBuilder::new()
+  ok_labels.write_string("[\"\",123,\"" + long_label + "\"")
+  let mut i = 0
+  while i < 25 {
+    ok_labels.write_string(",\"lbl-" + i.to_string() + "\"")
+    i = i + 1
+  }
+  ok_labels.write_string("]")
+
+  let row = station_store::TaskIndexRow::{
+    thread: 42L,
+    rev: 3L,
+    removed: false,
+    json: "{\"task\":\"\",\"title\":\"测试标题\",\"status\":\"needs_review\",\"created_by\":\"" +
+    repeat_str("你", 70) +
+    "\",\"created_at\":1700000000123.9,\"last_activity_at\":null,\"runtime\":\"" +
+    repeat_str("r", 50) +
+    "\",\"model\":\"" +
+    repeat_str("m", 130) +
+    "\",\"labels\":" +
+    ok_labels.to_string() +
+    "}",
+  }
+  let wire = match encode_task_index_wire_row(row) {
+    Some(v) => v
+    None => panic("expected Some wire row")
+  }
+  assert(json_get_str(wire, "thread") == Some("42"), "thread string")
+  assert(json_get_str(wire, "task") == Some("42"), "empty task falls back to thread")
+  assert(json_get_str(wire, "status") == Some("needs_review"), "valid status")
+  let cb = json_get_str(wire, "created_by").unwrap_or("")
+  assert(cb.length() == 198, "70 * 3 = 210 bytes -> 66 * 3 = 198 bytes on UTF-8 boundary, got " + cb.length().to_string())
+  assert(json_get_str(wire, "runtime").unwrap_or("").length() == 40, "runtime capped at 40 bytes")
+  assert(json_get_str(wire, "model").unwrap_or("").length() == 120, "model capped at 120 bytes")
+  match json_get_field(wire, "created_at") {
+    Some(json::JsonValue::JInt(n)) => assert(n == 1700000000123L, "created_at floored")
+    _ => panic("expected int created_at")
+  }
+  match json_get_field(wire, "last_activity_at") {
+    Some(json::JsonValue::JInt(n)) => assert(n == 1700000000123L, "last_activity_at falls back to created_at")
+    _ => panic("expected int last_activity_at")
+  }
+  match json_get_field(wire, "labels") {
+    Some(json::JsonValue::JArr(lbls)) => {
+      assert(lbls.length() == 20, "labels capped at 20 after filtering")
+      assert(lbls[0] is json::JsonValue::JStr("lbl-0"), "first valid label kept")
+      assert(lbls[19] is json::JsonValue::JStr("lbl-19"), "20th valid label kept")
+    }
+    _ => panic("expected labels array")
+  }
+
+  let tomb = station_store::TaskIndexRow::{ thread: 9L, rev: 7L, removed: true, json: "" }
+  let tomb_w = match encode_task_index_wire_row(tomb) {
+    Some(v) => v
+    None => panic("expected tombstone wire row")
+  }
+  assert(json_get_str(tomb_w, "thread") == Some("9"), "tombstone thread")
+  assert(json_get_bool(tomb_w, "removed") == Some(true), "tombstone removed:true")
+
+  let bad_status = station_store::TaskIndexRow::{ thread: 10L, rev: 8L, removed: false, json: "{\"status\":\"bogus\"}" }
+  assert(encode_task_index_wire_row(bad_status) is None, "invalid status skipped")
+  let bad_json = station_store::TaskIndexRow::{ thread: 11L, rev: 9L, removed: false, json: "{broken" }
+  assert(encode_task_index_wire_row(bad_json) is None, "broken JSON skipped")
+}
+
+test "salix_task_index: 60 KiB oversized first row title shrink, unshrinkable error, bad row warning, and 200-row / 60 KiB paging" {
+  let ep = "0123456789abcdef0123456789abcdef"
+
+  // 1) Bad JSON / invalid status rows emit warnings with (thread, rev, reason) while advancing `through`.
+  let warns : Array[String] = []
+  let snap_bad = station_store::TaskIndexSnapshot::{
+    epoch: ep,
+    rev: 5L,
+    rows: [
+      station_store::TaskIndexRow::{ thread: 1L, rev: 2L, removed: false, json: "{bad" },
+      station_store::TaskIndexRow::{ thread: 2L, rev: 3L, removed: false, json: "{\"status\":\"nope\"}" },
+      station_store::TaskIndexRow::{ thread: 3L, rev: 4L, removed: false, json: "{\"status\":\"done\",\"title\":\"ok\"}" },
+    ].to_imm(),
+  }
+  let p_bad = match build_next_task_index_page(
+    snap_bad,
+    HeldTaskIndex::{ epoch: Some(ep), through: 1L },
+    on_warn = Some(fn(msg) { warns.push(msg) }),
+  ) {
+    Ok(Some(p)) => p
+    _ => panic("expected page")
+  }
+  assert(!p_bad.reset && p_bad.since == 1L && p_bad.through == 5L, "through reaches snap.rev")
+  assert(p_bad.rows.length() == 1, "only valid row emitted")
+  assert(warns.length() == 2, "expected 2 skip warnings, got " + warns.length().to_string())
+  assert(warns[0].contains("thread=1") && warns[0].contains("rev=2") && warns[0].contains("malformed json"), "warn 0: " + warns[0])
+  assert(warns[1].contains("thread=2") && warns[1].contains("rev=3") && warns[1].contains("invalid status"), "warn 1: " + warns[1])
+
+  // 2) First row with > 60 KiB CJK title shrinks cleanly on UTF-8 boundary into 60 KiB budget.
+  let huge_title = repeat_str("汉", 22000)
+  let snap_huge = station_store::TaskIndexSnapshot::{
+    epoch: ep,
+    rev: 1L,
+    rows: [
+      station_store::TaskIndexRow::{
+        thread: 1L,
+        rev: 1L,
+        removed: false,
+        json: "{\"status\":\"in_progress\",\"title\":\"" + huge_title + "\"}",
+      },
+    ].to_imm(),
+  }
+  let p_huge = match build_next_task_index_page(snap_huge, HeldTaskIndex::{ epoch: None, through: 0L }) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("expected reset page")
+    Err(e) => panic("huge title should shrink cleanly, got Err: " + e)
+  }
+  assert(p_huge.reset && p_huge.rows.length() == 1, "shrunk row included")
+  let shrunk_title = json_get_str(p_huge.rows[0], "title").unwrap_or("")
+  assert(shrunk_title.length() == 120 * 3, "shrunk to 120 CJK chars (360 bytes), got " + shrunk_title.length().to_string())
+
+  // 3) Unshrinkable single row exceeding page byte budget MUST return Err.
+  let snap_unshrinkable = station_store::TaskIndexSnapshot::{
+    epoch: ep,
+    rev: 1L,
+    rows: [
+      station_store::TaskIndexRow::{
+        thread: 1L,
+        rev: 1L,
+        removed: false,
+        json: "{\"status\":\"in_progress\",\"title\":\"a\",\"labels\":[\"label-0123456789abcdef\"]}",
+      },
+    ].to_imm(),
+  }
+  assert(
+    build_next_task_index_page(snap_unshrinkable, HeldTaskIndex::{ epoch: None, through: 0L }, page_bytes = 64) is Err(_),
+    "unshrinkable oversized row must return Err",
+  )
+
+  // 4) 200-row cap splits page and advances through to the 200th row's rev.
+  let rows201 : Array[station_store::TaskIndexRow] = []
+  let mut i = 1
+  while i <= 201 {
+    rows201.push(
+      station_store::TaskIndexRow::{
+        thread: i.to_int64(),
+        rev: i.to_int64(),
+        removed: false,
+        json: "{\"status\":\"in_progress\",\"title\":\"t\"}",
+      },
+    )
+    i = i + 1
+  }
+  let snap201 = station_store::TaskIndexSnapshot::{ epoch: ep, rev: 201L, rows: rows201.to_imm() }
+  let p200 = match build_next_task_index_page(snap201, HeldTaskIndex::{ epoch: Some(ep), through: 0L }) {
+    Ok(Some(p)) => p
+    _ => panic("expected 200-row page")
+  }
+  assert(p200.rows.length() == 200 && p200.through == 200L, "200 rows cap, through=200")
+
+  // 5) 60 KiB byte budget splits page before 200 rows.
+  let big_rows : Array[station_store::TaskIndexRow] = []
+  let pad_title = repeat_str("a", 1000)
+  let mut j = 1
+  while j <= 80 {
+    big_rows.push(
+      station_store::TaskIndexRow::{
+        thread: j.to_int64(),
+        rev: j.to_int64(),
+        removed: false,
+        json: "{\"status\":\"in_progress\",\"title\":\"" + pad_title + "\"}",
+      },
+    )
+    j = j + 1
+  }
+  let snap_bytes = station_store::TaskIndexSnapshot::{ epoch: ep, rev: 80L, rows: big_rows.to_imm() }
+  let p_bytes = match build_next_task_index_page(snap_bytes, HeldTaskIndex::{ epoch: Some(ep), through: 0L }) {
+    Ok(Some(p)) => p
+    _ => panic("expected byte-bounded page")
+  }
+  assert(p_bytes.rows.length() > 0 && p_bytes.rows.length() < 80, "split by 60 KiB budget")
+  assert(p_bytes.through == p_bytes.rows.length().to_int64(), "through matches last taken row")
+  let wire_arr = host_runtime::stringify_ecma_json(
+    match json_get_field(task_index_page_to_json(p_bytes), "rows") {
+      Some(v) => v
+      None => json::JsonValue::JNull
+    },
+  )
+  assert(wire_arr.length() <= TASK_INDEX_PAGE_BYTES, "encoded rows must fit within 60 KiB")
+}
+
+test "salix_task_index: P0-1 host scope resolution (desktop filename validation, shared vs exclusive vs unknown DB)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-ti-p01-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let base_cfg = default_connector_config()
+  let hub_unknown = acquire_station_data_hub(fs::join(tmp, "unknown"))
+
+  // Desktop instances require strict parse_instance_filename (rejects invalid names, never falls back).
+  let desk_ok = ConnectorConfig::{ ..base_cfg, is_desktop_instance: true, config_path: "/data/connector/instances/ws_alpha.json" }
+  assert(
+    resolve_task_index_scope(w, desk_ok, hub_unknown) ==
+    Ok((station_store::TaskIndexReadScope::DesktopHost("salix:ws_alpha"), "salix:ws_alpha")),
+    "desktop binds salix:ws_alpha",
+  )
+  let desk_dev = ConnectorConfig::{ ..base_cfg, is_desktop_instance: true, config_path: "/data/connector/instances/device.json" }
+  assert(
+    resolve_task_index_scope(w, desk_dev, hub_unknown) ==
+    Ok((station_store::TaskIndexReadScope::DesktopHost("salix:device"), "salix:device")),
+    "desktop device binds salix:device",
+  )
+  for bad_path in ["", "/data/ws 1.json", "/data/ws1.json.status.json", "/data/.hidden.json", "/data/ws1.txt"] {
+    let desk_bad = ConnectorConfig::{ ..base_cfg, is_desktop_instance: true, config_path: bad_path }
+    assert(resolve_task_index_scope(w, desk_bad, hub_unknown) is Err(_), "invalid desktop filename rejected: " + bad_path)
+  }
+
+  // Ambiguous/unknown DB sharing mode for own connector fails closed (neither advertises nor syncs).
+  assert(resolve_task_index_scope(w, base_cfg, hub_unknown) is Err(_), "unknown DB mode must refuse full-table")
+
+  // Shared-DB own connector (supervisor marked SharedWithDesktop OR connector/instances dir exists) -> OwnSalixOnly.
+  let shared_dir = fs::join(tmp, "shared")
+  let hub_shared = acquire_station_data_hub(shared_dir)
+  hub_shared.mark_shared_with_desktop()
+  assert(
+    resolve_task_index_scope(w, base_cfg, hub_shared) ==
+    Ok((station_store::TaskIndexReadScope::OwnSalixOnly, "salix")),
+    "shared DB own connector must filter host='salix' only",
+  )
+  // Even if exclusive_task_index_db is set, SharedWithDesktop wins (never leaks desktop tasks).
+  let excl_cfg = ConnectorConfig::{ ..base_cfg, exclusive_task_index_db: true }
+  assert(
+    resolve_task_index_scope(w, excl_cfg, hub_shared) ==
+    Ok((station_store::TaskIndexReadScope::OwnSalixOnly, "salix")),
+    "SharedWithDesktop overrides exclusive flag",
+  )
+
+  // Explicit exclusive own connector on clean dir -> ExclusiveFull.
+  let excl_dir = fs::join(tmp, "excl")
+  let hub_excl = acquire_station_data_hub(excl_dir)
+  assert(
+    resolve_task_index_scope(w, excl_cfg, hub_excl) ==
+    Ok((station_store::TaskIndexReadScope::ExclusiveFull, "salix")),
+    "explicit exclusive DB allows full table",
+  )
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "salix_task_index: P0-2 dual-connection Full->Read->Full transient downgrade invalidates queued index and stale metadata frames" {
+  let base_cfg = default_connector_config()
+  // Capability advertisement checks.
+  let full_raw = host_runtime::encode_message_json(
+    build_metadata_message_full(base_cfg, true, AccessLevel::Full, "", false, None, None, task_index_available = true),
+  )
+  assert(full_raw.contains("\"task_index\":1"), "full scope with backend advertises task_index:1")
+  let scoped_raw = host_runtime::encode_message_json(
+    build_metadata_message_full(
+      base_cfg,
+      true,
+      AccessLevel::Read,
+      SCOPE_LOCAL_FILE_READ,
+      false,
+      None,
+      None,
+      task_index_available = true,
+    ),
+  )
+  assert(!scoped_raw.contains("\"task_index\""), "scoped connector never advertises task_index")
+
+  // Shared device RuntimeScopeState between Conn A and Conn B (Full -> Read -> Full barrier).
+  let shared_scope = runtime_scope_state_new(
+    ScopeSnapshot::{
+      device_mode: true,
+      device_mesh: false,
+      device_access: AccessLevel::Full,
+      conn_scope: "",
+      started_scoped: false,
+      dynamically_widened: false,
+      station_config_path: "",
+      owner_user_id: "",
+      version: 0L,
+    },
+  )
+
+  // Conn A captures snapshot at Full (revoke_epoch = 0) and queues an index frame + background metadata frame.
+  let (snap_a, rev_a) = shared_scope.snapshot_with_revoke()
+  assert(snap_a.conn_scope == "" && rev_a == 0L, "initial Full at revoke_epoch 0")
+
+  // Conn B runs on a sibling thread and performs Full -> Read -> Full between Conn A's queue and write.
+  let b_done : Channel[Unit] = Channel::new(1)
+  let s_b = shared_scope
+  let done_b = b_done
+  let b_job = fn() {
+    let _ = s_b.apply_access_level(AccessLevel::Read)
+    let _ = s_b.apply_access_level(AccessLevel::Full)
+    let _ = done_b.send(())
+  }
+  let th_b = match thread::start(move b_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn conn B failed: " + e.to_string())
+  }
+  assert(b_done.recv_timeout(5000L) == Ok(Some(())), "conn B completed Full->Read->Full")
+  th_b.join()
+
+  // Conn A drains outbound: live scope is Full again, but revoke_epoch bumped 0 -> 1!
+  let (live_snap, live_revoke) = shared_scope.snapshot_with_revoke()
+  assert(live_snap.conn_scope == "" && live_revoke == 1L, "transient downgrade bumped revoke_epoch to 1")
+  assert(
+    should_drop_index_outbound_frame(1L, 10L, rev_a, 1L, 10L, live_revoke, live_snap.conn_scope),
+    "queued index frame from pre-downgrade revoke_epoch MUST be dropped even after re-widen",
+  )
+  assert(
+    should_drop_stale_metadata_frame("", Some(rev_a), live_snap.conn_scope, live_revoke),
+    "stale full-scope metadata frame (version=None) from pre-downgrade revoke_epoch MUST be dropped",
+  )
+  // Current revoke_epoch frames are allowed.
+  assert(
+    !should_drop_index_outbound_frame(1L, 11L, live_revoke, 1L, 11L, live_revoke, live_snap.conn_scope),
+    "fresh index frame at current revoke_epoch allowed",
+  )
+  assert(
+    !should_drop_stale_metadata_frame("", Some(live_revoke), live_snap.conn_scope, live_revoke),
+    "fresh metadata frame at current revoke_epoch allowed",
+  )
+}
+
+test "salix_task_index: P1-1 monotonic non-repeating req IDs reject late ACK and late error after restart" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-ti-p11-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let hub = acquire_station_data_hub(tmp)
+  hub.set_test_task_index_delays_ms(Some((0L, 0L, 0L)))
+  let scope_state = runtime_scope_state_new(
+    ScopeSnapshot::{
+      device_mode: true,
+      device_mesh: false,
+      device_access: AccessLevel::Full,
+      conn_scope: "",
+      started_scoped: false,
+      dynamically_widened: false,
+      station_config_path: "",
+      owner_user_id: "",
+      version: 0L,
+    },
+  )
+  let out_q : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let conn_stop = AtomicInt::new(0)
+
+  // First sync handle on gen=1, token=1, revoke=0.
+  let h1 = match start_salix_task_index_sync(
+    w,
+    hub,
+    station_store::TaskIndexReadScope::ExclusiveFull,
+    "salix",
+    out_q,
+    waker,
+    1L,
+    1L,
+    0L,
+    scope_state,
+    conn_stop,
+  ) {
+    Ok(h) => h
+    Err(e) => panic("start h1 failed: " + e)
+  }
+  // Wait for h1's probe frame to land in out_q (strictly bounded, zero wall-clock reads).
+  let mut req1 = ""
+  let mut attempts1 = 0
+  let wait1_ch : Channel[Unit] = Channel::new(1)
+  while req1 == "" && attempts1 < 1000 {
+    attempts1 = attempts1 + 1
+    let batch = out_q.replace_with(fn(q) { ([], q) })
+    for item in batch {
+      if item.index_req_id != "" {
+        req1 = item.index_req_id
+      }
+    }
+    if req1 == "" {
+      let _ = wait1_ch.recv_timeout(2L)
+    }
+  }
+  if req1 == "" {
+    h1.stop_and_join()
+    panic("timed out waiting for h1 probe req_id after 1000 bounded attempts")
+  }
+  h1.stop_and_join()
+
+  // Simulate downgrade -> re-widen on SAME gen=1 (revoke_epoch=1, token=2).
+  let _ = scope_state.apply_access_level(AccessLevel::Read)
+  let _ = scope_state.apply_access_level(AccessLevel::Full)
+  let h2 = match start_salix_task_index_sync(
+    w,
+    hub,
+    station_store::TaskIndexReadScope::ExclusiveFull,
+    "salix",
+    out_q,
+    waker,
+    1L,
+    2L,
+    1L,
+    scope_state,
+    conn_stop,
+  ) {
+    Ok(h) => h
+    Err(e) => panic("start h2 failed: " + e)
+  }
+  let mut req2 = ""
+  let mut attempts2 = 0
+  let wait2_ch : Channel[Unit] = Channel::new(1)
+  while req2 == "" && attempts2 < 1000 {
+    attempts2 = attempts2 + 1
+    let batch = out_q.replace_with(fn(q) { ([], q) })
+    for item in batch {
+      if item.index_req_id != "" {
+        req2 = item.index_req_id
+      }
+    }
+    if req2 == "" {
+      let _ = wait2_ch.recv_timeout(2L)
+    }
+  }
+  if req2 == "" {
+    h2.stop_and_join()
+    panic("timed out waiting for h2 probe req_id after 1000 bounded attempts")
+  }
+  assert(req1 != req2, "restarted sync must never reuse req_id: " + req1 + " vs " + req2)
+  assert(h2.is_req_active(req2), "req2 is active on h2")
+
+  // Late ACK and late error carrying old req1 MUST NOT settle or disturb h2's active slot!
+  let late_ack = host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req1)),
+      json::field("type", json::JsonValue::JStr("response")),
+      json::field("result", json::JsonValue::JObj([json::field("epoch", json::JsonValue::JNull), json::field("through", json::JsonValue::JInt(0L))])),
+    ],
+    None,
+  )
+  let late_err = host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req1)),
+      json::field("type", json::JsonValue::JStr("error")),
+      json::field("error", json::JsonValue::JStr("not_this_group")),
+    ],
+    None,
+  )
+  assert(!h2.complete_reply(1L, 2L, 1L, late_ack), "late ACK for req1 must be rejected by h2")
+  assert(!h2.complete_reply(1L, 2L, 1L, late_err), "late error for req1 must be rejected by h2")
+  assert(h2.is_req_active(req2), "req2 slot remains untouched after stale replies")
+
+  h2.stop_and_join()
+  hub_guard.stop_and_join()
+  // P1-3: Closed TaskEngine fails closed on all task_index commands.
+  assert(hub.task_index_snapshot(0L, 10, station_store::TaskIndexReadScope::ExclusiveFull) is Err(_), "snapshot fails closed after stop")
+  assert(hub.task_index_ack_prune("salix", 1L, 2L, "ep", 1L) is Err(_), "ack_prune fails closed after stop")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "salix_task_index: state machine empty reset, wake coalesce, rate_limited new-id retry, and not_this_group stop (virtual clock)" {
+  let ep = "abcdef0123456789abcdef0123456789"
+  let mut cur_rev = 0L
+  let cur_rows : Array[station_store::TaskIndexRow] = []
+  let sent_ids : Array[String] = []
+  let sent_pages : Array[TaskIndexPage] = []
+  let recorded_delays : Array[Int64] = []
+  let pruned : Array[(String, Int64)] = []
+  let mut wake_step = 0
+  let mut req_seq = 0
+  let mut send_step = 0
+
+  let driver = TaskIndexSyncDriver::{
+    snapshot: fn(since, limit, _exp, _rst) {
+      let out : Array[station_store::TaskIndexRow] = []
+      if limit > 0 {
+        for r in cur_rows {
+          if r.rev > since && out.length() < limit {
+            out.push(r)
+          }
+        }
+      }
+      Ok(station_store::TaskIndexSnapshot::{ epoch: ep, rev: cur_rev, rows: out.to_imm() })
+    },
+    prune: fn(e, t) { pruned.push((e, t)) },
+    send_page: fn(req_id, page) {
+      sent_ids.push(req_id)
+      sent_pages.push(page)
+      send_step = send_step + 1
+      if send_step == 1 {
+        TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: None, through: 0L })
+      } else if send_step == 2 {
+        TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 0L })
+      } else if send_step == 3 {
+        TaskIndexSendResult::RateLimited
+      } else if send_step == 4 {
+        TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 1L })
+      } else {
+        TaskIndexSendResult::Stop("")
+      }
+    },
+    wait_wake: fn() {
+      wake_step = wake_step + 1
+      if wake_step == 1 {
+        cur_rev = 1L
+        cur_rows.push(
+          station_store::TaskIndexRow::{
+            thread: 1L,
+            rev: 1L,
+            removed: false,
+            json: "{\"status\":\"in_progress\",\"title\":\"first\"}",
+          },
+        )
+        true
+      } else if wake_step == 2 {
+        cur_rev = 2L
+        cur_rows.push(
+          station_store::TaskIndexRow::{
+            thread: 2L,
+            rev: 2L,
+            removed: false,
+            json: "{\"status\":\"done\",\"title\":\"second\"}",
+          },
+        )
+        true
+      } else {
+        false
+      }
+    },
+    clear_wake: fn() { () },
+    wait_delay: fn(ms) {
+      recorded_delays.push(ms)
+      true
+    },
+    is_cancelled: fn() { false },
+    next_req_id: fn() {
+      req_seq = req_seq + 1
+      "index_1_1_0_" + req_seq.to_string()
+    },
+    on_error: fn(_) { () },
+    on_warn: None,
+    page_rows: TASK_INDEX_PAGE_ROWS,
+    page_bytes: TASK_INDEX_PAGE_BYTES,
+    coalesce_ms: TASK_INDEX_COALESCE_MS,
+    rate_limit_ms: TASK_INDEX_RATE_LIMIT_MS,
+    page_delay_ms: TASK_INDEX_PAGE_DELAY_MS,
+  }
+
+  run_task_index_sync_loop(driver)
+
+  assert(sent_pages.length() == 5, "expected 5 sends, got " + sent_pages.length().to_string())
+  assert(!sent_pages[0].reset && sent_pages[0].rows.length() == 0, "send 1 is probe")
+  assert(sent_pages[1].reset && sent_pages[1].since == 0L && sent_pages[1].through == 0L && sent_pages[1].rows.length() == 0, "send 2 is empty reset:true")
+  assert(sent_ids[2] == "index_1_1_0_3" && sent_ids[3] == "index_1_1_0_4", "rate_limited retry must use a fresh req_id")
+  assert(recorded_delays.length() == 4, "expected 4 virtual delays")
+  assert(recorded_delays[0] == 300L && recorded_delays[1] == 1000L && recorded_delays[2] == 1000L && recorded_delays[3] == 1000L, "virtual delays match contract")
+  assert(pruned.length() == 2 && pruned[0].1 == 0L && pruned[1].1 == 1L, "prune invoked after caught up")
+}
+
+test "salix_task_index: P2-1 strict held_from_result rejects missing, null, fractional, and negative through" {
+  assert(held_from_result(json::JsonValue::JNull) is None, "non-object rejected")
+  assert(
+    held_from_result(json::JsonValue::JObj([json::field("epoch", json::JsonValue::JNull), json::field("through", json::JsonValue::JInt(0L))])) ==
+    Some(HeldTaskIndex::{ epoch: None, through: 0L }),
+    "null epoch + int 0 accepted",
+  )
+  assert(
+    held_from_result(json::JsonValue::JObj([json::field("epoch", json::JsonValue::JStr("ep1")), json::field("through", json::JsonValue::JInt(7L))])) ==
+    Some(HeldTaskIndex::{ epoch: Some("ep1"), through: 7L }),
+    "string epoch + int 7 accepted",
+  )
+  assert(
+    held_from_result(json::JsonValue::JObj([json::field("epoch", json::JsonValue::JStr("ep1"))])) is None,
+    "missing through rejected",
+  )
+  assert(
+    held_from_result(json::JsonValue::JObj([json::field("epoch", json::JsonValue::JStr("ep1")), json::field("through", json::JsonValue::JNull)])) is None,
+    "null through rejected",
+  )
+  assert(
+    held_from_result(json::JsonValue::JObj([json::field("epoch", json::JsonValue::JStr("ep1")), json::field("through", json::JsonValue::JFloat(1.5))])) is None,
+    "fractional through rejected",
+  )
+  assert(
+    held_from_result(json::JsonValue::JObj([json::field("epoch", json::JsonValue::JStr("ep1")), json::field("through", json::JsonValue::JInt(-1L))])) is None,
+    "negative through rejected",
+  )
+  assert(
+    held_from_result(json::JsonValue::JObj([json::field("epoch", json::JsonValue::JInt(5L)), json::field("through", json::JsonValue::JInt(0L))])) is None,
+    "non-string/null epoch rejected",
+  )
+}
+
+test "salix_task_index: index_page_progress stops on unapplied reset, unchanged data, and repeated behind; allows one rebuild + rate_limited" {
+  let ep = "abcdef0123456789abcdef0123456789"
+  let empty_rows : Array[json::JsonValue] = []
+  let probe = TaskIndexPage::{ epoch: ep, reset: false, since: 4L, through: 4L, rows: empty_rows.to_imm() }
+  let reset_p = TaskIndexPage::{ epoch: ep, reset: true, since: 0L, through: 2L, rows: empty_rows.to_imm() }
+  let empty_reset = TaskIndexPage::{ epoch: ep, reset: true, since: 0L, through: 0L, rows: empty_rows.to_imm() }
+  let data_p = TaskIndexPage::{ epoch: ep, reset: false, since: 2L, through: 4L, rows: empty_rows.to_imm() }
+
+  // Pure progress classification table.
+  assert(index_page_progress(probe, HeldTaskIndex::{ epoch: None, through: 0L }) == IndexPageProgress::Probe, "probe")
+  assert(index_page_progress(reset_p, HeldTaskIndex::{ epoch: Some(ep), through: 2L }) == IndexPageProgress::Reset, "reset adopted")
+  assert(index_page_progress(empty_reset, HeldTaskIndex::{ epoch: Some(ep), through: 0L }) == IndexPageProgress::Reset, "empty reset adopted")
+  assert(index_page_progress(reset_p, HeldTaskIndex::{ epoch: None, through: 0L }) == IndexPageProgress::Stuck, "reset ignored -> stuck")
+  assert(index_page_progress(reset_p, HeldTaskIndex::{ epoch: Some(ep), through: 1L }) == IndexPageProgress::Stuck, "short reset -> stuck")
+  assert(index_page_progress(data_p, HeldTaskIndex::{ epoch: Some(ep), through: 4L }) == IndexPageProgress::Advanced, "data advanced")
+  assert(index_page_progress(data_p, HeldTaskIndex::{ epoch: Some(ep), through: 2L }) == IndexPageProgress::Stuck, "unchanged data -> stuck")
+  assert(index_page_progress(data_p, HeldTaskIndex::{ epoch: None, through: 0L }) == IndexPageProgress::Behind, "other epoch -> behind")
+  assert(index_page_progress(data_p, HeldTaskIndex::{ epoch: Some(ep), through: 1L }) == IndexPageProgress::Behind, "lower cursor -> behind")
+
+  // Helper to run state machine against scripted answers for modes:
+  // 0: reset not adopted (null epoch), 1: short reset (through=1 < 2),
+  // 2: unchanged data page (through==since), 3: two consecutive behinds across rebuild -> stops with index_not_advanced.
+  let rows_two = [
+    station_store::TaskIndexRow::{ thread: 1L, rev: 1L, removed: false, json: "{\"status\":\"in_progress\",\"title\":\"a\"}" },
+    station_store::TaskIndexRow::{ thread: 2L, rev: 2L, removed: false, json: "{\"status\":\"done\",\"title\":\"b\"}" },
+  ].to_imm()
+  let rows_four = [
+    station_store::TaskIndexRow::{ thread: 1L, rev: 1L, removed: false, json: "{\"status\":\"in_progress\",\"title\":\"a\"}" },
+    station_store::TaskIndexRow::{ thread: 2L, rev: 2L, removed: false, json: "{\"status\":\"done\",\"title\":\"b\"}" },
+    station_store::TaskIndexRow::{ thread: 3L, rev: 3L, removed: false, json: "{\"status\":\"in_progress\",\"title\":\"c\"}" },
+    station_store::TaskIndexRow::{ thread: 4L, rev: 4L, removed: false, json: "{\"status\":\"done\",\"title\":\"d\"}" },
+  ].to_imm()
+
+  for mode in [0, 1, 2, 3] {
+    let errors : Array[String] = []
+    let mut step = 0
+    let mut seq = 0
+    let driver = TaskIndexSyncDriver::{
+      snapshot: fn(since, limit, _exp, _rst) {
+        let src = if mode <= 1 { rows_two } else { rows_four }
+        let out : Array[station_store::TaskIndexRow] = []
+        if limit > 0 {
+          for r in src {
+            if r.rev > since && out.length() < limit {
+              out.push(r)
+            }
+          }
+        }
+        Ok(station_store::TaskIndexSnapshot::{ epoch: ep, rev: src.length().to_int64(), rows: out.to_imm() })
+      },
+      prune: fn(_, _) { () },
+      send_page: fn(_req_id, _page) {
+        step = step + 1
+        if mode == 0 {
+          // probe -> null, reset -> still null (Stuck!)
+          TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: None, through: 0L })
+        } else if mode == 1 {
+          // probe -> null, reset(through=2) -> short through=1 (Stuck!)
+          if step == 1 {
+            TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: None, through: 0L })
+          } else {
+            TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 1L })
+          }
+        } else if mode == 2 {
+          // probe -> (ep, 2), data(since=2, through=4) -> unchanged (ep, 2) (Stuck!)
+          TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 2L })
+        } else {
+          // mode 3: probe -> (ep, 2), data(2..4) -> null (Behind #1), reset(0..2) -> (ep, 2), data(2..4) -> null (Behind #2 -> Stuck!)
+          if step == 1 || step == 3 {
+            TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 2L })
+          } else {
+            TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: None, through: 0L })
+          }
+        }
+      },
+      wait_wake: fn() { false },
+      clear_wake: fn() { () },
+      wait_delay: fn(_) { true },
+      is_cancelled: fn() { false },
+      next_req_id: fn() {
+        seq = seq + 1
+        "index_1_1_0_" + seq.to_string()
+      },
+      on_error: fn(e) { errors.push(e) },
+      on_warn: None,
+      page_rows: 2,
+      page_bytes: TASK_INDEX_PAGE_BYTES,
+      coalesce_ms: 0L,
+      rate_limit_ms: 0L,
+      page_delay_ms: 0L,
+    }
+    run_task_index_sync_loop(driver)
+    assert(errors.length() == 1 && errors[0] == "index_not_advanced", "mode " + mode.to_string() + " must stop with index_not_advanced")
+  }
+
+  // Single rebuild + rate_limited retries MUST succeed and reach Idle (prune called).
+  let ok_errors : Array[String] = []
+  let ok_pruned : Array[Int64] = []
+  let mut ok_step = 0
+  let mut ok_seq = 0
+  let ok_driver = TaskIndexSyncDriver::{
+    snapshot: fn(since, limit, _exp, _rst) {
+      let out : Array[station_store::TaskIndexRow] = []
+      if limit > 0 {
+        for r in rows_four {
+          if r.rev > since && out.length() < limit {
+            out.push(r)
+          }
+        }
+      }
+      Ok(station_store::TaskIndexSnapshot::{ epoch: ep, rev: 4L, rows: out.to_imm() })
+    },
+    prune: fn(_, t) { ok_pruned.push(t) },
+    send_page: fn(_req_id, _page) {
+      ok_step = ok_step + 1
+      if ok_step == 1 {
+        // probe -> (ep, 2)
+        TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 2L })
+      } else if ok_step == 2 {
+        // data(2..4) -> null (Behind #1, triggers 1 rebuild)
+        TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: None, through: 0L })
+      } else if ok_step == 3 || ok_step == 4 {
+        // two rate_limited retries during reset must NOT increment stalled
+        TaskIndexSendResult::RateLimited
+      } else if ok_step == 5 {
+        // reset(0..2) -> (ep, 2)
+        TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 2L })
+      } else {
+        // data(2..4) -> (ep, 4) (Advanced -> clears stalled -> Idle + prune)
+        TaskIndexSendResult::Accepted(HeldTaskIndex::{ epoch: Some(ep), through: 4L })
+      }
+    },
+    wait_wake: fn() { false },
+    clear_wake: fn() { () },
+    wait_delay: fn(_) { true },
+    is_cancelled: fn() { false },
+    next_req_id: fn() {
+      ok_seq = ok_seq + 1
+      "index_1_1_0_" + ok_seq.to_string()
+    },
+    on_error: fn(e) { ok_errors.push(e) },
+    on_warn: None,
+    page_rows: 2,
+    page_bytes: TASK_INDEX_PAGE_BYTES,
+    coalesce_ms: 0L,
+    rate_limit_ms: 0L,
+    page_delay_ms: 0L,
+  }
+  run_task_index_sync_loop(ok_driver)
+  assert(ok_errors.length() == 0, "single rebuild + rate_limited must complete cleanly")
+  assert(ok_pruned.length() == 1 && ok_pruned[0] == 4L, "must reach Idle and prune at rev 4")
+}
+
+test "salix_task_index: chats_changed wake adapter survives cap-1 overflow, mid-snapshot writes, and unsubscribe" (_w : World) {
+  let hub = acquire_station_data_hub("")
+  let wake = task_index_chats_wake_subscribe(hub)
+  let gen0 = hub.chats_changed_generation()
+
+  // Burst 50 notifications onto a cap-1 channel without blocking; generation advances monotonically.
+  let mut i = 0
+  while i < 50 {
+    hub.notify_chats_changed(None)
+    i = i + 1
+  }
+  assert(hub.chats_changed_generation() == gen0 + 50, "generation must advance by 50 across coalesced bursts")
+  assert(wake.wait(), "wait must return true immediately when chats_changed_generation > seen_gen")
+
+  // Consumer marks observed generation before snapshot read.
+  wake.clear_pending()
+  // No new notifications -> wait_timeout(0) returns Ok(false).
+  match wake.wait_timeout(0L) {
+    Ok(false) => ()
+    _ => panic("no unseen change should not wake")
+  }
+
+  // Write arrives after clear_pending() while snapshot is in progress -> wait() must catch up immediately.
+  hub.notify_chats_changed(Some("salix:ws_a"))
+  assert(hub.chats_changed_generation() == gen0 + 51, "generation advances by 1")
+  assert(wake.wait(), "generation mismatch after clear_pending must wake immediately for catch-up read")
+
+  wake.clear_pending()
+  wake.unsubscribe()
+  assert(
+    hub.chats_changed_listeners.with_lock(fn(m) { m.length() }) == 0,
+    "unsubscribe must remove chats_changed listener immediately",
+  )
+  assert(!wake.wait(), "unsubscribed wake adapter must return false")
+}

@@ -558,8 +558,7 @@ defmodule CommaWeb.ProactiveEvidence do
   Reads the matter's links with the owner's managed grants and bounded Exa web
   contents. Options:
   - `:web` (default `true`): whether to unfurl public HTTPS web links via Exa.
-  - `:deadline` (monotonic ms): optional per-request deadline forwarded to
-    `RecommendationOAuthSource.member_get/6`.
+  - `:deadline` (monotonic ms): optional deadline for member reads and web page fallback.
   - `:expected_subjects` (`%{source_id => subject}`): when provided, restricts
     managed reads to sources present in the map and verifies that each live
     resolved identity still matches its recorded subject before any mirror or
@@ -605,7 +604,11 @@ defmodule CommaWeb.ProactiveEvidence do
       else
         get = fn
           :web, url ->
-            case Web.contents([url], max_characters: @web_text_chars, receive_timeout: 8_000) do
+            case Web.contents([url],
+                   max_characters: @web_text_chars,
+                   deadline_ms: deadline,
+                   receive_timeout: 8_000
+                 ) do
               {:ok, [page | _]} -> {:ok, page}
               {:ok, []} -> {:error, :empty}
               {:error, reason} -> {:error, reason}

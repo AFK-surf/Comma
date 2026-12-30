@@ -52,9 +52,9 @@ fn ab_error_of(e : Option[String]) -> Option[comma_app_state::AgentBrowserError]
 fn Bridge::agent_browser_fx(self : Bridge, fx : comma_app_state::AgentBrowserFx) -> Unit {
   let send = self.ports.dispatch
   match fx {
-    comma_app_state::AgentBrowserFx::OpenView(ws, agent, session) =>
+    comma_app_state::AgentBrowserFx::OpenView(ws, agent, session, conv, part) =>
       // Empty viewer delegates UUID v4 generation to `Core::uuid_v4()` (seeded from OS CSPRNG `HostInfo.seed`).
-      send(comma_core::CoreCmd::OpenBrowserView(ws, agent, session, ""))
+      send(comma_core::CoreCmd::OpenBrowserView(ws, agent, session, "", conv, part))
     comma_app_state::AgentBrowserFx::CloseView => send(comma_core::CoreCmd::CloseBrowserView)
     comma_app_state::AgentBrowserFx::SelectTab(tab) => send(comma_core::CoreCmd::BrowserViewSelectTab(tab))
     comma_app_state::AgentBrowserFx::Reconnect => send(comma_core::CoreCmd::BrowserViewReconnect)
@@ -81,6 +81,8 @@ fn Bridge::agent_browser_fx(self : Bridge, fx : comma_app_state::AgentBrowserFx)
       }
       send(comma_core::CoreCmd::BrowserViewInput(inp))
     }
+    comma_app_state::AgentBrowserFx::Dialog(action, prompt_text, expected_tab, expected_dialog_id) =>
+      send(comma_core::CoreCmd::BrowserViewDialog(action, prompt_text, expected_tab, expected_dialog_id))
     comma_app_state::AgentBrowserFx::Refresh => send(comma_core::CoreCmd::RefreshSessionBrowser)
   }
 }
@@ -122,14 +124,24 @@ fn Bridge::watch_agent_browser(self : Bridge) -> Unit {
   } else {
     ("", "")
   }
+  // Track active (workspace, conversation) independently of participant discovery so leaving a conversation
+  // always dispatches LeaveConversation (even when an early card opened before participant_id arrived).
+  let conv_target = if conv != "" && ws != "" { (ws, conv) } else { ("", "") }
+  if conv_target != self.agent_browser_conv {
+    let prev_conv = self.agent_browser_conv
+    self.agent_browser_conv = conv_target
+    if prev_conv.1 != "" && prev_conv != conv_target {
+      self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::LeaveConversation))
+    }
+  }
   let target = if conv != "" && part != "" { (ws, conv, part) } else { ("", "", "") }
   if target == self.agent_browser_watch {
     return
   }
   let prev = self.agent_browser_watch
   self.agent_browser_watch = target
-  if prev.1 != "" && prev.1 != target.1 {
-    self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::LeaveConversation))
+  if prev.1 == target.1 && prev.2 != "" && prev.2 != target.2 {
+    self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetHeaderBinding(None)))
   }
   if target.0 != "" {
     send(comma_core::CoreCmd::WatchSessionBrowser(target.0, target.1, target.2))
@@ -161,8 +173,8 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
       if next_binding != cur.header_binding {
         self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetHeaderBinding(next_binding)))
       }
-      // Legacy fallback: if backend entered `handoff_pending` without a pending `browser_control` request card,
-      // auto-open Floating once per browser session.
+      // Fallback when backend enters `handoff_pending` before/without a `browser_control` request card:
+      // auto-open Inline in the chat column once per browser session (never auto-pop Floating).
       if b.control == "handoff_pending" {
         let bkey = ws_now + ":" + b.agent_id + ":" + b.session_id
         let cur_after = signals::untracked(fn() { self.model.agent_browser.get() })
@@ -175,8 +187,6 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
     None =>
       if core.session_browser_server_empty() {
         self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseOwnedBrowser(conv_now, part_now)))
-      } else if self.agent_browser_watch.0 == "" {
-        self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::LeaveConversation))
       }
   }
   let (gone_seq, gone_key) = core.gone_browser_view()
@@ -193,15 +203,26 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
       for t in v.tabs {
         tabs.push(comma_app_state::AgentBrowserTab::{ tab_id: t.tab_id, title: t.title, url: t.url })
       }
-      let (has_frame, frame_width, frame_height, frame_seq, frame_data) = match v.frame {
-        Some(f) => (true, f.width, f.height, f.seq, f.data)
-        None => (false, 1280.0, 720.0, 0, "")
+      let (has_frame, frame_tab, frame_width, frame_height, frame_seq, frame_data, frame_bytes) = match v.frame {
+        Some(f) => (true, f.tab_id, f.width, f.height, f.seq, f.data, f.bytes)
+        None => (false, "", 1280.0, 720.0, 0, "", Bytes::new(0))
+      }
+      let dialog = match v.dialog {
+        Some(d) => Some(comma_app_state::AgentBrowserDialog::{
+          id: d.id,
+          kind: d.kind,
+          message: d.message,
+          default_prompt: d.default_prompt,
+        })
+        None => None
       }
       self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(
         comma_app_state::AgentBrowserState::{
           header_binding: cur2.header_binding,
           binding: cur2.binding,
           active_inline: cur2.active_inline,
+          active_inline_mount_id: cur2.active_inline_mount_id,
+          inline_fallback_open: cur2.inline_fallback_open,
           docked_bindings: cur2.docked_bindings,
           place: cur2.place,
           spot: cur2.spot,
@@ -212,14 +233,37 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
           error: ab_error_of(v.error),
           storage_error: v.storage_error,
           pending: v.pending,
+          dialog_pending: v.dialog_pending,
           has_frame,
+          frame_tab,
           frame_width,
           frame_height,
           frame_seq,
           frame_data,
+          frame_bytes,
+          dialog,
+          restored_text: v.restored_text,
+          restored_binding: v.restored_binding,
+          restored_tab: v.restored_tab,
+          restored_text_seq: v.restored_text_seq,
         }
       )))
     }
-    None => ()
+    None =>
+      if cur2.has_frame || cur2.tabs.length() > 0 || cur2.tab != "" || cur2.controlling || cur2.dialog is Some(_) || cur2.dialog_pending {
+        self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(
+          comma_app_state::AgentBrowserState::{
+            ..comma_app_state::agent_browser_empty(),
+            header_binding: cur2.header_binding,
+            binding: cur2.binding,
+            active_inline: cur2.active_inline,
+            active_inline_mount_id: cur2.active_inline_mount_id,
+            inline_fallback_open: cur2.inline_fallback_open,
+            docked_bindings: cur2.docked_bindings,
+            place: cur2.place,
+            spot: cur2.spot,
+          }
+        )))
+      }
   }
 }

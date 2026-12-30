@@ -352,7 +352,7 @@ fn tray_chat_any_wanted(wanted : (String) -> Bool) -> Bool {
       return true
     }
   }
-  false
+  tray_chat_win_any_wanted(wanted)
 }
 
 fn tray_chat_shots(dir : String, wanted : (String) -> Bool) -> Int {
@@ -508,6 +508,8 @@ fn tray_chat_shots(dir : String, wanted : (String) -> Bool) -> Int {
 
   // PR2 M1 voice call shots (fictional data, light & dark) + real-speed film (light).
   failed += tray_chat_call_shots(dir, wanted)
+  // W2-2 Windows tray chat panel shots (before/after, 2x & 3x, 4 edges + overflow, filmstrips, reduced motion, 60fps MP4).
+  failed += tray_chat_win_shots(dir, wanted)
   comma_ui::set_dark(prev_dark)
   comma_ui::set_theme(prev_theme)
   failed
@@ -1415,6 +1417,587 @@ fn tray_chat_call_fly_shots(dir : String, wanted : (String) -> Bool) -> Int {
         film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
         if !ok { failed += 1 }
       }
+    }
+  }
+  failed
+}
+
+// =============================================================================
+// Windows Tray Chat (W2-2) offscreen shots & 60fps real-speed films
+// (solid fallback over fake Windows 11 desktop + taskbar / overflow flyout, fictional data)
+// =============================================================================
+
+fn tray_chat_win_shot_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    w=comma_app::TRAY_CHAT_WIDTH,
+    h=comma_app::TRAY_CHAT_EXPANDED_HEIGHT,
+    platform=comma_app_state::Platform::Windows,
+    tasks=[],
+  )
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{
+      id: "m-win-p0",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 420000L,
+      parts: [comma_app_state::Part::Said("Morning — can we review the Q4 timeline before lunch?")],
+    },
+    comma_app_state::Message::{
+      id: "m-win-p1",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 360000L,
+      parts: [comma_app_state::Part::Markdown("Sure. Design sign-off is green and QA starts staging verification at 2pm.")],
+    },
+    comma_app_state::Message::{
+      id: "m-win-0",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 180000L,
+      parts: [comma_app_state::Part::Said("Can you pull together the Q4 launch checklist before tomorrow's sync?")],
+    },
+    comma_app_state::Message::{
+      id: "m-win-1",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 120000L,
+      parts: [comma_app_state::Part::Markdown("I drafted the Q4 checklist with 3 open items:\n\n- Release notes review\n- Staging smoke pass\n- Pricing copy sign-off")],
+    },
+    comma_app_state::Message::{
+      id: "m-win-2",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 90000L,
+      parts: [comma_app_state::Part::Said("Great — keep the staging smoke pass at the top and flag any blockers.")],
+    },
+    comma_app_state::Message::{
+      id: "m-win-3",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 60000L,
+      parts: [comma_app_state::Part::Markdown("Done. Ready whenever you want to pick up the Q4 notes.")],
+    },
+  ]))
+  m
+}
+
+fn tray_chat_win_taskbar_backdrop(root : view::View, dark : Bool, edge : String, w : Double, h : Double) -> Unit {
+  let desk_bg = if dark { 0x161B24FFL } else { 0xD8E2F0FFL }
+  let bar_bg = if dark { 0x1D2026F2L } else { 0xF3F6FAF2L }
+  let bar_edge = if dark { 0xFFFFFF1AL } else { 0x00000018L }
+  let tray_hi_bg = if dark { 0xFFFFFF22L } else { 0x00000014L }
+  let icon_ink = if dark { 0xF2F2F2FFL } else { 0x1F1F1FFFL }
+  let clock_ink = if dark { 0xD0D5DDFFL } else { 0x344054FFL }
+  let _ = root.fill().ground(view::Live::Is(desk_bg))
+
+  if edge == "top" {
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(48.0)))
+        .ground(view::Live::Is(bar_bg))
+        .edge(view::Live::Is((1.0, bar_edge)))
+        .points(view::Live::Is(false))
+      let _ = bar.box(fn(hi : view::View) -> Unit {
+        let _ = hi
+          .over(view::Live::Is(true), edges=(Some(w - 102.0), Some(8.0), None, None))
+          .size(32.0, 32.0)
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::Is(tray_hi_bg))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .points(view::Live::Is(false))
+        let _ = comma_ui::product_mark_node(hi, side=16.0, ink=fn() { icon_ink }, label="")
+      })
+      let _ = bar.box(fn(clk : view::View) -> Unit {
+        let _ = clk
+          .over(view::Live::Is(true), edges=(None, Some(15.0), Some(14.0), None))
+          .points(view::Live::Is(false))
+        let _ = comma_app::words_node(clk, fn() { "12:00" }, comma_tokens::type_small, fn() { clock_ink }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+    })
+  } else if edge == "left" {
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+        .width(view::Live::Is(Some(62.0)))
+        .ground(view::Live::Is(bar_bg))
+        .edge(view::Live::Is((1.0, bar_edge)))
+        .points(view::Live::Is(false))
+      let _ = bar.box(fn(hi : view::View) -> Unit {
+        let _ = hi
+          .over(view::Live::Is(true), edges=(Some(15.0), None, None, Some(52.0)))
+          .size(32.0, 32.0)
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::Is(tray_hi_bg))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .points(view::Live::Is(false))
+        let _ = comma_ui::product_mark_node(hi, side=16.0, ink=fn() { icon_ink }, label="")
+      })
+      let _ = bar.box(fn(clk : view::View) -> Unit {
+        let _ = clk
+          .over(view::Live::Is(true), edges=(Some(14.0), None, None, Some(16.0)))
+          .points(view::Live::Is(false))
+        let _ = comma_app::words_node(clk, fn() { "12:00" }, comma_tokens::type_small, fn() { clock_ink }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+    })
+  } else if edge == "right" {
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+        .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+        .width(view::Live::Is(Some(62.0)))
+        .ground(view::Live::Is(bar_bg))
+        .edge(view::Live::Is((1.0, bar_edge)))
+        .points(view::Live::Is(false))
+      let _ = bar.box(fn(hi : view::View) -> Unit {
+        let _ = hi
+          .over(view::Live::Is(true), edges=(Some(15.0), None, None, Some(52.0)))
+          .size(32.0, 32.0)
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::Is(tray_hi_bg))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .points(view::Live::Is(false))
+        let _ = comma_ui::product_mark_node(hi, side=16.0, ink=fn() { icon_ink }, label="")
+      })
+      let _ = bar.box(fn(clk : view::View) -> Unit {
+        let _ = clk
+          .over(view::Live::Is(true), edges=(Some(14.0), None, None, Some(16.0)))
+          .points(view::Live::Is(false))
+        let _ = comma_app::words_node(clk, fn() { "12:00" }, comma_tokens::type_small, fn() { clock_ink }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+    })
+  } else {
+    // Bottom taskbar (default Windows 11, also used beneath overflow flyout).
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+        .height(view::Live::Is(Some(48.0)))
+        .ground(view::Live::Is(bar_bg))
+        .edge(view::Live::Is((1.0, bar_edge)))
+        .points(view::Live::Is(false))
+      if edge == "overflow" {
+        let _ = bar.box(fn(chev : view::View) -> Unit {
+          let _ = chev
+            .over(view::Live::Is(true), edges=(Some(w - 118.0), Some(8.0), None, None))
+            .size(28.0, 32.0)
+            .radius(view::Live::Is(6.0))
+            .ground(view::Live::Is(tray_hi_bg))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .points(view::Live::Is(false))
+          let _ = comma_app::words_node(chev, fn() { "^" }, comma_tokens::type_small, fn() { icon_ink }, weight=comma_tokens::weight_semibold, max_lines=1)
+        })
+      } else {
+        let _ = bar.box(fn(hi : view::View) -> Unit {
+          let _ = hi
+            .over(view::Live::Is(true), edges=(Some(w - 102.0), Some(8.0), None, None))
+            .size(32.0, 32.0)
+            .radius(view::Live::Is(6.0))
+            .ground(view::Live::Is(tray_hi_bg))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .points(view::Live::Is(false))
+          let _ = comma_ui::product_mark_node(hi, side=16.0, ink=fn() { icon_ink }, label="")
+        })
+      }
+      let _ = bar.box(fn(clk : view::View) -> Unit {
+        let _ = clk
+          .over(view::Live::Is(true), edges=(None, Some(15.0), Some(14.0), None))
+          .points(view::Live::Is(false))
+        let _ = comma_app::words_node(clk, fn() { "12:00" }, comma_tokens::type_small, fn() { clock_ink }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+    })
+    if edge == "overflow" {
+      // Floating Windows 11 overflow tray flyout box above the taskbar chevron, with Comma icon highlighted.
+      let fly_bg = if dark { 0x262930F5L } else { 0xFBFDFEF5L }
+      let fly_border = if dark { 0xFFFFFF22L } else { 0x0000001CL }
+      let slot_bg = if dark { 0xFFFFFF12L } else { 0x0000000AL }
+      let _ = root.box(fn(fly : view::View) -> Unit {
+        let _ = fly
+          .over(view::Live::Is(true), edges=(Some(w - 144.0), Some(h - 48.0 - 76.0), None, None))
+          .size(116.0, 68.0)
+          .radius(view::Live::Is(comma_app::TRAY_CARD_RADIUS_WINDOWS))
+          .ground(view::Live::Is(fly_bg))
+          .edge(view::Live::Is((1.0, fly_border)))
+          .points(view::Live::Is(false))
+        let _ = fly.box(fn(s0 : view::View) -> Unit {
+          let _ = s0
+            .over(view::Live::Is(true), edges=(Some(12.0), Some(18.0), None, None))
+            .size(32.0, 32.0)
+            .radius(view::Live::Is(6.0))
+            .ground(view::Live::Is(slot_bg))
+            .points(view::Live::Is(false))
+        })
+        let _ = fly.box(fn(s1 : view::View) -> Unit {
+          let _ = s1
+            .over(view::Live::Is(true), edges=(Some(52.0), Some(18.0), None, None))
+            .size(32.0, 32.0)
+            .radius(view::Live::Is(6.0))
+            .ground(view::Live::Is(tray_hi_bg))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .points(view::Live::Is(false))
+          let _ = comma_ui::product_mark_node(s1, side=16.0, ink=fn() { icon_ink }, label="")
+        })
+      })
+    }
+  }
+}
+
+fn tray_chat_win_before_menu_canvas(dark : Bool, w : Double, h : Double) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let m = tray_chat_win_shot_model()
+    let now = comma_app_state::fixture_now_ms
+    m.act(comma_app_state::AppAction::TasksLoaded([
+      comma_app_state::TaskItem::{
+        id: "t-win-1",
+        title: "Review Q4 launch checklist",
+        state: comma_app_state::TaskState::InProgress,
+        assignee: "p-lin",
+        priority: 2,
+        updated_ms: now - 45000L,
+        report: "",
+      },
+    ]))
+    tray_chat_win_taskbar_backdrop(root, dark, "bottom", w, h)
+    let extras = comma_app::TrayMenuExtras::{
+      product_name: "Comma",
+      open_keys: "Ctrl+Shift+Space",
+      point_to_ask_enabled: true,
+      point_to_ask_hint: "Alt+Shift+P",
+      quick_chat_enabled: true,
+      quick_chat_hint: "Ctrl+Shift+K",
+      quick_cua: None,
+      usage_refreshing: false,
+      usage_refresh_failed: false,
+      now_ms: now,
+    }
+    let menu_w = comma_app::TRAY_MENU_WIDTH_WINDOWS + comma_app::TRAY_SHADOW_PAD * 2.0
+    let left_x = w - menu_w - 8.0 + comma_app::TRAY_SHADOW_PAD
+    let _ = root.box(fn(slot : view::View) -> Unit {
+      let _ = slot
+        .over(view::Live::Is(true), edges=(Some(left_x - comma_app::TRAY_SHADOW_PAD), None, None, Some(48.0 + 8.0 - comma_app::TRAY_SHADOW_PAD)))
+        .width(view::Live::Is(Some(menu_w)))
+      comma_app::tray_menu_tree(
+        slot,
+        m,
+        fn() { extras },
+        fn(_act) { () },
+        shadow_pad=comma_app::TRAY_SHADOW_PAD,
+        max_height=fn() { h - 48.0 - 16.0 },
+        open_rev=fn() { 1 },
+        visible=fn() { true },
+      )
+    })
+  }
+}
+
+fn tray_chat_win_shot_canvas(
+  dark : Bool,
+  edge : String,
+  w : Double,
+  h : Double,
+  panel_x : Double,
+  panel_y : Double,
+  expanded_h : Double,
+  anchor_bottom : Bool,
+  open_at_ms~ : Double = -1.0,
+  close_at_ms~ : Double = -1.0,
+) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let m = tray_chat_win_shot_model()
+    let open_sig = signals::signal(open_at_ms < 0.0)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(if open_at_ms < 0.0 { 1 } else { 0 })
+    rev_sig.set_broadcast(true)
+    let p = comma_app::TrayChatWinPlacement::{
+      win_x: 0.0,
+      win_y: 0.0,
+      win_w: w,
+      win_h: h,
+      panel_x,
+      panel_y,
+      panel_w: comma_app::TRAY_CHAT_WIDTH,
+      expanded_h,
+      anchor_bottom,
+      scale: 2.0,
+    }
+    let place_sig = signals::signal(p)
+    place_sig.set_broadcast(true)
+    if open_at_ms >= 0.0 {
+      let _ = ui::after(root, open_at_ms, fn() {
+        comma_ui::cause(fn() {
+          rev_sig.set(1)
+          open_sig.set(true)
+        })
+      })
+    }
+    if close_at_ms >= 0.0 {
+      let _ = ui::after(root, close_at_ms, fn() {
+        comma_ui::cause(fn() { open_sig.set(false) })
+      })
+    }
+    tray_chat_win_taskbar_backdrop(root, dark, edge, w, h)
+    let cbs = comma_app::TrayChatWinCallbacks::{
+      ..comma_app::tray_chat_win_callbacks_noop,
+      on_dismiss: fn() { comma_ui::cause(fn() { open_sig.set(false) }) },
+    }
+    let _ = root.box(fn(host : view::View) -> Unit {
+      let _ = host.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      comma_app::tray_chat_win_tree(
+        host,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { true },
+        cbs,
+        backdrop=false,
+      )
+    })
+  }
+}
+
+fn tray_chat_win_any_wanted(wanted : (String) -> Bool) -> Bool {
+  for mode in ["light", "dark"] {
+    for name in [
+      "tray-chat-win-before-menu-\{mode}",
+      "tray-chat-win-compact-\{mode}",
+      "tray-chat-win-compact-\{mode}-3x",
+      "tray-chat-win-peek-\{mode}",
+      "tray-chat-win-peek-\{mode}-3x",
+      "tray-chat-win-expanded-\{mode}",
+      "tray-chat-win-expanded-\{mode}-3x",
+    ] {
+      if wanted(name) {
+        return true
+      }
+    }
+  }
+  for edge in ["bottom", "top", "left", "right", "overflow"] {
+    if wanted("tray-chat-win-edge-\{edge}-light") {
+      return true
+    }
+  }
+  for tag in ["000", "033", "067", "100", "150", "200", "300", "500"] {
+    if wanted("tray-chat-win-expand-\{tag}ms-light") || wanted("tray-chat-win-fold-\{tag}ms-light") {
+      return true
+    }
+  }
+  for name in [
+    "tray-chat-win-reduced-open-000ms-light",
+    "tray-chat-win-reduced-expand-000ms-light",
+    "tray-chat-win-m1",
+    "tray-chat-win-m1-reduced",
+  ] {
+    if wanted(name) {
+      return true
+    }
+  }
+  false
+}
+
+fn tray_chat_win_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  if !tray_chat_win_any_wanted(wanted) {
+    return 0
+  }
+  let mut failed = 0
+  let w_bot = 388.0
+  let h_before = 440.0
+  let h_compact = 292.0
+  let h_expanded = 716.0
+  let px_bot = 24.0
+  let py_compact = 16.0
+  let exp_h_compact = 220.0
+  let py_expanded = 20.0
+  let exp_h_full = comma_app::TRAY_CHAT_EXPANDED_HEIGHT
+  let hover_x = (px_bot + 170.0).to_int()
+  let hover_y = (py_compact + exp_h_compact - 60.0).to_int()
+
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+    // Before: today's Windows left-click tray menu over the same bottom taskbar.
+    let before_name = "tray-chat-win-before-menu-\{mode}"
+    if wanted(before_name) {
+      let path = "\{dir}/\{before_name}.png"
+      let ok = film::picture(
+        tray_chat_win_before_menu_canvas(dark, w_bot, h_before),
+        path=path, w=w_bot, h=h_before, scale=2.0, dark=dark, at=300.0, theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    // After core states at 2x and 3x.
+    for sc_pair in [(2.0, ""), (3.0, "-3x")] {
+      let (sc, suf) = sc_pair
+      let c_name = "tray-chat-win-compact-\{mode}\{suf}"
+      if wanted(c_name) {
+        let path = "\{dir}/\{c_name}.png"
+        let ok = film::picture(
+          tray_chat_win_shot_canvas(dark, "bottom", w_bot, h_compact, px_bot, py_compact, exp_h_compact, true),
+          path=path, w=w_bot, h=h_compact, scale=sc, dark=dark, at=400.0, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+      let p_name = "tray-chat-win-peek-\{mode}\{suf}"
+      if wanted(p_name) {
+        let path = "\{dir}/\{p_name}.png"
+        let script = "wait 250\nmove \{hover_x} \{hover_y}\nwait 350"
+        let ok = film::picture(
+          tray_chat_win_shot_canvas(dark, "bottom", w_bot, h_compact, px_bot, py_compact, exp_h_compact, true),
+          path=path, w=w_bot, h=h_compact, scale=sc, dark=dark, script=script, at=650.0, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+      let e_name = "tray-chat-win-expanded-\{mode}\{suf}"
+      if wanted(e_name) {
+        let path = "\{dir}/\{e_name}.png"
+        let script = "wait 200\ntap " + comma_app::msg("router_chat_expand") + "\nmove 4 4\nwait 600"
+        let ok = film::picture(
+          tray_chat_win_shot_canvas(dark, "bottom", w_bot, h_expanded, px_bot, py_expanded, exp_h_full, true),
+          path=path, w=w_bot, h=h_expanded, scale=sc, dark=dark, script=script, at=850.0, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+  }
+
+  // Four taskbar edges + overflow point anchor (light, 2x).
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+  let expand_script = "wait 200\ntap " + comma_app::msg("router_chat_expand") + "\nmove 4 4\nwait 600"
+  let edge_specs : Array[(String, Double, Double, Double, Double, Double, Bool)] = [
+    ("bottom", w_bot, h_expanded, px_bot, py_expanded, exp_h_full, true),
+    ("top", w_bot, h_expanded, px_bot, 56.0, exp_h_full, false),
+    ("left", 450.0, 700.0, 70.0, 40.0, exp_h_full, true),
+    ("right", 450.0, 700.0, 40.0, 40.0, exp_h_full, true),
+    ("overflow", 420.0, 720.0, 56.0, 32.0, 560.0, true),
+  ]
+  for spec in edge_specs {
+    let (edge, cw, ch, px, py, eh, ab) = spec
+    let name = "tray-chat-win-edge-\{edge}-light"
+    if wanted(name) {
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(
+        tray_chat_win_shot_canvas(false, edge, cw, ch, px, py, eh, ab),
+        path=path, w=cw, h=ch, scale=2.0, dark=false, script=expand_script, at=850.0, theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+  }
+
+  // Expand / fold filmstrips (light, 2x): {000,033,067,100,150,200,300,500}ms matching macOS naming.
+  let strip_times : Array[(Int, String)] = [
+    (0, "000"), (33, "033"), (67, "067"), (100, "100"),
+    (150, "150"), (200, "200"), (300, "300"), (500, "500"),
+  ]
+  let win_expand_script = "tap " + comma_app::msg("router_chat_expand") + "\nmove 4 4"
+  let win_fold_prepare = "wait 250\ntap " + comma_app::msg("router_chat_expand") + "\nmove 4 4\nwait 600"
+  let win_fold_script = "tap " + comma_app::msg("router_chat_restore") + "\nmove 4 4"
+  for pair in strip_times {
+    let (ms, tag) = pair
+    let ex_name = "tray-chat-win-expand-\{tag}ms-light"
+    if wanted(ex_name) {
+      let path = "\{dir}/\{ex_name}.png"
+      let ok = film::picture(
+        tray_chat_win_shot_canvas(false, "bottom", w_bot, h_expanded, px_bot, py_expanded, exp_h_full, true),
+        path=path, w=w_bot, h=h_expanded, scale=2.0, dark=false,
+        prepare="wait 250", script=win_expand_script, at=ms.to_double(), theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let fo_name = "tray-chat-win-fold-\{tag}ms-light"
+    if wanted(fo_name) {
+      let path = "\{dir}/\{fo_name}.png"
+      let ok = film::picture(
+        tray_chat_win_shot_canvas(false, "bottom", w_bot, h_expanded, px_bot, py_expanded, exp_h_full, true),
+        path=path, w=w_bot, h=h_expanded, scale=2.0, dark=false,
+        prepare=win_fold_prepare, script=win_fold_script, at=ms.to_double(), theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+  }
+
+  // Reduced-motion stills (light, 2x): 0 ms open and 0 ms expand.
+  if wanted("tray-chat-win-reduced-open-000ms-light") {
+    ui::set_reduced_motion(Some(true))
+    let path = "\{dir}/tray-chat-win-reduced-open-000ms-light.png"
+    let ok = film::picture(
+      tray_chat_win_shot_canvas(false, "bottom", w_bot, h_compact, px_bot, py_compact, exp_h_compact, true),
+      path=path, w=w_bot, h=h_compact, scale=2.0, dark=false, at=0.0, theme=comma_ui::ui_theme,
+    )
+    ui::set_reduced_motion(None)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  if wanted("tray-chat-win-reduced-expand-000ms-light") {
+    ui::set_reduced_motion(Some(true))
+    let path = "\{dir}/tray-chat-win-reduced-expand-000ms-light.png"
+    let ok = film::picture(
+      tray_chat_win_shot_canvas(false, "bottom", w_bot, h_expanded, px_bot, py_expanded, exp_h_full, true),
+      path=path, w=w_bot, h=h_expanded, scale=2.0, dark=false,
+      prepare="wait 100", script=win_expand_script, at=16.0, theme=comma_ui::ui_theme,
+    )
+    ui::set_reduced_motion(None)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+
+  // 60fps real-speed MP4s (`COMMA_SHOTS_FILM=1`): open -> type -> send to expand -> Esc close.
+  if comma_ui_shots_film() {
+    let comp_x = (px_bot + 140.0).to_int()
+    let comp_y = (py_expanded + exp_h_full - 28.0).to_int()
+    let m1_script = [
+      "wait 350",
+      "tapxy \{comp_x} \{comp_y}",
+      "wait 100",
+      "type Summarize Q4 smoke results",
+      "wait 250",
+      "enter",
+      "wait 950",
+      "key escape",
+      "wait 350",
+    ].join("\n")
+    if wanted("tray-chat-win-m1") {
+      let out = "\{dir}/tray-chat-win-m1.mp4"
+      let ok = film::film(
+        tray_chat_win_shot_canvas(false, "bottom", w_bot, h_expanded, px_bot, py_expanded, exp_h_full, true, open_at_ms=120.0),
+        script=m1_script,
+        out=out,
+        w=w_bot,
+        h=h_expanded,
+        scale=2.0,
+        dark=false,
+        theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    if wanted("tray-chat-win-m1-reduced") {
+      ui::set_reduced_motion(Some(true))
+      let out = "\{dir}/tray-chat-win-m1-reduced.mp4"
+      let ok = film::film(
+        tray_chat_win_shot_canvas(false, "bottom", w_bot, h_expanded, px_bot, py_expanded, exp_h_full, true, open_at_ms=120.0),
+        script=m1_script,
+        out=out,
+        w=w_bot,
+        h=h_expanded,
+        scale=2.0,
+        dark=false,
+        theme=comma_ui::ui_theme,
+      )
+      ui::set_reduced_motion(None)
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
     }
   }
   failed

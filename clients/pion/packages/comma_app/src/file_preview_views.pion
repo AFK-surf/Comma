@@ -526,7 +526,11 @@ pub fn data_table_node(parent : view::View, m : comma_app_state::AppModel, t : P
 fn table_row_node(parent : view::View, m : comma_app_state::AppModel, t : ParsedTable, r : Int, number_w : Double, fill : Int) -> Unit {
   let head = r < 0
   let _ = parent.box(fn(row : view::View) -> Unit {
-    let _ = row.row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Row, label=if head { "header" } else { "\{r + 1}" }))))
+    let _ = row.row(view::Live::Is(true)).says(if head {
+      view::Live::By(fn() { Some(view::said(view::Role::Row, label=msg("file_preview_table_header"))) })
+    } else {
+      view::Live::Is(Some(view::said(view::Role::Row, label="\{r + 1}")))
+    })
     if head {
       let _ = row.order(view::Live::Is(-1)).sticky(view::Live::Is(Some(0.0)))
     }

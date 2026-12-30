@@ -39,7 +39,9 @@ defmodule BillingStripe.API do
               {:ok, term()} | {:error, term()}
   @callback update_customer(binary(), map(), keyword()) :: {:ok, term()} | {:error, term()}
   @callback retrieve_customer(binary(), map(), keyword()) :: {:ok, term()} | {:error, term()}
-  @optional_callbacks create_setup_intent: 2,
+  @callback update_price(binary(), map(), keyword()) :: {:ok, term()} | {:error, term()}
+  @optional_callbacks update_price: 3,
+                      create_setup_intent: 2,
                       create_payment_intent: 2,
                       retrieve_payment_method: 3,
                       update_customer: 3,

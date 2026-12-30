@@ -201,14 +201,15 @@ defmodule SalixWeb.StationLLM do
   defp client_tool_choice?(choice) when choice in [nil, "auto", "none", "required"], do: true
   defp client_tool_choice?(choice), do: client_tool?(choice)
 
-  defp client_tool?(%{"type" => "tool_search", "execution" => "client"}), do: true
+  @doc "Whether the client runs a Responses tool, so the provider bills nothing for it."
+  def client_tool?(%{"type" => "tool_search", "execution" => "client"}), do: true
 
-  defp client_tool?(%{"type" => "namespace", "tools" => tools}) when is_list(tools) do
+  def client_tool?(%{"type" => "namespace", "tools" => tools}) when is_list(tools) do
     Enum.all?(tools, &match?(%{"type" => type} when type in ~w(function custom), &1))
   end
 
-  defp client_tool?(%{"type" => type}), do: type in @client_tools
-  defp client_tool?(_tool), do: false
+  def client_tool?(%{"type" => type}), do: type in @client_tools
+  def client_tool?(_tool), do: false
 
   defp provider_body(body, template) do
     limit = template["max_tokens"] || @default_max_output_tokens
@@ -481,7 +482,8 @@ defmodule SalixWeb.StationLLM do
     |> Map.new()
   end
 
-  defp billing_owner(%{tenant_id: tenant, group_id: group}) do
+  @doc "The billing owner of a Group, as the meter names it."
+  def billing_owner(%{tenant_id: tenant, group_id: group}) do
     with {:ok, record} <- Groups.get_for_runtime(group, tenant),
          %{"billing_account_id" => account_id} = owner <- record["billing_owner"],
          true <- is_binary(account_id) and account_id != "" do

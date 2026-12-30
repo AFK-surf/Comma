@@ -1,0 +1,1177 @@
+// Salix `task.index` wire encoder, 60 KiB page budgeter, and per-connection sync state machine.
+// Strictly aligned with `20261230-salix-task-index-contract.md` and `SalixStore.StationTaskIndex`.
+
+import "fs"
+import "host_runtime"
+import "json"
+import "station_store"
+import "thread"
+
+pub let TASK_INDEX_PAGE_ROWS : Int = 200
+pub let TASK_INDEX_PAGE_BYTES : Int = 60 * 1024
+pub let TASK_INDEX_MAX_EPOCH_BYTES : Int = 64
+pub let TASK_INDEX_MAX_TEXT_BYTES : Int = 200
+pub let TASK_INDEX_MAX_RUNTIME_BYTES : Int = 40
+pub let TASK_INDEX_MAX_MODEL_BYTES : Int = 120
+pub let TASK_INDEX_MAX_LABELS : Int = 20
+pub let TASK_INDEX_MAX_LABEL_BYTES : Int = 128
+pub let TASK_INDEX_MAX_TITLE_CHARS : Int = 120
+pub let TASK_INDEX_REQUEST_TIMEOUT_MS : Int64 = 30000L
+pub let TASK_INDEX_RATE_LIMIT_MS : Int64 = 1000L
+pub let TASK_INDEX_PAGE_DELAY_MS : Int64 = 300L
+pub let TASK_INDEX_COALESCE_MS : Int64 = 1000L
+pub let TASK_INDEX_BEHIND_MOST : Int = 2
+
+/// Progress classification of Salix's `HeldTaskIndex` answer to a sent `TaskIndexPage`
+/// (ported from Monoid `comma_index_io.pion:index_page_progress`).
+#derive(Eq)
+pub enum IndexPageProgress {
+  Probe
+  Reset
+  Advanced
+  Behind
+  Stuck
+}
+
+/// Classify whether Salix's answer `held` advanced past `page`:
+/// - A probe (`!reset && through <= since`, or empty epoch) only queries state.
+/// - Any other page must leave Salix holding at least `page.through` in `page.epoch`.
+/// - A `reset` not adopted (`epoch` mismatch or `held.through < page.through`), or a data page
+///   answered with the exact same `since` cursor, is `Stuck` (retrying would spin forever).
+/// - Holding another epoch or `< page.since` on a non-reset page is `Behind` (one rebuild allowed).
+pub fn index_page_progress(page : TaskIndexPage, held : HeldTaskIndex) -> IndexPageProgress {
+  if page.epoch == "" {
+    return IndexPageProgress::Probe
+  }
+  if !page.reset && page.through <= page.since {
+    return IndexPageProgress::Probe
+  }
+  let same = match held.epoch {
+    Some(e) => e == page.epoch
+    None => false
+  }
+  if same && held.through >= page.through {
+    return if page.reset { IndexPageProgress::Reset } else { IndexPageProgress::Advanced }
+  }
+  if page.reset || (same && held.through == page.since) {
+    return IndexPageProgress::Stuck
+  }
+  IndexPageProgress::Behind
+}
+
+/// What Salix reports it currently holds for this station's Task index.
+#derive(Eq)
+pub struct HeldTaskIndex {
+  pub epoch : Option[String]
+  pub through : Int64
+}
+
+/// One encoded `task.index` page ready to send as `params`.
+pub struct TaskIndexPage {
+  pub epoch : String
+  pub reset : Bool
+  pub since : Int64
+  pub through : Int64
+  pub rows : ImmArray[json::JsonValue]
+}
+
+/// Resolve the `task_index` reader scope and stable `receiver_id` (P0-1):
+/// - Desktop instances (`is_desktop_instance == true`): strictly parse `<id>.json` with
+///   `parse_instance_filename` -> `DesktopHost("salix:<id>")`. Invalid/missing filename fails closed.
+/// - Own/Workload connectors sharing `<data_dir>` with desktop instances (`SharedWithDesktop` or
+///   `<data_dir>/connector/instances` exists): strictly `OwnSalixOnly` (`host = 'salix'`), never leaking
+///   desktop workspace tasks.
+/// - Explicitly exclusive own/Workload connectors (`exclusive_task_index_db` or `ExclusiveOwn` AND not
+///   shared with desktop): `ExclusiveFull`.
+/// - Ambiguous/unknown DB sharing mode: fails closed (neither advertises `task_index: 1` nor syncs).
+pub fn resolve_task_index_scope(
+  w : World,
+  cfg : ConnectorConfig,
+  hub : StationDataHub,
+) -> Result[(station_store::TaskIndexReadScope, String), String] {
+  if cfg.is_desktop_instance {
+    let trimmed = cfg.config_path.trim()
+    if trimmed == "" {
+      return Err("desktop instance missing config_path for task_index host")
+    }
+    let base = basename_for_platform(trimmed, fs::is_windows())
+    match parse_instance_filename(base) {
+      Some(id) => {
+        let h = "salix:" + id
+        return Ok((station_store::TaskIndexReadScope::DesktopHost(h), h))
+      }
+      None => return Err("desktop instance config filename is invalid for task_index host: " + base)
+    }
+  }
+  let mode = hub.db_sharing_mode()
+  let has_instances_dir = if hub.data_dir != "" {
+    let inst_dir = fs::join(fs::join(hub.data_dir, "connector"), "instances")
+    match fs::try_stat(w, inst_dir) {
+      Ok(Some(_)) => true
+      _ => false
+    }
+  } else {
+    false
+  }
+  if mode == StationDbSharingMode::SharedWithDesktop || has_instances_dir {
+    return Ok((station_store::TaskIndexReadScope::OwnSalixOnly, "salix"))
+  }
+  if cfg.exclusive_task_index_db || mode == StationDbSharingMode::ExclusiveOwn {
+    return Ok((station_store::TaskIndexReadScope::ExclusiveFull, "salix"))
+  }
+  Err("task_index db sharing mode is unknown; refusing full-table assumption")
+}
+
+/// Build a globally unique, non-repeating `task.index` request ID encoding
+/// `(conn_gen, index_token, revoke_epoch, monotonic_seq)` (P1-1).
+pub fn make_task_index_req_id(
+  conn_gen : Int64,
+  index_token : Int64,
+  revoke_epoch : Int64,
+  seq : Int64,
+) -> String {
+  "index_" +
+  conn_gen.to_string() +
+  "_" +
+  index_token.to_string() +
+  "_" +
+  revoke_epoch.to_string() +
+  "_" +
+  seq.to_string()
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting any multi-byte codepoint.
+pub fn cut_utf8_bytes(s : String, max_bytes : Int) -> String {
+  if max_bytes <= 0 || s.length() == 0 {
+    return ""
+  }
+  if s.length() <= max_bytes {
+    return s
+  }
+  let mut end = max_bytes
+  while end > 0 && (s.code_unit_at(end) & 192) == 128 {
+    end = end - 1
+  }
+  s.slice(0, end)
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values (UTF-8 codepoints).
+pub fn take_utf8_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 || s.length() == 0 {
+    return ""
+  }
+  let mut i = 0
+  let mut chars = 0
+  while i < s.length() {
+    let b = s.code_unit_at(i)
+    if (b & 192) != 128 {
+      if chars == max_chars {
+        return s.slice(0, i)
+      }
+      chars = chars + 1
+    }
+    i = i + 1
+  }
+  s
+}
+
+fn cut_optional_utf8(v : Option[json::JsonValue], max_bytes : Int) -> Option[String] {
+  match v {
+    Some(json::JsonValue::JStr(s)) if s != "" => {
+      let trimmed = cut_utf8_bytes(s, max_bytes)
+      if trimmed == "" { None } else { Some(trimmed) }
+    }
+    _ => None
+  }
+}
+
+fn whole_nonneg_ms(v : Option[json::JsonValue]) -> Int64 {
+  match v {
+    Some(json::JsonValue::JInt(n)) => if n >= 0L { n } else { 0L }
+    Some(json::JsonValue::JFloat(d)) => {
+      if d == d && d >= 0.0 && d < 9223372036854775807.0 {
+        d.to_int64()
+      } else {
+        0L
+      }
+    }
+    _ => 0L
+  }
+}
+
+fn is_valid_task_index_status(s : String) -> Bool {
+  s == "in_progress" ||
+  s == "needs_review" ||
+  s == "done" ||
+  s == "cancelled" ||
+  s == "archived"
+}
+
+fn encode_task_index_labels(v : Option[json::JsonValue]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  match v {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        if out.length() >= TASK_INDEX_MAX_LABELS {
+          break
+        }
+        match item {
+          json::JsonValue::JStr(s) if s != "" && s.length() <= TASK_INDEX_MAX_LABEL_BYTES =>
+          out.push(json::JsonValue::JStr(s))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  json::JsonValue::JArr(out)
+}
+
+fn opt_str_json(v : Option[String]) -> json::JsonValue {
+  match v {
+    Some(s) => json::JsonValue::JStr(s)
+    None => json::JsonValue::JNull
+  }
+}
+
+enum EncodeRowOutcome {
+  Encoded(json::JsonValue, String)
+  Skipped(String)
+}
+
+fn encode_task_index_row_inner(
+  row : station_store::TaskIndexRow,
+  title_override : Option[String],
+) -> EncodeRowOutcome {
+  if row.rev < 1L {
+    return EncodeRowOutcome::Skipped("non-positive rev")
+  }
+  let thread = row.thread.to_string()
+  if thread == "" || thread.length() > TASK_INDEX_MAX_TEXT_BYTES || thread.starts_with("TASK/") {
+    return EncodeRowOutcome::Skipped("invalid thread id")
+  }
+  if row.removed {
+    let tomb = json::JsonValue::JObj([
+      json::field("thread", json::JsonValue::JStr(thread)),
+      json::field("rev", json::JsonValue::JInt(row.rev)),
+      json::field("removed", json::JsonValue::JBool(true)),
+    ])
+    return EncodeRowOutcome::Encoded(tomb, "")
+  }
+  let parsed = match json::parse(row.json) {
+    Ok(v) => v
+    Err(_) => return EncodeRowOutcome::Skipped("malformed json")
+  }
+  match parsed {
+    json::JsonValue::JObj(_) => ()
+    _ => return EncodeRowOutcome::Skipped("row json is not an object")
+  }
+  let status = match json_get_field(parsed, "status") {
+    Some(json::JsonValue::JStr(s)) if is_valid_task_index_status(s) => s
+    _ => return EncodeRowOutcome::Skipped("invalid status")
+  }
+  let task_str = match cut_optional_utf8(json_get_field(parsed, "task"), TASK_INDEX_MAX_TEXT_BYTES) {
+    Some(t) => t
+    None => thread
+  }
+  let raw_title = match json_get_field(parsed, "title") {
+    Some(json::JsonValue::JStr(t)) => t
+    _ => ""
+  }
+  let title = match title_override {
+    Some(t) => t
+    None => raw_title
+  }
+  let created_by = cut_optional_utf8(json_get_field(parsed, "created_by"), TASK_INDEX_MAX_TEXT_BYTES)
+  let created_at = whole_nonneg_ms(json_get_field(parsed, "created_at"))
+  let last_activity_at = match json_get_field(parsed, "last_activity_at") {
+    None | Some(json::JsonValue::JNull) => created_at
+    other => whole_nonneg_ms(other)
+  }
+  let runtime = cut_optional_utf8(json_get_field(parsed, "runtime"), TASK_INDEX_MAX_RUNTIME_BYTES)
+  let model = cut_optional_utf8(json_get_field(parsed, "model"), TASK_INDEX_MAX_MODEL_BYTES)
+  let labels = encode_task_index_labels(json_get_field(parsed, "labels"))
+
+  let wire = json::JsonValue::JObj([
+    json::field("thread", json::JsonValue::JStr(thread)),
+    json::field("rev", json::JsonValue::JInt(row.rev)),
+    json::field("task", json::JsonValue::JStr(task_str)),
+    json::field("title", json::JsonValue::JStr(title)),
+    json::field("status", json::JsonValue::JStr(status)),
+    json::field("created_by", opt_str_json(created_by)),
+    json::field("created_at", json::JsonValue::JInt(created_at)),
+    json::field("last_activity_at", json::JsonValue::JInt(last_activity_at)),
+    json::field("runtime", opt_str_json(runtime)),
+    json::field("model", opt_str_json(model)),
+    json::field("labels", labels),
+  ])
+  EncodeRowOutcome::Encoded(wire, raw_title)
+}
+
+/// Encode one `station_store::TaskIndexRow` to its `task.index` wire JSON object,
+/// returning `None` for malformed JSON, invalid status, or invalid thread/rev.
+pub fn encode_task_index_wire_row(row : station_store::TaskIndexRow) -> Option[json::JsonValue] {
+  match encode_task_index_row_inner(row, None) {
+    EncodeRowOutcome::Encoded(wire, _) => Some(wire)
+    EncodeRowOutcome::Skipped(_) => None
+  }
+}
+
+/// Build the initial non-mutating probe page (`reset: false, since: rev, through: rev, rows: []`).
+pub fn build_probe_task_index_page(epoch : String, rev : Int64) -> Result[TaskIndexPage, String] {
+  if epoch == "" || epoch.length() > TASK_INDEX_MAX_EPOCH_BYTES {
+    return Err("invalid task_index epoch")
+  }
+  let safe_rev = if rev < 0L { 0L } else { rev }
+  let empty_rows : Array[json::JsonValue] = []
+  Ok(
+    TaskIndexPage::{
+      epoch: epoch,
+      reset: false,
+      since: safe_rev,
+      through: safe_rev,
+      rows: empty_rows.to_imm(),
+    },
+  )
+}
+
+/// Build the next `task.index` page from an atomic `TaskIndexSnapshot` and Salix's last `HeldTaskIndex`.
+///
+/// Guarantees:
+/// - Unconditionally emits `reset: true` (even with `rows: []` / `rev: 0`) when `held.epoch != Some(snap.epoch)`.
+/// - Bad JSON or invalid-status rows are skipped (emitting an optional warning via `on_warn`) while
+///   still advancing `taken` and `last_rev`.
+/// - Enforces both `page_rows` (200) and `page_bytes` (60 KiB).
+/// - If the very first row exceeds `page_bytes`, shrinks `title` on valid UTF-8 codepoint boundaries
+///   (first to 120 chars, then within remaining byte budget); if still over budget, returns `Err`
+///   rather than skipping the row or sending an oversized page.
+pub fn build_next_task_index_page(
+  snap : station_store::TaskIndexSnapshot,
+  held : HeldTaskIndex,
+  page_rows : Int = TASK_INDEX_PAGE_ROWS,
+  page_bytes : Int = TASK_INDEX_PAGE_BYTES,
+  on_warn : Option[(String) -> Unit] = None,
+) -> Result[Option[TaskIndexPage], String] {
+  if snap.epoch == "" || snap.epoch.length() > TASK_INDEX_MAX_EPOCH_BYTES {
+    return Err("invalid task_index epoch")
+  }
+  let reset = match held.epoch {
+    Some(ep) => ep != snap.epoch
+    None => true
+  }
+  let since = if reset {
+    0L
+  } else if held.through < 0L {
+    0L
+  } else {
+    held.through
+  }
+  let safe_rev = if snap.rev < 0L { 0L } else { snap.rev }
+  if !reset && since >= safe_rev {
+    return Ok(None)
+  }
+
+  let limit = if page_rows <= 0 { TASK_INDEX_PAGE_ROWS } else { page_rows }
+  let max_bytes = if page_bytes <= 2 { TASK_INDEX_PAGE_BYTES } else { page_bytes }
+  let rows : Array[json::JsonValue] = []
+  let mut bytes = 2
+  let mut taken = 0
+  let mut last = since
+  let scan_count = if snap.rows.length() < limit { snap.rows.length() } else { limit }
+
+  let mut idx = 0
+  while idx < scan_count {
+    let row = snap.rows[idx]
+    match encode_task_index_row_inner(row, None) {
+      EncodeRowOutcome::Skipped(reason) => {
+        match on_warn {
+          Some(warn_fn) =>
+          warn_fn(
+            "skip row thread=" + row.thread.to_string() + " rev=" + row.rev.to_string() + " reason=" + reason,
+          )
+          None => ()
+        }
+        taken = taken + 1
+        if row.rev > last {
+          last = row.rev
+        }
+      }
+      EncodeRowOutcome::Encoded(wire, raw_title) => {
+        let mut chosen_wire = wire
+        let mut size = host_runtime::stringify_ecma_json(chosen_wire).length() + 1
+        if rows.length() > 0 && bytes + size > max_bytes {
+          break
+        }
+        if rows.length() == 0 && bytes + size > max_bytes {
+          // Oversized first row fallback: tighten `title` on valid UTF-8 boundaries.
+          let mut fitted = false
+          if !row.removed && raw_title != "" {
+            let candidate = take_utf8_chars(raw_title, TASK_INDEX_MAX_TITLE_CHARS)
+            match encode_task_index_row_inner(row, Some(candidate)) {
+              EncodeRowOutcome::Encoded(w1, _) => {
+                let sz1 = host_runtime::stringify_ecma_json(w1).length() + 1
+                if bytes + sz1 <= max_bytes {
+                  chosen_wire = w1
+                  size = sz1
+                  fitted = true
+                } else {
+                  match encode_task_index_row_inner(row, Some("")) {
+                    EncodeRowOutcome::Encoded(w_empty, _) => {
+                      let sz_empty = host_runtime::stringify_ecma_json(w_empty).length() + 1
+                      if bytes + sz_empty <= max_bytes {
+                        let mut budget = max_bytes - bytes - sz_empty
+                        if budget > candidate.length() {
+                          budget = candidate.length()
+                        }
+                        while budget > 0 {
+                          let cut_title = cut_utf8_bytes(candidate, budget)
+                          match encode_task_index_row_inner(row, Some(cut_title)) {
+                            EncodeRowOutcome::Encoded(w_try, _) => {
+                              let sz_try = host_runtime::stringify_ecma_json(w_try).length() + 1
+                              if bytes + sz_try <= max_bytes {
+                                chosen_wire = w_try
+                                size = sz_try
+                                fitted = true
+                                break
+                              }
+                            }
+                            EncodeRowOutcome::Skipped(_) => break
+                          }
+                          budget = budget / 2
+                        }
+                        if !fitted {
+                          chosen_wire = w_empty
+                          size = sz_empty
+                          fitted = true
+                        }
+                      }
+                    }
+                    EncodeRowOutcome::Skipped(_) => ()
+                  }
+                }
+              }
+              EncodeRowOutcome::Skipped(_) => ()
+            }
+          }
+          if !fitted {
+            return Err(
+              "task_index single row thread=" +
+              row.thread.to_string() +
+              " exceeds page byte budget (" +
+              size.to_string() +
+              " > " +
+              max_bytes.to_string() +
+              ")",
+            )
+          }
+        }
+        rows.push(chosen_wire)
+        bytes = bytes + size
+        taken = taken + 1
+        if row.rev > last {
+          last = row.rev
+        }
+      }
+    }
+    idx = idx + 1
+  }
+
+  let through = if taken < snap.rows.length() {
+    last
+  } else if safe_rev > last {
+    safe_rev
+  } else {
+    last
+  }
+
+  Ok(
+    Some(
+      TaskIndexPage::{
+        epoch: snap.epoch,
+        reset: reset,
+        since: since,
+        through: through,
+        rows: rows.to_imm(),
+      },
+    ),
+  )
+}
+
+/// Convert a `TaskIndexPage` to its JSON `params` object.
+pub fn task_index_page_to_json(page : TaskIndexPage) -> json::JsonValue {
+  let arr : Array[json::JsonValue] = []
+  for r in page.rows {
+    arr.push(r)
+  }
+  json::JsonValue::JObj([
+    json::field("epoch", json::JsonValue::JStr(page.epoch)),
+    json::field("reset", json::JsonValue::JBool(page.reset)),
+    json::field("since", json::JsonValue::JInt(page.since)),
+    json::field("through", json::JsonValue::JInt(page.through)),
+    json::field("rows", json::JsonValue::JArr(arr)),
+  ])
+}
+
+/// Encode the outbound wire request frame `{"type":"request","id":"index_...","method":"task.index","params":<page>}`.
+pub fn encode_task_index_request_frame(req_id : String, page : TaskIndexPage) -> String {
+  host_runtime::encode_message_json(
+    host_runtime::connector_message(
+      [
+        json::field("type", json::JsonValue::JStr("request")),
+        json::field("id", json::JsonValue::JStr(req_id)),
+        json::field("method", json::JsonValue::JStr("task.index")),
+        json::field("params", task_index_page_to_json(page)),
+      ],
+      Option::None,
+    ),
+  )
+}
+
+/// Parse Salix's `result` object `{epoch: null | string, through: non_neg_int}` (P2-1).
+/// Strictly rejects non-objects, invalid `epoch`, and missing/`null`/negative/non-integer `through`.
+pub fn held_from_result(result : json::JsonValue) -> Option[HeldTaskIndex] {
+  match result {
+    json::JsonValue::JObj(_) => ()
+    _ => return None
+  }
+  let epoch : Option[String] = match json_get_field(result, "epoch") {
+    Some(json::JsonValue::JNull) => None
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => return None
+  }
+  let through : Int64 = match json_get_field(result, "through") {
+    Some(json::JsonValue::JInt(n)) if n >= 0L => n
+    Some(json::JsonValue::JFloat(d))
+    if d == d && d >= 0.0 && d < 9223372036854775807.0 && d.to_int64().to_double() == d =>
+    d.to_int64()
+    _ => return None
+  }
+  Some(HeldTaskIndex::{ epoch: epoch, through: through })
+}
+
+/// Pure write-loop gate for queued `task.index` outbound frames (P0-2):
+/// drops any queued `index_` frame on scope downgrade, generation switch, index token change,
+/// or transient `Full -> Read -> Full` revoke-epoch bump.
+pub fn should_drop_index_outbound_frame(
+  frame_gen : Int64,
+  frame_index_token : Int64,
+  frame_revoke_epoch : Int64,
+  active_gen : Int64,
+  current_index_token : Int64,
+  current_revoke_epoch : Int64,
+  conn_scope : String,
+) -> Bool {
+  if frame_index_token == 0L {
+    return false
+  }
+  conn_scope == SCOPE_LOCAL_FILE_READ ||
+  frame_gen != active_gen ||
+  current_index_token == 0L ||
+  frame_index_token != current_index_token ||
+  frame_revoke_epoch != current_revoke_epoch
+}
+
+/// Pure write-loop gate for queued `metadata` frames (P0-2):
+/// drops stale full-scope metadata frames (even when `metadata_version == None`) if a downgrade
+/// occurred after they were built (`revoke_epoch` advanced) or if live scope is currently restricted.
+pub fn should_drop_stale_metadata_frame(
+  frame_scope : String,
+  frame_revoke_epoch : Option[Int64],
+  live_scope : String,
+  live_revoke_epoch : Int64,
+) -> Bool {
+  if frame_scope != SCOPE_LOCAL_FILE_READ && live_scope == SCOPE_LOCAL_FILE_READ {
+    return true
+  }
+  match frame_revoke_epoch {
+    Some(fe) if fe != live_revoke_epoch => true
+    _ => false
+  }
+}
+
+pub enum TaskIndexSendResult {
+  Accepted(HeldTaskIndex)
+  RateLimited
+  Stop(String)
+}
+
+/// Injectable state-machine driver so unit tests drive `run_task_index_sync_loop`
+/// with virtual clocks and deterministic barriers (zero real sleeps).
+pub struct TaskIndexSyncDriver {
+  pub snapshot : (Int64, Int, Option[String], Bool) -> Result[station_store::TaskIndexSnapshot, String]
+  pub prune : (String, Int64) -> Unit
+  pub send_page : (String, TaskIndexPage) -> TaskIndexSendResult
+  pub wait_wake : () -> Bool
+  pub clear_wake : () -> Unit
+  pub wait_delay : (Int64) -> Bool
+  pub is_cancelled : () -> Bool
+  pub next_req_id : () -> String
+  pub on_error : (String) -> Unit
+  pub on_warn : Option[(String) -> Unit]
+  pub page_rows : Int
+  pub page_bytes : Int
+  pub coalesce_ms : Int64
+  pub rate_limit_ms : Int64
+  pub page_delay_ms : Int64
+}
+
+/// Run the `task.index` synchronization loop until cancelled, stopped by Salix error, or fatal row error.
+/// Caller MUST subscribe to the wake channel BEFORE invoking this loop.
+pub fn run_task_index_sync_loop(driver : TaskIndexSyncDriver) -> Unit {
+  if (driver.is_cancelled)() {
+    return
+  }
+  (driver.clear_wake)()
+  let init_snap = match (driver.snapshot)(0L, 0, None, false) {
+    Ok(s) => s
+    Err(e) => {
+      (driver.on_error)("initial snapshot failed: " + e)
+      return
+    }
+  }
+  let mut pending_page : Option[TaskIndexPage] = match build_probe_task_index_page(init_snap.epoch, init_snap.rev) {
+    Ok(p) => Some(p)
+    Err(e) => {
+      (driver.on_error)(e)
+      return
+    }
+  }
+  let mut held : Option[HeldTaskIndex] = None
+  let mut stalled = 0
+  let fetch_limit = if driver.page_rows <= 0 { TASK_INDEX_PAGE_ROWS + 1 } else { driver.page_rows + 1 }
+
+  while !(driver.is_cancelled)() {
+    match pending_page {
+      None => {
+        if !(driver.wait_wake)() || (driver.is_cancelled)() {
+          return
+        }
+        (driver.clear_wake)()
+        let check_snap = match (driver.snapshot)(0L, 0, None, false) {
+          Ok(s) => s
+          Err(e) => {
+            (driver.on_error)("wake check snapshot failed: " + e)
+            return
+          }
+        }
+        match held {
+          Some(h) => {
+            let same_epoch = match h.epoch {
+              Some(ep) => ep == check_snap.epoch
+              None => false
+            }
+            if same_epoch && h.through >= check_snap.rev {
+              continue
+            }
+          }
+          None => ()
+        }
+        if driver.coalesce_ms > 0L {
+          if !(driver.wait_delay)(driver.coalesce_ms) || (driver.is_cancelled)() {
+            return
+          }
+        }
+        (driver.clear_wake)()
+        match held {
+          None => {
+            let snap = match (driver.snapshot)(0L, 0, None, false) {
+              Ok(s) => s
+              Err(e) => {
+                (driver.on_error)("probe snapshot failed: " + e)
+                return
+              }
+            }
+            match build_probe_task_index_page(snap.epoch, snap.rev) {
+              Ok(p) => pending_page = Some(p)
+              Err(e) => {
+                (driver.on_error)(e)
+                return
+              }
+            }
+          }
+          Some(h) => {
+            let snap = match (driver.snapshot)(h.through, fetch_limit, h.epoch, true) {
+              Ok(s) => s
+              Err(e) => {
+                (driver.on_error)("wake page snapshot failed: " + e)
+                return
+              }
+            }
+            match build_next_task_index_page(
+              snap,
+              h,
+              page_rows = driver.page_rows,
+              page_bytes = driver.page_bytes,
+              on_warn = driver.on_warn,
+            ) {
+              Ok(next_opt) => pending_page = next_opt
+              Err(e) => {
+                (driver.on_error)(e)
+                return
+              }
+            }
+          }
+        }
+      }
+      Some(page) => {
+        let req_id = (driver.next_req_id)()
+        match (driver.send_page)(req_id, page) {
+          TaskIndexSendResult::RateLimited => {
+            if driver.rate_limit_ms > 0L {
+              if !(driver.wait_delay)(driver.rate_limit_ms) || (driver.is_cancelled)() {
+                return
+              }
+            }
+            // Retry the exact same page on the next iteration with a freshly generated `req_id`.
+            continue
+          }
+          TaskIndexSendResult::Stop(reason) => {
+            if reason != "" {
+              (driver.on_error)(reason)
+            }
+            return
+          }
+          TaskIndexSendResult::Accepted(answer) => {
+            // Guard against infinite spin when Salix returns an older/unapplied cursor (Monoid `index_page_progress`).
+            // Only an `Advanced` data ACK or reaching `Idle` clears `stalled`; `Reset` alone does not.
+            let stuck = match index_page_progress(page, answer) {
+              IndexPageProgress::Probe | IndexPageProgress::Reset => false
+              IndexPageProgress::Advanced => {
+                stalled = 0
+                false
+              }
+              IndexPageProgress::Behind => {
+                stalled = stalled + 1
+                stalled >= TASK_INDEX_BEHIND_MOST
+              }
+              IndexPageProgress::Stuck => true
+            }
+            if stuck {
+              (driver.on_error)("index_not_advanced")
+              return
+            }
+            held = Some(answer)
+            (driver.clear_wake)()
+            let snap = match (driver.snapshot)(answer.through, fetch_limit, answer.epoch, true) {
+              Ok(s) => s
+              Err(e) => {
+                (driver.on_error)("next page snapshot failed: " + e)
+                return
+              }
+            }
+            match build_next_task_index_page(
+              snap,
+              answer,
+              page_rows = driver.page_rows,
+              page_bytes = driver.page_bytes,
+              on_warn = driver.on_warn,
+            ) {
+              Err(e) => {
+                (driver.on_error)(e)
+                return
+              }
+              Ok(None) => {
+                stalled = 0
+                pending_page = None
+                match answer.epoch {
+                  Some(ep) if ep != "" => (driver.prune)(ep, answer.through)
+                  _ => ()
+                }
+              }
+              Ok(Some(next_p)) => {
+                pending_page = Some(next_p)
+                if driver.page_delay_ms > 0L {
+                  if !(driver.wait_delay)(driver.page_delay_ms) || (driver.is_cancelled)() {
+                    return
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+enum TaskIndexWireReply {
+  Response(String)
+  Error(String)
+}
+
+struct TaskIndexPendingSlot {
+  req_id : String
+  reply_ch : Channel[TaskIndexWireReply]
+}
+
+/// Consumer-side generation-tracked wake adapter directly on `StationDataHub::subscribe_chats_changed`
+/// and `StationDataHub::chats_changed_generation` (zero parallel registry on `StationDataHub`).
+struct TaskIndexChatsWake {
+  hub : StationDataHub
+  sub_id : Int64
+  ch : Channel[Option[String]]
+  seen_gen : AtomicInt
+  unsubscribed : AtomicInt
+}
+
+fn task_index_chats_wake_subscribe(hub : StationDataHub) -> TaskIndexChatsWake {
+  let ch : Channel[Option[String]] = Channel::new(1)
+  let sub_id = hub.subscribe_chats_changed(ch)
+  let gen0 = hub.chats_changed_generation()
+  TaskIndexChatsWake::{
+    hub: hub,
+    sub_id: sub_id,
+    ch: ch,
+    seen_gen: AtomicInt::new(gen0),
+    unsubscribed: AtomicInt::new(0),
+  }
+}
+
+fn TaskIndexChatsWake::clear_pending(self : TaskIndexChatsWake) -> Unit {
+  self.seen_gen.store(self.hub.chats_changed_generation())
+  while true {
+    match self.ch.recv_timeout(0L) {
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+}
+
+fn TaskIndexChatsWake::wait(self : TaskIndexChatsWake) -> Bool {
+  while true {
+    if self.unsubscribed.load() != 0 {
+      return false
+    }
+    if self.hub.chats_changed_generation() != self.seen_gen.load() {
+      while true {
+        match self.ch.recv_timeout(0L) {
+          Ok(Some(_)) => ()
+          _ => break
+        }
+      }
+      return true
+    }
+    match self.ch.recv() {
+      Some(_) => continue
+      None => return false
+    }
+  }
+  false
+}
+
+fn TaskIndexChatsWake::wait_timeout(self : TaskIndexChatsWake, timeout_ms : Int64) -> Result[Bool, Unit] {
+  if self.unsubscribed.load() != 0 {
+    return Err(())
+  }
+  if self.hub.chats_changed_generation() != self.seen_gen.load() {
+    while true {
+      match self.ch.recv_timeout(0L) {
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    return Ok(true)
+  }
+  match self.ch.recv_timeout(timeout_ms) {
+    Ok(Some(_)) => Ok(true)
+    Ok(None) => Err(())
+    Err(_) => Ok(false)
+  }
+}
+
+fn TaskIndexChatsWake::unsubscribe(self : TaskIndexChatsWake) -> Unit {
+  if self.unsubscribed.fetch_add(1) != 0 {
+    return
+  }
+  self.hub.unsubscribe_chats_changed(self.sub_id)
+  self.ch.close()
+}
+
+/// Live per-connection `task.index` synchronization handle owned by `instances.pion`.
+struct SalixTaskIndexHandle {
+  conn_gen : Int64
+  index_token : Int64
+  revoke_epoch : Int64
+  receiver_id : String
+  data_hub : StationDataHub
+  stop : AtomicInt
+  cancel_ch : Channel[Unit]
+  pending : Mutex[Option[TaskIndexPendingSlot]]
+  wake_sub : TaskIndexChatsWake
+  stopped : AtomicInt
+  thread : thread::Thread
+}
+
+fn start_salix_task_index_sync(
+  w : World,
+  data_hub : StationDataHub,
+  read_scope : station_store::TaskIndexReadScope,
+  receiver_id : String,
+  outbound : Mutex[Array[OutboundFrame]],
+  active_waker : Mutex[Option[WsWaker]],
+  conn_gen : Int64,
+  index_token : Int64,
+  revoke_epoch : Int64,
+  scope_state : RuntimeScopeState,
+  conn_stop : AtomicInt,
+) -> Result[SalixTaskIndexHandle, String] {
+  // Subscribe to `chats_changed` AND activate receiver on the TaskEngine actor BEFORE reading `probe_page`.
+  let wake_sub = task_index_chats_wake_subscribe(data_hub)
+  match data_hub.task_index_activate_receiver(receiver_id, read_scope, conn_gen, index_token) {
+    Ok(()) => ()
+    Err(e) => {
+      wake_sub.unsubscribe()
+      return Err("activate task_index receiver failed: " + e)
+    }
+  }
+
+  let stop = AtomicInt::new(0)
+  let cancel_ch : Channel[Unit] = Channel::new(1)
+  let pending : Mutex[Option[TaskIndexPendingSlot]] = Mutex::new(None)
+  let (coalesce_ms, rate_limit_ms, page_delay_ms) = data_hub.task_index_delays_ms()
+  let idle_hook = data_hub.task_index_idle_hook()
+  let stop_hook = data_hub.task_index_stop_hook()
+
+  let w_t = w
+  let hub_t = data_hub
+  let scope_arg = read_scope
+  let rec_t = receiver_id
+  let out_t = outbound
+  let waker_t = active_waker
+  let gen_t = conn_gen
+  let tok_t = index_token
+  let rev_ep_t = revoke_epoch
+  let scope_t = scope_state
+  let cstop_t = conn_stop
+  let stop_t = stop
+  let cch_t = cancel_ch
+  let pend_t = pending
+  let wsub_t = wake_sub
+  let idle_t = idle_hook
+  let stop_hook_t = stop_hook
+
+  let job = fn() {
+    let is_cancelled = fn() -> Bool {
+      if stop_t.load() != 0 || cstop_t.load() != 0 {
+        return true
+      }
+      let (cur_snap, cur_rev) = scope_t.snapshot_with_revoke()
+      cur_snap.conn_scope == SCOPE_LOCAL_FILE_READ || cur_rev != rev_ep_t
+    }
+    let wait_delay = fn(ms : Int64) -> Bool {
+      if is_cancelled() {
+        return false
+      }
+      if ms <= 0L {
+        return !is_cancelled()
+      }
+      match cch_t.recv_timeout(ms) {
+        Ok(_) => false
+        Err(_) => !is_cancelled()
+      }
+    }
+    let wait_wake = fn() -> Bool {
+      if is_cancelled() {
+        return false
+      }
+      match idle_t {
+        Some(ch) => { let _ = ch.send(()) }
+        None => ()
+      }
+      if !wsub_t.wait() {
+        return false
+      }
+      !is_cancelled()
+    }
+    let send_page = fn(req_id : String, page : TaskIndexPage) -> TaskIndexSendResult {
+      if is_cancelled() {
+        return TaskIndexSendResult::Stop("")
+      }
+      let reply_ch : Channel[TaskIndexWireReply] = Channel::new(1)
+      let deadline_us = clock_monotonic_us() + TASK_INDEX_REQUEST_TIMEOUT_MS * 1000L
+      pend_t.set(Some(TaskIndexPendingSlot::{ req_id: req_id, reply_ch: reply_ch }))
+      if is_cancelled() {
+        pend_t.set(None)
+        return TaskIndexSendResult::Stop("")
+      }
+      let frame_text = encode_task_index_request_frame(req_id, page)
+      enqueue_index_text_frame(out_t, waker_t, gen_t, tok_t, rev_ep_t, req_id, deadline_us, frame_text)
+      while true {
+        if is_cancelled() {
+          pend_t.set(None)
+          return TaskIndexSendResult::Stop("")
+        }
+        let left_ms = (deadline_us - clock_monotonic_us()) / 1000L
+        if left_ms <= 0L {
+          pend_t.set(None)
+          return TaskIndexSendResult::Stop("task.index request timeout")
+        }
+        let slice = if left_ms > 50L { 50L } else { left_ms }
+        match reply_ch.recv_timeout(slice) {
+          Ok(Some(TaskIndexWireReply::Response(res_json))) => {
+            match json::parse(res_json) {
+              Ok(parsed_res) =>
+              match held_from_result(parsed_res) {
+                Some(h) => return TaskIndexSendResult::Accepted(h)
+                None => return TaskIndexSendResult::Stop("invalid task.index response")
+              }
+              Err(_) => return TaskIndexSendResult::Stop("invalid task.index response json")
+            }
+          }
+          Ok(Some(TaskIndexWireReply::Error(err_msg))) => {
+            if err_msg == "rate_limited" {
+              return TaskIndexSendResult::RateLimited
+            }
+            // `not_this_group` or any other Salix refusal stops sync quietly until next connection.
+            return TaskIndexSendResult::Stop("")
+          }
+          Ok(None) => return TaskIndexSendResult::Stop("")
+          Err(_) => continue
+        }
+      }
+      TaskIndexSendResult::Stop("")
+    }
+
+    let driver = TaskIndexSyncDriver::{
+      snapshot: fn(since, limit, expected_epoch, reset_on_mismatch) {
+        hub_t.task_index_snapshot(
+          since,
+          limit,
+          scope_arg,
+          expected_epoch = expected_epoch,
+          reset_on_epoch_mismatch = reset_on_mismatch,
+        )
+      },
+      prune: fn(epoch, through) {
+        let _ = hub_t.task_index_ack_prune(rec_t, gen_t, tok_t, epoch, through)
+      },
+      send_page: send_page,
+      wait_wake: wait_wake,
+      clear_wake: fn() { wsub_t.clear_pending() },
+      wait_delay: wait_delay,
+      is_cancelled: is_cancelled,
+      next_req_id: fn() {
+        let seq = hub_t.next_task_index_req_seq()
+        make_task_index_req_id(gen_t, tok_t, rev_ep_t, seq)
+      },
+      on_error: fn(msg) {
+        io_eprintln(w_t, "comma-station task.index: " + msg)
+      },
+      on_warn: Some(fn(msg) {
+        io_eprintln(w_t, "comma-station task.index warn: " + msg)
+      }),
+      page_rows: TASK_INDEX_PAGE_ROWS,
+      page_bytes: TASK_INDEX_PAGE_BYTES,
+      coalesce_ms: coalesce_ms,
+      rate_limit_ms: rate_limit_ms,
+      page_delay_ms: page_delay_ms,
+    }
+    run_task_index_sync_loop(driver)
+    pend_t.set(None)
+    wsub_t.unsubscribe()
+    let _ = hub_t.task_index_deactivate_receiver(rec_t, gen_t, tok_t)
+    match stop_hook_t {
+      Some(ch) => { let _ = ch.send(()) }
+      None => ()
+    }
+  }
+
+  match thread::start(move job) {
+    Ok(th) =>
+    Ok(
+      SalixTaskIndexHandle::{
+        conn_gen: conn_gen,
+        index_token: index_token,
+        revoke_epoch: revoke_epoch,
+        receiver_id: receiver_id,
+        data_hub: data_hub,
+        stop: stop,
+        cancel_ch: cancel_ch,
+        pending: pending,
+        wake_sub: wake_sub,
+        stopped: AtomicInt::new(0),
+        thread: th,
+      },
+    )
+    Err(e) => {
+      wake_sub.unsubscribe()
+      let _ = data_hub.task_index_deactivate_receiver(receiver_id, conn_gen, index_token)
+      Err("spawn task.index sync thread failed: " + e.to_string())
+    }
+  }
+}
+
+/// True iff `req_id` is still the active in-flight request for this sync handle (P2-1).
+fn SalixTaskIndexHandle::is_req_active(self : SalixTaskIndexHandle, req_id : String) -> Bool {
+  if self.stop.load() != 0 || req_id == "" {
+    return false
+  }
+  self.pending.with_lock(fn(cur) {
+    match cur {
+      Some(slot) => slot.req_id == req_id
+      None => false
+    }
+  })
+}
+
+/// Complete an in-flight `task.index` reply strictly matching `(conn_gen, index_token, revoke_epoch, full_req_id)`.
+fn SalixTaskIndexHandle::complete_reply(
+  self : SalixTaskIndexHandle,
+  conn_gen : Int64,
+  index_token : Int64,
+  revoke_epoch : Int64,
+  msg : host_runtime::ConnectorMessage,
+) -> Bool {
+  if self.stop.load() != 0 ||
+  conn_gen != self.conn_gen ||
+  index_token != self.index_token ||
+  revoke_epoch != self.revoke_epoch {
+    return false
+  }
+  let msg_id = msg_get_str(msg, "id")
+  if msg_id == "" {
+    return false
+  }
+  let matched : Option[Channel[TaskIndexWireReply]] = self.pending.replace_with(fn(cur) {
+    match cur {
+      Some(slot) if slot.req_id == msg_id => (None, Some(slot.reply_ch))
+      other => (other, None)
+    }
+  })
+  match matched {
+    Some(ch) => {
+      if msg_get_str(msg, "type") == "error" {
+        let _ = ch.send(TaskIndexWireReply::Error(msg_get_str(msg, "error")))
+      } else {
+        match msg_get_field(msg, "result") {
+          Some(v) => {
+            let _ = ch.send(TaskIndexWireReply::Response(host_runtime::stringify_ecma_json(v)))
+          }
+          None => {
+            let _ = ch.send(TaskIndexWireReply::Error("missing result"))
+          }
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+/// Immediately cancel timers, pending waiter, wake subscription, mark receiver offline (NEVER unregister),
+/// and join the sync thread.
+fn SalixTaskIndexHandle::stop_and_join(self : SalixTaskIndexHandle) -> Unit {
+  if self.stopped.fetch_add(1) != 0 {
+    return
+  }
+  self.stop.store(1)
+  self.cancel_ch.close()
+  let old_slot = self.pending.replace_with(fn(cur) { (None, cur) })
+  match old_slot {
+    Some(slot) => slot.reply_ch.close()
+    None => ()
+  }
+  self.wake_sub.unsubscribe()
+  let _ = self.data_hub.task_index_deactivate_receiver(self.receiver_id, self.conn_gen, self.index_token)
+  self.thread.join()
+}

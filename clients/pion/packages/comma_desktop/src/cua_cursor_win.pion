@@ -1,0 +1,630 @@
+// Windows AI real-time control floating cursor host: pure Pion/Invar click-through, capture-excluded runway panel
+// (`what: "quick-cua-cursor:main"`, `role: "quick-cua-cursor"`, zero Windows C code). Aligns and frames the window
+// strictly while hidden on the target monitor's actual DPI/work area, caches confirmed per-HWND capture exclusion
+// (never re-calling `window_set_exclude_from_capture` on a visible window; hiding first on re-verification and failing
+// closed if refused), and drives interruptible arrival/rest/leave transitions guarded by a monotonic generation counter.
+
+import "comma_app"
+import "comma_host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+let cua_cursor_what : String = "quick-cua-cursor:main"
+
+let cua_cursor_role : String = "quick-cua-cursor"
+
+///|
+/// Re-exported pure runway geometry helper for `comma_desktop` callers and tests.
+pub fn cua_cursor_runway(work : (Double, Double, Double, Double), scale : Double) -> comma_app::CuaCursorRunway {
+  comma_app::cua_cursor_runway(work, scale)
+}
+
+///|
+/// Lifecycle states of `CuaCursorHost`.
+#derive(Eq)
+pub enum CuaCursorState {
+  Closed
+  Arriving
+  Resting
+  Leaving
+  Suppressed
+}
+
+///|
+/// Injectable desktop window ports so `CuaCursorHost` can be exhaustively verified headless with fake ports.
+pub struct CuaCursorPorts {
+  pub open : (String) -> Int
+  pub close : (Int) -> Unit
+  pub is_open : (Int) -> Bool
+  pub move_to_cursor : (Int) -> Bool
+  pub full_area : (Int) -> (Double, Double, Double, Double)
+  pub work_area : (Int) -> (Double, Double, Double, Double)
+  pub set_frame : (Int, Double, Double, Double, Double) -> Unit
+  pub set_visible : (Int, Bool) -> Unit
+  pub set_exclude_from_capture : (Int, Bool) -> Bool
+  pub window_scale : (Int) -> Double
+  pub reduced_motion : () -> Bool
+  pub now_ms : () -> Int64
+}
+
+///|
+/// Builds the exact Invar window spec JSON for the Windows cursor runway panel (`what: "quick-cua-cursor:main"`,
+/// `role: "quick-cua-cursor"`, `visible: false`, click-through, non-activating, status level, capture-excluded).
+pub fn cua_cursor_window_spec(rw : comma_app::CuaCursorRunway) -> String {
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + cua_cursor_what + "\",\"role\":\"" + cua_cursor_role +
+  "\",\"panel\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":true,\"excludeFromCapture\":true,\"visible\":false,\"minW\":1,\"minH\":1,\"x\":" +
+  n(rw.win_x) + ",\"y\":" + n(rw.win_y) + ",\"w\":" + n(rw.win_w) + ",\"h\":" + n(rw.win_h) + "}"
+}
+
+///|
+/// Windows AI floating cursor controller: owns one warm hidden/shown runway window, enforces per-HWND capture-exclusion
+/// fail-closed semantics, tracks actual monitor work/DPI, and coordinates view-tree animations via `cmd`.
+pub struct CuaCursorHost {
+  pub ports : CuaCursorPorts
+  pub cmd : signals::Signal[comma_app::CuaCursorCommand]
+  pub mut state : CuaCursorState
+  pub mut wid : Int
+  pub mut generation : Int
+  pub mut visible : Bool
+  // Live HWND whose `window_set_exclude_from_capture(wid, true)` has already been confirmed (0 if unverified/closed).
+  pub mut exclude_confirmed_wid : Int
+  pub mut last_work : (Double, Double, Double, Double)
+  pub mut last_scale : Double
+  pub mut observed_scale : Double
+  // Whether `observed_scale` has been calibrated from a real `pixel_scale()` callback on `calibrated_work`.
+  // Distinguishes initial DPI calibration on 125/150/200% monitors (which preserves normal 959ms flight + ripple)
+  // from a mid-session monitor/DPI switch (which uses a 160ms in-place fade).
+  pub mut scale_calibrated : Bool
+  pub mut calibrated_work : (Double, Double, Double, Double)
+  pub mut last_frame : Option[(Double, Double, Double, Double)]
+  // Last observed OS reduced-motion setting, used to react dynamically mid-flight (`cua_cursor_mac.m` `motion:`).
+  pub mut last_reduced : Bool
+  // Monotonic deadline (ms) for settling Arriving -> Resting, or -1L when none.
+  pub mut settle_at : Int64
+  // Monotonic deadline (ms) for hiding after Leaving, or -1L when none.
+  pub mut hide_at : Int64
+  // Generation that scheduled `hide_at`, preventing stale timer completions.
+  pub mut timer_gen : Int
+}
+
+///|
+/// Creates a `CuaCursorHost` bound to the given `ports` (real or fake).
+pub fn CuaCursorHost::new(ports : CuaCursorPorts) -> CuaCursorHost {
+  CuaCursorHost::{
+    ports,
+    cmd: signals::signal(comma_app::cua_cursor_cmd_hide()),
+    state: CuaCursorState::Closed,
+    wid: 0,
+    generation: 0,
+    visible: false,
+    exclude_confirmed_wid: 0,
+    last_work: (0.0, 0.0, 0.0, 0.0),
+    last_scale: 1.0,
+    observed_scale: 0.0,
+    scale_calibrated: false,
+    calibrated_work: (0.0, 0.0, 0.0, 0.0),
+    last_frame: None,
+    last_reduced: false,
+    settle_at: -1L,
+    hide_at: -1L,
+    timer_gen: 0,
+  }
+}
+
+///|
+/// Installs the real Windows cursor host and registers its `"quick-cua-cursor"` window kind (`what: "quick-cua-cursor:main"`)
+/// and external-close hook.
+pub fn install_cua_cursor_win() -> CuaCursorHost {
+  let observed_scales : Map[Int, Double] = Map::new()
+  let wid_mount : Map[Int, Int] = Map::new()
+  let mount_seq = signals::ref_new(0)
+  let cell : signals::Ref[Option[CuaCursorHost]] = signals::ref_new(None)
+  let ports = CuaCursorPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    close: fn(wid : Int) {
+      wid_mount.remove(wid)
+      observed_scales.remove(wid)
+      comma_host::close_aux_window(wid)
+    },
+    is_open: fn(wid : Int) { ui::window_shows(wid) is Some(_) },
+    move_to_cursor: fn(wid : Int) { ui::window_move_to_cursor_screen(wid) },
+    full_area: fn(wid : Int) { ui::screen_full_bounds(wid) },
+    work_area: fn(wid : Int) { ui::screen_work_area(wid) },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    set_visible: fn(wid : Int, vis : Bool) { hostapi::window_set_visible(wid, vis) },
+    set_exclude_from_capture: fn(wid : Int, ex : Bool) { ui::window_set_exclude_from_capture(wid, ex) },
+    // Returns 0.0 when no real backing scale has been observed for this HWND yet (never silently pretends 1.0).
+    window_scale: fn(wid : Int) { observed_scales.get(wid).unwrap_or(0.0) },
+    reduced_motion: fn() { ui::reduced_motion() },
+    now_ms: fn() { qc_mono_ms() },
+  }
+  let host = CuaCursorHost::new(ports)
+  cell.v = Some(host)
+  comma_host::window_kind(cua_cursor_role, fn(root : view::View, wid : Int, _what : String) {
+    let _ = root.over(view::Live::Is(true)).points(view::Live::Is(false))
+    mount_seq.v = mount_seq.v + 1
+    let my_mount = mount_seq.v
+    wid_mount.set(wid, my_mount)
+    comma_app::cua_cursor_node(root, fn() { host.cmd.get() }, on_scale=Some(fn(s : Double) {
+      if s <= 0.0 || wid == 0 || wid_mount.get(wid) != Some(my_mount) {
+        return
+      }
+      match cell.v {
+        Some(h) => {
+          if h.wid != wid {
+            return
+          }
+          observed_scales.set(wid, s)
+          // `on_scale` already runs post-frame via `ui::after_drawn_frame` on this secondary window.
+          h.on_window_scale(wid, s, fn(f : () -> Unit) { f() })
+        }
+        None => ()
+      }
+    }))
+  })
+  ui::when_window_closed(fn(wid : Int) {
+    wid_mount.remove(wid)
+    observed_scales.remove(wid)
+    if wid != 0 && wid == host.wid {
+      host.on_window_closed(wid)
+    }
+  })
+  host
+}
+
+///|
+/// Whether the cursor is currently visible/animating (Arriving, Resting, or Leaving).
+pub fn CuaCursorHost::is_active(self : CuaCursorHost) -> Bool {
+  self.state == CuaCursorState::Arriving ||
+  self.state == CuaCursorState::Resting ||
+  self.state == CuaCursorState::Leaving
+}
+
+///|
+/// Returns the next monotonic wake deadline in ms, or `-1L` when idle (zero periodic wakeups at rest).
+pub fn CuaCursorHost::next_due(self : CuaCursorHost) -> Int64 {
+  if self.hide_at >= 0L {
+    self.hide_at
+  } else if self.settle_at >= 0L {
+    self.settle_at
+  } else {
+    -1L
+  }
+}
+
+fn CuaCursorHost::bump_gen(self : CuaCursorHost) -> Int {
+  self.generation = self.generation + 1
+  self.generation
+}
+
+///|
+/// Ensures the runway panel HWND exists (opened strictly hidden with `last_frame = None` so the caller/reveal step
+/// always positions it using the verified target monitor's work area and DPI before first reveal).
+pub fn CuaCursorHost::ensure_open_hidden(self : CuaCursorHost, seed_work : (Double, Double, Double, Double)) -> Int {
+  if self.wid != 0 && (self.ports.is_open)(self.wid) {
+    return self.wid
+  }
+  self.wid = 0
+  self.visible = false
+  self.exclude_confirmed_wid = 0
+  self.observed_scale = 0.0
+  self.scale_calibrated = false
+  self.calibrated_work = (0.0, 0.0, 0.0, 0.0)
+  self.last_frame = None
+  let seed = if seed_work.2 > 0.0 && seed_work.3 > 0.0 { seed_work } else { (0.0, 0.0, 1280.0, 720.0) }
+  let rw = comma_app::cua_cursor_runway(seed, 1.0)
+  let wid = (self.ports.open)(cua_cursor_window_spec(rw))
+  if wid <= 0 {
+    self.state = CuaCursorState::Closed
+    return 0
+  }
+  self.wid = wid
+  wid
+}
+
+///|
+/// Hides the live cursor window before moving monitors or re-framing so it is never repositioned while visible.
+pub fn CuaCursorHost::hide_for_reframe(self : CuaCursorHost) -> Unit {
+  if self.wid != 0 && self.visible {
+    (self.ports.set_visible)(self.wid, false)
+    self.visible = false
+  }
+}
+
+///|
+/// Invalidates the cached window frame so the next reveal or calibration unconditionally calls `set_frame`.
+/// Must be called after any `move_to_cursor` (Windows `win_app.c` op 10 unconditionally resets HWND origin to
+/// `(rcMonitor.left, rcMonitor.top)` even when already on that monitor).
+pub fn CuaCursorHost::invalidate_frame(self : CuaCursorHost) -> Unit {
+  self.last_frame = None
+}
+
+///|
+/// Clears cached capture-exclusion confirmation for the current HWND (forcing a hidden-first re-verification on next
+/// reveal or explicit re-verify).
+pub fn CuaCursorHost::invalidate_capture_exclusion(self : CuaCursorHost) -> Unit {
+  self.exclude_confirmed_wid = 0
+}
+
+fn CuaCursorHost::ensure_capture_excluded(self : CuaCursorHost, force_reverify : Bool) -> Bool {
+  if self.wid == 0 {
+    return false
+  }
+  // Reuse confirmed exclusion status on the same live HWND; never re-call `window_set_exclude_from_capture` while
+  // visible (`win_overlay.h` fallback can transiently strip click-through styles on failure).
+  if !force_reverify && self.exclude_confirmed_wid == self.wid {
+    return true
+  }
+  // Strictly hide BEFORE calling `window_set_exclude_from_capture`.
+  if self.visible {
+    (self.ports.set_visible)(self.wid, false)
+    self.visible = false
+  }
+  if !(self.ports.set_exclude_from_capture)(self.wid, true) {
+    self.exclude_confirmed_wid = 0
+    self.hide_now(true)
+    return false
+  }
+  self.exclude_confirmed_wid = self.wid
+  true
+}
+
+///|
+/// Explicitly re-verifies capture exclusion for the current HWND, strictly hiding first and failing closed to
+/// `Suppressed` if refused.
+pub fn CuaCursorHost::reverify_capture_exclusion(self : CuaCursorHost) -> Bool {
+  self.ensure_capture_excluded(true)
+}
+
+fn CuaCursorHost::hide_now(self : CuaCursorHost, suppressed : Bool) -> Unit {
+  let gen = self.bump_gen()
+  self.settle_at = -1L
+  self.hide_at = -1L
+  self.timer_gen = 0
+  if self.wid != 0 && (self.visible || suppressed) {
+    (self.ports.set_visible)(self.wid, false)
+  }
+  self.visible = false
+  self.state = if suppressed { CuaCursorState::Suppressed } else { CuaCursorState::Closed }
+  self.cmd.set(comma_app::CuaCursorCommand::{ gen, action: comma_app::CuaCursorAction::Hide })
+}
+
+fn CuaCursorHost::reveal_with(
+  self : CuaCursorHost,
+  work : (Double, Double, Double, Double),
+  scale_override : Option[Double],
+  in_place : Bool,
+  move_to_target~ : Bool = true,
+  use_provided_work~ : Bool = false,
+) -> Bool {
+  if work.2 <= 0.0 || work.3 <= 0.0 {
+    return false
+  }
+  if self.ensure_open_hidden(work) <= 0 {
+    return false
+  }
+
+  // Fail-closed security red line: verify capture exclusion while hidden (or reuse confirmed same-HWND status).
+  if !self.ensure_capture_excluded(false) {
+    return false
+  }
+
+  // Align onto target monitor strictly while hidden before reading its actual work area and DPI.
+  // Because Windows `move_to_cursor` (`win_app.c` op 10) unconditionally resets the HWND origin to
+  // `(rcMonitor.left, rcMonitor.top)` even on the same monitor, invalidate `last_frame` right after moving so
+  // `set_frame` ALWAYS restores the exact runway frame before reveal.
+  if move_to_target && !in_place {
+    self.hide_for_reframe()
+    let _ = (self.ports.move_to_cursor)(self.wid)
+    self.last_frame = None
+  }
+
+  let hw_work = (self.ports.work_area)(self.wid)
+  let actual_work = if !in_place && !use_provided_work && hw_work.2 > 0.0 && hw_work.3 > 0.0 { hw_work } else { work }
+
+  // If this summon landed on a monitor whose work area differs from the previously calibrated monitor, treat the next
+  // real `pixel_scale()` report as an initial DPI calibration for this monitor rather than a mid-session switch.
+  if !in_place && scale_override is None && actual_work != self.calibrated_work {
+    self.scale_calibrated = false
+  }
+
+  let queried_scale = (self.ports.window_scale)(self.wid)
+  let final_scale = match scale_override {
+    Some(s) if s > 0.0 => {
+      self.scale_calibrated = true
+      self.calibrated_work = actual_work
+      s
+    }
+    _ =>
+      if queried_scale > 0.0 {
+        if self.calibrated_work.2 == 0.0 {
+          self.scale_calibrated = true
+          self.calibrated_work = actual_work
+        }
+        queried_scale
+      } else if self.observed_scale > 0.0 {
+        self.observed_scale
+      } else {
+        1.0
+      }
+  }
+  let final_rw = comma_app::cua_cursor_runway(actual_work, final_scale)
+  let final_frame = (final_rw.win_x, final_rw.win_y, final_rw.win_w, final_rw.win_h)
+
+  // Position window strictly while hidden; never move or resize while visible.
+  if self.last_frame != Some(final_frame) {
+    self.hide_for_reframe()
+    (self.ports.set_frame)(self.wid, final_frame.0, final_frame.1, final_frame.2, final_frame.3)
+    self.last_frame = Some(final_frame)
+  }
+
+  let sys_reduced = (self.ports.reduced_motion)()
+  self.last_reduced = sys_reduced
+  let reduced = in_place || sys_reduced
+  let gen = self.bump_gen()
+  let now = (self.ports.now_ms)()
+  let settle_dur = if reduced { 160L } else { 959L }
+  self.last_work = actual_work
+  self.last_scale = final_scale
+  self.hide_at = -1L
+  self.timer_gen = gen
+  self.settle_at = now + settle_dur
+  self.state = CuaCursorState::Arriving
+  self.cmd.set(comma_app::CuaCursorCommand::{
+    gen,
+    action: comma_app::CuaCursorAction::Arrive(final_rw, reduced),
+  })
+  if !self.visible {
+    (self.ports.set_visible)(self.wid, true)
+    self.visible = true
+  }
+  true
+}
+
+///|
+/// Shows the cursor using an already-aligned monitor `work` area (after `QuickCuaHost::align_windows_on_cursor_monitor`
+/// converged capsule and cursor onto one monitor and invalidated `last_frame`). Never calls `move_to_cursor` a second
+/// time and never re-samples a different monitor's work area.
+pub fn CuaCursorHost::show_aligned(self : CuaCursorHost, work : (Double, Double, Double, Double)) -> Bool {
+  self.reveal_with(work, None, false, move_to_target=false, use_provided_work=true)
+}
+
+///|
+/// Shows the cursor standalone for `work`, moving hidden to the cursor monitor and restoring the runway frame before
+/// revealing. Cancels any pending leave animation and restarts arrival from `O` (or fades in at `L` under reduced motion).
+pub fn CuaCursorHost::show(self : CuaCursorHost, work : (Double, Double, Double, Double)) -> Bool {
+  self.reveal_with(work, None, false, move_to_target=true, use_provided_work=false)
+}
+
+fn CuaCursorHost::reanchor_scale(
+  self : CuaCursorHost,
+  work : (Double, Double, Double, Double),
+  scale : Double,
+) -> Unit {
+  if self.wid == 0 || scale <= 0.0 || work.2 <= 0.0 || work.3 <= 0.0 {
+    return
+  }
+  let rw = comma_app::cua_cursor_runway(work, scale)
+  let frame = (rw.win_x, rw.win_y, rw.win_w, rw.win_h)
+  self.last_work = work
+  self.last_scale = scale
+  self.scale_calibrated = true
+  self.calibrated_work = work
+  let was_visible = self.visible
+  if self.last_frame != Some(frame) {
+    self.hide_for_reframe()
+    (self.ports.set_frame)(self.wid, frame.0, frame.1, frame.2, frame.3)
+    self.last_frame = Some(frame)
+    if was_visible {
+      (self.ports.set_visible)(self.wid, true)
+      self.visible = true
+    }
+  }
+  // Preserve `state == Arriving` and original `settle_at` (959ms flight + landing ripple); only re-anchor geometry.
+  let gen = self.bump_gen()
+  self.timer_gen = gen
+  self.cmd.set(comma_app::CuaCursorCommand::{
+    gen,
+    action: comma_app::CuaCursorAction::Reanchor(rw),
+  })
+}
+
+///|
+/// Handles backing-scale notifications from the cursor window (`root.pixel_scale()`):
+/// - First real DPI calibration for this monitor during initial `Arriving`: re-anchors geometry (`Reanchor`) while
+///   preserving the full 959 ms arrival flight and landing ripple (never downgrading 125/150/200% monitors to 160 ms fade).
+/// - Runtime DPI/monitor change after calibration (or work-area change): delegates to `on_display_changed` (160 ms fade).
+pub fn CuaCursorHost::on_window_scale(
+  self : CuaCursorHost,
+  wid : Int,
+  scale : Double,
+  defer : (() -> Unit) -> Unit,
+) -> Unit {
+  if wid == 0 || wid != self.wid || scale <= 0.0 {
+    return
+  }
+  let initial_cal = !self.scale_calibrated
+  self.observed_scale = scale
+  let hw_work = (self.ports.work_area)(wid)
+  let target_work = if hw_work.2 > 0.0 && hw_work.3 > 0.0 { hw_work } else { self.last_work }
+  if !self.is_active() {
+    if target_work.2 > 0.0 && target_work.3 > 0.0 {
+      self.scale_calibrated = true
+      self.calibrated_work = target_work
+    }
+    return
+  }
+  if target_work.2 > 0.0 && target_work.3 > 0.0 && (self.last_scale != scale || target_work != self.last_work) {
+    let cal_gen = self.generation
+    defer(fn() {
+      if self.wid == wid && self.observed_scale == scale && self.is_active() {
+        let w2 = (self.ports.work_area)(wid)
+        let tw = if w2.2 > 0.0 && w2.3 > 0.0 { w2 } else { self.last_work }
+        if tw.2 > 0.0 && tw.3 > 0.0 && (self.last_scale != scale || tw != self.last_work) {
+          if initial_cal && self.state == CuaCursorState::Arriving && self.generation == cal_gen && tw == self.last_work {
+            self.reanchor_scale(tw, scale)
+          } else {
+            self.on_display_changed(tw, scale)
+          }
+        } else if tw.2 > 0.0 && tw.3 > 0.0 {
+          self.scale_calibrated = true
+          self.calibrated_work = tw
+        }
+      }
+    })
+  } else if target_work.2 > 0.0 && target_work.3 > 0.0 {
+    self.scale_calibrated = true
+    self.calibrated_work = target_work
+  }
+}
+
+///|
+/// Closes the cursor: with `fly = true`, plays the 320 ms return flight (or 160 ms fade under reduced motion) before
+/// hiding; with `fly = false`, hides immediately at 0 ms.
+pub fn CuaCursorHost::close(self : CuaCursorHost, fly : Bool) -> Unit {
+  if self.state == CuaCursorState::Suppressed {
+    self.hide_now(true)
+    return
+  }
+  if self.state == CuaCursorState::Closed || self.wid == 0 {
+    self.state = CuaCursorState::Closed
+    self.hide_at = -1L
+    self.settle_at = -1L
+    return
+  }
+  if !fly {
+    self.hide_now(false)
+    return
+  }
+  // Idempotent if already leaving.
+  if self.state == CuaCursorState::Leaving {
+    return
+  }
+  let reduced = (self.ports.reduced_motion)()
+  self.last_reduced = reduced
+  let gen = self.bump_gen()
+  let now = (self.ports.now_ms)()
+  let dur = if reduced { 160L } else { 320L }
+  self.state = CuaCursorState::Leaving
+  self.settle_at = -1L
+  self.hide_at = now + dur
+  self.timer_gen = gen
+  self.cmd.set(comma_app::CuaCursorCommand::{
+    gen,
+    action: comma_app::CuaCursorAction::Leave(reduced),
+  })
+}
+
+///|
+/// Handles display geometry or DPI changes while the cursor is active: 0 ms hide, re-frame to the new runway, then
+/// in-place 160 ms fade-in at the new work-area center (never re-flying). If currently leaving, hides immediately.
+pub fn CuaCursorHost::on_display_changed(self : CuaCursorHost, work : (Double, Double, Double, Double), scale : Double) -> Unit {
+  match self.state {
+    CuaCursorState::Closed | CuaCursorState::Suppressed => ()
+    CuaCursorState::Leaving => self.hide_now(false)
+    CuaCursorState::Arriving | CuaCursorState::Resting => {
+      self.hide_for_reframe()
+      let _ = self.reveal_with(work, Some(scale), true, move_to_target=false)
+    }
+  }
+}
+
+///|
+/// Dynamically handles a system reduced-motion toggle while active (`cua_cursor_mac.m` `motion:` parity):
+/// if leaving, hides immediately; if arriving or resting, snaps to a 160 ms in-place fade at `L`.
+pub fn CuaCursorHost::on_reduced_motion_changed(self : CuaCursorHost, reduced : Bool) -> Unit {
+  self.last_reduced = reduced
+  match self.state {
+    CuaCursorState::Closed | CuaCursorState::Suppressed => ()
+    CuaCursorState::Leaving => self.hide_now(false)
+    CuaCursorState::Arriving | CuaCursorState::Resting => {
+      if self.last_work.2 > 0.0 && self.last_work.3 > 0.0 {
+        let scale = if self.observed_scale > 0.0 { self.observed_scale } else { self.last_scale }
+        let _ = self.reveal_with(self.last_work, Some(scale), true, move_to_target=false)
+      }
+    }
+  }
+}
+
+///|
+/// Fires a timer completion for `gen`. Stale timers whose `gen != self.generation` are strictly ignored.
+pub fn CuaCursorHost::complete_timer(self : CuaCursorHost, gen : Int) -> Bool {
+  if gen != self.generation {
+    return false
+  }
+  match self.state {
+    CuaCursorState::Leaving => {
+      self.hide_now(false)
+      true
+    }
+    CuaCursorState::Arriving => {
+      self.settle_at = -1L
+      self.state = CuaCursorState::Resting
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Advances monotonic deadlines (`Arriving -> Resting` and `Leaving -> Closed/hidden`) and reacts dynamically to OS
+/// reduced-motion changes while active.
+pub fn CuaCursorHost::tick(self : CuaCursorHost, now_ms : Int64) -> Unit {
+  let cur_reduced = (self.ports.reduced_motion)()
+  if self.is_active() && cur_reduced != self.last_reduced {
+    self.on_reduced_motion_changed(cur_reduced)
+  }
+  if self.state == CuaCursorState::Leaving && self.hide_at >= 0L && now_ms >= self.hide_at {
+    let _ = self.complete_timer(self.timer_gen)
+  } else if self.state == CuaCursorState::Arriving && self.settle_at >= 0L && now_ms >= self.settle_at {
+    let _ = self.complete_timer(self.timer_gen)
+  }
+}
+
+///|
+/// Handles external destruction of the cursor window.
+pub fn CuaCursorHost::on_window_closed(self : CuaCursorHost, wid : Int) -> Unit {
+  if wid != 0 && wid == self.wid {
+    let gen = self.bump_gen()
+    self.wid = 0
+    self.visible = false
+    self.exclude_confirmed_wid = 0
+    self.observed_scale = 0.0
+    self.scale_calibrated = false
+    self.calibrated_work = (0.0, 0.0, 0.0, 0.0)
+    self.last_frame = None
+    self.settle_at = -1L
+    self.hide_at = -1L
+    self.timer_gen = 0
+    self.state = CuaCursorState::Closed
+    self.cmd.set(comma_app::CuaCursorCommand::{ gen, action: comma_app::CuaCursorAction::Hide })
+  }
+}
+
+///|
+/// Destroys the cursor window on application shutdown.
+pub fn CuaCursorHost::shutdown(self : CuaCursorHost) -> Unit {
+  let gen = self.bump_gen()
+  self.settle_at = -1L
+  self.hide_at = -1L
+  self.timer_gen = 0
+  let wid = self.wid
+  self.wid = 0
+  self.exclude_confirmed_wid = 0
+  self.observed_scale = 0.0
+  self.scale_calibrated = false
+  self.calibrated_work = (0.0, 0.0, 0.0, 0.0)
+  if wid != 0 {
+    if self.visible {
+      (self.ports.set_visible)(wid, false)
+    }
+    (self.ports.close)(wid)
+  }
+  self.visible = false
+  self.last_frame = None
+  self.state = CuaCursorState::Closed
+  self.cmd.set(comma_app::CuaCursorCommand::{ gen, action: comma_app::CuaCursorAction::Hide })
+}

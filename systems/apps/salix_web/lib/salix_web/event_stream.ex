@@ -14,13 +14,20 @@ defmodule SalixWeb.EventStream do
     {SystemsRuntime.Registry, keys: :duplicate, name: name, meta: [draining: false]}
   end
 
-  def drain(registry) do
+  @doc "What `drain/2` sends to each registered process."
+  def drain_message, do: {__MODULE__, :draining}
+
+  @doc """
+  Refuses new streams, tells the open ones to end, and waits for them up to
+  `budget_ms`.
+  """
+  def drain(registry, budget_ms \\ @drain_budget_ms) do
     :ok = Registry.put_meta(registry, :draining, true)
 
-    deadline = SystemsClock.monotonic_time(:millisecond) + @drain_budget_ms
+    deadline = SystemsClock.monotonic_time(:millisecond) + budget_ms
 
     Registry.dispatch(registry, :streams, fn streams ->
-      Enum.each(streams, fn {pid, _} -> SystemsRuntime.Proc.send(pid, {__MODULE__, :draining}) end)
+      Enum.each(streams, fn {pid, _} -> SystemsRuntime.Proc.send(pid, drain_message()) end)
     end)
 
     await_empty(registry, deadline)

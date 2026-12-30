@@ -101,6 +101,17 @@ defmodule BridgeForTeams.ProactiveReflection do
     Repo.all(query)
   end
 
+  @doc "Whether `project` in `org` is eligible for built-in proactive reflection Loops."
+  @spec eligible_project?(Project.t(), Organization.t()) :: boolean()
+  def eligible_project?(%Project{} = project, %Organization{} = org) do
+    org.status == "active" and
+      project.kind == "standard" and
+      project.status == "active" and
+      is_nil(project.archived_at) and
+      is_binary(project.salix_group_id) and
+      project.salix_group_id != ""
+  end
+
   defp eligible_projects(batch_size) do
     from(p in Project,
       join: o in Organization,
@@ -567,6 +578,7 @@ defmodule BridgeForTeams.ProactiveReflection do
   def check_billing(%Organization{billing_account_id: account_id}) do
     case BillingCore.TeamsAccess.check(account_id) do
       {:ok, _entitlement} -> :ok
+      {:error, :billing_unavailable} -> {:skip, :billing_unavailable}
       _other -> {:skip, :billing_blocked}
     end
   end
@@ -709,7 +721,7 @@ defmodule BridgeForTeams.ProactiveReflection do
     Look for gaps between two things nobody has looked at together: a promise met with silence, a recent human correction contradicting an active task or old habit, recurring friction, or conflicting facts across channels.#{daily_block}
 
     Act proportionally to what you verify:
-    - When you can resolve or advance something real right now, push it to a 90%-ready draft or diagnosis and send the Router one concise handoff (`im_api.internal.send_message`) with the smallest decision needed. Preserve who actually said or relayed each fact rather than flattening a teammate's relay into a direct customer quote. For verified multi-item comparisons or long deliverables, check connected channel and workspace capabilities so the Router can deliver via a native view or connected publishing tool rather than a plain-text wall; reserve interactive decision cards strictly for blocking human choices, and keep routine notices in plain text.
+    - When you can resolve or advance something real right now, push unclaimed gaps to a 90%-ready deliverable, draft, or diagnosis (delegating execution when no external approval is required rather than stopping at suggestions) and send the Router one concise handoff (`im_api.internal.send_message`) with the smallest decision needed; skip duplicate work if a teammate already claimed or answered in the same thread unless new risk or contradictory evidence needs a brief update. Preserve who actually said or relayed each fact rather than flattening a teammate's relay into a direct customer quote. For verified multi-item alert/status briefings, comparisons, or long deliverables, hand off structured verified facts (rather than a pre-formatted plain-text wall) so the Router can deliver via a channel-native `view` or connected publishing tool; use a native interactive decision card (combinable with a native view) for blocking human choices instead of passive text questions, and keep routine notices in plain text.
     - When an open item needs a later check, ask the Router to record or update a `follow_up` with a concrete next check time. When an existing follow-up is confirmed done or cancelled and needs no external message, only ask the Router to resolve it—do not include optional channel reply drafts.
     - When an active `decision` in unified memory is actually a one-off status update, temporary note, or superseded rule rather than a lasting team norm, ask the Router to demote it to `project_fact` via `knowledge.record` (with `supersedes_entry_id`) or resolve it so lasting decisions stay visible.
     - When something needs an exact-time reminder or a dedicated high-frequency external watch, ask the Router to create a Schedule or a focused Loop Task (and retire it once done).

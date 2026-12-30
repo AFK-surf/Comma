@@ -133,7 +133,7 @@ export const CALENDAR_FLIP_LOGOS = [
 ] as const;
 
 /** 3D-flipping calendar & meeting app logo tile (pure CSS GPU transform, respects prefers-reduced-motion). */
-export function CalendarFlipTile({ size }: { size: "regular" | "large" }) {
+export function CalendarFlipTile({ size }: { size: "small" | "medium" | "large" }) {
   return (
     <span aria-hidden className="comma-calendar-flip-stage" data-size={size}>
       <span className="comma-calendar-flip-tile">
@@ -161,12 +161,12 @@ export function MeetingsConnectCardFace({
   size,
 }: {
   headerIcon?: ReactNode;
-  size: "regular" | "large";
+  size: "small" | "medium" | "large";
 }) {
   const messages = useCommaMessages();
   return (
     <>
-      {size === "large" ? (
+      {size !== "small" ? (
         <span className="comma-widget-head comma-meetings-connect-head">
           <span aria-hidden className="comma-widget-icon">
             {headerIcon ?? <CalendarIcon />}
@@ -393,6 +393,7 @@ interface MeetingsFace {
 }
 
 interface StaticMeetingsFace extends MeetingsFace {
+  compact?: boolean | undefined;
   now: number;
   staticPreview?: boolean | undefined;
 }
@@ -474,6 +475,7 @@ const restShown = 5;
 /** Pure render body of the Large Meetings card; shared by live Home and static chat thumbnails. */
 export function MeetingDayFace({
   actions,
+  compact = false,
   meetings,
   now,
   staticPreview = false,
@@ -544,12 +546,12 @@ export function MeetingDayFace({
       )}
       <div className="comma-widget-well">
         <Track
-          hours
+          hours={!compact}
           tone={ahead && meetingTone(ahead, now)}
           track={meetingTrack(day, now)}
         />
       </div>
-      {others.length > 0 ? (
+      {!compact && others.length > 0 ? (
         <ul className="comma-meeting-rest">
           {others.slice(from, from + restShown).map((one) => {
             const { meeting, state } = one;
@@ -601,7 +603,13 @@ export function MeetingDayFace({
 }
 
 /** The day: the one ahead, the track of all of them, and the others by name. */
-export function MeetingDay({ actions, meetings }: MeetingsFace) {
+export function MeetingDay({
+  actions,
+  compact = false,
+  meetings,
+}: MeetingsFace & { compact?: boolean | undefined }) {
   const now = useMinute();
-  return <MeetingDayFace actions={actions} meetings={meetings} now={now} />;
+  return (
+    <MeetingDayFace actions={actions} compact={compact} meetings={meetings} now={now} />
+  );
 }

@@ -731,6 +731,361 @@ defmodule SalixAgent.CatalogDispatchTest do
 
       {:ok, pool: pool}
     end
+
+    test "HTTP 400 model_not_found retries the next subscription account without cooling down the first",
+         %{tenant: tenant, pool: pool} do
+      first = subscription(tenant, "codex", %{"email" => "lin-1@example.com"})
+      second = subscription(tenant, "codex", %{"email" => "lin-2@example.com"})
+      calls = :counters.new(1, [])
+
+      model_not_found_body =
+        ~s({"error":{"code":"subscription_request_failed","message":"subscription_request_failed","failure_class":"model_not_found"}})
+
+      assert {:ok, :second_ok} =
+               AccountPool.dispatch(pool, fn _opts ->
+                 :counters.add(calls, 1, 1)
+
+                 if :counters.get(calls, 1) == 1 do
+                   {:error, %{"status" => 400, "body" => model_not_found_body}}
+                 else
+                   {:ok, :second_ok}
+                 end
+               end)
+
+      assert :counters.get(calls, 1) == 2
+
+      for account <- [first, second] do
+        assert {:ok, stored} = Store.get(tenant, account["id"])
+        assert stored["cooldown_until"] == nil
+      end
+    end
+
+    test "HTTP 400 model_not_found refills past the initial candidate batch", %{
+      tenant: tenant,
+      pool: pool
+    } do
+      accounts =
+        for idx <- 1..4 do
+          subscription(tenant, "codex", %{"email" => "lin-#{idx}@example.com"})
+        end
+
+      calls = :counters.new(1, [])
+
+      model_not_found_body =
+        ~s({"error":{"code":"subscription_request_failed","message":"subscription_request_failed","failure_class":"model_not_found"}})
+
+      previous_level = Logger.level()
+      Logger.configure(level: :info)
+      on_exit(fn -> Logger.configure(level: previous_level) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(
+          [level: :info, format: {CommaLog.Formatter, :format}, metadata: :all],
+          fn ->
+            assert {:ok, :fourth_ok} =
+                     AccountPool.dispatch(pool, fn _opts ->
+                       :counters.add(calls, 1, 1)
+
+                       if :counters.get(calls, 1) < 4 do
+                         {:error, %{"status" => 400, "body" => model_not_found_body}}
+                       else
+                         {:ok, :fourth_ok}
+                       end
+                     end)
+          end
+        )
+
+      assert :counters.get(calls, 1) == 4
+
+      selected_ids =
+        log
+        |> String.split("\n", trim: true)
+        |> Enum.map(&Jason.decode!/1)
+        |> Enum.filter(&(&1["msg"] == "subscription_account_selected"))
+        |> Enum.map(& &1["account_id"])
+
+      assert length(selected_ids) == 4
+      assert MapSet.new(selected_ids) == MapSet.new(Enum.map(accounts, & &1["id"]))
+    end
+
+    test "a request-level HTTP 400 stops on the first subscription account without retrying", %{
+      tenant: tenant,
+      pool: pool
+    } do
+      subscription(tenant, "codex", %{"email" => "lin-a@example.com"})
+      subscription(tenant, "codex", %{"email" => "lin-b@example.com"})
+      calls = :counters.new(1, [])
+
+      invalid_body = ~s({"error":{"type":"invalid_request_error","message":"bad parameter"}})
+
+      assert {:error, %{"status" => 400}} =
+               AccountPool.dispatch(pool, fn _opts ->
+                 :counters.add(calls, 1, 1)
+                 {:error, %{"status" => 400, "body" => invalid_body}}
+               end)
+
+      assert :counters.get(calls, 1) == 1
+    end
+
+    test "HTTP 400 with model_not_found only in message does not retry or fail over", %{
+      tenant: tenant,
+      pool: pool
+    } do
+      subscription(tenant, "codex", %{"email" => "lin-m1@example.com"})
+      subscription(tenant, "codex", %{"email" => "lin-m2@example.com"})
+      {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+
+      message_only_body =
+        ~s({"error":{"type":"invalid_request_error","message":"unknown parameter: model_not_found"}})
+
+      pool_calls = :counters.new(1, [])
+
+      assert {:error, %{"status" => 400}} =
+               AccountPool.dispatch(pool, fn _opts ->
+                 :counters.add(pool_calls, 1, 1)
+                 {:error, %{"status" => 400, "body" => message_only_body}}
+               end)
+
+      assert :counters.get(pool_calls, 1) == 1
+
+      catalog_calls = :counters.new(1, [])
+
+      assert {:error, %{"status" => 400}} =
+               AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), fn opts ->
+                 :counters.add(catalog_calls, 1, 1)
+                 assert opts["base_url"] == "subscription://worker/v1"
+                 {:error, %{"status" => 400, "body" => message_only_body}}
+               end)
+
+      assert :counters.get(catalog_calls, 1) == 1
+    end
+
+    test "HTTP 504 with structured model_not_found does not fail over", %{tenant: tenant} do
+      {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+      {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+
+      timeout_body = ~s({"error":{"code":"model_not_found","message":"gateway timeout"}})
+      calls = :counters.new(1, [])
+
+      assert {:error, %{"status" => 504}} =
+               AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), fn _opts ->
+                 :counters.add(calls, 1, 1)
+                 {:error, %{"status" => 504, "body" => timeout_body}}
+               end)
+
+      assert :counters.get(calls, 1) == 1
+    end
+
+    test "direct API key HTTP 400 with structured code model_not_found fails over to the next API key",
+         %{tenant: tenant} do
+      {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+      {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+
+      body = ~s({"error":{"code":"model_not_found","message":"model unavailable"}})
+      calls = :counters.new(1, [])
+      first_url = make_ref()
+
+      assert {:ok, opts} =
+               AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), fn opts ->
+                 :counters.add(calls, 1, 1)
+
+                 if :counters.get(calls, 1) == 1 do
+                   Process.put(first_url, opts["base_url"])
+                   {:error, %{"status" => 400, "body" => body}}
+                 else
+                   {:ok, opts}
+                 end
+               end)
+
+      assert :counters.get(calls, 1) == 2
+
+      assert MapSet.new([Process.get(first_url), opts["base_url"]]) ==
+               MapSet.new(["https://api.openai.com/v1", "https://openrouter.ai/api/v1"])
+    end
+
+    test "direct API key HTTP 400 from LLM.Error.http/3 with decoded map fails over only on structured model_not_found",
+         %{tenant: tenant} do
+      {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+      {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+      catalog = route(tenant, "gpt-5.6-sol", true)
+
+      calls = :counters.new(1, [])
+      first_url = make_ref()
+
+      assert {:ok, opts} =
+               AccountPool.dispatch(catalog, fn opts ->
+                 :counters.add(calls, 1, 1)
+
+                 if :counters.get(calls, 1) == 1 do
+                   Process.put(first_url, opts["base_url"])
+
+                   SalixAgent.LLM.Error.http("openai", 400, %{
+                     "error" => %{"code" => "model_not_found"}
+                   })
+                 else
+                   {:ok, opts}
+                 end
+               end)
+
+      assert :counters.get(calls, 1) == 2
+
+      assert MapSet.new([Process.get(first_url), opts["base_url"]]) ==
+               MapSet.new(["https://api.openai.com/v1", "https://openrouter.ai/api/v1"])
+
+      message_only_calls = :counters.new(1, [])
+
+      assert {:error, %{"status" => 400}} =
+               AccountPool.dispatch(catalog, fn _opts ->
+                 :counters.add(message_only_calls, 1, 1)
+
+                 SalixAgent.LLM.Error.http("openai", 400, %{
+                   "error" => %{
+                     "type" => "invalid_request_error",
+                     "message" => "unknown parameter: model_not_found"
+                   }
+                 })
+               end)
+
+      assert :counters.get(message_only_calls, 1) == 1
+    end
+
+    test "HTTP 504 does not replay on another subscription account in the pool", %{
+      tenant: tenant,
+      pool: pool
+    } do
+      subscription(tenant, "codex", %{"email" => "lin-504a@example.com"})
+      subscription(tenant, "codex", %{"email" => "lin-504b@example.com"})
+
+      tuple_504 = {:error, {:http, 504, ~s({"error":{"code":"model_not_found"}})}, nil}
+      tuple_calls = :counters.new(1, [])
+
+      assert ^tuple_504 =
+               AccountPool.dispatch(pool, fn _opts ->
+                 :counters.add(tuple_calls, 1, 1)
+                 tuple_504
+               end)
+
+      assert :counters.get(tuple_calls, 1) == 1
+
+      map_calls = :counters.new(1, [])
+
+      assert {:error, %{"status" => 504}} =
+               AccountPool.dispatch(pool, fn _opts ->
+                 :counters.add(map_calls, 1, 1)
+
+                 SalixAgent.LLM.Error.http("openai_responses", 504, %{
+                   "error" => %{"code" => "model_not_found"}
+                 })
+               end)
+
+      assert :counters.get(map_calls, 1) == 1
+    end
+
+    test "SiteProxy HTTP 400 error tuples retry and fail over only for structured model_not_found without cooling down",
+         %{tenant: tenant, pool: pool} do
+      first = subscription(tenant, "codex", %{"email" => "lin-sp1@example.com"})
+      second = subscription(tenant, "codex", %{"email" => "lin-sp2@example.com"})
+      {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+      catalog = route(tenant, "gpt-5.6-sol", true)
+
+      model_not_found_body =
+        ~s({"error":{"code":"subscription_request_failed","message":"subscription_request_failed","failure_class":"model_not_found"}})
+
+      invalid_body = ~s({"error":{"type":"invalid_request_error","message":"bad parameter"}})
+
+      for error_tuple <- [
+            {:error, {:http, 400, model_not_found_body}},
+            {:error, {:http, 400, model_not_found_body}, nil}
+          ] do
+        calls = :counters.new(1, [])
+
+        assert {:ok, :next_account} =
+                 AccountPool.dispatch(pool, fn _opts ->
+                   :counters.add(calls, 1, 1)
+                   if :counters.get(calls, 1) == 1, do: error_tuple, else: {:ok, :next_account}
+                 end)
+
+        assert :counters.get(calls, 1) == 2
+
+        for account <- [first, second] do
+          assert {:ok, stored} = Store.get(tenant, account["id"])
+          assert stored["cooldown_until"] == nil
+        end
+
+        assert {:ok, opts} =
+                 AccountPool.dispatch(catalog, fn opts ->
+                   if opts["base_url"] == "subscription://worker/v1",
+                     do: error_tuple,
+                     else: {:ok, opts}
+                 end)
+
+        assert opts["base_url"] == "https://api.openai.com/v1"
+      end
+
+      for error_tuple <- [
+            {:error, {:http, 400, invalid_body}},
+            {:error, {:http, 400, invalid_body}, nil}
+          ] do
+        pool_calls = :counters.new(1, [])
+
+        assert ^error_tuple =
+                 AccountPool.dispatch(pool, fn _opts ->
+                   :counters.add(pool_calls, 1, 1)
+                   error_tuple
+                 end)
+
+        assert :counters.get(pool_calls, 1) == 1
+
+        catalog_calls = :counters.new(1, [])
+
+        assert ^error_tuple =
+                 AccountPool.dispatch(catalog, fn opts ->
+                   :counters.add(catalog_calls, 1, 1)
+                   assert opts["base_url"] == "subscription://worker/v1"
+                   error_tuple
+                 end)
+
+        assert :counters.get(catalog_calls, 1) == 1
+
+        for account <- [first, second] do
+          assert {:ok, stored} = Store.get(tenant, account["id"])
+          assert stored["cooldown_until"] == nil
+        end
+      end
+    end
+
+    test "catalog dispatch fails over to an API key on HTTP 400 model_not_found, but not on request-level HTTP 400",
+         %{tenant: tenant} do
+      subscription(tenant, "codex", %{"email" => "lin@example.com"})
+      {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+      catalog = route(tenant, "gpt-5.6-sol", true)
+
+      model_not_found_body =
+        ~s({"error":{"code":"subscription_request_failed","message":"subscription_request_failed","failure_class":"model_not_found"}})
+
+      assert {:ok, opts} =
+               AccountPool.dispatch(catalog, fn opts ->
+                 if opts["base_url"] == "subscription://worker/v1" do
+                   {:error, %{"status" => 400, "body" => model_not_found_body}}
+                 else
+                   {:ok, opts}
+                 end
+               end)
+
+      assert opts["base_url"] == "https://api.openai.com/v1"
+
+      invalid_body = ~s({"error":{"type":"invalid_request_error","message":"bad parameter"}})
+      calls = :counters.new(1, [])
+
+      assert {:error, %{"status" => 400}} =
+               AccountPool.dispatch(catalog, fn opts ->
+                 :counters.add(calls, 1, 1)
+                 assert opts["base_url"] == "subscription://worker/v1"
+                 {:error, %{"status" => 400, "body" => invalid_body}}
+               end)
+
+      assert :counters.get(calls, 1) == 1
+    end
   end
 
   test "a model turned off on a Profile is not served by it; another Profile serves it", %{

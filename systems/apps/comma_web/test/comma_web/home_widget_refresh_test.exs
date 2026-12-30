@@ -131,6 +131,22 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
     refute HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_000_070_100)
   end
 
+  test "manual weather refresh respects nested locale when top-level options are absent",
+       %{group_id: group, workspace: workspace} do
+    geo = Comma.HomeOnboarding.Geo.default("US")
+    offline = fn _ -> {:error, :offline} end
+    spec = Comma.HomeOnboarding.Weather.build_widget_spec(geo, fetcher: offline)
+    {:ok, [card]} = HomeWidgets.seed_widgets(group, [spec])
+
+    assert {:ok, :refreshed, body} =
+             HomeWidgetRefresh.refresh(workspace, card["id"],
+               lazy_geo: geo,
+               weather_opts: [locale: "zh-CN", fetcher: offline]
+             )
+
+    assert body["widget"]["title"] == geo.city <> "天气"
+  end
+
   test "PR 20 default:next_holiday and default:weather onboarding widgets refresh synchronously with 0 LLM",
        %{
          group_id: group_id,
@@ -272,6 +288,7 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
       agent_id: "agt1_test",
       role: "router",
       guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
       home_spaces_enabled: true,
       attached_texts: [
         "Attached text from home_widget:\n> target_widget_id: hwg_fallback_1\n> widget_action: create\n> target_space_id: #{comma_space["id"]}\n> target_space_name: Comma"
@@ -335,6 +352,17 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
 
     refute HomeWidgetRefresh.inflight?(group_id, loop_widget["id"], 1_700_001_000_100)
 
+    # Pending Loop falls back to background custom refresh instead of 409 Conflict
+    assert {:ok, :queued, %{"status" => "queued", "mode" => "background"}} =
+             HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
+               user: user,
+               loop_trigger: fn _, _, _ -> {:error, {:not_active, "pending"}} end,
+               deliver_fn: fn _, _, _ -> {:ok, :created} end,
+               now_ms: 1_700_001_000_500
+             )
+
+    HomeWidgetRefresh.clear(group_id, loop_widget["id"])
+
     assert {:error, :unavailable} =
              HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
                loop_trigger: fn _, _, _ -> {:error, :mailbox_full} end,
@@ -365,6 +393,220 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
                )
 
       refute HomeWidgetRefresh.inflight?(group_id, custom_widget["id"], 1_700_001_002_100)
+    end
+  end
+
+  test "onboarding manual refresh keeps viewer-neutral view_rev, live projection, custom title, and onboarding eligibility; user edits route to :custom",
+       %{
+         group_id: group_id,
+         workspace: workspace,
+         user: user
+       } do
+    geo = %{"country" => "CN", "timezone" => "Asia/Shanghai", "lat" => 31.23, "lon" => 121.47}
+
+    assert {:ok, seeded} =
+             Comma.HomeOnboarding.ensure_default_widgets(workspace, geo,
+               fetcher: fn _, _ -> {:ok, %{"temp_c" => 18, "condition" => "Clear"}} end,
+               now: ~U[2026-12-29 08:00:00Z]
+             )
+
+    holiday = Enum.find(seeded, &(&1["seed_key"] == "default:next_holiday"))
+    assert holiday["view_rev"] == 1
+    assert {:onboarding, "default:next_holiday"} == HomeWidgetRefresh.classify_widget(holiday)
+
+    # User renames the card via metadata PATCH; system refresh must preserve custom title
+    assert {:ok, renamed} =
+             HomeWidgets.update(group_id, holiday["id"], %{"title" => "放假倒计时"})
+
+    assert renamed["title"] == "放假倒计时"
+
+    assert {:ok, :refreshed, body} =
+             HomeWidgetRefresh.refresh(workspace, holiday["id"],
+               lazy_geo: geo,
+               now_ms: 1_700_001_010_000
+             )
+
+    assert body["mode"] == "onboarding"
+    assert body["widget"]["view_rev"] == 1
+    assert body["widget"]["revision"] > renamed["revision"]
+    assert body["widget"]["title"] == "放假倒计时"
+    assert Comma.HomeOnboarding.ephemeral_unmodified?(body["widget"])
+
+    assert {:onboarding, "default:next_holiday"} ==
+             HomeWidgetRefresh.classify_widget(body["widget"])
+
+    # System-refreshed default card does NOT exit onboarding for newly authorized plugins
+    assert {:ok, [gh]} = Comma.HomeOnboarding.seed_for_plugin(workspace, "github")
+    assert gh["seed_key"] == "app:github"
+
+    # Live read projection still works after manual refresh and preserves user title
+    {:ok, layout} = HomeWidgets.get_layout(group_id)
+
+    projected =
+      Comma.HomeOnboarding.refresh_ephemeral_layout(layout, geo,
+        fetcher: fn _, _ -> {:ok, %{"temp_c" => 19, "condition" => "Sunny"}} end,
+        now: ~U[2026-12-30 08:00:00Z]
+      )
+
+    projected_holiday =
+      Enum.find(projected["widgets"], &(&1["seed_key"] == "default:next_holiday"))
+
+    assert projected_holiday["state_json"]["daysLeft"] == 2
+    assert projected_holiday["title"] == "放假倒计时"
+
+    # Once a user edits the card payload, view_rev advances past _ephemeral_view_rev and routes to :custom
+    custom_payload = %{
+      "version" => 5,
+      "summary" => "Edited Holiday",
+      "view" => %{
+        "type" => "surface",
+        "title" => "My Holiday Plan",
+        "children" => [%{"type" => "text", "text" => "Custom"}]
+      },
+      "state" => %{}
+    }
+
+    assert {:ok, edited} =
+             HomeWidgets.update(group_id, holiday["id"], %{"ui_payload" => custom_payload})
+
+    assert edited["view_rev"] == 2
+    refute Comma.HomeOnboarding.ephemeral_unmodified?(edited)
+    assert :custom == HomeWidgetRefresh.classify_widget(edited)
+
+    parent = self()
+
+    assert {:ok, :queued, queued_body} =
+             HomeWidgetRefresh.refresh(workspace, edited["id"],
+               user: user,
+               deliver_fn: fn agent_id, payload, opts ->
+                 send(parent, {:delivered, agent_id, payload, opts})
+                 {:ok, %{}}
+               end,
+               now_ms: 1_700_001_020_000
+             )
+
+    assert queued_body["mode"] == "background"
+    assert_received {:delivered, _agent_id, %{kind: "schedule", content: content}, opts}
+    assert is_binary(content) and content =~ edited["id"]
+    assert Keyword.get(opts, :source_message_id) =~ edited["id"]
+  end
+
+  test "app:* starter card silent refresh dispatches background schedule delivery with canonical seed spec",
+       %{
+         workspace: workspace,
+         user: user
+       } do
+    assert {:ok, [gh]} = Comma.HomeOnboarding.seed_for_plugin(workspace, "github")
+    assert :custom == HomeWidgetRefresh.classify_widget(gh)
+
+    parent = self()
+
+    assert {:ok, :queued, body} =
+             HomeWidgetRefresh.refresh(workspace, gh["id"],
+               user: user,
+               deliver_fn: fn agent_id, payload, opts ->
+                 send(parent, {:delivered, agent_id, payload, opts})
+                 {:ok, %{}}
+               end,
+               now_ms: 1_700_001_030_000
+             )
+
+    assert body["mode"] == "background"
+    assert_received {:delivered, _agent_id, %{kind: "schedule", content: content}, opts}
+    {:ok, spec} = Comma.HomeOnboarding.seed_refresh_spec("app:github")
+    assert content =~ gh["id"]
+    assert content =~ spec.request
+    assert Keyword.get(opts, :source_message_id) =~ gh["id"]
+  end
+
+  test "real HomeWidgetRefresh payload seals home_widget_refresh trusted_origin (with or without user) so RoundConfig + widget_pin updates original card when widget_id is omitted",
+       %{
+         group_id: group_id,
+         space: space,
+         workspace: workspace,
+         user: user
+       } do
+    {:ok, widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Silent Refresh Target V1"
+      })
+
+    parent = self()
+
+    for {case_user, ts, expected_title} <- [
+          {user, 1_700_002_000_000, "Silent Refresh Target V2"},
+          {nil, 1_700_002_010_000, "Silent Refresh Target V3"}
+        ] do
+      HomeWidgetRefresh.clear(group_id, widget["id"])
+
+      assert {:ok, :queued, _} =
+               HomeWidgetRefresh.refresh(workspace, widget["id"],
+                 user: case_user,
+                 deliver_fn: fn agent_id, payload, opts ->
+                   send(parent, {:refresh_payload, agent_id, payload, opts})
+                   {:ok, %{}}
+                 end,
+                 now_ms: ts
+               )
+
+      assert_received {:refresh_payload, _agent_id, payload, opts}
+      origin = payload[:trusted_origin]
+      assert is_map(origin)
+      assert origin["home_widget_refresh"] == true
+      assert origin["target_widget_id"] == widget["id"]
+
+      src_id = Keyword.fetch!(opts, :source_message_id)
+
+      ctx =
+        %{
+          group_id: group_id,
+          tenant_id: "ten1_test",
+          agent_id: workspace["router_agent_id"],
+          role: "router",
+          guest_policy: :ordinary,
+          collaboration_policy: :ordinary,
+          home_spaces_enabled: true,
+          trusted_origins: [origin],
+          source_message_ids: [src_id]
+        }
+        |> SalixAgent.RoundConfig.put_activation_target_widget_ids(
+          %{
+            trusted_origins: [origin],
+            input_messages: [
+              %{
+                "role" => "user",
+                "content" => payload.content,
+                "source_message_id" => src_id,
+                "trusted_origin" => origin
+              }
+            ]
+          },
+          [src_id],
+          role: "router"
+        )
+
+      assert ctx[:target_widget_id] == widget["id"]
+      assert ctx[:target_widget_ids] == [widget["id"]]
+
+      # Model omits widget_id on home.widget.pin -> updates original card in place!
+      pin_res =
+        Jason.decode!(
+          HomeWidgetsTool.widget_pin(
+            %{
+              "title" => expected_title,
+              "ui_payload" => %{
+                "version" => 4,
+                "view" => %{"type" => "surface", "children" => []}
+              }
+            },
+            ctx
+          )
+        )
+
+      assert pin_res["widget"]["id"] == widget["id"]
+      assert pin_res["widget"]["title"] == expected_title
     end
   end
 end

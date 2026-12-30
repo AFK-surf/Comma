@@ -1,0 +1,17 @@
+// Regression tests for FileSource::UiCasMedia signed CAS UI media routing while preserving GroupFile restrictions.
+
+test "FileSource::UiCasMedia routes signed /v1/comma/cas/ui/... paths without weakening GroupFile" {
+  let valid = "/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc-123"
+  debug_assert(is_ui_cas_media_path(valid), "valid signed CAS UI path accepted")
+  debug_assert(file_source_path(FileSource::UiCasMedia(valid), false) == Some(valid), "UiCasMedia resolves to signed path")
+  debug_assert(file_source_key(FileSource::UiCasMedia(valid)) == "ui-cas-media\u{0}" + valid, "UiCasMedia key uses ui-cas: prefix")
+
+  // Invalid / traversal / query / non-CAS paths are rejected by UiCasMedia
+  debug_assert(file_source_path(FileSource::UiCasMedia("/v1/comma/cas/ui/v1.abc.png?sig=1"), false) is None, "query rejected")
+  debug_assert(file_source_path(FileSource::UiCasMedia("/v1/comma/cas/ui/../secret.png"), false) is None, "traversal rejected")
+  debug_assert(file_source_path(FileSource::UiCasMedia("/v1/comma/cas/ui/"), false) is None, "empty tail rejected")
+  debug_assert(file_source_path(FileSource::UiCasMedia("/v1/other/path.png"), false) is None, "other route rejected")
+
+  // GroupFile security restriction MUST remain unchanged (never accepts /v1/comma/cas/ui/...)
+  debug_assert(file_source_path(FileSource::GroupFile("g1", "", valid), false) is None, "GroupFile still rejects CAS UI path")
+}

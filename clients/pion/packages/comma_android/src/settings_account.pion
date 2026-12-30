@@ -333,7 +333,7 @@ fn plans_rows(s : view::View, phone : Phone, b : comma_app_state::BillingView, p
     let current = b.subscribed && b.package_code == p.package_code && b.package_version == p.package_version
     let _ = mobile_ui::SettingRow(s, title=fn() { p.name }, subtitle=fn() {
       let price = comma_app::subscription_price(p)
-      if comma_app::is_personal_v2_plan(p) {
+      if comma_app::advertises_personal_flash_discount(p) {
         comma_app::msg("phone_personal_v2_price_credits", args=[("price", price)])
       } else if comma_app::billing_flagship_multiplier(p) != "" {
         comma_app::subscription_detail(p)

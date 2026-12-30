@@ -1,3 +1,4 @@
+Code.require_file("support/colab_oauth.ex", __DIR__)
 Code.require_file("support/proactive_turn.ex", __DIR__)
 Code.require_file("support/repo_sandbox.ex", __DIR__)
 Code.require_file("support/convergence.ex", __DIR__)

@@ -3,6 +3,7 @@
 // (`confirmed` server state + ordered `pending` mutations -> display state).
 import { lazySchema } from "@comma/chat-contract";
 import { CoreError, type Topic, type Value } from "@comma/core-kernel";
+import type { CommaLocale } from "@comma/i18n";
 import { Deferred, Effect, Fiber, Semaphore } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
@@ -70,7 +71,10 @@ const homeWidgetWireSchema = lazySchema(() =>
     workspace_id: z.string(),
     space_id: z.string(),
     kind: z.enum(["builtin", "loop_ui", "schedule_ui", "custom_ui"]).catch("custom_ui"),
-    size: z.enum(["regular", "large"]).catch("regular"),
+    size: z.preprocess(
+      (v) => (v === "regular" ? "small" : v),
+      z.enum(["small", "medium", "large"]).catch("small")
+    ),
     sort_order: z.number(),
     col: z.number().optional().default(0),
     title: z.string(),
@@ -188,6 +192,7 @@ const sseChangedEventSchema = lazySchema(() =>
 );
 
 type CachedLayout = {
+  locale: CommaLocale;
   workspaceId: string;
   revision: number;
   spaces: HomeSpace[];
@@ -213,6 +218,7 @@ type PendingMutation = {
 type Shown = {
   workspace: string;
   loaded: boolean;
+  awaitingLocaleSnapshot: boolean;
   confirmed: LayoutState;
   pending: PendingMutation[];
   failure: "unavailable" | null;
@@ -475,8 +481,10 @@ export class HomeLayout {
   readonly #inFlightCreates = new Set<string>();
   #accountKey: string | null = null;
   #tempSeq = 0;
+  #locale: CommaLocale;
 
-  constructor(ctx: Ctx, workspaces: Workspaces) {
+  constructor(ctx: Ctx, workspaces: Workspaces, locale: () => CommaLocale) {
+    this.#locale = locale();
     this.#ctx = ctx;
     this.#workspaces = workspaces;
     this.#live = new Live(ctx.runner);
@@ -504,6 +512,7 @@ export class HomeLayout {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
+      this.#locale = locale();
       this.#workspaceQueues.clear();
       this.#deletedRevisions.clear();
       this.#lastSnapshotRevision.clear();
@@ -911,9 +920,9 @@ export class HomeLayout {
               if (!targetSpace) return state;
               const targetOrder = raw.sortOrder ?? 0;
               const targetCol = raw.col ?? 0;
-              const targetSize = raw.size ?? "regular";
+              const targetSize = raw.size ?? "small";
               const occupied = new Set<string>(
-                targetSize === "large"
+                targetSize === "medium" || targetSize === "large"
                   ? [`${targetOrder}:0`, `${targetOrder}:1`]
                   : [`${targetOrder}:${targetCol}`]
               );
@@ -925,7 +934,8 @@ export class HomeLayout {
               const shiftedById = new Map<string, number>();
               for (const w of existingInSpace) {
                 let order = w.sort_order;
-                const cols = w.size === "large" ? [0, 1] : [w.col ?? 0];
+                const cols =
+                  w.size === "medium" || w.size === "large" ? [0, 1] : [w.col ?? 0];
                 while (cols.some((c) => occupied.has(`${order}:${c}`))) {
                   order += 1;
                 }
@@ -1511,6 +1521,22 @@ export class HomeLayout {
     );
   }
 
+  setLocale(locale: CommaLocale, force = false): void {
+    if (!force && this.#locale === locale) return;
+    this.#locale = locale;
+    for (const topic of this.#topics()) {
+      const shown = this.#shown.get(keyOf(topic));
+      if (!shown) continue;
+      this.#live.stop(topic);
+      this.#ctx.session.current()?.deleteDoc(`homeLayout:${shown.workspace}`);
+      // Keep pending writes and revision guards while replacing the localized projection.
+      shown.awaitingLocaleSnapshot = true;
+      shown.failure = null;
+      this.#ctx.kernel.store.invalidate(topic);
+      this.#live.run(topic, this.#keep(topic));
+    }
+  }
+
   #initShown(workspace: string): Shown {
     const confirmed: LayoutState = {
       spaces: [],
@@ -1523,6 +1549,7 @@ export class HomeLayout {
     const shown: Shown = {
       workspace,
       loaded: false,
+      awaitingLocaleSnapshot: false,
       confirmed,
       pending: [],
       failure: null,
@@ -1533,7 +1560,11 @@ export class HomeLayout {
       if (ws) {
         shown.workspace = ws;
         const cached = account.doc<CachedLayout>(`homeLayout:${ws}`)?.value;
-        if (cached && Array.isArray(cached.spaces) && Array.isArray(cached.widgets)) {
+        if (
+          cached?.locale === this.#locale &&
+          Array.isArray(cached.spaces) &&
+          Array.isArray(cached.widgets)
+        ) {
           shown.loaded = true;
           confirmed.spaces = sortSpaces(cached.spaces);
           confirmed.widgets = sortWidgets(cached.widgets);
@@ -1555,6 +1586,7 @@ export class HomeLayout {
   #keep(topic: Topic): Effect.Effect<void, never> {
     const ctx = this.#ctx;
     const key = keyOf(topic);
+    const headers: [string, string][] = [["accept-language", this.#locale]];
 
     return Effect.gen({ self: this }, function* () {
       let backoff = 1_000;
@@ -1574,7 +1606,12 @@ export class HomeLayout {
         let stopLoop = false;
         yield* Effect.scoped(
           Effect.gen({ self: this }, function* () {
-            const body = yield* ctx.api.stream(account, `${homePath(ws)}/events`);
+            const body = yield* ctx.api.stream(
+              account,
+              `${homePath(ws)}/events`,
+              undefined,
+              headers
+            );
             backoff = 1_000;
             yield* readEvents(body, (value, event) =>
               Effect.sync(() => {
@@ -1593,7 +1630,15 @@ export class HomeLayout {
                 return;
               }
               const fetched = yield* ctx.api
-                .request(account, "GET", `${homePath(ws)}/layout`, layoutSnapshotSchema)
+                .request(
+                  account,
+                  "GET",
+                  `${homePath(ws)}/layout`,
+                  layoutSnapshotSchema,
+                  undefined,
+                  undefined,
+                  headers
+                )
                 .pipe(
                   Effect.map((value) => ({ ok: true as const, value })),
                   Effect.catch((fetchErr) =>
@@ -1766,6 +1811,7 @@ export class HomeLayout {
     // Watermark gate: drop regressive snapshots whose top-level numeric revision trails confirmed.
     if (
       shown.loaded &&
+      !shown.awaitingLocaleSnapshot &&
       typeof snapshot.revision === "number" &&
       snapshot.revision < shown.confirmed.revision
     ) {
@@ -1801,9 +1847,27 @@ export class HomeLayout {
         .map((w) => normalizeWireWidget(w))
     );
 
-    // Retain locally committed entities whose revision is strictly newer than the snapshot.
     const committed = this.#locallyCommitted.get(ws);
-    let maxRevision = snapshot.revision;
+    // At equal entity revisions, prefer the new reader's localized title and button request.
+    const incomingRevisions = new Map(
+      widgets.map((widget) => [widget.id, widget.revision])
+    );
+    const newerWidget = (widget: HomeWidget) =>
+      widget.revision > snapshot.revision &&
+      widget.revision > (incomingRevisions.get(widget.id) ?? -1);
+    // A concurrent write can advance the watermark before the new reader's first frame.
+    let maxRevision = Math.max(snapshot.revision, shown.confirmed.revision);
+    if (shown.awaitingLocaleSnapshot && snapshot.revision < shown.confirmed.revision) {
+      for (const space of shown.confirmed.spaces) {
+        if (space.revision > snapshot.revision)
+          spaces = mergeSpaceByRevision(spaces, space, tombstones);
+      }
+      for (const widget of shown.confirmed.widgets) {
+        if (newerWidget(widget))
+          widgets = mergeWidgetByRevision(widgets, widget, widget.records, tombstones);
+      }
+    }
+    shown.awaitingLocaleSnapshot = false;
     if (committed) {
       for (const [id, space] of committed.spaces) {
         if (space.revision > snapshot.revision) {
@@ -1814,7 +1878,7 @@ export class HomeLayout {
         }
       }
       for (const [id, widget] of committed.widgets) {
-        if (widget.revision > snapshot.revision) {
+        if (newerWidget(widget)) {
           widgets = mergeWidgetByRevision(widgets, widget, widget.records, tombstones);
           maxRevision = Math.max(maxRevision, widget.revision);
         } else {
@@ -2194,12 +2258,13 @@ export class HomeLayout {
     shown: Shown
   ): void {
     // Never overwrite local persistence cache with partial state before initial load completes.
-    if (!shown.loaded) return;
+    if (!shown.loaded || shown.awaitingLocaleSnapshot) return;
     const state = shown.confirmed;
     const now = this.#ctx.now();
     account.putDoc(
       `homeLayout:${ws}`,
       {
+        locale: this.#locale,
         workspaceId: ws,
         revision: state.revision,
         spaces: state.spaces,

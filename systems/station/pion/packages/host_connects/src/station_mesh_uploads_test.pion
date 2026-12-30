@@ -1,0 +1,2147 @@
+// Deterministic unit & integration tests for KR3 Batch 2b-1 (`POST /uploads`, `POST /uploads/parts`,
+// filename cleaning, 24h sweep, `statfs` 507, 1h `assembled` TTL, scope isolation, and desktop
+// `comma_core/src/station_upload.pion` response schema compatibility).
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "json"
+import "station_mesh"
+
+fn up_test_req(
+  method : String,
+  path : String,
+  search : String,
+  body : Bytes,
+  email~ : String = "lin@example.com",
+  workspace~ : String = "ws_up",
+  role~ : String = "member",
+  host~ : Option[String] = Some("salix:up1"),
+  headers~ : Array[(String, String)] = [],
+) -> station_mesh::TransportRequest {
+  let viewer = station_mesh::Viewer::{
+    sub: "u_" + email,
+    email,
+    name: "Lin",
+    role,
+    workspace,
+    device: "dev_1",
+  }
+  station_mesh::TransportRequest::{
+    stream_id: 1L,
+    peer: "peer_1",
+    admitted: station_mesh::Admitted::{ viewer, sid: "s1", iat: 100L, exp: 9999999999L },
+    method,
+    path: path + search,
+    clean_path: path,
+    search,
+    headers: headers.to_imm(),
+    body: body.to_imm(),
+    host,
+    pre_allowlist: false,
+    budget_lease: station_mesh::InboundBudgetLease::empty(),
+    cancelled: AtomicInt::new(0),
+  }
+}
+
+fn up_unwrap_buffered(reply : station_mesh::TransportReply) -> (Int, ImmArray[(String, String)], String) {
+  match reply {
+    station_mesh::TransportReply::Buffered(st, hdrs, body) => (st, hdrs, body.to_bytes().to_string())
+    _ => panic("expected Buffered reply")
+  }
+}
+
+fn up_parse_json(raw : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid JSON: " + e + " raw=" + raw)
+  }
+}
+
+fn up_read_bytes(w : World, path : String) -> Bytes {
+  match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(e) => panic("read_file failed for " + path + ": " + e.message)
+  }
+}
+
+fn up_lstat_mtime(w : World, path : String) -> Int64 {
+  match fs::lstat(w, path) {
+    Ok(info) => info.mtime_ms
+    Err(e) => panic("lstat failed for " + path + ": " + e.message)
+  }
+}
+
+fn up_assert_idempotent_headers(hdrs : ImmArray[(String, String)]) -> Unit {
+  let mut has_comma = false
+  let mut has_sf = false
+  for h in hdrs {
+    if h.0 == "comma-station-idempotent" && h.1 == "1" {
+      has_comma = true
+    }
+    if h.0 == "stillfail-idempotent" && h.1 == "1" {
+      has_sf = true
+    }
+  }
+  assert(has_comma && has_sf, "Admin response must carry comma-station-idempotent: 1 and stillfail-idempotent: 1")
+}
+
+/// Mirror `clients/pion/packages/comma_core/src/station_files.pion:station_leaf`.
+fn desktop_station_leaf(s : String) -> Bool {
+  s != "" && s != "." && s != ".." && !s.contains("/") && !s.contains("\\") && !s.contains("\u{0}")
+}
+
+fn up_json_int(v : json::JsonValue, key : String) -> Option[Int64] {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JInt(n)) => Some(n)
+    _ => None
+  }
+}
+
+/// Mirror `clients/pion/packages/comma_core/src/station_upload.pion:120-124` receipt validation.
+fn desktop_validate_receipt(receipt : json::JsonValue, expected_size : Int64) -> (String, String) {
+  let path = json_get_str(receipt, "path").unwrap_or("")
+  let name = json_get_str(receipt, "name").unwrap_or("")
+  let size_ok = up_json_int(receipt, "size") == Some(expected_size)
+  assert(path != "" && path.length() <= 8192, "desktop receipt path bound")
+  assert(desktop_station_leaf(name), "desktop receipt station_leaf(name)")
+  assert(size_ok, "desktop receipt exact Int size")
+  (name, path)
+}
+
+test "Batch 2b-1: production constants and filename cleaning boundaries (POSIX + Windows)" {
+  assert(MESH_MAX_UPLOAD_BYTES == 52428800, "50 MiB single upload limit")
+  assert(MESH_MAX_PARTS_UPLOAD_BYTES == 1073741824L, "1 GiB chunked upload limit")
+  assert(MESH_MAX_PART_BYTES == 16777216L, "16 MiB single part limit")
+  assert(MESH_DISK_SPARE_BYTES == 1073741824L, "1 GiB disk spare")
+  assert(MESH_ASSEMBLED_KEEP_MS == 3600000L, "1h assembled TTL")
+  assert(MESH_STAGED_FOR_MS == 86400000L, "24h staged sweep TTL")
+
+  // Slash splitting (both `/` and `\`).
+  assert(mesh_clean_upload_name("a/b/c.txt") == "c.txt", "POSIX path leaf")
+  assert(mesh_clean_upload_name("C:\\Users\\lin\\report.pdf") == "report.pdf", "Windows path leaf")
+  assert(mesh_clean_upload_name("a/b\\c/final.png") == "final.png", "mixed slash leaf")
+
+  // Leading dots & empty fallback.
+  assert(mesh_clean_upload_name("...hidden.txt") == "hidden.txt", "strip leading dots")
+  assert(mesh_clean_upload_name("...") == "file", "only dots falls back to file")
+  assert(mesh_clean_upload_name("") == "file", "empty falls back to file")
+  assert(mesh_clean_upload_name("a/b/") == "file", "trailing slash falls back to file")
+
+  // Control characters (< 0x20) and Windows reserved chars (`:*?"<>|`, ADS).
+  assert(mesh_clean_upload_name("a\u{0}b\u{1f}c\nd.txt") == "a_b_c_d.txt", "control chars -> _")
+  assert(mesh_clean_upload_name("doc.txt:evil") == "doc.txt_evil", "NTFS ADS colon -> _")
+  assert(mesh_clean_upload_name("a*b?c\"d<e>f|g") == "a_b_c_d_e_f_g", "Windows reserved chars -> _")
+
+  // 120 Unicode code point truncation without splitting multi-byte UTF-8.
+  let cjk = StringBuilder::new()
+  for _ in 0..<130 {
+    cjk.write_string("中")
+  }
+  let cleaned_cjk = mesh_clean_upload_name(cjk.to_string())
+  assert(cleaned_cjk.length() == 120 * 3, "120 CJK code points = 360 UTF-8 bytes")
+  assert(desktop_station_leaf(cleaned_cjk), "cleaned CJK passes desktop station_leaf")
+  let disk_cjk = mesh_disk_upload_name(cjk.to_string())
+  assert(disk_cjk.length() <= 180 && disk_cjk.length() % 3 == 0, "disk leaf bounded <= 180 bytes on UTF-8 boundary")
+
+  // Mesh layer rejects literal `..` paths with 404 before reaching uploads.
+  assert(!station_mesh::is_valid_mesh_path("/uploads/../etc"), "mesh path validator rejects literal ..")
+  assert(!station_mesh::is_valid_mesh_path("/uploads/parts?name=.."), "mesh path validator rejects .. in query")
+  assert(station_mesh::is_valid_mesh_path("/uploads?name=a.txt"), "mesh path validator accepts valid upload path")
+}
+
+test "Batch 2b-1: entry guards (503 starting, 403 readOnly, 403 empty host) and single-shot POST /uploads" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cue-mesh-up1-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let fake_now = Mutex::new(1798627200000L)
+  let uploads = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    max_upload_bytes: 16,
+    clock_override: Some(fake_now),
+  })
+
+  // 1. Empty host -> 403.
+  let (st_nh, h_nh, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=a.txt", "hi".to_bytes(), host=None)),
+  )
+  assert(st_nh == 403, "missing host -> 403")
+  up_assert_idempotent_headers(h_nh)
+
+  // 2. readOnly viewer -> 403.
+  let (st_ro, h_ro, b_ro) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=a.txt", "hi".to_bytes(), role="viewer")),
+  )
+  assert(st_ro == 403 && b_ro.contains("read-only members cannot change this station"), "readOnly -> 403")
+  up_assert_idempotent_headers(h_ro)
+
+  // 3. Starting flag -> 503.
+  uploads.starting.store(1)
+  let (st_503, h_503, b_503) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=a.txt", "hi".to_bytes())),
+  )
+  assert(st_503 == 503 && b_503.contains("station starting"), "starting -> 503")
+  up_assert_idempotent_headers(h_503)
+  uploads.starting.store(0)
+
+  // 4. Over limit -> localized 413 (zh default + en header).
+  let big17 = "12345678901234567".to_bytes()
+  let (st_zh, h_zh, b_zh) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=a.txt", big17)),
+  )
+  assert(st_zh == 413 && b_zh.contains("文件太大了，最多 50 MB"), "zh 413 message")
+  up_assert_idempotent_headers(h_zh)
+
+  let (st_en, h_en, b_en) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads", "?name=a.txt", big17, headers=[("comma-station-lang", "en-US")]),
+    ),
+  )
+  assert(st_en == 413 && b_en.contains("File too large (max 50 MB)"), "en 413 message")
+  up_assert_idempotent_headers(h_en)
+
+  // 5. Success with query `%` decode, `+` as space, duplicate `name` taking first value, desktop receipt check.
+  let payload = "hello-upload".to_bytes()
+  let (st_ok, h_ok, b_ok) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads", "?name=my+file%201.txt&name=ignored.txt", payload),
+    ),
+  )
+  assert(st_ok == 200, "single-shot upload 200")
+  up_assert_idempotent_headers(h_ok)
+  let parsed = up_parse_json(b_ok)
+  let (rname, rpath) = desktop_validate_receipt(parsed, payload.length().to_int64())
+  assert(rname == "my file 1.txt", "query + and %20 decoded, first value wins")
+  let disk_bytes = up_read_bytes(w, rpath)
+  assert(disk_bytes == payload, "staged file bytes match")
+  assert(!mesh_is_part_upload_path(w, tmp, rpath), "completed upload is not a .part-* path")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2b-1: POST /uploads/parts full matrix (validation, overlap, 200 have, have>size, size==0, 1h TTL, scope isolation, 507, 24h sweep)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cue-mesh-up2-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let fake_now = Mutex::new(1798627200000L)
+  let fake_free : Mutex[Option[Int64]] = Mutex::new(Some(100000L))
+  let uploads = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    max_parts_upload_bytes: 100L,
+    max_part_bytes: 10L,
+    disk_spare_bytes: 50L,
+    assembled_keep_ms: 3600000L,
+    staged_for_ms: 86400000L,
+    clock_override: Some(fake_now),
+    disk_free_override: Some(fake_free),
+  })
+
+  // 1. Validation: id < 8, invalid chars, over total size, over part size.
+  let (s_short, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=short77&name=a&size=5&offset=0", "12345".to_bytes())),
+  )
+  assert(s_short == 400, "id < 8 -> 400")
+
+  let (s_badc, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=bad.char!&name=a&size=5&offset=0", "12345".to_bytes())),
+  )
+  assert(s_badc == 400, "id with invalid chars -> 400")
+
+  let (s_big_tot, _, b_big_tot) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads/parts", "?id=upload101&name=a&size=101&offset=0", "12345".to_bytes(), headers=[("comma-station-lang", "en")]),
+    ),
+  )
+  assert(s_big_tot == 413 && b_big_tot.contains("File too large (max 1 GB)"), "size > max_parts_upload_bytes -> localized 413")
+
+  let (s_big_part, _, b_big_part) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=upload102&name=a&size=20&offset=0", "01234567890".to_bytes())),
+  )
+  assert(s_big_part == 413 && b_big_part.contains("upload part too large"), "chunk > max_part_bytes -> 413")
+
+  // 2. Insufficient disk space -> localized 507 (en & zh); unavailable (None) -> fails open.
+  let _ = fake_free.replace_with(fn(_) { (Some(55L), ()) }) // need 10 + 50 = 60 > 55
+  let (s_507_zh, h_507, b_507_zh) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=upload507&name=a&size=10&offset=0", "01234".to_bytes())),
+  )
+  assert(s_507_zh == 507 && b_507_zh.contains("station 的磁盘空间不够放这个文件"), "zh 507 noRoom")
+  up_assert_idempotent_headers(h_507)
+
+  let (s_507_en, _, b_507_en) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads/parts", "?id=upload507&name=a&size=10&offset=0", "01234".to_bytes(), headers=[("stillfail-lang", "en")]),
+    ),
+  )
+  assert(s_507_en == 507 && b_507_en.contains("Not enough disk space on the station for this file"), "en 507 noRoom")
+
+  // `None` disk free -> fail open.
+  let _ = fake_free.replace_with(fn(_) { (None, ()) })
+
+  // 3. Multi-part assembly + ahead-of-cursor `200 {have}` (NO 409!) + overlap retry + desktop decoder check.
+  // Part 1: offset 0, 5 bytes ("hello") of 15 bytes.
+  let (s_p1, h_p1, b_p1) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=multipart1&name=doc.txt&size=15&offset=0", "hello".to_bytes())),
+  )
+  assert(s_p1 == 200, "part 1 -> 200")
+  up_assert_idempotent_headers(h_p1)
+  let j_p1 = up_parse_json(b_p1)
+  assert(up_json_int(j_p1, "have") == Some(5L) && json_get_field(j_p1, "file") is None, "part 1 have=5, no file yet")
+
+  // Verify `.part-*` file exists and is flagged by `mesh_is_part_upload_path`.
+  let up_dir = fs::join(tmp, "uploads")
+  let part_name = upload_part_filename(upload_scope_key(up_test_req("POST", "/uploads/parts", "", Bytes::new(0)).admitted.viewer, "salix:up1"), "multipart1")
+  assert(mesh_is_part_upload_path(w, tmp, fs::join(up_dir, part_name)), ".part-* rejected by attachment path check")
+
+  // Ahead-of-cursor: offset 10 > have 5 -> 200 {"have": 5} (NO 409!), nothing appended.
+  let (s_ahead, _, b_ahead) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=multipart1&name=doc.txt&size=15&offset=10", "world".to_bytes())),
+  )
+  assert(s_ahead == 200 && b_ahead == "{\"have\":5}", "offset > have returns 200 {have: 5} without 409")
+
+  // Overlap retry: offset 3, body "lo-world" (8 bytes, ends at 11) -> appends only "-world" (6 bytes), have = 11.
+  let (s_ov, _, b_ov) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=multipart1&name=doc.txt&size=15&offset=3", "lo-world".to_bytes())),
+  )
+  assert(s_ov == 200 && b_ov == "{\"have\":11}", "overlap retry appends only tail, have=11")
+
+  // Final part: offset 11, body "1234" (4 bytes) -> completes 15 bytes!
+  let (s_fin, h_fin, b_fin) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=multipart1&name=doc.txt&size=15&offset=11", "1234".to_bytes())),
+  )
+  assert(s_fin == 200, "final part -> 200")
+  up_assert_idempotent_headers(h_fin)
+  let j_fin = up_parse_json(b_fin)
+  assert(up_json_int(j_fin, "have") == Some(15L), "final have == 15")
+  let fin_file = match json_get_field(j_fin, "file") {
+    Some(f) => f
+    None => panic("missing file object on final part")
+  }
+  let (fin_name, fin_path) = desktop_validate_receipt(fin_file, 15L)
+  assert(fin_name == "doc.txt", "final receipt name")
+  assert(up_read_bytes(w, fin_path).to_string() == "hello-world1234", "assembled bytes exact match")
+  assert(fs::lstat(w, fs::join(up_dir, part_name)) is Err(_), ".part-* removed after publish")
+
+  // 4. Re-sending same id within 1h TTL hits `assembled` and returns identical receipt.
+  let _ = fake_now.replace_with(fn(t) { (t + 1800000L, ()) }) // +30 min
+  let (s_dup, _, b_dup) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=multipart1&name=doc.txt&size=15&offset=11", "1234".to_bytes())),
+  )
+  assert(s_dup == 200 && b_dup == b_fin, "within 1h TTL re-send hits assembled cache")
+
+  // 5. Same id on different host (or email/workspace) is strictly isolated (does NOT hit assembled cache!).
+  let (s_iso, _, b_iso) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads/parts", "?id=multipart1&name=other.txt&size=15&offset=0", "12345".to_bytes(), host=Some("salix:other")),
+    ),
+  )
+  assert(s_iso == 200 && b_iso == "{\"have\":5}", "different host with same id is strictly isolated")
+
+  // 6. Advance clock past 1h TTL -> assembled expires and same id starts fresh upload.
+  let _ = fake_now.replace_with(fn(t) { (t + 3600001L, ()) })
+  let (s_exp, _, b_exp) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=multipart1&name=new.txt&size=10&offset=0", "abcde".to_bytes())),
+  )
+  assert(s_exp == 200 && b_exp == "{\"have\":5}", "after >1h TTL assembled entry expires")
+
+  // 7. `have > size` deletes `.part-*` and returns 400.
+  let (s_shrunk, _, b_shrunk) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=multipart1&name=new.txt&size=3&offset=0", "abc".to_bytes())),
+  )
+  assert(s_shrunk == 400 && b_shrunk.contains("invalid upload size"), "have > size returns 400")
+  assert(fs::lstat(w, fs::join(up_dir, part_name)) is Err(_), "have > size deletes stale .part-*")
+
+  // 8. `size == 0` explicit completion (no 500 on missing `.part-*`).
+  let (s_z, _, b_z) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=emptyfile1&name=empty.txt&size=0&offset=0", Bytes::new(0))),
+  )
+  assert(s_z == 200, "size == 0 -> 200")
+  let j_z = up_parse_json(b_z)
+  assert(up_json_int(j_z, "have") == Some(0L), "size == 0 have=0")
+  let z_file = match json_get_field(j_z, "file") {
+    Some(f) => f
+    None => panic("missing file object on size==0")
+  }
+  let (z_name, z_path) = desktop_validate_receipt(z_file, 0L)
+  assert(z_name == "empty.txt" && up_read_bytes(w, z_path).length() == 0, "empty file published on disk")
+
+  // 9. 24h sweep deletes expired staged files while skipping pinned active files.
+  let stale_path = fs::join(up_dir, "stale-old.txt")
+  let active_name = ".part-active-pinned"
+  let active_path = fs::join(up_dir, active_name)
+  assert(fs::write_file(w, stale_path, "old".to_bytes()) is Ok(()), "plant stale file")
+  assert(fs::write_file(w, active_path, "in-flight".to_bytes()) is Ok(()), "plant active file")
+  let stale_mtime = up_lstat_mtime(w, stale_path)
+  let active_mtime = up_lstat_mtime(w, active_path)
+  let max_mtime = if stale_mtime > active_mtime { stale_mtime } else { active_mtime }
+  uploads.pin_active_file(active_name)
+  let _ = fake_now.replace_with(fn(_) { (max_mtime + 86400001L, ()) })
+  let (s_sw, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=trigger.txt", "ok".to_bytes())),
+  )
+  assert(s_sw == 200, "trigger upload 200")
+  assert(fs::lstat(w, stale_path) is Err(_), "24h sweep deleted unpinned expired file")
+  assert(fs::lstat(w, active_path) is Ok(_), "24h sweep preserved pinned active .part-* file")
+  uploads.unpin_active_file(active_name)
+
+  // 10. Real OS statfs probe returns Some(>= 0) for existing dir and None for missing path.
+  match mesh_upload_disk_free_os(tmp) {
+    Some(avail) => assert(avail >= 0L, "real disk_of_json returns non-negative free bytes")
+    None => panic("expected Some(free) for existing temp dir")
+  }
+  assert(mesh_upload_disk_free_os(fs::join(tmp, "definitely-missing-dir-xyz")) is None, "missing path returns None")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2b-1: concurrent same-id part serialization and real UDP loopback E2E (404 .., 413 wire, 200 uploads + parts)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cue-mesh-up3-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let fake_now = Mutex::new(1798627200000L)
+  let uploads = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    clock_override: Some(fake_now),
+    disk_free_override: Some(Mutex::new(Some(10737418240L))),
+  })
+
+  // 1. Concurrent overlapping retries on same (scope, id) serialize cleanly via acquire_id_lock.
+  let c1_res : Channel[Int] = Channel::new(1)
+  let c2_res : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (st, _, _) = up_unwrap_buffered(
+        dispatch_station_mesh_http_with_uploads(
+          w,
+          ctx,
+          uploads,
+          up_test_req("POST", "/uploads/parts", "?id=concpart01&name=c.bin&size=8&offset=0", "1234".to_bytes()),
+        ),
+      )
+      let _ = c1_res.try_send(st)
+    })
+    spawn(s, fn() -> Unit {
+      let (st, _, _) = up_unwrap_buffered(
+        dispatch_station_mesh_http_with_uploads(
+          w,
+          ctx,
+          uploads,
+          up_test_req("POST", "/uploads/parts", "?id=concpart01&name=c.bin&size=8&offset=0", "1234".to_bytes()),
+        ),
+      )
+      let _ = c2_res.try_send(st)
+    })
+  })
+  assert(c1_res.recv() == Some(200) && c2_res.recv() == Some(200), "concurrent duplicate part 0 both 200")
+  let (st_done, _, b_done) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads/parts", "?id=concpart01&name=c.bin&size=8&offset=4", "5678".to_bytes()),
+    ),
+  )
+  assert(st_done == 200, "second part after concurrent part 0 completes")
+  let j_done = up_parse_json(b_done)
+  let f_done = match json_get_field(j_done, "file") {
+    Some(f) => f
+    None => panic("expected file on concurrent part completion")
+  }
+  let (_, p_done) = desktop_validate_receipt(f_done, 8L)
+  assert(up_read_bytes(w, p_done).to_string() == "12345678", "concurrent part serialization preserved exact 8 bytes")
+
+  // 2. Real UDP loopback E2E through StationMeshTransport + run_station_mesh_http_loop.
+  let srv_seed = Bytes::new(32)
+  let sign_seed = Bytes::new(32)
+  let cli_seed = Bytes::new(32)
+  for i in 0..<32 {
+    srv_seed[i] = ((41 + i * 3) & 0xFF).to_byte()
+    sign_seed[i] = ((73 + i * 5) & 0xFF).to_byte()
+    cli_seed[i] = ((97 + i * 7) & 0xFF).to_byte()
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k1")) {
+    Ok(k) => k
+    Err(e) => panic("grant_key_from_seed: " + e)
+  }
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli key: " + e)
+  }
+  let cli_pk = cli_key.endpoint_id
+  let now_ms = 1798627200000L
+  let claims = base_codec::json_obj([
+    ("iss", base_codec::json_str("comma")),
+    ("ws", base_codec::json_str("ws_e2e")),
+    ("device", base_codec::json_str(cli_pk)),
+    ("sub", base_codec::json_str("u_owner")),
+    ("email", base_codec::json_str("lin@example.com")),
+    ("name", base_codec::json_str("Lin")),
+    ("role", base_codec::json_str("member")),
+    ("sid", base_codec::json_str("s_e2e")),
+    ("iat", base_codec::json_int64(1798627000L)),
+    ("exp", base_codec::json_int64(1798630000L)),
+  ])
+  let cred = match station_mesh::sign_member_credential(sign_seed, Some("k1"), "comma-member+jwt", claims) {
+    Ok(tok) => tok
+    Err(e) => panic("sign cred: " + e)
+  }
+  let facts = station_mesh::DeviceMeshFacts::{
+    workspace: "ws_e2e",
+    workspace_was: [],
+    grant_keys: [gk],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  let cfg = station_mesh::TransportConfig::{
+    ..station_mesh::TransportConfig::for_device_mesh(srv_seed),
+    initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts), host: Some("salix:e2e") }],
+    clock_override: Some(Mutex::new(now_ms)),
+    max_body_bytes: 32,
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit { run_station_mesh_http_loop_with_uploads(w, tr, ctx, uploads, None) })
+
+    // Literal `..` path rejected at mesh layer with 404 (no idempotent headers).
+    let (st_dot, hdrs_dot, _) = match tr.loopback_request(cli_seed, cred, "POST", "/uploads/../bad", "x".to_bytes()) {
+      Ok(v) => v
+      Err(e) => panic("loopback .. req: " + e)
+    }
+    assert(st_dot == 404, "mesh layer rejects literal .. with 404")
+    for h in hdrs_dot {
+      assert(h.0 != "comma-station-idempotent", "mesh 404 has no idempotent headers")
+    }
+
+    // Over transport max_body_bytes (33 > 32) -> 413 {"error":"request body too large"} with no idempotent headers.
+    let over33 = Bytes::new(33)
+    let (st_wire, hdrs_wire, b_wire) = match tr.loopback_request(cli_seed, cred, "POST", "/uploads?name=big.bin", over33) {
+      Ok(v) => v
+      Err(e) => panic("loopback 413 req: " + e)
+    }
+    assert(st_wire == 413 && b_wire.to_string() == "{\"error\":\"request body too large\"}", "wire 413 body")
+    for h in hdrs_wire {
+      assert(h.0 != "comma-station-idempotent" && h.0 != "stillfail-idempotent", "wire 413 has no idempotent headers")
+    }
+
+    // Valid single-shot POST /uploads over real UDP loopback.
+    let (st_u, hdrs_u, b_u) = match tr.loopback_request(cli_seed, cred, "POST", "/uploads?name=loop.txt", "loopback-ok".to_bytes()) {
+      Ok(v) => v
+      Err(e) => panic("loopback upload req: " + e)
+    }
+    assert(st_u == 200, "loopback POST /uploads 200")
+    up_assert_idempotent_headers(hdrs_u.to_imm())
+    let (u_name, u_path) = desktop_validate_receipt(up_parse_json(b_u.to_string()), 11L)
+    assert(u_name == "loop.txt" && up_read_bytes(w, u_path).to_string() == "loopback-ok", "loopback uploaded file matches")
+
+    // Real UDP loopback E2E for POST /uploads/parts (multi-part + ahead-of-cursor 200 {have} + final receipt).
+    let (st_lp1, _, b_lp1) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads/parts?id=looppart1&name=parts.bin&size=10&offset=0",
+      "hello".to_bytes(),
+    ) {
+      Ok(v) => v
+      Err(e) => panic("loopback parts 1: " + e)
+    }
+    assert(st_lp1 == 200 && up_json_int(up_parse_json(b_lp1.to_string()), "have") == Some(5L), "loopback part 1 have=5")
+
+    let (st_lp_ahead, _, b_lp_ahead) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads/parts?id=looppart1&name=parts.bin&size=10&offset=8",
+      "xx".to_bytes(),
+    ) {
+      Ok(v) => v
+      Err(e) => panic("loopback parts ahead: " + e)
+    }
+    assert(st_lp_ahead == 200 && b_lp_ahead.to_string() == "{\"have\":5}", "loopback ahead-of-cursor 200 {have:5}")
+
+    let (st_lp2, hdrs_lp2, b_lp2) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads/parts?id=looppart1&name=parts.bin&size=10&offset=5",
+      "world".to_bytes(),
+    ) {
+      Ok(v) => v
+      Err(e) => panic("loopback parts 2: " + e)
+    }
+    assert(st_lp2 == 200, "loopback part 2 200")
+    up_assert_idempotent_headers(hdrs_lp2.to_imm())
+    let j_lp2 = up_parse_json(b_lp2.to_string())
+    assert(up_json_int(j_lp2, "have") == Some(10L), "loopback final have=10")
+    let lp_file = match json_get_field(j_lp2, "file") {
+      Some(f) => f
+      None => panic("missing file on loopback parts completion")
+    }
+    let (lp_name, lp_path) = desktop_validate_receipt(lp_file, 10L)
+    assert(lp_name == "parts.bin" && up_read_bytes(w, lp_path).to_string() == "helloworld", "loopback parts assembled exact bytes")
+
+    tr.stop()
+    assert(tr.inbound_bytes_used() == 0L, "inbound budget strictly 0 after E2E stop")
+  })
+
+  // Note: `POST /threads/:id/messages` attachment validation (rejecting `.part-*` with 400 and moving
+  // staged files) is implemented in Batch 2a-1C; here we only verify `mesh_is_part_upload_path`.
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2b-1 R2: expired vs exact-24h .part, case-only id isolation, collision retry, 4MiB assembly, UTF-8/BOM query, abs path, and transport restart persistence" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cue-mesh-up4-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let fake_now = Mutex::new(1798627200000L)
+  let hex_seq = Mutex::new(["aaaaaa", "aaaaaa", "bbbbbb"])
+  let uploads = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    clock_override: Some(fake_now),
+    disk_free_override: Some(Mutex::new(Some(10737418240L))),
+    hex_override: Some(hex_seq),
+  })
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // 1. Publish filename collision retry (P1-4): two uploads at same timestamp with colliding first 6hex
+  // MUST NOT overwrite the existing file and MUST succeed under the next 6hex ("bbbbbb").
+  let (s_c1, _, b_c1) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=collide.txt", "first-file".to_bytes())),
+  )
+  assert(s_c1 == 200, "first upload 200")
+  let (_, p_c1) = desktop_validate_receipt(up_parse_json(b_c1), 10L)
+  assert(p_c1.contains("-aaaaaa-collide.txt"), "first upload used aaaaaa")
+
+  let (s_c2, _, b_c2) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=collide.txt", "second-file".to_bytes())),
+  )
+  assert(s_c2 == 200, "second colliding upload 200")
+  let (_, p_c2) = desktop_validate_receipt(up_parse_json(b_c2), 11L)
+  assert(p_c2 != p_c1 && p_c2.contains("-bbbbbb-collide.txt"), "colliding upload retried with bbbbbb")
+  assert(up_read_bytes(w, p_c1).to_string() == "first-file", "existing file was NEVER overwritten")
+  assert(up_read_bytes(w, p_c2).to_string() == "second-file", "second file has exact bytes")
+
+  // 2. Case-only different `id` (`Abcdef12` vs `abcdef12`) interleaved in same dir (P1-5).
+  let (su1, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=Abcdef12&name=up.txt&size=8&offset=0", "AAAA".to_bytes())),
+  )
+  let (sl1, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=abcdef12&name=lo.txt&size=8&offset=0", "bbbb".to_bytes())),
+  )
+  assert(su1 == 200 && sl1 == 200, "case-only ids part 1 both 200")
+  let (su2, _, bu2) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=Abcdef12&name=up.txt&size=8&offset=4", "CCCC".to_bytes())),
+  )
+  let (sl2, _, bl2) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=abcdef12&name=lo.txt&size=8&offset=4", "dddd".to_bytes())),
+  )
+  assert(su2 == 200 && sl2 == 200, "case-only ids part 2 both 200")
+  let (_, pu2) = desktop_validate_receipt(json_get_field(up_parse_json(bu2), "file").unwrap_or(json::JsonValue::JNull), 8L)
+  let (_, pl2) = desktop_validate_receipt(json_get_field(up_parse_json(bl2), "file").unwrap_or(json::JsonValue::JNull), 8L)
+  assert(up_read_bytes(w, pu2).to_string() == "AAAACCCC", "Abcdef12 exact content")
+  assert(up_read_bytes(w, pl2).to_string() == "bbbbdddd", "abcdef12 exact content")
+
+  // 3. Different email and different workspace with same `id` interleaved.
+  let (se1, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=sharedid1&name=a.txt&size=6&offset=0", "111".to_bytes(), email="a@example.com", workspace="ws1")),
+  )
+  let (se2, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=sharedid1&name=b.txt&size=6&offset=0", "222".to_bytes(), email="b@example.com", workspace="ws1")),
+  )
+  let (se3, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=sharedid1&name=c.txt&size=6&offset=0", "333".to_bytes(), email="a@example.com", workspace="ws2")),
+  )
+  assert(se1 == 200 && se2 == 200 && se3 == 200, "cross email/workspace same-id part 1")
+  let (_, _, b_e1) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=sharedid1&name=a.txt&size=6&offset=3", "AAA".to_bytes(), email="a@example.com", workspace="ws1")),
+  )
+  let (_, _, b_e2) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=sharedid1&name=b.txt&size=6&offset=3", "BBB".to_bytes(), email="b@example.com", workspace="ws1")),
+  )
+  let (_, _, b_e3) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=sharedid1&name=c.txt&size=6&offset=3", "CCC".to_bytes(), email="a@example.com", workspace="ws2")),
+  )
+  let (_, pe1) = desktop_validate_receipt(json_get_field(up_parse_json(b_e1), "file").unwrap_or(json::JsonValue::JNull), 6L)
+  let (_, pe2) = desktop_validate_receipt(json_get_field(up_parse_json(b_e2), "file").unwrap_or(json::JsonValue::JNull), 6L)
+  let (_, pe3) = desktop_validate_receipt(json_get_field(up_parse_json(b_e3), "file").unwrap_or(json::JsonValue::JNull), 6L)
+  assert(
+    up_read_bytes(w, pe1).to_string() == "111AAA" &&
+    up_read_bytes(w, pe2).to_string() == "222BBB" &&
+    up_read_bytes(w, pe3).to_string() == "333CCC",
+    "email and workspace scopes strictly isolated",
+  )
+
+  // 4. Invalid numeric query params and `offset + len > size`.
+  for bad_q in [
+    "?id=numcheck1&name=a&size=-1&offset=0",
+    "?id=numcheck1&name=a&size=abc&offset=0",
+    "?id=numcheck1&name=a&size=10&offset=-1",
+    "?id=numcheck1&name=a&size=10&offset=xyz",
+    "?id=numcheck1&name=a&offset=0",
+    "?id=numcheck1&name=a&size=10",
+    "?id=numcheck1&name=a&size=5&offset=6",
+  ] {
+    let (sb, _, _) = up_unwrap_buffered(
+      dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", bad_q, Bytes::new(0))),
+    )
+    assert(sb == 400, "invalid query " + bad_q + " -> 400")
+  }
+  let (s_over, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=numcheck1&name=a&size=5&offset=3", "123".to_bytes())),
+  )
+  assert(s_over == 413, "offset + len > size -> 413")
+
+  // 5. Expired `.part` (> 24h) deleted & restarted from have=0, vs exact 24h (== 24h) preserved (P1-2).
+  let (s_ex1, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=exact24h1&name=k.txt&size=8&offset=0", "KEEP".to_bytes())),
+  )
+  let (s_ex2, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=stale24h1&name=s.txt&size=8&offset=0", "OLD!".to_bytes())),
+  )
+  assert(s_ex1 == 200 && s_ex2 == 200, "planted exact24h1 and stale24h1")
+  let up_dir = fs::join(tmp, "uploads")
+  let sc = upload_scope_key(up_test_req("POST", "/uploads/parts", "", Bytes::new(0)).admitted.viewer, "salix:up1")
+  let exact_mtime = up_lstat_mtime(w, fs::join(up_dir, upload_part_filename(sc, "exact24h1")))
+  let stale_mtime = up_lstat_mtime(w, fs::join(up_dir, upload_part_filename(sc, "stale24h1")))
+  // Advance to exact 24h -> exact24h1 MUST be preserved and resume from offset 4!
+  let _ = fake_now.replace_with(fn(_) { (exact_mtime + MESH_STAGED_FOR_MS, ()) })
+  let (s_keep, _, b_keep) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=exact24h1&name=k.txt&size=8&offset=4", "DONE".to_bytes())),
+  )
+  assert(s_keep == 200, "exact 24h part resumes and completes")
+  let (_, p_keep) = desktop_validate_receipt(json_get_field(up_parse_json(b_keep), "file").unwrap_or(json::JsonValue::JNull), 8L)
+  assert(up_read_bytes(w, p_keep).to_string() == "KEEPDONE", "exact 24h part preserved prior bytes")
+  // Advance strictly past 24h -> stale24h1 MUST be deleted and restarted from have=0 (NOT spliced with OLD!)
+  let stale_part_path = fs::join(up_dir, upload_part_filename(sc, "stale24h1"))
+  let _ = fake_now.replace_with(fn(_) { (stale_mtime + MESH_STAGED_FOR_MS + 1L, ()) })
+  let (s_rst, _, b_rst) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads/parts", "?id=stale24h1&name=s.txt&size=8&offset=4", "NEW!".to_bytes())),
+  )
+  assert(s_rst == 200 && b_rst == "{\"have\":0}", "expired >24h .part deleted and offset=4 reports have=0")
+  assert(fs::lstat(w, stale_part_path) is Err(_), "expired stale24h1 .part-* file was removed from disk")
+
+  // 6. Real desktop 4 MiB single part + tail part (4 MiB + 12345 B) assembly + SHA-256 verification.
+  let part4m = Bytes::new(4194304)
+  for i in 0..<4194304 {
+    part4m[i] = ((i * 31 + 7) & 0xFF).to_byte()
+  }
+  let tail_part = Bytes::new(12345)
+  for i in 0..<12345 {
+    tail_part[i] = ((i * 17 + 3) & 0xFF).to_byte()
+  }
+  let total_4m_tail = 4194304L + 12345L
+  let (s4_1, _, b4_1) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads/parts", "?id=fourmib01&name=big4m.bin&size=" + total_4m_tail.to_string() + "&offset=0", part4m),
+    ),
+  )
+  assert(s4_1 == 200 && b4_1 == "{\"have\":4194304}", "4 MiB single part 1 -> have=4194304")
+  let (s4_2, _, b4_2) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      uploads,
+      up_test_req("POST", "/uploads/parts", "?id=fourmib01&name=big4m.bin&size=" + total_4m_tail.to_string() + "&offset=4194304", tail_part),
+    ),
+  )
+  assert(s4_2 == 200, "4 MiB + tail part 2 -> 200")
+  let (_, p4_path) = desktop_validate_receipt(
+    json_get_field(up_parse_json(b4_2), "file").unwrap_or(json::JsonValue::JNull),
+    total_4m_tail,
+  )
+  let got4m = up_read_bytes(w, p4_path)
+  assert(got4m.length() == 4194304 + 12345, "4 MiB + tail exact length on disk")
+  assert(crypto::sha256_hex(got4m) == crypto::sha256_hex(part4m.concat(tail_part)), "4 MiB + tail SHA-256 exact match")
+
+  // 7. Invalid UTF-8 & BOM in percent-encoded query `name` decoded lossily (P2-2).
+  let (s_utf, _, b_utf) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ctx, uploads, up_test_req("POST", "/uploads", "?name=%EF%BB%BFhi%FF%FE.txt", "ok".to_bytes())),
+  )
+  assert(s_utf == 200, "lossy UTF-8 + BOM query upload 200")
+  let (u_utf_name, u_utf_path) = desktop_validate_receipt(up_parse_json(b_utf), 2L)
+  assert(u_utf_name == "hi\u{FFFD}\u{FFFD}.txt", "BOM stripped and invalid UTF-8 replaced with U+FFFD")
+  assert(u_utf_path.starts_with("/") || (u_utf_path.length() >= 3 && u_utf_path.code_unit_at(1) == 58), "returned path is absolute")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2b-1 R3: delete-fail/hardlink rollback, symlinked uploads & bad data_dir 500, barrier concurrent sweep, cancelled zero-write loop, and real transport stop+restart persistence" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cue-mesh-up5-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+
+  // 1. P1-3: Unresolvable / missing `data_dir` returns 500 (never falls back to relative path).
+  let bad_ctx = StationMeshHttpContext::{
+    data_dir: fs::join(tmp, "does-not-exist-relative-guard"),
+    config_lock: Mutex::new(()),
+  }
+  let (s_bdir, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(w, bad_ctx, up_test_req("POST", "/uploads", "?name=a.txt", "hi".to_bytes())),
+  )
+  assert(s_bdir == 500, "unresolvable data_dir returns 500")
+
+  // 2. P1-3: `uploads` as a directory symlink escaping `data_dir` is rejected with 500 (POSIX).
+  if !fs::is_windows() {
+    let outside = fs::join(tmp, "outside-target")
+    let sym_data = fs::join(tmp, "sym-data")
+    assert(fs::create_dir_all(w, outside) is Ok(()), "create outside dir")
+    assert(fs::create_dir_all(w, sym_data) is Ok(()), "create sym_data dir")
+    assert(fs::symlink(w, outside, fs::join(sym_data, "uploads")) is Ok(()), "plant symlinked uploads dir")
+    let sym_ctx = StationMeshHttpContext::{ data_dir: sym_data, config_lock: Mutex::new(()) }
+    let (s_sym1, _, _) = up_unwrap_buffered(
+      dispatch_station_mesh_http(w, sym_ctx, up_test_req("POST", "/uploads", "?name=esc.txt", "nope".to_bytes())),
+    )
+    let (s_sym2, _, _) = up_unwrap_buffered(
+      dispatch_station_mesh_http(w, sym_ctx, up_test_req("POST", "/uploads/parts", "?id=sympart01&name=esc.txt&size=4&offset=0", "nope".to_bytes())),
+    )
+    assert(s_sym1 == 500 && s_sym2 == 500, "symlinked uploads dir rejected with 500 for both /uploads and /uploads/parts")
+    let out_entries = match fs::read_dir(w, outside) {
+      Ok(es) => es
+      Err(_) => panic("read outside dir")
+    }
+    assert(out_entries.length() == 0, "symlinked uploads target remained completely untouched")
+  }
+
+  // 3. P1-2: Expired `.part` & `have > size` deletion failure returns 500 and NEVER appends;
+  //    hard-link fallback source deletion failure rolls back newly linked target and returns 500.
+  let fault_dir = fs::join(tmp, "fault-data")
+  assert(fs::create_dir_all(w, fault_dir) is Ok(()), "create fault_dir")
+  let fake_now = Mutex::new(1798627200000L)
+  let ok_book = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    clock_override: Some(fake_now),
+    disk_free_override: Some(Mutex::new(Some(10737418240L))),
+  })
+  let ok_ctx = StationMeshHttpContext::{ data_dir: fault_dir, config_lock: Mutex::new(()) }
+  let (s_seed, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, ok_ctx, ok_book, up_test_req("POST", "/uploads/parts", "?id=rmfail001&name=f.txt&size=8&offset=0", "OLD!".to_bytes())),
+  )
+  assert(s_seed == 200, "seed rmfail001 part")
+  let f_up_dir = fs::join(fault_dir, "uploads")
+  let sc = upload_scope_key(up_test_req("POST", "/uploads/parts", "", Bytes::new(0)).admitted.viewer, "salix:up1")
+  let f_part_path = fs::join(f_up_dir, upload_part_filename(sc, "rmfail001"))
+  let f_mtime = up_lstat_mtime(w, f_part_path)
+
+  let fail_rm_book = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    clock_override: Some(fake_now),
+    disk_free_override: Some(Mutex::new(Some(10737418240L))),
+    fail_remove_source: true,
+    force_hardlink_fallback: true,
+  })
+  let fail_rm_ctx = StationMeshHttpContext::{ data_dir: fault_dir, config_lock: Mutex::new(()) }
+
+  // 3a. `have > size` deletion failure -> 500 (not 400) and file untouched.
+  let (s_ov_fail, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, fail_rm_ctx, fail_rm_book, up_test_req("POST", "/uploads/parts", "?id=rmfail001&name=f.txt&size=2&offset=0", "ab".to_bytes())),
+  )
+  assert(s_ov_fail == 500, "have > size remove failure returns 500")
+
+  // 3b. Expired `.part` deletion failure -> 500 and NEVER splices old bytes into a new upload!
+  let _ = fake_now.replace_with(fn(_) { (f_mtime + MESH_STAGED_FOR_MS + 1L, ()) })
+  let (s_exp_fail, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(w, fail_rm_ctx, fail_rm_book, up_test_req("POST", "/uploads/parts", "?id=rmfail001&name=f.txt&size=8&offset=0", "NEW!1234".to_bytes())),
+  )
+  assert(s_exp_fail == 500, "expired .part remove failure returns 500 without appending")
+  assert(up_read_bytes(w, f_part_path).to_string() == "OLD!", "expired .part was not appended on remove failure")
+
+  // 3c. Hard-link fallback source removal failure rolls back the hard-linked destination file!
+  if !fs::is_windows() {
+    let hl_dir = fs::join(tmp, "hl-data")
+    assert(fs::create_dir_all(w, hl_dir) is Ok(()), "create hl_dir")
+    let hl_book = UploadPartsBook::with_config(UploadConfig::{
+      ..UploadConfig::default(),
+      clock_override: Some(Mutex::new(1798627200000L)),
+      disk_free_override: Some(Mutex::new(Some(10737418240L))),
+      force_hardlink_fallback: true,
+      fail_remove_source: true,
+    })
+    let hl_ctx = StationMeshHttpContext::{ data_dir: hl_dir, config_lock: Mutex::new(()) }
+    let (s_hl, _, _) = up_unwrap_buffered(
+      dispatch_station_mesh_http_with_uploads(w, hl_ctx, hl_book, up_test_req("POST", "/uploads/parts", "?id=hlroll001&name=hl.txt&size=4&offset=0", "ABCD".to_bytes())),
+    )
+    assert(s_hl == 500, "hardlink fallback source remove failure returns 500")
+    let hl_entries = match fs::read_dir(w, fs::join(hl_dir, "uploads")) {
+      Ok(es) => es
+      Err(_) => panic("read hl uploads dir")
+    }
+    for e in hl_entries {
+      assert(!e.name.ends_with("-hl.txt"), "rolled-back hardlink destination must not remain on disk")
+    }
+  }
+
+  // 4. P2-2: Two-thread barrier concurrent sweep test: sweep pauses at barrier while active part
+  //    is pinned; releasing sweep deletes expired stale file while preserving active pinned `.part-*`.
+  let sw_dir = fs::join(tmp, "sweep-data")
+  assert(fs::create_dir_all(w, fs::join(sw_dir, "uploads")) is Ok(()), "create sw_dir/uploads")
+  let stale_f = fs::join(fs::join(sw_dir, "uploads"), "expired-stale.bin")
+  assert(fs::write_file(w, stale_f, "old".to_bytes()) is Ok(()), "plant stale file")
+  let active_part = upload_part_filename(sc, "concswp01")
+  let active_f = fs::join(fs::join(sw_dir, "uploads"), active_part)
+  assert(fs::write_file(w, active_f, "act".to_bytes()) is Ok(()), "plant active part")
+  let sw_mtime = up_lstat_mtime(w, stale_f)
+  let entered_sw : Channel[Unit] = Channel::new(2)
+  let release_sw : Channel[Unit] = Channel::new(2)
+  let sw_book = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    clock_override: Some(Mutex::new(sw_mtime + MESH_STAGED_FOR_MS + 10L)),
+    disk_free_override: Some(Mutex::new(Some(10737418240L))),
+    sweep_barrier: Some((entered_sw, release_sw)),
+  })
+  let sw_ctx = StationMeshHttpContext::{ data_dir: sw_dir, config_lock: Mutex::new(()) }
+  let sw_done : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (st, _, _) = up_unwrap_buffered(
+        dispatch_station_mesh_http_with_uploads(w, sw_ctx, sw_book, up_test_req("POST", "/uploads", "?name=trigger.txt", "ok".to_bytes())),
+      )
+      let _ = sw_done.try_send(st)
+    })
+    assert(entered_sw.recv_timeout(5000L) == Ok(Some(())), "sweeper paused at barrier")
+    sw_book.pin_active_file(active_part)
+    let _ = release_sw.try_send(())
+    assert(sw_done.recv_timeout(5000L) == Ok(Some(200)), "sweeper upload completed 200")
+    sw_book.unpin_active_file(active_part)
+  })
+  assert(fs::lstat(w, stale_f) is Err(_), "concurrent sweep deleted expired stale file")
+  assert(fs::lstat(w, active_f) is Ok(_), "concurrent sweep preserved pinned active .part-*")
+
+  // 5. P2-1 + P1-3: Real UDP `StationMeshTransport::stop()` + restart sharing `StationDataHub`
+  //    preserves 1h `assembled` cache, AND `run_station_mesh_http_loop` writes 0 files for a cancelled
+  //    queued upload request while releasing budget to 0.
+  let e2e_dir = fs::join(tmp, "e2e-restart")
+  assert(fs::create_dir_all(w, e2e_dir) is Ok(()), "create e2e_dir")
+  let hub = acquire_station_data_hub(e2e_dir)
+  hub.set_starting(true)
+  let hub_ctx = station_mesh_http_context_for_hub(hub)
+  let (s_hub_start, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(w, hub_ctx, up_test_req("POST", "/uploads", "?name=s.txt", "x".to_bytes())),
+  )
+  assert(s_hub_start == 503, "StationDataHub::set_starting(true) gates uploads with 503")
+  hub.set_starting(false)
+
+  let srv_seed = Bytes::new(32)
+  let sign_seed = Bytes::new(32)
+  let cli_seed = Bytes::new(32)
+  for i in 0..<32 {
+    srv_seed[i] = ((51 + i * 3) & 0xFF).to_byte()
+    sign_seed[i] = ((83 + i * 5) & 0xFF).to_byte()
+    cli_seed[i] = ((107 + i * 7) & 0xFF).to_byte()
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k2")) {
+    Ok(k) => k
+    Err(e) => panic("gk: " + e)
+  }
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli_key: " + e)
+  }
+  let now_ms = 1798627200000L
+  let claims = base_codec::json_obj([
+    ("iss", base_codec::json_str("comma")),
+    ("ws", base_codec::json_str("ws_rst")),
+    ("device", base_codec::json_str(cli_key.endpoint_id)),
+    ("sub", base_codec::json_str("u_owner")),
+    ("email", base_codec::json_str("lin@example.com")),
+    ("name", base_codec::json_str("Lin")),
+    ("role", base_codec::json_str("member")),
+    ("sid", base_codec::json_str("s_rst")),
+    ("iat", base_codec::json_int64(1798627000L)),
+    ("exp", base_codec::json_int64(1798630000L)),
+  ])
+  let cred = match station_mesh::sign_member_credential(sign_seed, Some("k2"), "comma-member+jwt", claims) {
+    Ok(tok) => tok
+    Err(e) => panic("sign cred: " + e)
+  }
+  let facts = station_mesh::DeviceMeshFacts::{
+    workspace: "ws_rst",
+    workspace_was: [],
+    grant_keys: [gk],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  let make_tr_cfg = fn() -> station_mesh::TransportConfig {
+    station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(srv_seed),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts), host: Some("salix:rst") }],
+      clock_override: Some(Mutex::new(now_ms)),
+    }
+  }
+
+  let mut first_receipt = ""
+  let mut single_receipt = ""
+  let mut uploads_count_after_tr1 = 0
+  scope(w, fn(s : Scope) -> Unit {
+    let tr1 = match station_mesh::StationMeshTransport::start(w, s, make_tr_cfg()) {
+      Ok(t) => t
+      Err(e) => panic("tr1 start: " + e.message)
+    }
+    spawn(s, fn() -> Unit { run_station_mesh_http_loop(w, tr1, station_mesh_http_context_for_hub(hub)) })
+    let (st1, _, b1) = match tr1.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads/parts?id=trrestart1&name=keep.txt&size=6&offset=0",
+      "HELLO!".to_bytes(),
+    ) {
+      Ok(v) => v
+      Err(e) => panic("tr1 part req: " + e)
+    }
+    assert(st1 == 200, "tr1 upload part 200")
+    first_receipt = b1.to_string()
+    let (sts1, _, bs1) = match tr1.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads?name=single.txt",
+      "SINGLE!".to_bytes(),
+      headers=[("idempotency-key", "k-single-restart")],
+    ) {
+      Ok(v) => v
+      Err(e) => panic("tr1 single upload req: " + e)
+    }
+    assert(sts1 == 200, "tr1 single upload with idempotency-key 200")
+    single_receipt = bs1.to_string()
+    uploads_count_after_tr1 = match fs::read_dir(w, fs::join(e2e_dir, "uploads")) {
+      Ok(es) => es.length()
+      Err(e) => panic("read_dir uploads after tr1: " + e.message)
+    }
+    tr1.stop()
+  })
+
+  // Restart a brand-new StationMeshTransport on the same StationDataHub:
+  // - re-sending final part hits 1h `assembled`!
+  // - re-sending single-shot `POST /uploads` with same `idempotency-key` returns identical receipt
+  //   via `StationDataHub.mesh_idem` with ZERO new disk files!
+  scope(w, fn(s : Scope) -> Unit {
+    let tr2 = match station_mesh::StationMeshTransport::start(w, s, make_tr_cfg()) {
+      Ok(t) => t
+      Err(e) => panic("tr2 start: " + e.message)
+    }
+    spawn(s, fn() -> Unit { run_station_mesh_http_loop(w, tr2, station_mesh_http_context_for_hub(hub)) })
+    let (st2, _, b2) = match tr2.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads/parts?id=trrestart1&name=keep.txt&size=6&offset=0",
+      "HELLO!".to_bytes(),
+    ) {
+      Ok(v) => v
+      Err(e) => panic("tr2 part req: " + e)
+    }
+    assert(st2 == 200 && b2.to_string() == first_receipt, "real transport stop+restart preserves 1h assembled receipt via StationDataHub")
+    let (sts2, _, bs2) = match tr2.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads?name=single.txt",
+      "SINGLE!".to_bytes(),
+      headers=[("idempotency-key", "k-single-restart")],
+    ) {
+      Ok(v) => v
+      Err(e) => panic("tr2 single upload replay: " + e)
+    }
+    assert(sts2 == 200 && bs2.to_string() == single_receipt, "real transport stop+restart preserves single-shot POST /uploads idempotency receipt")
+    let uploads_count_after_tr2 = match fs::read_dir(w, fs::join(e2e_dir, "uploads")) {
+      Ok(es) => es.length()
+      Err(e) => panic("read_dir uploads after tr2: " + e.message)
+    }
+    assert(uploads_count_after_tr2 == uploads_count_after_tr1, "single-shot POST /uploads replay across transport restart must not create duplicate disk files")
+    tr2.stop()
+  })
+
+  // 6. P2-1: `run_station_mesh_http_loop` drops a cancelled queued `POST /uploads` with ZERO disk writes.
+  let cancel_dir = fs::join(tmp, "cancel-zero-write")
+  assert(fs::create_dir_all(w, cancel_dir) is Ok(()), "create cancel_dir")
+  let cancel_ctx = StationMeshHttpContext::{ data_dir: cancel_dir, config_lock: Mutex::new(()) }
+  let enq_ch : Channel[Int64] = Channel::new(4)
+  let cls_ch : Channel[Int64] = Channel::new(4)
+  let tr3_cfg = station_mesh::TransportConfig::{
+    ..make_tr_cfg(),
+    on_request_enqueued: Some(enq_ch),
+    on_conn_closed: Some(cls_ch),
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let tr3 = match station_mesh::StationMeshTransport::start(w, s, tr3_cfg) {
+      Ok(t) => t
+      Err(e) => panic("tr3 start: " + e.message)
+    }
+    // Send POST /uploads while HTTP loop has NOT started yet, wait for enqueue, then kick the peer
+    // so the queued request is marked `cancelled` BEFORE `run_station_mesh_http_loop` consumes it.
+    let upload_done : Channel[Unit] = Channel::new(1)
+    let cli_seed_imm = cli_seed.to_imm()
+    spawn(s, fn() -> Unit {
+      let _ = tr3.loopback_request(cli_seed_imm.to_bytes(), cred, "POST", "/uploads?name=cancelled.bin", "never-written".to_bytes())
+      let _ = upload_done.try_send(())
+    })
+    assert(enq_ch.recv_timeout(5000L) is Ok(Some(_)), "cancelled upload entered requests_ch")
+    assert(tr3.inbound_bytes_used() == 13L, "queued upload holds 13B before kick")
+    let _ = tr3.kick_peer(cli_key.endpoint_id, 0, "cancel-queued-upload")
+    assert(cls_ch.recv_timeout(5000L) is Ok(Some(_)), "peer kicked while upload queued")
+    assert(tr3.inbound_bytes_used() == 13L, "kick while queued does NOT release lease early")
+    assert(upload_done.recv_timeout(5000L) is Ok(Some(())), "kicked client exited")
+
+    // Now start the real HTTP loop: it MUST dequeue & drop the cancelled upload with 0 disk writes
+    // and release its 13B lease, then serve a subsequent GET /overview cleanly.
+    spawn(s, fn() -> Unit { run_station_mesh_http_loop(w, tr3, cancel_ctx) })
+    let (st_ov, _, _) = match tr3.loopback_request(cli_seed, cred, "GET", "/overview", Bytes::new(0)) {
+      Ok(v) => v
+      Err(e) => panic("overview after cancelled upload: " + e)
+    }
+    assert(st_ov == 200, "loop processed past cancelled upload and served GET /overview")
+    assert(tr3.inbound_bytes_used() == 0L, "cancelled upload lease released strictly to 0 by HTTP loop")
+    assert(fs::lstat(w, fs::join(cancel_dir, "uploads")) is Err(_), "cancelled queued upload wrote 0 files to disk")
+    tr3.stop()
+  })
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2b-1 E2E: POST /uploads & /uploads/parts (+ mesh_idem) -> POST /sessions & /threads/:id/messages (idempotent retry + security guards) -> GET /sessions/:key/files" (w : World) {
+  let tmp = mw_setup_dir(w, "uploads-e2e")
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  // 1. `POST /uploads/parts` + `hub.mesh_idem`:
+  //    - 507 (low disk) MUST NOT be cached (same idempotency-key succeeds 200 once space returns).
+  //    - Ahead-of-cursor `200 {have}` (<500) IS cached by `hub.mesh_idem` on same key.
+  let fake_free : Mutex[Option[Int64]] = Mutex::new(Some(10L))
+  let idem_book = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    disk_spare_bytes: 50L,
+    disk_free_override: Some(fake_free),
+  })
+  let (st_507, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      idem_book,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=idempart01&name=pic.bin&size=12&offset=0",
+        "HELLO-".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-up-507")],
+      ),
+    ),
+  )
+  assert(st_507 == 507, "low disk returns 507")
+  let _ = fake_free.replace_with(fn(_) { (Some(10737418240L), ()) })
+  let (st_ok1, _, b_ok1) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      idem_book,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=idempart01&name=pic.bin&size=12&offset=0",
+        "HELLO-".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-up-507")],
+      ),
+    ),
+  )
+  assert(st_ok1 == 200 && b_ok1 == "{\"have\":6}", "507 was NOT cached by mesh_idem; same key now succeeds")
+
+  // Ahead-of-cursor `200 {have:6}` with idempotency-key is cached (<500).
+  let (st_ah1, _, b_ah1) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      idem_book,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=idempart01&name=pic.bin&size=12&offset=10",
+        "XX".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-up-ahead")],
+      ),
+    ),
+  )
+  assert(st_ah1 == 200 && b_ah1 == "{\"have\":6}", "ahead-of-cursor returns 200 {have:6}")
+  // Advance cursor to 8 bytes with a middle chunk before replaying `k-up-ahead`.
+  let (st_mid, _, b_mid) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      idem_book,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=idempart01&name=pic.bin&size=12&offset=6",
+        "WO".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-up-mid")],
+      ),
+    ),
+  )
+  assert(st_mid == 200 && b_mid == "{\"have\":8}", "middle chunk advances cursor to have=8")
+  // Replaying old key `k-up-ahead` MUST still hit the cached `{"have":6}` response from `hub.mesh_idem`.
+  let (st_ah_hit, _, b_ah_hit) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      idem_book,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=idempart01&name=pic.bin&size=12&offset=10",
+        "XX".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-up-ahead")],
+      ),
+    ),
+  )
+  assert(st_ah_hit == 200 && b_ah_hit == "{\"have\":6}", "old key still returns cached {have:6} after cursor advance")
+  // A fresh key for the same ahead-of-cursor request MUST reflect the advanced cursor `{"have":8}`.
+  let (st_ah_new, _, b_ah_new) = up_unwrap_buffered(
+    dispatch_station_mesh_http_with_uploads(
+      w,
+      ctx,
+      idem_book,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=idempart01&name=pic.bin&size=12&offset=10",
+        "XX".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-up-ahead-2")],
+      ),
+    ),
+  )
+  assert(st_ah_new == 200 && b_ah_new == "{\"have\":8}", "new key reflects advanced cursor {have:8}")
+
+  // Upload File B via real production `hub.uploads` (`POST /uploads/parts` 2 chunks) so scope ownership
+  // is registered on `hub.uploads` for the write actor!
+  let (st_bp1, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=hubpart001&name=pic.bin&size=12&offset=0",
+        "HELLO-".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-hub-part1")],
+      ),
+    ),
+  )
+  assert(st_bp1 == 200, "hub.uploads part 1 returns 200")
+  let (st_bp2, _, b_bp2) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        "/uploads/parts",
+        "?id=hubpart001&name=pic.bin&size=12&offset=6",
+        "WORLD!".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-hub-part2")],
+      ),
+    ),
+  )
+  assert(st_bp2 == 200, "hub.uploads part 2 completes")
+  let j_b = up_parse_json(b_bp2)
+  let file_b_obj = match json_get_field(j_b, "file") {
+    Some(f) => f
+    None => panic("missing file on hub part 2 completion")
+  }
+  let (name_b, path_b) = desktop_validate_receipt(file_b_obj, 12L)
+  assert(name_b == "pic.bin", "file B name")
+
+  // 2. Upload File A via single-shot `POST /uploads` through `hub.uploads` + `hub.mesh_idem`.
+  let bytes_a = "session-attachment-alpha".to_bytes()
+  let (st_ua, _, b_ua) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        "/uploads",
+        "?name=alpha.txt",
+        bytes_a,
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-up-a")],
+      ),
+    ),
+  )
+  assert(st_ua == 200, "POST /uploads File A 200")
+  let (name_a, path_a) = desktop_validate_receipt(up_parse_json(b_ua), bytes_a.length().to_int64())
+  assert(name_a == "alpha.txt", "file A name")
+
+  // 3. Negative security checks before committing: `.part-*`, path traversal, and POSIX `nlink >= 2`.
+  let up_dir = fs::join(tmp, "uploads")
+  let fake_part = fs::join(up_dir, ".part-unfinished-001")
+  assert(fs::write_file(w, fake_part, "partial".to_bytes()) is Ok(()), "plant .part-*")
+  let bad_part_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("runtime", base_codec::json_str("codex")),
+      ("profile", base_codec::json_str("p-codex-a")),
+      ("prompt", base_codec::json_str("should fail part")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str("x.txt")),
+            ("path", base_codec::json_str(fake_part)),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  let (st_bp, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(10L, "POST", "/sessions", Some("salix:inst-a"), "owner", bad_part_body, workspace="ws-a"),
+    ),
+  )
+  assert(st_bp == 400, "POST /sessions rejects .part-* attachment with 400")
+
+  let trav_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("runtime", base_codec::json_str("codex")),
+      ("profile", base_codec::json_str("p-codex-a")),
+      ("prompt", base_codec::json_str("should fail traversal")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str("cfg.json")),
+            ("path", base_codec::json_str(fs::join(up_dir, "../config.json"))),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  let (st_tr, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(11L, "POST", "/sessions", Some("salix:inst-a"), "owner", trav_body, workspace="ws-a"),
+    ),
+  )
+  assert(st_tr == 400, "POST /sessions rejects path traversal attachment with 400")
+
+  if !fs::is_windows() {
+    let hl_src = fs::join(up_dir, "hardlinked-src.txt")
+    let hl_alias = fs::join(tmp, "hardlinked-alias.txt")
+    assert(fs::write_file(w, hl_src, "secret".to_bytes()) is Ok(()), "plant hardlink src")
+    assert(fs::hard_link(w, hl_src, hl_alias) is Ok(()), "create nlink==2 hardlink")
+    let hl_body = base_codec::json_stringify(
+      base_codec::json_obj([
+        ("runtime", base_codec::json_str("codex")),
+        ("profile", base_codec::json_str("p-codex-a")),
+        ("prompt", base_codec::json_str("should fail nlink")),
+        (
+          "attachments",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("name", base_codec::json_str("hl.txt")),
+              ("path", base_codec::json_str(hl_src)),
+            ]),
+          ]),
+        ),
+      ]),
+    )
+    let (st_hl, _, _) = up_unwrap_buffered(
+      dispatch_station_mesh_http(
+        w,
+        ctx,
+        mw_make_req(12L, "POST", "/sessions", Some("salix:inst-a"), "owner", hl_body, workspace="ws-a"),
+      ),
+    )
+    assert(st_hl == 400, "POST /sessions rejects nlink >= 2 staged file with 400")
+  }
+
+  // 4a. P1-2 cross-host & unregistered ownership guard:
+  //     - Another host (`salix:inst-b`) trying to consume `salix:inst-a`'s File A via `POST /sessions`
+  //       MUST be rejected with 400 and leave File A intact on disk!
+  //     - Another host (`salix:inst-b`) trying to consume `salix:inst-a`'s File B via `POST /threads/:id/messages`
+  //       MUST be rejected with 400 and leave File B intact on disk!
+  let sess_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("runtime", base_codec::json_str("codex")),
+      ("profile", base_codec::json_str("p-codex-a")),
+      ("prompt", base_codec::json_str("please inspect alpha")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str(name_a)),
+            ("path", base_codec::json_str(path_a)),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  let (st_xh_s, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(18L, "POST", "/sessions", Some("salix:inst-b"), "owner", sess_body, workspace="ws-a"),
+    ),
+  )
+  assert(st_xh_s == 400, "cross-host POST /sessions must reject another host's staged file with 400")
+  assert(fs::lstat(w, path_a) is Ok(_), "cross-host rejected File A must remain untouched in <data_dir>/uploads")
+
+  // Create a session on `salix:inst-b` (no attachments) so we can test cross-host `POST /threads/:id/messages`.
+  let (st_sb, _, b_sb) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(19L, "POST", "/sessions", Some("salix:inst-b"), "owner", "{\"runtime\":\"codex\"}", workspace="ws-a"),
+    ),
+  )
+  assert(st_sb == 200, "salix:inst-b session create 200")
+  let made_b = mw_decode_made(b_sb)
+  let xh_msg_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("text", base_codec::json_str("steal file B")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str(name_b)),
+            ("path", base_codec::json_str(path_b)),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  let (st_xh_m, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        191L,
+        "POST",
+        "/threads/" + made_b.thread.to_string() + "/messages",
+        Some("salix:inst-b"),
+        "owner",
+        xh_msg_body,
+        workspace="ws-a",
+      ),
+    ),
+  )
+  assert(st_xh_m == 400, "cross-host POST /threads/:id/messages must reject another host's staged file with 400")
+  assert(fs::lstat(w, path_b) is Ok(_), "cross-host rejected File B must remain untouched in <data_dir>/uploads")
+
+  // 4. `POST /sessions` with staged File A + `idempotency-key` -> 200; retry with SAME key returns
+  //    byte-identical cached 200 without failing or re-consuming the already-moved staged file!
+  let (st_s1, h_s1, b_s1) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        20L,
+        "POST",
+        "/sessions",
+        Some("salix:inst-a"),
+        "owner",
+        sess_body,
+        headers=[("idempotency-key", "k-sess-att-1")],
+        workspace="ws-a",
+      ),
+    ),
+  )
+  assert(st_s1 == 200, "POST /sessions with staged File A returns 200: " + b_s1)
+  up_assert_idempotent_headers(h_s1)
+  let made = mw_decode_made(b_s1)
+  assert(fs::lstat(w, path_a) is Err(_), "File A was moved out of <data_dir>/uploads on session create")
+
+  // Idempotent retry on `POST /sessions` with same key succeeds with byte-identical response.
+  let (st_s2, h_s2, b_s2) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        21L,
+        "POST",
+        "/sessions",
+        Some("salix:inst-a"),
+        "owner",
+        sess_body,
+        headers=[("idempotency-key", "k-sess-att-1")],
+        workspace="ws-a",
+      ),
+    ),
+  )
+  assert(st_s2 == 200 && b_s2 == b_s1 && mw_headers_equal(h_s1, h_s2), "POST /sessions idempotent retry returns cached 200")
+
+  // 5. `POST /threads/:id/messages` with staged File B + `idempotency-key` -> 200; retry with SAME key
+  //    returns byte-identical cached 200 without failing on already-moved File B!
+  let msg_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("text", base_codec::json_str("")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str(name_b)),
+            ("path", base_codec::json_str(path_b)),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  let msg_path = "/threads/" + made.thread.to_string() + "/messages"
+  let (st_m1, h_m1, b_m1) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        22L,
+        "POST",
+        msg_path,
+        Some("salix:inst-a"),
+        "owner",
+        msg_body,
+        headers=[("idempotency-key", "k-msg-att-1")],
+        workspace="ws-a",
+      ),
+    ),
+  )
+  assert(st_m1 == 200, "POST /threads/:id/messages with attachment-only body returns 200: " + b_m1)
+  up_assert_idempotent_headers(h_m1)
+  assert(mw_decode_sent(b_m1) >= 1L, "POST /threads/:id/messages returned positive entry n")
+  assert(fs::lstat(w, path_b) is Err(_), "File B was moved out of <data_dir>/uploads on message post")
+
+  // Idempotent retry on `POST /threads/:id/messages` with same key returns cached 200.
+  let (st_m2, h_m2, b_m2) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        23L,
+        "POST",
+        msg_path,
+        Some("salix:inst-a"),
+        "owner",
+        msg_body,
+        headers=[("idempotency-key", "k-msg-att-1")],
+        workspace="ws-a",
+      ),
+    ),
+  )
+  assert(st_m2 == 200 && b_m2 == b_m1 && mw_headers_equal(h_m1, h_m2), "POST /threads/:id/messages idempotent retry returns cached 200")
+
+  // 6. Verify `GET /threads/:id/entries` lists File B in `attachments` and read back BOTH File A and
+  //    File B via `GET /sessions/:key/files?name=<leaf>` matching exact uploaded bytes!
+  let (st_ent, _, b_ent) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        24L,
+        "GET",
+        "/threads/" + made.thread.to_string() + "/entries",
+        Some("salix:inst-a"),
+        "owner",
+        "",
+        workspace="ws-a",
+      ),
+    ),
+  )
+  assert(st_ent == 200 && b_ent.contains("pic.bin"), "GET /threads/:id/entries includes committed File B")
+
+  let is_win = fs::is_windows()
+  let up_dir_norm = station_sys::normalize_realpath_for_os(
+    is_win,
+    match fs::canonicalize(w, up_dir) {
+      Ok(p) if p != "" => p
+      _ => up_dir
+    },
+  )
+  let path_a_norm = station_sys::normalize_realpath_for_os(
+    is_win,
+    match fs::canonicalize(w, path_a) {
+      Ok(p) if p != "" => p
+      _ => path_a
+    },
+  )
+  let path_b_norm = station_sys::normalize_realpath_for_os(
+    is_win,
+    match fs::canonicalize(w, path_b) {
+      Ok(p) if p != "" => p
+      _ => path_b
+    },
+  )
+  let leaf_a = match mesh_direct_child_leaf(path_a_norm, up_dir_norm, is_win) {
+    Some(l) => l
+    None => panic("leaf_a")
+  }
+  let leaf_b = match mesh_direct_child_leaf(path_b_norm, up_dir_norm, is_win) {
+    Some(l) => l
+    None => panic("leaf_b")
+  }
+  let read_session_file = fn(leaf : String) -> Bytes {
+    match dispatch_station_mesh_http_inner(
+      w,
+      ctx,
+      mw_make_req(
+        25L,
+        "GET",
+        "/sessions/" + made.key + "/files?name=" + leaf,
+        Some("salix:inst-a"),
+        "owner",
+        "",
+        workspace="ws-a",
+      ),
+    ) {
+      MeshHttpDispatch::Immediate(station_mesh::TransportReply::Buffered(200, _, body)) => body.to_bytes()
+      MeshHttpDispatch::StreamFile(job) => {
+        let mut out : Array[Byte] = []
+        while true {
+          match fs::read(w, job.file, 4096) {
+            Ok(fs::ReadChunk::Eof) => break
+            Ok(fs::ReadChunk::Data(chunk)) => {
+              if chunk.length() <= 0 {
+                break
+              }
+              for i in 0..<chunk.length() {
+                out.push(chunk[i])
+              }
+            }
+            Err(e) => {
+              let _ = fs::close(w, job.file)
+              panic("read StreamFile failed: " + e.message)
+            }
+          }
+        }
+        let _ = fs::close(w, job.file)
+        slice_arr_bytes(out, 0, out.length())
+      }
+      _ => panic("GET /sessions/:key/files failed for " + leaf)
+    }
+  }
+  assert(read_session_file(leaf_a) == bytes_a, "GET /sessions/:key/files read back exact bytes for File A")
+  assert(read_session_file(leaf_b).to_string() == "HELLO-WORLD!", "GET /sessions/:key/files read back exact bytes for File B")
+
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2b-1 R4: VerifyReplay real UDP loopback releases non-empty inbound lease to 0 on POST /sessions & POST /threads/:id/messages" (w : World) {
+  let tmp = mw_setup_dir(w, "verify-replay-lease")
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  let now_ms = 1798627200000L
+  let srv_seed = Bytes::new(32)
+  let sign_seed = Bytes::new(32)
+  let cli_seed = Bytes::new(32)
+  for i in 0..<32 {
+    srv_seed[i] = ((61 + i * 3) & 0xFF).to_byte()
+    sign_seed[i] = ((97 + i * 5) & 0xFF).to_byte()
+    cli_seed[i] = ((127 + i * 7) & 0xFF).to_byte()
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k1")) {
+    Ok(k) => k
+    Err(e) => panic("gk: " + e)
+  }
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli_key: " + e)
+  }
+  let claims = base_codec::json_obj([
+    ("iss", base_codec::json_str("comma")),
+    ("ws", base_codec::json_str("ws_vr")),
+    ("device", base_codec::json_str(cli_key.endpoint_id)),
+    ("sub", base_codec::json_str("u_owner")),
+    ("email", base_codec::json_str("lin@example.com")),
+    ("name", base_codec::json_str("Lin")),
+    ("role", base_codec::json_str("member")),
+    ("sid", base_codec::json_str("s_vr")),
+    ("iat", base_codec::json_int64(1798627000L)),
+    ("exp", base_codec::json_int64(1798630000L)),
+  ])
+  let cred = match station_mesh::sign_member_credential(sign_seed, Some("k1"), "comma-member+jwt", claims) {
+    Ok(tok) => tok
+    Err(e) => panic("sign cred: " + e)
+  }
+  let facts = station_mesh::DeviceMeshFacts::{
+    workspace: "ws_vr",
+    workspace_was: [],
+    grant_keys: [gk],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  let tr_cfg = station_mesh::TransportConfig::{
+    ..station_mesh::TransportConfig::for_device_mesh(srv_seed),
+    initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts), host: Some("salix:inst-a") }],
+    clock_override: Some(Mutex::new(now_ms)),
+    max_inbound_bytes: 8192L,
+  }
+
+  let mut sess_key = ""
+  scope(w, fn(s : Scope) -> Unit {
+    let tr = match station_mesh::StationMeshTransport::start(w, s, tr_cfg) {
+      Ok(t) => t
+      Err(e) => panic("tr start: " + e.message)
+    }
+    spawn(s, fn() -> Unit { run_station_mesh_http_loop(w, tr, ctx) })
+
+    // 1. `POST /sessions` with non-empty body + `idempotency-key`: first call + 2 `VerifyReplay` hits
+    //    over real UDP loopback MUST leave `tr.inbound_bytes_used() == 0L` after every call.
+    let sess_body = "{\"runtime\":\"codex\",\"title\":\"VerifyReplay Lease Check\"}".to_bytes()
+    let (st_s1, _, b_s1) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/sessions",
+      sess_body,
+      headers=[("idempotency-key", "k-vr-sess-1")],
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST /sessions 1: " + e)
+    }
+    assert(st_s1 == 200, "POST /sessions 1 returns 200: " + b_s1.to_string())
+    assert(tr.inbound_bytes_used() == 0L, "inbound budget 0 after initial POST /sessions")
+    let made = mw_decode_made(b_s1.to_string())
+    sess_key = made.key
+
+    for r in 0..<2 {
+      let (st_sr, _, b_sr) = match tr.loopback_request(
+        cli_seed,
+        cred,
+        "POST",
+        "/sessions",
+        sess_body,
+        headers=[("idempotency-key", "k-vr-sess-1")],
+      ) {
+        Ok(v) => v
+        Err(e) => panic("POST /sessions replay: " + e)
+      }
+      assert(st_sr == 200 && b_sr == b_s1, "POST /sessions VerifyReplay #" + r.to_string() + " returns byte-identical 200")
+      assert(tr.inbound_bytes_used() == 0L, "POST /sessions VerifyReplay #" + r.to_string() + " must release inbound lease strictly to 0")
+    }
+
+    // 2. Upload a staged file over UDP loopback, then `POST /threads/:id/messages` with that attachment
+    //    + `idempotency-key`, then 2 `VerifyReplay` hits -> `inbound_bytes_used() == 0L` after every call.
+    let (st_up, _, b_up) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/uploads?name=vr.txt",
+      "verify-replay-attachment-bytes".to_bytes(),
+      headers=[("idempotency-key", "k-vr-up-1")],
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST /uploads: " + e)
+    }
+    assert(st_up == 200 && tr.inbound_bytes_used() == 0L, "POST /uploads 200 and budget 0")
+    let (up_name, up_path) = desktop_validate_receipt(up_parse_json(b_up.to_string()), 30L)
+    let msg_body = base_codec::json_stringify(
+      base_codec::json_obj([
+        ("text", base_codec::json_str("hello verify replay with attachment")),
+        (
+          "attachments",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("name", base_codec::json_str(up_name)),
+              ("path", base_codec::json_str(up_path)),
+            ]),
+          ]),
+        ),
+      ]),
+    ).to_bytes()
+    let msg_path = "/threads/" + made.thread.to_string() + "/messages"
+    let (st_m1, _, b_m1) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      msg_path,
+      msg_body,
+      headers=[("idempotency-key", "k-vr-msg-1")],
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST /threads/:id/messages 1: " + e)
+    }
+    assert(st_m1 == 200, "POST /threads/:id/messages 1 returns 200: " + b_m1.to_string())
+    assert(tr.inbound_bytes_used() == 0L, "inbound budget 0 after initial POST /threads/:id/messages")
+
+    for r in 0..<2 {
+      let (st_mr, _, b_mr) = match tr.loopback_request(
+        cli_seed,
+        cred,
+        "POST",
+        msg_path,
+        msg_body,
+        headers=[("idempotency-key", "k-vr-msg-1")],
+      ) {
+        Ok(v) => v
+        Err(e) => panic("POST /threads/:id/messages replay: " + e)
+      }
+      assert(st_mr == 200 && b_mr == b_m1, "POST /threads/:id/messages VerifyReplay #" + r.to_string() + " returns byte-identical 200")
+      assert(tr.inbound_bytes_used() == 0L, "POST /threads/:id/messages VerifyReplay #" + r.to_string() + " must release inbound lease strictly to 0")
+    }
+
+    tr.stop()
+  })
+
+  // Confirm DB has strictly 1 session, 1 message entry, and 1 committed attachment file on disk.
+  let ro = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly: " + e.message)
+  }
+  assert(mw_count_i64(ro.db(), "SELECT COUNT(*) FROM sessions", []) == 1L, "VerifyReplay must leave strictly 1 session")
+  assert(
+    mw_count_i64(ro.db(), "SELECT COUNT(*) FROM entries WHERE author_kind = 'person'", []) == 1L,
+    "VerifyReplay must leave strictly 1 person message entry",
+  )
+  let ws_dir = match ro.get_session(sess_key) {
+    Ok(Some(row)) => row.workspace
+    _ => panic("missing session row for " + sess_key)
+  }
+  let committed_files = match fs::read_dir(w, fs::join(ws_dir, "uploads")) {
+    Ok(es) => es.length()
+    Err(e) => panic("read_dir session uploads: " + e.message)
+  }
+  assert(committed_files == 1, "VerifyReplay must commit strictly 1 attachment file, got " + committed_files.to_string())
+  ro.close(w)
+
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2b-1 R5: post-rename stat IO rollback, dir IO 500 retry, and consumed_owners TTL eviction" (w : World) {
+  let tmp = mw_setup_dir(w, "batch2b1_r5")
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  // Create a session first.
+  let (st_s, _, b_s) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        "/sessions",
+        "",
+        "{\"runtime\":\"codex\",\"title\":\"R5 Recovery\"}".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-r5-sess")],
+      ),
+    ),
+  )
+  assert(st_s == 200, "create session 200: " + b_s)
+  let made = mw_decode_made(b_s)
+  let msg_path = "/threads/" + made.thread.to_string() + "/messages"
+
+  // 1. P1: Upload a staged file, inject a post-rename stat I/O failure on `POST /threads/:id/messages`,
+  //    verify 500 (not cached), 0 DB person entries, staged file + ownership restored, then same-key retry -> 200.
+  let (st_u, _, b_u) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        "/uploads",
+        "?name=r5.txt",
+        "R5-POST-RENAME-STAT-IO".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+      ),
+    ),
+  )
+  assert(st_u == 200, "upload r5.txt 200")
+  let (r5_name, r5_path) = desktop_validate_receipt(up_parse_json(b_u), 22L)
+  let r5_msg_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("text", base_codec::json_str("r5 post-rename stat io test")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str(r5_name)),
+            ("path", base_codec::json_str(r5_path)),
+          ]),
+        ]),
+      ),
+    ]),
+  ).to_bytes()
+
+  hub.uploads.arm_test_fail_post_rename_stat_once()
+  let (st_m_io, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        msg_path,
+        "",
+        r5_msg_body,
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-r5-stat-io")],
+      ),
+    ),
+  )
+  assert(st_m_io == 500, "post-rename stat IO error must return 500, got " + st_m_io.to_string())
+  assert(fs::lstat(w, r5_path) is Ok(_), "post-rename stat IO rollback must restore staged file to uploads/")
+
+  let ro1 = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly 1: " + e.message)
+  }
+  assert(
+    mw_count_i64(ro1.db(), "SELECT COUNT(*) FROM entries WHERE author_kind = 'person'", []) == 0L,
+    "post-rename stat IO failure must leave 0 person entries in DB",
+  )
+  let ws_dir = match ro1.get_session(made.key) {
+    Ok(Some(row)) => row.workspace
+    _ => panic("missing session row")
+  }
+  ro1.close(w)
+
+  // Retry with the exact same idempotency-key -> must succeed 200 and commit strictly once.
+  let (st_m_ok, _, b_m_ok) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        msg_path,
+        "",
+        r5_msg_body,
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-r5-stat-io")],
+      ),
+    ),
+  )
+  assert(st_m_ok == 200, "same-key retry after post-rename stat IO rollback must succeed 200: " + b_m_ok)
+  assert(fs::lstat(w, r5_path) is Err(_), "staged source moved on successful retry")
+
+  let committed_entries = match fs::read_dir(w, fs::join(ws_dir, "uploads")) {
+    Ok(es) => es
+    Err(e) => panic("read_dir ws uploads: " + e.message)
+  }
+  assert(committed_entries.length() == 1, "strictly 1 committed file after retry")
+  let committed_path = fs::join(fs::join(ws_dir, "uploads"), committed_entries[0].name)
+
+  // 2. P2-1: Directory open/stat transient IO error returns 500 (not cached) and same-key retry succeeds 200.
+  let dir_io_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("text", base_codec::json_str("r5 dir io retry test")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str(r5_name)),
+            ("path", base_codec::json_str(committed_path)),
+          ]),
+        ]),
+      ),
+    ]),
+  ).to_bytes()
+  hub.uploads.arm_test_fail_ws_uploads_dir_io_once()
+  let (st_d_io, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        msg_path,
+        "",
+        dir_io_body,
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-r5-dir-io")],
+      ),
+    ),
+  )
+  assert(st_d_io == 500, "directory open/stat IO error must return 500, got " + st_d_io.to_string())
+  let (st_d_ok, _, b_d_ok) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        msg_path,
+        "",
+        dir_io_body,
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-r5-dir-io")],
+      ),
+    ),
+  )
+  assert(st_d_ok == 200, "same-key retry after directory IO 500 must recover 200: " + b_d_ok)
+
+  let ro2 = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly 2: " + e.message)
+  }
+  assert(
+    mw_count_i64(ro2.db(), "SELECT COUNT(*) FROM entries WHERE author_kind = 'person'", []) == 2L,
+    "strictly 2 person entries after both retries",
+  )
+  ro2.close(w)
+
+  // 3. P2-2: `consumed_owners` bounded TTL eviction (matches `assembled_keep_ms`).
+  let ttl_clock = Mutex::new(1798627200000L)
+  let ttl_book = UploadPartsBook::with_config(UploadConfig::{
+    ..UploadConfig::default(),
+    clock_override: Some(ttl_clock),
+  })
+  ttl_book.record_consumed_owner(w, "leaf-a.txt", "scope-a", "/tmp/ws-a", 1L, 2L, 3L)
+  assert(
+    ttl_book.verify_consumed_owner(w, "leaf-a.txt", "scope-a", "/tmp/ws-a", 1L, 2L, 3L),
+    "consumed_owner valid within keep window",
+  )
+  let expired_ms = 1798627200000L + MESH_ASSEMBLED_KEEP_MS + 1L
+  ttl_book.prune_consumed_owners(expired_ms)
+  assert(
+    !ttl_book.verify_consumed_owner(w, "leaf-a.txt", "scope-a", "/tmp/ws-a", 1L, 2L, 3L),
+    "consumed_owner evicted once past assembled_keep_ms",
+  )
+
+  // 4. R6: Rollback reverse-rename also hitting `MovedPostStatIo` restores staged_owners and allows same-key retry -> 200.
+  let (st_u6, _, b_u6) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        "/uploads",
+        "?name=r6.txt",
+        "R6-ROLLBACK-STAT-IO".to_bytes(),
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+      ),
+    ),
+  )
+  assert(st_u6 == 200, "upload r6.txt 200")
+  let (r6_name, r6_path) = desktop_validate_receipt(up_parse_json(b_u6), 19L)
+  let r6_msg_body = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("text", base_codec::json_str("r6 rollback reverse-rename post-stat io test")),
+      (
+        "attachments",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str(r6_name)),
+            ("path", base_codec::json_str(r6_path)),
+          ]),
+        ]),
+      ),
+    ]),
+  ).to_bytes()
+  hub.uploads.arm_test_fail_post_rename_stat_times(2)
+  let (st_r6_io, _, _) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        msg_path,
+        "",
+        r6_msg_body,
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-r6-rb-stat-io")],
+      ),
+    ),
+  )
+  assert(st_r6_io == 500, "forward+rollback post-rename stat IO must return 500, got " + st_r6_io.to_string())
+  assert(fs::lstat(w, r6_path) is Ok(_), "reverse rename moved r6.txt back to staged uploads/")
+  let ro3 = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly 3: " + e.message)
+  }
+  assert(
+    mw_count_i64(ro3.db(), "SELECT COUNT(*) FROM entries WHERE author_kind = 'person'", []) == 2L,
+    "failed r6 request must leave DB unchanged (still 2 person entries)",
+  )
+  ro3.close(w)
+  let (st_r6_ok, _, b_r6_ok) = up_unwrap_buffered(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      up_test_req(
+        "POST",
+        msg_path,
+        "",
+        r6_msg_body,
+        workspace="ws-a",
+        host=Some("salix:inst-a"),
+        headers=[("idempotency-key", "k-r6-rb-stat-io")],
+      ),
+    ),
+  )
+  assert(st_r6_ok == 200, "same-key retry after rollback post-stat IO must succeed 200: " + b_r6_ok)
+  assert(fs::lstat(w, r6_path) is Err(_), "r6.txt moved out of staged uploads/ on retry")
+  let ws_files_after_r6 = match fs::read_dir(w, fs::join(ws_dir, "uploads")) {
+    Ok(es) => es.length()
+    Err(e) => panic("read_dir ws uploads after r6: " + e.message)
+  }
+  assert(ws_files_after_r6 == 2, "strictly 1 additional committed file for r6 (total 2), got " + ws_files_after_r6.to_string())
+
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}

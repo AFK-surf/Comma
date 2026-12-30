@@ -341,9 +341,11 @@ defmodule SalixIM.GroupTriage.Telegram do
     call(batch, connect, "send_message", params, opts)
   end
 
-  # A Telegram group has no organization boundary: anyone may be in it.
+  # A Telegram group has no organization boundary unless an admin explicitly
+  # trusts the chat in `trusted_internal_chat_ids`.
   @impl true
-  def external_chat?(_batch, _connect, _opts), do: true
+  def external_chat?(batch, connect, _opts),
+    do: not SalixIM.ConversationAudience.trusted_internal_chat?(connect, batch.chat_id)
 
   # The Bot API reads no chat history: the batches the store holds
   # (`SalixStore.GroupTriage.superseded?/1`) stand for the chat.

@@ -1,0 +1,370 @@
+// Deterministic unit tests for shared in-transaction `task_index` generator (`task_index.pion`).
+
+import "base_codec"
+import "fs"
+import "sql_db"
+
+fn ti_tmp_dir(w : World, label : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "station_store_ti_" + label + "_") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.message)
+  }
+}
+
+fn ti_read_index_row(d : sql_db::Db, thread_id : Int64) -> Option[(Int64, String, Int64, Option[String])] {
+  let mut out : Option[(Int64, String, Int64, Option[String])] = None
+  let _ = d.each_row_args(
+    "SELECT rev, json, removed, host FROM task_index WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      out = Some((cur.raw_i64(0), cur.str(1), cur.raw_i64(2), cur.opt_str(3)))
+    },
+  )
+  out
+}
+
+fn ti_setup_ember_thread(d : sql_db::Db, now : Int64, host : String) -> Int64 {
+  let _ = d.run_args(
+    "INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes, host) VALUES ('ember:c-0102030405', 'ember', 'all', 'Test Task', 'lin@example.com', 'claude', 'p1', 0, 'claude-4', NULL, '/work/ws-1', NULL, NULL, 'tok1', 0, ?, ?, 1, ?)",
+    [sql_db::SqlArg::I64(now), sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(host)],
+  )
+  let _ = d.run_args(
+    "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES ('ember', 'EMBER', '1700000000.000000', 'Test Task', 'lin@example.com', ?, 'ember:c-0102030405')",
+    [sql_db::SqlArg::I64(now)],
+  )
+  let mut tid = 0L
+  let _ = d.each_row_args("SELECT last_insert_rowid()", [], fn(c : sql_db::RowCursor) { tid = c.raw_i64(0) })
+  match d.run_args(
+    "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, 'ember:c-0102030405', 'ember', ?)",
+    [sql_db::SqlArg::I64(tid), sql_db::SqlArg::I64(now)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert thread_sessions: " + e.message)
+  }
+  tid
+}
+
+test "task_index epoch, rev, fixed 11-field order, status priority, debounce, and label preservation" (w : World) {
+  let dir = ti_tmp_dir(w, "lifecycle_01")
+  let db_path = fs::join(dir, "station.db")
+  let _ = fs::remove_file(w, db_path)
+  let archive_dir = fs::join(dir, "archive")
+  let store = unwrap_open(w, Store::open(w, db_path, Some(archive_dir), fn() { 1700000000000L }), "open store")
+  let d = store.db()
+  let tid = ti_setup_ember_thread(d, 1700000000000L, "salix:dev1")
+
+  // 1. Initial index inside explicit transaction: epoch created, rev = 1, status = in_progress, fixed field order.
+  let tx_init : Result[Unit, StoreError] = d.tx_err(fn(txd : sql_db::Db) -> Result[Unit, StoreError] {
+    db_index_task_in_tx(w, txd, archive_dir, tid)
+  }, fn(e : sql_db::SqlError) -> StoreError { StoreError::{ code: "sql", message: e.message } })
+  unwrap_ok(tx_init, "initial index in tx")
+  // Verify rolled-back transaction does not mutate task_index row OR global rev.
+  let rev_before_abort = unwrap_ok(db_task_index_rev(d), "rev before abort")
+  let tx_abort : Result[Unit, String] = d.tx_err(fn(txd : sql_db::Db) -> Result[Unit, String] {
+    expect(txd.run_args("UPDATE task_index SET marked = 'cancelled' WHERE thread = ?", [sql_db::SqlArg::I64(tid)]) is Ok(_), "in-tx marked update")
+    expect(db_index_task_in_tx(w, txd, archive_dir, tid) is Ok(()), "in-tx index must succeed before rollback")
+    let rev_in_tx = unwrap_ok(db_task_index_rev(txd), "rev inside tx")
+    expect(rev_in_tx > rev_before_abort, "in-tx rev must bump before rollback")
+    Err("force_rollback")
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+  match tx_abort {
+    Err(msg) => expect(msg == "force_rollback", "aborted tx must return exact force_rollback, got: " + msg)
+    Ok(_) => panic("aborted tx must fail")
+  }
+  let rev_after_abort = unwrap_ok(db_task_index_rev(d), "rev after abort")
+  expect(rev_after_abort == rev_before_abort, "rolled-back tx must revert global task_index_rev")
+  let epoch1 = unwrap_ok(db_ensure_task_index_epoch(w, d), "epoch1")
+  expect(epoch1.length() == 32, "epoch should be 32 hex chars")
+  let epoch2 = unwrap_ok(db_ensure_task_index_epoch(w, d), "epoch2")
+  expect(epoch1 == epoch2, "epoch must be preserved across calls")
+
+  let (rev1, json1, rem1, host1) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row")
+  }
+  expect(rev1 == 1L, "initial rev must be 1")
+  expect(rem1 == 0L, "initial removed must be 0")
+  expect(host1 == Some("salix:dev1"), "host mismatch")
+  let expected_json1 =
+  "{\"task\":\"EMBER/1700000000.000000\",\"thread\":" +
+  tid.to_string() +
+  ",\"title\":\"Test Task\",\"status\":\"in_progress\",\"created_by\":\"lin@example.com\",\"created_at\":1700000000000,\"last_activity_at\":1700000000000,\"runtime\":\"claude\",\"model\":\"claude-4\",\"labels\":[],\"rev\":1}"
+  expect(json1 == expected_json1, "exact 11-field JSON mismatch:\n  got:      " + json1 + "\n  expected: " + expected_json1)
+
+  // 2. No-op re-index must NOT bump rev.
+  unwrap_ok(db_index_task_in_tx(w, d, archive_dir, tid), "noop index")
+  let (rev2, _, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row 2")
+  }
+  expect(rev2 == 1L, "no-op re-index must not bump rev")
+
+  // 3. Preserve marked & labels; marked='done' overrides status to done.
+  let _ = d.run_args("UPDATE task_index SET marked = 'done', labels = '[\"p0\",\"mesh\"]' WHERE thread = ?", [sql_db::SqlArg::I64(tid)])
+  unwrap_ok(db_index_task_in_tx(w, d, archive_dir, tid), "marked index")
+  let (rev3, json3, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row 3")
+  }
+  expect(rev3 == 2L, "marked change must bump rev to 2")
+  expect(json3.contains("\"status\":\"done\""), "marked='done' must produce status done: " + json3)
+  expect(json3.contains("\"labels\":[\"p0\",\"mesh\"]"), "labels must be preserved: " + json3)
+
+  // 4. Unmark + running turn + entry at +5s -> in_progress, last_activity_at debounced (<10s).
+  let _ = d.run_args("UPDATE task_index SET marked = NULL WHERE thread = ?", [sql_db::SqlArg::I64(tid)])
+  let _ = d.run_args(
+    "INSERT INTO turns (id, session_key, kind, started_at, ended_at, declared) VALUES ('t1', 'ember:c-0102030405', 'turn', 1700000005000, NULL, NULL)",
+    [],
+  )
+  let _ = d.run_args(
+    "INSERT INTO entries (thread, n, kind, author_kind, author, text, at) VALUES (?, 1, 'message', 'person', 'lin@example.com', 'step 1', 1700000005000)",
+    [sql_db::SqlArg::I64(tid)],
+  )
+  unwrap_ok(db_index_tasks_for_session_in_tx(w, d, archive_dir, "ember:c-0102030405"), "running turn index")
+  let (rev4, json4, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row 4")
+  }
+  expect(rev4 == 3L, "running turn must bump rev to 3")
+  expect(json4.contains("\"status\":\"in_progress\""), "running turn must be in_progress: " + json4)
+  // 5000ms delta < 10000ms debounce: last_activity_at stays at 1700000000000.
+  expect(json4.contains("\"last_activity_at\":1700000000000"), "last_activity_at must be debounced within 10s: " + json4)
+
+  // Finish turn with all_done + agent reply entry at +15s -> needs_review + updated last_activity_at.
+  let _ = d.run_args(
+    "UPDATE turns SET ended_at = 1700000015000, outcome = 'completed', declared = 'all_done' WHERE id = 't1'",
+    [],
+  )
+  let _ = d.run_args(
+    "INSERT INTO entries (thread, n, kind, author_kind, author, text, at) VALUES (?, 2, 'message', 'agent', 'ember:c-0102030405', 'done', 1700000015000)",
+    [sql_db::SqlArg::I64(tid)],
+  )
+  unwrap_ok(db_index_tasks_for_session_in_tx(w, d, archive_dir, "ember:c-0102030405"), "done turn index")
+  let (rev5, json5, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row 5")
+  }
+  expect(rev5 == 4L, "all_done turn must bump rev to 4")
+  expect(json5.contains("\"status\":\"needs_review\""), "all_done must produce needs_review: " + json5)
+  expect(json5.contains("\"last_activity_at\":1700000015000"), "last_activity_at must advance after 10s: " + json5)
+
+  // Clear only `declared` (keep outcome='completed', no pending card) -> status returns to in_progress.
+  let _ = d.run_args("UPDATE turns SET declared = NULL WHERE id = 't1'", [])
+  unwrap_ok(db_index_tasks_for_session_in_tx(w, d, archive_dir, "ember:c-0102030405"), "cleared declared index")
+  let (rev6, json6, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row 6")
+  }
+  expect(rev6 == 5L, "clearing declared must bump rev to 5")
+  expect(json6.contains("\"status\":\"in_progress\""), "completed without declared/pending card must be in_progress: " + json6)
+
+  store.close(w)
+}
+
+test "task_index preserves empty-string runtime and Store::first_person_text uses archive cache" (w : World) {
+  let dir = ti_tmp_dir(w, "p2_runtime_cache")
+  let db_path = fs::join(dir, "station.db")
+  let _ = fs::remove_file(w, db_path)
+  let archive_dir = fs::join(dir, "archive")
+  let store = unwrap_open(w, Store::open(w, db_path, Some(archive_dir), fn() { 1700000000000L }), "open store")
+  let d = store.db()
+  let tid = ti_setup_ember_thread(d, 1700000000000L, "salix:dev1")
+
+  // 1. Non-NULL empty-string runtime must be preserved as "" (not collapsed to null).
+  expect(d.run_args("UPDATE sessions SET runtime = '' WHERE key = 'ember:c-0102030405'", []) is Ok(_), "set empty runtime")
+  unwrap_ok(db_index_task_in_tx(w, d, archive_dir, tid), "index empty runtime")
+  let (_, json_empty_rt, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row for empty runtime")
+  }
+  expect(json_empty_rt.contains("\"runtime\":\"\""), "empty-string runtime must stay \"\" in task_index JSON: " + json_empty_rt)
+
+  // 2. Store::first_person_text must populate and hit Store's archive cache (no repeated decompression).
+  let arch_path = thread_file(archive_dir, tid)
+  let entry = EntryRow::{
+    agent_identity: None,
+    thread: tid,
+    n: 1L,
+    kind: "message",
+    target: None,
+    ts: Some("1700000001.000000"),
+    author_kind: "person",
+    author: "lin@example.com",
+    text: Some("cached archived person text"),
+    attachments: [],
+    quotes: [],
+    declared: None,
+    client: None,
+    profile: None,
+    options: None,
+    card: None,
+    at: 1700000001000L,
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+  expect(write_compressed(w, arch_path, archive_text([entry])) is Ok(()), "write archive file")
+  expect(d.run_args("UPDATE threads SET archived_at = 1700000002000 WHERE id = ?", [sql_db::SqlArg::I64(tid)]) is Ok(_), "mark archived")
+  let first1 = unwrap_ok(store.first_person_text(w, tid), "first_person_text populate cache")
+  expect(first1 == Some("cached archived person text"), "expected archived person text on first call")
+  // Delete archive file from disk: second call must still succeed from Store's archive cache.
+  expect(fs::remove_file(w, arch_path) is Ok(()), "remove archive file to prove cache hit")
+  let first2 = unwrap_ok(store.first_person_text(w, tid), "first_person_text cache hit")
+  expect(first2 == Some("cached archived person text"), "second Store::first_person_text must hit archive cache")
+
+  // 3. P2-1: JS Unicode whitespace trimming for title / auto_title (U+3000 fallback & leading NBSP not consuming 120-char budget).
+  expect(
+    d.run_args("UPDATE threads SET title = '\u{3000}', auto_title = '备用' WHERE id = ?", [sql_db::SqlArg::I64(tid)]) is Ok(_),
+    "set ideographic space title and fallback auto_title",
+  )
+  unwrap_ok(db_index_task_in_tx(w, d, archive_dir, tid), "index fallback auto_title")
+  let (_, json_fb, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row for fallback auto_title")
+  }
+  expect(json_fb.contains("\"title\":\"备用\""), "U+3000-only title must fall back to auto_title: " + json_fb)
+
+  let mut title120 = ""
+  for _ in 0..<120 {
+    title120 = title120 + "a"
+  }
+  let nbsp_title = "\u{00A0}" + title120
+  expect(
+    d.run_args("UPDATE threads SET title = ? WHERE id = ?", [sql_db::SqlArg::Str(nbsp_title), sql_db::SqlArg::I64(tid)]) is Ok(_),
+    "set leading NBSP 120-char title",
+  )
+  unwrap_ok(db_index_task_in_tx(w, d, archive_dir, tid), "index nbsp title")
+  let (_, json_nbsp, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row for nbsp title")
+  }
+  expect(json_nbsp.contains("\"title\":\"" + title120 + "\""), "leading NBSP must not consume 120-char title budget: " + json_nbsp)
+
+  // 4. P2-2: Pre-set empty string `task_index_epoch` must be preserved verbatim as "" (not overwritten).
+  expect(
+    d.run_args("INSERT INTO meta (key, value) VALUES ('task_index_epoch', '') ON CONFLICT (key) DO UPDATE SET value = ''", []) is Ok(_),
+    "preset empty task_index_epoch",
+  )
+  let ep_empty1 = unwrap_ok(db_ensure_task_index_epoch(w, d), "ensure preset empty epoch 1")
+  let ep_empty2 = unwrap_ok(db_ensure_task_index_epoch(w, d), "ensure preset empty epoch 2")
+  expect(ep_empty1 == "" && ep_empty2 == "", "pre-set empty task_index_epoch must be preserved verbatim")
+
+  store.close(w)
+}
+
+test "db_set_task_status_in_tx and db_set_task_labels_in_tx update task_index and preserve invariants" (w : World) {
+  let base = match fs::create_temp_dir(w, fs::temp_dir(w), "task-index-marks-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.message)
+  }
+  let db_path = fs::join(base, "station.db")
+  let archive_dir = fs::join(base, "archive")
+  let store = unwrap_ok(Store::open(w, db_path, Some(archive_dir), fn() { 1700000000000L }), "open store")
+  let d = store.db()
+
+  let s = NewSession::{
+    key: "ember:c-marks",
+    connect: "ember",
+    session_scope: Some("all"),
+    title: None,
+    created_by: Some("lin@example.com"),
+    runtime: "claude",
+    profile: "default",
+    profile_pinned: false,
+    model: Some("claude-sonnet"),
+    effort: None,
+    fast: None,
+    workspace: "/tmp/ws",
+    cwd: None,
+    runtime_session_id: None,
+    token: "tok-marks",
+    created_at: 1700000000000L,
+    last_active_at: 1700000000000L,
+    host: Some("salix:inst-a"),
+  }
+  unwrap_ok(store.insert_session(s), "insert session")
+  let trow = unwrap_ok(
+    store.open_thread_of(
+      COMMA_STATION_SURFACE,
+      "EMBER",
+      "1700000010.000000",
+      Some("Mark Me"),
+      Some("lin@example.com"),
+      Some("ember:c-marks"),
+    ),
+    "open comma thread",
+  )
+  let tid = trow.id
+  let _ = unwrap_ok(store.join_thread(tid, "ember:c-marks", "ember"), "join comma thread")
+  let slack_trow = unwrap_ok(
+    store.open_thread("slack", "C123", "1700000011.000000", Some("Slack"), None),
+    "open slack thread",
+  )
+  let slack_tid = slack_trow.id
+
+  // Non-Comma thread returns None for both helpers.
+  let slack_st = unwrap_ok(db_set_task_status_in_tx(w, d, archive_dir, slack_tid, Some("done")), "slack status")
+  expect(slack_st is None, "slack thread must return None for status")
+  let slack_lb = unwrap_ok(db_set_task_labels_in_tx(w, d, archive_dir, slack_tid, ["bug"]), "slack labels")
+  expect(slack_lb is None, "slack thread must return None for labels")
+
+  // Status transitions: done -> cancelled -> None (back to in_progress), idempotent repeat does not bump rev.
+  let st1 = unwrap_ok(db_set_task_status_in_tx(w, d, archive_dir, tid, Some("done")), "set done")
+  expect(st1 == Some("done"), "expected done status")
+  let (rev1, json1, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row after done")
+  }
+  expect(json1.contains("\"status\":\"done\""), "task_index json must have done: " + json1)
+
+  let st1_again = unwrap_ok(db_set_task_status_in_tx(w, d, archive_dir, tid, Some("done")), "set done again")
+  expect(st1_again == Some("done"), "repeat done must stay done")
+  let (rev1_again, _, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row after repeat done")
+  }
+  expect(rev1_again == rev1, "unchanged status must not bump task_index rev")
+
+  let st2 = unwrap_ok(db_set_task_status_in_tx(w, d, archive_dir, tid, Some("cancelled")), "set cancelled")
+  expect(st2 == Some("cancelled"), "expected cancelled status")
+  let st3 = unwrap_ok(db_set_task_status_in_tx(w, d, archive_dir, tid, None), "clear mark")
+  expect(st3 == Some("in_progress"), "clearing mark must revert to derived in_progress")
+
+  // Labels: deduplicate + sort, idempotent repeat does not bump rev, empty array clears.
+  let lb1 = unwrap_ok(db_set_task_labels_in_tx(w, d, archive_dir, tid, ["z", "a", "z", "m"]), "set labels")
+  expect(lb1 == Some(["a", "m", "z"]), "labels must be deduplicated and sorted")
+  let (rev_lb1, json_lb1, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row after labels")
+  }
+  expect(json_lb1.contains("\"labels\":[\"a\",\"m\",\"z\"]"), "task_index json must contain sorted labels: " + json_lb1)
+
+  let lb1_again = unwrap_ok(db_set_task_labels_in_tx(w, d, archive_dir, tid, ["m", "a", "z"]), "set same labels")
+  expect(lb1_again == Some(["a", "m", "z"]), "repeat same label set must return sorted labels")
+  let (rev_lb1_again, _, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row after repeat labels")
+  }
+  expect(rev_lb1_again == rev_lb1, "unchanged labels must not bump task_index rev")
+
+  let lb_empty = unwrap_ok(db_set_task_labels_in_tx(w, d, archive_dir, tid, []), "clear labels")
+  expect(lb_empty == Some([]), "empty array must clear labels")
+
+  // UTF-16 code unit ordering: U+1F600 ("😀", surrogate 0xD83D 0xDE00) sorts before U+FF01 ("！", 0xFF01).
+  let lb_u16 = unwrap_ok(db_set_task_labels_in_tx(w, d, archive_dir, tid, ["！", "😀", "！"]), "utf16 sort labels")
+  expect(lb_u16 == Some(["😀", "！"]), "labels must sort by UTF-16 code units")
+  let (rev_u16, json_u16, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row after utf16 labels")
+  }
+  expect(json_u16.contains("\"labels\":[\"😀\",\"！\"]"), "task_index json must use UTF-16 order: " + json_u16)
+  let lb_u16_again = unwrap_ok(db_set_task_labels_in_tx(w, d, archive_dir, tid, ["😀", "！"]), "utf16 repeat labels")
+  expect(lb_u16_again == Some(["😀", "！"]), "repeat labels must stay identical")
+  let (rev_u16_again, _, _, _) = match ti_read_index_row(d, tid) {
+    Some(r) => r
+    None => panic("missing task_index row after repeat utf16 labels")
+  }
+  expect(rev_u16_again == rev_u16, "repeating same UTF-16 label set must not bump rev")
+
+  store.close(w)
+}

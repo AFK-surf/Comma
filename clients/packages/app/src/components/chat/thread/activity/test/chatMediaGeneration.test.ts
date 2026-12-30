@@ -60,12 +60,18 @@ function conversation(request: readonly ChatMessage[] = [asked("request")]) {
       messages: readonly ChatMessage[],
       generators: MediaGenerators = {},
       busy = Object.keys(generators).length > 0,
-      conversationKey = id
+      conversationKey = id,
+      handingOff = false,
+      handingOffKeys?: readonly string[]
     ): MediaGenerationState {
       state = advanceMediaGeneration(state, {
         conversationKey,
         generators,
         isTurnActive: () => busy,
+        isHandingOff: () => handingOff,
+        ...(handingOffKeys !== undefined
+          ? { handingOffKeys: () => handingOffKeys }
+          : {}),
         messages: request.length > 0 ? [...request, ...messages] : messages,
       });
       return state;
@@ -204,6 +210,26 @@ describe.each(CHAT_MEDIA_KINDS)("one %s being made", (kind) => {
     chat.tell([asked("q1"), asked("q2")], {}, true);
     expect(chat.awaited).toEqual([kind]);
     chat.tell([asked("q1"), asked("q2"), asked("q3")], {}, true);
+    expect(chat.awaited).toEqual([]);
+  });
+
+  it("keeps awaiting during a delegated handoff even when the person sends a new message", () => {
+    const chat = conversation();
+    chat.tell([asked("q1")], by("task:t1"));
+    chat.tell([asked("q1"), asked("q2")], {}, true, "conv", true, ["task:t1"]);
+    expect(chat.awaited).toEqual([kind]);
+    // Once the handoff expires, the new user message ends the run even while the Router is still active on q2.
+    chat.tell([asked("q1"), asked("q2")], {}, true, "conv", false, []);
+    expect(chat.awaited).toEqual([]);
+  });
+
+  it("drops a cancelled delegated task immediately even while the Router stays active on a newer turn", () => {
+    const chat = conversation();
+    chat.tell([asked("q1")], by("task:t1"));
+    chat.tell([asked("q1"), asked("q2")], by("task:t1"), true, "conv", false, []);
+    expect(chat.awaited).toEqual([kind]);
+    // t1 is cancelled (not in active and not in handingOffKeys) while Router stays active on q2.
+    chat.tell([asked("q1"), asked("q2")], {}, true, "conv", false, []);
     expect(chat.awaited).toEqual([]);
   });
 

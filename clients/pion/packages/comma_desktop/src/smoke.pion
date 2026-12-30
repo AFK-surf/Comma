@@ -19,7 +19,7 @@
 // chat), resets the app (desk.pion: a window beside the main one closed, signed out with the credential revoked at the
 // server, the cache let go) and quits (the worker ends and its threads join). Then the desktop host's own steps
 // (smoke_host.pion): a recording, the desk's files and the reset's, the helpers. One JSON object on stdout; exit 0
-// only if every check held.
+// only if every check held. COMMA_SMOKE_TRACE=1 also reports progress on stderr.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -39,6 +39,26 @@ struct Mark {
 
 fn ms_since(t0 : Int64) -> Int64 {
   (clock_monotonic_us() - t0) / 1000L
+}
+
+// Only marks enter the JSON report. Trace each one with the same elapsed time, even if the run never ends.
+fn smoke_steps(
+  marks : Array[Mark],
+  flag : Option[String],
+  elapsed : () -> Int64,
+  stderr~ : (String) -> Unit,
+) -> ((String) -> Unit, (String) -> Unit) {
+  let enabled = flag == Some("1")
+  let write = fn(name : String, ms : Int64) { stderr("[smoke-trace] \{name} at \{ms}ms") }
+  let mark = fn(name : String) {
+    let ms = elapsed()
+    marks.push(Mark::{ name, ms })
+    if enabled { write(name, ms) }
+  }
+  let trace = fn(name : String) {
+    if enabled { write(name, elapsed()) }
+  }
+  (mark, trace)
 }
 
 // The stub's own report (`GET /__stub/hold`).
@@ -206,8 +226,24 @@ fn jstr(s : String) -> String {
   comma_protocol::encode(comma_protocol::jstr(s))
 }
 
+fn write_smoke_steps(sb : StringBuilder, marks : Array[Mark]) -> Unit {
+  sb.write_string("[")
+  for i, m in marks {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string("{\"step\":" + jstr(m.name) + ",\"at_ms\":" + m.ms.to_string() + "}")
+  }
+  sb.write_string("]")
+}
+
 pub fn smoke(w : World, url : String) -> Int {
   let t0 = clock_monotonic_us()
+  let marks : Array[Mark] = []
+  let (mark, trace) = smoke_steps(
+    marks, env_get(w, "COMMA_SMOKE_TRACE"), fn() { ms_since(t0) }, stderr=fn(line : String) { io_eprintln(line) },
+  )
+  trace("smoke_start")
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let results : Channel[comma_net::NetEvent] = Channel::new(0)
   let opened : Array[String] = []
@@ -243,10 +279,9 @@ pub fn smoke(w : World, url : String) -> Int {
   let quick = install_quick_chat(b, book, Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
   let (desk_worker, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let desk = DeskHost::new(b, desk_worker, "", book, wipe=fn() { app.wipe_store() })
-  let marks : Array[Mark] = []
   let failures : Array[String] = []
-  let mark = fn(name : String) { marks.push(Mark::{ name, ms: ms_since(t0) }) }
   // (signed by stub_api.py's test key, which this call alone pins)
+  trace("update_feed_start")
   let update_base = url + "/__stub/" + feed_kind(desktop_os()) + "/"
   let keys = UpdateKeys::{ active: "SAdaWX5yGhVuLgeZ3lzAxTJNxufq8c3UYlCGjsUyFd0=", next: "" }
   update_step(w, UpdateCmd::CheckFeed(update_base + "feed.json", 239), fn(ev : UpdateEv) {
@@ -278,6 +313,7 @@ pub fn smoke(w : World, url : String) -> Int {
   if refused == 2 {
     mark("invalid_update_feed_rejected")
   }
+  trace("update_feed_done")
   let mut stage = 0
   let mut first_token_ms = -1L
   let mut reread = false
@@ -607,15 +643,19 @@ pub fn smoke(w : World, url : String) -> Int {
       }
     }
     // Quit: the worker ends (every socket shut down), the threads join as the scope ends.
+    trace("net_quit_start")
     ticking.store(0)
     quit_start = clock_monotonic_us()
     // (what the worker still posts is not read: the channel is unbounded)
     app.quit()
   })
   let quit_ms = (clock_monotonic_us() - quit_start) / 1000L
+  trace("net_quit_done")
   // The desktop host's own steps (smoke_host.pion).
   let found : Array[(String, String)] = []
-  smoke_host(w, mark, failures, found, resources=resources_dir(w))
+  trace("smoke_host_start")
+  smoke_host(w, mark, failures, found, resources=resources_dir(w), trace~)
+  trace("smoke_host_done")
   let ok_cancel = ends_within(reset_ends, reset_conns.length(), 200L)
   for d in reset_ends {
     if d > cancel_ms {
@@ -661,14 +701,9 @@ pub fn smoke(w : World, url : String) -> Int {
   sb.write_string("{\"ok\":" + (if failures.length() == 0 { "true" } else { "false" }))
   sb.write_string(",\"api\":" + jstr(url))
   sb.write_string(",\"tls_backend\":" + jstr(comma_net::tls_backend()))
-  sb.write_string(",\"steps\":[")
-  for i, m in marks {
-    if i > 0 {
-      sb.write_string(",")
-    }
-    sb.write_string("{\"step\":" + jstr(m.name) + ",\"at_ms\":" + m.ms.to_string() + "}")
-  }
-  sb.write_string("],\"first_token_ms\":" + first_token_ms.to_string())
+  sb.write_string(",\"steps\":")
+  write_smoke_steps(sb, marks)
+  sb.write_string(",\"first_token_ms\":" + first_token_ms.to_string())
   sb.write_string(",\"sse_cancel_ms\":" + cancel_ms.to_string())
   sb.write_string(",\"quit_ms\":" + quit_ms.to_string())
   sb.write_string(",\"core_steps\":" + app.steps.to_string())
@@ -688,6 +723,7 @@ pub fn smoke(w : World, url : String) -> Int {
     sb.write_string(jstr(f))
   }
   sb.write_string("]}")
+  trace("smoke_done")
   io_println(sb.to_string())
   if failures.length() == 0 { 0 } else { 1 }
 }

@@ -16,11 +16,14 @@ let bp_app : String = "https://app.comma.surf/#/apps/w_1/a_1/run"
 let bp_now : signals::Ref[Double] = signals::ref_new(0.0)
 
 // (a tab at `bp_page`, in front; popups in windows of their own; the pages' clock `bp_now`)
-fn bp_rig(download_dir~ : () -> String = fn() { "/output" }) -> (BrowserRig, Int, Int) {
+fn bp_rig(download_dir~ : () -> String = fn() { "/output" }, platform~ : Int = 0) -> (BrowserRig, Int, Int) {
+  close_browser_passkey_window()
+  active_passkey_host.v = None
+  browser_passkey_said.clear()
   browser_pages.clear()
   browser_popup_reserved.clear()
   browser_page_clock.v = fn() { bp_now.v }
-  let rig = browser_rig(bridge=bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal"), bh_ws("w_2", "Team", "team")]), download_dir~, exists=fn(_) { false })
+  let rig = browser_rig(bridge=bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal"), bh_ws("w_2", "Team", "team")]), download_dir~, exists=fn(_) { false }, platform~)
   rig.t.set_windows_in_process(true)
   let tab = rig.open(bp_page)
   (rig, tab, rig.view(tab))
@@ -52,6 +55,9 @@ fn bp_scripts(rig : BrowserRig, view : Int, words : String) -> Int {
 }
 
 fn bp_done(rig : BrowserRig) -> Unit {
+  close_browser_passkey_window()
+  active_passkey_host.v = None
+  browser_passkey_said.clear()
   rig.done()
   browser_popup_reserved.clear()
   rig.t.set_browser_popup_supported(true)
@@ -318,8 +324,9 @@ test "browser popup: P-525 nothing is kept of a popup closed before it was given
   bp_done(rig)
 }
 
-// Old: a popup's words were its tab's, so another site's page could answer the agent for it.
-test "browser popup: P-525 a popup's page says nothing for its tab: not to the agent, not for a passkey; a link to an App it does" {
+// Old: a popup's words were its tab's, so another site's page could answer the agent for it; without a passkey host
+// installed, passkey words fall back to `unserved`.
+test "browser popup: P-525 a popup's page says nothing for its tab: agent isolated, uninstalled passkey falls back to unserved, App link works" {
   let r = ba_rig()
   r.t.set_windows_in_process(true)
   browser_pages.clear()
@@ -340,10 +347,10 @@ test "browser popup: P-525 a popup's page says nothing for its tab: not to the a
   browser_passkey_said.push(fn(t, _, _, _) { heard.push(t) })
   rig.t.browser_page_says(p, "{\"type\":\"document\",\"document\":\"d-1\"}")
   rig.t.frame()
-  debug_assert(bp_scripts(rig, p, unserved) == 1, "its guard is told no phone answers it")
+  debug_assert(bp_scripts(rig, p, unserved) == 1, "without passkey host installed, guard is told unserved")
   rig.t.browser_page_says(p, "{\"type\":\"request\",\"document\":\"d-1\",\"id\":1}")
   rig.t.frame()
-  debug_assert(bp_scripts(rig, p, unserved) == 2, "as it asks, too")
+  debug_assert(bp_scripts(rig, p, unserved) == 2, "request also falls back to unserved")
   rig.t.browser_page_says(p, "{\"type\":\"document\",\"document\":\"d-1\"}", main_frame=false)
   rig.t.browser_page_says(p, "{\"type\":\"document\",\"document\":\"\\\");alert(1)//\"}")
   rig.t.frame()
@@ -355,6 +362,110 @@ test "browser popup: P-525 a popup's page says nothing for its tab: not to the a
   rig.t.browser_page_says(p, bal_word(bp_app, false))
   rig.t.frame()
   debug_assert(bal_open(rig.b) == "w_1/a_1" && rig.now(tab).url == bp_page, "the app here: " + bal_open(rig.b))
+  bp_done(rig)
+}
+
+test "browser popup: bridged macOS proxies popup passkeys through host without unserved; non-bridged falls back; iframe/close/tab-close/cross-origin cancel" {
+  let (rig, tab, id) = bp_rig()
+  let (pw, _pctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let book = install_browser_passkeys(rig.b, pw, scan=cable_scan_none())
+  let p = bp_popup(rig, id, url="https://accounts.google.com/v3/signin")
+  rig.t.frame()
+  let slot = passkey_popup_slot(p)
+  let google_origin = "https://accounts.google.com"
+  let google_req = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"accounts.google.com\"}}"
+  // (iframe message rejected: no prompt, no unserved)
+  rig.t.browser_page_says(p, pk_asks(pk_d1, 1, origin=google_origin, request=google_req), origin=google_origin, main_frame=false)
+  rig.t.frame()
+  debug_assert(book.prompt(slot) is None && bp_scripts(rig, p, "unserved") == 0, "iframe message rejected silently")
+  // (main-frame popup passkey request goes to host in isolated popup slot, NOT unserved, NOT main tab slot)
+  rig.t.browser_page_says(p, pk_began(pk_d1), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p, pk_asks(pk_d1, 1, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(bp_scripts(rig, p, "unserved") == 0, "bridged macOS does not send unserved")
+  debug_assert(book.prompt(tab) is None, "main tab slot untouched")
+  match book.prompt(slot) {
+    Some(pr) => debug_assert(pr.site == "accounts.google.com" && pr.phase == comma_app::BrowserPasskeyPhase::Scan, "popup passkey prompt active: " + pr.site)
+    None => panic("expected popup passkey prompt")
+  }
+  // (cross-origin navigation cancels the popup request)
+  rig.t.browser_follows(p, "https://other.example.org/done")
+  rig.t.frame()
+  debug_assert(book.prompt(slot) is None, "cross-origin navigation cancels popup request")
+  // (new request in popup: closing the popup cancels it immediately)
+  rig.t.browser_follows(p, "https://accounts.google.com/v3/signin")
+  rig.t.frame()
+  rig.t.browser_page_says(p, pk_began(pk_d2), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p, pk_asks(pk_d2, 2, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(book.prompt(slot) is Some(_), "second popup request active")
+  rig.t.browser_window_closes(p)
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(book.prompt(slot) is None, "popup close cancels request")
+  // (new popup: closing the parent tab cancels the popup's request)
+  let q = bp_popup(rig, id, url="https://accounts.google.com/v3/signin")
+  let qslot = passkey_popup_slot(q)
+  rig.t.browser_page_says(q, pk_began(pk_d1), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(q, pk_asks(pk_d1, 3, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(book.prompt(qslot) is Some(_), "popup q request active")
+  // (closing parent tab cancels popup q's passkey request)
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{tab}")))
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(book.prompt(qslot) is None, "parent tab close cancels popup request")
+  pw.close()
+  bp_done(rig)
+  // (non-bridged platform (Windows=3) falls back to unserved even with passkey host installed)
+  let (rig_w, _, id_w) = bp_rig(platform=3)
+  let (pw_w, _pctx_w) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let book_w = install_browser_passkeys(rig_w.b, pw_w, scan=cable_scan_none())
+  let p_w = bp_popup(rig_w, id_w, url="https://accounts.google.com/v3/signin")
+  rig_w.t.browser_page_says(p_w, pk_began(pk_d1), origin=google_origin, main_frame=true)
+  rig_w.t.browser_page_says(p_w, pk_asks(pk_d1, 1, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig_w.t.frame()
+  debug_assert(book_w.prompt(passkey_popup_slot(p_w)) is None, "non-bridged platform does not start host passkey prompt")
+  debug_assert(bp_scripts(rig_w, p_w, "__commaPasskeys?.unserved(\"" + pk_d1 + "\")") == 2, "non-bridged platform falls back to unserved")
+  pw_w.close()
+  bp_done(rig_w)
+}
+
+test "browser popup: pre-opened passkey request opens floating QR window immediately; early fail or parent close of nested popup cancels cleanly" {
+  let (rig, _, id) = bp_rig()
+  let (pw, _pctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let book = install_browser_passkeys(rig.b, pw, scan=cable_scan_none())
+  let google_origin = "https://accounts.google.com"
+  let google_req = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"accounts.google.com\"}}"
+  // (request arrives before `opened`: floating QR window opens immediately above any normal-level login popup)
+  let p = match bp_opens(rig, id, "https://accounts.google.com/v3/signin", age=0.0) { Some(p) => p; None => panic("no popup") }
+  let slot = passkey_popup_slot(p)
+  rig.t.browser_page_says(p, pk_began(pk_d1), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(p, pk_asks(pk_d1, 1, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(book.prompt(slot) is Some(_) && pk_popup_windows(rig.t).length() == 1, "floating QR window opens immediately for pre-opened popup")
+  // (nested popup: child popup q asks for passkey; closing parent popup p closes q and cancels q's request)
+  let q = bp_popup(rig, p, url="https://accounts.google.com/o/oauth2")
+  let qslot = passkey_popup_slot(q)
+  rig.t.browser_page_says(p, pk_cancels(pk_d1, 1), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(q, pk_began(pk_d2), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(q, pk_asks(pk_d2, 2, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.frame()
+  debug_assert(book.prompt(qslot) is Some(_) && pk_popup_windows(rig.t).length() == 1, "nested popup prompt active")
+  rig.t.browser_window_closes(p)
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(book.prompt(qslot) is None && pk_popup_windows(rig.t).is_empty(), "closing parent popup cancels nested popup passkey")
+  // (failing a popup immediately cancels its request and closes the QR window)
+  let r = match bp_opens(rig, id, "https://accounts.google.com/early", age=0.0) { Some(r) => r; None => panic("no early popup") }
+  let rslot = passkey_popup_slot(r)
+  rig.t.browser_page_says(r, pk_began(pk_d1), origin=google_origin, main_frame=true)
+  rig.t.browser_page_says(r, pk_asks(pk_d1, 3, origin=google_origin, request=google_req), origin=google_origin, main_frame=true)
+  rig.t.browser_window_fails(r, "closed early")
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(book.prompt(rslot) is None && pk_popup_windows(rig.t).is_empty(), "failed popup closes QR window and cancels request")
+  pw.close()
   bp_done(rig)
 }
 

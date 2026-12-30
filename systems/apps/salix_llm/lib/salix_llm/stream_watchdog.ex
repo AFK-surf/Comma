@@ -45,6 +45,11 @@ defmodule SalixLlm.StreamWatchdog do
   error to a retryable `SalixAgent.LLM.Error.transport/2`, and a stall takes
   the same path.
 
+  A caller that must be able to end a stream early names a message in
+  `:interrupt`. When that message arrives, the relay is killed and the stream
+  ends with `{:error, :interrupted, partial}`. A message that arrives after the
+  stream ended stays in the caller's mailbox.
+
   Retries are forced off: a transparent Req retry would re-fire deltas.
   Redirects are off (SalixLlm.Http.post pins them off): the answer that
   arrives — a 307 included — is the stream's answer, and its body reaches the
@@ -68,8 +73,8 @@ defmodule SalixLlm.StreamWatchdog do
              | {:halt, {Req.Request.t(), Req.Response.t()}})
 
   @doc """
-  POST `url` with `req_opts` (which must carry an `into:` function) and watch
-  the response stream for stalls.
+  POST `url` with `req_opts` (which must carry an `into:` function, and may
+  carry the `:interrupt` message) and watch the response stream for stalls.
 
   Options:
 
@@ -80,7 +85,8 @@ defmodule SalixLlm.StreamWatchdog do
 
   Returns `{:ok, %Req.Response{}}` (with the private state the `into:` function
   accumulated) or `{:error, reason, partial}`, where `reason` is a Req
-  transport failure or `{:stream_idle_timeout, %{phase: phase, timeout_ms: ms}}`
+  transport failure, `:interrupted`, or
+  `{:stream_idle_timeout, %{phase: phase, timeout_ms: ms}}`,
   and `partial` is the caller-side `%Req.Response{}` accumulated before the
   failure, or `nil` when no response had started. An exception raised by Req
   inside the relay is re-raised in the caller.
@@ -102,6 +108,8 @@ defmodule SalixLlm.StreamWatchdog do
 
     owner = SystemsRuntime.Proc.self()
     ref = SystemsRuntime.Proc.make_ref()
+    # With no interrupt named, `ref` alone stands for it: nobody sends that.
+    {interrupt, req_opts} = Keyword.pop(req_opts, :interrupt, ref)
     req_opts = Keyword.put(req_opts, :retry, false)
 
     progress = %{
@@ -125,7 +133,8 @@ defmodule SalixLlm.StreamWatchdog do
         SystemsObservability.Context.run(context, fn -> relay(owner, ref, url, req_opts) end)
       end)
 
-    await(task, ref, into, nil, arm(timeouts, :first_event), url, progress)
+    watch = arm(%{timeouts: timeouts, interrupt: interrupt}, :first_event)
+    await(task, ref, into, nil, watch, url, progress)
   end
 
   # ---- relay (runs in the linked task) ----
@@ -158,7 +167,7 @@ defmodule SalixLlm.StreamWatchdog do
   # ---- owner side ----
 
   defp await(%Task{ref: task_ref} = task, ref, into, acc, watch, url, progress) do
-    %{phase: phase} = watch
+    %{phase: phase, interrupt: interrupt} = watch
 
     SystemsClock.vreceive do
       {^ref, :chunk, initial, data} ->
@@ -170,7 +179,7 @@ defmodule SalixLlm.StreamWatchdog do
         case into.({:data, data}, acc) do
           {:cont, acc} ->
             # A chunk of comments alone keeps the current phase and deadline.
-            watch = if event?, do: arm(watch.timeouts, next_phase(acc)), else: watch
+            watch = if event?, do: arm(watch, next_phase(acc)), else: watch
             await(task, ref, into, acc, watch, url, progress)
 
           {:halt, {_req, resp}} ->
@@ -189,6 +198,11 @@ defmodule SalixLlm.StreamWatchdog do
         flush(ref)
         log_failure({:error, {:stream_relay_exit, reason}}, phase, progress, url)
         {:error, {:stream_relay_exit, reason}, partial(acc)}
+
+      ^interrupt ->
+        _ = SystemsRuntime.Task.shutdown(task, :brutal_kill)
+        flush(ref)
+        {:error, :interrupted, partial(acc)}
     after
       wait_ms(watch.deadline) ->
         timeout = Map.fetch!(watch.timeouts, phase)
@@ -263,14 +277,14 @@ defmodule SalixLlm.StreamWatchdog do
   defp line_kind(":" <> _comment), do: :comment
   defp line_kind(_field), do: :field
 
-  defp arm(timeouts, phase) do
+  defp arm(watch, phase) do
     deadline =
-      case Map.fetch!(timeouts, phase) do
+      case Map.fetch!(watch.timeouts, phase) do
         :infinity -> :infinity
         timeout -> now() + timeout
       end
 
-    %{phase: phase, timeouts: timeouts, deadline: deadline}
+    Map.merge(watch, %{phase: phase, deadline: deadline})
   end
 
   defp wait_ms(:infinity), do: :infinity

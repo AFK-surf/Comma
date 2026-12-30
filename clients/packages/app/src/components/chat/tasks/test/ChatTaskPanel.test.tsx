@@ -510,7 +510,7 @@ describe("chat task panel", () => {
     });
 
     const focus = await screen.findByTestId("chat-dock-attention-focus");
-    expect(focus).toHaveTextContent("Question");
+    expect(focus).not.toHaveTextContent("Question");
     expect(focus).toHaveTextContent("Choose the staging migration strategy");
 
     await user.click(screen.getByTestId("chat-dock-card-question:msg_q1"));

@@ -17,6 +17,7 @@ import {
   startTestCore,
 } from "../src/testing/index.ts";
 import { creditAllowance, creditWarning, planUsage } from "../src/billing.ts";
+import { billingPlanSchema, billingSummarySchema } from "../src/comma/schemas.ts";
 
 const WS = "ws-1";
 const plansPath = "/v1/comma/billing/plans";
@@ -32,6 +33,23 @@ const plan = {
   amount_minor: 100,
   grant_credits: 1000,
 };
+it("keeps effective sale multipliers and optional held balance fields", () => {
+  const multipliers = { "llm:*": "1" };
+  expect(
+    billingPlanSchema.parse({ ...plan, credit_multipliers: multipliers })
+  ).toMatchObject({ credit_multipliers: multipliers });
+  expect(billingPlanSchema.parse(plan).credit_multipliers).toBeUndefined();
+
+  expect(
+    billingSummarySchema.parse({
+      ...summary(100_000),
+      held_credits: "80000",
+      available_credits: 20_000,
+    })
+  ).toMatchObject({ held_credits: 80_000, available_credits: 20_000 });
+  expect(billingSummarySchema.parse(summary(100_000)).held_credits).toBeUndefined();
+});
+
 const back = { apiBase: "https://api.comma.test/", environment: "dev" };
 const returnPage = (status: string) =>
   `https://api.comma.test/v1/comma/billing/stripe/checkout/return?environment=dev&status=${status}`;

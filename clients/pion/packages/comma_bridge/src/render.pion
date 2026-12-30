@@ -75,8 +75,11 @@ pub fn Bridge::follow_model(self : Bridge, root : view::View) -> Unit {
 
 // The whole app in `root`: comma_app's sign-in page while signed out, else its frame with the router above, Settings
 // over it; the window's size, keys and moments told to the model.
-pub fn render_app(root : view::View, b : Bridge, show_history~ : Bool = true) -> Unit {
+pub fn render_app(root : view::View, b : Bridge, show_history~ : Bool = true, workspace_tabs~ : Bool = false) -> Unit {
   let m = b.model
+  if workspace_tabs {
+    m.set_workspace_tabs_enabled(true)
+  }
   b.sync()
   comma_app::task_intent.provide(root, view::Live::Is(Some(fn(id : String, over : Bool) {
     (b.ports.dispatch)(comma_core::CoreCmd::AheadHover(id, over))
@@ -105,8 +108,15 @@ pub fn render_app(root : view::View, b : Bridge, show_history~ : Bool = true) ->
   })
   root.show(fn() { m.route.get() != comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
     let _ = v.fill()
-    comma_app::app_frame(v, m, comma_app::route_page, traffic_lights=b.ports.traffic_lights, show_history~, layer~)
+    comma_app::app_frame(v, m, comma_app::route_page, traffic_lights=b.ports.traffic_lights, show_history~, workspace_tabs~, layer~)
   })
+  if workspace_tabs && b.ports.traffic_lights {
+    // Align real macOS `NSWindow` traffic lights vertically in the `36pt` desktop `WindowBar` (`y = 18.0pt`, coaxial
+    // `x = 22.0pt`) while signed in, and restore the `44pt` default inset (`0.0pt`) on the sign-in screen.
+    root.reacts(fn() { m.route.get() != comma_app_state::Route::Login }, fn(in_shell : Bool) {
+      ui::window_buttons_down_for(0, if in_shell { comma_ui::desktop_traffic_lights_buttons_down } else { 0.0 }, 0.0)
+    })
+  }
   b.follow_model(root)
   // (the window's size: the rail and Home's folds; a resize settles after its quiet period)
   root.reacts(fn() { ui::window_size_now() }, fn(wh : (Double, Double)) {
@@ -181,6 +191,8 @@ enum KeyHeld {
   HeldAgain
   HeldRecorded
   HeldEscape
+  HeldConsumedChord
+  HeldSidebarChord
 }
 
 fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int, held : Option[Map[Int, KeyHeld]]) -> Bool {
@@ -232,7 +244,16 @@ fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int,
   // The page's shortcuts ignore OS auto-repeat, without swallowing text-field or navigation repeats: each goes on to the
   // menu, whose item with these keys runs again (Electron 45.0.0, macOS and Linux). The Chat Sidebar's tabs, asked before
   // the page (`sidebarTabCommand`), take each repeat too.
-  let tab = b.model.sidebar_takes(k) is Some(_)
+  let wt_on = signals::untracked(fn() { b.model.workspace_tabs.enabled.get() })
+  let tab_cycle = k.code == "Tab" && k.control && !k.meta && !k.alt && wt_on
+  let side_takes = b.model.sidebar_takes(k) is Some(_)
+  if down == Some(KeyHeld::HeldConsumedChord) && !tab_cycle {
+    return true
+  }
+  if down == Some(KeyHeld::HeldSidebarChord) && !side_takes {
+    return true
+  }
+  let tab = side_takes || tab_cycle
   if down is Some(_) && !tab {
     hold(KeyHeld::HeldAgain)
     return false
@@ -244,7 +265,16 @@ fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int,
     hold(KeyHeld::HeldEscape)
     return false
   }
-  hold(KeyHeld::HeldOnce)
+  let modal_up = signals::untracked(fn() {
+    b.model.palette.get() != None || b.model.settings.get() != None || b.model.new_task.get() != None
+  })
+  if wt_on && !modal_up && side_takes {
+    hold(KeyHeld::HeldSidebarChord)
+  } else if wt_on && !modal_up && !tab_cycle && b.model.workspace_tab_takes(k) is Some(_) {
+    hold(KeyHeld::HeldConsumedChord)
+  } else {
+    hold(KeyHeld::HeldOnce)
+  }
   // (on a control that shows a shortcut's keys, no shortcut of the page's but Search; the application menu's run)
   if k.code != "Escape" && comma_ui::on_shortcut_keys(root) && !b.model.searches(k) {
     return false
@@ -261,6 +291,7 @@ fn dispatch_window_key(root : view::View, b : Bridge, k : comma_app_state::KeyPr
   let (rs0, k0) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
   let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
   let v0 = signals::untracked(fn() { b.model.sidebar_view() })
+  let wt0 = b.model.workspace_tabs_rev()
   let t0 = b.model.rt.keyed.untracked()
   let h0 = b.model.settings_step.untracked()
   // (a field being typed in keeps its letters: the model reads no sequence then)
@@ -271,10 +302,11 @@ fn dispatch_window_key(root : view::View, b : Bridge, k : comma_app_state::KeyPr
   let (rs1, k1) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
   let (ro1, rt1) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
   let v1 = signals::untracked(fn() { b.model.sidebar_view() })
+  let wt1 = b.model.workspace_tabs_rev()
   // (a key Home's open thread took: M, K and R, and the Escape that closes it, never passed on)
   let t1 = b.model.rt.keyed.untracked()
   let h1 = b.model.settings_step.untracked()
-  ours || r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || t0 != t1 || h0 != h1
+  ours || r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || wt0 != wt1 || t0 != t1 || h0 != h1
 }
 
 // (a key neither the window nor what has the focus took: Escape, the page's own chord outside a field, then the application
@@ -285,6 +317,9 @@ fn handle_left_key(root : view::View, b : Bridge, code : Int, mods : Int, held :
     return false
   }
   let press = key_press_of(code, mods)
+  if down == Some(KeyHeld::HeldConsumedChord) || down == Some(KeyHeld::HeldSidebarChord) {
+    return true
+  }
   if down == Some(KeyHeld::HeldEscape) && press is Some(k) {
     // A repeat can arrive through a web page without another call to handle_window_key_with.
     return !ui::window_key_is_repeat() && dispatch_window_key(root, b, k, true)

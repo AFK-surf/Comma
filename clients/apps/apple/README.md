@@ -33,7 +33,7 @@ Video uses Core range reads (≤ 1 MiB per request, 3 per chat); sources without
 
 ## Dynamic UI
 
-The transcript shows a declarative widget as a picture that one hidden runtime draws (`DynamicUIPictures`): one card at a time, 64 MB in memory, 1,200 pt tall at most. A widget with its own script shows its summary. A tap opens the widget in its sheet with its own runtime.
+The transcript renders CIR v1 and declarative widgets natively in SwiftUI (`CirCardView` via `DynamicUITranscriptCard`), with no hidden WebView snapshot queue. A legacy script widget shows its summary and runs in its isolated sheet runtime.
 
 ## Mini Apps
 

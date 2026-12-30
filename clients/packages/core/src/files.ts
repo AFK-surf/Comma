@@ -151,6 +151,24 @@ export const fileSourceSchema = lazySchema(() =>
       .strict(),
     z.object({ source: z.literal("team-icon"), workspace: id, revision: id }).strict(),
     z.object({ source: z.literal("org-icon"), workspace: id, revision: id }).strict(),
+    z
+      .object({
+        source: z.literal("ui-cas-media"),
+        path: z
+          .string()
+          .min(18)
+          .max(1024)
+          .refine(
+            (p) =>
+              p.startsWith("/v1/comma/cas/ui/") &&
+              !p.includes("..") &&
+              !p.includes("?") &&
+              !p.includes("#") &&
+              !p.includes("\\") &&
+              !/\s/.test(p)
+          ),
+      })
+      .strict(),
   ])
 );
 
@@ -838,6 +856,11 @@ export function fileRequest(
     return {
       method: "GET" as const,
       path: `${route`/v1/comma/workspaces/${source.workspace}/org-icon`}?${new URLSearchParams({ v: source.revision })}`,
+    };
+  if (source.source === "ui-cas-media")
+    return {
+      method: "GET" as const,
+      path: source.path,
     };
   if (source.source === "link-preview-avatar")
     return {

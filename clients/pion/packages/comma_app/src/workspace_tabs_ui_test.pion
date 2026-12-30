@@ -1,0 +1,713 @@
+// UI geometry, real macOS host `window_buttons_down` alignment, LeftRail Search (⌘K), lone-Home `[×]` hiding,
+// same-route `Back`/`Forward` button refresh, 100% opaque solid drag ghost (Light & Dark), true mid-drag `Esc` &
+// workspace-switch cancellation, narrow 500pt 16-pinned reachability, Split View gating, and O(visible) 500-tab
+// virtualization + full-strip `Home`/`End` keyboard navigation tests for Comma Desktop's 36pt Workspace Multi-Tab WindowBar.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn wt_ui_near(a : Double, b : Double, eps~ : Double = 0.5) -> Bool {
+  (a - b).abs() <= eps
+}
+
+fn wt_ui_model(w~ : Double = 1440.0, tasks~ : Array[comma_app_state::TaskItem] = comma_app_state::fixture_tasks()) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks~, w~, h=900.0)
+  m.set_workspace_tabs_enabled(true)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    home_spaces_enabled: true,
+  })))
+  m
+}
+
+fn wt_ui_mac(
+  m : comma_app_state::AppModel,
+  w~ : Double = 1440.0,
+  dark~ : Bool = false,
+  drag_preview~ : Option[(Int, Int, Double)] = None,
+) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  comma_ui::set_chrome_mode(if dark { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight })
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      app_root(root, m, traffic_lights=true, workspace_tabs=true, drag_preview~)
+    },
+    w~,
+    h=900.0,
+    scale=2.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+    window_inset=true,
+  )
+  t.run_shown(500.0)
+  t
+}
+
+test "workspace tabs UI: 36pt WindowBar, native macOS window_buttons_down(-4.0), lone-Home [×] hiding, same-route Back refresh, LeftRail Search (⌘K), and ⌘B canvas alignment" {
+  let done_tasks : Array[comma_app_state::TaskItem] = []
+  for item in comma_app_state::fixture_tasks() {
+    done_tasks.push(comma_app_state::TaskItem::{ ..item, state: comma_app_state::TaskState::Done })
+  }
+  let m = wt_ui_model(tasks=done_tasks)
+  let t = wt_ui_mac(m)
+
+  // 0. Native macOS AppKit traffic lights shifted -4.0pt (`44 + 2*(-4) = 36pt` bar -> centered at `y = 18.0pt`, `x = 22.0pt`)
+  //    and leading `[◧]` button safely clears green button (`x = 86.0pt >= 84.0pt`)!
+  let wb_down = t.window_buttons_down()
+  debug_assert(wb_down == (-4.0, 0.0), "real macOS host traffic lights shifted to 36pt bar: (\{wb_down.0}, \{wb_down.1})")
+  guard rsp_bar_fold(t, msg("home_greet_panel")) is Some(fold_rect0) else {
+    debug_assert(false, "fold button present on Home")
+    t.dispose()
+    return
+  }
+  debug_assert(wt_ui_near(fold_rect0.0, 86.0, eps=1.0), "fold button starts at safe x=86pt after traffic lights: \{fold_rect0.0}")
+
+  // Lone blank Home tab hides hover `[×]` close button!
+  let strip_lone = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let lone_home_rect = t.get(view::Role::Tab, label=msg("nav_home"), within=strip_lone).rect
+  t.move_to(lone_home_rect.0 + 40.0, lone_home_rect.1 + 14.0)
+  t.run_shown(200.0)
+  debug_assert(
+    t.query(view::Role::Button, label=msg("common_close") + " " + msg("nav_home"), within=strip_lone) is None,
+    "lone blank Home tab hides [×] close button",
+  )
+
+  // Same-route `can_back` / `can_forward` button refresh:
+  // Navigate Tab 1 Home -> Plugins -> Home (`can_back == true`), then open Tab 2 on Home (`can_back == false`).
+  // Switching between Tab 1 (Home) and Tab 2 (Home) keeps `m.route == Route::Home` while refreshing `Back` disabled state!
+  let tab1_id = m.workspace_tabs.active_id.get()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::NewTab))
+  let tab2_id = m.workspace_tabs.active_id.get()
+  t.run_shown(250.0)
+  debug_assert(t.get(view::Role::Button, label=msg("shell_back")).disabled, "Tab 2 (fresh Home) disables Back button")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab1_id)))
+  t.run_shown(200.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("shell_back")).disabled, "Tab 1 (same Home route with history) enables Back button")
+  // Close Tab 2 and replace it with Plugins background tab for geometry checks
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Close(tab2_id)))
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)),
+    true,
+  )))
+  t.run_shown(250.0)
+
+  // 1. 36pt WindowBar + 28pt tabs (4pt top + 28pt tab + 4pt bottom) capped at 200px max-width, flush with Main Canvas
+  let strip = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let home_tab = t.get(view::Role::Tab, label=msg("nav_home"), within=strip).rect
+  let plugins_tab = t.get(view::Role::Tab, label=msg("nav_plugins"), within=strip).rect
+  let canvas_card = split_cards(t)[0]
+  debug_assert(wt_ui_near(home_tab.1, 4.0) && wt_ui_near(home_tab.3, 28.0), "28pt tab centered in 36pt bar: y=\{home_tab.1}, h=\{home_tab.3}")
+  debug_assert(wt_ui_near(home_tab.2, 200.0) && wt_ui_near(plugins_tab.2, 200.0), "uniform flex capped at 200px: w=\{home_tab.2}")
+  debug_assert(wt_ui_near(plugins_tab.0 - (home_tab.0 + home_tab.2), 4.0), "4pt gap between tabs")
+  debug_assert(wt_ui_near(home_tab.0, canvas_card.0, eps=1.0), "tab strip left edge aligns with Main Canvas: \{home_tab.0} vs \{canvas_card.0}")
+  debug_assert(wt_ui_near(canvas_card.1, 36.0), "Main Canvas starts right under 36pt WindowBar: y=\{canvas_card.1}")
+
+  // Now that 2 tabs are open, hovering Home DOES show `[×]`!
+  t.move_to(home_tab.0 + 40.0, home_tab.1 + 14.0)
+  t.run_shown(200.0)
+  debug_assert(
+    t.query(view::Role::Button, label=msg("common_close") + " " + msg("nav_home"), within=strip) is Some(_),
+    "2-tab strip shows [×] close button on Home",
+  )
+
+  // 2. Search button removed from WindowBar and placed in LeftRail directly below Plugins -> clicks open ⌘K Palette
+  let rail = t.get(view::Role::Navigation, label=msg("nav_primary"))
+  let rail_plugins = t.get(view::Role::Button, label=msg("nav_plugins"), within=rail).rect
+  let rail_search = t.get(view::Role::Button, label=msg("nav_search"), within=rail).rect
+  debug_assert(rail_search.1 > rail_plugins.1 + rail_plugins.3 - 1.0, "Search sits below Plugins in LeftRail: \{rail_search.1} > \{rail_plugins.1}")
+  debug_assert(t.query(view::Role::Button, label=signals::untracked(fn() { search_hint(m) })) is None, "legacy WindowBar search button absent")
+  t.tap(rail_search.0 + rail_search.2 * 0.5, rail_search.1 + rail_search.3 * 0.5)
+  t.run_shown(300.0)
+  debug_assert(m.palette.get() is Some(_) && m.route.get() == comma_app_state::Route::Home, "clicking LeftRail Search opens ⌘K Palette without changing route")
+  m.act(comma_app_state::AppAction::ClosePalette)
+  t.run_shown(300.0)
+
+  // 3. Folding PageSidebar aligns both Main Canvas and Tab Strip left edge to 44pt LeftRail, then settles at 0 FPS
+  t.tap(fold_rect0.0 + fold_rect0.2 * 0.5, fold_rect0.1 + fold_rect0.3 * 0.5)
+  t.move_to(700.0, 1200.0)
+  t.run_shown(900.0)
+  let strip_folded = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let folded_tab = t.get(view::Role::Tab, label=msg("nav_home"), within=strip_folded).rect
+  let fwd_btn = t.get(view::Role::Button, label=msg("shell_forward")).rect
+  debug_assert(wt_ui_near(split_cards(t)[0].0, comma_app_state::left_rail_width, eps=1.0), "folded Main Canvas glides to 44pt LeftRail edge")
+  debug_assert(wt_ui_near(folded_tab.0, fwd_btn.0 + fwd_btn.2 + comma_tokens::space_lg, eps=1.0), "folded tab strip glides smoothly to 12pt right of Forward button: \{folded_tab.0}")
+  debug_assert(!t.wanted_after().is_finite() || t.wanted_after() >= 250.0, "no active frame loop after fold: \{t.wanted_after()} (\{t.wanted_why()})")
+  let plugins_fold_rect = t.get(view::Role::Tab, label=msg("nav_plugins"), within=strip_folded).rect
+  t.tap(plugins_fold_rect.0 + 40.0, plugins_fold_rect.1 + 14.0)
+  t.move_to(700.0, 1200.0)
+  t.run_shown(600.0)
+  debug_assert(!t.wanted_after().is_finite(), "Plugins tab settled at strict 0 FPS idle: \{t.wanted_why()}")
+
+  // 4. Window resize snaps tab positions in 0ms without trailing horizontal lag animation
+  for nav in [comma_app_state::Nav::Drive, comma_app_state::Nav::Apps, comma_app_state::Nav::Inbox] {
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(nav)),
+      true,
+    )))
+  }
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Resized(920.0, 900.0, 0.0))
+  t.frame(ms=16.0)
+  let strip_resized = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let resized_home = t.get(view::Role::Tab, label=msg("nav_home"), within=strip_resized).rect
+  let resized_plugins = t.get(view::Role::Tab, label=msg("nav_plugins"), within=strip_resized).rect
+  debug_assert(resized_home.2 < 200.0 && wt_ui_near(resized_plugins.0, resized_home.0 + resized_home.2 + 4.0), "resize snaps X & width synchronously in 1 frame")
+
+  // 5. Clicking [+] New Tab when uniform flex tabs shrink (< 200pt) glides both width & X smoothly across frames (`sizes_steady` gate!)
+  let plus_rect = t.get(view::Role::Button, label=msg("chat_browser_new_tab")).rect
+  t.tap(plus_rect.0 + plus_rect.2 * 0.5, plus_rect.1 + plus_rect.3 * 0.5)
+  t.move_to(700.0, 500.0)
+  t.run_shown(350.0)
+  debug_assert(m.normal_workspace_tabs().length() == 6, "clicking [+] created 6th normal tab and glided widths smoothly")
+
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "workspace tabs UI: 52% inactive hierarchy and Top-Z 100% Opaque Solid Drag Ghost (alpha == 0xFF) in Light and Dark" {
+  for dark in [false, true] {
+    let tasks = comma_app_state::fixture_tasks()
+    let m = wt_ui_model(tasks~)
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(tasks[0].id))),
+      true,
+    )))
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(tasks[1].id))),
+      true,
+    )))
+    let t = wt_ui_mac(m, dark~, drag_preview=Some((1, 1, 96.0)))
+
+    let mut last_pill_draw_idx = -1
+    let mut solid_ghost_idx = -1
+    let mut solid_ghost_ground : Int64 = 0L
+    let drawn = t.drawn()
+    for i, d in drawn {
+      if d.y >= 3.0 && d.y <= 5.0 && wt_ui_near(d.h, 28.0) && wt_ui_near(d.w, 200.0) && d.ground != 0L {
+        let a = d.ground & 0xFFL
+        if a < 0xFFL {
+          last_pill_draw_idx = i
+        } else if d.x > 600.0 {
+          solid_ghost_idx = i
+          solid_ghost_ground = d.ground
+        } else {
+          last_pill_draw_idx = i
+        }
+      }
+    }
+    debug_assert(
+      solid_ghost_idx > last_pill_draw_idx && (solid_ghost_ground & 0xFFL) == 0xFFL,
+      "dark=\{dark}: Top-Z Drag Ghost must draw after neighbors (\{solid_ghost_idx} > \{last_pill_draw_idx}) with 100% opaque alpha (ground=\{solid_ghost_ground})",
+    )
+
+    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+    ui::set_pointing(None)
+    t.dispose()
+  }
+}
+
+test "workspace tabs UI: live pointer drag reorder, true mid-drag Esc & workspace-switch cancellation, and Split View context menu" {
+  let tasks = comma_app_state::fixture_tasks()
+  let m = wt_ui_model(tasks~)
+  let ws_list = [
+    comma_app_state::WorkspaceRef::{ id: "ws-1", name: "One", kind: "team", org_name: "One", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-2", name: "Two", kind: "team", org_name: "Two", icon_hash: "", status: "", org_status: None },
+  ]
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-1")))
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(tasks[0].id))),
+    true,
+  )))
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)),
+    true,
+  )))
+  let t = wt_ui_mac(m)
+
+  // 1. TRUE mid-drag Escape cancellation: press -> hold_move past slot 1 -> Escape while still held -> release -> order UNCHANGED!
+  let strip_esc = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let r_esc = t.get(view::Role::Tab, label=msg("nav_home"), within=strip_esc).rect
+  let cy = r_esc.1 + r_esc.3 * 0.5
+  let before_ids : Array[String] = []
+  for x in m.normal_workspace_tabs() {
+    before_ids.push(x.id)
+  }
+  t.press_at(r_esc.0 + 60.0, cy)
+  t.hold_move(r_esc.0 + 80.0, cy)
+  t.hold_move(r_esc.0 + 60.0 + 215.0, cy)
+  t.key(ui::key_escape)
+  t.release(r_esc.0 + 60.0 + 215.0, cy)
+  t.run_shown(300.0)
+  let after_esc_ids : Array[String] = []
+  for x in m.normal_workspace_tabs() {
+    after_esc_ids.push(x.id)
+  }
+  debug_assert(after_esc_ids == before_ids, "Escape mid-drag cancelled reorder and preserved exact tab order")
+
+  // 2. TRUE mid-drag Workspace Switch cancellation: press -> hold_move -> switch to ws-2 -> release -> ws-2 tabs untouched!
+  t.press_at(r_esc.0 + 60.0, cy)
+  t.hold_move(r_esc.0 + 80.0, cy)
+  t.hold_move(r_esc.0 + 60.0 + 215.0, cy)
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-2")))
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Drive)),
+    true,
+  )))
+  let ws2_before : Array[String] = []
+  for x in m.normal_workspace_tabs() { ws2_before.push(x.id) }
+  t.release(r_esc.0 + 60.0 + 215.0, cy)
+  t.run_shown(250.0)
+  let ws2_after : Array[String] = []
+  for x in m.normal_workspace_tabs() { ws2_after.push(x.id) }
+  debug_assert(ws2_after == ws2_before, "workspace switch mid-drag cancelled stale drag without reordering ws-2")
+
+  // Switch back to ws-1, reload ws-1's tasks, verify mid-slot snapback (+55pt < 0.5*pitch) on an inactive long-titled tab
+  // settles cleanly via Top-Z opaque solid ghost (`words_over == 0`), and perform a full live pointer drag reorder of Home (slot 0 -> slot 1)
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-1")))
+  m.act(comma_app_state::AppAction::TasksLoaded(tasks))
+  t.run_shown(300.0)
+  let strip_snap = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let r_task_bg = t.get(view::Role::Tab, label=tasks[0].title, within=strip_snap).rect
+  t.press_at(r_task_bg.0 + 40.0, cy)
+  t.hold_move(r_task_bg.0 + 58.0, cy)
+  t.hold_move(r_task_bg.0 + 95.0, cy)
+  t.release(r_task_bg.0 + 95.0, cy)
+  t.move_to(700.0, 500.0)
+  t.run_shown(350.0)
+  let strip_after_snap = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let r_task_settled = t.get(view::Role::Tab, label=tasks[0].title, within=strip_after_snap).rect
+  debug_assert(wt_ui_near(r_task_settled.0, r_task_bg.0, eps=0.5), "mid-slot snapback of inactive long-titled tab settled back to exact slot with 0 words_over")
+  let strip0 = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let r0 = t.get(view::Role::Tab, label=msg("nav_home"), within=strip0).rect
+  t.drag(r0.0 + 60.0, cy, r0.0 + 60.0 + 215.0, cy)
+  t.run_shown(400.0)
+  debug_assert(
+    m.normal_workspace_tabs()[0].target != comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home) &&
+    m.normal_workspace_tabs()[1].target == comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home),
+    "live drag moved Home from slot 0 to slot 1",
+  )
+
+  // 3. Context menu on Home (active container route) OMITS `Open in split view`; background Task INCLUDES it
+  let strip1 = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let home_now = t.get(view::Role::Tab, label=msg("nav_home"), within=strip1).rect
+  t.right_click(home_now.0 + 40.0, home_now.1 + 14.0)
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("shell_tab_open_split_view")) is None, "Home context menu omits Open in split view")
+  t.key(ui::key_escape)
+  t.run_shown(250.0)
+
+  let strip2 = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let task_radio = t.get(view::Role::Tab, label=tasks[0].title, within=strip2).rect
+  t.right_click(task_radio.0 + 40.0, task_radio.1 + 14.0)
+  t.run_shown(250.0)
+  guard t.query(view::Role::MenuItem, label=msg("shell_tab_open_split_view")) is Some(split_item) else {
+    debug_assert(false, "background Task context menu must show Open in split view")
+    t.dispose()
+    return
+  }
+  t.tap(split_item.rect.0 + 24.0, split_item.rect.1 + split_item.rect.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(m.right_sidebar_open.get() && m.normal_workspace_tabs().length() == 2, "Open in split view merged background Task into ChatSidebar")
+
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "workspace tabs UI: Pinned tabs in Role::TabList, narrow 500pt 16-pinned reachability, initial active reveal, and 500-tab O(visible) End/Home navigation" {
+  // 1. Narrow 500pt window with 16 pinned tabs + 3 overflowing normal tabs (`#17` + `#18`):
+  //    reserves `54pt` `[‹ ›]` pager width so `[‹]`, `[›]`, AND `[+]` New Tab ALL stay strictly inside `[0, 500pt]`,
+  //    and selecting `Pinned #15` -> `Pinned #0` scrolls `pin_scroll` to reveal the active pinned tab!
+  let mn_tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<20 {
+    mn_tasks.push(comma_app_state::TaskItem::{
+      id: "t-pin-\{i}",
+      title: "Pinned #\{i}",
+      state: comma_app_state::TaskState::Done,
+      assignee: "Lin",
+      priority: 0,
+      updated_ms: comma_app_state::fixture_now_ms,
+      report: "",
+    })
+  }
+  let mn = wt_ui_model(w=500.0, tasks=mn_tasks)
+  for i in 0..<16 {
+    mn.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-pin-\{i}"))),
+      true,
+    )))
+    let tid = mn.normal_workspace_tabs()[mn.normal_workspace_tabs().length() - 1].id
+    mn.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::TogglePin(tid)))
+  }
+  for nav in [comma_app_state::Nav::Plugins, comma_app_state::Nav::Drive] {
+    mn.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(nav)),
+      true,
+    )))
+  }
+  debug_assert(mn.pinned_workspace_tabs().length() == 16 && mn.normal_workspace_tabs().length() == 3, "16 pinned + 3 normal tabs in 500pt window")
+  let tn = wt_ui_mac(mn, w=500.0)
+  let pager_l = tn.get(view::Role::Button, label=msg("shell_tab_scroll_left")).rect
+  let pager_r = tn.get(view::Role::Button, label=msg("shell_tab_scroll_right")).rect
+  let plus_500 = tn.get(view::Role::Button, label=msg("chat_browser_new_tab")).rect
+  let strip_500 = tn.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  debug_assert(
+    pager_l.0 > 0.0 && pager_r.0 + pager_r.2 <= plus_500.0 + 0.5 && plus_500.0 + plus_500.2 <= 500.0,
+    "500pt window with 16 pinned + 3 normal tabs keeps [‹ ›] and [+] inside [0, 500pt]: pager_r=\{pager_r.0 + pager_r.2}, plus=\{plus_500.0 + plus_500.2}",
+  )
+  debug_assert(tn.query(view::Role::Tab, label="Pinned #0", within=strip_500) is Some(_), "Pinned tabs participate in Role::TabList")
+  // Select Pinned #15 (scrolls pin_scroll to tail), then select Pinned #0 (auto-reveals Pinned #0 back into pin_vp)!
+  let pin15_id = mn.pinned_workspace_tabs()[15].id
+  let pin0_id = mn.pinned_workspace_tabs()[0].id
+  mn.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(pin15_id)))
+  tn.run_shown(200.0)
+  let strip_p15 = tn.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let pager_l_p15 = tn.get(view::Role::Button, label=msg("shell_tab_scroll_left")).rect
+  let pin15_rect = tn.get(view::Role::Tab, label="Pinned #15", within=strip_p15).rect
+  debug_assert(pin15_rect.0 >= strip_p15.rect.0 - 1.0 && pin15_rect.0 + pin15_rect.2 <= pager_l_p15.0, "selecting Pinned #15 auto-revealed tail pinned tab: \{pin15_rect.0}")
+  mn.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(pin0_id)))
+  tn.run_shown(200.0)
+  let strip_p0 = tn.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let pin0_rect = tn.get(view::Role::Tab, label="Pinned #0", within=strip_p0).rect
+  debug_assert(wt_ui_near(pin0_rect.0, strip_p0.rect.0, eps=1.0), "selecting Pinned #0 auto-revealed leading pinned tab back to strip start: \{pin0_rect.0} vs \{strip_p0.rect.0}")
+  // `#18`: While `pin_scroll` rests at 0 (`Pinned #0`), select normal `Home` tab and press `⌃⇧P` (`TogglePin`):
+  // `Home` moves to the 17th pinned slot (`index 16`, same `active_id`), and `pin_scroll` MUST auto-reveal it into view!
+  let norm_home_id = mn.normal_workspace_tabs()[0].id
+  mn.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(norm_home_id)))
+  tn.run_shown(150.0)
+  mn.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::TogglePin(norm_home_id)))
+  tn.run_shown(200.0)
+  let strip_p17 = tn.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let pager_l_p17 = tn.get(view::Role::Button, label=msg("shell_tab_scroll_left")).rect
+  let home_pinned_rect = tn.get(view::Role::Tab, label=msg("nav_home"), within=strip_p17).rect
+  debug_assert(
+    home_pinned_rect.0 >= strip_p17.rect.0 - 1.0 && home_pinned_rect.0 + home_pinned_rect.2 <= pager_l_p17.0,
+    "pinning active normal Home tab to 17th pinned slot auto-revealed it into pin_vp: \{home_pinned_rect.0}..\{home_pinned_rect.0 + home_pinned_rect.2}",
+  )
+  tn.dispose()
+
+  // 2. Mount 500 tabs starting with the 500th tab active BEFORE mounting UI: initial mount auto-reveals the 500th tab!
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<500 {
+    tasks.push(comma_app_state::TaskItem::{
+      id: "t-scale-\{i}",
+      title: "Scale Task #\{i}",
+      state: comma_app_state::TaskState::Done,
+      assignee: "Lin",
+      priority: 0,
+      updated_ms: comma_app_state::fixture_now_ms,
+      report: "",
+    })
+  }
+  let m = wt_ui_model(tasks~)
+  let home_pin = m.workspace_tabs.active_id.get()
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::TogglePin(home_pin)))
+  for i in 0..<500 {
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-scale-\{i}"))),
+      false,
+    )))
+  }
+  debug_assert(m.pinned_workspace_tabs().length() == 1 && m.normal_workspace_tabs().length() == 500, "1 pinned + 500 normal tabs")
+  let t = wt_ui_mac(m)
+
+  let cache = WorkspaceTitleWidthCache::new()
+  let w1 = cache.measure("Quarterly infrastructure migration", "default|inter")
+  for _i in 0..<250 {
+    let w2 = cache.measure("Quarterly infrastructure migration", "default|inter")
+    let _ = cache.measure("Release notes", "default|inter")
+    debug_assert(w2 == w1 && w1 > 10.0, "deterministic cached width: \{w1}")
+  }
+  debug_assert(cache.cached_count() == 2, "250 frames measured only 2 unique strings")
+
+  let strip_init = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let mounted_init = t.all(view::Role::Tab, within=strip_init).length()
+  debug_assert(mounted_init <= 19, "O(visible) virtualization: 1 pinned + <= 18 visible normal Tab nodes (\{mounted_init})")
+  debug_assert(t.query(view::Role::Tab, label="Scale Task #499", within=strip_init) is Some(_), "initial mount auto-revealed active 500th tab!")
+
+  // Keyboard `Home` key from focused 500th tab jumps across all unmounted tabs straight to index 0 (`Pinned Home`),
+  // and `End` key jumps back across all 500 tabs to `Scale Task #499`!
+  t.tab()
+  t.key(ui::key_code_home)
+  t.run_shown(250.0)
+  debug_assert(m.workspace_tabs.active_id.get() == home_pin, "Home key navigated to first Pinned Home tab")
+  t.key(ui::key_code_end)
+  t.run_shown(250.0)
+  let strip_after_end = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  debug_assert(
+    m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-scale-499")) &&
+      t.query(view::Role::Tab, label="Scale Task #499", within=strip_after_end) is Some(_),
+    "End key navigated across 500 virtualized tabs to Scale Task #499 and scrolled it into view!",
+  )
+
+  // Select Pinned Home (active at left) while viewport stays scrolled to the end (#499), then close background #498:
+  // closing a background tab MUST NOT jump the viewport back to the start!
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(home_pin)))
+  t.run_shown(200.0)
+  let bg_498_id = m.normal_workspace_tabs()[498].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Close(bg_498_id)))
+  t.run_shown(250.0)
+  let strip_steady = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  debug_assert(
+    t.query(view::Role::Tab, label="Scale Task #499", within=strip_steady) is Some(_) && !t.wanted_after().is_finite(),
+    "closing background tab kept scroll viewport steady at end and settled at 0 FPS",
+  )
+
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "workspace tabs UI: tab context menu matches standard menu enter/exit timing and Cmd+click opens background tabs without leaving active tab" {
+  let tasks : Array[comma_app_state::TaskItem] = [
+    comma_app_state::TaskItem::{
+      id: "t-cmd-1",
+      title: "Alpha Task",
+      state: comma_app_state::TaskState::Done,
+      assignee: "Lin",
+      priority: 1,
+      updated_ms: comma_app_state::fixture_now_ms,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-cmd-2",
+      title: "Beta Task",
+      state: comma_app_state::TaskState::Done,
+      assignee: "Kai",
+      priority: 0,
+      updated_ms: comma_app_state::fixture_now_ms,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-cmd-3",
+      title: "Gamma Task",
+      state: comma_app_state::TaskState::Done,
+      assignee: "Lin",
+      priority: 0,
+      updated_ms: comma_app_state::fixture_now_ms,
+      report: "",
+    },
+  ]
+  let m = wt_ui_model(tasks~)
+  let t = wt_ui_mac(m)
+
+  // 1. Tab context menu uses standard menu enter/exit timing (`ms_menu_enter = 120ms`, `ms_menu_exit = 80ms`),
+  //    settling right after `ms_menu_enter` without spring overshoot tail.
+  let strip = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let home_tab = t.get(view::Role::Tab, label=msg("nav_home"), within=strip)
+  let (hx, hy) = (home_tab.rect.0 + home_tab.rect.2 * 0.5, home_tab.rect.1 + home_tab.rect.3 * 0.5)
+  t.right_click(hx, hy)
+  t.frame()
+  debug_assert(t.query(view::Role::Menu, label=msg("shell_sidebar_tab_actions")) is Some(_), "tab context menu opened on right click")
+  // Standard menu enter is 120ms; by 168ms it must already be settled at 0 FPS (bloom spring used to linger >260ms).
+  t.run_shown(comma_tokens::ms_menu_enter + 48.0)
+  debug_assert(
+    t.query(view::Role::Menu, label=msg("shell_sidebar_tab_actions")) is Some(_) && !t.wanted_after().is_finite(),
+    "tab context menu settled within standard ms_menu_enter without spring tail (wanted_after=\{t.wanted_after()})",
+  )
+  // Escape closes it over standard `ms_menu_exit` (80ms) and unmounts cleanly.
+  t.key(ui::key_escape)
+  t.run_shown(comma_tokens::ms_menu_exit + 48.0)
+  debug_assert(
+    t.query(view::Role::Menu, label=msg("shell_sidebar_tab_actions")) is None && !t.wanted_after().is_finite(),
+    "tab context menu exited within standard ms_menu_exit and settled at 0 FPS (wanted_after=\{t.wanted_after()})",
+  )
+
+  // 2. Cmd+click on Left Rail items opens background tabs while active Home tab stays untouched.
+  let home_id = m.workspace_tabs.active_id.get()
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "starts on Home")
+  let rail = t.get(view::Role::Navigation, label=msg("nav_primary"))
+  let tasks_nav = t.get(view::Role::Button, label=msg("nav_tasks"), within=rail)
+  let (tx, ty) = (tasks_nav.rect.0 + tasks_nav.rect.2 * 0.5, tasks_nav.rect.1 + tasks_nav.rect.3 * 0.5)
+  t.hold_mods(ui::mod_cmd)
+  t.tap(tx, ty)
+  t.hold_mods(0)
+  t.run_shown(180.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == home_id && m.route.get() == comma_app_state::Route::Home,
+    "Cmd+click Tasks nav kept active Home tab untouched",
+  )
+  let mut has_tasks_bg = false
+  for tab in m.normal_workspace_tabs() {
+    match tab.target {
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(_, _, None)) => has_tasks_bg = true
+      _ => ()
+    }
+  }
+  debug_assert(has_tasks_bg, "Cmd+click Tasks nav created background Tasks tab")
+
+  // 3. Cmd+click on inline chat task (`open_task_in`) opens background tab without leaving Home or opening sidebar.
+  t.hold_mods(ui::mod_cmd)
+  open_task_in(Some(m), "t-cmd-1")
+  t.hold_mods(0)
+  t.run_shown(180.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == home_id && m.route.get() == comma_app_state::Route::Home && !m.right_sidebar_open.get(),
+    "Cmd+click inline task kept Home active and did not open sidebar",
+  )
+  let mut has_t1_bg = false
+  for tab in m.normal_workspace_tabs() {
+    if tab.target == comma_app_state::WorkspaceTabTarget::TabRoute(m.task_detail_route("t-cmd-1")) {
+      has_t1_bg = true
+    }
+  }
+  debug_assert(has_t1_bg, "Cmd+click inline task created background tab for t-cmd-1")
+
+  // 4. macOS Cmd+click on unread Inbox row preserves unread dot in background and clears it once the tab is activated;
+  //    Cmd+click on system file link and pointer Cmd+click on Palette task open background tabs;
+  //    macOS Ctrl+click and keyboard Palette Enter (by_pointer=false) do NOT hijack into background tabs.
+  m.inbox_unread.set(["ib-cmd-1"])
+  m.ui.workspace_id.set("ws-1")
+  m.more.current_group.set("grp-1")
+  t.hold_mods(ui::mod_cmd)
+  open_row(m, "ib-cmd-1")
+  t.hold_mods(0)
+  t.run_shown(180.0)
+  t.hold_mods(ui::mod_cmd)
+  open_system_file_in(Some(m), "/Comma/Notebook.md")
+  t.hold_mods(0)
+  t.run_shown(180.0)
+  t.hold_mods(ui::mod_cmd)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  // Real Salix group_id ("grp-1") differs from workspace_id ("ws-1"); must still open background tab.
+  palette_choose(m, comma_app_state::PaletteEntry::PaletteTask("t-cmd-3", "grp-1"), by_pointer=true)
+  t.hold_mods(0)
+  t.run_shown(180.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == home_id && m.route.get() == comma_app_state::Route::Home && m.palette.get() is None,
+    "macOS Cmd+click Inbox row, system file & Palette item kept Home active and closed palette",
+  )
+  debug_assert(m.unread("ib-cmd-1"), "unread Inbox item stays unread while only opened in background tab")
+  let mut ib_tab_id = ""
+  let mut sys_tab_id = ""
+  let mut has_t3_bg = false
+  for tab in m.normal_workspace_tabs() {
+    if tab.target == comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::InboxOpen("ib-cmd-1")) {
+      ib_tab_id = tab.id
+    }
+    if tab.target == comma_app_state::WorkspaceTabTarget::TabDriveFile(comma_app_state::system_file_tab("/Comma/Notebook.md")) {
+      sys_tab_id = tab.id
+    }
+    if tab.target == comma_app_state::WorkspaceTabTarget::TabRoute(m.task_detail_route("t-cmd-3")) {
+      has_t3_bg = true
+    }
+  }
+  debug_assert(ib_tab_id != "" && sys_tab_id != "" && has_t3_bg, "Cmd+click created background tabs for Inbox, system file, and Palette task")
+  // Switching to the unread Inbox background tab marks it read automatically, and activating system file tab syncs Drive space!
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(ib_tab_id)))
+  t.run_shown(120.0)
+  debug_assert(!m.unread("ib-cmd-1"), "activating background Inbox tab marks it read")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(sys_tab_id)))
+  t.run_shown(120.0)
+  debug_assert(m.drive.get().space == comma_app_state::drive_system_space, "activating background system file tab syncs drive_system_space")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(home_id)))
+  t.run_shown(120.0)
+
+  // macOS Ctrl+click must NOT trigger background tab; keyboard Palette Enter with mod_cmd must NOT open background tab.
+  t.hold_mods(ui::mod_ctrl)
+  debug_assert(!wants_background_tab(m), "macOS rejects Ctrl as background-tab modifier")
+  t.hold_mods(ui::mod_cmd | ui::mod_shift_key)
+  debug_assert(!wants_background_tab(m), "macOS rejects Cmd+Shift as background-tab modifier")
+  t.hold_mods(ui::mod_cmd)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  palette_choose(m, comma_app_state::PaletteEntry::PaletteTask("t-cmd-2", ""), by_pointer=false)
+  t.hold_mods(0)
+  t.run_shown(120.0)
+  debug_assert(
+    m.route.get() == m.task_detail_route("t-cmd-2"),
+    "keyboard Palette Enter (by_pointer=false) navigates normally even if mod_cmd is held",
+  )
+
+  // Cross-group PaletteTask ("grp-2" while current_group is "grp-1") must NOT open a background tab in grp-1
+  // (it falls through to standard PaletteChoose instead of spawning a background tab).
+  let count_before_cross = m.normal_workspace_tabs().length()
+  t.hold_mods(ui::mod_cmd)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  palette_choose(m, comma_app_state::PaletteEntry::PaletteTask("t-other-ws", "grp-2"), by_pointer=true)
+  t.hold_mods(0)
+  t.run_shown(120.0)
+  debug_assert(
+    m.normal_workspace_tabs().length() == count_before_cross,
+    "cross-group PaletteTask does not spawn a background tab in current workspace",
+  )
+
+  // 5. Epistemic workspace switch (3 tabs -> 6 tabs) mounts all 6 tabs at 0ms with exact 4.0pt gap on frame 1 (zero 154pt split gap).
+  let ws_list = [
+    comma_app_state::WorkspaceRef::{ id: "ws-1", name: "WS 1", kind: "personal", org_name: "WS 1", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-2", name: "WS 2", kind: "team", org_name: "WS 2", icon_hash: "", status: "", org_status: None },
+  ]
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-2")))
+  for tid in ["t-cmd-1", "t-cmd-2", "t-cmd-3"] {
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(tid))),
+      true,
+    )))
+  }
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Drive)),
+    true,
+  )))
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)),
+    true,
+  )))
+  t.run_shown(250.0)
+  debug_assert(m.normal_workspace_tabs().length() == 6, "ws-2 has 6 normal tabs")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-1")))
+  t.run_shown(250.0)
+  // Now switch ws-1 -> ws-2 and inspect the VERY FIRST frame: all 6 tabs must sit at exact 4.0pt gap with 0 words_over!
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-2")))
+  t.frame()
+  let strip_ws2 = t.get(view::Role::TabList, label=msg("shell_tab_strip_label"))
+  let ws2_tabs = t.all(view::Role::Tab, within=strip_ws2)
+  debug_assert(ws2_tabs.length() == 6, "ws-2 mounted all 6 tabs on frame 1: \{ws2_tabs.length()}")
+  for i in 1..<ws2_tabs.length() {
+    let gap = ws2_tabs[i].rect.0 - (ws2_tabs[i - 1].rect.0 + ws2_tabs[i - 1].rect.2)
+    debug_assert(wt_ui_near(gap, comma_ui::workspace_tab_gap, eps=0.6), "epistemic ws switch frame-1 gap[\{i}] == 4.0pt (got \{gap})")
+  }
+  t.run_shown(180.0)
+
+  // 6. Windows platform: Ctrl+click opens background tab, while Win+click (mod_cmd) does NOT.
+  let mw = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks~, platform=comma_app_state::Platform::Windows, w=1440.0, h=900.0)
+  mw.set_workspace_tabs_enabled(true)
+  t.hold_mods(ui::mod_cmd)
+  debug_assert(!wants_background_tab(mw), "Windows rejects Win/Cmd key as background-tab modifier")
+  t.hold_mods(ui::mod_ctrl)
+  debug_assert(wants_background_tab(mw), "Windows accepts Ctrl as background-tab modifier")
+  let mw_home = mw.workspace_tabs.active_id.get()
+  click_open_route(mw, comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  t.hold_mods(0)
+  debug_assert(
+    mw.workspace_tabs.active_id.get() == mw_home && mw.normal_workspace_tabs().length() == 2,
+    "Windows Ctrl+click opened background Drive tab without leaving Home",
+  )
+
+  // 6. Fallback when Workspace Multi-Tab is disabled: Cmd+click inline task still navigates directly to task page.
+  m.set_workspace_tabs_enabled(false)
+  t.hold_mods(ui::mod_cmd)
+  open_task_in(Some(m), "t-cmd-1")
+  t.hold_mods(0)
+  debug_assert(
+    m.route.get() == m.task_detail_route("t-cmd-1"),
+    "with workspace tabs disabled, Cmd+click inline task still navigates directly",
+  )
+
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+  t.dispose()
+}

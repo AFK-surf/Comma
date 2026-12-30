@@ -8,18 +8,102 @@ import "ui"
 
 extern "C" fn comma_point_private_dir(path : Ptr) -> Int
 extern "C" fn comma_point_mode(path : Ptr, socket : Int) -> Int
+extern "C" fn comma_point_harden_file(path : Ptr) -> Int
+
+fn point_is_win_sep(b : Int) -> Bool {
+  b == 47 || b == 92
+}
+
+fn point_is_ascii_alpha(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn point_split_win(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let bytes = s.to_bytes()
+  let mut start = 0
+  let mut i = 0
+  while i < bytes.length() {
+    if point_is_win_sep(bytes[i].to_int()) {
+      if i > start { out.push(s.slice(start, i)) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start < bytes.length() { out.push(s.slice(start, bytes.length())) }
+  out
+}
+
+fn point_ascii_lower(s : String) -> String {
+  let bytes = s.to_bytes()
+  let out = Bytes::new(bytes.length())
+  let mut i = 0
+  while i < bytes.length() {
+    let b = bytes[i].to_int()
+    out[i] = (if b >= 65 && b <= 90 { b + 32 } else { b }).to_byte()
+    i = i + 1
+  }
+  out.to_string()
+}
+
+fn point_resolve_win_parts(raw : Array[String], rooted : Bool) -> Array[String] {
+  let parts : Array[String] = []
+  for part in raw {
+    if part == "" || part == "." { continue }
+    if part == ".." && parts.length() > 0 && parts[parts.length() - 1] != ".." {
+      let _ = parts.pop()
+    } else if part != ".." || !rooted {
+      parts.push(part)
+    }
+  }
+  parts
+}
 
 // The daemon supplies absolute runtime and temporary paths. Hash the same
 // normalized path as node:path even when the directory does not exist yet.
-fn point_path(path : String) -> String {
-  let parts : Array[String] = []
-  for part in path.split("/") {
-    if part == "" || part == "." { continue }
-    if part == ".." && parts.length() > 0 && parts[parts.length()-1] != ".." {
-      let _ = parts.pop()
-    } else if part != ".." || !path.starts_with("/") { parts.push(part.to_string()) }
+fn point_path_for(path : String, win : Bool) -> String {
+  if !win {
+    let parts : Array[String] = []
+    for part in path.split("/") {
+      if part == "" || part == "." { continue }
+      if part == ".." && parts.length() > 0 && parts[parts.length()-1] != ".." {
+        let _ = parts.pop()
+      } else if part != ".." || !path.starts_with("/") { parts.push(part.to_string()) }
+    }
+    return (if path.starts_with("/") { "/" } else { "" }) + parts.join("/")
   }
-  (if path.starts_with("/") { "/" } else { "" }) + parts.join("/")
+  let bytes = path.to_bytes()
+  let len = bytes.length()
+  if len == 0 { return "" }
+  if len >= 2 && point_is_ascii_alpha(bytes[0].to_int()) && bytes[1].to_int() == 58 {
+    let drive = path.slice(0, 2)
+    let rooted = len >= 3 && point_is_win_sep(bytes[2].to_int())
+    let rest = if rooted { path.slice(3, len) } else { path.slice(2, len) }
+    let parts = point_resolve_win_parts(point_split_win(rest), rooted)
+    return drive + (if rooted { "\\" } else { "" }) + parts.join("\\")
+  }
+  if len >= 2 && point_is_win_sep(bytes[0].to_int()) && point_is_win_sep(bytes[1].to_int()) {
+    let segs = point_split_win(path.slice(2, len))
+    if segs.length() < 2 {
+      return "\\\\" + segs.join("\\")
+    }
+    let tail : Array[String] = []
+    let mut i = 2
+    while i < segs.length() {
+      tail.push(segs[i])
+      i = i + 1
+    }
+    let parts = point_resolve_win_parts(tail, true)
+    return "\\\\" + segs[0] + "\\" + segs[1] + (if parts.length() > 0 { "\\" + parts.join("\\") } else { "" })
+  }
+  let rooted = point_is_win_sep(bytes[0].to_int())
+  let rest = if rooted { path.slice(1, len) } else { path }
+  let parts = point_resolve_win_parts(point_split_win(rest), rooted)
+  (if rooted { "\\" } else { "" }) + parts.join("\\")
+}
+
+fn point_path(path : String) -> String {
+  point_path_for(path, desktop_os() == DesktopOs::Windows)
 }
 
 fn point_join_posix(a : String, b : String) -> String {
@@ -34,7 +118,26 @@ fn point_join_posix(a : String, b : String) -> String {
   }
 }
 
-fn point_socket(root : String, temp : String) -> String {
+fn point_join(a : String, b : String, win : Bool) -> String {
+  if !win { return point_join_posix(a, b) }
+  if a == "" || a == "." {
+    b
+  } else if a.ends_with("\\") || a.ends_with("/") {
+    a + b
+  } else {
+    a + "\\" + b
+  }
+}
+
+fn point_win_pipe_key(root : String) -> String {
+  point_ascii_lower(point_path_for(root, true))
+}
+
+fn point_socket_for(root : String, temp : String, win : Bool) -> String {
+  if win {
+    let key = point_win_pipe_key(root)
+    return "\\\\.\\pipe\\comma-pta-" + crypto::sha256_hex(key.to_bytes()).slice(0, 24)
+  }
   let preferred = point_join_posix(root,"computer-use/point-to-ask.sock")
   if preferred.to_bytes().length() <= 103 { return preferred }
   let file = "/" + crypto::sha256_hex(root.to_bytes()).slice(0,16) + ".sock"
@@ -43,8 +146,13 @@ fn point_socket(root : String, temp : String) -> String {
   "/tmp/comma-pta-" + crypto::sha256_hex(temp.to_bytes()).slice(0,12) + file
 }
 
+fn point_socket(root : String, temp : String) -> String {
+  point_socket_for(root, temp, desktop_os() == DesktopOs::Windows)
+}
+
 struct PointDrive {
   op : String
+  physical : Bool
   x : Option[Double]
   y : Double
   w : Double
@@ -62,7 +170,7 @@ fn point_present(v : json::Json, key : String) -> Bool {
   match v.get(key) { None => false; Some(json::Json::Null) => false; _ => true }
 }
 
-fn point_parse(line : String, token : String) -> Result[PointDrive,String] {
+fn point_parse(line : String, token : String, win : Bool) -> Result[PointDrive,String] {
   let v = match json::parse(line) {
     Err(_) => return Err(point_error("invalid_json","Request must be valid JSON."))
     Ok(o) => o
@@ -75,6 +183,11 @@ fn point_parse(line : String, token : String) -> Result[PointDrive,String] {
     return Err(point_error("unauthorized","Invalid bridge token."))
   }
   let op = v.get_str("op").unwrap_or("").trim()
+  let physical = match v.get("coordinateSpace") {
+    None | Some(json::Json::Str("logical")) => false
+    Some(json::Json::Str("physical")) if win => true
+    _ => return Err(point_error("invalid_argument","coordinateSpace must be logical, or physical on Windows."))
+  }
   let id = json_get_double_finite(v,"expectedWindowId").unwrap_or(0.0)
   if point_present(v,"expectedWindowId") && (id <= 0.0 || id > 4294967295.0 || id.to_int64().to_double() != id) {
     return Err(point_error("invalid_argument","expectedWindowId must be a positive integer when provided."))
@@ -97,7 +210,7 @@ fn point_parse(line : String, token : String) -> Result[PointDrive,String] {
     "submit" => if text == "" { return Err(point_error("invalid_argument","submit requires non-empty text.")) }
     _ => return Err(point_error("invalid_op","Unsupported Point to Ask op: " + comma_protocol::encode(comma_protocol::jstr(op))))
   }
-  Ok(PointDrive::{ op,x,y:y.unwrap_or(0.0),w,h,expected:id.to_int64().to_int(),text })
+  Ok(PointDrive::{ op,physical,x,y:y.unwrap_or(0.0),w,h,expected:id.to_int64().to_int(),text })
 }
 
 // Dispatch and expiry share one lock. Neither holds it during IO or a UI call.
@@ -133,49 +246,134 @@ struct PointPeer {
 
 struct PointServer {
   listener : comma_tls::LocalIpcListener
+  win : Bool
   token : String
   pairing : String
   reading : Array[PointPeer]
   queue : Array[(comma_tls::LocalIpcConn,PointJob)]
   mut busy : Bool
+  mut accept_errors : Int
+  mut published : Bool
+  mut closed : Bool
 }
 
-fn point_listen(root : String, temp : String) -> Option[PointServer] {
-  let socket = point_socket(root,temp)
-  let dir = point_join_posix(root,"computer-use")
-  let other = parent_dir(socket)
-  if (unsafe { comma_point_private_dir(dir.as_cstr()) }) != 1 || (unsafe { comma_point_private_dir(other.as_cstr()) }) != 1 { return None }
-  let pairing = dir + "/point-to-ask-bridge.json"
-  let _ = ls_fs_remove(pairing)
-  let token = os_random_hex(32)
+struct PointListenOps {
+  private_dir : (String) -> Bool
+  remove_file : (String) -> Bool
+  random_token : () -> String
+  listen : (String) -> Result[comma_tls::LocalIpcListener, String]
+  pid : () -> Int64
+  chmod_socket : (String) -> Bool
+  write_atomic : (String, String) -> Bool
+  harden_file : (String) -> Bool
+  check_mode : (String, Int) -> Int
+}
+
+fn real_point_listen_ops() -> PointListenOps {
+  PointListenOps::{
+    private_dir: fn(dir) { (unsafe { comma_point_private_dir(dir.as_cstr()) }) == 1 },
+    remove_file: fn(path) { ls_fs_remove(path) },
+    random_token: fn() { os_random_hex(32) },
+    listen: fn(socket) { comma_tls::local_ipc_listen_private(socket) },
+    pid: fn() { unsafe { comma_proc_pid() }.to_int64() },
+    chmod_socket: fn(socket) { (unsafe { comma_browser_chmod_path(socket.as_cstr(), 384) }) == 0 },
+    write_atomic: fn(path, payload) { fs_write_atomic(path, payload) },
+    harden_file: fn(path) { (unsafe { comma_point_harden_file(path.as_cstr()) }) == 1 },
+    check_mode: fn(path, socket) { unsafe { comma_point_mode(path.as_cstr(), socket) } },
+  }
+}
+
+fn point_pairing_matches_token(pairing : String, token : String) -> Bool {
+  match ls_fs_read_text(pairing) {
+    None => false
+    Some(raw) => match json::parse(raw) {
+      Ok(doc) => match doc.get_str("token") {
+        Some(t) => constant_time_token_eq(token, t)
+        None => false
+      }
+      Err(_) => false
+    }
+  }
+}
+
+fn point_listen_with(root : String, temp : String, win : Bool, ops : PointListenOps) -> Option[PointServer] {
+  let socket = point_socket_for(root, temp, win)
+  let dir = point_join(root, "computer-use", win)
+  if !(ops.private_dir)(dir) { return None }
+  if !win {
+    let other = parent_dir(socket)
+    if !(ops.private_dir)(other) { return None }
+  }
+  let pairing = point_join(dir, "point-to-ask-bridge.json", win)
+  let token = (ops.random_token)()
   if token.length() != 64 { return None }
-  let listener = match comma_tls::local_ipc_listen(socket) { Ok(l) => l; Err(_) => return None }
-  let payload = comma_protocol::encode(comma_protocol::jobj([("socketPath",comma_protocol::jstr(socket)),
-    ("token",comma_protocol::jstr(token)),("pid",json::Json::Int(unsafe { comma_proc_pid() }.to_int64()))])) + "\n"
-  if (unsafe { comma_browser_chmod_path(socket.as_cstr(),384) }) != 0 || (unsafe { comma_point_mode(socket.as_cstr(),1) }) != 384 ||
-     !fs_write_atomic(pairing,payload) || (unsafe { comma_point_mode(pairing.as_cstr(),0) }) != 384 {
-    let _ = ls_fs_remove(pairing)
+  // Acquire exclusive listener ownership before touching or replacing the pairing file.
+  let listener = match (ops.listen)(socket) { Ok(l) => l; Err(_) => return None }
+  let socket_ok = if win {
+    // Windows named pipe DACL and exclusive creation are enforced by local_ipc_listen_private.
+    true
+  } else {
+    (ops.chmod_socket)(socket) && (ops.check_mode)(socket, 1) == 384
+  }
+  if !socket_ok {
     listener.close()
     return None
   }
-  Some(PointServer::{listener,token,pairing,reading:[],queue:[],busy:false})
+  let fields = [
+    ("socketPath", comma_protocol::jstr(socket)),
+    ("token", comma_protocol::jstr(token)),
+    ("pid", json::Json::Int((ops.pid)())),
+  ]
+  if win { fields.push(("physicalCoords",json::Json::Bool(true))) }
+  let payload = comma_protocol::encode(comma_protocol::jobj(fields)) + "\n"
+  if !(ops.write_atomic)(pairing, payload) || !(ops.harden_file)(pairing) || (ops.check_mode)(pairing, 0) != 384 {
+    let _ = (ops.remove_file)(pairing)
+    listener.close()
+    return None
+  }
+  Some(PointServer::{
+    listener,
+    win,
+    token,
+    pairing,
+    reading: [],
+    queue: [],
+    busy: false,
+    accept_errors: 0,
+    published: true,
+    closed: false,
+  })
+}
+
+fn point_listen(root : String, temp : String) -> Option[PointServer] {
+  point_listen_with(root, temp, desktop_os() == DesktopOs::Windows, real_point_listen_ops())
 }
 
 fn PointServer::close(self : PointServer) -> Unit {
-  let _ = ls_fs_remove(self.pairing)
-  self.listener.close()
-  for p in self.reading { p.conn.close() }
+  if !self.closed {
+    self.closed = true
+    if self.published && point_pairing_matches_token(self.pairing, self.token) {
+      let _ = ls_fs_remove(self.pairing)
+    }
+    self.published = false
+    self.listener.close()
+  }
+  for p in self.reading { p.conn.close_bounded(0) }
   for item in self.queue {
     let (conn,job) = item
     job.outcome.with_lock(fn(o : PointOutcome) { o.cancelled = true })
-    conn.close()
+    conn.close_bounded(0)
   }
   self.reading.clear(); self.queue.clear()
 }
 
 fn point_reply(conn : comma_tls::LocalIpcConn, reply : String) -> Unit {
-  let _ = conn.write_bytes((reply + "\n").to_bytes(), 20)
-  conn.close()
+  let is_win = desktop_os() == DesktopOs::Windows
+  let write_ms = if is_win { 200 } else { 20 }
+  match conn.write_bytes((reply + "\n").to_bytes(), write_ms) {
+    Ok(_) => conn.close_bounded(if is_win { 200 } else { 0 })
+    Err(_) => conn.close_bounded(0)
+  }
 }
 
 // One line per connection. Preserve split UTF-8 and count bytes before LF only.
@@ -185,22 +383,43 @@ fn PointPeer::read_line(self : PointPeer) -> Result[Option[String],Unit] {
     Err("timeout") => return Ok(None)
     Err(_) => return Err(())
   }
+  if b.length() == 0 {
+    if self.size == 0 { return Err(()) }
+    return Ok(Some(self.buffer.as_view().subview(0,self.size).to_bytes().to_string().trim()))
+  }
   let mut n = 0
   while n < b.length() && b[n].to_int() != 10 { n = n + 1 }
   if self.size + n > 65536 { return Err(()) }
   b.blit_to(self.buffer,0,self.size,n)
   self.size = self.size + n
-  if n == b.length() && n > 0 { return Ok(None) }
+  if n == b.length() { return Ok(None) }
   Ok(Some(self.buffer.as_view().subview(0,self.size).to_bytes().to_string().trim()))
 }
 
-fn PointServer::step(self : PointServer, now : () -> Int64, emit : (PointJob) -> Unit) -> Bool {
+fn PointServer::step_with(
+  self : PointServer,
+  now : () -> Int64,
+  emit : (PointJob) -> Unit,
+  stopped : () -> Bool,
+  accept : (Int) -> Result[Option[comma_tls::LocalIpcConn], String],
+) -> Bool {
   // At most sixteen peers per desktop, bounded partial reads. Idle waits on accept.
+  // Transient accept failures (such as a Windows client closing a pre-created pipe
+  // instance before ConnectNamedPipe completes) recover with bounded backoff, while
+  // active shutdown exits immediately and permanent listener errors hit a hard cap.
   if self.queue.length() + self.reading.length() < 16 {
-    match self.listener.accept(if self.queue.length() + self.reading.length() == 0 { 50 } else { 5 }) {
-      Err(_) => return false
-      Ok(Some(conn)) => self.reading.push(PointPeer::{conn,buffer:Bytes::new(65536),size:0,until:now()+12000L})
-      _ => ()
+    match accept(if self.queue.length() + self.reading.length() == 0 { 50 } else { 5 }) {
+      Err(_) => {
+        if stopped() { return false }
+        self.accept_errors = self.accept_errors + 1
+        if self.accept_errors >= 16 { return false }
+        unsafe { comma_sleep_ms(if self.accept_errors <= 4 { 5 } else { 20 }) }
+      }
+      Ok(Some(conn)) => {
+        self.accept_errors = 0
+        self.reading.push(PointPeer::{conn,buffer:Bytes::new(65536),size:0,until:now()+12000L})
+      }
+      Ok(None) => self.accept_errors = 0
     }
   } else { unsafe { comma_sleep_ms(5) } }
   let mut i = 0
@@ -208,8 +427,8 @@ fn PointServer::step(self : PointServer, now : () -> Int64, emit : (PointJob) ->
     let p = self.reading[i]
     match if now() >= p.until { Err(()) } else { p.read_line() } {
       Ok(None) => { i = i + 1; continue }
-      Err(_) => p.conn.close()
-      Ok(Some(line)) => match point_parse(line,self.token) {
+      Err(_) => p.conn.close_bounded(0)
+      Ok(Some(line)) => match point_parse(line,self.token,self.win) {
         Err(reply) => point_reply(p.conn,reply)
         Ok(cmd) => self.queue.push((p.conn,point_job(cmd,now())))
       }
@@ -220,7 +439,7 @@ fn PointServer::step(self : PointServer, now : () -> Int64, emit : (PointJob) ->
     let (conn,job) = self.queue[0]
     if conn.hung_up() {
       job.outcome.with_lock(fn(o : PointOutcome) { o.cancelled = true })
-      conn.close()
+      conn.close_bounded(0)
       let _ = self.queue.remove(0)
       self.busy = false
       ui::wake_now()
@@ -243,6 +462,15 @@ fn PointServer::step(self : PointServer, now : () -> Int64, emit : (PointJob) ->
     self.busy = false
   }
   true
+}
+
+fn PointServer::step(
+  self : PointServer,
+  now : () -> Int64,
+  emit : (PointJob) -> Unit,
+  stopped~ : () -> Bool = fn() { false },
+) -> Bool {
+  self.step_with(now, emit, stopped, fn(ms) { self.listener.accept(ms) })
 }
 
 // A fresh Worker pair for each activation. The outer worker serializes teardown
@@ -272,7 +500,11 @@ fn run_point_bridge(ctx : ui::WorkerCtx[PointLease,Unit], started : (Bool) -> Un
         if !server.listener.interrupt_with(lease.stop) { server.close(); continue }
         started(true)
         while !lease.stop.fired() {
-          if !server.step(fn() { clock_monotonic_us()/1000L },fn(job) { if !lease.stop.fired() { lease.ctx.emit(job) } }) { break }
+          if !server.step(
+            fn() { clock_monotonic_us()/1000L },
+            fn(job) { if !lease.stop.fired() { lease.ctx.emit(job) } },
+            stopped=fn() { lease.stop.fired() },
+          ) { break }
         }
         lease.stop.detach()
         lease.stop.fire()

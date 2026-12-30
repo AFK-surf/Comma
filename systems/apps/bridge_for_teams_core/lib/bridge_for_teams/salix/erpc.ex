@@ -279,6 +279,22 @@ defmodule BridgeForTeams.Salix.Erpc do
   end
 
   @impl true
+  def preset_reflection_status(group_id, cadences, opts \\ []) do
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+
+    Salix.Control
+    |> call(:preset_reflection_status, [group_id, cadences], hint: group_id, timeout: timeout)
+    |> unknown_before_release(Salix.Control)
+  end
+
+  @impl true
+  def coordinate_preset_reflection_loop(attrs) do
+    Salix.Control
+    |> call(:coordinate_preset_reflection_loop, [attrs], hint: attrs["group_id"])
+    |> unknown_before_release(Salix.Control)
+  end
+
+  @impl true
   def install_reflection_loop(group, task, cadence, attrs),
     do:
       call(@loops, :install_preset_task_loop, [group, task, cadence, attrs["name"]],
@@ -1614,6 +1630,37 @@ defmodule BridgeForTeams.Salix.Erpc do
       call(@stillfail_devices, :connect_swarm_line, [group_id, tenant_id, %{"product" => "cft"}],
         hint: group_id
       )
+
+  @impl true
+  def stillfail_connect_line_with_device(tenant_id, group_id) do
+    call(
+      @stillfail_devices,
+      :connect_swarm_line_with_device,
+      [group_id, tenant_id, %{"product" => "cft"}],
+      hint: group_id
+    )
+    |> normalize_optional_rpc_error(@stillfail_devices, :connect_swarm_line_with_device)
+  end
+
+  @impl true
+  def stillfail_attach_token_hash(tenant_id, group_id, token_hash, replace_device_id \\ nil) do
+    call(
+      @stillfail_devices,
+      :attach_swarm_token_hash,
+      [group_id, tenant_id, token_hash, %{"product" => "cft"}, replace_device_id],
+      hint: group_id
+    )
+    |> normalize_optional_rpc_error(@stillfail_devices, :attach_swarm_token_hash)
+  end
+
+  @impl true
+  def cancel_pending_stillfail_station(group_id, device_id) do
+    case call(@stillfail_devices, :cancel_pending, [group_id, device_id], hint: group_id)
+         |> normalize_optional_rpc_error(@stillfail_devices, :cancel_pending) do
+      :ok -> {:ok, :removed}
+      other -> other
+    end
+  end
 
   @impl true
   def link_stillfail_station(tenant_id, target_group_id, source_group_id, device_id),

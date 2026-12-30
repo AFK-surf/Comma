@@ -55,7 +55,7 @@ defmodule SalixAgent.Tools.Stations do
                     "im_api.internal.read_conversation and its task_id as conversation_id; the " <>
                     "Router writes in one with im_api.internal.send_message. If a linked chat is " <>
                     "not in that index yet, or to run or delegate a Task on Monoid/still.fail " <>
-                    "(when the user asks to use Monoid or for work on its projects or files), " <>
+                    "(for work on its projects or files), " <>
                     "create a Task with im_api.internal.task.create and explicit " <>
                     "runs_on {\"kind\":\"station\",\"device_id\":<its device_id>} (omitting runs_on " <>
                     "runs it in the cloud instead), and omit model: an agent of that workspace does " <>

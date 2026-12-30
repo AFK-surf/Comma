@@ -11,9 +11,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import surf.comma.android.R
 import surf.comma.android.auth.AuthGraph
 import surf.comma.android.auth.ConversationScope
-import surf.comma.android.core.CoreError
 
 /**
  * The process's Mini App executions: at most one retained session per Workspace app, which Back suspends and the run
@@ -134,7 +134,7 @@ object MiniAppRuntimes {
         val released = sessions.filterValues { it.isSuspended }
         for ((key, session) in released) {
             sessions.remove(key)
-            session.failed(CoreError("unavailable", "This app was released to free memory. Reload it to continue."))
+            session.failed(R.string.mini_app_released)
         }
         if (released.isNotEmpty()) mutableChanges.value++
     }

@@ -86,8 +86,8 @@ test "home spaces: a widget goes to another Space's top; a new size keeps its ro
   let c_id = home_builtin_widget("ws", "collabs", "a").id
   let _ = hs_do(m, SpacesAct::SpacesSend("q", "a"))
   debug_assert(hs_shown(m, "a") == "q " + m_id + " " + c_id && hs_shown(m, "b") == "p", hs_shown(m, "a"))
-  let _ = hs_do(m, SpacesAct::SpacesResize(c_id, WidgetSize::Regular))
-  debug_assert(m.home_widgets("a")[2].size == WidgetSize::Regular && hs_shown(m, "a") == "q " + m_id + " " + c_id, "in its row")
+  let _ = hs_do(m, SpacesAct::SpacesResize(c_id, WidgetSize::Small))
+  debug_assert(m.home_widgets("a")[2].size == WidgetSize::Small && hs_shown(m, "a") == "q " + m_id + " " + c_id, "in its row")
 }
 
 fn hs_asked(m : AppModel) -> (String, String) {
@@ -117,7 +117,7 @@ test "home spaces: a widget asked for stands on top at once, and Comma's own pag
   debug_assert(hs_shown(m, "b") == id + " p q", "kept")
   let _ = m.dispatch(AppAction::SentRows("home", [("m-7", key, 1)]))
   let kept = hs_layout()
-  kept.widgets.push(HomeWidget::{ ..HomeWidget::new("srv", "b", HomeWidgetKind::HomePage, WidgetSize::Regular, title="Tokyo"), source: "m-7" })
+  kept.widgets.push(HomeWidget::{ ..HomeWidget::new("srv", "b", HomeWidgetKind::HomePage, WidgetSize::Small, title="Tokyo"), source: "m-7" })
   let wrote = hs_wrote(hs_do(m, SpacesAct::SpacesRows(kept, true, 0, "dev")))
   debug_assert(hs_shown(m, "b") == "srv p q" && m.home_widgets("b")[0].size == WidgetSize::Large, hs_shown(m, "b"))
   debug_assert(m.home_face("srv") == id && m.home_face("p") == "p", "on the same card")
@@ -259,7 +259,7 @@ fn hs_answered(m : AppModel, key : String, content : String) -> Array[Effect] {
 
 fn hs_pinned(content : String, source : String) -> HomeLayout {
   let kept = hs_layout()
-  kept.widgets.insert(0, HomeWidget::{ ..HomeWidget::new("srv", "b", HomeWidgetKind::HomePage, WidgetSize::Regular, title="Tokyo"), page: Some(hs_page(content)), source })
+  kept.widgets.insert(0, HomeWidget::{ ..HomeWidget::new("srv", "b", HomeWidgetKind::HomePage, WidgetSize::Small, title="Tokyo"), page: Some(hs_page(content)), source })
   kept
 }
 
@@ -418,7 +418,7 @@ test "home spaces: P2-1/P2-2 reconcile_places preserves concurrent additions and
     HomeWidget::new("new_1", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Arrived"),
   ]
   let old_places = [
-    WidgetPlace::{ id: "q", size: WidgetSize::Regular, beside: false },
+    WidgetPlace::{ id: "q", size: WidgetSize::Small, beside: false },
     WidgetPlace::{ id: "p", size: WidgetSize::Large, beside: false },
   ]
   let merged = reconcile_places(old_places, live)
@@ -529,4 +529,35 @@ test "home spaces: P0-3 home_widget_turn suppresses auto-opening the right docum
   }
   let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatFiles([doc]))))
   debug_assert(!m.right_sidebar_open.get(), "right drawer must not auto-open for Home widget turn")
+}
+
+
+test "home asks: Small, Medium, Large and legacy regular round-trip through asked_kept and with_asked" {
+  let sp = HomeSpace::new("home", "", is_default=true)
+  let base = HomeLayout::{ key: "ws-asks-3", spaces: [sp], widgets: [], dismissed: [], dismissed_loops: [] }
+  let make_asked = fn(id : String, size : WidgetSize) -> HomeWidget {
+    HomeWidget::{
+      ..HomeWidget::new(id, "home", HomeWidgetKind::HomePage, size, title=id),
+      asked: Some(HomeWidgetAsk::{ text: "build " + id, sent: "m-" + id, at_ms: 100L, failed: false, thread: "home" }),
+      kept: true,
+    }
+  }
+  let layout = HomeLayout::{
+    ..base,
+    widgets: [
+      make_asked("w-s", WidgetSize::Small),
+      make_asked("w-m", WidgetSize::Medium),
+      make_asked("w-l", WidgetSize::Large),
+    ],
+  }
+  let raw = asked_kept("", layout)
+  let restored = with_asked(base, raw)
+  debug_assert(restored.widgets.length() == 3, "restored 3 asks")
+  debug_assert(restored.widgets[0].size == WidgetSize::Small, "Small preserved")
+  debug_assert(restored.widgets[1].size == WidgetSize::Medium, "Medium preserved")
+  debug_assert(restored.widgets[2].size == WidgetSize::Large, "Large preserved")
+  // Legacy "regular" persisted value decodes gracefully to Small
+  let legacy_raw = raw.replace("\"small\"", "\"regular\"")
+  let legacy_restored = with_asked(base, legacy_raw)
+  debug_assert(legacy_restored.widgets[0].size == WidgetSize::Small, "legacy regular -> Small")
 }

@@ -1598,6 +1598,21 @@ test "whiteboard video editor: double press opens it in the dock's place, scrub 
   t.drag(film.0 + film.2 * 0.5, fy, film.0 + film.2 * 0.75, fy, steps=6)
   debug_assert(wb_laid_total(t) == 0, "scrub: laid == 0, got \{wb_laid_total(t)}")
 
+  // Ruler scrubbing moves the playhead directly without grabbing trim handles, with zero layout.
+  let ruler = t.get(view::Role::Slider, label="whiteboard-video-ruler").rect
+  let ry = ruler.1 + ruler.3 * 0.5
+  t.tree_frames_from_now()
+  t.drag(ruler.0 + ruler.2 * 0.2, ry, ruler.0 + ruler.2 * 0.6, ry, steps=4)
+  debug_assert(wb_laid_total(t) == 0, "ruler scrub: laid == 0, got \{wb_laid_total(t)}")
+
+  // Hovering a trim handle shows ResizeX cursor; interior shows Grab cursor.
+  t.move_to(film.0 + 4.0, fy)
+  t.frame()
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "in handle hover shows ResizeX cursor")
+  t.move_to(film.0 + film.2 * 0.5, fy)
+  t.frame()
+  debug_assert(t.cursor() == view::Cursor::Grab, "filmstrip interior hover shows Grab cursor")
+
   // The in handle held lays nothing out; let go, the trim is one undo step and saved.
   let undo0 = slot.engine.undo_stack.length()
   t.tree_frames_from_now()
@@ -2655,4 +2670,335 @@ test "shrinking wide 4:1 and tall 1:4 cards to 24pt minimum strictly preserves a
   let _ = et.pointer_up(1032L)
   let ct = match et.find_node("nt") { Some(n) => n; None => abort("nt missing after up") }
   debug_assert((ct.w / ct.h - 0.25).abs() <= 0.01, "1:4 aspect preserved on release: \{ct.w}x\{ct.h}")
+}
+
+test "whiteboard video metrics: duration stays in ms (5042 -> 5042, never 5042000) and real portrait/landscape dims preserved" {
+  let base = player::MediaStatus::{
+    state: 1,
+    playing: false,
+    buffering: false,
+    ended: false,
+    position: 0.0,
+    duration: 5042.0,
+    buffered: 0.0,
+    width: 960.0,
+    height: 544.0,
+  }
+  debug_assert(wb_video_metrics_from_status(base) == (960, 544, 5042), "5042ms landscape preserved")
+  let portrait = player::MediaStatus::{ ..base, width: 544.0, height: 960.0, duration: 5042.4 }
+  debug_assert(wb_video_metrics_from_status(portrait) == (544, 960, 5042), "portrait 544x960 not squished to 1280x720")
+  let empty = player::MediaStatus::{ ..base, width: 0.0, height: 0.0, duration: 0.0 }
+  debug_assert(wb_video_metrics_from_status(empty) == (1280, 720, 0), "missing dims/duration fallback cleanly")
+  let bad = player::MediaStatus::{ ..base, width: 0.0 / 0.0, height: -5.0, duration: 1.0 / 0.0 }
+  debug_assert(wb_video_metrics_from_status(bad) == (1280, 720, 0), "NaN/Inf/negative fallback cleanly")
+}
+
+test "whiteboard video poster & LoadMedia guard: zero LoadMedia for .mp4, only poster_path loaded, local poster 0ms handoff" {
+  debug_assert(wb_is_video_path("/uploads/aaaaaaaaaaaaaaaaaaaaaa-demo.mp4"), "detects .mp4")
+  debug_assert(wb_is_video_path("/uploads/aaaaaaaaaaaaaaaaaaaaaa-DEMO.MOV?sig=1"), "detects .MOV with query")
+  debug_assert(wb_is_video_path("猫猫视频.mp4?sig=1"), "detects UTF-8/CJK video path with query")
+  debug_assert(wb_is_video_path("猫猫视频.mp4"), "detects UTF-8/CJK video path")
+  debug_assert(!wb_is_video_path("猫猫视频"), "CJK filename without extension is not video")
+  debug_assert(wb_is_video_path("clip.webm#t=2") && wb_is_video_path("clip.m4v"), "detects .webm/.m4v")
+  debug_assert(!wb_is_video_path("/uploads/bbbbbbbbbbbbbbbbbbbbbb-poster.png"), "image is not video")
+
+  let m = comma_app_state::AppModel::new(w=800.0, h=600.0)
+  let load_keys : Array[String] = []
+  m.on_effect(fn(ef : comma_app_state::Effect) {
+    match ef {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => load_keys.push(k)
+      _ => ()
+    }
+  })
+  let slot = m.board_slot("wb_vload", title="Video Load", conversation_id="t_vload")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let v_no_poster = comma_board::BoardNode::new_video(
+    "v_np",
+    "clip.mp4",
+    40.0,
+    40.0,
+    360.0,
+    202.5,
+    960,
+    544,
+    1,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-clip.mp4", mime_type: "video/mp4" },
+    comma_board::BoardVideoMeta::new(5042),
+    1000L,
+  )
+  let v_with_poster = comma_board::BoardNode::new_video(
+    "v_wp",
+    "clip2.mov",
+    440.0,
+    40.0,
+    360.0,
+    202.5,
+    960,
+    544,
+    2,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/cccccccccccccccccccccc-clip2.mov", mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(5042, poster_path=Some("/uploads/dddddddddddddddddddddd-clip2-poster.png")),
+    1001L,
+  )
+  let _ = slot.engine.add_node(v_no_poster, select=false, 1000L)
+  let _ = slot.engine.add_node(v_with_poster, select=false, 1001L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_vload", w=800.0, h=600.0)
+  t.run_for(200.0)
+
+  // Must NEVER emit LoadMedia for .mp4 or .mov, ONLY for poster_path!
+  let mut saw_poster = false
+  for k in load_keys {
+    debug_assert(!wb_is_video_path(k), "must never LoadMedia a video file, got \{k}")
+    if k == "file:/uploads/dddddddddddddddddddddd-clip2-poster.png" {
+      saw_poster = true
+    }
+  }
+  debug_assert(saw_poster, "poster_path must still be fetched via LoadMedia")
+  debug_assert(wb_video_poster_key(m, v_no_poster, slot=slot) == "", "poster-less .mp4 never falls back to .mp4 path")
+
+  // Registering a local poster immediately resolves wb_node_picture without waiting for upload
+  let _ = m.register_board_video_poster("wb_vload", "mem:wb-vposter/local", Bytes::new(0), node_id="v_np", upload=false)
+  debug_assert(wb_node_picture(m, slot, v_no_poster) == ("mem:wb-vposter/local", ""), "local poster renders immediately at 0ms")
+  t.dispose()
+}
+
+test "whiteboard video tick step: holds playhead while opening or buffering, stops on error, steps deterministically when headless" {
+  let base = player::MediaStatus::{
+    state: 0,
+    playing: false,
+    buffering: false,
+    ended: false,
+    position: 0.0,
+    duration: 5042.0,
+    buffered: 0.0,
+    width: 960.0,
+    height: 544.0,
+  }
+  // Native Opening (state == 0): no fake +16ms advance
+  debug_assert(
+    wb_video_tick_step(1200, 0, 5042, 1.0, true, true, true, base) == (1200, true, false),
+    "opening state holds playhead without fake advance",
+  )
+  // Native Buffering (state == 1, buffering == true): no fake advance
+  let buf = player::MediaStatus::{ ..base, state: 1, playing: true, buffering: true, position: 1200.0 }
+  debug_assert(
+    wb_video_tick_step(1200, 0, 5042, 1.0, true, true, true, buf) == (1200, true, false),
+    "buffering holds playhead without fake advance",
+  )
+  // Native Playing (state == 1, playing == true, !buffering): tracks real position
+  let playing = player::MediaStatus::{ ..base, state: 1, playing: true, buffering: false, position: 2345.0 }
+  debug_assert(
+    wb_video_tick_step(1200, 0, 5042, 1.0, true, true, true, playing) == (2345, true, false),
+    "real playback tracks st.position",
+  )
+  // Native Error (state < 0): stops playback safely
+  let err = player::MediaStatus::{ ..base, state: -1 }
+  debug_assert(
+    wb_video_tick_step(1200, 0, 5042, 1.0, true, true, true, err) == (1200, false, false),
+    "error state stops playback cleanly",
+  )
+  // Native Ended (st.ended == true && !st.playing): loops when loop_play=true, stops cleanly when loop_play=false
+  let ended_st = player::MediaStatus::{ ..base, state: 1, playing: false, buffering: false, ended: true, position: 5042.0 }
+  debug_assert(
+    wb_video_tick_step(5000, 200, 5042, 1.0, true, true, true, ended_st) == (200, true, true),
+    "ended with loop_play=true seeks back to trim start and keeps playing",
+  )
+  debug_assert(
+    wb_video_tick_step(5000, 200, 5042, 1.0, false, true, true, ended_st) == (5042, false, false),
+    "ended with loop_play=false stops cleanly for idle_2s==0",
+  )
+  // Headless Tester (has_native == false): deterministic +16ms * rate fallback
+  debug_assert(
+    wb_video_tick_step(1200, 0, 5042, 1.0, true, false, true, base) == (1216, true, false),
+    "headless tester keeps deterministic +16ms stepping",
+  )
+}
+
+test "whiteboard video hover scrim uses GPU gradient (laid==0) and pause keeps warm player with idle_2s==0" {
+  let (m, _cmds, slot) = wb_video_board("wb_vwarm")
+  let _ = slot.engine.add_node(wb_video_node("v1", "a.mp4", 40.0, 5042, 1), select=true, 1000L)
+  let _ = slot.engine.add_node(wb_video_node("v2", "b.mp4", 380.0, 5042, 2), select=false, 1001L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_vwarm", w=760.0, h=520.0)
+  t.run_for(250.0)
+
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:wb_vwarm").rect
+  let (vx, vy) = slot.engine.world_to_screen(190.0, 210.0)
+  t.move_to(canvas.0 + vx, canvas.1 + vy)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is Some(_), "hover bar shown")
+
+  // Play -> Pause keeps idle_2s == 0 and laid == 0
+  wb_tap_button(t, msg("whiteboard_video_play"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_pause")) is Some(_), "playing")
+  wb_tap_button(t, msg("whiteboard_video_pause"))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_play")) is Some(_), "paused")
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "warm-paused video keeps laid==0 and idle_2s==0")
+
+  // Deleting warm-paused video cleans up with idle_2s == 0
+  slot.engine.selected = ["v1"]
+  let _ = slot.engine.delete_selected(2000L)
+  slot.bump_chrome()
+  t.run_for(150.0)
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "deleted warm video stays idle_2s==0")
+  t.dispose()
+}
+
+test "whiteboard video R1 fixes: selection strip skips video LoadMedia, Alt+drag clone uses poster, filmstrip LRU caps at 24, extract_poster uses local poster bytes" {
+  // 1) [P1-3] board_selection_strip_node never LoadMedia's .mp4, only poster_path, and renders local poster at 0ms
+  let m = comma_app_state::AppModel::new(w=800.0, h=600.0)
+  let load_keys : Array[String] = []
+  let work_cmds : Array[comma_app_state::WorkCmd] = []
+  m.on_effect(fn(ef : comma_app_state::Effect) {
+    match ef {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => load_keys.push(k)
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(c)) => work_cmds.push(c)
+      _ => ()
+    }
+  })
+  let board_id = "wb_r1_strip"
+  let slot = m.board_slot(board_id, title="R1 Board", conversation_id="t_r1")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let v_np = comma_board::BoardNode::{
+    ..comma_board::BoardNode::new_video(
+      "v_strip_np",
+      "cat.mp4",
+      60.0,
+      80.0,
+      360.0,
+      202.5,
+      1280,
+      720,
+      1,
+      comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-cat.mp4", mime_type: "video/mp4" },
+      comma_board::BoardVideoMeta::new(5042),
+      1000L,
+    ),
+    crop: comma_board::BoardCrop::{ u0: 0.2, v0: 0.2, u1: 0.8, v1: 0.8 },
+  }
+  let v_wp = comma_board::BoardNode::new_video(
+    "v_strip_wp",
+    "dog.mov",
+    460.0,
+    80.0,
+    360.0,
+    202.5,
+    1280,
+    720,
+    2,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-dog.mov", mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(5042, poster_path=Some("/uploads/cccccccccccccccccccccc-dog-poster.png")),
+    1001L,
+  )
+  let _ = slot.engine.add_node(v_np, select=true, 1000L)
+  let _ = slot.engine.add_node(v_wp, select=false, 1001L)
+  m.stage_board_selection(comma_app_state::DraftBoardSelection::{
+    thread: "t_r1",
+    board_id,
+    board_title: "R1 Board",
+    node_id: "v_strip_np",
+    title: "cat.mp4",
+    file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-cat.mp4",
+    media_key: "",
+    natural_w: 1280,
+    natural_h: 720,
+    crop: comma_board::BoardCrop::full(),
+    crop_pending: false,
+  })
+  m.stage_board_selection(comma_app_state::DraftBoardSelection::{
+    thread: "t_r1",
+    board_id,
+    board_title: "R1 Board",
+    node_id: "v_strip_wp",
+    title: "dog.mov",
+    file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-dog.mov",
+    media_key: "",
+    natural_w: 1280,
+    natural_h: 720,
+    crop: comma_board::BoardCrop::full(),
+    crop_pending: false,
+  })
+  let ts = ui::Tester::tree(w=600.0, h=120.0, fn(root : view::View) {
+    whiteboard_selection_pills_node(root, m, "t_r1")
+  })
+  ts.run_for(120.0)
+  let mut saw_dog_poster = false
+  for k in load_keys {
+    debug_assert(!wb_is_video_path(k), "selection strip must never LoadMedia video path: \{k}")
+    if k == "file:/uploads/cccccccccccccccccccccc-dog-poster.png" {
+      saw_dog_poster = true
+    }
+  }
+  debug_assert(saw_dog_poster, "selection strip must still LoadMedia video poster_path")
+  ts.dispose()
+
+  // 2) [P1-4] Alt+drag clone preview of a video renders its local poster (never .mp4)
+  let local_png = png_of(2, 2, fn(_x : Int, _y : Int) { 0x3B82F6 })
+  ui::add_image("mem:wb-vposter/cat-local", local_png)
+  let _ = m.register_board_video_poster(board_id, "mem:wb-vposter/cat-local", local_png, node_id="v_strip_np", upload=false)
+  let t = wb_mount_panel(m, board_id, w=800.0, h=520.0)
+  t.run_for(150.0)
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:" + board_id).rect
+  let (vx, vy) = slot.engine.world_to_screen(200.0, 180.0)
+  t.press_at(canvas.0 + vx, canvas.1 + vy)
+  t.move_to(canvas.0 + vx + 40.0, canvas.1 + vy + 20.0)
+  t.key(0, mods=ui::mod_alt)
+  t.frame()
+  let mut clone_poster_draws = 0
+  for d in t.drawn() {
+    match d.image {
+      Some((k, _, _)) if k == "mem:wb-vposter/cat-local" => clone_poster_draws += 1
+      _ => ()
+    }
+  }
+  debug_assert(clone_poster_draws >= 2, "both original video card and Alt+drag clone must draw local poster, got \{clone_poster_draws}")
+  t.release(canvas.0 + vx + 40.0, canvas.1 + vy + 20.0)
+  t.frame()
+
+  // 3) [P2-2] Extract frame on poster-less video with local video_poster_bytes succeeds without error
+  slot.engine.selected = ["v_strip_np"]
+  slot.bump_chrome()
+  t.run_for(120.0)
+  work_cmds.clear()
+  wb_tap_button(t, msg("whiteboard_video_extract_frame"))
+  t.run_for(120.0)
+  let mut saw_extract_upload = false
+  for c in work_cmds {
+    if c is comma_app_state::WorkCmd::UploadBoardFile(_, _, _, _) {
+      saw_extract_upload = true
+    }
+  }
+  debug_assert(saw_extract_upload, "extract_poster falls back to slot.video_poster_bytes and uploads extracted frame")
+  debug_assert(slot.error == "", "extract_poster with local bytes produces no error, got \{slot.error}")
+  t.dispose()
+  ui::forget_image("mem:wb-vposter/cat-local")
+
+  // 4) [P1-5] Dropped local video with (1280, 720) placeholder heals portrait dims via sync_video_media_metadata
+  let drop_id = m.drop_media_to_board(board_id, "portrait.mp4", "video", "video/mp4", Bytes::new(16), 1280, 720, 5042, 40.0, 320.0, false, 2000L)
+  debug_assert(drop_id != "", "drop_media_to_board created video node")
+  let healed_drop = slot.engine.sync_video_media_metadata(drop_id, 5042, 544, 960, 2100L)
+  debug_assert(healed_drop, "dropped video with 1280x720 placeholder self-heals to portrait 544x960")
+
+  // 5) [P2-1] Filmstrip cache enforces 24-entry LRU bound and evicts oldest untouched entry
+  for i in 0..<24 {
+    wb_register_filmstrip_frames("lru_test_" + i.to_string(), ["mem:wb-film/lru/" + i.to_string()])
+  }
+  // Touch lru_test_0 so lru_test_1 becomes the oldest
+  wb_touch_filmstrip_lru("lru_test_0")
+  wb_register_filmstrip_frames("lru_test_24", ["mem:wb-film/lru/24"])
+  debug_assert(wb_filmstrip_cache.length() <= wb_filmstrip_lru_cap, "filmstrip cache bounded at 24")
+  debug_assert(wb_filmstrip_cache.contains("lru_test_0"), "recently touched lru_test_0 retained")
+  debug_assert(!wb_filmstrip_cache.contains("lru_test_1"), "oldest untouched lru_test_1 evicted")
+  debug_assert(wb_filmstrip_cache.contains("lru_test_24"), "newest lru_test_24 retained")
+  for i in 0..=24 {
+    wb_forget_filmstrip_frames("lru_test_" + i.to_string())
+  }
 }

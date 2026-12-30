@@ -55,7 +55,6 @@ defmodule SalixIM.TaskConversationInput do
          source_refs <- stringify(attrs["source_refs"] || %{}),
          :ok <- validate_parent_refs(group_id, source_refs),
          :ok <- admit_teams_task(published, group, initial, source_refs),
-         :ok <- request_loop(group, conversation_id, worker_agent_id, attrs["loop"]),
          initial = loop_command(initial, attrs),
          {:ok, owner_user_id} <- owner_user_id(group_id, attrs, source_refs),
          attrs <- sandbox_place(attrs, group, conversation_id, source_refs),
@@ -146,6 +145,9 @@ defmodule SalixIM.TaskConversationInput do
            ),
          {spec, attrs_with_owner, station_session} <-
            apply_sandbox_reservation(spec, attrs_with_owner, station_session),
+         :ok <- validate_initial_message(spec),
+         :ok <-
+           request_loop(group, conversation_id, worker_agent_id, attrs["loop"]),
          {:ok, appended} <- ConversationServer.create_task(group_id, conversation_id, spec),
          committed_participants =
            committed_task_participants(group_id, conversation_id, participants),
@@ -183,6 +185,27 @@ defmodule SalixIM.TaskConversationInput do
       {:error, _reason} = error -> error
     end
   end
+
+  defp validate_initial_message(%{"initial_delivery" => :context, "initial_message" => initial})
+       when is_map(initial) do
+    initial
+    |> Map.delete("mentions")
+    |> Map.delete(:mentions)
+    |> SalixIM.ConversationMessage.prepare()
+    |> case do
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp validate_initial_message(%{"initial_message" => initial}) when is_map(initial) do
+    case SalixIM.ConversationMessage.prepare(initial) do
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp validate_initial_message(_spec), do: :ok
 
   defp admit_teams_task(nil, group, initial, source_refs) do
     if SalixIM.TeamsAdmission.new_work?(initial) and
@@ -500,7 +523,12 @@ defmodule SalixIM.TaskConversationInput do
       {:error, :not_found} ->
         scope = %{tenant_id: group["tenant_id"], group_id: group["group_id"]}
 
-        case SalixIM.TaskLoop.request_loop(scope, worker_agent_id, conversation_id, request) do
+        case SalixIM.TaskLoop.request_loop(
+               scope,
+               worker_agent_id,
+               conversation_id,
+               request
+             ) do
           {:ok, _view} -> :ok
           {:error, reason} -> {:error, {:task_loop, reason}}
         end

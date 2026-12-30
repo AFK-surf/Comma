@@ -1353,7 +1353,7 @@ describe("the workspace's chat", () => {
       message: "stillfail and cloud model cannot both be set",
     });
 
-    // Server 409 machine_offline keeps its code and message.
+    // Server 409 machine_offline keeps its code with localized recovery instructions.
     t.api.on("POST", "/v1/comma/workspaces/wsp_1/tasks", () =>
       json(409, {
         error: "machine_offline",
@@ -1374,7 +1374,7 @@ describe("the workspace's chat", () => {
     await t.time.pass(500);
     expect(await offlineError).toMatchObject({
       code: "machine_offline",
-      message: "That Monoid workspace is offline.",
+      message: "The machine is offline. Try again when it is back, or choose another.",
     });
   });
 

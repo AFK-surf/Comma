@@ -1,6 +1,6 @@
 // A Task's file rows and their menu (TaskFilesSection.tsx, TaskFileMenu.tsx): a row is one pill, its menu from a right
-// press; Copy with the file itself where the host puts files on the clipboard, Open in and Reveal in Finder on the macOS
-// app, Download elsewhere.
+// press; Copy with the file itself where the host puts files on the clipboard, Open in and reveal where the host lists
+// applications, Download elsewhere.
 
 import "comma_app_state"
 import "comma_tokens"
@@ -96,8 +96,32 @@ test "Task file menu: the macOS app copies any file, opens it in an app and reve
   tfm_done(t)
 }
 
-test "Task file menu: without a clipboard for files, Copy name alone; anywhere but the macOS app, Download and no Open in" {
-  tfm_apps([("app.words", "Words")])
+test "Task file menu: Windows and Linux list apps with their icons and show the file in its folder" {
+  let png = png_of(48, 48, fn(_x : Int, _y : Int) { 0x3366CC })
+  for platform in [comma_app_state::Platform::Windows, comma_app_state::Platform::Linux] {
+    tfm_apps([("app.words", "Words"), ("app.notes", "Notes")], icon=fn(app : String) { if app == "app.words" { png } else { Bytes::new(0) } })
+    let (_m, fx, t) = tfm_page(platform~)
+    tfm_open(t, "notes.md")
+    let rows = tfm_rows(t, tfm_menu("notes.md"))
+    debug_assert(rows == [msg("image_context_add"), msg("common_copy"), msg("ui_file_open_in"), msg("file_download_show_in_folder")], rows.join(", "))
+    tfm_pick(t, msg("ui_file_open_in"))
+    debug_assert(tfm_rows(t, msg("ui_file_open_in")) == ["Words", "Notes"], "the host's applications")
+    let mut icon = false
+    for d in t.drawn() {
+      if d.image is Some((src, _, _)) && src == "mem:comma-open-in/app.words" { icon = true }
+    }
+    debug_assert(icon && tfm_glyph(t, "Notes") != "", "the app's own icon and a fallback glyph")
+    t.assert_ui_craft()
+    tfm_pick(t, "Words")
+    debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile("att:m-1:1", "notes.md", "app.words", true)), "open the task file in Words")
+    tfm_open(t, "notes.md")
+    tfm_pick(t, msg("file_download_show_in_folder"))
+    debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile("att:m-1:1", "notes.md", "", true)), "show the task file in its folder")
+    tfm_done(t)
+  }
+}
+
+test "Task file menu: without a clipboard for files, Copy name alone; without an app list, Download and no Open in" {
   // (a browser: no file on the clipboard, no apps)
   set_open_with(None)
   let (_m, fx, t) = tfm_page(copies=false)
@@ -106,8 +130,7 @@ test "Task file menu: without a clipboard for files, Copy name alone; anywhere b
   tfm_pick(t, msg("drive_file_menu_download"))
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m-1:0", "report.pdf")), "downloaded")
   t.dispose()
-  // (Windows: files copied, its apps not offered)
-  tfm_apps([("app.words", "Words")])
+  // (the host can copy files without listing applications)
   let (_m2, _fx2, w) = tfm_page(platform=comma_app_state::Platform::Windows)
   tfm_open(w, "report.pdf")
   debug_assert(tfm_rows(w, tfm_menu("report.pdf")) == [msg("image_context_add"), msg("common_copy"), msg("drive_file_menu_download")], "Windows: \{tfm_rows(w, tfm_menu("report.pdf")).join(", ")}")

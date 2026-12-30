@@ -529,6 +529,7 @@ fn link_form(card : view::View, e : DocEditing) -> Unit {
       enter_sends=true,
       submitted=fn(_s : String) { put() },
       size_by=fn() { comma_tokens::type_small.size },
+      weight=comma_tokens::weight_regular,
       line=comma_tokens::type_small.line,
       colors_by=fn() {
         let c = comma_ui::colors()

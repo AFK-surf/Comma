@@ -11,14 +11,17 @@ import "view"
 
 ///|
 /// Where the panel's card is in its window, and where the picked target's label is: the host's to say, in the window's
-/// points. `card`: left, top and width; `overlay`: the selection overlay's top left; `room`: its size;
-/// `tallest`: the most the card may be and stay on the screen.
+/// points. `card`: left, top and width; `room`: the display's size; `tallest`: the most the card may be and stay on the
+/// screen; `work_y`: vertical `(ymin, ymax)` bounds in window points (`ymax <= ymin` disables clamping); `moved`: the
+/// person dragged the card this session; `held`: a drag is underway (track `card.1` at once).
 #derive(Eq)
 pub struct PointPlace {
   pub card : (Double, Double, Double)
-  pub overlay : (Double, Double)
   pub room : (Double, Double)
   pub tallest : Double
+  pub work_y : (Double, Double)
+  pub moved : Bool
+  pub held : Bool
 }
 
 ///|
@@ -87,15 +90,6 @@ fn point_label_spot(target : (Double, Double, Double, Double), room : (Double, D
   (point_clip(x, gap, w - pw - gap), point_clip(y, gap, h - ph - gap))
 }
 
-///|
-/// From where to where the label of a target at `x` may be in an overlay `room` wide, however long its words are.
-pub fn point_label_reach(x : Double, room : Double) -> (Double, Double) {
-  let gap = comma_tokens::space_md
-  let widest = point_label_cap(room)
-  let at = point_clip(x, gap, room - gap)
-  (point_clip(x, gap, room - widest - gap), if at + widest > room - gap { room - gap } else { at + widest })
-}
-
 // The panel's own way between the label (`open` 0) and whole (1), kept with it from one selection to the next.
 struct PointWays {
   root : view::View
@@ -109,6 +103,8 @@ struct PointWays {
   top : motion::Eased
   // (how the card is on its way to its height as laid out; None where it is drawn so at once: its top goes with it)
   mut growing : Option[motion::Spec]
+  mut was_held : Bool
+  mut drawn_top : Option[Double]
 }
 
 fn PointWays::new(root : view::View, place : signals::Signal[Option[PointPlace]]) -> PointWays {
@@ -122,14 +118,32 @@ fn PointWays::new(root : view::View, place : signals::Signal[Option[PointPlace]]
     seen: motion::Eased::new(at),
     top: motion::Eased::new(0.0),
     growing: None,
+    was_held: false,
+    drawn_top: None,
   }
   root.reacts(fn() { place.get() }, fn(p) {
     match p {
-      Some(p) => match w.growing {
-        Some(spec) if !ui::reduced_motion() && w.seen.target() > 0.0 && w.top.target() > 0.0 => w.top.go_by(root, p.card.1, spec)
-        _ => w.top.put(p.card.1)
+      Some(p) if p.held => {
+        w.was_held = true
+        w.top.put(p.card.1)
       }
-      None => ()
+      Some(p) => {
+        if w.was_held {
+          w.was_held = false
+          match w.drawn_top {
+            Some(y) => w.top.put(y)
+            None => ()
+          }
+        }
+        match w.growing {
+          Some(spec) if !ui::reduced_motion() && w.seen.target() > 0.0 && w.top.target() > 0.0 => w.top.go_by(root, p.card.1, spec)
+          _ => w.top.put(p.card.1)
+        }
+      }
+      None => {
+        w.was_held = false
+        w.drawn_top = None
+      }
     }
   })
   w
@@ -137,6 +151,8 @@ fn PointWays::new(root : view::View, place : signals::Signal[Option[PointPlace]]
 
 // (startPickMorph)
 fn PointWays::pick(self : PointWays) -> Unit {
+  self.was_held = false
+  self.drawn_top = None
   match self.place.untracked() { Some(p) => self.top.put(p.card.1); None => () }
   self.seen.put(1.0)
   if ui::reduced_motion() {
@@ -150,6 +166,17 @@ fn PointWays::pick(self : PointWays) -> Unit {
 
 // (startCloseMorph, from where it is drawn)
 fn PointWays::leave(self : PointWays) -> Unit {
+  let moved = match self.place.untracked() { Some(p) => p.moved; None => false }
+  let open_shown = signals::untracked(fn() { self.open.shown(self.root) })
+  let freeze = if moved || open_shown >= 1.0 {
+    match self.drawn_top {
+      Some(y) => y
+      None => signals::untracked(fn() { self.top.shown(self.root) })
+    }
+  } else {
+    signals::untracked(fn() { self.top.shown(self.root) })
+  }
+  self.top.put(freeze)
   self.open.go_by(self.root, 0.0, point_drawer(point_close_ms))
   self.words.go_by(self.root, 0.0, point_even(80.0))
   self.ghost.go_by(self.root, 1.0, point_even(84.0, delay=60.0))
@@ -158,6 +185,8 @@ fn PointWays::leave(self : PointWays) -> Unit {
 
 // (nothing of it seen till the next pick)
 fn PointWays::hide(self : PointWays) -> Unit {
+  self.was_held = false
+  self.drawn_top = None
   if self.place.untracked() is Some(_) {
     self.open.put(0.0); self.words.put(0.0); self.ghost.put(1.0); self.seen.put(0.0)
   }
@@ -230,11 +259,12 @@ fn PointCard::short(self : PointCard) -> Double {
 fn PointCard::shape(self : PointCard) -> (Double, Double, Double, Bool) {
   let (cw, ch) = self.laid.get()
   let short = self.short()
-  let h = ch - short
+  let still_h = short.abs() < 0.01
+  let h = if still_h { ch } else { ch - short }
   let corner = if self.pill { h * 0.5 } else { motion::mix(point_expand_from_corner, comma_tokens::radius_2xl, self.travel()) }
   let o = self.open()
   if o >= 1.0 {
-    return (cw, h, corner, short.abs() < 0.01 && (self.pill || self.travel() >= 1.0))
+    return (cw, h, corner, still_h && (self.pill || self.travel() >= 1.0))
   }
   let (lw, lh) = self.label.get()
   (motion::mix(lw, cw, o), motion::mix(lh, h, o), motion::mix(lh * 0.5, corner, o), false)
@@ -252,15 +282,28 @@ fn PointCard::still(self : PointCard) -> Bool {
   self.shape().3
 }
 
-// How far off its place it is drawn. A label farther away than half the screen (a whole window was picked) gives the
-// card its size but not its place: the card opens where it stands instead of crossing the screen.
+// How far off its place it is drawn. A moved card, or one whose label is farther away than half the screen (a whole
+// window was picked), opens and closes where it stands instead of crossing the screen.
 fn PointCard::off(self : PointCard, target : (Double, Double, Double, Double)) -> (Double, Double) {
   let p = match self.ways.place.get() { Some(p) => p; None => return (0.0, 0.0) }
-  let rise = self.ways.top.shown(self.card) - p.card.1
+  let raw_top = self.ways.top.shown(self.card)
   let o = self.open()
-  if o >= 1.0 { return (0.0, rise) }
+  let (ymin, ymax) = p.work_y
+  let clamped_top = if (o >= 1.0 || p.moved) && ymax > ymin {
+    let h = self.shape().1
+    if h > 0.0 {
+      let hi = if ymax - h > ymin { ymax - h } else { ymin }
+      point_clip(raw_top, ymin, hi)
+    } else {
+      raw_top
+    }
+  } else {
+    raw_top
+  }
+  let rise = clamped_top - p.card.1
+  if o >= 1.0 || p.moved { return (0.0, rise) }
   let (x, y) = point_label_spot(target, p.room, self.label.get())
-  let (dx, dy) = (x + p.overlay.0 - p.card.0, y + p.overlay.1 - p.card.1)
+  let (dx, dy) = (x - p.card.0, y - p.card.1)
   if dy.abs() > p.room.1 * 0.5 { return (0.0, rise) }
   (dx * (1.0 - o), motion::mix(dy, rise, o))
 }

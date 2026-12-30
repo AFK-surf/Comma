@@ -60,7 +60,6 @@ defmodule SalixAgent.Tools.SchemasTest do
       "env.copy" => "missing required params: src_environment",
       "oauth.request_authorization" => "missing required params: provider",
       "oauth.complete_authorization" => "missing required params: state",
-      "im.provider_apis_list" => "missing required params: provider",
       "schedule.create" => "missing required params: prompt",
       "schedule.delete" => "missing required params: schedule_id"
     }

@@ -236,6 +236,7 @@ defmodule BridgeForTeamsWeb.DashboardTeamOnboarding do
       "installed" => false,
       "connect_id" => nil,
       "workspace_name" => nil,
+      "bot_name" => nil,
       "install_url" => nil,
       "manifest_create_url" => nil,
       "missing_scopes" => [],
@@ -258,6 +259,7 @@ defmodule BridgeForTeamsWeb.DashboardTeamOnboarding do
           (text(connect["workspace_name"]) ||
              text(connect["workspace_id"]) ||
              text(connect["app_name"])),
+      "bot_name" => slack_info.bot_name,
       "install_url" => connect && web_url(connect["oauth_url"]),
       "manifest_create_url" => manifest_url,
       "missing_scopes" => slack_info.missing_scopes,

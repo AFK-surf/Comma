@@ -9447,6 +9447,98 @@
         "postgres.column/billing_package_versions.override_updated_at=ready",
         "postgres.column/billing_package_versions.override_updated_by_command_id=ready"
       ]
+    },
+    {
+      "id": "salix-20261229140000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261229140000,
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261229140000_allow_api_agent_group_api_key_kind.exs",
+      "checksum": "sha256:55aa92be900fb79d92c70e294e580c8671b0d7e78f5ec9fdace51d79984997d2",
+      "postconditions": [
+        "postgres.constraint/agent_group_api_keys_kind_check=present"
+      ]
+    },
+    {
+      "id": "salix-20261229140100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261229140100,
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261229140100_validate_agent_group_api_key_kind.exs",
+      "checksum": "sha256:06b96dfda0412af59019e6442a2a8d09cc1e3daa42e03a4a325ba10b74bcc332",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "postgres.constraint/agent_group_api_keys_kind_check=validated"
+      ]
+    },
+    {
+      "id": "bridge-20261229235000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261229235000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261229235000_index_org_creation_invites_used_by_user_latest.exs",
+      "checksum": "sha256:5bfc64ebb4ca2c450a186c189969f0291435d30bddddc438c7f416f4b4dbbb57",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.index/org_creation_invites_used_by_user_latest_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261230060000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261230060000,
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261230060000_retire_personal_mesh_service_routes_and_dead_agent_vmm_tables.exs",
+      "checksum": "sha256:eb467100eebf332392469aa1433b6eb82dd50acc88b19f567a1eeace2bc2a3c8",
+      "compatibility": {
+        "oldRuntimeRead": true,
+        "oldRuntimeWrite": false
+      },
+      "safety": {
+        "destructive": false,
+        "backupRequired": false,
+        "rollbackStrategy": "none"
+      },
+      "postconditions": [
+        "postgres.function/reject_retired_agent_vmm_domain_write=present",
+        "postgres.trigger/personal_meshes_retired_write=present",
+        "postgres.trigger/service_routes_retired_write=present",
+        "postgres.trigger/agent_vmm_trust_anchors_retired_write=present",
+        "postgres.constraint/service_exports_workload_id_fkey=absent",
+        "postgres.constraint/service_imports_destination_workload_id_fkey=absent"
+      ]
+    },
+    {
+      "id": "salix-20261230100000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261230100000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261230100000_add_station_vmm_lease_to_agent_vmm_registrations.exs",
+      "checksum": "sha256:eded2c20b7c48cecf4684dbe6da359488416ea82c80b9db372867a04451343a2",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/agent_vmm_registrations.station_vmm_station_id=present-nullable",
+        "postgres.column/agent_vmm_registrations.station_vmm_env_id=present-nullable",
+        "postgres.column/agent_vmm_registrations.station_vmm_owner_node=present-nullable",
+        "postgres.column/agent_vmm_registrations.station_vmm_connector_run_id=present-nullable",
+        "postgres.column/agent_vmm_registrations.station_vmm_capabilities=present-nonnull",
+        "postgres.column/agent_vmm_registrations.station_vmm_epoch=present-nonnull",
+        "postgres.column/agent_vmm_registrations.station_vmm_lease_expires_at=present-nullable"
+      ],
+      "repair": "rerun_step"
     }
   ],
   "orderingConstraints": [
@@ -9645,6 +9737,14 @@
     {
       "before": "billing-20261229130401",
       "after": "billing-20261229160000"
+    },
+    {
+      "before": "salix-20261229010100",
+      "after": "salix-20261229140000"
+    },
+    {
+      "before": "salix-20261229140000",
+      "after": "salix-20261229140100"
     }
   ]
 }

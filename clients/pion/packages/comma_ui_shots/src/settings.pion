@@ -194,7 +194,7 @@ fn settings_state(root : view::View, m : comma_app_state::AppModel, which : Int)
       }
     }
     57 | 58 => {
-      let pro = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20_000_000L, period: "month", package_code: "pro", package_version: "1" }
+      let pro = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20_000_000L, period: "month", package_code: "pro", package_version: "1", sale_multiplier: None }
       let max = comma_app_state::BillingPlanRow::{ ..pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120_000_000L, package_code: "max" }
       let pack = comma_app_state::BillingPlanRow::{ ..pro, key: "credits-10", name: "10,000 credits", mode: "payment", amount_minor: 1000L, credits: 10_000_000L, period: "", package_code: "credits10" }
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{

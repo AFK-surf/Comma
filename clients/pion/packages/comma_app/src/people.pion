@@ -779,9 +779,9 @@ fn person_row_faces(m : comma_app_state::AppModel, p : comma_app_state::PersonRo
 // request's page in the Inbox)
 fn open_person_row(m : comma_app_state::AppModel, open : comma_app_state::PersonOpen) -> Unit {
   match open {
-    comma_app_state::PersonOpen::PersonTask(conv) => m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(conv)))
-    comma_app_state::PersonOpen::PersonInbox => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
-    comma_app_state::PersonOpen::PersonRequest(row) => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(row)))
+    comma_app_state::PersonOpen::PersonTask(conv) => click_open_task_or(m, conv, fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(conv))) })
+    comma_app_state::PersonOpen::PersonInbox => click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+    comma_app_state::PersonOpen::PersonRequest(row) => click_open_route(m, comma_app_state::Route::InboxOpen(row))
   }
 }
 
@@ -1420,7 +1420,7 @@ fn together_pane(parent : view::View, f : Frame, draft : () -> comma_app_state::
             let fv = ui::field(body, words, placeholder=msg("people_compose_placeholder"), min_lines=3, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { start() }, read_only_by=starting, edited=fn(s : String) {
               typed.set(s)
               m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherEdited))
-            }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
+            }, size_by=fn() { comma_tokens::type_small.size }, weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
             // (the first message is where the person starts)
             if !signals::untracked(starting) {
               let _ = fv.ask_focus()

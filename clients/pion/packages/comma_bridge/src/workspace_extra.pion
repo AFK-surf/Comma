@@ -233,12 +233,16 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     // (on the desktop the browser comes back to the core's listener for Codex and Claude: useSubscriptionSignIn.ts)
     comma_app_state::SettingsCmd::SignInBegin(p, acc, ver) =>
       if (p == "codex" || p == "claude") && signals::untracked(fn() { self.model.can(comma_app_state::loopback_sign_in) }) {
+        self.sync_page_locale()
         send(extra(comma_core::ExtraCmd::LoopbackSignIn(p, acc, ver)))
       } else {
         send(extra(comma_core::ExtraCmd::SignInBegin(p, acc, ver)))
       }
     // (TokenDance's profile is named for it: useModelsCategory.tsx `tokenDanceName`)
-    comma_app_state::SettingsCmd::TokenDanceConnect => send(extra(comma_core::ExtraCmd::TokenDanceConnect("TokenDance")))
+    comma_app_state::SettingsCmd::TokenDanceConnect => {
+      self.sync_page_locale()
+      send(extra(comma_core::ExtraCmd::TokenDanceConnect("TokenDance")))
+    }
     comma_app_state::SettingsCmd::LoopbackCancel(kind) => send(extra(comma_core::ExtraCmd::LoopbackCancel(kind)))
     comma_app_state::SettingsCmd::SignInComplete(id, code) => send(extra(comma_core::ExtraCmd::SignInComplete(id, code)))
     comma_app_state::SettingsCmd::SignInClear => send(extra(comma_core::ExtraCmd::SignInClear))
@@ -478,6 +482,7 @@ fn plan_row(p : comma_protocol::BillingPlan) -> comma_app_state::BillingPlanRow 
     period: p.billing_period.unwrap_or(""),
     package_code: p.package_code,
     package_version: p.package_version,
+    sale_multiplier: p.sale_multiplier,
   }
 }
 

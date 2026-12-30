@@ -356,3 +356,15 @@ test "Carbon R4 P2: sidebar_items filters SideTab::Board when whiteboardEnabled 
   }
   debug_assert(has_board_on, "SideTab::Board visible when whiteboardEnabled is true")
 }
+
+test "sidebar duplicate tab: expands closed sidebar and stops active history stream" {
+  let m = AppModel::new(tasks=[])
+  side_page(m, "https://example.com/a")
+  let id = m.sidebar_view().active()
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  m.more.history_stream_active.set(true)
+  debug_assert(!m.right_sidebar_open.get(), "closed before duplicate")
+  let fx = m.dispatch(AppAction::Sidebar(SidebarAct::DuplicateTab(id)))
+  debug_assert(m.right_sidebar_open.get() && m.ui.browser_tabs.get().length() == 2 && m.sidebar_tab.get() == SidebarTab::Browser, "duplicate expands sidebar to new browser tab")
+  debug_assert(fx.contains(Effect::More(MoreCmd::StopSessionHistoryStream)), "duplicate stops active history stream via sidebar_read")
+}

@@ -219,12 +219,17 @@ pub fn thread_reply_bar_node(parent : view::View, m : comma_app_state::AppModel,
   })
 }
 
-// (a message the pane shows: its row, the bubble's tail on the last of a sender's run (RouterThreadPane.tsx `rowPlaces`))
+// (what the name of every Router thread's conversation starts with: `rt:<workspace>/<group>/<conversation>/<root>`)
+let router_thread_scope : String = "rt:"
+
+// (a message the pane shows: its row, with its message's menu (`message_menu`), the bubble's tail on the last of a
+// sender's run (RouterThreadPane.tsx `rowPlaces`))
 fn thread_row(parent : view::View, m : comma_app_state::AppModel, msg_ : comma_app_state::Message, tail : Bool, highlighted : () -> Bool, rows? : Map[String, view::View]) -> Unit {
   let made = parent.box(fn(row : view::View) -> Unit {
     let _ = row.min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_xl))
     // (`.comma-router-thread-row[data-highlighted]`: bg-tertiary, a 4px ring of it)
     let _ = row.ground(view::Live::By(fn() { if highlighted() { comma_ui::colors().bg_tertiary } else { 0L } }))
+    message_menu(row, m, router_thread_scope, fn() { msg_ })
     let _ = message_node(row, msg_, m.tasks.untracked(), tail~, model=m)
   })
   match rows {
@@ -376,6 +381,8 @@ pub fn router_thread_pane(
             })
             return
           }
+          // (the words of all of it picked as one, across its messages, as the chat's are)
+          let _ = ui::words_picked(col)
           let _ = col.gap(view::Live::Is(comma_tokens::space_lg)) // (`--comma-chat-message-gap: var(--spacing-lg)`)
           col.switch_by(fn() {
             match m.rt.pane.get() {
@@ -521,7 +528,7 @@ pub fn router_thread_pane(
           if root == "" {
             return
           }
-          let thread = "rt:" + m.rt.target.untracked() + "/" + root
+          let thread = router_thread_scope + m.rt.target.untracked() + "/" + root
           let draft_now = fn() -> String {
             match m.rt.pane.untracked() {
               Some(p) if p.root_id == root => p.draft

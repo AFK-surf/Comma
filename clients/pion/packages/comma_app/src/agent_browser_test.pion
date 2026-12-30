@@ -30,20 +30,28 @@ fn ab_model_on_task() -> comma_app_state::AppModel {
   m
 }
 
-test "agent browser floats over chat, docks into Chat Sidebar, and pops out again" {
+test "agent browser opens inline in chat by default, pops out to floating, docks into Chat Sidebar, and pops out again" {
   let m = ab_model_on_task()
   let t = page(m)
   // Popping the agent browser out of the Chat Sidebar closes the right sidebar, widening the task header by its width.
   ui::sizes_across_known([("", 2)])
   t.run_for(300.0)
-  // Trigger in Properties panel (folded behind Show task details at 1440px) opens floating panel.
+  // Trigger in Properties panel (folded behind Show task details at 1440px) opens inline panel in chat by default.
   if t.query(view::Role::Button, label=msg("chat_browser_open")) is None {
     t.click(view::Role::Button, label=msg("task_panel_toggle"))
     t.run_for(300.0)
   }
   t.click(view::Role::Button, label=msg("chat_browser_open"))
   t.run_for(300.0)
-  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "trigger opens floating panel")
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "trigger opens inline panel by default")
+  let pr_inline = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert(pr_inline.2 > 300.0 && pr_inline.3 > 200.0, "inline panel has visible rect: \{pr_inline.0},\{pr_inline.1},\{pr_inline.2},\{pr_inline.3}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_hide")) is Some(_), "fallback inline dock offers hide button")
+
+  // Explicit Pop out promotes Inline -> Floating.
+  t.click(view::Role::Button, label=msg("chat_browser_pop_out"))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "explicit pop out floats panel")
   let pr = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
   debug_assert(pr.2 > 300.0 && pr.3 > 200.0, "floating panel has visible rect: \{pr.0},\{pr.1},\{pr.2},\{pr.3}")
 
@@ -151,7 +159,7 @@ test "agent browser tab picker asks to choose while the tab it is on is not amon
   t.dispose()
 }
 
-test "agent browser blank tab shows empty state copy for agent and controlling viewer" {
+test "agent browser blank tab shows empty state only without a real frame and never covers a live frame" {
   let m = ab_model_on_task()
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
@@ -161,19 +169,32 @@ test "agent browser blank tab shows empty state copy for agent and controlling v
     status: comma_app_state::AgentBrowserStatus::Agent,
     controlling: false,
     error: None,
-    has_frame: true,
+    has_frame: false,
   })))
   let t = page(m)
   t.run_for(300.0)
-  debug_assert(shows(t, msg("chat_browser_blank_title")) && shows(t, msg("chat_browser_blank_agent")), "blank state shown for agent")
+  debug_assert(shows(t, msg("chat_browser_blank_title")) && shows(t, msg("chat_browser_blank_agent")), "blank state shown for agent when no frame")
 
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
     ..m.agent_browser.get(),
     status: comma_app_state::AgentBrowserStatus::Human,
     controlling: true,
+    has_frame: false,
   })))
   t.run_for(300.0)
-  debug_assert(shows(t, msg("chat_browser_blank_controlling")), "blank state updates when controlling")
+  debug_assert(shows(t, msg("chat_browser_blank_controlling")), "blank state updates when controlling and no frame")
+
+  // P1-2: Once a real decoded JPEG frame is present, about:blank placeholder must never cover the frame.
+  let red_jpeg_blank = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    has_frame: true,
+    frame_tab: "t1",
+    frame_seq: 1,
+    frame_data: red_jpeg_blank,
+  })))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("chat_browser_blank_title")), "real decoded frame is never covered by about:blank overlay")
   t.dispose()
 }
 
@@ -190,6 +211,7 @@ test "agent browser screen renders JPEG frames and forwards mouse, wheel, and ke
     controlling: true,
     error: None,
     has_frame: true,
+    frame_tab: "t1",
     frame_width: 1280.0,
     frame_height: 720.0,
     frame_seq: 1,
@@ -309,6 +331,7 @@ test "agent browser reuses one stable JPEG key without blank frames between deco
     controlling: true,
     error: None,
     has_frame: true,
+    frame_tab: "t1",
     frame_width: 1280.0,
     frame_height: 720.0,
     frame_seq: 1,
@@ -408,11 +431,16 @@ test "agent browser floating panel drags from top bar, read-only address bar, an
   debug_assert((p4.0 - (p3.0 + 60.0)).abs() < 1.0 && (p4.1 - (p3.1 - 40.0)).abs() < 1.0, "uncontrolled viewport drag moves panel: (\{p4.0 - p3.0}, \{p4.1 - p3.1})")
   debug_assert(fx.length() == 0, "uncontrolled viewport drag sends no remote browser events")
 
-  // 5. Once controlling, top strip still drags the panel, editable address bar shows IBeam, and viewport forwards mouse.
+  // 5. Once controlling (with a valid rendered frame), top strip still drags the panel, editable address bar shows IBeam, and viewport forwards mouse.
+  let red_jpeg_drag = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
     ..m.agent_browser.get(),
     status: comma_app_state::AgentBrowserStatus::Human,
     controlling: true,
+    has_frame: true,
+    frame_tab: "t1",
+    frame_seq: 1,
+    frame_data: red_jpeg_drag,
   })))
   t.run_for(100.0)
   let p5_base = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
@@ -675,8 +703,9 @@ test "agent browser inline chat card embeds live browser, pops out to floating, 
   t2.dispose()
 }
 
-// (the screen on the task's floating panel, the reader in control, its tab's address known so its frame shows)
+// (the screen on the task's floating panel, the reader in control, its tab's address and valid JPEG frame known)
 fn ab_controlled(m : comma_app_state::AppModel) -> (ui::Tester, (Double, Double, Double, Double)) {
+  let red_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
     ..m.agent_browser.get(),
@@ -686,8 +715,11 @@ fn ab_controlled(m : comma_app_state::AppModel) -> (ui::Tester, (Double, Double,
     controlling: true,
     error: None,
     has_frame: true,
+    frame_tab: "t1",
     frame_width: 1280.0,
     frame_height: 720.0,
+    frame_seq: 1,
+    frame_data: red_jpeg,
   })))
   let t = page(m)
   t.run_for(400.0)
@@ -759,13 +791,13 @@ test "agent browser keys: each goes with the code and keyCode a browser gives it
   t.key_release(ui::key_code_left)
   t.run_for(50.0)
   ab_is(fx, "let go of at once", ["up Meta MetaLeft 91 0", "up ArrowLeft ArrowLeft 37 0"])
-  // (a typed character: its text, then its key let go of)
+  // (a typed character sends Text only without redundant synthetic keyUp)
   t.type_text("a")
-  ab_is(fx, "a letter", ["text a", "up a KeyA 65 0"])
+  ab_is(fx, "a letter", ["text a"])
   t.type_text("7")
-  ab_is(fx, "a digit", ["text 7", "up 7 Digit7 55 0"])
+  ab_is(fx, "a digit", ["text 7"])
   t.type_text("я")
-  ab_is(fx, "Cyrillic", ["text я", "up я KeyZ 90 0"])
+  ab_is(fx, "Cyrillic", ["text я"])
   // (words from an input method or a paste are no key's)
   t.type_text("你好")
   t.type_text("中")
@@ -790,22 +822,21 @@ test "agent browser keys: each goes with the code and keyCode a browser gives it
   t.hold_mods(ui::mod_shift_key | ui::mod_alt)
   t.hold_mods(0)
   t.run_for(50.0)
-  ab_is(fx, "Shift", ["down Shift ShiftLeft 16 8", "text !", "up ! Digit1 49 8", "down ArrowLeft ArrowLeft 37 8", "up ArrowLeft ArrowLeft 37 8", "down Alt AltLeft 18 9", "up Shift ShiftLeft 16 1", "up Alt AltLeft 18 0"])
-  // (the keys gone elsewhere with Shift held: every modifier let go of, `modifierReleases`; nothing after)
+  ab_is(fx, "Shift", ["down Shift ShiftLeft 16 8", "text !", "down ArrowLeft ArrowLeft 37 8", "up ArrowLeft ArrowLeft 37 8", "down Alt AltLeft 18 9", "up Shift ShiftLeft 16 1", "up Alt AltLeft 18 0"])
+  // (the keys gone elsewhere with Shift held: only actually-held Shift is released; nothing after)
   t.hold_mods(ui::mod_shift_key)
   t.run_for(50.0)
   ab_is(fx, "Shift down", ["down Shift ShiftLeft 16 8"])
   t.app_state(true, false)
   t.run_for(50.0)
-  let released = ["up Shift Shift 0 0", "up Control Control 0 0", "up Alt Alt 0 0", "up Meta Meta 0 0"]
-  ab_is(fx, "the window left", released)
+  ab_is(fx, "the window left", ["up Shift Shift 0 0"])
   t.app_state(true, true)
   t.hold_mods(0)
   t.run_for(50.0)
   ab_is(fx, "back, the key held since told as it goes", ["up Shift ShiftLeft 16 0"])
   t.click(view::Role::TextField, label=msg("chat_browser_address"))
   t.run_for(50.0)
-  ab_is(fx, "the address bar has the keys", released)
+  ab_is(fx, "the address bar has the keys (no modifiers held -> no spurious releases)", [])
   t.dispose()
 }
 
@@ -871,7 +902,7 @@ test "agent browser mouse: every button, presses in a row, modifiers, and the po
     n += 1
     debug_assert(l.to_string().starts_with("move ") && l.to_string().contains(",360 none 0 x1 0"), "over it: " + l.to_string())
   }
-  debug_assert(n >= 2 && n <= 4, "30 moves in 300 ms: \{n} sent")
+  debug_assert(n >= 7 && n <= 11, "30 moves in 300 ms at 33ms throttle: \{n} sent")
   // (dragged)
   t.run_for(200.0)
   t.press_at(cx, cy)
@@ -935,6 +966,7 @@ test "agent browser wheel in the chat: scrolls the chat until the reader has con
   let binding = comma_app_state::AgentBrowserBinding::{ ..ab_binding(), conversation_id: "c_1" }
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(binding))))
   t.run_for(600.0)
+  let red_jpeg_chat = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
   let control = fn(on : Bool) {
     m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
       ..m.agent_browser.get(),
@@ -944,8 +976,11 @@ test "agent browser wheel in the chat: scrolls the chat until the reader has con
       controlling: on,
       error: None,
       has_frame: true,
+      frame_tab: "t1",
       frame_width: 1280.0,
       frame_height: 720.0,
+      frame_seq: 1,
+      frame_data: red_jpeg_chat,
     })))
     t.run_for(600.0)
   }
@@ -967,4 +1002,299 @@ test "agent browser wheel in the chat: scrolls the chat until the reader has con
   debug_assert(by.abs() < 0.5, "the reader drives: the chat stays, the screen \{by} down")
   ab_is(fx, "the tab's", ["wheel 0,-60 0"])
   t.dispose()
+}
+
+test "agent browser P0-1 UI: blocks screen input when has_frame is false or frame_tab mismatches tab, and rotates image key on tab switch" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  let red_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [
+      comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "A", url: "https://a.example" },
+      comma_app_state::AgentBrowserTab::{ tab_id: "t2", title: "B", url: "https://b.example" },
+    ],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+    has_frame: true,
+    frame_tab: "t1",
+    frame_seq: 1,
+    frame_data: red_jpeg,
+  })))
+  let t = page(m)
+  t.run_for(300.0)
+  let key_t1 = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
+  debug_assert(ui::has_image(key_t1), "t1 frame loaded under key_t1")
+  let sr = t.get(view::Role::TextField, label=msg("chat_browser_screen")).rect
+  let (cx, cy) = (sr.0 + sr.2 / 2.0, sr.1 + sr.3 / 2.0)
+
+  // Switch to tab t2 with has_frame=false: key_t1 is immediately forgotten, screen & bottom text bar input are blocked.
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tab: "t2",
+    has_frame: false,
+    frame_tab: "",
+    frame_seq: 0,
+    frame_data: "",
+  })))
+  t.run_for(200.0)
+  debug_assert(!ui::has_image(key_t1), "old tab t1 image key forgotten on tab switch")
+  fx.clear()
+  t.press_at(cx, cy)
+  t.release(cx, cy)
+  t.wheel(cx, cy, -60.0)
+  let foot_inp = t.get(view::Role::TextField, label=msg("chat_browser_text")).rect
+  t.tap(foot_inp.0 + 10.0, foot_inp.1 + foot_inp.3 / 2.0)
+  t.type_text("should-not-send")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  ab_is(fx, "no screen or bottom text bar input sent while waiting for t2 frame", [])
+
+  // Truncated/corrupt JPEG frames ("/9j/", "/9j/4AAQ", "AAAA") do NOT unlock input and keep status overlay visible.
+  for bad_b64 in ["/9j/", "/9j/4AAQ", "AAAA"] {
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+      ..m.agent_browser.get(),
+      tab: "t2",
+      has_frame: true,
+      frame_tab: "t2",
+      frame_seq: 2,
+      frame_data: bad_b64,
+    })))
+    t.run_for(100.0)
+    fx.clear()
+    t.press_at(cx, cy)
+    t.release(cx, cy)
+    ab_is(fx, "no input sent for invalid/truncated JPEG: " + bad_b64, [])
+  }
+
+  // Real decode gate: delay decoding of new tab t2's JPEG with decode_bytes_after; input MUST stay locked while decoding
+  // and unlock only after finish_all() completes decode!
+  let blue_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxyiiiv3E8w//Z"
+  t.decode_bytes_after(ab_b64_decode(blue_jpeg), 60000.0)
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tab: "t2",
+    has_frame: true,
+    frame_tab: "t2",
+    frame_seq: 3,
+    frame_data: blue_jpeg,
+  })))
+  t.frame(ms=16.0)
+  fx.clear()
+  t.press_at(cx, cy)
+  t.release(cx, cy)
+  ab_is(fx, "input stays locked while new tab t2 JPEG is still decoding", [])
+  t.finish_all()
+  t.frame(ms=16.0)
+  fx.clear()
+  t.press_at(cx, cy)
+  t.release(cx, cy)
+  let mut saw_unlocked_down = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, "left", _, _, _)) => saw_unlocked_down = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_unlocked_down, "input unlocks once new tab t2 JPEG decode completes")
+
+  // Mismatched frame_tab ("t1" while on "t2") also blocks screen input.
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tab: "t2",
+    has_frame: true,
+    frame_tab: "t1",
+    frame_seq: 4,
+    frame_data: red_jpeg,
+  })))
+  t.run_for(200.0)
+  fx.clear()
+  t.press_at(cx, cy)
+  t.release(cx, cy)
+  ab_is(fx, "no input sent when frame_tab mismatches tab", [])
+  t.dispose()
+}
+
+test "agent browser P0-2 UI: renders JS dialog bar when controlling, hides Cancel on alert, restores unsent text, and dispatches Option prompt + dialog_id" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Docs", url: "https://example.com" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+    has_frame: true,
+    frame_tab: "t1",
+    dialog: Some(comma_app_state::AgentBrowserDialog::{
+      id: "dlg-9",
+      kind: "prompt",
+      message: "Confirm OTP",
+      default_prompt: "9999",
+    }),
+    restored_text: "saved-draft",
+    restored_binding: "w_1:ag_1:s_1",
+    restored_tab: "t1",
+    restored_text_seq: 1,
+  })))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(shows(t, "Confirm OTP"), "dialog message rendered")
+  debug_assert(t.get(view::Role::TextField, label=msg("chat_browser_text")).value == "saved-draft", "restored_text populates bottom paste field once")
+  debug_assert(m.agent_browser_restored_consumed.v == 1 && m.agent_browser.get().restored_text == "", "restored_text acknowledged and cleared globally so remount cannot duplicate it")
+  // Pop out / Dock remount must NOT re-populate already-consumed restored_text!
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Docked)))
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("chat_browser_text")).value == "", "remounted panel does not re-populate already-consumed restored_text")
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  t.run_for(300.0)
+  fx.clear()
+  t.click(view::Role::Button, label=msg("people_accept"))
+  t.run_for(100.0)
+  debug_assert(
+    fx.contains(comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Dialog("accept", Some("9999"), "t1", "dlg-9"))),
+    "Confirm dispatches Dialog(accept, Some(default_prompt), tab, dialog_id)",
+  )
+  fx.clear()
+  t.click(view::Role::Button, label=msg("chat_browser_clear_cancel"))
+  t.run_for(100.0)
+  debug_assert(
+    fx.contains(comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Dialog("dismiss", None, "t1", "dlg-9"))),
+    "Cancel dispatches Dialog(dismiss, None, tab, dialog_id)",
+  )
+
+  // Alert dialog hides Cancel button and sends None prompt_text on accept.
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    dialog: Some(comma_app_state::AgentBrowserDialog::{
+      id: "dlg-10",
+      kind: "alert",
+      message: "Saved!",
+      default_prompt: "",
+    }),
+  })))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_clear_cancel")) is None, "alert dialog hides Cancel button")
+  fx.clear()
+  t.click(view::Role::Button, label=msg("people_accept"))
+  t.run_for(100.0)
+  debug_assert(
+    fx.contains(comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Dialog("accept", None, "t1", "dlg-10"))),
+    "alert accept dispatches Dialog(accept, None, tab, dialog_id)",
+  )
+  t.dispose()
+}
+
+test "agent browser P1 #4 UI: two AskBrowserControl cards with same binding mount only ONE live inline panel" {
+  let ask1 = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask(
+      "rq:dup-1",
+      comma_app_state::AskKind::AskBrowserControl("ag_dup", "s_dup", "https://example.com/1"),
+      msg("agent_request_browser_title"),
+      reason=msg("agent_request_browser_body"),
+    ),
+    icon: "GlobeIcon",
+    name: msg("agent_request_browser_title"),
+  }
+  let ask2 = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask(
+      "rq:dup-2",
+      comma_app_state::AskKind::AskBrowserControl("ag_dup", "s_dup", "https://example.com/2"),
+      msg("agent_request_browser_title"),
+      reason=msg("agent_request_browser_body"),
+    ),
+    icon: "GlobeIcon",
+    name: msg("agent_request_browser_title"),
+  }
+  let m = comma_app_state::AppModel::new(
+    chat=[
+      comma_app_state::Message::{ id: "m-dup-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(ask1))] },
+      comma_app_state::Message::{ id: "m-dup-2", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1L, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(ask2))] },
+    ],
+    tasks=[],
+  )
+  m.ui.workspace_id.set("ws_dup")
+  m.more.home_conversation.set("c_dup")
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Region, label=msg("chat_browser_panel")).length() == 1, "only ONE live inline browser panel mounted for duplicate same-binding cards")
+  t.dispose()
+}
+
+test "agent browser P1 #5: inactive docked sidebar tab A does NOT render browser B's live panel" {
+  let m = ab_model_on_task()
+  // Dock browser A in sidebar.
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Docked)))
+  // Switch to another task B and open B inline (A stays in docked_bindings & sidebar tab).
+  let b_binding = comma_app_state::AgentBrowserBinding::{
+    workspace_id: "w_1",
+    agent_id: "ag_2",
+    session_id: "s_2",
+    conversation_id: "t-2",
+    participant_id: "p_2",
+    shared_storage: false,
+  }
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetHeaderBinding(Some(b_binding))))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline && m.agent_browser.get().binding == Some(b_binding), "B is active inline while A tab stays in sidebar")
+  let t = page(m)
+  t.run_for(300.0)
+  // On task t-1 (not t-2), neither B's inline dock nor A's live panel should be rendered inside A's sidebar tab;
+  // A's sidebar tab shows the static placeholder with a focus button instead.
+  debug_assert(t.query(view::Role::Region, label=msg("chat_browser_panel")) is None, "inactive sidebar tab A must not render B's live browser panel")
+  debug_assert(t.query(view::Role::Button, label=msg("agent_request_browser_focus")) is Some(_), "inactive sidebar tab A shows static placeholder with focus button")
+  t.dispose()
+}
+
+test "agent browser AskBrowserControl opens inline immediately using workspace_id without waiting for 10s poll" {
+  let ask = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask(
+      "rq:browser-fast",
+      comma_app_state::AskKind::AskBrowserControl("ag_fast", "s_fast", "https://example.com/auth"),
+      msg("agent_request_browser_title"),
+      reason=msg("agent_request_browser_body"),
+    ),
+    icon: "GlobeIcon",
+    name: msg("agent_request_browser_title"),
+  }
+  let m = comma_app_state::AppModel::new(
+    chat=[comma_app_state::Message::{ id: "m-fast", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(ask))] }],
+    tasks=[],
+  )
+  m.ui.workspace_id.set("ws_live")
+  m.more.home_conversation.set("c_home")
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "mounted inline immediately without header_binding poll")
+  debug_assert(
+    fx.contains(comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView("ws_live", "ag_fast", "s_fast", "c_home", ""))),
+    "OpenView emitted immediately from workspace_id + card (agent_id, session_id)",
+  )
+  t.dispose()
+}
+
+test "ab_b64_decode decodes standard, padded, url-safe, and whitespace base64 accurately in single pass" {
+  let eq_str = fn(b : Bytes, want : String) -> Bool {
+    let wb = want.to_bytes()
+    if b.length() != wb.length() {
+      return false
+    }
+    for i in 0..<b.length() {
+      if b[i] != wb[i] {
+        return false
+      }
+    }
+    true
+  }
+  debug_assert(ab_b64_decode("").length() == 0, "empty")
+  debug_assert(eq_str(ab_b64_decode("Zg=="), "f"), "1 byte padded")
+  debug_assert(eq_str(ab_b64_decode("Zm8="), "fo"), "2 bytes padded")
+  debug_assert(eq_str(ab_b64_decode("Zm9v"), "foo"), "3 bytes")
+  debug_assert(eq_str(ab_b64_decode("SGVs bG8s\nIHdv cmxkIQ=="), "Hello, world!"), "embedded whitespace")
+  let url_safe = ab_b64_decode("-_8=")
+  debug_assert(url_safe.length() == 2 && url_safe[0] == 0xFB.to_byte() && url_safe[1] == 0xFF.to_byte(), "url-safe - and _ decoded")
 }

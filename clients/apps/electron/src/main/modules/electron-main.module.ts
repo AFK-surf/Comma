@@ -1,9 +1,6 @@
 import { getWorkspaceCapabilities } from "@comma/core/contract";
-import { LocalComputeOperator } from "./compute-node/local-operator";
 import { observeDesktopLaunch } from "../analytics-launch";
 import { clockInterval, realMainClock, type MainClock } from "../clock";
-import { ComputeNodeInstallAuthorization } from "./compute-node/install-authorization";
-import { LocalHostMaintenance } from "./compute-node/host-maintenance";
 import { PointToAskController, type PointToAskDeps } from "../point-to-ask";
 import { pointToAskChangedEvent } from "@comma/native-bridge";
 import type {
@@ -13,12 +10,7 @@ import type {
 } from "@comma/core/contract";
 import type { ChatTarget, ChatWorkspaceResolution } from "@comma/chat-contract";
 import { homedir, hostname, tmpdir } from "node:os";
-import { AccountComputeNodeService } from "./compute-node/account-service";
 import { getCommaReleaseConfig } from "../../release-config";
-import {
-  AgentVMMHostPreparation,
-  resolveHostConfiguration,
-} from "./compute-node/host-preparation";
 import type { ConnectorService } from "../connector";
 import { unavailableComputerUseBridge } from "@comma/native-bridge";
 import { AirDropService } from "./airdrop";
@@ -199,11 +191,7 @@ import {
   type BrowserSidebarViewLike,
 } from "./browser-sidebar";
 import { TeamBrowserPartitionStore } from "./browser-sidebar/partition-store";
-import {
-  AgentVMMCommandAdapter,
-  runCommand,
-  type ComputeNodeRuntimeAdapter,
-} from "./compute-node";
+import { LocalSandboxService } from "./compute-node";
 import {
   AudioCaptureService,
   type AudioCaptureProvider,
@@ -308,16 +296,6 @@ export interface ElectronMainRuntimeDeps {
   onStatusTrayChanged?: (content: StatusTrayContent) => void;
   /** The client core's meeting recorder as it changes (the recorder window follows it). */
   onMeetingRecorderStateChanged?: (state: MeetingRecorderValue) => void;
-  confirmLocalDisposal?: (preview: {
-    kind: "environment" | "registration";
-    label: string;
-    environmentCount: string;
-  }) => Promise<boolean>;
-  confirmHostMaintenance?: (
-    input: import("@comma/native-bridge").HostMaintenanceInput
-  ) => Promise<boolean>;
-  /** Calls `listener` when this Mac's network may have come back, such as after wake from sleep. Returns its removal. */
-  onNetworkRecovered?: (listener: () => void) => () => void;
   resolveMeetingRecovery?: (name: string) => Promise<"resume" | "new">;
   prepareMeetingRecorderWindow?: () => Promise<void>;
   layoutMeetingRecorderWindow?: (input: MeetingRecorderWindowLayout) => void;
@@ -546,9 +524,6 @@ export interface ElectronMainRuntimeDeps {
    * before constructing SessionService, so startup has exactly one reconcile.
    */
   startupSession?: SecureSessionInput | undefined;
-  computeNodeAdapter?: ComputeNodeRuntimeAdapter | undefined;
-  computeNodeFilePath?: string | undefined;
-  computeNodeLifecyclePath?: string | undefined;
   computeNodeHome?: string | undefined;
   createPeerMessageChannel?:
     | (() => {
@@ -844,6 +819,7 @@ export async function createElectronMainContext(
   }
   // The app language is an account setting the renderer stores in client
   // settings; long-lived Main services read it at each use.
+  let coreHost: CoreHostService | undefined;
   let mainLocale: CommaLocale = deps.locale ?? baseLocale;
   let chatLocaleChanged: ((locale: CommaLocale) => void) | undefined;
   const currentMainLocale = () => mainLocale;
@@ -902,6 +878,9 @@ export async function createElectronMainContext(
       const preference = preferences.clientSettings?.localePreference;
       if (preference && preference !== "system" && preference !== mainLocale) {
         mainLocale = preference;
+        coreHost?.setLoopbackPages(
+          loopbackAuthorizationPages(deps.authorizationReturn?.url, preference)
+        );
         deps.onLocaleChanged?.(preference);
         quickChat?.localeChanged();
         // The core words chat's notices in it.
@@ -1157,7 +1136,7 @@ export async function createElectronMainContext(
     publish: (state) => nativeEventBus.emit(airDropStateChangedEvent, state),
   });
   let publishedSessionGeneration = 0;
-  let coreHost: CoreHostService | undefined;
+
   let localDrive: LocalDriveSource | undefined;
   let activeWorkspaceGrants = getWorkspaceCapabilities(undefined);
   let activeBrowserPartition = browserSidebarPartition();
@@ -1183,7 +1162,6 @@ export async function createElectronMainContext(
     teamBrowserPartitionsPath
   );
   let localFileStore: LocalFileSnapshotStore | undefined;
-  let computeNodeSession: AccountComputeNodeService | undefined;
 
   // The client core runs the session lifecycle; Main keeps the credential, its gate, and the Google window.
   const session = new SessionService({
@@ -1191,7 +1169,6 @@ export async function createElectronMainContext(
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
     ...(deps.googleAuth ? { googleAuth: deps.googleAuth } : {}),
     onSnapshotChanged: (state) => {
-      computeNodeSession?.sessionChanged(state);
       proactivityWorkspace.sync(
         state.phase === "signed_in" ? state.session.sessionId : undefined
       );
@@ -1287,7 +1264,10 @@ export async function createElectronMainContext(
                 urlScheme: getCommaReleaseConfig().urlScheme,
                 productName: getCommaReleaseConfig().productName,
               },
-              pages: loopbackAuthorizationPages(deps.authorizationReturn?.url),
+              pages: loopbackAuthorizationPages(
+                deps.authorizationReturn?.url,
+                currentMainLocale()
+              ),
               csp: authorizationReturnCsp,
             },
             // Present means a Router reply in Home reaches the person as a banner
@@ -2387,84 +2367,25 @@ export async function createElectronMainContext(
     .state()
     .then((state) => meetingRecorder?.captureChanged(state))
     .catch(() => undefined);
-  const installAuthorization = new ComputeNodeInstallAuthorization(session, () =>
-    coreHost?.client()
-  );
-  // Keep maintenance and the installed helper in the same test home without changing process.env.HOME.
-  const computeNodeHome = deps.computeNodeHome ?? homedir();
-  const hostConfiguration = resolveHostConfiguration(
-    getCommaReleaseConfig().flavor,
-    process.env,
-    computeNodeHome
-  );
-  const localComputeJournalDirectory = join(
-    dirname(deps.secureSessionFilePath),
-    "local-compute-disposals"
-  );
-  const runComputeCommand: typeof runCommand = (
-    file,
-    args,
-    stdin,
-    timeoutMs,
-    options
-  ) => runCommand(file, args, stdin, timeoutMs, { ...options, clock });
-  const localCompute = new LocalComputeOperator({
-    lifecyclePath: deps.computeNodeLifecyclePath ?? hostConfiguration.lifecyclePath,
-    journalDirectory: localComputeJournalDirectory,
-    run: runComputeCommand,
-    ...(deps.confirmLocalDisposal ? { confirm: deps.confirmLocalDisposal } : {}),
+  const computeNodeDataDir = dirname(deps.secureSessionFilePath);
+  const isolatedTestSandbox = process.env.NODE_ENV === "test" && !deps.computeNodeHome;
+  const computeNodeHome =
+    deps.computeNodeHome ??
+    (isolatedTestSandbox ? join(computeNodeDataDir, "e2e-home") : homedir());
+  const computeNode = new LocalSandboxService({
+    dataDir: computeNodeDataDir,
+    homeDir: computeNodeHome,
+    clock,
+    ...(isolatedTestSandbox
+      ? {
+          runCommand: async () => ({ stdout: "", stderr: "" }),
+          isPidAlive: () => false,
+        }
+      : {}),
+    onStateChanged: (state) => nativeEventBus.emit(computeNodeStateChangedEvent, state),
+    log: (line) => deps.logger?.warn(line, { source: "compute-node" }),
   });
-  const computeNodeFilePath =
-    deps.computeNodeFilePath ??
-    join(dirname(deps.secureSessionFilePath), "compute-node-intent.json");
-  const sharedHostPreparation = new AgentVMMHostPreparation(
-    hostConfiguration.sourcePath
-      ? resolveHostConfiguration("prod", process.env, computeNodeHome)
-      : hostConfiguration,
-    runComputeCommand,
-    fetch,
-    clock
-  );
-  const hostPreparation = hostConfiguration.sourcePath
-    ? new AgentVMMHostPreparation(hostConfiguration, runComputeCommand, fetch, clock)
-    : sharedHostPreparation;
-  const computeNode = new AccountComputeNodeService(
-    {
-      adapter:
-        deps.computeNodeAdapter ??
-        new AgentVMMCommandAdapter(
-          deps.computeNodeLifecyclePath ?? hostConfiguration.lifecyclePath,
-          runComputeCommand
-        ),
-      ...(!deps.computeNodeAdapter && !deps.computeNodeLifecyclePath
-        ? {
-            preparation: hostPreparation,
-          }
-        : {}),
-      clock,
-      filePath: computeNodeFilePath,
-      onStateChanged: (state) =>
-        nativeEventBus.emit(computeNodeStateChangedEvent, state),
-      installAuthorization,
-      log: (line) => deps.logger?.warn(line, { source: "compute-node" }),
-    },
-    session.state(),
-    localCompute,
-    new LocalHostMaintenance(
-      sharedHostPreparation,
-      join(computeNodeHome, "Library", "Application Support", "Agent VMM Maintenance"),
-      runComputeCommand,
-      deps.confirmHostMaintenance,
-      localCompute,
-      undefined,
-      clock,
-      (line) => deps.logger?.warn(line, { source: "compute-node-maintenance" })
-    )
-  );
-  computeNodeSession = computeNode;
-  const stopNetworkRecovery = deps.onNetworkRecovered?.(() =>
-    computeNode.networkRecovered()
-  );
+  await computeNode.start();
   const surfaces = new NativeSurfaceService({
     getNativeInfo: () => nativeInfo.info(),
     getNotchStatus: () => deps.notch.status(),
@@ -2939,8 +2860,8 @@ export async function createElectronMainContext(
       // Workspace connector children must not outlive Main; stop them before
       // the snapshot store and Session credential gate go away.
       await connectorRuntime.close();
+      await computeNode.dispose();
       stopDriveChanges?.();
-      stopNetworkRecovery?.();
       stopActiveWorkspaceWatch?.();
       await teamBrowserPartitions.flush();
       await synchronicity.close();
@@ -2983,8 +2904,9 @@ export async function createElectronMainContext(
           connectorsRootDir,
           synchronicityDataDir,
           recordingsDir,
-          computeNodeFilePath,
-          localComputeJournalDirectory,
+          join(computeNodeDataDir, "local-sandbox.json"),
+          join(computeNodeDataDir, "vmm"),
+          join(computeNodeDataDir, "e2e-home"),
           airDropDataDir,
           clientControlArtifactRoot,
           browserSitePermissionsPath,

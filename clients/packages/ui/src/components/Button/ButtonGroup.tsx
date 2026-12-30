@@ -1,5 +1,13 @@
-import { useState, type ReactNode } from "react";
-import { PlaceholderIcon } from "../icons";
+import { useCommaMessages } from "@comma/i18n/react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { ChevronLeftSmallIcon, ChevronRightSmallIcon, PlaceholderIcon } from "../icons";
 import { cx } from "../utils";
 import { SegmentedIndicator, useSegmentedIndicator } from "./SegmentedIndicator";
 
@@ -22,6 +30,10 @@ export interface ButtonGroupProps {
   variant?: "outline" | "segmented";
   /** `pill` draws a segmented track, its chosen part and each part as full pills. */
   shape?: "rounded" | "pill";
+  /** Keep segmented items on a single non-wrapping line (tightened padding, horizontal scroll on overflow). */
+  singleLine?: boolean;
+  /** Tighter horizontal padding for narrow widget tiles (e.g. 5 short tabs in 328px). */
+  compact?: boolean;
   className?: string;
   "aria-label"?: string;
 }
@@ -34,9 +46,12 @@ export const ButtonGroup = ({
   size = "normal",
   variant = "outline",
   shape = "rounded",
+  singleLine = false,
+  compact = false,
   className,
   "aria-label": ariaLabel,
 }: ButtonGroupProps) => {
+  const messages = useCommaMessages();
   const [internalValue, setInternalValue] = useState<string | undefined>(
     () => defaultValue
   );
@@ -55,18 +70,91 @@ export const ButtonGroup = ({
     onChange?.(id);
   };
 
-  return (
+  const single = segmented && singleLine;
+  const tight = single && (compact || items.length >= 4);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState({ left: false, right: false });
+
+  const updateOverflow = useCallback(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+    const left = scroller.scrollLeft > 1;
+    const right = maxScroll > 1 && scroller.scrollLeft < maxScroll - 1;
+    setOverflow((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right }
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!single) return;
+    updateOverflow();
+    const scroller = scrollRef.current;
+    if (!scroller || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => updateOverflow());
+    ro.observe(scroller);
+    if (scroller.firstElementChild) {
+      ro.observe(scroller.firstElementChild);
+    }
+    return () => ro.disconnect();
+  }, [single, items.length, updateOverflow]);
+
+  const scrollByDirection = useCallback(
+    (dir: -1 | 1) => {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      const step = Math.max(Math.round(scroller.clientWidth * 0.7), 80);
+      const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+      const target = Math.max(0, Math.min(maxScroll, scroller.scrollLeft + dir * step));
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (typeof scroller.scrollTo === "function") {
+        scroller.scrollTo({
+          left: target,
+          behavior: reduced ? "auto" : "smooth",
+        });
+      } else {
+        scroller.scrollLeft = target;
+      }
+      updateOverflow();
+    },
+    [updateOverflow]
+  );
+
+  useEffect(() => {
+    if (!single) return;
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const activeBtn = scroller.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (!activeBtn) return;
+    const sRect = scroller.getBoundingClientRect();
+    const bRect = activeBtn.getBoundingClientRect();
+    if (sRect.width <= 0 || bRect.width <= 0) return;
+    const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+    const edgeInset = maxScroll > 1 ? 30 : 2;
+    if (bRect.right > sRect.right - edgeInset) {
+      scroller.scrollLeft += bRect.right - sRect.right + edgeInset;
+    } else if (bRect.left < sRect.left + edgeInset) {
+      scroller.scrollLeft -= sRect.left - bRect.left + edgeInset;
+    }
+    updateOverflow();
+  }, [single, selected, items.length, updateOverflow]);
+
+  const fieldset = (
     <fieldset
       aria-label={ariaLabel}
       className={cx(
         "m-0 inline-flex min-w-0",
         segmented
           ? cx(
-              "comma-segmented-track flex-wrap items-center gap-xxs border-0 bg-quaternary p-xxs dark:bg-secondary",
+              "comma-segmented-track items-center gap-xxs border-0 bg-quaternary p-xxs dark:bg-secondary",
+              single ? "w-max min-w-full flex-nowrap" : "flex-wrap",
               pill ? "rounded-full" : "rounded-lg"
             )
           : "overflow-hidden rounded-md border border-primary p-0 shadow-xs",
-        className
+        !single && className
       )}
       data-segmented-ready={segmented && ready ? "true" : undefined}
       ref={segmented ? containerRef : undefined}
@@ -91,11 +179,13 @@ export const ButtonGroup = ({
             aria-pressed={isCurrent}
             onClick={() => handleSelect(item.id)}
             className={cx(
-              "inline-flex items-center justify-center gap-2 text-sm transition-colors",
+              "inline-flex items-center justify-center gap-2 transition-colors",
+              tight ? "text-xs" : "text-sm",
+              single && "flex-1 shrink-0 whitespace-nowrap",
               size === "medium"
                 ? cx(
                     "py-1 font-medium",
-                    pill ? "px-3.5" : "px-3",
+                    tight ? "px-2" : single ? "px-2.5" : pill ? "px-3.5" : "px-3",
                     segmented ? "min-h-7" : "min-h-8"
                   )
                 : "min-h-8 px-3 py-1.5 font-semibold",
@@ -137,5 +227,64 @@ export const ButtonGroup = ({
         );
       })}
     </fieldset>
+  );
+
+  if (!single) return fieldset;
+  const scrollMask =
+    overflow.left && overflow.right
+      ? "linear-gradient(to right, transparent 0px, transparent 18px, black 42px, black calc(100% - 42px), transparent calc(100% - 18px), transparent 100%)"
+      : overflow.left
+        ? "linear-gradient(to right, transparent 0px, transparent 18px, black 42px, black 100%)"
+        : overflow.right
+          ? "linear-gradient(to right, black 0px, black calc(100% - 42px), transparent calc(100% - 18px), transparent 100%)"
+          : undefined;
+  return (
+    <div
+      className={cx(
+        "relative max-w-full min-w-0 overflow-hidden bg-quaternary dark:bg-secondary",
+        pill ? "rounded-full" : "rounded-lg",
+        className
+      )}
+    >
+      <div
+        ref={scrollRef}
+        data-segmented-scroll
+        onScroll={updateOverflow}
+        style={
+          scrollMask
+            ? { maskImage: scrollMask, WebkitMaskImage: scrollMask }
+            : undefined
+        }
+        className="max-w-full min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        {fieldset}
+      </div>
+      {overflow.left ? (
+        <div className="pointer-events-none absolute inset-y-0 left-0 z-10 flex w-6 items-center">
+          <button
+            type="button"
+            aria-label={messages.shell_tab_scroll_left()}
+            data-segmented-scroll-prev
+            onClick={() => scrollByDirection(-1)}
+            className="pointer-events-auto inline-flex h-full w-6 items-center justify-center text-secondary transition-colors hover:text-primary focus-visible:outline-none"
+          >
+            <ChevronLeftSmallIcon className="size-3.5" aria-hidden />
+          </button>
+        </div>
+      ) : null}
+      {overflow.right ? (
+        <div className="pointer-events-none absolute inset-y-0 right-0 z-10 flex w-6 items-center justify-end">
+          <button
+            type="button"
+            aria-label={messages.shell_tab_scroll_right()}
+            data-segmented-scroll-next
+            onClick={() => scrollByDirection(1)}
+            className="pointer-events-auto inline-flex h-full w-6 items-center justify-center text-secondary transition-colors hover:text-primary focus-visible:outline-none"
+          >
+            <ChevronRightSmallIcon className="size-3.5" aria-hidden />
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 };

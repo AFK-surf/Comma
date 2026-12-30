@@ -1334,7 +1334,7 @@ export class Chat {
               groupId: made.group_id,
               conversationId: made.task_id,
             })),
-            Effect.mapError((failure) => refusedWithWhy(failure))
+            Effect.mapError((failure) => refusedWithWhy(failure, this.locale))
           );
         }
       ),

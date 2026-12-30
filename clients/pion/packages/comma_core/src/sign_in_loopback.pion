@@ -134,7 +134,7 @@ fn Core::loop_start(self : Core, kind : String, workspace : String, provider : S
     return self.loop_fail(f, if provider == "" { "invalid" } else { "authorization_expired" })
   }
   f.timer = self.set_timer(Timer::Loopback(n), if kind == "subscription" { SUBSCRIPTION_WAIT_MS } else { TOKENDANCE_WAIT_MS })
-  self.emit(Effect::LoopbackListen(n, at.0, at.1, at.2, self.config.url_scheme))
+  self.emit(Effect::LoopbackListen(n, at.0, at.1, at.2, self.config.url_scheme, self.page_locale))
   self.loop_show(f, "", true)
 }
 

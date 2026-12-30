@@ -1,0 +1,146 @@
+// HTTP route allowlist (`served_to_owner`), path validation, and header sanitization.
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/mesh/comma.ts (`servedToOwner`, `HOP`, `answer`)
+
+fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  let n = s.length()
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    if c >= 97 && c <= 122 {
+      sb.write_byte((c - 32) as Byte)
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+/// Split `/path?a=1&b=2` into `("/path", "?a=1&b=2")` (or `(path, "")`).
+pub fn split_path_query(path : String) -> (String, String) {
+  let n = path.length()
+  for i in 0..<n {
+    if path.code_unit_at(i) == 63 {
+      return (path.slice(0, i), path.slice(i, n))
+    }
+  }
+  (path, "")
+}
+
+/// Reject paths that do not start with `/` or contain `..`.
+pub fn is_valid_mesh_path(path : String) -> Bool {
+  path.starts_with("/") && !path.contains("..")
+}
+
+fn non_empty_path_segments(clean : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = clean.length()
+  let mut start = 0
+  for i in 0..<n {
+    if clean.code_unit_at(i) == 47 {
+      if i > start {
+        out.push(clean.slice(start, i))
+      }
+      start = i + 1
+    }
+  }
+  if n > start {
+    out.push(clean.slice(start, n))
+  }
+  out
+}
+
+/// Strict owner route allowlist for device-mesh (1:1 with `servedToOwner` in `systems/station/src/mesh/comma.ts`).
+/// Machine-wide admin surfaces (connects, accounts, updates, previews, config) are never allowed.
+pub fn served_to_owner(method : String, path : String) -> Bool {
+  let m = ascii_upper(method)
+  let (clean, _) = split_path_query(path)
+  if !is_valid_mesh_path(clean) {
+    return false
+  }
+  let segs = non_empty_path_segments(clean)
+  if m == "GET" {
+    if clean == "/overview" || clean == "/events" || clean == "/chats" || clean == "/sessions" || clean == "/threads" || clean == "/jobs" {
+      return true
+    }
+    if segs.length() == 2 {
+      return segs[0] == "sessions" || segs[0] == "threads" || segs[0] == "jobs"
+    }
+    if segs.length() == 3 {
+      if segs[0] == "sessions" {
+        return segs[2] == "timeline" || segs[2] == "files" || segs[2] == "parts" || segs[2] == "poster" || segs[2] == "widget-state"
+      }
+      if segs[0] == "threads" {
+        return segs[2] == "entries"
+      }
+      if segs[0] == "jobs" {
+        return segs[2] == "log"
+      }
+    }
+    return false
+  }
+  if m == "POST" {
+    if clean == "/sessions" || clean == "/threads" || clean == "/uploads" || clean == "/uploads/parts" {
+      return true
+    }
+    if segs.length() == 3 {
+      if segs[0] == "sessions" {
+        return segs[2] == "stop" || segs[2] == "evict" || segs[2] == "warm" || segs[2] == "settings" || segs[2] == "archive"
+      }
+      if segs[0] == "threads" {
+        return segs[2] == "messages" || segs[2] == "sessions" || segs[2] == "run" || segs[2] == "archive"
+      }
+      if segs[0] == "jobs" {
+        return segs[2] == "stop"
+      }
+    }
+    return false
+  }
+  if m == "PUT" {
+    if segs.length() == 3 && segs[0] == "threads" {
+      return segs[2] == "status" || segs[2] == "labels" || segs[2] == "title" || segs[2] == "read" || segs[2] == "dismissed" || segs[2] == "closed-card"
+    }
+    return false
+  }
+  if m == "DELETE" {
+    if segs.length() == 2 && segs[0] == "sessions" {
+      return true
+    }
+    if segs.length() == 3 {
+      if segs[0] == "sessions" {
+        return segs[2] == "archive" || segs[2] == "jobs"
+      }
+      if segs[0] == "threads" {
+        return segs[2] == "archive"
+      }
+    }
+    return false
+  }
+  false
+}
+
+fn is_stripped_request_header(lower_name : String) -> Bool {
+  lower_name == "connection" ||
+  lower_name == "keep-alive" ||
+  lower_name == "proxy-connection" ||
+  lower_name == "transfer-encoding" ||
+  lower_name == "upgrade" ||
+  lower_name == "te" ||
+  lower_name == "trailer" ||
+  lower_name == "host" ||
+  lower_name == "content-length" ||
+  lower_name.starts_with("x-comma-station-") ||
+  lower_name.starts_with("x-ember-")
+}
+
+/// Strip hop-by-hop headers and station-internal identity headers (`x-comma-station-*`, `x-ember-*`).
+pub fn sanitize_request_headers(headers : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for h in headers {
+    let lower = ascii_lower(h.0)
+    if !is_stripped_request_header(lower) {
+      out.push(h)
+    }
+  }
+  out
+}

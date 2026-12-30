@@ -1,0 +1,922 @@
+// Deterministic unit + fake-CLI tests for PR 2a-1B-min host_connects actor & notification layer:
+// 1. `subscribe_chats_changed` post-commit, real SQLite trigger rollback zero-notify, auto-prune, Codex `fast` args.
+// 2. P1-1: Desktop stop interrupts running turn -> `idle` (not `stopped`), no concurrent double-run,
+//    subsequent `LocalTaskSay` runs cleanly with ONLY the new message.
+// 3. P1-2: Stop DB rollback (SQLite trigger) -> returns `Err` with ZERO cancel side effects; original turn completes.
+// 4. P1-3: `recovery_pending` and `closing` fail-closed on both `stop_session` and `run_mesh_write`.
+// 5. P1-4: `finish_turn` `task_index` UPDATE failure once -> queued in `pending_finishes`, retried on wake,
+//    session returns to `idle`, `task_index` transitions to `needs_review`, subsequent turn runs cleanly.
+
+fn min_wait_file(w : World, path : String, timeout_ms : Int64) -> Bool {
+  let ch : Channel[Unit] = Channel::new(1)
+  let mut waited = 0L
+  while waited < timeout_ms {
+    match fs::stat(w, path) {
+      Ok(_) => return true
+      Err(_) => ()
+    }
+    let _ = ch.recv_timeout(20L)
+    waited = waited + 20L
+  }
+  false
+}
+
+fn min_wait_session_state(data_dir : String, skey : String, want_state : String, timeout_ms : Int64) -> Bool {
+  let ch : Channel[Unit] = Channel::new(1)
+  let db_path = coding_join(data_dir, "station.db")
+  let mut waited = 0L
+  while waited < timeout_ms {
+    match sql_db::Db::create_isolated(db_path, wait_ms=1000) {
+      Ok(d) => {
+        let mut st = ""
+        let _ = d.each_row_args(
+          "SELECT state FROM pion_turn_sessions WHERE session_key = ? LIMIT 1",
+          [sql_db::SqlArg::Str(skey)],
+          fn(c : sql_db::RowCursor) { st = c.str(0) },
+        )
+        let _ = d.close()
+        if st == want_state {
+          return true
+        }
+      }
+      Err(_) => ()
+    }
+    let _ = ch.recv_timeout(25L)
+    waited = waited + 25L
+  }
+  false
+}
+
+fn min_exec_sql(data_dir : String, sql : String) -> Unit {
+  let db_path = coding_join(data_dir, "station.db")
+  let d = match sql_db::Db::create_isolated(db_path, wait_ms=2000) {
+    Ok(v) => v
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  match d.run_args(sql, []) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = d.close()
+      panic("sql failed (" + sql + "): " + e.message)
+    }
+  }
+  let _ = d.close()
+}
+
+fn min_read_session_state_gen(data_dir : String, skey : String) -> (String, Int64) {
+  let db_path = coding_join(data_dir, "station.db")
+  let d = match sql_db::Db::create_isolated(db_path, wait_ms=2000) {
+    Ok(v) => v
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  let mut st = ""
+  let mut gen = -1L
+  let _ = d.each_row_args(
+    "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ? LIMIT 1",
+    [sql_db::SqlArg::Str(skey)],
+    fn(c : sql_db::RowCursor) {
+      st = c.str(0)
+      gen = c.raw_i64(1)
+    },
+  )
+  let _ = d.close()
+  (st, gen)
+}
+
+fn min_read_task_index_json(data_dir : String, addr : String) -> String {
+  let db_path = coding_join(data_dir, "station.db")
+  let d = match sql_db::Db::create_isolated(db_path, wait_ms=2000) {
+    Ok(v) => v
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  let mut body = ""
+  let _ = d.each_row_args(
+    "SELECT ti.json FROM task_index ti JOIN threads t ON t.id = ti.thread WHERE (t.channel || '/' || t.thread_ts) = ? LIMIT 1",
+    [sql_db::SqlArg::Str(addr)],
+    fn(c : sql_db::RowCursor) { body = c.str(0) },
+  )
+  let _ = d.close()
+  body
+}
+
+/// Writes a gated fake Claude CLI for PR 2a-1B-min lifecycle tests.
+/// - `mode == "hold_first_then_complete"`:
+///     invocation 1 (when `prompts_log` is empty): touches `ready_file`, waits for `release_file` (or SIGTERM).
+///     invocation 2+ (when `prompts_log` already has a line): posts `all_done` and exits 0.
+/// - `mode == "hold_then_post_done"`:
+///     touches `ready_file`, waits for `release_file`, then posts `all_done` and exits 0.
+/// - `mode == "post_done_then_hold_exit"`:
+///     posts `all_done`, touches `ready_file`, waits for `release_file`, then emits result and exits 0.
+fn min_write_gated_claude(
+  w : World,
+  dir : String,
+  name : String,
+  mode : String,
+  prompts_log : String,
+  ready_file : String,
+  release_file : String,
+) -> String {
+  let py_body =
+  "import json, os, re, signal, sys, threading, urllib.request\n" +
+  "sid = ''\n" +
+  "mcp_file = ''\n" +
+  "args = sys.argv[1:]\n" +
+  "i = 0\n" +
+  "while i < len(args):\n" +
+  "    a = args[i]\n" +
+  "    if a.startswith('--session-id='):\n" +
+  "        sid = a[len('--session-id='):]\n" +
+  "    elif a.startswith('--resume='):\n" +
+  "        sid = a[len('--resume='):]\n" +
+  "    elif a == '--mcp-config' and i + 1 < len(args):\n" +
+  "        i += 1\n" +
+  "        mcp_file = args[i]\n" +
+  "    i += 1\n" +
+  "with open(mcp_file, 'r', encoding='utf-8') as f:\n" +
+  "    cfg = json.load(f)\n" +
+  "srv = next(iter(cfg['mcpServers'].values()))\n" +
+  "url = srv['url']\n" +
+  "headers = {}\n" +
+  "for k, v in srv.get('headers', {}).items():\n" +
+  "    headers[k] = re.sub(r'\\$\\{([^}]+)\\}', lambda m: os.environ.get(m.group(1), ''), v)\n" +
+  "headers['Content-Type'] = 'application/json'\n" +
+  "rpc_id = 0\n" +
+  "def mcp_call(tool_name, arguments):\n" +
+  "    global rpc_id\n" +
+  "    rpc_id += 1\n" +
+  "    req_body = json.dumps({'jsonrpc': '2.0', 'id': rpc_id, 'method': 'tools/call', 'params': {'name': tool_name, 'arguments': arguments}}).encode('utf-8')\n" +
+  "    req = urllib.request.Request(url, data=req_body, headers=headers, method='POST')\n" +
+  "    with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+  "        data = json.loads(resp.read().decode('utf-8'))\n" +
+  "        if data.get('result', {}).get('isError'):\n" +
+  "            sys.stderr.write('MCP_ERR:' + json.dumps(data) + '\\n')\n" +
+  "            sys.exit(12)\n" +
+  "        return data['result']['content'][0]['text']\n" +
+  "def wait_release(path):\n" +
+  "    ev = threading.Event()\n" +
+  "    while not os.path.exists(path):\n" +
+  "        ev.wait(0.02)\n" +
+  "prompts_log = " + json::stringify(json::JsonValue::JStr(prompts_log)) + "\n" +
+  "ready_file = " + json::stringify(json::JsonValue::JStr(ready_file)) + "\n" +
+  "release_file = " + json::stringify(json::JsonValue::JStr(release_file)) + "\n" +
+  "mode = " + json::stringify(json::JsonValue::JStr(mode)) + "\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line:\n" +
+  "        continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    if msg.get('type') != 'user':\n" +
+  "        continue\n" +
+  "    prompt_text = msg['message']['content'][0]['text']\n" +
+  "    prev_count = 0\n" +
+  "    if os.path.exists(prompts_log):\n" +
+  "        with open(prompts_log, 'r', encoding='utf-8') as rf:\n" +
+  "            prev_count = sum(1 for _ in rf)\n" +
+  "    with open(prompts_log, 'a', encoding='utf-8') as lf:\n" +
+  "        lf.write(json.dumps({'inv': prev_count + 1, 'prompt': prompt_text}) + '\\n')\n" +
+  "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)\n" +
+  "    if mode == 'hold_first_then_complete':\n" +
+  "        if prev_count == 0:\n" +
+  "            if hasattr(signal, 'SIGTERM'):\n" +
+  "                signal.signal(signal.SIGTERM, lambda *_: None)\n" +
+  "            with open(ready_file, 'w', encoding='utf-8') as rf:\n" +
+  "                rf.write('ready')\n" +
+  "            wait_release(release_file)\n" +
+  "            sys.exit(0)\n" +
+  "        else:\n" +
+  "            mcp_call('chat_post', {'text': 'turn 2 done', 'kind': 'all_done', 'done': 'turn 2 completed'})\n" +
+  "    elif mode == 'hold_then_post_done':\n" +
+  "        if hasattr(signal, 'SIGTERM'):\n" +
+  "            signal.signal(signal.SIGTERM, lambda *_: None)\n" +
+  "        with open(ready_file, 'w', encoding='utf-8') as rf:\n" +
+  "            rf.write('ready')\n" +
+  "        wait_release(release_file)\n" +
+  "        mcp_call('chat_post', {'text': 'survived failed stop', 'kind': 'all_done', 'done': 'completed after rollback'})\n" +
+  "    elif mode == 'post_done_then_hold_exit':\n" +
+  "        if prev_count == 0:\n" +
+  "            mcp_call('chat_post', {'text': 'work finished', 'kind': 'all_done', 'done': 'ready for finish_turn'})\n" +
+  "            with open(ready_file, 'w', encoding='utf-8') as rf:\n" +
+  "                rf.write('posted')\n" +
+  "            wait_release(release_file)\n" +
+  "        else:\n" +
+  "            mcp_call('chat_post', {'text': 'second turn ok', 'kind': 'all_done', 'done': 'second turn completed'})\n" +
+  "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': sid, 'result': 'ok'}), flush=True)\n" +
+  "    break\n" +
+  "sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, name, py_body)[0]
+}
+
+test "PR 2a-1B-min 3: subscribe_chats_changed post-commit, real SQLite rollback zero-notify, auto-prune, Codex fast args" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "hub-min-notify-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let hub = acquire_station_data_hub(tmp)
+
+  // Fail closed before runtime is started.
+  match hub.stop_session("sess-missing") {
+    Err(msg) => assert(msg == "tasks engine is not ready", "unexpected stop_session err: " + msg)
+    Ok(_) => panic("stop_session must fail closed before runtime starts")
+  }
+  match hub.run_mesh_write(MeshWriteOp::Custom("noop", "{}")) {
+    Err(msg) => assert(msg == "tasks engine is not ready", "unexpected run_mesh_write err: " + msg)
+    Ok(_) => panic("run_mesh_write must fail closed before runtime starts")
+  }
+
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let ch_live : Channel[Option[String]] = Channel::new(8)
+  let ch_closed : Channel[Option[String]] = Channel::new(8)
+  let id_live = hub.subscribe_chats_changed(ch_live)
+  let _id_closed = hub.subscribe_chats_changed(ch_closed)
+  ch_closed.close()
+
+  let gen0 = hub.chats_changed_generation()
+
+  // P2-3: Real SQLite transaction rollback via trigger must NOT fire `chats_changed`.
+  min_exec_sql(
+    tmp,
+    "CREATE TRIGGER fail_threads_ins BEFORE INSERT ON threads BEGIN SELECT RAISE(ABORT, 'injected_tx_rollback'); END;",
+  )
+  match hub.run_mesh_write(
+    MeshWriteOp::OpenLocalPage(
+      "CHAT",
+      "1700000009.000000",
+      Some("Rollback Test"),
+      Some("sess-rollback-1"),
+      tmp,
+    ),
+  ) {
+    Err(msg) => assert(msg.contains("injected_tx_rollback"), "unexpected rollback err: " + msg)
+    Ok(_) => panic("expected real SQLite trigger rollback err")
+  }
+  assert(hub.chats_changed_generation() == gen0, "real SQLite rollback must not bump chats_changed_generation")
+  match ch_live.recv_timeout(0L) {
+    Err(_) => ()
+    Ok(_) => panic("real SQLite rollback must not emit chats_changed event")
+  }
+  min_exec_sql(tmp, "DROP TRIGGER fail_threads_ins;")
+
+  // Successful `run_mesh_write` fires post-commit and auto-prunes `ch_closed`.
+  match hub.run_mesh_write(
+    MeshWriteOp::OpenLocalPage(
+      "CHAT",
+      "1700000009.000001",
+      Some("Notify Test"),
+      Some("sess-notify-1"),
+      tmp,
+    ),
+  ) {
+    Ok(p) => assert(p.contains("thread_id"), "unexpected payload: " + p)
+    Err(e) => panic("run_mesh_write failed: " + e)
+  }
+  assert(hub.chats_changed_generation() == gen0 + 1, "expected 1 post-commit notification")
+  assert(ch_live.recv_timeout(2000L) == Ok(Some(None)), "event must be None (local ember)")
+
+  // Verify `ch_closed` was auto-pruned (only `id_live` remains).
+  let remaining = hub.chats_changed_listeners.with_lock(fn(m) { m.length() })
+  assert(remaining == 1, "closed subscriber channel must be auto-pruned, remaining=" + remaining.to_string())
+
+  hub.unsubscribe_chats_changed(id_live)
+  let after_unsub = hub.chats_changed_listeners.with_lock(fn(m) { m.length() })
+  assert(after_unsub == 0, "unsubscribe must remove live listener")
+
+  // P2-3: Verify Codex `fast` passes real `-c service_tier="fast"` CLI args only when `fast == Some(true)`.
+  let empty_slots : Array[station_tasks_core::TaskSlotInfo] = []
+  let launch_codex = station_tasks_core::TaskLaunch::{
+    session: "sess-codex-fast-check",
+    peer: "",
+    task: "CHAT/1700000009.000001",
+    generation: 1L,
+    address: "CHAT/1700000009.000001",
+    runtime: "codex",
+    model: Some("default"),
+    effort: None,
+    workspace: tmp,
+    cwd: tmp,
+    profile: "default",
+    resume: None,
+    prompt: "hi",
+    through: 1L,
+    slots: empty_slots.to_imm(),
+  }
+  let binding_codex = TaskBinding::{
+    workspace: tmp,
+    launch: launch_codex,
+    token: "tok-codex-fast",
+    cancel: AtomicInt::new(0),
+    revoked: AtomicInt::new(0),
+    posted: AtomicInt::new(0),
+    declared: AtomicInt::new(0),
+  }
+  let shares = hub.shares
+  let ov = empty_task_runner_test_overrides()
+  let prep_fast = match prepare_agent_launch(w, tmp, binding_codex, shares, ov, fast=Some(true)) {
+    Ok(p) => p
+    Err(e) => panic("prepare_agent_launch fast=true failed: " + e)
+  }
+  let mut found_fast_flag = false
+  for i in 0..<prep_fast.extra_args.length() {
+    if i + 1 < prep_fast.extra_args.length() && prep_fast.extra_args[i] == "-c" && prep_fast.extra_args[i + 1] == "service_tier=\"fast\"" {
+      found_fast_flag = true
+    }
+  }
+  assert(found_fast_flag, "codex fast=Some(true) must pass -c service_tier=\"fast\"")
+
+  let prep_normal = match prepare_agent_launch(w, tmp, binding_codex, shares, ov, fast=Some(false)) {
+    Ok(p) => p
+    Err(e) => panic("prepare_agent_launch fast=false failed: " + e)
+  }
+  for a in prep_normal.extra_args {
+    assert(!a.contains("service_tier"), "codex fast=Some(false) must not pass service_tier: " + a)
+  }
+
+  hub_guard.stop_and_join()
+
+  // Fail closed after runtime is released.
+  match hub.stop_session("sess-missing") {
+    Err(msg) => assert(msg == "tasks engine is not ready", "expected not ready after stop: " + msg)
+    Ok(_) => panic("stop_session must fail closed after stop")
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "PR 2a-1B-min 4: P1-1 interrupt->idle + resume only new msg, P1-2 stop rollback zero side effects" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "hub-min-p112-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let ws_dir = coding_join(tmp, "ws")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, ws_dir) is Ok(()), "mkdir ws")
+
+  // Seed local ember session with runtime = claude.
+  let addr = "CHAT/1700000011.000001"
+  let skey = "sess-min-interrupt-1"
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_011_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed failed: " + e)
+  }
+  assert(
+    seed.open_local_page("CHAT", "1700000011.000001", session_key=Some(skey), runtime="claude", workspace=ws_dir) is Ok(_),
+    "seed open_local_page failed",
+  )
+  let _ = seed.close()
+
+  let prompts_log = coding_join(tmp, "prompts_p11.jsonl")
+  let ready1 = coding_join(tmp, "ready_p11")
+  let release1 = coding_join(tmp, "release_p11")
+  let fake_claude = min_write_gated_claude(w, tmp, "fake_p11", "hold_first_then_complete", prompts_log, ready1, release1)
+
+  let hub = acquire_station_data_hub(data_dir)
+  hub.set_test_claude_bin(Some(fake_claude))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // Turn 1 starts on msg A and holds on `release1`.
+  assert(
+    hub.run_mesh_write(
+      MeshWriteOp::LocalTaskSay(
+        "alice@example.com",
+        "{\"task\":\"" + addr + "\",\"key\":\"k-p11-1\",\"text\":\"first message before stop\"}",
+      ),
+    ) is Ok(_),
+    "LocalTaskSay 1 failed",
+  )
+  assert(min_wait_file(w, ready1, 10000L), "turn 1 did not reach ready_file")
+  let (st_run, gen_run) = min_read_session_state_gen(data_dir, skey)
+  assert(st_run == "running", "turn 1 must be running, got " + st_run)
+
+  // P1-1: While turn 1 (A) is still running, enqueue msg B (`in_flight_gen IS NULL`), then `-stop`.
+  match hub.run_mesh_write(
+    MeshWriteOp::LocalTaskSay(
+      "alice@example.com",
+      "{\"task\":\"" + addr + "\",\"key\":\"k-p11-2\",\"text\":\"queued message B before stop\"}",
+    ),
+  ) {
+    Ok(p) => assert(p.contains("\"seq\":"), "LocalTaskSay B must return seq: " + p)
+    Err(e) => panic("LocalTaskSay B failed: " + e)
+  }
+
+  // Install cross-platform deterministic barrier right before `Finished` is sent to the actor
+  // (works identically on Windows where process kill ignores SIGTERM).
+  let p11_arrived : Channel[Unit] = Channel::new(1)
+  let p11_release : Channel[Unit] = Channel::new(1)
+  set_test_before_finished_barrier(skey, Some((p11_arrived, p11_release)))
+
+  // Stop interrupts running turn A -> `idle` (NOT `stopped`), bumps gen, preserves queued msg B!
+  match hub.run_mesh_write(MeshWriteOp::StopSession(skey)) {
+    Ok(p) => assert(p == "{\"stopped\":true}", "expected stopped=true, got " + p)
+    Err(e) => panic("StopSession failed: " + e)
+  }
+  let (st_after, gen_after) = min_read_session_state_gen(data_dir, skey)
+  assert(st_after == "idle", "after stop session must be idle (not stopped), got " + st_after)
+  assert(gen_after == gen_run + 1L, "after stop generation must bump")
+
+  // Idle stop returns stopped=false with zero side effects.
+  match hub.run_mesh_write(MeshWriteOp::StopSession(skey)) {
+    Ok(p) => assert(p == "{\"stopped\":false}", "idle stop must return stopped=false, got " + p)
+    Err(e) => panic("idle StopSession failed: " + e)
+  }
+
+  // Let fake CLI exit (on Windows it was already killed), then wait until pump reaches the
+  // pre-Finished barrier so `active` is deterministically guaranteed to still hold old binding A.
+  assert(fs::write_file(w, release1, "exit".to_bytes()) is Ok(()), "write release1 failed")
+  assert(p11_arrived.recv_timeout(10000L) is Ok(_), "pump did not reach pre-Finished barrier for turn 1")
+
+  // Synchronous actor round-trip proves StopSession's `wake` already ran while A is still in `active`,
+  // and turn 2 MUST NOT have started concurrently!
+  assert(hub.hello_payload("sync-before-p11-finish") is Ok(_), "sync round-trip before Finished failed")
+  assert(
+    task_runner_read_lines(w, prompts_log).length() == 1,
+    "turn 2 must NOT start before old binding finishes",
+  )
+
+  // Release pre-Finished barrier -> actor removes old binding A, wakes, and starts turn 2 with ONLY msg B!
+  let _ = p11_release.send(())
+  let wait_p11 : Channel[Unit] = Channel::new(1)
+  let mut got_turn2 = false
+  for _ in 0..<200 {
+    if task_runner_read_lines(w, prompts_log).length() >= 2 {
+      got_turn2 = true
+      break
+    }
+    let _ = wait_p11.recv_timeout(50L)
+  }
+  assert(got_turn2, "turn 2 did not start after old binding exited")
+  assert(min_wait_session_state(data_dir, skey, "idle", 15000L), "turn 2 did not finish")
+  let (outcome2, declared2, detail2) = task_runner_query_last_turn(data_dir, skey)
+  assert(outcome2 == "completed", "turn 2 must complete after interrupt, got outcome=" + outcome2 + " detail=" + detail2)
+  assert(declared2 == "all_done", "turn 2 must declare all_done, got " + declared2)
+
+  let lines = task_runner_read_lines(w, prompts_log)
+  assert(lines.length() == 2, "expected 2 invocations in prompts_log, got " + lines.length().to_string())
+  let p2 = match json::parse(lines[1]) { Ok(v) => json_get_str(v, "prompt").unwrap_or(""); Err(_) => "" }
+  assert(p2.contains("queued message B before stop"), "turn 2 must receive queued msg B preserved across stop: " + p2)
+  assert(!p2.contains("first message before stop"), "turn 2 must NOT replay interrupted message A: " + p2)
+
+  // P1-2: Stop DB rollback via SQLite trigger scoped to `running -> idle` must NOT cancel the live running turn.
+  let prompts_p12 = coding_join(tmp, "prompts_p12.jsonl")
+  let ready2 = coding_join(tmp, "ready_p12")
+  let release2 = coding_join(tmp, "release_p12")
+  let fake_p12 = min_write_gated_claude(w, tmp, "fake_p12", "hold_then_post_done", prompts_p12, ready2, release2)
+  hub.set_test_claude_bin(Some(fake_p12))
+
+  assert(
+    hub.run_mesh_write(
+      MeshWriteOp::LocalTaskSay(
+        "alice@example.com",
+        "{\"task\":\"" + addr + "\",\"key\":\"k-p12-1\",\"text\":\"turn survives failed stop\"}",
+      ),
+    ) is Ok(_),
+    "LocalTaskSay p12 failed",
+  )
+  assert(min_wait_file(w, ready2, 10000L), "p12 turn did not reach ready_file")
+
+  min_exec_sql(
+    data_dir,
+    "CREATE TRIGGER fail_pts_upd BEFORE UPDATE ON pion_turn_sessions WHEN OLD.state = 'running' AND NEW.state = 'idle' BEGIN SELECT RAISE(ABORT, 'injected_stop_rollback'); END;",
+  )
+  match hub.stop_session(skey) {
+    Err(msg) => assert(msg.contains("injected_stop_rollback"), "unexpected stop rollback err: " + msg)
+    Ok(_) => panic("stop_session must return Err on SQLite rollback")
+  }
+  min_exec_sql(data_dir, "DROP TRIGGER fail_pts_upd;")
+
+  // Release the running turn: because stop rolled back, it was NOT cancelled and `chat_post` (Record) succeeds!
+  assert(fs::write_file(w, release2, "go".to_bytes()) is Ok(()), "write release2 failed")
+  assert(min_wait_session_state(data_dir, skey, "idle", 10000L), "p12 turn did not return to idle")
+  let (out_p12, dec_p12, det_p12) = task_runner_query_last_turn(data_dir, skey)
+  assert(out_p12 == "completed" && dec_p12 == "all_done", "p12 turn must complete cleanly after failed stop: outcome=" + out_p12 + " declared=" + dec_p12 + " detail=" + det_p12)
+
+  hub_guard.stop_and_join()
+  hub.set_test_claude_bin(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "PR 2a-1B-min 5: P1-3 recovery_pending/closing fail-closed, P1-4 finish_turn task_index failure retry" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "hub-min-p134-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let ws_dir = coding_join(tmp, "ws")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, ws_dir) is Ok(()), "mkdir ws")
+
+  let addr = "CHAT/1700000012.000001"
+  let skey = "sess-min-p134-1"
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_012_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed failed: " + e)
+  }
+  assert(
+    seed.open_local_page("CHAT", "1700000012.000001", session_key=Some(skey), runtime="claude", workspace=ws_dir) is Ok(_),
+    "seed open_local_page failed",
+  )
+  let _ = seed.close()
+
+  // P1-3 part 1: hold OS ownership so hub starts in `recovery_pending = true`.
+  let previous = match station_tasks_core::TaskDb::open(w, data_dir) {
+    Ok(db) => db
+    Err(e) => panic("open previous TaskDb failed: " + e)
+  }
+  assert(previous.try_acquire_ownership() is Ok(true), "previous owner must acquire ownership")
+
+  let hub = acquire_station_data_hub(data_dir)
+  let gen_before = hub.chats_changed_generation()
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub under owner_held failed: " + e)
+  }
+
+  match hub.stop_session(skey) {
+    Err(msg) => assert(msg == "tasks engine is not ready", "recovery_pending stop_session err: " + msg)
+    Ok(_) => panic("stop_session must fail closed during recovery_pending")
+  }
+  match hub.run_mesh_write(
+    MeshWriteOp::OpenLocalPage("CHAT", "1700000012.000099", Some("Blocked"), Some("sess-blocked"), ws_dir),
+  ) {
+    Err(msg) => assert(msg == "tasks engine is not ready", "recovery_pending run_mesh_write err: " + msg)
+    Ok(_) => panic("run_mesh_write must fail closed during recovery_pending")
+  }
+  assert(hub.chats_changed_generation() == gen_before, "recovery_pending rejection must not fire chats_changed")
+
+  // Release previous owner so hub takes ownership and becomes ready.
+  previous.release_ownership()
+  let _ = previous.close()
+  let wait_ch : Channel[Unit] = Channel::new(1)
+  let mut ready_ok = false
+  for _ in 0..<20 {
+    let _ = wait_ch.recv_timeout(200L)
+    match hub.run_mesh_write(
+      MeshWriteOp::OpenLocalPage("CHAT", "1700000012.000002", Some("After Recovery"), None, ws_dir),
+    ) {
+      Ok(_) => { ready_ok = true; break }
+      Err(_) => ()
+    }
+  }
+  assert(ready_ok, "hub did not become ready after previous owner released ownership")
+
+  // P1-4: finish_turn task_index UPDATE fails once -> queued in pending_finishes -> retried -> idle + needs_review -> next turn runs.
+  let prompts_p14 = coding_join(tmp, "prompts_p14.jsonl")
+  let posted_file = coding_join(tmp, "posted_p14")
+  let release_p14 = coding_join(tmp, "release_p14")
+  let fake_p14 = min_write_gated_claude(w, tmp, "fake_p14", "post_done_then_hold_exit", prompts_p14, posted_file, release_p14)
+  hub.set_test_claude_bin(Some(fake_p14))
+
+  assert(
+    hub.run_mesh_write(
+      MeshWriteOp::LocalTaskSay(
+        "alice@example.com",
+        "{\"task\":\"" + addr + "\",\"key\":\"k-p14-1\",\"text\":\"trigger finish_turn retry\"}",
+      ),
+    ) is Ok(_),
+    "LocalTaskSay p14-1 failed",
+  )
+  assert(min_wait_file(w, posted_file, 10000L), "p14 turn 1 did not post all_done")
+
+  // Inject single-table task_index UPDATE failure BEFORE the turn exits and calls finish_turn.
+  min_exec_sql(
+    data_dir,
+    "CREATE TRIGGER fail_ti_upd BEFORE UPDATE ON task_index BEGIN SELECT RAISE(ABORT, 'injected_ti_fail'); END;",
+  )
+  assert(fs::write_file(w, release_p14, "exit".to_bytes()) is Ok(()), "write release_p14 failed")
+
+  // Synchronously observe `Finished` ran and hit the trigger (bindings removed while session stays `running` in pending_finishes).
+  let mut in_pending_finishes = false
+  for _ in 0..<200 {
+    let bcnt = hub.tasks_runtime.with_lock(fn(slot) {
+      match slot.runtime {
+        Some(rt) => rt.door.runner.bindings.with_lock(fn(m) { m.length() })
+        None => -1
+      }
+    })
+    if bcnt == 0 {
+      in_pending_finishes = true
+      break
+    }
+    let _ = wait_ch.recv_timeout(20L)
+  }
+  assert(in_pending_finishes, "Finished did not run after fake CLI exit")
+  // Synchronous actor round-trip proves `Finished` completed its `finish_turn` attempt,
+  // hit the trigger, enqueued into `pending_finishes`, and returned to the loop before we inspect DB.
+  assert(hub.hello_payload("sync-after-finished") is Ok(_), "sync round-trip after Finished failed")
+  let (st_blocked, _) = min_read_session_state_gen(data_dir, skey)
+  assert(st_blocked == "running", "while task_index trigger blocks finish_turn, session must remain running; got " + st_blocked)
+
+  // P1-2 (R3): Drop trigger and continuously hammer non-wake `Hello` every 30ms (never giving a 100ms idle gap!).
+  // Monotonic deadline retry must still flush `pending_finishes`, returning session to `idle` and `needs_review`.
+  min_exec_sql(data_dir, "DROP TRIGGER fail_ti_upd;")
+  let mut flushed_under_load = false
+  for _ in 0..<100 {
+    assert(hub.hello_payload("peer-hammer") is Ok(_), "hello_payload failed during continuous load")
+    if min_read_session_state_gen(data_dir, skey).0 == "idle" {
+      flushed_under_load = true
+      break
+    }
+    let _ = wait_ch.recv_timeout(30L)
+  }
+  assert(flushed_under_load, "pending_finishes did not flush under continuous 30ms Hello traffic")
+  let ti_json = min_read_task_index_json(data_dir, addr)
+  assert(ti_json.contains("\"status\":\"needs_review\""), "after pending_finishes retry task_index must be needs_review: " + ti_json)
+
+  // Subsequent new message claims a new turn cleanly (proving session is not stuck in session_busy).
+  assert(
+    hub.run_mesh_write(
+      MeshWriteOp::LocalTaskSay(
+        "alice@example.com",
+        "{\"task\":\"" + addr + "\",\"key\":\"k-p14-2\",\"text\":\"next message after retry\"}",
+      ),
+    ) is Ok(_),
+    "LocalTaskSay p14-2 failed",
+  )
+  let mut got_two = false
+  for _ in 0..<200 {
+    if task_runner_read_lines(w, prompts_p14).length() >= 2 {
+      got_two = true
+      break
+    }
+    let _ = wait_ch.recv_timeout(50L)
+  }
+  assert(got_two, "subsequent message after finish_turn retry did not start turn 2")
+  assert(min_wait_session_state(data_dir, skey, "idle", 10000L), "turn 2 did not finish")
+
+  // P1-3 part 2 & P2-3: Directly exercise the actor's internal `closing` guard while `hub.tasks_runtime` is STILL `Some(rt)`.
+  let prompts_cls = coding_join(tmp, "prompts_cls.jsonl")
+  let ready_cls = coding_join(tmp, "ready_cls")
+  let release_cls = coding_join(tmp, "release_cls")
+  let fake_cls = min_write_gated_claude(w, tmp, "fake_cls", "hold_then_post_done", prompts_cls, ready_cls, release_cls)
+  hub.set_test_claude_bin(Some(fake_cls))
+  assert(
+    hub.run_mesh_write(
+      MeshWriteOp::LocalTaskSay(
+        "alice@example.com",
+        "{\"task\":\"" + addr + "\",\"key\":\"k-cls-1\",\"text\":\"hold during closing\"}",
+      ),
+    ) is Ok(_),
+    "LocalTaskSay closing failed",
+  )
+  assert(min_wait_file(w, ready_cls, 10000L), "closing turn did not start")
+
+  // Install cross-platform pre-Finished barrier so actor stays deterministically in `closing`
+  // with `active` non-empty and `hub.tasks_runtime == Some(rt)` on Linux, macOS, AND Windows.
+  let cls_arrived : Channel[Unit] = Channel::new(1)
+  let cls_release : Channel[Unit] = Channel::new(1)
+  set_test_before_finished_barrier(skey, Some((cls_arrived, cls_release)))
+
+  let ack_closing : Channel[Unit] = Channel::new(1)
+  let sent_shutdown = hub.tasks_runtime.with_lock(fn(slot) {
+    match slot.runtime {
+      Some(rt) => rt.cmd_ch.send(TasksRuntimeCmd::Shutdown(ack_closing))
+      None => false
+    }
+  })
+  assert(sent_shutdown, "failed to send Shutdown to live actor cmd_ch")
+  assert(fs::write_file(w, release_cls, "go".to_bytes()) is Ok(()), "write release_cls failed")
+  assert(cls_arrived.recv_timeout(10000L) is Ok(_), "pump did not reach pre-Finished barrier during closing")
+
+  // Both entrypoints must hit the actor's internal `closing` guard and return exact `task engine is closed`!
+  match hub.stop_session(skey) {
+    Err(msg) => assert(msg == "task engine is closed", "expected exact actor closing err for stop_session, got: " + msg)
+    Ok(_) => panic("stop_session must fail closed during actor closing")
+  }
+  match hub.run_mesh_write(
+    MeshWriteOp::OpenLocalPage("CHAT", "1700000012.000088", Some("Blocked Closing"), None, ws_dir),
+  ) {
+    Err(msg) => assert(msg == "task engine is closed", "expected exact actor closing err for run_mesh_write, got: " + msg)
+    Ok(_) => panic("run_mesh_write must fail closed during actor closing")
+  }
+  let _ = cls_release.send(())
+  assert(ack_closing.recv_timeout(10000L) is Ok(_), "actor Shutdown ack did not arrive")
+  hub_guard.stop_and_join()
+
+  hub.set_test_claude_bin(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "PR 2a-1B-min 6: failing pending_finishes on session B must NOT starve task.file download retry on session A" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "hub-min-dual-timer-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let ws_a = coding_join(tmp, "ws-a")
+  let ws_b = coding_join(tmp, "ws-b")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, ws_a) is Ok(()), "mkdir ws_a")
+  assert(coding_mkdir_p(w, ws_b) is Ok(()), "mkdir ws_b")
+
+  let addr_b = "CHAT/1700000016.000002"
+  let skey_b = "sess-dual-b"
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_016_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed failed: " + e)
+  }
+  let tid_b = match seed.open_local_page(
+    "CHAT",
+    "1700000016.000002",
+    session_key=Some(skey_b),
+    runtime="claude",
+    workspace=ws_b,
+  ) {
+    Ok(id) => id
+    Err(e) => panic("seed open_local_page B failed: " + e.message)
+  }
+  let _ = seed.close()
+
+  let prompts_log = coding_join(tmp, "prompts_dual.jsonl")
+  let posted_b = coding_join(tmp, "posted_dual_b")
+  let release_b = coding_join(tmp, "release_dual_b")
+  let fake_claude = min_write_gated_claude(w, tmp, "fake_dual", "post_done_then_hold_exit", prompts_log, posted_b, release_b)
+
+  let hub = acquire_station_data_hub(data_dir)
+  hub.set_test_claude_bin(Some(fake_claude))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // Step 1: Run session B and block ONLY session B's `task_index` UPDATE so B enters `pending_finishes` (100ms retry).
+  assert(
+    hub.run_mesh_write(
+      MeshWriteOp::LocalTaskSay(
+        "alice@example.com",
+        "{\"task\":\"" + addr_b + "\",\"key\":\"k-dual-b\",\"text\":\"session B blocks in pending_finishes\"}",
+      ),
+    ) is Ok(_),
+    "LocalTaskSay B failed",
+  )
+  assert(min_wait_file(w, posted_b, 10000L), "session B did not post all_done")
+
+  min_exec_sql(
+    data_dir,
+    "CREATE TRIGGER fail_ti_b BEFORE UPDATE ON task_index WHEN OLD.thread = " + tid_b.to_string() + " BEGIN SELECT RAISE(ABORT, 'injected_b_ti_fail'); END;",
+  )
+  assert(fs::write_file(w, release_b, "exit".to_bytes()) is Ok(()), "write release_b failed")
+
+  let wait_ch : Channel[Unit] = Channel::new(1)
+  let mut b_in_pending = false
+  for _ in 0..<200 {
+    let bcnt = hub.tasks_runtime.with_lock(fn(slot) {
+      match slot.runtime {
+        Some(rt) => rt.door.runner.bindings.with_lock(fn(m) { m.length() })
+        None => -1
+      }
+    })
+    if bcnt == 0 {
+      b_in_pending = true
+      break
+    }
+    let _ = wait_ch.recv_timeout(20L)
+  }
+  assert(b_in_pending, "session B Finished did not run")
+  assert(hub.hello_payload("sync-dual-b") is Ok(_), "sync round-trip after B Finished failed")
+  assert(min_read_session_state_gen(data_dir, skey_b).0 == "running", "session B must stay running in pending_finishes")
+
+  // Step 2: Activate fake remote peer route for session A and send `task.put` with a 5-byte attachment.
+  let outbound_a : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker_a : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let lease_a = hub.posts.activate("peer-dual", outbound_a, waker_a, 1L)
+
+  let inv_params = match json::parse("{\"task\":\"T-dual-a\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") {
+    Ok(v) => v
+    Err(_) => panic("parse invite A failed")
+  }
+  let inv_res = match hub.dispatch_task("peer-dual", "task.invite", inv_params, account_workspace=ws_a) {
+    Ok(v) => v
+    Err(e) => panic("task.invite A failed: " + e)
+  }
+  let skey_a = json_get_str(inv_res, "session").unwrap_or("")
+  assert(skey_a != "", "session A key missing")
+
+  let put_params = match json::parse(
+    "{\"task\":\"T-dual-a\",\"through\":1,\"messages\":[{\"seq\":1,\"id\":\"m-dual-1\",\"author\":\"pat@example.com\",\"text\":\"file msg for A\",\"at\":1700000016100,\"files\":[{\"name\":\"hello.txt\",\"size\":5,\"index\":0}]}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse put A failed")
+  }
+  assert(hub.dispatch_task("peer-dual", "task.put", put_params, account_workspace=ws_a) is Ok(_), "task.put A failed")
+
+  // Helper to pop the next outbound request ID matching `want_method` from `outbound_a`.
+  let pop_req_id = fn(want_method : String, timeout_ms : Int64) -> String {
+    let mut waited = 0L
+    while waited < timeout_ms {
+      let found = outbound_a.with_lock(fn(q) {
+        let mut res = ""
+        let kept : Array[OutboundFrame] = []
+        for f in q {
+          if res == "" {
+            match json::parse(f.text) {
+              Ok(v) if json_get_str(v, "method") == Some(want_method) => {
+                res = json_get_str(v, "id").unwrap_or("")
+              }
+              _ => kept.push(f)
+            }
+          } else {
+            kept.push(f)
+          }
+        }
+        q.clear()
+        for k in kept { q.push(k) }
+        res
+      })
+      if found != "" { return found }
+      let _ = wait_ch.recv_timeout(20L)
+      waited = waited + 20L
+    }
+    ""
+  }
+
+  // First `task.file` attempt fails transiently -> A enters `transfers.retry` (1s backoff) while B keeps failing every 100ms!
+  let req1 = pop_req_id("task.file", 5000L)
+  assert(req1 != "", "first task.file request did not arrive")
+  let err_msg = host_runtime::connector_message([
+    json::field("type", json::JsonValue::JStr("error")),
+    json::field("id", json::JsonValue::JStr(req1)),
+    json::field("error", json::JsonValue::JStr("transient_download_error")),
+  ], None)
+  hub.posts.complete("peer-dual", lease_a, err_msg)
+
+  // Step 3: With NO external Wake, the second `task.file` retry MUST fire (~1s) despite B failing in `pending_finishes`!
+  let req2 = pop_req_id("task.file", 5000L)
+  assert(req2 != "", "second task.file retry was starved by session B pending_finishes!")
+  assert(req2 != req1, "second task.file must have a fresh request id")
+
+  let ok_msg = host_runtime::connector_message([
+    json::field("type", json::JsonValue::JStr("response")),
+    json::field("id", json::JsonValue::JStr(req2)),
+    json::field("result", json::JsonValue::JObj([
+      json::field("offset", json::JsonValue::JInt(0L)),
+      json::field("size", json::JsonValue::JInt(5L)),
+      json::field("data", json::JsonValue::JStr("aGVsbG8=")),
+    ])),
+  ], None)
+  hub.posts.complete("peer-dual", lease_a, ok_msg)
+
+  // Verify A's download completed and delivered the message to session A's turn!
+  let mut got_a_turn = false
+  for _ in 0..<200 {
+    if task_runner_read_lines(w, prompts_log).length() >= 2 {
+      got_a_turn = true
+      break
+    }
+    let _ = wait_ch.recv_timeout(50L)
+  }
+  assert(got_a_turn, "session A did not receive message after task.file retry succeeded")
+  // Answer session A's remote `task.post` RPC so its turn finishes cleanly to `idle`.
+  let post_req = pop_req_id("task.post", 5000L)
+  assert(post_req != "", "session A task.post request did not arrive")
+  let post_ok = host_runtime::connector_message([
+    json::field("type", json::JsonValue::JStr("response")),
+    json::field("id", json::JsonValue::JStr(post_req)),
+    json::field("result", json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(2L)),
+    ])),
+  ], None)
+  hub.posts.complete("peer-dual", lease_a, post_ok)
+  assert(min_wait_session_state(data_dir, skey_a, "idle", 10000L), "session A turn did not finish")
+  let lines = task_runner_read_lines(w, prompts_log)
+  let prompt_a = match json::parse(lines[1]) { Ok(v) => json_get_str(v, "prompt").unwrap_or(""); Err(_) => "" }
+  assert(prompt_a.contains("file msg for A"), "session A prompt missing message body: " + prompt_a)
+
+  // Step 4: Drop session B's trigger -> B flushes cleanly to `idle` and `needs_review`.
+  min_exec_sql(data_dir, "DROP TRIGGER fail_ti_b;")
+  assert(min_wait_session_state(data_dir, skey_b, "idle", 5000L), "session B did not flush after trigger dropped")
+  let ti_b = min_read_task_index_json(data_dir, addr_b)
+  assert(ti_b.contains("\"status\":\"needs_review\""), "session B task_index must be needs_review: " + ti_b)
+
+  let _ = hub.posts.disconnect("peer-dual", lease_a)
+  hub_guard.stop_and_join()
+  hub.set_test_claude_bin(None)
+  let _ = fs::remove_all(w, tmp)
+}

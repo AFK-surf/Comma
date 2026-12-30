@@ -150,8 +150,10 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       for {config, shown} <- [
             {%{}, "Workspace or station default"},
             {%{"runtime" => "codex"}, "codex (workspace or station default)"},
+            {%{"runtime" => "agy"}, "agy (workspace or station default)"},
             {%{"model" => "gpt-6.2-sol"}, "gpt-6.2-sol"},
-            {%{"runtime" => "codex", "model" => "gpt-6.2-sol"}, "codex / gpt-6.2-sol"}
+            {%{"runtime" => "codex", "model" => "gpt-6.2-sol"}, "codex / gpt-6.2-sol"},
+            {%{"runtime" => "agy", "model" => "gemini-4-neon"}, "agy / gemini-4-neon"}
           ] do
         cmft!(project, config, "full")
 

@@ -801,6 +801,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   on_voice_guard~ : () -> Bool = fn() { true },
   on_fill_back~ : (String) -> Unit = fn(_) { () },
   on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set(text) },
+  on_move~ : (view::DragIs, Double, Double) -> Unit = fn(_, _, _) { () },
+  on_shown~ : ((Double, Double, Double, Double)) -> Unit = fn(_) { () },
   ended~ : signals::Signal[Int] = signals::signal(0),
   place~ : signals::Signal[Option[PointPlace]] = signals::signal(None),
   opened~ : signals::Signal[Int] = signals::signal(0), on_opened~ : () -> Unit = fn() { () },
@@ -919,11 +921,28 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     None => ()
   }
   // (a panel kept for the next selection: none of the last one's words, dictation or error carried into it)
-  let let_go = fn() { field.set(""); voice_error.set(""); ways.hide() }
+  let drag_from : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+  let drag_by = fn(d : view::Drag) -> Unit {
+    if leaving.untracked() { return }
+    match d.kind {
+      view::DragIs::Down => drag_from.v = Some((d.wx, d.wy))
+      _ => ()
+    }
+    match drag_from.v {
+      Some((sx, sy)) => on_move(d.kind, d.wx - sx, d.wy - sy)
+      None => ()
+    }
+    match d.kind {
+      view::DragIs::Up | view::DragIs::Off => drag_from.v = None
+      _ => ()
+    }
+  }
+  let last_shown : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
+  let let_go = fn() { field.set(""); voice_error.set(""); drag_from.v = None; last_shown.v = None; ways.hide() }
   root.reacts(fn() { ended.get() }, fn(_) { cancel_voice(); if !leaving.untracked() { let_go() } }, at_start=false)
-  root.reacts(fn() { leaving.get() }, fn(on) { if on { cancel_voice(); ways.leave() } else { let_go() } }, at_start=false)
+  root.reacts(fn() { leaving.get() }, fn(on) { if on { cancel_voice(); drag_from.v = None; last_shown.v = None; ways.leave() } else { let_go() } }, at_start=false)
   // (a panel made as its target was picked has not seen it told)
-  root.reacts(fn() { opened.get() }, fn(n) { if n > 0 && host_state.untracked().input_top is Some(_) { ways.pick() } })
+  root.reacts(fn() { opened.get() }, fn(n) { if n > 0 && host_state.untracked().input_top is Some(_) { last_shown.v = None; ways.pick() } })
   root.reacts(fn() { place.get() is Some(_) && ways.open.shown(root) > 0.0 }, fn(on) { if on { on_opened() } }, at_start=false)
   root.reacts(fn() { leaving.get() && ways.seen.shown(root) <= 0.0 }, fn(gone) { if gone { on_left() } }, at_start=false)
   let submit_wrapped = fn(text : String) -> Unit {
@@ -997,6 +1016,13 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     let _ = card.alpha(.By(fn() { if place.get() is Some(_) { ways.seen.shown(card) } else { 1.0 } }))
       .offset(.By(fn() { let s = state.get(); c.off((s.bx - s.ox, s.by - s.oy, s.bw, s.bh)) }))
     point_floating_face(card, c)
+    card.reacts(fn() { leaving.get() }, fn(is_leaving) {
+      if is_leaving {
+        let cur = signals::untracked(fn() { c.tall.shown(card) })
+        if cur > 0.0 { c.tall.put(cur) }
+        ways.growing = None
+      }
+    })
     card.reacts(fn() { card.laid_size_told() },fn(size) {
       match size {
         Some((w,h)) => {
@@ -1005,6 +1031,35 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
           // (startGrow: never while the transcript scrolls, whose end would show late; the pill's turn runs on)
           c.grown(h, shrinks=state.untracked().failed, at_once=scroll.most() > 1.0 && signals::untracked(travel) >= 1.0)
           fitted(h)
+        }
+        None => ()
+      }
+    })
+    card.reacts(fn() {
+      if leaving.get() { return None }
+      match place.get() {
+        Some(p) if ways.seen.shown(card) > 0.0 => {
+          let (cw, ch) = c.laid.get()
+          if cw <= 0.0 || ch <= 0.0 { return None }
+          let s = state.get()
+          let (ox, oy) = c.off((s.bx - s.ox, s.by - s.oy, s.bw, s.bh))
+          let (w, h, _, _) = c.shape()
+          if w > 0.0 && h > 0.0 { Some((p.card.0 + ox, p.card.1 + oy, w, h)) } else { None }
+        }
+        _ => None
+      }
+    }, fn(rect) {
+      match rect {
+        Some(r) => {
+          ways.drawn_top = Some(r.1)
+          let same = match last_shown.v {
+            Some(prev) => (prev.0 - r.0).abs() < 0.01 && (prev.1 - r.1).abs() < 0.01 && (prev.2 - r.2).abs() < 0.01 && (prev.3 - r.3).abs() < 0.01
+            None => false
+          }
+          if !same {
+            last_shown.v = Some(r)
+            on_shown(r)
+          }
         }
         None => ()
       }
@@ -1062,7 +1117,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
             let _ = e.alpha(.By(fn() { c.words() })).offset(.By(fn() { let (w, _, _, still) = c.shape(); if still { (0.0, 0.0) } else { (w - c.laid.get().0, 0.0) } }))
           },
           face: fn() { 1.0 },
-        })
+        }, on_drag=Some(drag_by))
       })
       return
     }
@@ -1088,7 +1143,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     }
     let _ = content.box(fn(header) {
       point_row(header)
-      let _ = header.height(.Is(Some(router_header_height))).padding(.Is((pad,0.0,pad,0.0)))
+      let _ = header.height(.Is(Some(router_header_height))).padding(.Is((pad,0.0,pad,0.0))).on_drag(drag_by, captures=true)
       let late = fn() { c.of_turn(fn(t) { t.late }) }
       let _ = header.box(fn(label) {
         // (what the header says is what the label says: it goes back there whole)
@@ -1301,7 +1356,8 @@ let point_heard_typed : Double = 40.0
 
 fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], field : ui::Field,
   voice_error : signals::Signal[String], put : signals::Ref[String], model : Option[comma_app_state::AppModel],
-  voice_busy : () -> Bool, heard : () -> String, heard_most : () -> Double, hold : VoiceHold, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool, look : PointBarLook) -> Unit {
+  voice_busy : () -> Bool, heard : () -> String, heard_most : () -> Double, hold : VoiceHold, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool, look : PointBarLook,
+  on_drag~ : Option[(view::Drag) -> Unit] = None) -> Unit {
   let waiting = fn() { state.get().awaiting }
   let filled = fn() { field.text().trim() != "" }
   let disabled = fn() { waiting() || !filled() }
@@ -1349,6 +1405,15 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
         point_row(bar)
         if first {
           let _ = bar.height(.By(fn() { Some(bar_now()) })).padding(.By(fn() { if live() { heard_pad } else { (comma_tokens::space_xl,0.0,comma_tokens::space_md,0.0) } }))
+          match on_drag {
+            Some(drag) => {
+              let reach = comma_tokens::space_xl + point_pill_logo + comma_tokens::space_md
+              let _ = bar.on_drag(drag, captures=true).takes(fn(_, h, _) {
+                if voice_busy() { [] } else { [(0.0, 0.0, reach, h)] }
+              })
+            }
+            None => ()
+          }
           let _ = bar.show(fn() { !voice_busy() }, fn(lslot) { (look.logo)(lslot); point_logo(lslot,state,point_pill_logo) })
         } else {
           let _ = bar.height(.By(fn() { Some(bar_now()) })).padding(.By(fn() { if live() { heard_pad } else { (comma_tokens::space_lg,0.0,comma_tokens::space_xs,0.0) } }))
@@ -1358,7 +1423,7 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
           let _ = inner.alpha(.By(fn() { if voice_busy() { 0.0 } else { (look.field)() } }))
           let input = ui::field(inner,field,placeholder=msg("point_to_ask_placeholder"),label=msg("point_to_ask_question"),
             min_lines=1,max_lines=1,max_length=4096,enter_sends=true,submitted=fn(_) { send() },
-            size_by=fn() { comma_tokens::type_small.size },line=comma_tokens::type_small.line,
+            size_by=fn() { comma_tokens::type_small.size },weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line,
             colors_by=fn() { let c = comma_ui::colors(); (c.text_primary,c.text_placeholder,c.fg_brand_primary) })
           let _ = input.presses(.By(fn() { !waiting() && !voice_busy() })).points(.By(fn() { waiting() || voice_busy() })).focusable(.By(fn() { !waiting() && !voice_busy() }),keys=0)
           comma_ui::field_edit_menu_on(input,field,disabled=fn() { waiting() || voice_busy() })

@@ -110,9 +110,9 @@ pub enum HostCall {
   AnalyticsStop(Int)
   // The system's idle seconds read for the core (`Effect::ReadIdle`), on this thread: never the render thread's.
   ReadIdle(Int)
-  // A sign-in's loopback listener (`Effect::LoopbackListen`: id, port, path, source, URL scheme), a return's page (id,
+  // A sign-in's loopback listener (`Effect::LoopbackListen`: id, port, path, rendered pages), a return's page (id,
   // visit, page), its close; a page opened in the system browser.
-  LoopbackListen(Int, Int, String, String, String)
+  LoopbackListen(Int, Int, String, AuthorizationPages)
   LoopbackReply(Int, Int, String)
   LoopbackClose(Int)
   OpenBrowser(String)
@@ -175,7 +175,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::MeshCarry(id, url, ticket) => HostCall::MeshCarry(id, url, ticket)
     comma_core::Effect::MeshUncarry(id) => HostCall::MeshUncarry(id)
     comma_core::Effect::ReadIdle(id) => HostCall::ReadIdle(id)
-    comma_core::Effect::LoopbackListen(id, port, path, source, scheme) => HostCall::LoopbackListen(id, port, path, source, scheme)
+    comma_core::Effect::LoopbackListen(id, port, path, source, scheme, locale) => HostCall::LoopbackListen(id, port, path, authorization_pages(source, scheme, locale))
     comma_core::Effect::LoopbackReply(id, visit, page) => HostCall::LoopbackReply(id, visit, page)
     comma_core::Effect::LoopbackClose(id) => HostCall::LoopbackClose(id)
     comma_core::Effect::OpenBrowser(url) => HostCall::OpenBrowser(url)
@@ -312,7 +312,7 @@ pub enum NetEvent {
   // (id, visit, its request target, the held connection); the app's window brought to the front (received, denied).
   LoopbackOpened(Int, Int, String, String, String)
   LoopbackRefused(Int, String)
-  LoopbackVisit(Int, Int, String, Int)
+  LoopbackVisit(Int, Int, String, Int, AuthorizationPages)
   // A Bluetooth setup call refused: id, why.
   DeviceSetupDone(Int, String)
   ReturnToApp
@@ -360,7 +360,7 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::IdleRead(id, s) => Some(comma_core::Input::IdleRead(id, s))
     NetEvent::LoopbackOpened(id, port, verifier, challenge, state) => Some(comma_core::Input::LoopbackOpened(id, Ok((port, verifier, challenge, state))))
     NetEvent::LoopbackRefused(id, why) => Some(comma_core::Input::LoopbackOpened(id, Err(why)))
-    NetEvent::LoopbackVisit(id, visit, target, _conn) => Some(comma_core::Input::LoopbackVisit(id, visit, target))
+    NetEvent::LoopbackVisit(id, visit, target, _conn, _) => Some(comma_core::Input::LoopbackVisit(id, visit, target))
     NetEvent::MeshOpened(id, ok, endpoint, key, why) => Some(comma_core::Input::MeshOpened(id, if ok { Ok((endpoint, key)) } else { Err(why) }))
     NetEvent::MeshDone(id, kind, status, hs, body, code, words) =>
     Some(comma_core::Input::MeshDone(id, if kind == 0 {
@@ -431,7 +431,7 @@ pub struct NetHost {
   mut open_handles_reader : () -> Int
   // Sign-ins' loopback listeners by id, and the returns waiting for their page (`<id>:<visit>` -> (id, connection)).
   loops : Map[Int, LoopListener]
-  loop_held : Map[String, (Int, Int)]
+  loop_held : Map[String, (Int, Int, AuthorizationPages)]
   // An end-to-end run's provider stand-in (`set_provider_fixture`, plain HTTP on this machine): where a provider's
   // request goes, whatever address it names.
   mut provider_fixture : Option[Origin]
@@ -675,8 +675,8 @@ fn NetHost::receive(self : NetHost, ev : NetEvent) -> NetEvent {
       self.google_locales.remove(id)
       ev
     }
-    NetEvent::LoopbackVisit(id, visit, _, conn) => {
-      self.loop_held.set(id.to_string() + ":" + visit.to_string(), (id, conn))
+    NetEvent::LoopbackVisit(id, visit, _, conn, pages) => {
+      self.loop_held.set(id.to_string() + ":" + visit.to_string(), (id, conn, pages))
       ev
     }
     _ => ev
@@ -792,7 +792,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::AnalyticsCapture(gen, tag, base, body) => self.analytics_capture(w, s, gen, tag, base, body)
     HostCall::AnalyticsStop(gen) => self.analytics_stop(gen)
     HostCall::ReadIdle(id) => { let _ = self.events.send(NetEvent::IdleRead(id, (self.idle_reader)())) }
-    HostCall::LoopbackListen(id, port, path, source, scheme) => self.loop_listen(w, s, id, port, path, source, scheme)
+    HostCall::LoopbackListen(id, port, path, pages) => self.loop_listen(w, s, id, port, path, pages)
     HostCall::LoopbackReply(id, visit, page) => self.loop_reply(w, id, visit, page)
     HostCall::LoopbackClose(id) => self.loop_close(w, id)
     HostCall::OpenBrowser(url) => events.send(NetEvent::OpenBrowser(url))

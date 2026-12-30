@@ -1,5 +1,6 @@
 package surf.comma.android.miniapps
 
+import androidx.annotation.StringRes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import surf.comma.android.R
 import surf.comma.android.core.CoreApi
 import surf.comma.android.core.CoreBytes
 import surf.comma.android.core.CoreError
@@ -46,7 +48,7 @@ class MiniAppSession(private val core: CoreApi, val target: MiniAppTarget) {
     data class State(
         val name: String? = null,
         val version: Int? = null,
-        val failure: String? = null,
+        @StringRes val failure: Int? = null,
         val ready: Boolean = false,
         val needsConsent: Boolean = false,
         val running: Boolean = false,
@@ -126,7 +128,7 @@ class MiniAppSession(private val core: CoreApi, val target: MiniAppTarget) {
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            if (current == generation) mutableState.update { it.copy(failure = message(error)) }
+            if (current == generation) mutableState.update { it.copy(failure = R.string.mini_apps_app_failed) }
         }
     }
 
@@ -320,8 +322,8 @@ class MiniAppSession(private val core: CoreApi, val target: MiniAppTarget) {
         if (approved) mutableState.update { it.copy(ready = true) }
     }
 
-    fun failed(error: Throwable) {
-        mutableState.update { it.copy(failure = message(error)) }
+    fun failed(@StringRes reason: Int) {
+        mutableState.update { it.copy(failure = reason) }
         stop()
     }
 
@@ -339,8 +341,6 @@ class MiniAppSession(private val core: CoreApi, val target: MiniAppTarget) {
         session = null
         previous?.stop()
     }
-
-    private fun message(error: Throwable) = error.message?.takeIf { it.isNotBlank() } ?: "The app is unavailable."
 
     companion object {
         /** Grants the cloud-access approval covers; the others need the member's separate approval. */

@@ -335,3 +335,42 @@ test "R2 P1-A & P1-B: multi-hop collab reply_to converges to u1 (6pt), non-colla
   let gap_cm = row_room(a1, a2, false, roots=roots_cm, by=by_cm)
   debug_assert(gap_st == comma_tokens::space_sm && gap_cm == comma_tokens::space_sm, "unthreaded streaming draft and committed bubble both 6pt")
 }
+
+test "committed self messages share one tail across roots and clear the next widget or bubble" {
+  for widgets in [true, false] {
+    let msgs : Array[comma_app_state::Message] = []
+    let senders : Array[comma_app_state::ChatSender] = []
+    let words = ["Check the forecast", "Include tomorrow", "Show the weekend too"]
+    for i, line in words {
+      let id = "u\{i}"
+      let parts : Array[comma_app_state::Part] = []
+      if widgets {
+        parts.push(comma_app_state::Part::WidgetReply("weather\{i}", "Forecast \{i}", "custom_ui", "Home", comma_app_state::WidgetSize::Small))
+      }
+      parts.push(comma_app_state::Part::Said(line))
+      msgs.push(comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms + i.to_int64() * 1000L, parts })
+      senders.push(comma_app_state::ChatSender::{ message: id, role: "self", actor: "lin", participant: "", name: "", platform: false, root: id })
+    }
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, threads=[("home", msgs)])
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders(senders))))
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = live_thread_node(root, fn() { msgs }, [], tails=true, model=m, thread="home")
+    }, w=420.0, h=520.0, scale=2.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(400.0)
+    for i, line in words {
+      let last = i + 1 == words.length()
+      debug_assert(tot_tailed(t, line) == last, "only the last bubble has a tail: \{line}, widgets=\{widgets}")
+      if !last {
+        let next = i + 1
+        let top = if widgets {
+          t.get(view::Role::Button, label="Forecast \{next}, Home").rect.1
+        } else {
+          tot_at(t, words[next]).0 - user_bubble_pad_y
+        }
+        let bottom = tot_at(t, line).1 + user_bubble_pad_y
+        debug_assert(bottom < top, "bubble ends at \{bottom}, next row starts at \{top}")
+      }
+    }
+    t.dispose()
+  }
+}

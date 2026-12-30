@@ -1,0 +1,617 @@
+// Windows explicit file floating card (`FileCardOwner::Explicit`, design doc §1a) offscreen pictures & 60fps real-speed film:
+//   file-card-win-file-{light,dark}.png          (2x) & file-card-win-file-{light,dark}-3x.png      (3x)
+//   file-card-win-image-{light,dark}.png         (2x) & file-card-win-image-{light,dark}-3x.png     (3x)
+//   file-card-win-long-name-{light,dark}.png     (2x) & file-card-win-long-name-{light,dark}-3x.png (3x)
+//   file-card-win-cjk-{light,dark}.png           (2x) & file-card-win-cjk-{light,dark}-3x.png       (3x)
+//   file-card-win-m1.mp4                         (COMMA_SHOTS_FILM=1, 60fps real-speed: enter -> hover -> copy exit ->
+//                                                 timeout exit -> replace 0ms old / 220ms new)
+
+import "comma_app"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "host"
+import "hostapi"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+let fc_shot_card_h : Double = 44.0
+let fc_shot_min_w : Double = 200.0
+let fc_shot_max_w : Double = 288.0
+let fc_shot_inset : Double = comma_tokens::space_xs // 4.0
+let fc_shot_radius : Double = comma_tokens::radius_xl // 12.0 = thumbnail 8 + inset 4
+let fc_shot_thumb_size : Double = 36.0
+let fc_shot_thumb_radius : Double = comma_tokens::radius_md // 8.0
+let fc_shot_paper_w : Double = 28.0
+let fc_shot_paper_h : Double = 36.0
+let fc_shot_visual_gap : Double = 10.0
+let fc_shot_text_gap : Double = 10.0
+let fc_shot_btn_h : Double = comma_tokens::space_3xl // 24.0
+let fc_shot_btn_pad_x : Double = 9.0
+let fc_shot_dismiss_size : Double = 18.0
+let fc_shot_dismiss_slop : Double = comma_tokens::space_xs // 4.0
+let fc_shot_dismiss_hit : Double = 26.0
+let fc_shot_dismiss_gap : Double = comma_tokens::space_sm // 6.0
+let fc_shot_corner_inset : Double = comma_tokens::space_xl // 16.0
+let fc_shot_taskbar_h : Double = 40.0
+let fc_shot_canvas_w : Double = 400.0
+let fc_shot_canvas_h : Double = 160.0
+
+let fc_shot_enter_curve : (Double, Double, Double, Double) = (0.23, 1.0, 0.32, 1.0)
+let fc_shot_exit_user_curve : (Double, Double, Double, Double) = (0.2, 0.6, 0.35, 1.0)
+let fc_shot_exit_timeout_curve : (Double, Double, Double, Double) = (0.25, 0.1, 0.25, 1.0)
+
+#derive(Eq)
+struct FcShotCard {
+  file_name : String
+  reason : String
+  primary_label : String
+  dismiss_label : String
+  is_image : Bool
+}
+
+fn fc_shot_utf8_chars(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    let len = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    let end = if i + len <= n { i + len } else { n }
+    out.push(s.slice(i, end).to_string())
+    i = end
+  }
+  out
+}
+
+fn fc_shot_is_break(ch : String) -> Bool {
+  ch == " " || ch == "-" || ch == "_" || ch == "." || ch == "\u{00A0}"
+}
+
+fn fc_shot_join(chars : Array[String], from : Int, to : Int) -> String {
+  let sb = StringBuilder::new()
+  let lo = if from < 0 { 0 } else { from }
+  let hi = if to > chars.length() { chars.length() } else { to }
+  for i in lo..<hi { sb.write_string(chars[i]) }
+  sb.to_string()
+}
+
+fn fc_shot_trim_end(chars : Array[String], head : Int) -> Array[String] {
+  let mut end = if head > chars.length() { chars.length() } else { head }
+  while end > 0 && fc_shot_is_break(chars[end - 1]) { end -= 1 }
+  let out : Array[String] = []
+  for i in 0..<end { out.push(chars[i]) }
+  out
+}
+
+fn fc_shot_trim_start(chars : Array[String], tail : Int) -> Array[String] {
+  let n = chars.length()
+  let mut start = if tail >= n { 0 } else { n - tail }
+  while start < n && fc_shot_is_break(chars[start]) { start += 1 }
+  let out : Array[String] = []
+  for i in start..<n { out.push(chars[i]) }
+  out
+}
+
+fn fc_shot_measure(s : String, size : Double, weight : Int) -> Double {
+  if s == "" { return 0.0 }
+  let w = ui::measure_text_width(s, size, weight=weight)
+  if w > 0.0 {
+    w.ceil()
+  } else {
+    let mut est = 0.0
+    for ch in fc_shot_utf8_chars(s) {
+      est += if ch.length() > 1 { size } else if ch == " " || ch == "." || ch == "-" { size * 0.34 } else { size * 0.58 }
+    }
+    est.ceil()
+  }
+}
+
+fn fc_shot_last_seg_len(chars : Array[String]) -> Int {
+  let mut count = 0
+  let mut i = chars.length() - 1
+  while i >= 0 && !fc_shot_is_break(chars[i]) {
+    count += 1
+    i -= 1
+  }
+  count
+}
+
+fn fc_shot_first_seg_len(chars : Array[String]) -> Int {
+  let mut count = 0
+  let n = chars.length()
+  while count < n && !fc_shot_is_break(chars[count]) {
+    count += 1
+  }
+  count
+}
+
+fn fc_shot_middle_truncate(name : String, width : Double) -> String {
+  let measure = fn(s : String) { fc_shot_measure(s, comma_tokens::type_small.size, comma_tokens::weight_medium) }
+  if width <= 0.0 || measure(name) <= width {
+    return if width <= 0.0 && name != "" { "…" } else { name }
+  }
+  let chars = fc_shot_utf8_chars(name)
+  let total = chars.length()
+  let mut dot = -1
+  for i in 0..<total { if chars[i] == "." { dot = i } }
+  let stem_end = if dot > 0 && total - dot <= 9 { dot } else { total }
+  let stem : Array[String] = []
+  for i in 0..<stem_end { stem.push(chars[i]) }
+  let ext = fc_shot_join(chars, stem_end, total)
+  let stem_n = stem.length()
+  let shown = fn(h : Int, t : Int) -> String {
+    let l = fc_shot_trim_end(stem, h)
+    let r = fc_shot_trim_start(stem, t)
+    fc_shot_join(l, 0, l.length()) + "…" + fc_shot_join(r, 0, r.length()) + ext
+  }
+  let pick = fn(heads : Array[Int], tails : Array[Int]) -> Option[(Int, Int)] {
+    let hn = heads.length()
+    let tn = tails.length()
+    if hn == 0 || tn == 0 { return None }
+    let find_tail = fn(h : Int, hi_idx : Int) -> Int {
+      let mut lo = 0
+      let mut hi = hi_idx
+      let mut ans = -1
+      while lo <= hi {
+        let mid = (lo + hi) / 2
+        let t = tails[mid]
+        if h + t < stem_n && measure(shown(h, t)) <= width { ans = mid; lo = mid + 1 } else { hi = mid - 1 }
+      }
+      ans
+    }
+    let mut best : Option[(Int, Int)] = None
+    let mut hi_idx = tn - 1
+    for h in heads {
+      while hi_idx >= 0 && h + tails[hi_idx] >= stem_n { hi_idx -= 1 }
+      if hi_idx < 0 { break }
+      let idx = if measure(shown(h, tails[hi_idx])) <= width { hi_idx } else { find_tail(h, hi_idx - 1) }
+      if idx < 0 { break }
+      hi_idx = idx
+      let t = tails[idx]
+      let take = match best { None => true; Some((bh, bt)) => h + t > bh + bt || (h + t == bh + bt && t > bt) }
+      if take { best = Some((h, t)) }
+    }
+    best
+  }
+  let heads : Array[Int] = []
+  for i in 0..<stem_n {
+    if fc_shot_is_break(stem[i]) && i + 1 > 0 && i + 1 < stem_n { heads.push(i + 1) }
+  }
+  let tails : Array[Int] = []
+  let mut ri = stem_n - 1
+  while ri >= 0 {
+    if fc_shot_is_break(stem[ri]) && stem_n - ri - 1 > 0 && stem_n - ri - 1 < stem_n { tails.push(stem_n - ri - 1) }
+    ri -= 1
+  }
+  if pick(heads, tails) is Some((h, t)) { return shown(h, t) }
+  let letters : Array[Int] = []
+  let letters_h_no_lone : Array[Int] = []
+  let letters_t_no_lone : Array[Int] = []
+  for i in 1..<stem_n {
+    letters.push(i)
+    if fc_shot_last_seg_len(fc_shot_trim_end(stem, i)) != 1 { letters_h_no_lone.push(i) }
+    if fc_shot_first_seg_len(fc_shot_trim_start(stem, i)) != 1 { letters_t_no_lone.push(i) }
+  }
+  if pick(letters_h_no_lone, letters_t_no_lone) is Some((h, t)) { return shown(h, t) }
+  if pick(letters, letters) is Some((h, t)) { return shown(h, t) }
+  "…" + ext
+}
+
+fn fc_shot_metrics(c : FcShotCard) -> (Double, String) {
+  let visual_w = if c.is_image { fc_shot_thumb_size } else { fc_shot_paper_w }
+  let btn_w = fc_shot_measure(c.primary_label, comma_tokens::type_mini.size, comma_tokens::weight_medium) + fc_shot_btn_pad_x * 2.0
+  let right_visual_inset = fc_shot_inset + fc_shot_dismiss_slop
+  let fixed = fc_shot_inset + visual_w + fc_shot_visual_gap + fc_shot_text_gap + btn_w + fc_shot_dismiss_gap + fc_shot_dismiss_size + right_visual_inset
+  let title_w = fc_shot_measure(c.file_name, comma_tokens::type_small.size, comma_tokens::weight_medium)
+  let sub_w = fc_shot_measure(c.reason, comma_tokens::type_micro.size, comma_tokens::weight_regular)
+  let text_w = if title_w > sub_w { title_w } else { sub_w }
+  let natural = (fixed + text_w).ceil()
+  if natural <= fc_shot_max_w {
+    let w = if natural < fc_shot_min_w { fc_shot_min_w } else { natural }
+    return (w, c.file_name)
+  }
+  let room = fc_shot_max_w - fixed
+  let shown = fc_shot_middle_truncate(c.file_name, if room > 0.0 { room } else { 0.0 })
+  let shown_w = fc_shot_measure(shown, comma_tokens::type_small.size, comma_tokens::weight_medium)
+  let fitted = (fixed + (if shown_w > sub_w { shown_w } else { sub_w })).ceil()
+  let clamped = if fitted < fc_shot_min_w { fc_shot_min_w } else if fitted > fc_shot_max_w { fc_shot_max_w } else { fitted }
+  (clamped, shown)
+}
+
+fn fc_shot_thumb_png() -> Bytes {
+  let n = 144
+  let px = FixedArray::make(n * n * 4, 0.to_byte())
+  for y in 0..<n {
+    for x in 0..<n {
+      let i = (y * n + x) * 4
+      // Warm dusk sky gradient with mountain silhouette & sun disc so the 36x36 thumbnail reads unmistakably as a photo.
+      let dx = x - 104
+      let dy = y - 42
+      let sun = dx * dx + dy * dy < 16 * 16
+      let ridge1 = 92 + ((x - 42) * (x - 42)) / 95
+      let ridge2 = 104 + ((x - 108) * (x - 108)) / 72
+      let (r, g, b) = if y >= ridge1 || y >= ridge2 {
+        (36 + y / 6, 48 + y / 5, 76 + y / 4)
+      } else if sun {
+        (255, 224, 152)
+      } else {
+        let t = y * 255 / n
+        (78 + t * 145 / 255, 134 + t * 44 / 255, 214 - t * 62 / 255)
+      }
+      px[i] = (if r > 255 { 255 } else if r < 0 { 0 } else { r }).to_byte()
+      px[i + 1] = (if g > 255 { 255 } else if g < 0 { 0 } else { g }).to_byte()
+      px[i + 2] = (if b > 255 { 255 } else if b < 0 { 0 } else { b }).to_byte()
+      px[i + 3] = 255.to_byte()
+    }
+  }
+  pixels::png(n, n, px)
+}
+
+fn fc_shot_phys_1px(v : view::View) -> Double {
+  let s = v.pixel_scale()
+  if s > 0.0 { 1.0 / s } else { 1.0 }
+}
+
+// Simulated Windows desktop corner + taskbar strip hosting the explicit file card (exact geometry & tokens of file_card_win.pion).
+fn fc_shot_desktop_scene(
+  root : view::View,
+  card_sig : () -> Option[FcShotCard],
+  alpha_sig : () -> Double,
+  dark : Bool,
+  thumb_key : String,
+  thumb_png : Bytes,
+  on_copy : () -> Unit,
+  on_dismiss : () -> Unit,
+) -> Unit {
+  // Register thumbnail inside the picture/film scene so offscreen renderers always find the bytes.
+  ui::add_image(thumb_key, thumb_png)
+  let _ = root.owns(fn() { ui::forget_image(thumb_key) })
+  let c = comma_ui::colors_as(dark)
+  // Desktop wallpaper backdrop + Windows bottom taskbar strip.
+  let desktop_bg = if dark { 0x14171CFFL } else { 0xE7ECF3FFL }
+  let taskbar_bg = if dark { 0x1B1E24FFL } else { 0xF3F5F9FFL }
+  let taskbar_line = if dark { 0x2F333CFFL } else { 0xD5DAE3FFL }
+  let _ = root.fill().ground(view::Live::Is(desktop_bg))
+  // Work area above taskbar.
+  let _ = root.box(fn(work : view::View) -> Unit {
+    let _ = work
+    .grow(view::Live::Is(1.0))
+    .fill()
+    .padding(view::Live::Is((0.0, 0.0, fc_shot_corner_inset, fc_shot_corner_inset)))
+    .lines_up(view::Live::Is(Some(view::Along::End)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    work.show(fn() { card_sig() is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.box(fn(card : view::View) -> Unit {
+        let _ = card
+        .row(view::Live::Is(true))
+        .width(view::Live::By(fn() {
+          match card_sig() { Some(sc) => Some(fc_shot_metrics(sc).0); None => Some(fc_shot_min_w) }
+        }))
+        .height(view::Live::Is(Some(fc_shot_card_h)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((fc_shot_inset, fc_shot_inset, fc_shot_inset, fc_shot_inset)))
+        .group_alpha(view::Live::By(alpha_sig))
+        .says(view::Live::By(fn() {
+          let lbl = match card_sig() { Some(sc) => sc.file_name; None => "" }
+          Some(view::said(view::Role::Status, label=lbl))
+        }))
+        comma_ui::face(
+          card,
+          fn() { fc_shot_radius },
+          fn() { if dark { c.bg_popup_secondary } else { c.bg_popup_primary } },
+          edge=fn() { (fc_shot_phys_1px(card), if dark { c.border_menu_primary } else { c.border_primary }) },
+          shadow=fn() { if dark { comma_tokens::shadow_dark_md() } else { comma_tokens::shadow_md() } },
+        )
+        // Visual + text area.
+        let _ = card.box(fn(drag_area : view::View) -> Unit {
+          let _ = drag_area
+          .row(view::Live::Is(true))
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .height(view::Live::Is(Some(fc_shot_thumb_size)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(fc_shot_visual_gap))
+          .padding(view::Live::Is((0.0, 0.0, fc_shot_text_gap, 0.0)))
+          drag_area.switch_by(fn() {
+            match card_sig() { Some(sc) => (sc.is_image, sc.file_name); None => (false, "") }
+          }, fn(vis : view::View, info : (Bool, String)) -> Unit {
+            let (is_img, fname) = info
+            if is_img {
+              let _ = vis
+              .width(view::Live::Is(Some(fc_shot_thumb_size)))
+              .height(view::Live::Is(Some(fc_shot_thumb_size)))
+              .shrink(view::Live::Is(0.0))
+              .radius(view::Live::Is(fc_shot_thumb_radius))
+              .clips(view::Live::Is(true))
+              .says(view::Live::Is(Some(view::said(view::Role::Image, label=fname))))
+              let _ = vis.box(fn(iv : view::View) -> Unit {
+                let _ = iv
+                .over(view::Live::Is(true))
+                .image(view::Live::Is(Some((thumb_key, "", 0))))
+                .image_covers(view::Live::Is(true))
+                .image_fades(view::Live::Is(false))
+              })
+              let _ = vis.box(fn(eb : view::View) -> Unit {
+                let _ = eb
+                .over(view::Live::Is(true))
+                .points(view::Live::Is(false))
+                .radius(view::Live::Is(fc_shot_thumb_radius))
+                .edge(view::Live::By(fn() { (fc_shot_phys_1px(eb), comma_ui::alpha(c.text_primary, if dark { 0.14 } else { 0.10 })) }))
+              })
+            } else {
+              let _ = vis
+              .width(view::Live::Is(Some(fc_shot_paper_w)))
+              .height(view::Live::Is(Some(fc_shot_paper_h)))
+              .shrink(view::Live::Is(0.0))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              let _ = comma_app::file_type_icon_node(vis, fname, size=fc_shot_paper_w)
+            }
+          })
+          let _ = drag_area.box(fn(text_col : view::View) -> Unit {
+            let _ = text_col
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .gap(view::Live::Is(1.0))
+            .lines_up(view::Live::Is(Some(view::Along::Start)))
+            let title_look = { ..comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1), line: 16.0 }
+            let sub_look = { ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_regular, max_lines=1), line: 14.0 }
+            let _ = text_col.box(fn(t : view::View) -> Unit {
+              let _ = t
+              .words(view::Live::By(fn() {
+                match card_sig() { Some(sc) => fc_shot_metrics(sc).1; None => "" }
+              }), look=title_look)
+              .ink(view::Live::Is(c.text_primary))
+            })
+            let _ = text_col.box(fn(sub : view::View) -> Unit {
+              let _ = sub
+              .words(view::Live::By(fn() {
+                match card_sig() { Some(sc) => sc.reason; None => "" }
+              }), look=sub_look)
+              .allow_ellipsis(view::Live::Is(true))
+              .ink(view::Live::Is(c.text_tertiary))
+            })
+          })
+        })
+        // Copy capsule button.
+        let btn_look = { ..comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1), line: 14.0 }
+        let _ = comma_ui::plain_button_node(
+          card,
+          fn() { match card_sig() { Some(sc) => sc.primary_label; None => "Copy" } },
+          fn() { comma_ui::cause(on_copy) },
+          fn(b : view::View) -> Unit {
+            let _ = b
+            .height(view::Live::Is(Some(fc_shot_btn_h)))
+            .shrink(view::Live::Is(0.0))
+            .padding(view::Live::Is((fc_shot_btn_pad_x, 0.0, fc_shot_btn_pad_x, 0.0)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .radius(view::Live::Is(comma_tokens::radius_full))
+            .ground(view::Live::By(fn() {
+              let a = if b.pressed() { if dark { 0.25 } else { 0.21 } } else if b.pointed() { if dark { 0.19 } else { 0.15 } } else { if dark { 0.12 } else { 0.10 } }
+              comma_ui::alpha(c.text_primary, a)
+            }))
+            comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+            let _ = b.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl
+              .words(view::Live::By(fn() { match card_sig() { Some(sc) => sc.primary_label; None => "" } }), look=btn_look)
+              .ink(view::Live::Is(c.text_primary))
+            })
+          },
+          cursor=fn() { Some(view::Cursor::Hand) },
+          hover_ground=false,
+          rings=false,
+        )
+        let _ = card.box(fn(sp : view::View) -> Unit {
+          let _ = sp.width(view::Live::Is(Some(fc_shot_dismiss_gap - fc_shot_dismiss_slop))).shrink(view::Live::Is(0.0))
+        })
+        // Dismiss × button (26x26 hit area, 18x18 visual circle).
+        let _ = comma_ui::plain_button_node(
+          card,
+          fn() { match card_sig() { Some(sc) => sc.dismiss_label; None => "Dismiss" } },
+          fn() { comma_ui::cause(on_dismiss) },
+          fn(b : view::View) -> Unit {
+            let _ = b
+            .width(view::Live::Is(Some(fc_shot_dismiss_hit)))
+            .height(view::Live::Is(Some(fc_shot_dismiss_hit)))
+            .shrink(view::Live::Is(0.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+            let _ = b.box(fn(disc : view::View) -> Unit {
+              let _ = disc
+              .width(view::Live::Is(Some(fc_shot_dismiss_size)))
+              .height(view::Live::Is(Some(fc_shot_dismiss_size)))
+              .radius(view::Live::Is(comma_tokens::radius_full))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .ground(view::Live::By(fn() {
+                if b.pointed() || b.pressed() { comma_ui::alpha(c.text_primary, if dark { 0.12 } else { 0.08 }) } else { 0L }
+              }))
+              let _ = comma_ui::icon_node(disc, comma_icons::outlined_cross_small, 11.0, fn() {
+                if b.pointed() || b.pressed() { c.text_primary } else { c.fg_tertiary }
+              })
+            })
+          },
+          cursor=fn() { Some(view::Cursor::Hand) },
+          hover_ground=false,
+          rings=false,
+        )
+      })
+    })
+  })
+  // Simulated Windows taskbar bar at bottom.
+  let _ = root.box(fn(tb : view::View) -> Unit {
+    let _ = tb
+    .height(view::Live::Is(Some(fc_shot_taskbar_h)))
+    .fill()
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xl, 0.0)))
+    .ground(view::Live::Is(taskbar_bg))
+    .edge(view::Live::Is((1.0, taskbar_line)))
+    let clock_look = { ..comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1), tabular: Some(true) }
+    let _ = tb.box(fn(cl : view::View) -> Unit {
+      let _ = cl.words(view::Live::Is("14:32"), look=clock_look).ink(view::Live::Is(c.text_secondary))
+    })
+  })
+}
+
+fn fc_shot_cases() -> Array[(String, FcShotCard)] {
+  [
+    ("file", FcShotCard::{ file_name: "Q3-report.pdf", reason: "Sent during call", primary_label: "Copy", dismiss_label: "Dismiss", is_image: false }),
+    ("image", FcShotCard::{ file_name: "Capture-1230.png", reason: "Sent during call", primary_label: "Copy", dismiss_label: "Dismiss", is_image: true }),
+    ("long-name", FcShotCard::{ file_name: "Q4-2026-Architecture-Review-Final-Approved-Version-2.pdf", reason: "Sent during call", primary_label: "Copy", dismiss_label: "Dismiss", is_image: false }),
+    ("cjk", FcShotCard::{ file_name: "2026年第四季度产品研发路线图与架构评审纪要终版.pdf", reason: "通话中发来", primary_label: "复制文件", dismiss_label: "关闭", is_image: false }),
+  ]
+}
+
+///|
+/// Renders all Windows explicit file card static pictures (2x and 3x, light and dark) and (when
+/// `COMMA_SHOTS_FILM=1`) the 60fps real-speed demo video `file-card-win-m1.mp4`.
+pub fn file_card_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let thumb_key = "mem:file-card-win-shot-thumb"
+  let thumb_png = fc_shot_thumb_png()
+  let cases = fc_shot_cases()
+  let mut failed = 0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for item in cases {
+      let (tag, card) = item
+      for sc in [(2.0, ""), (3.0, "-3x")] {
+        let (scale, suffix) = sc
+        let name = "file-card-win-\{tag}-\{mode}\{suffix}"
+        if !wanted(name) {
+          continue
+        }
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(
+          fn(root : view::View) {
+            fc_shot_desktop_scene(root, fn() { Some(card) }, fn() { 1.0 }, dark, thumb_key, thumb_png, fn() { () }, fn() { () })
+          },
+          path=path,
+          w=fc_shot_canvas_w,
+          h=fc_shot_canvas_h,
+          scale=scale,
+          dark=dark,
+          at=300.0,
+          theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+  }
+  if ui::env("COMMA_SHOTS_FILM") == "1" && wanted("file-card-win-m1") {
+    comma_ui::set_dark(Some(false))
+    let out = "\{dir}/file-card-win-m1.mp4"
+    let enter_bz = comma_tokens::Bezier::{ x1: fc_shot_enter_curve.0, y1: fc_shot_enter_curve.1, x2: fc_shot_enter_curve.2, y2: fc_shot_enter_curve.3 }
+    let user_exit_bz = comma_tokens::Bezier::{ x1: fc_shot_exit_user_curve.0, y1: fc_shot_exit_user_curve.1, x2: fc_shot_exit_user_curve.2, y2: fc_shot_exit_user_curve.3 }
+    let timeout_exit_bz = comma_tokens::Bezier::{ x1: fc_shot_exit_timeout_curve.0, y1: fc_shot_exit_timeout_curve.1, x2: fc_shot_exit_timeout_curve.2, y2: fc_shot_exit_timeout_curve.3 }
+    // Interactive script: Card 1 enters at 50ms -> pointer hovers Copy at 550ms -> taps Copy at 950ms (150ms user exit)
+    // -> Card 2 enters at 1500ms -> timeout exit at 2450ms (160ms) -> Card 3 enters at 2900ms -> Card 4 replaces at 3500ms (0ms old / 220ms new).
+    let script = "wait 550\nhover Copy\nwait 400\ntap Copy\nmove 100 40\nwait 3450"
+    let ok = film::film(
+      fn(root : view::View) {
+        let idx = signals::signal(-1)
+        let fade = comma_ui::Eased::new(0.0)
+        let show_card = fn(i : Int) -> Unit {
+          idx.set(i)
+          fade.put(0.0)
+          fade.go(root, 1.0, 220.0, enter_bz)
+        }
+        let _ = ui::after(root, 50.0, fn() { show_card(0) }, later=true)
+        let _ = ui::after(root, 1500.0, fn() { show_card(1) }, later=true)
+        let _ = ui::after(root, 2450.0, fn() {
+          fade.go(root, 0.0, 160.0, timeout_exit_bz)
+          let _ = ui::after(root, 170.0, fn() { if signals::untracked(fn() { idx.get() }) == 1 { idx.set(-1) } }, later=true)
+        }, later=true)
+        let _ = ui::after(root, 2900.0, fn() { show_card(2) }, later=true)
+        let _ = ui::after(root, 3500.0, fn() { show_card(3) }, later=true)
+        fc_shot_desktop_scene(
+          root,
+          fn() {
+            let i = idx.get()
+            if i >= 0 && i < cases.length() { Some(cases[i].1) } else { None }
+          },
+          fn() { fade.shown(root) },
+          false,
+          thumb_key,
+          thumb_png,
+          fn() {
+            fade.go(root, 0.0, 150.0, user_exit_bz)
+            let cur = signals::untracked(fn() { idx.get() })
+            let _ = ui::after(root, 160.0, fn() { if signals::untracked(fn() { idx.get() }) == cur { idx.set(-1) } }, later=true)
+          },
+          fn() {
+            fade.go(root, 0.0, 150.0, user_exit_bz)
+            let cur = signals::untracked(fn() { idx.get() })
+            let _ = ui::after(root, 160.0, fn() { if signals::untracked(fn() { idx.get() }) == cur { idx.set(-1) } }, later=true)
+          },
+        )
+      },
+      script=script,
+      out=out,
+      w=fc_shot_canvas_w,
+      h=fc_shot_canvas_h,
+      scale=2.0,
+      fps=60,
+      dark=false,
+      theme=comma_ui::ui_theme,
+      transitions_only=false,
+    )
+    film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  comma_ui::set_dark(None)
+  failed
+}
+
+test "file-card-win shots: ui_craft audit and optional Metal offscreen render" {
+  host::install()
+  comma_ui::set_lines_as_web(true)
+  let font = ui::env("COMMA_SHOTS_FONT")
+  if font != "" {
+    let _ = ui::face_add(hostapi::face_ui, font, weight=0)
+  }
+  let _ = comma_ui::apply_default_cjk_face()
+  let thumb_key = "mem:file-card-win-shot-test"
+  let thumb_png = fc_shot_thumb_png()
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    for item in fc_shot_cases() {
+      let (tag, card) = item
+      let t = ui::Tester::tree(
+        fn(root : view::View) {
+          fc_shot_desktop_scene(root, fn() { Some(card) }, fn() { 1.0 }, dark, thumb_key, thumb_png, fn() { () }, fn() { () })
+        },
+        w=fc_shot_canvas_w,
+        h=fc_shot_canvas_h,
+        dark=dark,
+        scale=2.0,
+        theme=comma_ui::ui_theme,
+      )
+      t.assert_ui_craft(label="shot-file-card-win-\{tag}-\{if dark { "dark" } else { "light" }}")
+      t.dispose()
+    }
+  }
+  comma_ui::set_dark(None)
+  host::install()
+  if font != "" {
+    let _ = ui::face_add(hostapi::face_ui, font, weight=0)
+  }
+  let _ = comma_ui::apply_default_cjk_face()
+  if ui::env("COMMA_FILE_CARD_SHOTS") != "" {
+    let dir = if ui::env("COMMA_SHOTS") == "" { "shots" } else { ui::env("COMMA_SHOTS") }
+    let failed = file_card_shots(dir, fn(_name : String) { true })
+    debug_assert(failed == 0, "file_card_shots failed: \{failed}")
+  }
+}

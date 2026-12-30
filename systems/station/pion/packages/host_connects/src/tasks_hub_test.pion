@@ -448,7 +448,11 @@ test "SP-5a: LocalAdminServer host lifecycle (200 Bearer, 401 unauthorized, clea
 
   assert(ok_auth.contains("ws-example"), "configured workspace visible")
   let change = station_tasks_core::local_admin_client_exchange(addr, "POST /local/accounts/ws-example/codex/sign-in HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + token + "\r\nContent-Length: 0\r\n\r\n").unwrap_or("")
-  assert(change.starts_with("HTTP/1.1 501") && change.contains("not_implemented"), "unsupported account change")
+  assert(change.starts_with("HTTP/1.1 409") && change.contains("source_not_local"), "sign-in requires a local choice")
+  assert(fs::write_file(w,fs::join(instances,"cloud.json"),"{\"comma\":{\"workspace_id\":\"late+ws\"}}".to_bytes()) is Ok(_),"register after startup")
+  let body = "{\"source\":\"none\"}"
+  let put = station_tasks_core::local_admin_client_exchange(addr, "PUT /local/accounts/late+ws/codex HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + token + "\r\nContent-Length: "+body.length().to_string()+"\r\n\r\n"+body).unwrap_or("")
+  assert(put.starts_with("HTTP/1.1 200") && put.contains("\"chosen\":true") && put.contains("late+ws"),"persist explicit none for a new workspace")
 
   // 4. Clean stop -> join -> close (idempotent) removes local-admin.address and closes transport.
   hub_guard.stop_and_join()

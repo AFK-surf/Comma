@@ -527,30 +527,230 @@ defmodule SalixAgent.RoundConfig do
   @spec round_session_context(SalixAgent.InternalSession.t() | map() | term()) :: map()
   def round_session_context(session) when SalixAgent.InternalSession.is_session(session) do
     source_message_ids = SalixAgent.InternalSession.current_source_ids(session)
+    user_messages = current_activation_user_messages(session, source_message_ids)
+    turn_text = merge_messages_text(user_messages)
+    attached_texts = merge_messages_attached_texts(user_messages)
 
-    turn_text =
-      session
-      |> SalixAgent.InternalSession.latest_user_input_message()
-      |> extract_message_text()
+    trusted_origins =
+      SalixAgent.InternalSession.current_turn_trusted_origins(session, source_message_ids)
 
     base = %{
       session_id: SalixAgent.InternalSession.session_id(session),
       platform: SalixAgent.InternalSession.get(session, :platform),
       model: SalixAgent.LlmResolver.session_model(session),
       source_message_ids: source_message_ids,
-      trusted_origins:
-        SalixAgent.InternalSession.current_turn_trusted_origins(session, source_message_ids)
+      trusted_origins: trusted_origins
     }
 
-    if is_binary(turn_text) and turn_text != "" do
-      Map.put(base, :turn_text, turn_text)
-    else
-      base
-    end
+    base =
+      if is_binary(turn_text) and turn_text != "" do
+        Map.put(base, :turn_text, turn_text)
+      else
+        base
+      end
+
+    base =
+      if attached_texts != [] do
+        Map.put(base, :attached_texts, attached_texts)
+      else
+        base
+      end
+
+    put_activation_target_widget_ids(base, session, source_message_ids)
   end
 
   def round_session_context(context) when is_map(context), do: context
   def round_session_context(_context), do: %{}
+
+  @doc false
+  @spec put_activation_target_widget_ids(
+          map(),
+          SalixAgent.InternalSession.t() | map() | term(),
+          [String.t()] | nil,
+          keyword()
+        ) :: map()
+  def put_activation_target_widget_ids(ctx, session_or_ctx, source_message_ids, opts \\ [])
+      when is_map(ctx) do
+    case current_activation_target_widget_ids(session_or_ctx, source_message_ids, opts) do
+      [single] when is_binary(single) and single != "" ->
+        ctx |> Map.put(:target_widget_id, single) |> Map.put(:target_widget_ids, [single])
+
+      [_ | _] = ids ->
+        Map.put(ctx, :target_widget_ids, ids)
+
+      _ ->
+        ctx
+    end
+  end
+
+  @doc false
+  @spec current_activation_target_widget_id(
+          SalixAgent.InternalSession.t() | map() | term(),
+          [String.t()] | nil,
+          keyword()
+        ) :: String.t() | nil
+  def current_activation_target_widget_id(session_or_ctx, source_message_ids \\ nil, opts \\ []) do
+    case current_activation_target_widget_ids(session_or_ctx, source_message_ids, opts) do
+      [single] -> single
+      _ -> nil
+    end
+  end
+
+  @doc false
+  @spec current_activation_target_widget_ids(
+          SalixAgent.InternalSession.t() | map() | term(),
+          [String.t()] | nil,
+          keyword()
+        ) :: [String.t()]
+  def current_activation_target_widget_ids(session_or_ctx, source_message_ids \\ nil, opts \\ [])
+
+  def current_activation_target_widget_ids(session, source_message_ids, opts)
+      when SalixAgent.InternalSession.is_session(session) do
+    source_ids =
+      if is_list(source_message_ids),
+        do: source_message_ids,
+        else: SalixAgent.InternalSession.current_source_ids(session)
+
+    user_messages =
+      session
+      |> current_activation_user_messages(source_ids)
+      |> filter_widget_text_messages(session, source_ids)
+
+    ctx = %{
+      role: Keyword.get(opts, :role),
+      turn_text: merge_messages_text(user_messages),
+      attached_texts: merge_messages_attached_texts(user_messages),
+      trusted_origins:
+        SalixAgent.InternalSession.current_turn_trusted_origins(session, source_ids)
+    }
+
+    SalixAgent.Tools.HomeWidgets.resolve_implicit_target_widget_ids(ctx)
+  end
+
+  def current_activation_target_widget_ids(context, source_message_ids, opts)
+      when is_map(context) do
+    role = Keyword.get(opts, :role) || Map.get(context, :role) || Map.get(context, "role")
+
+    has_messages? =
+      Enum.any?(
+        [:input_messages, "input_messages", :messages, "messages"],
+        &Map.has_key?(context, &1)
+      )
+
+    ctx =
+      if has_messages? do
+        user_messages =
+          context
+          |> current_activation_user_messages_from_map(source_message_ids)
+          |> filter_widget_text_messages(context, source_message_ids)
+
+        context
+        |> Map.put(:role, role)
+        |> Map.put(:turn_text, merge_messages_text(user_messages))
+        |> Map.put(:attached_texts, merge_messages_attached_texts(user_messages))
+      else
+        Map.put(context, :role, role)
+      end
+
+    SalixAgent.Tools.HomeWidgets.resolve_implicit_target_widget_ids(ctx)
+  end
+
+  def current_activation_target_widget_ids(_session_or_ctx, _source_message_ids, _opts), do: []
+
+  defp filter_widget_text_messages(messages, session_or_ctx, source_ids) do
+    Enum.filter(messages, fn msg ->
+      msg
+      |> message_trusted_origins(session_or_ctx, source_ids)
+      |> Enum.any?(&SalixAgent.Tools.HomeWidgets.internal_human_widget_origin?/1)
+    end)
+  end
+
+  defp message_trusted_origins(msg, session_or_ctx, source_ids) do
+    direct =
+      case Map.get(msg, "trusted_origin") || Map.get(msg, :trusted_origin) do
+        %{} = origin -> [origin]
+        _ -> []
+      end
+
+    src_id = Map.get(msg, "source_message_id") || Map.get(msg, :source_message_id)
+
+    from_session =
+      cond do
+        direct != [] ->
+          []
+
+        SalixAgent.InternalSession.is_session(session_or_ctx) and is_binary(src_id) and
+            src_id != "" ->
+          SalixAgent.InternalSession.current_turn_trusted_origins(session_or_ctx, [src_id])
+
+        is_map(session_or_ctx) ->
+          SalixAgent.ToolCallProvenance.message_origins(msg, List.wrap(source_ids))
+
+        true ->
+          []
+      end
+
+    (direct ++ List.wrap(from_session)) |> Enum.filter(&is_map/1)
+  end
+
+  defp current_activation_user_messages(session, source_message_ids) do
+    last_ack = SalixAgent.InternalSession.last_ack_message_id(session) || 0
+    messages = List.wrap(SalixAgent.InternalSession.get(session, :messages))
+    filter_activation_user_messages(messages, last_ack, source_message_ids)
+  end
+
+  defp current_activation_user_messages_from_map(context, source_message_ids) do
+    case Map.get(context, :input_messages) || Map.get(context, "input_messages") do
+      inputs when is_list(inputs) ->
+        Enum.filter(inputs, &user_role_message?/1)
+
+      _ ->
+        last_ack =
+          Map.get(context, :last_ack_message_id) || Map.get(context, "last_ack_message_id") || 0
+
+        messages = List.wrap(Map.get(context, :messages) || Map.get(context, "messages"))
+        filter_activation_user_messages(messages, last_ack, source_message_ids)
+    end
+  end
+
+  defp filter_activation_user_messages(messages, last_ack, source_message_ids) do
+    source_set = MapSet.new(List.wrap(source_message_ids))
+
+    Enum.filter(messages, fn msg ->
+      if user_role_message?(msg) do
+        id = Map.get(msg, "id") || Map.get(msg, :id)
+        src_id = Map.get(msg, "source_message_id") || Map.get(msg, :source_message_id)
+
+        (is_integer(id) and id > last_ack) or
+          (is_binary(src_id) and MapSet.member?(source_set, src_id))
+      else
+        false
+      end
+    end)
+  end
+
+  defp user_role_message?(msg) when is_map(msg),
+    do: (Map.get(msg, "role") || Map.get(msg, :role)) == "user"
+
+  defp user_role_message?(_), do: false
+
+  defp merge_messages_text(messages) do
+    messages
+    |> Enum.map(&extract_message_text/1)
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> case do
+      [] -> nil
+      parts -> Enum.join(parts, "\n")
+    end
+  end
+
+  defp merge_messages_attached_texts(messages) do
+    Enum.flat_map(messages, &extract_attached_texts/1)
+  end
+
+  defp extract_attached_texts(%{"attached_texts" => list}) when is_list(list), do: list
+  defp extract_attached_texts(%{attached_texts: list}) when is_list(list), do: list
+  defp extract_attached_texts(_), do: []
 
   defp extract_message_text(%{"content" => content}), do: extract_content_text(content)
   defp extract_message_text(%{content: content}), do: extract_content_text(content)
@@ -938,12 +1138,15 @@ defmodule SalixAgent.RoundConfig do
     end
   end
 
-  # Group search includes editable target names. Task creation can include Group label text.
+  # Group search includes editable target names. Task creation's full manual/schema
+  # can include Group label text, whereas its `@summary` visibility renders only the
+  # static first sentence ("Create one distinct durable Task.") without Group labels.
   defp platform_tools_only?(tools, mcp_entries) do
     custom = MapSet.new(mcp_entries, & &1["name"])
 
     Enum.all?(tools, fn tool ->
       tool["prompt_visibility"] == "hidden" or
+        (tool["name"] == "im_api.internal.task.create" and tool["prompt_visibility"] == "summary") or
         (tool["name"] not in ["group.search_conversations", "im_api.internal.task.create"] and
            not MapSet.member?(custom, tool["name"]))
     end)

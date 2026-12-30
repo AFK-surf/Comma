@@ -91,7 +91,7 @@ fn strip_participant_name(m : comma_app_state::AppModel, conv : String, h : comm
       }
     None => ()
   }
-  comma_app_state::router_display_name(h.name, msg("chat_actor_worker"))
+  comma_app_state::worker_display_name(h.name, msg("chat_actor_worker"))
 }
 
 ///|
@@ -524,7 +524,7 @@ fn browser_tab(page : view::View, f : Frame, at : Int, cur_url : () -> String, o
         max_lines=1,
         enter_sends=true,
         // (ChatSidebar.tsx `submitAddress` (:1384-1391, :1574-1577): none (`normalizeBrowserAddress` undefined) sets
-        // `addressError` "Enter a valid http or https address." (English, as there): the address `text-error-primary` and
+        // `addressError` msg("browser_address_invalid") (English, as there): the address `text-error-primary` and
         // `useBrowserErrorToast` (:1339-1370) an error toast of `duration: Infinity` under one id, said again in place;
         // a good address clears it, the toast let go; going nowhere until then. The address it is at entered again
         // loads it again, as a browser's does)
@@ -532,7 +532,7 @@ fn browser_tab(page : view::View, f : Frame, at : Int, cur_url : () -> String, o
           let to = comma_app_state::browser_address(typed)
           if to == "" {
             comma_ui::cause(fn() { invalid.set(true) })
-            m.say("Enter a valid http or https address.", tone=comma_app_state::NoticeTone::NoticeFailed, key=error_key, stays=true)
+            m.say(msg("browser_address_invalid"), tone=comma_app_state::NoticeTone::NoticeFailed, key=error_key, stays=true)
             return
           }
           if signals::untracked(fn() { invalid.get() }) {
@@ -546,6 +546,7 @@ fn browser_tab(page : view::View, f : Frame, at : Int, cur_url : () -> String, o
           }
         },
         size_by=fn() { comma_tokens::type_small.size },
+        weight=comma_tokens::weight_regular,
         line=comma_tokens::type_small.line,
         colors_by=fn() { let c = comma_ui::colors(); (if invalid.get() { c.text_error_primary } else { c.text_secondary }, c.text_placeholder, c.fg_brand_primary) },
       )
@@ -2228,7 +2229,7 @@ fn send_annotations(m : comma_app_state::AppModel, thread : String, words : Stri
   let send = if annotation_chars(words) <= 16000 {
     comma_app_state::MoreCmd::SendInspection(thread, words, [])
   } else {
-    comma_app_state::MoreCmd::SendInspection(thread, "Please read the attached artifact annotations.", [("artifact-annotations.txt", words.to_bytes())])
+    comma_app_state::MoreCmd::SendInspection(thread, msg("artifact_annotations_attached"), [("artifact-annotations.txt", words.to_bytes())])
   }
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(send)))
 }

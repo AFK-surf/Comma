@@ -101,6 +101,7 @@ defmodule SalixAgent.Tools.HttpRequest do
   # the tool: the request must time out first and return a real error.
   @dispatch_grace_ms 5_000
   @max_response_bytes 256 * 1024
+  @max_page_bytes 2 * 1024 * 1024
   @min_response_bytes 256
   @max_body_bytes 1024 * 1024
   @max_headers 32
@@ -132,6 +133,8 @@ defmodule SalixAgent.Tools.HttpRequest do
   @doc """
   SSRF-safe public HTTP(S) GET helper reusing this module's DNS-pinned Mint
   transport (no redirects, bounded response bytes and timeout).
+  An internal page reader can set `:body_limit` to a function of the response
+  headers. It returns a byte limit (up to 2 MiB) or zero to refuse the body.
   """
   @spec public_get(String.t(), keyword()) ::
           {:ok,
@@ -185,8 +188,8 @@ defmodule SalixAgent.Tools.HttpRequest do
         if remaining <= 0 do
           {:error, :timeout}
         else
-          connect_fn = fn scheme, timeout ->
-            connect(scheme, addresses, uri.host, uri.port, timeout)
+          connect_fn = fn scheme, deadline ->
+            connect(scheme, addresses, uri.host, uri.port, deadline)
           end
 
           case perform(
@@ -195,8 +198,8 @@ defmodule SalixAgent.Tools.HttpRequest do
                  "GET",
                  headers,
                  nil,
-                 min(remaining, @max_timeout_ms),
-                 max_bytes
+                 min(deadline_ms, SystemsClock.monotonic_time(:millisecond) + @max_timeout_ms),
+                 Keyword.get(opts, :body_limit, max_bytes)
                ) do
             {:ok, _resp} = ok ->
               if SystemsClock.monotonic_time(:millisecond) >= deadline_ms do
@@ -264,21 +267,26 @@ defmodule SalixAgent.Tools.HttpRequest do
       case {via_tailnet?, tailcat} do
         {true, nil} ->
           group_id = tailnet_group!(ctx)
-          fn scheme, timeout -> tailnet_connect(group_id, scheme, uri.host, uri.port, timeout) end
+
+          fn scheme, deadline ->
+            tailnet_connect(group_id, scheme, uri.host, uri.port, time_left(deadline))
+          end
 
         {true, _target} ->
           raise "#{@tool}: tailcat and via_tailnet cannot be combined"
 
         {false, target} when is_binary(target) ->
-          fn scheme, timeout -> tailcat_connect(target, scheme, uri.host, uri.port, timeout) end
+          fn scheme, deadline ->
+            tailcat_connect(target, scheme, uri.host, uri.port, time_left(deadline))
+          end
 
         {false, nil} ->
           addresses = resolve_destination!(uri.host)
-          fn scheme, timeout -> connect(scheme, addresses, uri.host, uri.port, timeout) end
+          fn scheme, deadline -> connect(scheme, addresses, uri.host, uri.port, deadline) end
       end
 
     started = SystemsClock.monotonic_time(:millisecond)
-    result = perform(uri, connect, method, headers, body, timeout_ms, max_bytes)
+    result = perform(uri, connect, method, headers, body, started + timeout_ms, max_bytes)
     elapsed = SystemsClock.monotonic_time(:millisecond) - started
 
     case result do
@@ -307,19 +315,21 @@ defmodule SalixAgent.Tools.HttpRequest do
 
   # ---- transport -------------------------------------------------------------
 
+  defp time_left(deadline), do: max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
+
   # One HTTP/1.1 exchange on a fresh connection to an address the policy
   # checked. The IP tuple is the address Mint connects to; the URL host is
   # only the `:hostname` (Host header, SNI, certificate check), so nothing
   # resolves the name a second time.
-  defp perform(uri, connect, method, headers, body, timeout_ms, max_bytes) do
-    deadline = SystemsClock.monotonic_time(:millisecond) + timeout_ms
+  defp perform(uri, connect, method, headers, body, deadline, max_bytes) do
     scheme = if uri.scheme == "https", do: :https, else: :http
     body = if is_nil(body) and method not in ["GET", "HEAD"], do: "", else: body
 
-    case connect.(scheme, timeout_ms) do
+    case connect.(scheme, deadline) do
       {:ok, conn} ->
         exchange =
-          with {:ok, conn, ref} <-
+          with true <- time_left(deadline) > 0,
+               {:ok, conn, ref} <-
                  Mint.HTTP.request(conn, method, request_target(uri), headers, body),
                {:ok, conn, response} <-
                  receive_response(conn, ref, deadline, max_bytes, new_response()) do
@@ -327,9 +337,13 @@ defmodule SalixAgent.Tools.HttpRequest do
           end
 
         case exchange do
+          false ->
+            _ = Mint.HTTP.close(conn)
+            {:error, %Mint.TransportError{reason: :timeout}}
+
           {:ok, conn, response} ->
             _ = Mint.HTTP.close(conn)
-            {:ok, response}
+            {:ok, Map.delete(response, :limit)}
 
           {:error, conn, reason} ->
             _ = Mint.HTTP.close(conn)
@@ -343,19 +357,31 @@ defmodule SalixAgent.Tools.HttpRequest do
 
   # Addresses come IPv4 first from `resolve_destination!/1`; the first one
   # that accepts the connection is used, the last failure is reported.
-  defp connect(scheme, addresses, host, port, timeout_ms) do
-    connect_timeout = min(timeout_ms, @connect_timeout_ms)
+  defp connect(scheme, addresses, host, port, deadline) do
+    connect_addresses(addresses, deadline, fn address, timeout ->
+      Mint.HTTP.connect(scheme, address, port,
+        hostname: host,
+        mode: :passive,
+        protocols: [:http1],
+        transport_opts: [timeout: timeout]
+      )
+    end)
+  end
 
-    Enum.reduce_while(addresses, {:error, %Mint.TransportError{reason: :nxdomain}}, fn address,
-                                                                                       _last ->
-      case Mint.HTTP.connect(scheme, address, port,
-             hostname: host,
-             mode: :passive,
-             protocols: [:http1],
-             transport_opts: [timeout: connect_timeout]
-           ) do
-        {:ok, conn} -> {:halt, {:ok, conn}}
-        {:error, reason} -> {:cont, {:error, reason}}
+  @doc false
+  def connect_addresses(addresses, deadline, dial) do
+    initial = {:error, %Mint.TransportError{reason: :nxdomain}}
+
+    Enum.reduce_while(addresses, initial, fn address, _last ->
+      case time_left(deadline) do
+        0 ->
+          {:halt, {:error, %Mint.TransportError{reason: :timeout}}}
+
+        remaining ->
+          case dial.(address, min(remaining, @connect_timeout_ms)) do
+            {:ok, conn} -> {:halt, {:ok, conn}}
+            {:error, reason} -> {:cont, {:error, reason}}
+          end
       end
     end)
   end
@@ -483,16 +509,21 @@ defmodule SalixAgent.Tools.HttpRequest do
         {:cont, {:cont, %{acc | status: status}}}
 
       {:headers, ^ref, headers}, {:cont, acc} ->
-        {:cont, {:cont, %{acc | headers: acc.headers ++ headers}}}
+        headers = acc.headers ++ headers
+
+        case body_limit(max_bytes, headers) do
+          0 -> {:halt, {:error, :unsupported_content}}
+          limit -> {:cont, {:cont, Map.put(%{acc | headers: headers}, :limit, limit)}}
+        end
 
       {:data, ^ref, data}, {:cont, acc} ->
-        body = acc.body <> data
+        remaining = acc.limit - byte_size(acc.body)
 
-        if byte_size(body) > max_bytes do
-          cut = %{acc | body: binary_part(body, 0, max_bytes), truncated: true}
+        if byte_size(data) > remaining do
+          cut = %{acc | body: acc.body <> binary_part(data, 0, remaining), truncated: true}
           {:halt, {:halt, cut}}
         else
-          {:cont, {:cont, %{acc | body: body}}}
+          {:cont, {:cont, %{acc | body: acc.body <> data}}}
         end
 
       {:done, ^ref}, {:cont, acc} ->
@@ -505,6 +536,11 @@ defmodule SalixAgent.Tools.HttpRequest do
         {:cont, state}
     end)
   end
+
+  defp body_limit(limit, _headers) when is_integer(limit), do: limit
+
+  defp body_limit(limit, headers) when is_function(limit, 1),
+    do: clamp_bound(limit.(headers), 0, @max_page_bytes, 0)
 
   # ---- argument parsing ------------------------------------------------------
 

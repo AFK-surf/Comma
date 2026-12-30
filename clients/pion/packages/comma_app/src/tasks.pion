@@ -1947,7 +1947,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
                 if (ui::mods_held() & ui::mod_shift_key) != 0 || now.length() > 0 {
                   comma_ui::cause(fn() { picked.set(toggled(now, tid)) })
                 } else {
-                  m.act(comma_app_state::AppAction::OpenListedTask(tid, tasks_listed(cols.untracked())))
+                  click_open_task_or(m, tid, fn() { m.act(comma_app_state::AppAction::OpenListedTask(tid, tasks_listed(cols.untracked()))) })
                 }
               }, checked=fn() { picked_by.get(read_id()) is Some(_) }, spins=true, title_look=board_title_look, date_look=board_date_look)
               task_with_menu_on_dyn(sv, card, f, read_id_untracked, can_archive, false, can_close=fn() { closeable(m, read_item()) }, on_request_close~, dragged=fn() { is_dragged(read_id()) }, right_pad=comma_tokens::space_md)
@@ -2034,7 +2034,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
                 if (ui::mods_held() & ui::mod_shift_key) != 0 || now.length() > 0 {
                   comma_ui::cause(fn() { picked.set(toggled(now, id)) })
                 } else {
-                  m.act(comma_app_state::AppAction::OpenListedTask(id, tasks_listed(cols.untracked())))
+                  click_open_task_or(m, id, fn() { m.act(comma_app_state::AppAction::OpenListedTask(id, tasks_listed(cols.untracked()))) })
                 }
               }, checked=fn() { picked_by.get(id) is Some(_) }, spins=true, title_look=board_title_look, date_look=board_date_look)
               task_with_menu_on(sv, card, f, id, can_archive, false, can_close=fn() { closeable(m, read_item()) }, on_request_close~, dragged=fn() { is_dragged(id) }, right_pad=comma_tokens::space_md)
@@ -2386,7 +2386,7 @@ fn task_list_row_live_dyn(parent : view::View, f : Frame, read_id_untracked : ()
     } else {
       let tid = read_id_untracked()
       if tid != "" {
-        m.act(comma_app_state::AppAction::OpenListedTask(tid, listed()))
+        click_open_task_or(m, tid, fn() { m.act(comma_app_state::AppAction::OpenListedTask(tid, listed())) })
       }
     }
   }, fn(v : view::View) {
@@ -3136,7 +3136,7 @@ fn label_picker(anchor : view::View, f : Frame, id : String, from : LabelPickerF
     }
   }, at_start=false)
   comma_ui::escape_closes(h, open, close)
-  h.show(open, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+  h.show(open, fn(c : view::View) { comma_ui::closes_outside(c, close, msg("common_close")) })
   h.show(open, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, open, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     p.reacts(fn() { from.label.get() }, fn(label : String) {
@@ -3927,7 +3927,7 @@ fn task_details_toggle_in(head : view::View, f : Frame, id : String, wide : () -
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   let h = f.layer.holder(t)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, msg("common_close")) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     // (a file or a session of it opens the Chat Sidebar, which takes its room from the route at once: it goes with its
@@ -5858,7 +5858,7 @@ fn page_empty(parent : view::View, m : comma_app_state::AppModel, none : Bool) -
       let _ = col.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md))
         let _ = comma_ui::button_node(acts, fn() { msg("tasks_create_new") }, fn() { m.act(comma_app_state::AppAction::OpenNewTask) }, size=comma_ui::Size::Medium, compact=(comma_tokens::space_md, comma_tokens::space_xs))
-        let _ = comma_ui::button_node(acts, fn() { msg("tasks_chat_with_comma") }, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+        let _ = comma_ui::button_node(acts, fn() { msg("tasks_chat_with_comma") }, fn() { click_open_route(m, comma_app_state::Route::Home) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
       })
     }
     end_row(col, m)
@@ -6314,7 +6314,7 @@ fn feed_act(m : comma_app_state::AppModel, c : comma_app_state::MoreCmd) -> Unit
 
 // (a Task opened from the feed, the whole Task (TasksRoute.tsx openFeedEntry))
 fn feed_open_full(m : comma_app_state::AppModel, e : comma_app_state::FeedEntry) -> Unit {
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, Some(e.conversation))))
+  click_open_route(m, comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, Some(e.conversation)))
 }
 
 ///|
@@ -6955,7 +6955,7 @@ fn feed_reply_box(parent : view::View, m : comma_app_state::AppModel, e : comma_
     })
     let _ = box_.box(fn(inner : view::View) -> Unit {
       let _ = inner.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-      let t = ui::field(inner, fd, placeholder=msg("task_feed_reply_placeholder"), label=msg("task_feed_reply_placeholder"), min_lines=1, max_lines=1, enter_sends=true, edited=fn(s : String) { typed.set(s) }, submitted=fn(_s : String) { send(false) }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
+      let t = ui::field(inner, fd, placeholder=msg("task_feed_reply_placeholder"), label=msg("task_feed_reply_placeholder"), min_lines=1, max_lines=1, enter_sends=true, edited=fn(s : String) { typed.set(s) }, submitted=fn(_s : String) { send(false) }, size_by=fn() { comma_tokens::type_small.size }, weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
       let _ = t.grow(view::Live::Is(1.0)).presses(view::Live::By(fn() { !sending() })).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
       if autofocus {
         let _ = t.ask_focus()
@@ -7001,7 +7001,13 @@ fn feed_entry_node(parent : view::View, f : Frame, deck : FeedDeck, s : comma_ap
     }
     reply_set(false, moves)
   }
-  let select = fn(reveal : String) { deck.drill(s, e.id, reveal) }
+  let select = fn(reveal : String) {
+    if wants_background_tab(m) {
+      feed_open_full(m, e)
+    } else {
+      deck.drill(s, e.id, reveal)
+    }
+  }
   let unread = fn() { let at = m.more.task_feed.get().last_seen_ms; at > 0L && e.occurred_ms > at }
   let now = fn() { m.clock.get() }
   let accept_status = fn() { comma_app_state::feed_status_of(m.more.task_feed.get().accepts, e.conversation) }
@@ -7048,7 +7054,7 @@ fn feed_entry_node(parent : view::View, f : Frame, deck : FeedDeck, s : comma_ap
             let _ = when.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(comma_tokens::type_small.line)))
             when.show(unread, fn(dot : view::View) -> Unit {
               let _ = dot.width(view::Live::Is(Some(comma_ui::tw(1.5)))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
-              .says(view::Live::Is(Some(view::said(view::Role::Status, label="unread"))))
+              .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("router_thread_unread"))) }))
             })
           })
         })
@@ -7730,7 +7736,7 @@ fn feed_media_strip(parent : view::View, f : Frame, deck : FeedDeck, e : comma_a
     })
   }
   let _ = parent.box(fn(m_ : view::View) -> Unit {
-    let _ = m_.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="media"))))
+    let _ = m_.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0))).says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("task_feed_media"))) }))
     m_.switch_by(fn() { lb_title.get() }, fn(ls : view::View, title : String) -> Unit {
       if title != "" {
         comma_ui::lightbox_node(f.layer, lb_images, lb_open, lb_index, title=title, owner=ls)

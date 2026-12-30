@@ -1117,7 +1117,6 @@ defmodule Salix.Control.TenantErasure do
       )
 
       Repo.query!("DELETE FROM agent_vmm_registrations WHERE tenant_id = $1", [tenant_id])
-      Repo.query!("DELETE FROM agent_vmm_install_operations WHERE tenant_id = $1", [tenant_id])
 
       Repo.query!("DELETE FROM agent_vmm_membership_credentials WHERE tenant_id = $1", [tenant_id])
 
@@ -1320,12 +1319,6 @@ defmodule Salix.Control.TenantErasure do
             "salix_stillfail_watches",
             "browser_bindings",
             "calendar_feed_subscriptions",
-            "ifc_principal_facts",
-            "ifc_receipts",
-            "ifc_scope_facts",
-            "ifc_scope_labels",
-            "ifc_scope_members",
-            "ifc_tag_clearances",
             "im_chat_presence",
             "meeting_calendar_settings",
             "feishu_mirror_backfill_connects",

@@ -52,13 +52,6 @@ const unexpectedDownloadFailure: ChatPanelMediaDownloadResult = {
   status: "error",
 };
 
-const mediaNoun: Record<ChatPanelMediaDownloadKind, string> = {
-  audio: "Audio",
-  file: "File",
-  image: "Image",
-  video: "Video",
-};
-
 const canExecuteDownload = (state: ChatPanelMediaDownloadState) =>
   state.status === "idle" ||
   state.status === "started" ||
@@ -70,6 +63,13 @@ const getDownloadCopy = (
   state: ChatPanelMediaDownloadState,
   messages: ReturnType<typeof useCommaMessages>
 ) => {
+  const itemNames = {
+    audio: messages.media_audio_name,
+    video: messages.media_video_name,
+    file: messages.chat_attachment_file,
+    image: messages.chat_attachment_image,
+  };
+  const item = itemNames[kind]().toLowerCase();
   switch (state.status) {
     case "started":
       return {
@@ -78,28 +78,30 @@ const getDownloadCopy = (
       };
     case "pending":
       return {
-        feedback: `Downloading ${kind}…`,
-        label: `Downloading ${kind}`,
+        feedback: messages.media_pending_feedback({ item }),
+        label: messages.media_downloading({ item }),
       };
     case "success":
       return {
-        feedback: `${mediaNoun[kind]} downloaded.`,
-        label: `Downloaded ${kind}`,
+        feedback: messages.media_downloaded_feedback({
+          item: item.charAt(0).toUpperCase() + item.slice(1),
+        }),
+        label: messages.media_downloaded({ item }),
       };
     case "error":
       return state.retryable
         ? {
-            feedback: `Could not download ${kind}. Try again.`,
-            label: `Download ${kind} failed. Try again`,
+            feedback: messages.media_retry_feedback({ item }),
+            label: messages.media_retry({ item }),
           }
         : {
-            feedback: `Could not download ${kind}.`,
-            label: `Download ${kind} failed`,
+            feedback: messages.media_failed_feedback({ item }),
+            label: messages.media_failed({ item }),
           };
     case "idle":
       return {
         feedback: "",
-        label: `Download ${kind}`,
+        label: messages.media_download_item({ item }),
       };
   }
 };
@@ -238,7 +240,7 @@ export const ChatPanelMediaDownloadControl = ({
       data-state={controller.state.status}
     >
       <Tooltip
-        content={isIdle ? "Download" : copy.label}
+        content={isIdle ? messages.ui_file_download() : copy.label}
         isOpen={tooltip.isOpen}
         onOpenChange={tooltip.onOpenChange}
         placement="top"

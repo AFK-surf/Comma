@@ -35,6 +35,7 @@ afterEach(() => {
   failSend = false;
   olderLoaded = false;
   announcesTask = false;
+  browserRequest = false;
   sendGate = undefined;
   codeEligible = undefined;
 });
@@ -78,6 +79,7 @@ let readThreads = false;
 let failSend = false;
 let olderLoaded = false;
 let announcesTask = false;
+let browserRequest = false;
 let sendGate: Promise<never> | undefined;
 let codeEligible: ChatMessage["proactiveReceiptEligible"];
 
@@ -144,15 +146,65 @@ function detail(rootMessageId: string): RouterThreadMessagesValue {
 function setup({
   onClose = vi.fn(),
   onOpenConversationRef,
+  onSubscribe,
+  onUnsubscribe,
 }: {
   onClose?: () => void;
   onOpenConversationRef?: (ref: ResolvedConversationRef) => void;
+  onSubscribe?: (topic: Record<string, unknown>) => void;
+  onUnsubscribe?: (topic: Record<string, unknown>) => void;
 } = {}) {
   const core = createScriptedCore({
-    values: (topic) =>
-      topic.topic === "routerThreadMessages"
-        ? detail(String(topic.rootMessageId))
-        : undefined,
+    values: (topic) => {
+      if (topic.topic === "routerThreadMessages")
+        return detail(String(topic.rootMessageId));
+      if (topic.topic === "agentRequests" && browserRequest) {
+        return {
+          requests: [
+            {
+              id: "req-thread-browser",
+              type: "browser_control",
+              status: "pending",
+              createdAt: testEpoch,
+              expiresAt: null,
+              sourceMessageId: "root_b_r1",
+              browser: {
+                agentId: "agent-thread-a",
+                sessionId: "session-thread-a",
+                url: "https://a.example.com",
+                title: "Example A",
+              },
+            },
+            {
+              id: "req-thread-browser-b",
+              type: "browser_control",
+              status: "pending",
+              createdAt: testEpoch + 1,
+              expiresAt: null,
+              sourceMessageId: "root_b_r1",
+              browser: {
+                agentId: "agent-thread-b",
+                sessionId: "session-thread-b",
+                url: "https://b.example.com",
+                title: "Example B",
+              },
+            },
+          ],
+        };
+      }
+      if (topic.topic === "browserView" && browserRequest) {
+        return {
+          tabs: [{ tab_id: "t1", title: "Example", url: "https://example.com" }],
+          tab: "t1",
+          status: "waiting",
+          controlling: false,
+          error: null,
+          pending: false,
+          frame: { seq: 1, data: "", width: 1280, height: 720 },
+        };
+      }
+      return undefined;
+    },
     calls: (name) =>
       name === "routerThreads.markRead"
         ? {
@@ -169,6 +221,8 @@ function setup({
               ? Promise.reject(new Error("offline"))
               : { messageId: "msg_new" }
           : null,
+    ...(onSubscribe ? { onSubscribe } : {}),
+    ...(onUnsubscribe ? { onUnsubscribe } : {}),
   });
   const steps: string[] = [];
   function Harness() {
@@ -425,6 +479,50 @@ describe("RouterThreadPane", () => {
       ])
     );
     expect(core.sentTo("routerThreads.markRead")).toHaveLength(1);
+  });
+
+  it("opens cloud browser inline inside the thread pane by default and remounts cleanly when switching browser targets", async () => {
+    browserRequest = true;
+    const subscribed: Array<Record<string, unknown>> = [];
+    const unsubscribed: Array<Record<string, unknown>> = [];
+    setup({
+      onSubscribe: (topic) => subscribed.push(topic),
+      onUnsubscribe: (topic) => unsubscribed.push(topic),
+    });
+    await screen.findByText("Checked the three machines.");
+    const openBtns = await screen.findAllByRole("button", { name: /Open browser/i });
+    expect(openBtns).toHaveLength(2);
+    await userEvent.click(openBtns[0]!);
+    await screen.findByTestId("router-thread-browser-inline");
+    expect(document.querySelector("[data-agent-browser-floating]")).toBeNull();
+    expect(subscribed).toContainEqual(
+      expect.objectContaining({
+        topic: "browserView",
+        agent: "agent-thread-a",
+        session: "session-thread-a",
+      })
+    );
+
+    // Switching to request B unmounts A and subscribes to B's agent/session.
+    await userEvent.click(openBtns[1]!);
+    await waitFor(() =>
+      expect(subscribed).toContainEqual(
+        expect.objectContaining({
+          topic: "browserView",
+          agent: "agent-thread-b",
+          session: "session-thread-b",
+        })
+      )
+    );
+    await waitFor(() =>
+      expect(unsubscribed).toContainEqual(
+        expect.objectContaining({
+          topic: "browserView",
+          agent: "agent-thread-a",
+          session: "session-thread-a",
+        })
+      )
+    );
   });
 });
 

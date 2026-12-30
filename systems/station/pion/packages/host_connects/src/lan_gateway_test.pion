@@ -84,34 +84,54 @@ fn spawn_udp_echo_server(w : World, suffixes : Array[String], max_packets : Int)
   let sfx_joined = suffixes.join("\n")
   let pch = port_ch
   let job = fn() {
-    let sock = match udp::UdpSocket::bind(w_srv, "127.0.0.1", 0) {
+    let sock = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
       Ok(s) => s
-      Err(e) => panic("udp bind failed: " + e.to_string())
+      Err(e) => panic("udp bind failed: " + e.message())
     }
-    let port = match sock.local_addr(w_srv) {
-      Ok((_, p)) => p
-      Err(e) => panic("udp local_addr failed: " + e.to_string())
+    let port = match sock.local_addr() {
+      Ok(a) => a.port
+      Err(e) => panic("udp local_addr failed: " + e.message())
     }
     let _ = pch.send(port)
     let sfx_list = sfx_joined.split("\n")
-    let buf = Bytes::new(4096)
+    let rbufs = udp::RecvBuffers::new(4, 4096)
     let mut handled = 0
     while handled < max_packets {
-      match sock.recv_from(w_srv, buf) {
-        Ok((n, peer_addr, peer_port)) => {
-          let req_bytes = buf.slice(0, n)
-          for suf in sfx_list {
-            let sb = StringBuilder::new()
-            sb.write_bytes(req_bytes)
-            sb.write_string(suf)
-            let _ = sock.send_to(w_srv, sb.to_string().to_bytes(), peer_addr, peer_port)
+      let _ = sock.poll_readable(100)
+      match sock.recv(rbufs) {
+        Ok(cnt) => {
+          let all = rbufs.data()
+          let slot = rbufs.slot_size()
+          for i in 0..<cnt {
+            if handled >= max_packets {
+              break
+            }
+            let m = rbufs.meta(i)
+            let base = i * slot
+            let req_bytes = all.slice(base, base + m.len)
+            for suf in sfx_list {
+              let sb = StringBuilder::new()
+              sb.write_bytes(req_bytes)
+              sb.write_string(suf)
+              let resp = sb.to_string().to_bytes()
+              let _ = sock.try_send(udp::Transmit::{
+                destination: m.addr,
+                ecn: None,
+                contents: resp,
+                offset: 0,
+                length: resp.length(),
+                segment_size: None,
+                src_ip: None,
+              })
+            }
+            handled = handled + 1
           }
-          handled = handled + 1
         }
+        Err(e) if e.is_would_block() => ()
         Err(_) => break
       }
     }
-    sock.close(w_srv)
+    let _ = sock.close()
   }
   let th = match thread::start(move job) {
     Ok(t) => t
@@ -536,6 +556,104 @@ test "S5a: udp_request echoes, stops at max_responses, times out cleanly, and en
   ) {
     Err(msg) => assert(msg.contains("local network"), "expected local network error: " + msg)
     Ok(_) => panic("public UDP target must fail")
+  }
+
+  // 4. P2-1 regression: zero-length UDP response datagram is preserved (payload_b64 == "").
+  let zero_port_ch : Channel[Int] = Channel::new(1)
+  let zero_job = fn() {
+    let sock = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+      Ok(s) => s
+      Err(e) => panic("zero-len udp bind failed: " + e.message())
+    }
+    let port = match sock.local_addr() {
+      Ok(a) => a.port
+      Err(e) => panic("zero-len udp local_addr failed: " + e.message())
+    }
+    let _ = zero_port_ch.send(port)
+    let rbufs = udp::RecvBuffers::new(2, 2048)
+    for _ in 0..<40 {
+      let _ = sock.poll_readable(50)
+      match sock.recv(rbufs) {
+        Ok(cnt) if cnt > 0 => {
+          let m = rbufs.meta(0)
+          let _ = sock.try_send(udp::Transmit::{
+            destination: m.addr,
+            ecn: None,
+            contents: Bytes::new(0),
+            offset: 0,
+            length: 0,
+            segment_size: None,
+            src_ip: None,
+          })
+          break
+        }
+        _ => ()
+      }
+    }
+    let _ = sock.close()
+  }
+  let zero_th = match thread::start(move zero_job) {
+    Ok(t) => t
+    Err(e) => panic("zero_th start failed: " + e.to_string())
+  }
+  let zero_port = match zero_port_ch.recv_timeout(5000L) {
+    Ok(Some(p)) => p
+    _ => panic("zero udp server did not publish bound port")
+  }
+  let r_zero = match execute_udp_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(zero_port.to_int64())),
+      json::field("payload_b64", json::JsonValue::JStr(payload)),
+      json::field("timeout_ms", json::JsonValue::JInt(1000L)),
+      json::field("max_responses", json::JsonValue::JInt(1L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("zero-length udp_request failed: " + e)
+  }
+  zero_th.join()
+  assert(!json_expect_bool(r_zero, "timed_out"), "zero-length response must satisfy max_responses=1")
+  match json_get_field(r_zero, "responses") {
+    Some(json::JsonValue::JArr(items)) => {
+      assert(items.length() == 1, "expected 1 zero-length response, got " + items.length().to_string())
+      assert(json_expect_str(items[0], "payload_b64") == "", "zero-length response must encode as empty base64")
+    }
+    _ => panic("expected responses array for zero-length UDP")
+  }
+
+  // 5. Dual-stack regression (Linux + Windows): IPv4-mapped IPv6 `::ffff:127.0.0.1` must reach
+  //    an IPv4 loopback UDP server (requires explicit `v6only=false` on Winsock).
+  let (port_v4m, th_v4m) = spawn_udp_echo_server(w, ["-v4m"], 1)
+  let r_v4m = match execute_udp_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("::ffff:127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port_v4m.to_int64())),
+      json::field("payload_b64", json::JsonValue::JStr(payload)),
+      json::field("timeout_ms", json::JsonValue::JInt(1000L)),
+      json::field("max_responses", json::JsonValue::JInt(1L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("dual-stack ::ffff:127.0.0.1 udp_request failed: " + e)
+  }
+  th_v4m.join()
+  assert(!json_expect_bool(r_v4m, "timed_out"), "dual-stack ::ffff:127.0.0.1 must satisfy max_responses=1")
+  match json_get_field(r_v4m, "responses") {
+    Some(json::JsonValue::JArr(items)) => {
+      assert(items.length() == 1, "expected 1 dual-stack response, got " + items.length().to_string())
+      assert(json_expect_str(items[0], "from") == "127.0.0.1:" + port_v4m.to_string(), "dual-stack from mismatch")
+      let dec_v4m = match base64::decode(json_expect_str(items[0], "payload_b64")) {
+        Ok(b) => b.to_string()
+        Err(_) => panic("dual-stack base64 decode failed")
+      }
+      assert(dec_v4m == "hello-v4m", "expected hello-v4m, got " + dec_v4m)
+    }
+    _ => panic("expected responses array for dual-stack ::ffff:127.0.0.1")
   }
 }
 

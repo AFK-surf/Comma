@@ -37,7 +37,7 @@ defmodule SalixStore.DynamicUIView.Level4 do
   def validate(view, state), do: DynamicUIView.validate(view, state, :drawn)
 
   defp without_later_fields(%{"type" => "button", "action" => %{} = action} = node),
-    do: %{node | "action" => Map.delete(action, "expand")}
+    do: %{node | "action" => Map.drop(action, ["expand", "refresh"])}
 
   defp without_later_fields(%{} = node) do
     node = Map.drop(node, Map.get(@later_fields, node["type"], []))

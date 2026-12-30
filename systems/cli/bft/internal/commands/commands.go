@@ -2254,6 +2254,8 @@ func (rt runtime) slackConnectsUpdate(args []string) int {
 	inboundAgent := fs.String("inbound-agent", "", "Salix agent id that should receive inbound Slack messages")
 	autoJoin := fs.String("auto-join-public-channels", "", "on or off: whether the app joins each new public channel by itself")
 	memberScope := fs.String("member-scope", "", memberScopeUsage)
+	trustedChats := fs.String("trusted-internal-chat-ids", "", "comma-separated channel ids treated as internal (empty clears)")
+	trustedUsers := fs.String("trusted-external-user-ids", "", "comma-separated external user ids treated as internal (empty clears)")
 	confirm := fs.Bool("confirm-mutating", false, "confirm mutating write")
 	if err := parse(fs, args, opts); err.ExitCode != 0 {
 		return output.RenderError(rt.stderr, opts.outputOptions(), err)
@@ -2267,6 +2269,8 @@ func (rt runtime) slackConnectsUpdate(args []string) int {
 	if err := require("connect", *connectID); err.ExitCode != 0 {
 		return output.RenderError(rt.stderr, opts.outputOptions(), err)
 	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	body := map[string]any{}
 	if *inboundAgent != "" {
 		body["inbound_agent_id"] = *inboundAgent
@@ -2284,8 +2288,14 @@ func (rt runtime) slackConnectsUpdate(args []string) int {
 		return output.RenderError(rt.stderr, opts.outputOptions(), err)
 	}
 	putIfPresent(body, "member_scope", *memberScope)
+	if setFlags["trusted-internal-chat-ids"] {
+		body["trusted_internal_chat_ids"] = parseCommaIDs(*trustedChats)
+	}
+	if setFlags["trusted-external-user-ids"] {
+		body["trusted_external_user_ids"] = parseCommaIDs(*trustedUsers)
+	}
 	if len(body) == 0 {
-		return output.RenderError(rt.stderr, opts.outputOptions(), output.Usage("missing_slack_connect_update", "Pass --inbound-agent, --auto-join-public-channels, --member-scope, or more than one.", nil))
+		return output.RenderError(rt.stderr, opts.outputOptions(), output.Usage("missing_slack_connect_update", "Pass --inbound-agent, --auto-join-public-channels, --member-scope, --trusted-internal-chat-ids, --trusted-external-user-ids, or more than one.", nil))
 	}
 	if !*confirm {
 		return output.RenderError(rt.stderr, opts.outputOptions(), output.Usage("confirm_mutating_required", "Pass --confirm-mutating after reviewing the target connect and the change.", map[string]any{"command": "slack.connects.update"}))
@@ -2312,6 +2322,20 @@ func validMemberScope(scope string) output.Error {
 	default:
 		return output.Usage("invalid_member_scope", "Pass --member-scope organization or external.", map[string]any{"value": scope})
 	}
+}
+
+func parseCommaIDs(raw string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }
 
 func (rt runtime) slackConnectsLifecycle(action string, args []string) int {

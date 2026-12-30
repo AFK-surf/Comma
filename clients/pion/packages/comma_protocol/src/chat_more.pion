@@ -54,6 +54,12 @@ pub enum FileSource {
   // a picture an Agent's Markdown names by its web address (`![](https://…)`), read without credentials from where it
   // is (`web_image_address`), never through the API
   WebImage(String)
+  // a signed dynamic-UI CAS media path (`/v1/comma/cas/ui/...`), read through the Comma API without widening GroupFile
+  UiCasMedia(String)
+}
+
+fn is_ui_cas_media_path(p : String) -> Bool {
+  p.starts_with("/v1/comma/cas/ui/") && p.length() > 17 && p.length() <= 1024 && !p.contains("..") && !p.contains("?") && !p.contains("#") && !p.contains("\\") && !p.contains("\n") && !p.contains("\r") && !p.contains(" ")
 }
 
 fn id_ok(s : String) -> Bool {
@@ -279,6 +285,7 @@ pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
       if t != "" && t.length() <= 256 && seq >= 0L && i >= 0 { Some(public_share_attachment_path(t, seq, i)) } else { None }
     // (not an API route: comma_core reads it with `Effect::WebGet`)
     FileSource::WebImage(_) => None
+    FileSource::UiCasMedia(p) => if is_ui_cas_media_path(p) { Some(p) } else { None }
   }
 }
 
@@ -300,6 +307,7 @@ pub fn file_source_key(src : FileSource) -> String {
     FileSource::LinkPreviewAvatar(r) => "link-preview-avatar\u{0}" + r
     FileSource::PublicAttachment(t, seq, i) => "public-attachment\u{0}" + t + "\u{0}" + seq.to_string() + "\u{0}" + i.to_string()
     FileSource::WebImage(u) => "web-image\u{0}" + u
+    FileSource::UiCasMedia(p) => "ui-cas-media\u{0}" + p
   }
 }
 

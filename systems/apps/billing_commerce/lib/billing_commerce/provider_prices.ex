@@ -1,6 +1,43 @@
 defmodule BillingCommerce.ProviderPrices do
   @moduledoc "Provider price mappings and purchasable plan queries."
 
+  @doc "List synchronized Stripe mappings for the given catalog lookup keys."
+  def list_stripe_prices(lookup_keys) do
+    list_stripe_prices(repo(%{}), lookup_keys, "")
+  end
+
+  @doc "Serialize writes to a synchronized Stripe price mapping."
+  def with_locked_stripe_price(lookup_key, fun) do
+    repo = repo(%{})
+
+    case repo.transaction(fn ->
+           case list_stripe_prices(repo, [lookup_key], "FOR UPDATE") do
+             [price] -> fun.(price)
+             [] -> {:error, :provider_price_not_synced}
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp list_stripe_prices(repo, lookup_keys, lock) do
+    result =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        """
+        SELECT id, package_code, package_version, provider, provider_lookup_key, provider_price_id,
+          currency, amount_minor, metadata
+        FROM billing_provider_prices
+        WHERE provider = 'stripe' AND provider_lookup_key = ANY($1) AND provider_price_id <> ''
+        #{lock}
+        """,
+        [lookup_keys]
+      )
+
+    Enum.map(result.rows, &row_to_price/1)
+  end
+
   @spec put_provider_price(map()) :: {:ok, map()} | {:error, term()}
   def put_provider_price(attrs) when is_map(attrs) do
     repo = repo(attrs)

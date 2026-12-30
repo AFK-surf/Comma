@@ -61,6 +61,7 @@ export type MethodReport = {
 };
 
 export type ScenarioContext = {
+  processEcho?: { command: string; args: string[] };
   desktop: FakeSalixConnection;
   workload: FakeSalixConnection;
   scoped: FakeSalixConnection;
@@ -372,7 +373,7 @@ export const SCENARIOS: Record<string, ScenarioFn> = {
   async process_start(ctx) {
     const checks: CheckRecord[] = [];
     const name = ctx.shared.processName;
-    // Use the host Node runtime instead of `/bin/sh` so managed-process parity runs
+    // By default, use the host Node runtime instead of `/bin/sh` so managed-process parity runs
     // identically across Linux, macOS, and Windows without POSIX shell path assumptions.
     const echoScript = [
       'process.stdout.write("ready-line\\n");',
@@ -388,8 +389,8 @@ export const SCENARIOS: Record<string, ScenarioFn> = {
     ].join(" ");
     const start = await ctx.desktop.call("process_start", {
       process_name: name,
-      command: process.execPath,
-      args: ["-e", echoScript],
+      command: ctx.processEcho?.command ?? process.execPath,
+      args: ctx.processEcho?.args ?? ["-e", echoScript],
       working_dir: "granted",
       enforce_root: true,
       root_grants: ["granted"],
@@ -399,15 +400,15 @@ export const SCENARIOS: Record<string, ScenarioFn> = {
 
     const dup = await ctx.desktop.call("process_start", {
       process_name: name,
-      command: process.execPath,
-      args: ["-e", "process.stdin.resume()"],
+      command: ctx.processEcho?.command ?? process.execPath,
+      args: ctx.processEcho?.args ?? ["-e", "process.stdin.resume()"],
     });
     check(checks, "process_start_duplicate_refused", !dup.ok && dup.error.includes("already running"), dup.ok ? "unexpected ok" : dup.error);
 
     const outside = await ctx.desktop.call("process_start", {
       process_name: "bb-outside-grant",
-      command: process.execPath,
-      args: ["-e", 'process.stdout.write("no\\n")'],
+      command: ctx.processEcho?.command ?? process.execPath,
+      args: ctx.processEcho?.args ?? ["-e", 'process.stdout.write("no\\n")'],
       working_dir: "sub",
       enforce_root: true,
       root_grants: ["granted"],

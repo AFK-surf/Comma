@@ -120,6 +120,21 @@ function mediaCountOf(message: ChatMessage, kind: ChatMediaKind): number {
   return count;
 }
 
+/** Whether an assistant message after `afterMessageId` already delivered media of `kind`. */
+export function hasAssistantMediaAfterMessage(
+  messages: readonly ChatMessage[] | undefined,
+  afterMessageId: string | undefined,
+  kind: ChatMediaKind
+): boolean {
+  if (!messages || !afterMessageId) return false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]!;
+    if (message.messageId === afterMessageId) return false;
+    if (mediaCountOf(message, kind) > 0) return true;
+  }
+  return false;
+}
+
 /** One kind being made, from its first live generator on. */
 interface MediaRun {
   /** Live at the last update. */
@@ -155,6 +170,8 @@ export interface MediaGenerationInput {
   readonly messages: readonly ChatMessage[];
   readonly generators: MediaGenerators;
   readonly isTurnActive: (kind: ChatMediaKind) => boolean;
+  readonly isHandingOff?: ((kind: ChatMediaKind) => boolean) | undefined;
+  readonly handingOffKeys?: ((kind: ChatMediaKind) => readonly string[]) | undefined;
 }
 
 const NO_RUNS: MediaGenerationState["runs"] = {};
@@ -235,6 +252,8 @@ function advanceRun(
   active: readonly string[],
   messages: readonly ChatMessage[],
   isTurnActive: boolean,
+  isHandingOff: boolean,
+  handingOffKeys: readonly string[] | undefined,
   arrive: (messageId: string) => void
 ): MediaRun | undefined {
   if (!previous) {
@@ -291,10 +310,39 @@ function advanceRun(
       counted: new Set(run.counted).add(message.messageId),
     };
   }
+  // Drop delegated task keys whose work ended (cancelled, failed, done, or
+  // handoff expired) so an unrelated active Router turn never pins a dead
+  // placeholder on screen.
+  if (handingOffKeys !== undefined || !isHandingOff) {
+    let prunedOwing: Set<string> | undefined;
+    let prunedBehind: Set<string> | undefined;
+    for (const key of run.owing) {
+      if (
+        key.startsWith("task:") &&
+        !active.includes(key) &&
+        !(handingOffKeys?.includes(key) ?? false)
+      ) {
+        (prunedOwing ??= new Set(run.owing)).delete(key);
+        if (run.behind.has(key)) (prunedBehind ??= new Set(run.behind)).delete(key);
+      }
+    }
+    if (prunedOwing) {
+      run = {
+        ...run,
+        owing: prunedOwing,
+        behind: prunedBehind ?? run.behind,
+      };
+    }
+  }
   const askedAgain = askedKey !== undefined && askedKey !== run.askedKey;
-  if (askedKey !== run.askedKey) run = { ...run, askedKey };
+  if (askedKey !== run.askedKey && (active.length > 0 || !isHandingOff)) {
+    run = { ...run, askedKey };
+  }
   const settled = run.owing.size === 0 && run.spare === 0;
-  if (active.length === 0 && (askedAgain || !isTurnActive || settled)) {
+  if (
+    active.length === 0 &&
+    ((askedAgain && !isHandingOff) || !isTurnActive || settled)
+  ) {
     return undefined;
   }
   return run;
@@ -323,6 +371,8 @@ export function advanceMediaGeneration(
       active,
       messages,
       input.isTurnActive(kind),
+      input.isHandingOff?.(kind) === true,
+      input.handingOffKeys?.(kind),
       (messageId) => {
         (landings ??= new Set(state.landings)).add(landingKey(kind, messageId));
       }
@@ -366,6 +416,8 @@ export interface DelegatedMedia {
   readonly generators: MediaGenerators;
   /** Kinds a Task has made and the Router has not delivered yet. */
   readonly handingOff: ReadonlySet<ChatMediaKind>;
+  /** Exact `task:<id>` keys currently held in an unexpired handoff, by kind. */
+  readonly handingOffTasks?: MediaGenerators | undefined;
 }
 
 function mergeGenerators(own: MediaGenerators, delegated: MediaGenerators | undefined) {
@@ -381,6 +433,7 @@ function mergeGenerators(own: MediaGenerators, delegated: MediaGenerators | unde
 
 export function useMediaGeneration({
   conversationKey,
+  enabled = true,
   messages,
   activity,
   participantStatus,
@@ -389,6 +442,7 @@ export function useMediaGeneration({
   delegated,
 }: {
   conversationKey: string;
+  enabled?: boolean | undefined;
   messages: readonly ChatMessage[];
   activity: ChatActivity | undefined;
   participantStatus: ChatParticipantStatus | undefined;
@@ -401,23 +455,29 @@ export function useMediaGeneration({
   landings: MediaLandings;
 } {
   const [state, setState] = useState(() => createMediaGenerationState(conversationKey));
-  const next = advanceMediaGeneration(state, {
-    conversationKey,
-    messages,
-    generators: mergeGenerators(
-      activeMediaGenerators(activity, participantStatus, participantStatuses),
-      delegated?.generators
-    ),
-    isTurnActive: (kind) =>
-      delegated?.generators[kind] !== undefined ||
-      delegated?.handingOff.has(kind) === true ||
-      isConversationTurnActive(
-        activity,
-        participantStatus,
-        participantStatuses,
-        streaming
-      ),
-  });
+  const next = !enabled
+    ? state.conversationKey === conversationKey
+      ? state
+      : createMediaGenerationState(conversationKey)
+    : advanceMediaGeneration(state, {
+        conversationKey,
+        messages,
+        generators: mergeGenerators(
+          activeMediaGenerators(activity, participantStatus, participantStatuses),
+          delegated?.generators
+        ),
+        isTurnActive: (kind) =>
+          delegated?.generators[kind] !== undefined ||
+          delegated?.handingOff.has(kind) === true ||
+          isConversationTurnActive(
+            activity,
+            participantStatus,
+            participantStatuses,
+            streaming
+          ),
+        isHandingOff: (kind) => delegated?.handingOff.has(kind) === true,
+        handingOffKeys: (kind) => delegated?.handingOffTasks?.[kind] ?? NO_KEYS,
+      });
   if (next !== state) setState(next);
 
   const endLanding = useCallback((kind: ChatMediaKind, messageId: string) => {

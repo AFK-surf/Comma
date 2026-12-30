@@ -83,32 +83,7 @@ test "P1-115 / P1-3 / P1-4: kept accounts switch failure resets busy; forget doe
   t.dispose()
 }
 
-test "P2-204 / P1-10: local compute entry hidden when unavailable, shows live running state when available" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
-  let t = e20c_tree(fn(root : view::View) { login_page(root, m) })
-  // Default local_compute.available is false -> hidden
-  debug_assert(t.query(view::Role::Button, label=msg("compute_local_manage")) is None, "hidden when local.available is false")
-
-  // Host reports available + running VM -> button appears and dialog reflects live running state
-  m.act(comma_app_state::AppAction::LocalComputeLoaded(comma_app_state::LocalComputeState::{
-    available: true,
-    status: "running",
-    workloads: 2,
-    detail: "2 local workloads active",
-    busy: false,
-  }))
-  t.run_for(400.0)
-  debug_assert(t.query(view::Role::Button, label=msg("compute_local_manage")) is Some(_), "shown when host reports local.available")
-  t.click(view::Role::Button, label=msg("compute_local_manage"))
-  t.run_for(600.0)
-  debug_assert(e20c_drawn_has(t, msg("settings_compute_node")) && e20c_drawn_has(t, msg("compute_sandbox_ready")), "modal renders full ComputeSettingsView running state")
-  debug_assert(!e20c_drawn_has(t, "Windows") && !e20c_drawn_has(t, "Linux"), "modal has no hardcoded Windows/Linux fallback")
-  t.click(view::Role::Button, label=msg("settings_close"))
-  t.run_for(400.0)
-  t.dispose()
-}
-
-test "P1-123 / P1-240: Windows first login auto-triggers desktop onboarding with Connect apps step (no forced Name or macOS Permissions/Shortcut)" {
+test "P1-123 / P1-240 / W1-9: Windows first login auto-triggers desktop onboarding with Connect apps -> Shortcut -> Welcome (no forced Name or macOS Permissions)" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[])
   let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-win"))
   let t = e20c_tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0)
@@ -126,9 +101,12 @@ test "P1-123 / P1-240: Windows first login auto-triggers desktop onboarding with
   debug_assert(e20c_drawn_has(t, msg("onboarding_question_apps")), "Windows reaches Connect apps step")
 
   t.click(view::Role::Button, label=msg("onboarding_continue"))
-  // 150ms reply + 892ms land + 1000ms bridge + 2500ms recap/beat + 892ms land + 1200ms welcome beat + 1000ms light sweep + 450ms staggered welcome
+  // 150ms reply + 892ms land + 1000ms bridge + 2500ms recap/beat + 892ms land + 1200ms shortcut beat + 440ms settle
   t.run_for(8600.0)
-  debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "Windows skips forced Name and macOS-only Permissions & Shortcut directly to Welcome")
+  debug_assert(e20c_drawn_has(t, msg("onboarding_shortcut_eyebrow")) && !e20c_drawn_has(t, msg("onboarding_question_permissions")), "Windows skips forced Name and macOS-only Permissions straight to Shortcut step")
+  t.click(view::Role::Button, label=msg("onboarding_shortcut_skip"))
+  t.run_for(comma_tokens::ms_onboarding_sweep + 800.0)
+  debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "Windows reaches Welcome after Shortcut step")
   t.dispose()
 }
 

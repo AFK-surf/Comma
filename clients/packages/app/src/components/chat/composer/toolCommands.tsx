@@ -1,3 +1,4 @@
+import type { CommaLocale } from "@comma/i18n";
 import type { ReactNode } from "react";
 import type { useCommaMessages } from "@comma/i18n/react";
 import {
@@ -8,12 +9,14 @@ import {
 } from "@comma/ui/components/icons";
 
 export const NEW_APP_COMMAND_SKILL_ID = "mini-app-builder";
-export const NEW_APP_COMMAND_LABEL = "New app";
 export const NEW_APP_COMMAND_DRAFT = `/${NEW_APP_COMMAND_SKILL_ID} `;
 
 export interface ToolCommand {
   skillId: string;
-  label: string;
+  label: (
+    messages: ReturnType<typeof useCommaMessages>,
+    locale?: CommaLocale
+  ) => string;
   icon: ReactNode;
   describe: (messages: ReturnType<typeof useCommaMessages>) => string;
 }
@@ -26,36 +29,40 @@ export interface ToolCommand {
 export const toolCommands: readonly ToolCommand[] = [
   {
     skillId: "computer-use",
-    label: "Computer use",
+    label: (messages, locale) =>
+      messages.chat_command_computer_use_label({}, locale ? { locale } : {}),
     icon: <WindowCursorIcon className="size-4!" />,
     describe: (messages) => messages.chat_command_computer_use(),
   },
   {
     skillId: "browser-use",
-    label: "Browser use",
+    label: (messages, locale) =>
+      messages.chat_command_browser_use_label({}, locale ? { locale } : {}),
     icon: <WindowAppIcon className="size-4!" />,
     describe: (messages) => messages.chat_command_browser_use(),
   },
   {
     skillId: "new-task",
-    label: "New task",
+    label: (messages, locale) =>
+      messages.chat_command_new_task_label({}, locale ? { locale } : {}),
     icon: <ListChecksIcon className="size-4!" />,
     describe: (messages) => messages.chat_command_new_task(),
   },
   {
     skillId: NEW_APP_COMMAND_SKILL_ID,
-    label: NEW_APP_COMMAND_LABEL,
+    label: (messages, locale) =>
+      messages.chat_command_new_app_label({}, locale ? { locale } : {}),
     icon: <SquareGridCircleIcon className="size-4!" />,
     describe: (messages) => messages.chat_command_new_app(),
   },
 ];
 
 export const NEW_WIDGET_COMMAND_SKILL_ID = "new-widget";
-export const NEW_WIDGET_COMMAND_LABEL = "New widget";
 
 const newWidgetBubbleCommand: ToolCommand = {
   skillId: NEW_WIDGET_COMMAND_SKILL_ID,
-  label: NEW_WIDGET_COMMAND_LABEL,
+  label: (messages, locale) =>
+    messages.chat_command_new_widget_label({}, locale ? { locale } : {}),
   icon: <SquareGridCircleIcon className="size-4!" />,
   describe: (messages) => messages.chat_command_new_widget(),
 };

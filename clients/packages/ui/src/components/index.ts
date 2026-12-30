@@ -765,4 +765,3 @@ export {
 export { MediaContextMenu } from "./menu/MediaContextMenu";
 export type { MediaContextMenuAction } from "./menu/MediaContextMenu";
 export { plainTextWithLinks } from "./markdown-stream/plainTextLinks";
-export { ComputeDiskUsage, formatComputeBytes } from "./compute-disk/ComputeDiskUsage";

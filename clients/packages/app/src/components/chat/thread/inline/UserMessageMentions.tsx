@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { useTopic } from "@comma/core-client";
 import {
   modelMentionMatches,
@@ -169,9 +170,12 @@ function SkillMention({
   const skill = skills.find(
     (entry) => entry.skill_id.toLowerCase() === skillId.toLowerCase()
   );
+  const messages = useCommaMessages();
   const tool = bubbleCommand(skill?.skill_id ?? skillId);
   if (tool)
-    return <MentionChip icon={tool.icon} label={tool.label} variant="command" />;
+    return (
+      <MentionChip icon={tool.icon} label={tool.label(messages)} variant="command" />
+    );
   if (!skill) return <span>{text}</span>;
   return <MentionChip icon={<CubeIcon className="size-4!" />} label={skill.name} />;
 }

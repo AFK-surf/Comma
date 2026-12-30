@@ -58,17 +58,24 @@ export function subscriptionPlanDetail(
   zh: boolean
 ) {
   const price = subscriptionPrice(plan, locale, zh);
-  if (plan.package_code === "comma_personal" && plan.grant_credits === 10_000_000) {
+  const multipliers = plan.credit_multipliers;
+  if (
+    plan.package_code === "comma_personal" &&
+    plan.grant_credits === 10_000_000 &&
+    (multipliers === undefined || multipliers["llm:deepseek-flash"] === "0.125")
+  ) {
     return messages.settings_billing_personal_v2_detail_tax({ price }, { locale });
   }
   const credits = formatDisplayCredits(plan.grant_credits, locale);
   const multiplier =
     plan.package_version === "2027-01-monthly" &&
-    (plan.package_code === "comma_pro"
-      ? "0.8"
-      : plan.package_code === "comma_ultra"
-        ? "0.64"
-        : undefined);
+    (multipliers !== undefined
+      ? (multipliers["llm:*"] ?? "1")
+      : plan.package_code === "comma_pro"
+        ? "0.8"
+        : plan.package_code === "comma_ultra"
+          ? "0.64"
+          : undefined);
   if (multiplier) {
     return messages.settings_billing_commercial_plan_detail(
       { price, credits, multiplier },

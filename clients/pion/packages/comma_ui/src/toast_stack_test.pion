@@ -2,6 +2,7 @@
 // newest in front, those behind it blank, a gap higher and a twentieth smaller each, three at most; the pointer over them
 // opens the stack and stops their time.
 
+import "comma_i18n"
 import "comma_tokens"
 import "signals"
 import "ui"
@@ -149,4 +150,29 @@ test "toast stack: the card under the pointer closed, the rest stay open while i
     debug_assert(tst_said(t, "Toast 1") && tst_said(t, "Toast 3"), "open \{(i + 1) * 100} ms after")
   }
   t.dispose()
+}
+
+test "notification and transfer controls follow language changes while mounted" {
+  let previous = ui_locale.v
+  let loc = signals::signal(comma_i18n::Locale::En)
+  ui_locale.v = fn() { loc.get() }
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  toaster.show("Saved", stays=10000.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Region, label="Notifications") is Some(_) && t.query(view::Role::Button, label="Close") is Some(_), "English toast")
+  loc.set(comma_i18n::Locale::ZhCn)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Region, label="通知") is Some(_) && t.query(view::Role::Button, label="关闭") is Some(_), "Chinese toast")
+  t.click(view::Role::Button, label="关闭")
+  t.run_shown(500.0)
+  let file = TransferFile::{ kind: "file", name: "a.txt", preview: "", preview_w: 0, preview_h: 0 }
+  toaster.transfer("airdrop", TransferSaid::{ status: "offer", title: "AirDrop", description: "", files: [file, TransferFile::{ ..file, name: "b.txt" }], progress: None, closable: true })
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label="关闭通知") is Some(_) && t.query(view::Role::ScrollArea, label="文件") is Some(_), "Chinese transfer")
+  loc.set(comma_i18n::Locale::En)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label="Dismiss notification") is Some(_) && t.query(view::Role::ScrollArea, label="Files") is Some(_), "English transfer")
+  t.dispose()
+  ui_locale.v = previous
 }

@@ -76,6 +76,69 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
 
     def install_calls, do: Agent.get(agent!(), &Map.get(&1, :install_calls, 0))
 
+    def coordinate_preset_reflection_loop(%{
+          "group_id" => group,
+          "router_id" => router,
+          "cadence" => cadence,
+          "name" => name,
+          "trigger" => trigger,
+          "mode" => "seed"
+        }) do
+      key = "cft-preset-loop-#{cadence}:#{group}"
+
+      attrs = %{
+        "client_request_id" => key,
+        "title" => name,
+        "content" => name,
+        "conversation_metadata" => %{
+          "proactive_reflection" => %{"preset" => true, "cadence" => cadence}
+        },
+        "loop" => %{"cadence" => trigger}
+      }
+
+      with {:ok, request} <- lookup_task_create_request(group, key) do
+        case request do
+          %{"disposition" => "not_created"} ->
+            with {:ok, %{"conversation_id" => id} = created} <-
+                   create_preset_reflection_task(%{
+                     "group_id" => group,
+                     "router_id" => router,
+                     "task" => attrs
+                   }),
+                 {:ok, :installed} <-
+                   install_reflection_loop(group, id, cadence, %{
+                     "name" => name,
+                     "worker_id" => created["worker_agent_id"]
+                   }) do
+              {:ok,
+               %{"status" => "installed", "conversation_id" => id, "client_request_id" => key}}
+            end
+
+          %{"disposition" => "reserved_task_unavailable"} ->
+            {:ok, %{"status" => "skipped", "reason" => "already_attempted"}}
+
+          %{"disposition" => "created", "conversation_id" => id} = created ->
+            case install_reflection_loop(group, id, cadence, %{
+                   "name" => name,
+                   "worker_id" => created["worker_agent_id"]
+                 }) do
+              {:ok, :installed} ->
+                {:ok,
+                 %{"status" => "installed", "conversation_id" => id, "client_request_id" => key}}
+
+              {:ok, :unchanged} ->
+                {:ok, %{"status" => "skipped", "reason" => "already_exists"}}
+
+              other ->
+                other
+            end
+
+          %{"disposition" => other} ->
+            {:error, {:unexpected_disposition, other}}
+        end
+      end
+    end
+
     def install_reflection_loop(group, id, cadence, %{"name" => name}) do
       Agent.get_and_update(agent!(), fn state ->
         state = Map.update(state, :install_calls, 1, &(&1 + 1))

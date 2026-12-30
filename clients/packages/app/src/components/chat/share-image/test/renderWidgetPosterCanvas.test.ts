@@ -67,7 +67,7 @@ const sampleWeatherPoster: WidgetPosterPayload = {
   id: "w-weather",
   kind: "declarative",
   title: "Tokyo Weather",
-  size: "regular",
+  size: "small",
   spaceName: "Morning",
   theme: {
     mode: "light",
@@ -241,7 +241,7 @@ describe("renderWidgetPosterToCanvas", () => {
       id: "w-collabs",
       kind: "collabs",
       title: "Collaborations",
-      size: "regular",
+      size: "small",
       collabs: {
         emptyText: "No active collaborations",
         items: [
@@ -288,7 +288,7 @@ describe("renderWidgetPosterToCanvas", () => {
       id: "w-unknown",
       kind: "declarative",
       title: "Unknown Node",
-      size: "regular",
+      size: "small",
       declarative: {
         payload: {
           version: 1,
@@ -323,6 +323,21 @@ describe("renderWidgetPosterToCanvas", () => {
     expect(light.isDark).toBe(false);
     expect(dark.isDark).toBe(true);
     expect(light.paper).not.toBe(dark.paper);
+    expect(light.plate).toBe("#FFFFFF");
+    expect(light.qrInk).toBe("#1A1B1E");
+    expect(dark.plate).toBe(dark.card);
+    expect(dark.plate).toBe("#1E2025");
+    expect(dark.qrInk).toBe("#F4F5F7");
+    expect(themed.plate).toBe("#FFFFFF");
+    expect(themed.qrInk).toBe("#1A1B1E");
+    const themedDark = resolvePosterPalette(
+      { mode: "dark", points: [{ x: 0.2, y: 0.3 }], intensity: 0.5, grain: 0 },
+      "light"
+    );
+    expect(themedDark.isDark).toBe(true);
+    expect(themedDark.plate).toBe(themedDark.card);
+    expect(themedDark.plate).not.toBe("#FFFFFF");
+    expect(themedDark.qrInk).toBe("#F4F5F7");
     expect(themed.themed).toBe(true);
     expect(themed.paper).not.toBe(light.paper);
 

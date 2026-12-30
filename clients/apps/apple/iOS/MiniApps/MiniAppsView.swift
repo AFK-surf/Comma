@@ -333,7 +333,7 @@ struct MiniAppDetailView: View {
     private var continuing: Bool { store.canContinueMiniApp(workspaceID: model.workspace.id, appID: appID) }
 
     @ViewBuilder private func runButton(identifier: String) -> some View {
-        let button = Button(continuing ? "Continue" : "Run") { preview = MiniAppTarget(workspaceID: model.workspace.id, appID: appID) }
+        let button = Button(continuing ? String(localized: "Continue") : String(localized: "Run")) { preview = MiniAppTarget(workspaceID: model.workspace.id, appID: appID) }
             .disabled(!model.current || model.app?.status != "active" || model.app?.runningVersion == nil)
             .accessibilityIdentifier(identifier)
         if #available(iOS 26.0, *) {
@@ -389,7 +389,7 @@ struct MiniAppDetailView: View {
         if model.owner {
             SettingsSection(Text("Manage")) {
                 Button { Task { await model.perform(app.status == "active" ? "miniApps.disable" : "miniApps.enable", ["app": appID]) } } label: {
-                    SettingsRow(Text(app.status == "active" ? "Disable app" : "Enable app"), role: .action)
+                    SettingsRow(Text(app.status == "active" ? String(localized: "Disable app") : String(localized: "Enable app")), role: .action)
                 }.buttonStyle(SurfaceRowButtonStyle())
             }
         } else if app.installed {
@@ -426,7 +426,7 @@ struct MiniAppDetailView: View {
         SettingsSection(Text("Versions")) {
             Picker("Version", selection: Binding(get: { chosen?.number }, set: { selected = $0 })) {
                 ForEach(model.versions.sorted { $0.number > $1.number }) { version in
-                    Text(version.live ? "v\(version.number) · Live" : "v\(version.number) · \(versionState(version))")
+                    Text(version.live ? String(localized: "v\(version.number) · Live") : String(localized: "v\(version.number) · \(versionState(version))"))
                         .tag(Optional(version.number))
                 }
             }.surfaceRowFrame()
@@ -438,7 +438,7 @@ struct MiniAppDetailView: View {
                         preview = MiniAppTarget(workspaceID: model.workspace.id, appID: appID, version: version.number,
                                                 publication: model.publication(for: version))
                     } label: {
-                        SettingsRow(Text(model.publication(for: version) == nil ? "Preview version" : "Preview and publish"), role: .action) { SettingsChevron() }
+                        SettingsRow(Text(model.publication(for: version) == nil ? String(localized: "Preview version") : String(localized: "Preview and publish")), role: .action) { SettingsChevron() }
                     }.buttonStyle(SurfaceRowButtonStyle())
                     if model.owner, !version.live {
                         Button { rollback = version } label: { SettingsRow(Text("Make this version live"), role: .action) }
@@ -699,7 +699,7 @@ private struct MiniAppDescription: View {
                 }
             if fullHeight > foldedHeight + 1 || expanded {
                 Button { expanded.toggle() } label: {
-                    Text(expanded ? "Less" : "More").font(.subheadline.weight(.semibold))
+                    Text(expanded ? String(localized: "Less") : String(localized: "More")).font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
                         .contentShape(Rectangle())
                 }

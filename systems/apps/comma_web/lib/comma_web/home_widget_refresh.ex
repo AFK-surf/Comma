@@ -9,16 +9,17 @@ defmodule CommaWeb.HomeWidgetRefresh do
   1. Bound Loop widget (`loop_id` non-empty after trim) -> zero-LLM immediate
      tick via `SalixAgent.Loops.deliver_external_event/3`.
   2. PR 20 Onboarding live seed widget (`seed_key` in
-     `["default:weather", "default:next_holiday"]`) -> synchronous zero-LLM
-     recompute via `Comma.HomeOnboarding.{Weather,Holidays}.build_widget_spec/2`
-     + `HomeWidgets.update/3`.
+     `["default:weather", "default:next_holiday"]` and `view_rev == 1`) -> synchronous
+     zero-LLM recompute via `Comma.HomeOnboarding.{Weather,Holidays}.build_widget_spec/2`
+     + `HomeWidgets.update/4` (`preserve_view_rev?: true` so zero-LLM live projection
+     stays active).
   3. Built-in widget (`builtin_type` non-empty after trim) -> synchronous
      in-place state refresh + monotonic revision broadcast.
-  4. Custom widget without Loop -> synchronous staging delivery via
-     `SalixAgent.deliver/3` (`session_check: :staging`, `create: false`,
-     `surface: "comma"`, `kind: "schedule"`, sealed `trusted_origin`),
-     updating the widget in place via `home.widget.update` with zero main chat
-     messages.
+  4. Custom widget without Loop (including `app:*` starter cards and user-edited
+     onboarding cards) -> synchronous staging delivery via `SalixAgent.deliver/3`
+     (`session_check: :staging`, `create: false`, `surface: "comma"`,
+     `kind: "schedule"`, sealed `trusted_origin`), updating the widget in place via
+     `ui.create(..., pin: %{widget_id, base_view_rev})` with zero main chat messages.
 
   Concurrent refresh requests for the same `{group_id, widget_id}` are
   coalesced via an ETS table owned exclusively by this GenServer (60s TTL,
@@ -29,7 +30,7 @@ defmodule CommaWeb.HomeWidgetRefresh do
 
   use GenServer
 
-  alias Comma.HomeOnboarding.{Holidays, Weather}
+  alias Comma.HomeOnboarding
   alias SalixAgent.Principal
   alias SalixStore.{HomeEvents, HomeWidgets}
 
@@ -226,7 +227,7 @@ defmodule CommaWeb.HomeWidgetRefresh do
       is_binary(loop_id) ->
         {:loop, loop_id}
 
-      seed_key in @onboarding_seed_keys ->
+      seed_key in @onboarding_seed_keys and HomeOnboarding.ephemeral_unmodified?(widget) ->
         {:onboarding, seed_key}
 
       is_binary(builtin_type) ->
@@ -248,11 +249,9 @@ defmodule CommaWeb.HomeWidgetRefresh do
   defp ensure_refreshable(%{}), do: :ok
 
   defp dispatch_refresh(workspace, group_id, widget, now_ms, opts) do
-    widget_id = widget["id"]
-
     case classify_widget(widget) do
       {:loop, loop_id} ->
-        refresh_loop_widget(group_id, widget_id, loop_id, now_ms, opts)
+        refresh_loop_widget(workspace, group_id, widget, loop_id, now_ms, opts)
 
       {:onboarding, seed_key} ->
         refresh_onboarding_widget(group_id, widget, seed_key, now_ms, opts)
@@ -266,7 +265,8 @@ defmodule CommaWeb.HomeWidgetRefresh do
   end
 
   # 1. Bound Loop widget -> zero-LLM immediate tick via external event
-  defp refresh_loop_widget(group_id, widget_id, loop_id, now_ms, opts) do
+  defp refresh_loop_widget(workspace, group_id, widget, loop_id, now_ms, opts) do
+    widget_id = widget["id"]
     trigger_fn = Keyword.get(opts, :loop_trigger, &SalixAgent.Loops.deliver_external_event/3)
 
     event = %{
@@ -300,6 +300,11 @@ defmodule CommaWeb.HomeWidgetRefresh do
            "loop_id" => loop_id
          }}
 
+      # Pending Loop has not been built/activated yet (or initial Worker setup failed):
+      # fall back to background custom refresh instead of returning 409 Conflict.
+      {:error, {:not_active, "pending"}} ->
+        refresh_custom_widget(workspace, group_id, widget, now_ms, opts)
+
       {:error, {:not_active, _}} ->
         clear(group_id, widget_id)
         {:error, :conflict}
@@ -315,32 +320,13 @@ defmodule CommaWeb.HomeWidgetRefresh do
   end
 
   # 2. PR 20 Onboarding live widgets (default:weather / default:next_holiday) -> 0-LLM sync update
-  defp refresh_onboarding_widget(group_id, widget, seed_key, now_ms, opts) do
+  defp refresh_onboarding_widget(group_id, widget, _seed_key, now_ms, opts) do
     widget_id = widget["id"]
-    geo = resolve_geo(opts)
-    now = DateTime.from_unix!(now_ms, :millisecond)
-
-    spec =
-      case seed_key do
-        "default:weather" ->
-          weather_opts = Keyword.get(opts, :weather_opts, [])
-          Weather.build_widget_spec(geo, weather_opts)
-
-        "default:next_holiday" ->
-          Holidays.build_widget_spec(geo, now)
-      end
-
-    state_json =
-      case spec["state_json"] do
-        %{} = s -> Map.put(s, "_refreshed_at", now_ms)
-        _ -> %{"_refreshed_at" => now_ms}
-      end
-
+    # Preserve revision notifications without persisting one viewer's language or
+    # changing view_rev. A concurrent edit invalidates this refresh.
     patch = %{
-      "title" => spec["title"] || widget["title"],
-      "icon" => spec["icon"] || widget["icon"],
-      "ui_payload" => spec["ui_payload"] || widget["ui_payload"],
-      "state_json" => state_json
+      "expected_revision" => widget["revision"],
+      "state_json" => Map.put(widget["state_json"] || %{}, "_refreshed_at", now_ms)
     }
 
     case HomeWidgets.update(group_id, widget_id, patch) do
@@ -353,8 +339,20 @@ defmodule CommaWeb.HomeWidgetRefresh do
            "mode" => "onboarding",
            "deduped" => false,
            "widget_id" => widget_id,
-           "widget" => updated
+           "widget" =>
+             HomeOnboarding.project_widget(
+               updated,
+               opts[:lazy_geo],
+               (opts[:weather_opts] || [])
+               |> Keyword.put(:now, DateTime.from_unix!(now_ms, :millisecond))
+               |> maybe_put_opt(:locale, opts[:locale])
+               |> maybe_put_opt(:user, opts[:user])
+             )
          }}
+
+      {:error, {:conflict, _latest}} ->
+        clear(group_id, widget_id)
+        {:error, :conflict}
 
       {:error, reason} ->
         clear(group_id, widget_id)
@@ -405,7 +403,9 @@ defmodule CommaWeb.HomeWidgetRefresh do
       {:error, :router_agent_unavailable}
     else
       deliver_fn = Keyword.get(opts, :deliver_fn, &SalixAgent.deliver/3)
-      prompt = build_silent_refresh_prompt(widget)
+      locale = opts[:locale] || Comma.Locale.resolve(opts[:user], nil)
+      intelligent_ui? = SalixStore.IntelligentUI.enabled?(opts)
+      prompt = build_silent_refresh_prompt(widget, locale, intelligent_ui?)
 
       inbox_payload =
         %{
@@ -452,9 +452,24 @@ defmodule CommaWeb.HomeWidgetRefresh do
 
   defp normalize_custom_delivery_error(reason), do: reason
 
-  defp build_silent_refresh_prompt(widget) do
+  defp build_silent_refresh_prompt(widget, locale, intelligent_ui?) do
+    language = if Comma.Locale.zh?(locale), do: "简体中文", else: "English"
     widget_id = widget["id"]
     title = present_string(widget["title"]) || "Widget"
+    base_view_rev = widget["view_rev"] || 1
+
+    intent_line =
+      case HomeOnboarding.seed_refresh_spec(widget["seed_key"]) do
+        {:ok, spec} -> "\nData goal: #{spec.request}"
+        :error -> ""
+      end
+
+    ui_call =
+      if intelligent_ui? do
+        "ui.create(code, data?, summary, pin: %{widget_id: \"#{widget_id}\", base_view_rev: #{base_view_rev}})"
+      else
+        "ui.create(view, state?, summary, pin: %{widget_id: \"#{widget_id}\", base_view_rev: #{base_view_rev}})"
+      end
 
     """
     Attached text from home_widget:
@@ -462,24 +477,33 @@ defmodule CommaWeb.HomeWidgetRefresh do
     > widget_action: refresh
 
     [Silent Home Widget Refresh]
-    Refresh Home widget "#{title}" (widget_id: #{widget_id}) in place with up-to-date data.
-    Update it directly via `home.widget.update` with `widget_id: "#{widget_id}"`.
+    Refresh Home widget "#{title}" (widget_id: #{widget_id}, base_view_rev: #{base_view_rev}) in place with up-to-date live data.#{intent_line}
+    Write all user-visible widget text in #{language}.
+    Fetch fresh data and atomically replace this widget in place in one call via `#{ui_call}` (or `home.widget.update` with `widget_id: "#{widget_id}"` and `base_view_rev: #{base_view_rev}`).
+    If fetching fails or the integration is unavailable/unauthorized, leave the existing widget unchanged.
     Do NOT post any user-facing chat reply or status message to the main conversation.
     """
     |> String.trim()
   end
 
   defp maybe_put_trusted_origin(payload, widget_id, opts) do
-    case resolve_creator_principal(opts) do
-      nil ->
-        payload
+    base_origin =
+      case resolve_creator_principal(opts) do
+        nil ->
+          %{"provider" => "schedule"}
 
-      creator ->
-        case Principal.schedule_origin("widget_refresh:" <> widget_id, creator) do
-          nil -> payload
-          origin -> Map.put(payload, :trusted_origin, origin)
-        end
-    end
+        creator ->
+          Principal.schedule_origin("widget_refresh:" <> widget_id, creator) ||
+            %{"provider" => "schedule"}
+      end
+
+    origin =
+      Map.merge(base_origin, %{
+        "home_widget_refresh" => true,
+        "target_widget_id" => widget_id
+      })
+
+    Map.put(payload, :trusted_origin, origin)
   end
 
   defp resolve_creator_principal(opts) do
@@ -503,14 +527,6 @@ defmodule CommaWeb.HomeWidgetRefresh do
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
-
-  defp resolve_geo(opts) do
-    case Keyword.get(opts, :lazy_geo) do
-      fun when is_function(fun, 0) -> fun.()
-      %{} = geo -> geo
-      _ -> %{}
-    end
-  end
 
   # Atomic ETS claim:
   # 1. Fail-open if table is not started (never create ETS from business process).

@@ -1,0 +1,24 @@
+test "smoke trace: only 1 reports progress immediately and the JSON steps stay the same" {
+  let check = fn(flag : Option[String], expected : Array[String]) {
+    let marks : Array[Mark] = []
+    let lines : Array[String] = []
+    let mut ms = 6L
+    let elapsed = fn() -> Int64 {
+      ms += 1L
+      ms
+    }
+    let (mark, trace) = smoke_steps(marks, flag, elapsed, stderr=fn(line : String) { lines.push(line) })
+    trace("audio_start")
+    ms = 18L
+    mark("audio")
+    debug_assert(lines == expected, "stderr before writing the report: " + lines.join(", "))
+    let sb = StringBuilder::new()
+    write_smoke_steps(sb, marks)
+    debug_assert(sb.to_string() == "[{\"step\":\"audio\",\"at_ms\":19}]", "only marks belong in the stdout JSON")
+  }
+  check(None, [])
+  check(Some(""), [])
+  check(Some("0"), [])
+  check(Some("true"), [])
+  check(Some("1"), ["[smoke-trace] audio_start at 7ms", "[smoke-trace] audio at 19ms"])
+}

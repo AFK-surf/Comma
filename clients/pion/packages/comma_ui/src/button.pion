@@ -263,6 +263,8 @@ pub fn button_node(
   words_shown? : () -> String,
   corner? : Double,
   spins~ : Bool = false,
+  spinning? : () -> Bool,
+  spin_ms~ : Double = 1000.0,
   rest_ink? : () -> Int64,
   rest_ground? : () -> Int64,
   hover_ink? : () -> Int64,
@@ -467,8 +469,19 @@ pub fn button_node(
         })
       } else if icon_only {
         let n = icon_node(v, leading.unwrap_or(comma_icons::outlined_placeholder), glyph, words_ink)
-        if spins {
-          ui::cycle_spin(n, 1000.0)
+        match spinning {
+          Some(on) =>
+            n.reacts(on, fn(active : Bool) {
+              if active && !ui::reduced_motion() {
+                ui::cycle_spin(n, spin_ms)
+              } else {
+                ui::cycle_look_clear(n)
+              }
+            })
+          None =>
+            if spins {
+              ui::cycle_spin(n, spin_ms)
+            }
         }
       } else {
         match leading {
@@ -479,8 +492,19 @@ pub fn button_node(
             }
             let n = icon_node(v, i, glyph, ink)
             // (`spins`: the leading icon turning, LoadingIndicator's `animate-spin`, still under reduced motion)
-            if spins {
-              ui::cycle_spin(n, 1000.0)
+            match spinning {
+              Some(on) =>
+                n.reacts(on, fn(active : Bool) {
+                  if active && !ui::reduced_motion() {
+                    ui::cycle_spin(n, spin_ms)
+                  } else {
+                    ui::cycle_look_clear(n)
+                  }
+                })
+              None =>
+                if spins {
+                  ui::cycle_spin(n, spin_ms)
+                }
             }
           }
           None => ()

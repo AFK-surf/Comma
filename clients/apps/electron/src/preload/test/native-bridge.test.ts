@@ -836,31 +836,6 @@ function sampleCommandInput(id: string) {
       return { session: TEST_SESSION_PRODUCT_LEASE };
     case "computeNode.configure":
       return { desiredEnabled: true };
-    case "computeNode.maintainHost":
-      return { action: "update", dataPolicy: "preserve" };
-    case "computeNode.resumeHostMaintenance":
-      return { requestId: "00000000-0000-4000-8000-000000000001" };
-    case "computeNode.localOverview":
-      return {};
-    case "computeNode.disposeLocal":
-    case "computeNode.localWorkloads":
-      return { key: "local-environment-1" };
-    case "computeNode.resumeLocalDisposal":
-      return { requestId: "00000000-0000-4000-8000-000000000001" };
-    case "computeNode.recoveryCandidates":
-      return { workspaceId: "workspace-1" };
-    case "computeNode.recover":
-      return {
-        key: "00000000-0000-4000-8000-000000000001",
-        confirmationId: "authority-1:3",
-      };
-    case "computeNode.reauthorize":
-      return {
-        workspaceId: "workspace-1",
-        registrationId: "registration-1",
-        confirmationId: "authority-1:3",
-        bindingRevision: 1,
-      };
     case "appearance.setResolvedTheme":
       return "light";
     case "appPreferences.initializeClientSettings":

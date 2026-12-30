@@ -87,7 +87,33 @@ defmodule SalixEnv.Protocol do
     "android" => 220_000,
     # A simulator's screenshot (at most 20 s) or a swipe (at most 5 s), and the turn before it.
     "screen" => 60_000,
-    "request_permission" => 30_000
+    "request_permission" => 30_000,
+    "vmm.register" => 30_000,
+    "vmm.phase" => 30_000,
+    "vmm.record_boot" => 30_000,
+    "vmm.retire" => 60_000,
+    "vmm.reconcile" => 60_000,
+    "vmm.observations" => 30_000,
+    "vmm.workspace" => 95_000,
+    "vmm.exec" => 95_000,
+    "vmm.build_vm" => 300_000,
+    "vmm.image_import" => 760_000,
+    "vmm.image.import" => 760_000,
+    "vmm.image.list" => 30_000,
+    "vmm.container.create" => 95_000,
+    "vmm.container.start" => 95_000,
+    "vmm.container.list" => 30_000,
+    "vmm.container.stop" => 95_000,
+    "vmm.container.delete" => 95_000,
+    "vmm.volume.create" => 60_000,
+    "vmm.volume.list" => 30_000,
+    "vmm.volume.delete" => 60_000,
+    "vmm.process.start" => 30_000,
+    "vmm.process.write" => 30_000,
+    "vmm.process.tail" => 35_000,
+    "vmm.process.stop" => 30_000,
+    "vmm.stream_open" => 30_000,
+    "vmm.stream_close" => 15_000
   }
 
   @default_timeout 30_000
@@ -140,6 +166,12 @@ defmodule SalixEnv.Protocol do
 
       method == "lan_script" and is_integer(params["timeout_ms"]) and params["timeout_ms"] > 0 ->
         max(base, params["timeout_ms"] + 5_000)
+
+      method == "vmm.exec" and is_integer(params["timeout_ms"]) and params["timeout_ms"] >= 1_000 ->
+        max(base, min(params["timeout_ms"], 300_000) + 20_000)
+
+      method == "vmm.process.tail" and is_integer(params["wait_ms"]) and params["wait_ms"] > 0 ->
+        max(base, min(params["wait_ms"], 30_000) + 5_000)
 
       true ->
         process_tail_timeout(method, params, base)

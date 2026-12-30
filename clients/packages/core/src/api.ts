@@ -251,7 +251,8 @@ export class Api {
   stream(
     account: Account,
     path: string,
-    send?: { method: "POST"; contentType: string; body: Uint8Array }
+    send?: { method: "POST"; contentType: string; body: Uint8Array },
+    headers: [string, string][] = []
   ): Effect.Effect<Pull<Uint8Array>, CoreError, Scope.Scope> {
     const refused = this.#refusedHere(path);
     if (refused) return Effect.fail(refused);
@@ -262,9 +263,10 @@ export class Api {
         ? [
             ["accept", "text/event-stream"],
             ["content-type", send.contentType],
+            ...headers,
             ...this.#client,
           ]
-        : [["accept", "text/event-stream"], ...this.#client],
+        : [["accept", "text/event-stream"], ...headers, ...this.#client],
       body: send?.body ?? null,
       lease: account.lease,
     };

@@ -22,6 +22,15 @@ inline constexpr int kMinMaxWidth = 320;
 inline constexpr int kMaxMaxWidth = 1920;
 inline constexpr int kDefaultMaxWidth = 1280;
 inline constexpr int kMaxKeyRepeat = 20;
+inline constexpr size_t kMaxTypeTextBytes = 4096;
+inline constexpr size_t kTypeChunkMaxUnits = 16;
+inline constexpr double kMaxCoordAbs = 1000000.0;
+inline constexpr double kMaxScrollDeltaPt = 10000.0;
+inline constexpr double kCoordBoundsTolerancePt = 12.0;
+inline constexpr int kDragInterpolationSteps = 6;
+inline constexpr int64_t kDragStepDelayMs = 8;
+inline constexpr int kMaxDragReleaseAttempts = 3;
+inline constexpr int64_t kFocusSettleTimeoutMs = 50;
 inline constexpr int64_t kMaxWaitMs = 2000;
 inline constexpr int64_t kMaxReturnFrameAfterMs = 300;
 inline constexpr int64_t kDefaultFrameWaitTimeoutMs = 250;
@@ -110,6 +119,14 @@ struct ActiveWindowInfo {
   Rect bounds_pt{};
 };
 
+struct WindowIdentity {
+  int64_t window_id = 0;
+  int64_t pid = 0;
+  Rect bounds_pt{};
+  bool no_activate = false;
+  bool uipi_blocked = false;
+};
+
 struct FrameRequest {
   std::string crop = "active_window";
   int max_width = kDefaultMaxWidth;
@@ -130,11 +147,16 @@ struct FrameSnapshot {
   int image_width = 0;
   int image_height = 0;
   std::optional<ActiveWindowInfo> active_window;
+  std::vector<WindowIdentity> visible_windows;
   bool secure_input = false;
   std::string jpeg_base64;
 };
 
 enum class MouseButton { kLeft, kRight };
+
+enum class DragStepKind { kStartDown, kMove, kReleaseUp };
+
+struct PlannedInputOp;
 
 struct InputResult {
   bool ok = false;
@@ -153,9 +175,29 @@ class HostBackend {
   virtual bool is_uipi_blocked(std::optional<int64_t> anchor_window_id) = 0;
   virtual std::optional<FrameSnapshot> capture_frame(const FrameRequest& req, std::string& error_code) = 0;
   virtual std::optional<ActiveWindowInfo> current_active_window() = 0;
+  virtual std::optional<WindowIdentity> window_at_point(double x, double y) {
+    (void)x;
+    (void)y;
+    auto active = current_active_window();
+    if (!active) return std::nullopt;
+    WindowIdentity out{};
+    out.window_id = active->window_id;
+    out.pid = active->pid;
+    out.bounds_pt = active->bounds_pt;
+    out.uipi_blocked = is_uipi_blocked(active->window_id);
+    return out;
+  }
+  virtual bool is_window_alive(int64_t window_id, int64_t pid) {
+    auto active = current_active_window();
+    return active.has_value() && active->window_id == window_id && active->pid == pid;
+  }
+  virtual std::vector<Rect> display_rects() { return {}; }
   virtual int64_t current_geom_gen() = 0;
   virtual InputResult execute_click(double x, double y, MouseButton button, int clicks) = 0;
   virtual InputResult execute_key(const std::string& key_combo) = 0;
+  virtual InputResult execute_type_chunk(const std::vector<PlannedInputOp>& chunk_ops) = 0;
+  virtual InputResult execute_scroll(double x, double y, double dx, double dy) = 0;
+  virtual InputResult execute_drag_step(DragStepKind step, double x, double y) = 0;
   virtual int64_t now_ms() = 0;
   virtual void sleep_ms(int64_t ms) = 0;
 };
@@ -214,6 +256,7 @@ class SessionHandler {
   int64_t watchdog_ms() const { return watchdog_ms_; }
   int64_t watchdog_deadline_ms() const { return watchdog_deadline_ms_.load(); }
   uint64_t lease_generation() const { return lease_generation_; }
+  size_t last_cleanup_unreleased() const { return last_cleanup_unreleased_.load(); }
 
  private:
   void renew_watchdog();
@@ -228,7 +271,8 @@ class SessionHandler {
       int64_t last_ggen,
       uint64_t last_obs_epoch,
       const std::optional<int64_t>& last_awid,
-      const std::optional<int64_t>& last_apid) const;
+      const std::optional<int64_t>& last_apid,
+      std::optional<ActiveWindowInfo>* out_cur_win = nullptr) const;
 
   std::optional<FrameSnapshot> capture_meeting_bounds(
       const FrameRequest& req,
@@ -250,7 +294,8 @@ class SessionHandler {
       std::optional<int64_t> post_action_ts_ms,
       int64_t elapsed_ms,
       const std::optional<FrameSnapshot>& next_frame,
-      bool include_next_frame_field);
+      bool include_next_frame_field,
+      size_t cleanup_unreleased = 0);
 
   LeaseManager& leases_;
   HostBackend& backend_;
@@ -264,6 +309,7 @@ class SessionHandler {
   std::atomic<int> active_work_count_{0};
   std::atomic<uint64_t> observation_epoch_{0};
   std::atomic<int64_t> watchdog_deadline_ms_{0};
+  std::atomic<size_t> last_cleanup_unreleased_{0};
 
   std::string session_id_;
   std::string default_crop_ = "active_window";
@@ -277,6 +323,8 @@ class SessionHandler {
   uint64_t last_frame_seq_ = 0;
   int64_t last_geom_gen_ = 0;
   uint64_t last_observation_epoch_ = 0;
+  std::optional<Rect> last_crop_rect_;
+  std::vector<WindowIdentity> last_visible_windows_;
   std::optional<int64_t> last_active_window_id_;
   std::optional<int64_t> last_active_window_pid_;
 

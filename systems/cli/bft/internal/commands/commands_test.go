@@ -2445,6 +2445,16 @@ func TestSlackConnectsUpdateTurnsAutoJoinOffAlone(t *testing.T) {
 	if exitCode == output.ExitOK || !strings.Contains(stderr, "missing_slack_connect_update") {
 		t.Fatalf("update without a change should be refused locally, exit=%d stderr=%s", exitCode, stderr)
 	}
+
+	exitCode, stdout, stderr = runCLI(t, []string{"slack", "connects", "update", "--org", "acme", "--project", "support", "--connect", "conn_slack_1", "--trusted-internal-chat-ids", "C123, C456,C123", "--trusted-external-user-ids", "", "--confirm-mutating", "--config", configPath, "--json"}, nil)
+	if exitCode != output.ExitOK {
+		t.Fatalf("exemption update failed: exit=%d stdout=%s stderr=%s", exitCode, stdout, stderr)
+	}
+	chats, _ := body["trusted_internal_chat_ids"].([]any)
+	users, _ := body["trusted_external_user_ids"].([]any)
+	if len(chats) != 2 || chats[0] != "C123" || chats[1] != "C456" || len(users) != 0 {
+		t.Fatalf("unexpected exemption body: %#v", body)
+	}
 }
 
 func TestSlackConnectTextRequiresBotUserIDForBotLine(t *testing.T) {

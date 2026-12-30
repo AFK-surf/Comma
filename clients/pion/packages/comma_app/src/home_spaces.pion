@@ -85,6 +85,9 @@ struct HomeColumn {
   carry : signals::Signal[Option[BarCarry]]
   // The inks of what is no Space's: the nearer one's, or those of the one being made.
   ink : SpaceInk
+  // Shared builtin widget data derived once per Home column (reused across all Spaces).
+  collabs : HomeCollabs
+  meetings_data : MeetingsData
 }
 
 // (which icon it is, how far it is from its place, and the place it would take)
@@ -178,6 +181,8 @@ fn home_spaces_node(side : view::View, f : Frame, split : PageSplit) -> Unit {
     adding: signals::signal(false),
     carry: signals::broadcast_signal(None),
     ink: SpaceInk::{ tokens: near_tokens },
+    collabs: HomeCollabs::new(side, m),
+    meetings_data: MeetingsData::new(side, m),
   }
   let _ = side.box(fn(room : view::View) -> Unit {
     // (cut at the seam as it is drawn: what is pushed out is seen to it while the column goes back to its width)
@@ -539,7 +544,7 @@ fn HomeColumn::running(self : HomeColumn, stage : view::View, way : comma_ui::Ea
         head.show(fn() { more() > 0 }, at_once=true, fn(n : view::View) -> Unit {
           let words = fn() { msg("home_running_more", args=[("count", more().to_string())]) }
           let _ = n.shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, -comma_tokens::space_xs, -comma_tokens::space_sm, -comma_tokens::space_xs)))
-          let _ = plain_button(n, words, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Tasks))) }, fn(b : view::View) {
+          let _ = plain_button(n, words, fn() { click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::Tasks)) }, fn(b : view::View) {
             let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
             let _ = b
             .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
@@ -621,6 +626,11 @@ fn HomeColumn::pages(self : HomeColumn, stage : view::View, way : comma_ui::Ease
       let m = self.f.model
       let _ = page.over(view::Live::Is(true))
       self.pager.goes_with(page, id, fn() { at.get().1 }, fn() { self.width() })
+      cir_clock_paused.provide_is(page, fn() {
+        m.spaces_home.active.get() != id ||
+        m.spaces_home.pane.get() != comma_app_state::SpacesPane::PaneWidgets ||
+        m.route.get() != comma_app_state::Route::Home
+      })
       comma_ui::theme_scope(space_theme_scope(fn() { home_theme_shown(m, id) }), fn() { self.page(page, id) })
     }, at_once=true)
     self.pager.follows_hand(track, self.rest)
@@ -630,8 +640,8 @@ fn HomeColumn::pages(self : HomeColumn, stage : view::View, way : comma_ui::Ease
 fn HomeColumn::page(self : HomeColumn, page : view::View, id : String) -> Unit {
   let m = self.f.model
   let ink = SpaceInk::{ tokens: space_tokens(fn() { home_theme_shown(m, id) }) }
-  let grid = HomeGrid::new(page, self.f, id, ink, fn() { self.width() }, self.dock)
-  // (what goes on over the top or under the foot fades there)
+  let grid = HomeGrid::new(page, self.f, id, ink, fn() { self.width() }, self.dock, self.collabs, self.meetings_data)
+  // (what goes on over the top or under the foot fades there; `fades=false` on `scrolls` keeps this single fade explicit)
   let _ = page.fades(view::Live::By(fn() {
     let at = grid.scroll.drawn(page.tree)
     let rest = grid.scroll.reach() - at
@@ -639,9 +649,10 @@ fn HomeColumn::page(self : HomeColumn, page : view::View, id : String) -> Unit {
     (0.0, part(at, comma_tokens::space_lg), 0.0, part(rest, page_fade_foot))
   }))
   page.scrolls(grid.scroll, fn(list : view::View) -> Unit {
-    column_insets(list, top=comma_tokens::space_lg, foot=page_fade_foot)
-    grid.node(list)
-  }) |> ignore
+    let pad_top = comma_tokens::space_lg
+    column_insets(list, top=pad_top, foot=page_fade_foot)
+    grid.node(list, top_pad=pad_top)
+  }, fades=false) |> ignore
 }
 
 // ---- A Space's menu

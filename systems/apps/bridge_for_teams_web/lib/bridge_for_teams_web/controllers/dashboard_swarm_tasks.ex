@@ -367,7 +367,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
   schedule on the page the viewer reads that sends the same text to the
   same agent.
   """
-  def schedules(org, user, project, role, cursor \\ nil) do
+  def schedules(org, user, project, role, cursor \\ nil, opts \\ []) do
     case Schedules.list_project_schedules(project) do
       {:ok, schedules} ->
         # Loops share the list; a Loop read that fails leaves the schedules.
@@ -437,11 +437,19 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
         duplicates =
           rows |> Enum.flat_map(fn {_public, raw} -> List.wrap(raw) end) |> duplicate_ids()
 
+        preset_opts =
+          case Keyword.get(opts, :preset_status_timeout) do
+            timeout when is_integer(timeout) and timeout > 0 -> [timeout: timeout]
+            _ -> []
+          end
+
         {:ok,
          %{
            "project" => public_project(project, role),
            "status" => "ok",
            "loops_status" => loops_status,
+           "missing_presets" =>
+             DashboardSwarmLoops.missing_presets(org, project, role, loops_status, preset_opts),
            "schedules" =>
              rows
              |> Enum.map(fn {public, _raw} ->

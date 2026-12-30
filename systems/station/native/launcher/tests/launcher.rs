@@ -1658,3 +1658,321 @@ fn real_pion_alone_in_the_release_serves_and_is_started_again() {
     station.stop();
     assert!(!station.node_ran(), "no Node was started");
 }
+
+fn versioned_pion_script(version: &str, crash_flag: Option<&str>, pad: &str) -> String {
+    let crash_line = match crash_flag {
+        Some(flag) => format!("[ -e \"$HOME/{flag}\" ] && exit 1\n"),
+        None => String::new(),
+    };
+    format!(
+        r#"# {pad}
+if [ "$1" = --version ]; then
+  echo comma-station-pion {version} roles:full commands:run
+  exit 0
+fi
+echo "{version}:$$" >> "$HOME/pion-versions-ran"
+{crash_line}printf 'version={version}\n' > "$HOME/data/fake.conf"
+exec "$STAND_IN_NODE" "$HOME/stand-in.js" "$@""#
+    )
+}
+
+#[test]
+fn pion_only_saves_last_known_good_falls_back_to_pion_prev_and_unlocks_on_new_release() {
+    let mut station = Station::with_pion("pion-only-lkg");
+    station.remove_node();
+    station.script(&versioned_pion_script("1.0.0", Some("v1-crashes"), "v1"));
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+
+    // 1. v1 takes over and becomes stable -> pion-last-good/meta.json is saved.
+    let v1_up = station.up();
+    assert_eq!(v1_up["engine"], "pion");
+    assert_eq!(v1_up["version"], "1.0.0");
+    let meta: Value = station.before_exit("pion-last-good saved", |s| {
+        serde_json::from_str(&s.file("pion-last-good/meta.json")?).ok()
+    });
+    assert_eq!(meta["version"], "1.0.0");
+    assert!(station.data.join("run/pion-last-good/station/comma-station-pion").is_file());
+    station.stop();
+
+    // 2. Upgrade release binary to crashing v2 (distinct byte length) -> 3 crashes trip breaker to pion-prev (v1).
+    station.script(&versioned_pion_script("2.0.0", Some("v2-crashes"), "v2-distinct-len"));
+    std::fs::write(station.dir.join("v2-crashes"), "").unwrap();
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+
+    let breaker: Value = station.before_exit("breaker tripped to pion-prev", |s| {
+        serde_json::from_str(&s.file(BREAKER)?).ok()
+    });
+    assert_eq!(breaker["fallbackEngine"], "pion-prev");
+    assert_eq!(breaker["pionVersion"], "2.0.0");
+    assert_eq!(breaker["fallbackPionVersion"], "1.0.0");
+    assert_eq!(breaker["crashes"].as_array().unwrap().len(), 3);
+
+    let fallback_up = station.before_exit("pion-prev serving", |s| {
+        s.station_json().filter(|v| v["version"] == "1.0.0" && v["engine"] == "pion" && v["pid"] == s.pid())
+    });
+    assert_eq!(fallback_up["engine"], "pion");
+    assert_eq!(fallback_up["version"], "1.0.0");
+    let ran = std::fs::read_to_string(station.dir.join("pion-versions-ran")).unwrap();
+    assert_eq!(ran.lines().filter(|l| l.starts_with("2.0.0:")).count(), 3);
+    assert!(ran.lines().last().unwrap().starts_with("1.0.0:"));
+    assert!(!station.node_ran(), "no Node was started");
+
+    // 3. Operator deleting run/engine-circuit-breaker.json unlocks without restarting the launcher.
+    std::fs::remove_file(station.dir.join("v2-crashes")).unwrap();
+    std::fs::remove_file(station.data.join("run").join(BREAKER)).unwrap();
+    station.signal(libc::SIGUSR2);
+    station.before_exit("v2 unlocked after breaker deletion", |s| {
+        s.station_json().filter(|v| v["version"] == "2.0.0" && v["engine"] == "pion")
+    });
+
+    // 4. Upgrade release binary to healthy v3 and send SIGUSR2 -> v3 takes over and refreshes LKG.
+    station.script(&versioned_pion_script("3.0.0", None, "v3-distinct-length-extra"));
+    station.signal(libc::SIGUSR2);
+    let v3_up = station.before_exit("v3 serving", |s| {
+        s.station_json().filter(|v| v["version"] == "3.0.0" && v["engine"] == "pion")
+    });
+    assert_eq!(v3_up["engine"], "pion");
+    assert!(station.file(BREAKER).is_none());
+    let refreshed: Value = station.before_exit("pion-last-good refreshed to v3", |s| {
+        let v: Value = serde_json::from_str(&s.file("pion-last-good/meta.json")?).ok()?;
+        (v["version"] == "3.0.0").then_some(v)
+    });
+    assert_eq!(refreshed["version"], "3.0.0");
+    let rotated: Value = serde_json::from_str(&station.file("pion-last-good-prev/meta.json").unwrap()).unwrap();
+    assert!(matches!(rotated["version"].as_str(), Some("1.0.0" | "2.0.0")));
+
+    station.stop();
+    assert!(!station.node_ran(), "no Node was started");
+}
+
+#[test]
+fn pion_only_transient_probe_failure_falls_back_without_persisting_breaker() {
+    let mut station = Station::with_pion("pion-only-probe-fb");
+    station.remove_node();
+    station.script(&versioned_pion_script("1.0.0", None, "v1"));
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+    station.before_exit("pion-last-good saved", |s| s.file("pion-last-good/meta.json"));
+    station.stop();
+
+    // Release binary fails --version transiently -> falls back to pion-prev for this start WITHOUT writing BREAKER.
+    station.script(r#"# transient-probe-fail
+if [ "$1" = --version ]; then
+  [ -e "$HOME/probe-broken" ] && exit 1
+  echo comma-station-pion 2.0.0 roles:full commands:run
+  exit 0
+fi
+printf 'version=2.0.0\n' > "$HOME/data/fake.conf"
+exec "$STAND_IN_NODE" "$HOME/stand-in.js" "$@""#);
+    std::fs::write(station.dir.join("probe-broken"), "").unwrap();
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+    let up = station.before_exit("pion-prev serving", |s| {
+        s.station_json().filter(|v| v["version"] == "1.0.0" && v["engine"] == "pion" && v["pid"] == s.pid())
+    });
+    assert_eq!(up["engine"], "pion");
+    assert!(station.file(BREAKER).is_none(), "transient --version failure must not persist circuit breaker");
+
+    // Once the transient probe issue clears (same binary, same stamp), handover immediately runs release v2.
+    std::fs::remove_file(station.dir.join("probe-broken")).unwrap();
+    station.signal(libc::SIGUSR2);
+    station.before_exit("v2 serving after transient probe clears", |s| {
+        s.station_json().filter(|v| v["version"] == "2.0.0" && v["engine"] == "pion")
+    });
+    assert!(station.file(BREAKER).is_none());
+    station.stop();
+    assert!(!station.node_ran());
+}
+
+#[test]
+fn pion_only_dual_crash_loop_self_heals_under_backoff_without_permanent_exit() {
+    let mut station = Station::with_pion("pion-only-dual-heal");
+    station.remove_node();
+    // v1 crashes while $HOME/outage exists; v2 crashes for its first 3 runs and while $HOME/outage exists.
+    station.script(&versioned_pion_script("1.0.0", Some("outage"), "v1"));
+    station.start_pion("backoff=20,backoff_max=40,stable=50,stop=2000");
+    station.before_exit("pion-last-good saved", |s| s.file("pion-last-good/meta.json"));
+    station.stop();
+
+    // Both v2 and saved v1 fail while $HOME/outage is present; after v1 crashes 3 times, breaker clears and
+    // launcher keeps retrying v2 under backoff instead of latching `none` and exiting 1.
+    station.script(&versioned_pion_script("2.0.0", Some("outage"), "v2-distinct-len"));
+    std::fs::write(station.dir.join("outage"), "").unwrap();
+    station.start_pion("backoff=20,backoff_max=40,stable=50,stop=2000");
+
+    // Wait until both v2 (3 crashes) and v1 (3 crashes) have crashed, and launcher retries v2 a 4th time.
+    station.before_exit("half-open retry of v2 after pion-prev crashed 3 times", |s| {
+        let ran = std::fs::read_to_string(s.dir.join("pion-versions-ran")).ok()?;
+        let v2_runs = ran.lines().filter(|l| l.starts_with("2.0.0:")).count();
+        let v1_runs = ran.lines().filter(|l| l.starts_with("1.0.0:")).count();
+        (v2_runs >= 4 && v1_runs >= 4).then_some(())
+    });
+    if let Some(raw) = station.file(BREAKER) {
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_ne!(v["fallbackEngine"], "none", "must never latch permanent none breaker");
+    }
+
+    // Transient outage ends -> launcher recovers automatically without restarting!
+    std::fs::remove_file(station.dir.join("outage")).unwrap();
+    let healed = station.before_exit("station self-healed after transient outage", |s| {
+        s.station_json().filter(|v| v["engine"] == "pion" && v["pid"] == s.pid())
+    });
+    assert_eq!(healed["engine"], "pion");
+    station.stop();
+    assert!(!station.node_ran());
+}
+
+#[test]
+fn pion_only_strict_mode_forbids_silent_fallback_to_pion_prev() {
+    let mut station = Station::with_pion("pion-only-strict");
+    station.remove_node();
+    station.script(&versioned_pion_script("1.0.0", None, "v1"));
+    station.start_pion("backoff=20,backoff_max=40,stable=50,stop=2000");
+    station.before_exit("pion-last-good saved", |s| s.file("pion-last-good/meta.json"));
+    station.stop();
+
+    // 1. Broken --version probe under strict=1 must NOT silently run pion-prev (exits 1 after START_FAILURES).
+    station.script("# strict-broken\nexit 1");
+    let child = spawn(
+        station
+            .pion_command("backoff=20,backoff_max=40,stop=2000")
+            .env("COMMA_STATION_ENGINE_STRICT", "1")
+            .args(station.run_args()),
+    );
+    station.launcher = Some(child);
+    assert_eq!(station.wait().code(), Some(1));
+    assert!(station.file(BREAKER).is_none());
+    let ran = std::fs::read_to_string(station.dir.join("pion-versions-ran")).unwrap();
+    assert_eq!(ran.lines().filter(|l| l.starts_with("1.0.0:")).count(), 1, "pion-prev must not run under strict=1");
+
+    // 2. Crashing release v2 under strict=1 must NOT trip breaker to pion-prev either.
+    station.script(&versioned_pion_script("2.0.0", Some("v2-crashes"), "v2-strict-distinct"));
+    std::fs::write(station.dir.join("v2-crashes"), "").unwrap();
+    let child = spawn(
+        station
+            .pion_command("backoff=20,backoff_max=40,stop=2000")
+            .env("COMMA_STATION_ENGINE_STRICT", "1")
+            .args(station.run_args()),
+    );
+    station.launcher = Some(child);
+    assert_eq!(station.wait().code(), Some(1));
+    assert!(station.file(BREAKER).is_none());
+    let ran = std::fs::read_to_string(station.dir.join("pion-versions-ran")).unwrap();
+    assert_eq!(ran.lines().filter(|l| l.starts_with("1.0.0:")).count(), 1, "pion-prev must not run on crash under strict=1");
+
+    // 3. Latched breaker whose pion-last-good slot was deleted still fails under strict=1.
+    std::fs::remove_file(station.dir.join("v2-crashes")).unwrap();
+    std::fs::remove_dir_all(station.data.join("run/pion-last-good")).unwrap();
+    std::fs::write(
+        station.data.join("run").join(BREAKER),
+        r#"{"trippedAtMs":1,"pionVersion":"2.0.0","fallbackEngine":"pion-prev","fallbackPionVersion":"1.0.0","fallbackPionStamp":"gone","reason":"test","crashes":[]}"#,
+    )
+    .unwrap();
+    let child = spawn(
+        station
+            .pion_command("backoff=20,backoff_max=40,stop=2000")
+            .env("COMMA_STATION_ENGINE_STRICT", "1")
+            .args(station.run_args()),
+    );
+    station.launcher = Some(child);
+    assert_eq!(station.wait().code(), Some(1), "strict=1 must still reject when breaker is open and pion-last-good is gone");
+    assert!(!station.node_ran());
+}
+
+#[test]
+fn pion_only_cold_start_missing_or_corrupt_binary_falls_back_to_last_good() {
+    let mut station = Station::with_pion("pion-only-cold-missing");
+    station.remove_node();
+    station.script(&versioned_pion_script("1.0.0", None, "v1"));
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+    station.before_exit("pion-last-good saved", |s| s.file("pion-last-good/meta.json"));
+    station.stop();
+
+    // 1. Cold start with release binary completely missing and no breaker file: must fall back to pion-last-good (v1).
+    std::fs::remove_file(station.pion()).unwrap();
+    assert!(!station.pion().exists());
+    assert!(station.file(BREAKER).is_none());
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+    let up = station.before_exit("cold start missing binary served by pion-prev", |s| {
+        s.station_json().filter(|v| v["version"] == "1.0.0" && v["engine"] == "pion" && v["pid"] == s.pid())
+    });
+    assert_eq!(up["engine"], "pion");
+    assert!(station.file(BREAKER).is_none(), "missing binary cold-start fallback must not persist circuit breaker");
+
+    // Restoring v2 and sending SIGUSR2 immediately hands over to v2 and refreshes pion-last-good.
+    station.script(&versioned_pion_script("2.0.0", None, "v2-restored-distinct"));
+    station.signal(libc::SIGUSR2);
+    station.before_exit("v2 serving after restore", |s| {
+        s.station_json().filter(|v| v["version"] == "2.0.0" && v["engine"] == "pion")
+    });
+    station.before_exit("pion-last-good refreshed to v2", |s| {
+        let v: Value = serde_json::from_str(&s.file("pion-last-good/meta.json")?).ok()?;
+        (v["version"] == "2.0.0").then_some(v)
+    });
+    station.stop();
+
+    // 2. Cold start with corrupted (non-runnable) release binary and no breaker file: must fall back to pion-last-good (v2).
+    std::fs::write(station.pion(), b"\x00corrupt-binary-bytes").unwrap();
+    assert!(station.file(BREAKER).is_none());
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+    let up_corrupt = station.before_exit("cold start corrupt binary served by pion-prev", |s| {
+        s.station_json().filter(|v| v["version"] == "2.0.0" && v["engine"] == "pion" && v["pid"] == s.pid())
+    });
+    assert_eq!(up_corrupt["engine"], "pion");
+    assert!(station.file(BREAKER).is_none(), "corrupt binary cold-start fallback must not persist circuit breaker");
+    station.stop();
+    assert!(!station.node_ran(), "no Node was started");
+}
+
+#[test]
+fn dual_engine_saves_last_good_for_upgrade_to_pion_only_without_breaking_node_fallback() {
+    let mut station = Station::with_pion("dual-to-pion-only");
+    station.engine("pion");
+    station.script(&versioned_pion_script("1.0.0", None, "v1-dual"));
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+
+    // 1. Dual-engine running Pion stably writes run/pion-last-good/meta.json.
+    let v1_up = station.up();
+    assert_eq!(v1_up["engine"], "pion");
+    assert_eq!(v1_up["version"], "1.0.0");
+    let meta: Value = station.before_exit("dual-engine saved pion-last-good", |s| {
+        serde_json::from_str(&s.file("pion-last-good/meta.json")?).ok()
+    });
+    assert_eq!(meta["version"], "1.0.0");
+    assert!(station.data.join("run/pion-last-good/station/comma-station-pion").is_file());
+    station.stop();
+
+    // 2. While still in dual-engine mode, 3 crashes of v2 MUST still trip breaker to Node (unchanged semantics).
+    station.script(&versioned_pion_script("2.0.0", Some("v2-crashes"), "v2-dual-crash-distinct"));
+    std::fs::write(station.dir.join("v2-crashes"), "").unwrap();
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+    let node_up = station.before_exit("dual-engine fell back to Node", |s| {
+        s.station_json().filter(|v| v["engine"] == "node" && v["pid"] == s.pid())
+    });
+    assert_eq!(node_up["engine"], "node");
+    let ports: Value = serde_json::from_str(&station.file("ports.json").unwrap()).unwrap();
+    let admin_port = ports["admin"].as_u64().unwrap() as u16;
+    let serving_pid = answered_by(admin_port);
+    assert_eq!(station.started().last().copied(), Some(serving_pid));
+    let dual_breaker: Value = serde_json::from_str(&station.file(BREAKER).unwrap()).unwrap();
+    assert_eq!(dual_breaker["fallbackEngine"], "node");
+    assert_eq!(dual_breaker["crashes"].as_array().unwrap().len(), 3);
+    station.stop();
+
+    // 3. Upgrade to a pure-Pion release (station/main.js removed) with crashing v2:
+    // the stale "node" breaker is cleared, v2 crashes 3 times, and launcher falls back to v1 saved during dual-engine!
+    station.remove_node();
+    station.start_pion("backoff=20,backoff_max=100,stable=50,stop=2000");
+
+    let pion_only_breaker: Value = station.before_exit("pion-only breaker tripped to pion-prev", |s| {
+        let v: Value = serde_json::from_str(&s.file(BREAKER)?).ok()?;
+        (v["fallbackEngine"] == "pion-prev").then_some(v)
+    });
+    assert_eq!(pion_only_breaker["pionVersion"], "2.0.0");
+    assert_eq!(pion_only_breaker["fallbackPionVersion"], "1.0.0");
+
+    let fallback_up = station.before_exit("pion-prev v1 serving after dual->pion-only upgrade", |s| {
+        s.station_json().filter(|v| v["version"] == "1.0.0" && v["engine"] == "pion" && v["pid"] == s.pid())
+    });
+    assert_eq!(fallback_up["engine"], "pion");
+    assert!(!station.node_ran(), "no Node started after upgrading to pion-only");
+    station.stop();
+}

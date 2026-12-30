@@ -47,6 +47,9 @@ defmodule SalixWeb.ConnectorSocket do
   @max_meeting_artifact_bytes 30 * 1024 * 1024
   @max_meeting_event_bytes 32 * 1024 * 1024
   @tunnel_channels ~w(tcp tcp_ack)
+  @vmm_stream_channels ~w(vmm vmm_credit)
+  @default_vmm_stream_credit 262_144
+  @max_vmm_stream_credit 1_048_576
   @max_chunked_response_bytes 4 * 1024 * 1024
   # A gateway's longest HTTP timeout, for a request that names none.
   @default_chunked_http_seconds 30
@@ -131,6 +134,8 @@ defmodule SalixWeb.ConnectorSocket do
       read_stream_cancellations: %{},
       write_streams: %{},
       tunnels: %{},
+      vmm_streams: %{},
+      vmm_registrations: %{},
       relay_challenge: nil,
       relay: nil,
       peer_heartbeats: 0,
@@ -652,7 +657,7 @@ defmodule SalixWeb.ConnectorSocket do
   # Salix to forward (SalixWeb.StationRelay).
   def handle_in({data, [opcode: :binary]}, state) do
     case Protocol.decode_stream_binary(data) do
-      {:ok, message} -> handle_message(message, state)
+      {:ok, message} -> handle_message(Map.put(message, :__binary_frame__, true), state)
       {:error, _} -> {:ok, state}
       :not_stream -> {:ok, %{state | relay: SalixWeb.StationRelay.outgoing(state.relay, data)}}
     end
@@ -1098,9 +1103,111 @@ defmodule SalixWeb.ConnectorSocket do
     end
   end
 
+  defp handle_message(
+         %{"type" => "stream", "id" => id, "stream" => %{"channel" => channel} = stream} = m,
+         state
+       )
+       when is_binary(id) and channel in @vmm_stream_channels do
+    handle_vmm_stream_frame(
+      id,
+      channel,
+      stream,
+      m["error"],
+      Map.get(m, :__binary_frame__, false),
+      state
+    )
+  end
+
   defp handle_message(%{"type" => "stream", "id" => id, "stream" => stream} = m, state)
        when is_binary(id) and is_map(stream) do
     handle_stream_frame(id, stream, m["error"], state)
+  end
+
+  defp handle_message(
+         %{"type" => "request", "method" => "vmm.register", "id" => id} = m,
+         state
+       )
+       when is_binary(id) do
+    params = if is_map(m["params"]), do: m["params"], else: %{}
+    reg_id = params["registration_id"]
+    station_id = vmm_station_identity(state)
+
+    cond do
+      state.scope == "local_file_read" or state.device_read_only or state.managed_compute == true ->
+        reply = %{"id" => id, "type" => "error", "error" => "vmm_scope_forbidden"}
+        {:push, {:text, Protocol.encode(reply)}, state}
+
+      not is_nil(reg_id) and not is_binary(reg_id) ->
+        reply = %{"id" => id, "type" => "error", "error" => "invalid_registration_id"}
+        {:push, {:text, Protocol.encode(reply)}, state}
+
+      not SalixWeb.StationVMM.valid_station_id?(station_id) ->
+        reply = %{"id" => id, "type" => "error", "error" => "station_identity_required"}
+        {:push, {:text, Protocol.encode(reply)}, state}
+
+      true ->
+        info = %{
+          station_id: station_id,
+          env_id: state.env_id,
+          connector_run_id: state.connector_run_id,
+          tenant_id: state.tenant_id,
+          group_id: state.group_id,
+          device_id: state.device_id || station_id,
+          user_id: state.owner_user_id,
+          environment_id: params["environment_id"],
+          auto_register: true,
+          capabilities: params["capabilities"] || %{},
+          owner_pid: self()
+        }
+
+        case SalixWeb.StationVMM.register_host(reg_id, info) do
+          {:ok, entry} ->
+            reply = %{
+              "id" => id,
+              "type" => "response",
+              "result" => %{
+                "ok" => true,
+                "registration_id" => entry.registration_id,
+                "station_id" => entry.station_id,
+                "epoch" => entry.epoch,
+                "lease_expires_at" => DateTime.to_iso8601(entry.lease_expires_at),
+                "transport" => "connector_socket"
+              }
+            }
+
+            state = %{
+              state
+              | vmm_registrations:
+                  Map.put(state.vmm_registrations, entry.registration_id, entry.epoch)
+            }
+
+            {:push, {:text, Protocol.encode(reply)}, state}
+
+          {:error, reason} ->
+            reply = %{"id" => id, "type" => "error", "error" => to_string(reason)}
+            {:push, {:text, Protocol.encode(reply)}, state}
+        end
+    end
+  end
+
+  defp handle_message(
+         %{"type" => "request", "method" => "vmm.unregister", "id" => id} = m,
+         state
+       )
+       when is_binary(id) do
+    params = if is_map(m["params"]), do: m["params"], else: %{}
+    reg_id = params["registration_id"]
+
+    if is_binary(reg_id) and reg_id != "" do
+      owner_or_epoch = Map.get(state.vmm_registrations, reg_id, self())
+      SalixWeb.StationVMM.unregister_host(reg_id, owner_or_epoch)
+      reply = %{"id" => id, "type" => "response", "result" => %{"ok" => true}}
+      state = %{state | vmm_registrations: Map.delete(state.vmm_registrations, reg_id)}
+      {:push, {:text, Protocol.encode(reply)}, state}
+    else
+      reply = %{"id" => id, "type" => "error", "error" => "invalid_registration_id"}
+      {:push, {:text, Protocol.encode(reply)}, state}
+    end
   end
 
   defp handle_message(
@@ -1161,6 +1268,26 @@ defmodule SalixWeb.ConnectorSocket do
 
       Map.has_key?(state.tunnels, id) and (m["type"] == "error" or present?(m["error"])) ->
         state = drop_tunnel(state, id, state.tunnels[id])
+        complete_pending(id, Protocol.outcome(m), state, true)
+
+      Map.has_key?(state.vmm_streams, id) and Map.has_key?(state.pending, id) and
+        state.vmm_streams[id].opened == false and (m["type"] == "error" or present?(m["error"])) ->
+        state = drop_vmm_stream(state, id, state.vmm_streams[id])
+        complete_pending(id, Protocol.outcome(m), state, true)
+
+      Map.has_key?(state.vmm_streams, id) and Map.has_key?(state.pending, id) and
+        state.vmm_streams[id].opened == false and m["type"] == "response" ->
+        stream_entry = state.vmm_streams[id]
+        result = if is_map(m["result"]), do: m["result"], else: %{}
+
+        send_credit =
+          case result["initial_credit"] do
+            n when is_integer(n) and n in 0..@max_vmm_stream_credit -> n
+            _ -> @default_vmm_stream_credit
+          end
+
+        updated = %{stream_entry | send_credit: send_credit, opened: true}
+        state = %{state | vmm_streams: Map.put(state.vmm_streams, id, updated)}
         complete_pending(id, Protocol.outcome(m), state, true)
 
       true ->
@@ -1520,6 +1647,160 @@ defmodule SalixWeb.ConnectorSocket do
 
   defp tunnel_limit, do: SystemsRuntime.get_env(:salix_web, :connector_socket_tunnel_limit, 8)
 
+  defp vmm_stream_limit,
+    do: SystemsRuntime.get_env(:salix_web, :connector_socket_vmm_stream_limit, 8)
+
+  defp drop_vmm_stream(state, id, %{monitor: monitor}) do
+    Process.demonitor(monitor, [:flush])
+    %{state | vmm_streams: Map.delete(state.vmm_streams, id)}
+  end
+
+  defp maybe_drop_unopened_vmm_stream(state, id) when is_binary(id) do
+    case state.vmm_streams[id] do
+      %{opened: false} = entry -> drop_vmm_stream(state, id, entry)
+      _ -> state
+    end
+  end
+
+  defp maybe_drop_unopened_vmm_stream(state, _id), do: state
+
+  defp handle_vmm_stream_frame(id, "vmm", stream, err, binary_frame?, state) do
+    case state.vmm_streams[id] do
+      %{relay: relay, recv_credit: recv_credit, peer_eof: peer_eof, local_eof: local_eof} = entry ->
+        cond do
+          present?(err) ->
+            send(relay, {:vmm_stream_closed, id, {:peer_error, err}})
+            {:ok, drop_vmm_stream(state, id, entry)}
+
+          peer_eof ->
+            send(relay, {:vmm_stream_closed, id, :protocol_error})
+            eof = vmm_stream_error_eof(id, "vmm_peer_eof_violation")
+            {:push, {:text, Protocol.encode(eof)}, drop_vmm_stream(state, id, entry)}
+
+          true ->
+            case decode_vmm_stream_payload(stream, binary_frame?) do
+              :invalid ->
+                send(relay, {:vmm_stream_closed, id, :invalid_frame})
+                eof = vmm_stream_error_eof(id, "invalid_vmm_frame")
+                {:push, {:text, Protocol.encode(eof)}, drop_vmm_stream(state, id, entry)}
+
+              {:ok, bin} ->
+                payload_bytes = byte_size(bin)
+
+                if payload_bytes > recv_credit do
+                  send(relay, {:vmm_stream_closed, id, :credit_exceeded})
+                  eof = vmm_stream_error_eof(id, "vmm_credit_exceeded")
+                  {:push, {:text, Protocol.encode(eof)}, drop_vmm_stream(state, id, entry)}
+                else
+                  remaining_recv = recv_credit - payload_bytes
+                  eof? = stream["eof"] == true
+
+                  frame =
+                    %{
+                      "channel" => "vmm",
+                      "bytes" => bin,
+                      "eof" => eof?
+                    }
+                    |> then(fn f ->
+                      if Map.has_key?(stream, "seq"),
+                        do: Map.put(f, "seq", stream["seq"]),
+                        else: f
+                    end)
+
+                  send(relay, {:vmm_stream_frame, id, frame})
+
+                  cond do
+                    eof? and local_eof ->
+                      {:ok, drop_vmm_stream(state, id, entry)}
+
+                    eof? ->
+                      updated = %{entry | recv_credit: remaining_recv, peer_eof: true}
+                      {:ok, %{state | vmm_streams: Map.put(state.vmm_streams, id, updated)}}
+
+                    true ->
+                      updated = %{entry | recv_credit: remaining_recv}
+                      {:ok, %{state | vmm_streams: Map.put(state.vmm_streams, id, updated)}}
+                  end
+                end
+            end
+        end
+
+      nil ->
+        {:ok, state}
+    end
+  end
+
+  defp handle_vmm_stream_frame(id, "vmm_credit", stream, err, _binary_frame?, state) do
+    case state.vmm_streams[id] do
+      %{relay: relay, send_credit: send_credit, max_credit: max_credit} = entry ->
+        cond do
+          present?(err) ->
+            send(relay, {:vmm_stream_closed, id, {:peer_error, err}})
+            {:ok, drop_vmm_stream(state, id, entry)}
+
+          true ->
+            credit = stream["credit"]
+
+            if is_integer(credit) and credit > 0 and credit <= max_credit - send_credit do
+              new_send_credit = send_credit + credit
+              updated = %{entry | send_credit: new_send_credit}
+              send(relay, {:vmm_stream_credit, id, credit, new_send_credit})
+              {:ok, %{state | vmm_streams: Map.put(state.vmm_streams, id, updated)}}
+            else
+              send(relay, {:vmm_stream_closed, id, :invalid_credit})
+              eof = vmm_stream_error_eof(id, "invalid_vmm_credit")
+              {:push, {:text, Protocol.encode(eof)}, drop_vmm_stream(state, id, entry)}
+            end
+        end
+
+      nil ->
+        {:ok, state}
+    end
+  end
+
+  defp decode_vmm_stream_payload(stream, true) do
+    case Map.get(stream, "bytes") do
+      bytes when is_binary(bytes) -> {:ok, bytes}
+      nil -> {:ok, <<>>}
+      _ -> :invalid
+    end
+  end
+
+  defp decode_vmm_stream_payload(stream, false) do
+    if Map.has_key?(stream, "bytes") do
+      :invalid
+    else
+      case Map.fetch(stream, "data") do
+        :error ->
+          {:ok, <<>>}
+
+        {:ok, nil} ->
+          {:ok, <<>>}
+
+        {:ok, ""} ->
+          {:ok, <<>>}
+
+        {:ok, data} when is_binary(data) ->
+          case Base.decode64(data) do
+            {:ok, bin} -> {:ok, bin}
+            :error -> :invalid
+          end
+
+        {:ok, _non_string} ->
+          :invalid
+      end
+    end
+  end
+
+  defp vmm_stream_error_eof(id, reason) do
+    %{
+      "id" => id,
+      "type" => "stream",
+      "error" => reason,
+      "stream" => %{"channel" => "vmm", "eof" => true}
+    }
+  end
+
   # Server-authoritative capability gate derived from the connector token's
   # scope at connect time. A local_file_read connector may only serve the
   # read_ref transport; every other inbound method is refused here regardless
@@ -1823,7 +2104,8 @@ defmodule SalixWeb.ConnectorSocket do
     entry |> Map.put(:chunk_idle, {timer, lease}) |> Map.put(:chunk_wait_ms, ms)
   end
 
-  defp pending_rpc_timeout_ms(message) do
+  @doc false
+  def pending_rpc_timeout_ms(message) do
     configured =
       SystemsRuntime.get_env(:salix_web, :connector_pending_rpc_absolute_timeout_ms, 120_000)
 
@@ -1831,9 +2113,13 @@ defmodule SalixWeb.ConnectorSocket do
     params = if is_map(message["params"]), do: message["params"], else: %{}
     protocol_timeout = Protocol.timeout(method, params)
 
-    case configured do
-      value when is_integer(value) and value > 0 -> min(value, protocol_timeout)
-      _ -> protocol_timeout
+    if is_binary(method) and SalixWeb.StationVMM.vmm_method?(method) do
+      protocol_timeout
+    else
+      case configured do
+        value when is_integer(value) and value > 0 -> min(value, protocol_timeout)
+        _ -> protocol_timeout
+      end
     end
   end
 
@@ -1930,22 +2216,22 @@ defmodule SalixWeb.ConnectorSocket do
   defp pop_pending_by_ref(pending, ref, from) do
     case Enum.find(pending, fn {_id, entry} -> entry.ref == ref and entry.from == from end) do
       nil ->
-        {nil, pending}
+        {nil, nil, pending}
 
       {id, entry} ->
         clear_pending_tracking(entry, true)
-        {entry, Map.delete(pending, id)}
+        {id, entry, Map.delete(pending, id)}
     end
   end
 
   defp pop_pending_by_monitor(pending, monitor) do
     case Enum.find(pending, fn {_id, entry} -> entry.caller_monitor == monitor end) do
       nil ->
-        {nil, pending}
+        {nil, nil, pending}
 
       {id, entry} ->
         clear_pending_tracking(entry, false)
-        {entry, Map.delete(pending, id)}
+        {id, entry, Map.delete(pending, id)}
     end
   end
 
@@ -2593,14 +2879,145 @@ defmodule SalixWeb.ConnectorSocket do
     end
   end
 
-  def handle_info({:env_rpc_cancel, ref, from}, state) do
-    case pop_pending_by_ref(state.pending, ref, from) do
-      {nil, _pending} ->
+  def handle_info({:env_vmm_stream_open, ref, from, relay, message}, state) do
+    id = message["id"]
+    params = if is_map(message["params"]), do: message["params"], else: %{}
+
+    recv_credit =
+      case params["initial_credit"] do
+        n when is_integer(n) and n in 1..@max_vmm_stream_credit -> n
+        _ -> @default_vmm_stream_credit
+      end
+
+    cond do
+      state.scope == "local_file_read" or state.device_read_only or state.managed_compute == true ->
+        send(from, {:env_rpc_reply, ref, {:error, :vmm_scope_forbidden}})
         {:ok, state}
 
-      {_entry, pending} ->
+      not is_binary(id) or Map.has_key?(state.vmm_streams, id) or
+        Map.has_key?(state.tunnels, id) or Map.has_key?(state.pending, id) ->
+        send(from, {:env_rpc_reply, ref, {:error, :vmm_stream_id_conflict}})
+        {:ok, state}
+
+      map_size(state.vmm_streams) >= vmm_stream_limit() ->
+        send(from, {:env_rpc_reply, ref, {:error, :vmm_stream_capacity_exhausted}})
+        {:ok, state}
+
+      true ->
+        entry = %{
+          relay: relay,
+          monitor: Process.monitor(relay),
+          send_credit: 0,
+          recv_credit: recv_credit,
+          max_credit: @max_vmm_stream_credit,
+          seq_out: 0,
+          opened: false,
+          local_eof: false,
+          peer_eof: false
+        }
+
+        state = %{state | vmm_streams: Map.put(state.vmm_streams, id, entry)}
+
+        case handle_info({:env_rpc, ref, from, message}, state) do
+          {:push, _frame, _state} = pushed -> pushed
+          {:ok, state} -> {:ok, drop_vmm_stream(state, id, entry)}
+          {:stop, reason, state} -> {:stop, reason, drop_vmm_stream(state, id, entry)}
+        end
+    end
+  end
+
+  def handle_info({:env_vmm_stream_send, ref, from, relay, id, bytes, eof}, state)
+      when is_binary(id) and is_binary(bytes) and is_boolean(eof) do
+    case state.vmm_streams[id] do
+      %{relay: ^relay, opened: true, local_eof: true} ->
+        send(from, {:env_vmm_stream_reply, ref, {:error, :vmm_stream_local_eof}})
+        {:ok, state}
+
+      %{
+        relay: ^relay,
+        opened: true,
+        local_eof: false,
+        peer_eof: peer_eof,
+        send_credit: send_credit,
+        seq_out: seq_out
+      } = entry ->
+        size = byte_size(bytes)
+
+        if size > send_credit do
+          send(from, {:env_vmm_stream_reply, ref, {:error, :credit_exhausted}})
+          {:ok, state}
+        else
+          remaining = send_credit - size
+
+          frame =
+            %{"channel" => "vmm", "seq" => seq_out, "eof" => eof}
+            |> then(fn f -> if size > 0, do: Map.put(f, "bytes", bytes), else: f end)
+
+          push = stream_push(id, frame, state)
+          send(from, {:env_vmm_stream_reply, ref, {:ok, remaining}})
+
+          cond do
+            eof and peer_eof ->
+              {:push, push, drop_vmm_stream(state, id, entry)}
+
+            eof ->
+              updated = %{entry | send_credit: remaining, seq_out: seq_out + 1, local_eof: true}
+              {:push, push, %{state | vmm_streams: Map.put(state.vmm_streams, id, updated)}}
+
+            true ->
+              updated = %{entry | send_credit: remaining, seq_out: seq_out + 1}
+              {:push, push, %{state | vmm_streams: Map.put(state.vmm_streams, id, updated)}}
+          end
+        end
+
+      %{relay: ^relay, opened: false} ->
+        send(from, {:env_vmm_stream_reply, ref, {:error, :vmm_stream_not_open}})
+        {:ok, state}
+
+      _ ->
+        send(from, {:env_vmm_stream_reply, ref, {:error, :vmm_stream_not_found}})
+        {:ok, state}
+    end
+  end
+
+  def handle_info({:env_vmm_stream_grant_credit, ref, from, relay, id, credit}, state)
+      when is_binary(id) and is_integer(credit) do
+    case state.vmm_streams[id] do
+      %{relay: ^relay, recv_credit: recv_credit, max_credit: max_credit} = entry ->
+        if credit > 0 and credit <= max_credit - recv_credit do
+          new_recv = recv_credit + credit
+          updated = %{entry | recv_credit: new_recv}
+
+          push =
+            {:text,
+             Protocol.encode(%{
+               "id" => id,
+               "type" => "stream",
+               "stream" => %{"channel" => "vmm_credit", "credit" => credit}
+             })}
+
+          send(from, {:env_vmm_stream_reply, ref, {:ok, new_recv}})
+          {:push, push, %{state | vmm_streams: Map.put(state.vmm_streams, id, updated)}}
+        else
+          send(from, {:env_vmm_stream_reply, ref, {:error, :invalid_credit}})
+          {:ok, state}
+        end
+
+      _ ->
+        send(from, {:env_vmm_stream_reply, ref, {:error, :vmm_stream_not_found}})
+        {:ok, state}
+    end
+  end
+
+  def handle_info({:env_rpc_cancel, ref, from}, state) do
+    case pop_pending_by_ref(state.pending, ref, from) do
+      {nil, nil, _pending} ->
+        {:ok, state}
+
+      {id, _entry, pending} ->
         Salix.Telemetry.emit_connector_pending_rpc(:cancelled)
-        {:ok, %{state | pending: pending}}
+        state = %{state | pending: pending} |> maybe_drop_unopened_vmm_stream(id)
+        {:ok, state}
     end
   end
 
@@ -2628,7 +3045,8 @@ defmodule SalixWeb.ConnectorSocket do
         clear_pending_tracking(entry, true)
         send(from, {:env_rpc_reply, ref, {:error, :timeout}})
         Salix.Telemetry.emit_connector_pending_rpc(:timeout)
-        {:ok, %{state | pending: pending}}
+        state = %{state | pending: pending} |> maybe_drop_unopened_vmm_stream(id)
+        {:ok, state}
 
       _stale ->
         {:ok, state}
@@ -3048,7 +3466,19 @@ defmodule SalixWeb.ConnectorSocket do
         {:push, {:text, Protocol.encode(eof)}, drop_tunnel(state, id, tunnel)}
 
       nil ->
-        handle_down(monitor, reason, state)
+        case Enum.find(state.vmm_streams, fn {_id, s} -> s.monitor == monitor end) do
+          {id, stream_entry} ->
+            eof = %{
+              "id" => id,
+              "type" => "stream",
+              "stream" => %{"channel" => "vmm", "eof" => true}
+            }
+
+            {:push, {:text, Protocol.encode(eof)}, drop_vmm_stream(state, id, stream_entry)}
+
+          nil ->
+            handle_down(monitor, reason, state)
+        end
     end
   end
 
@@ -3061,6 +3491,7 @@ defmodule SalixWeb.ConnectorSocket do
         if monotonic_ms() - state.last_peer_heartbeat_ms >= heartbeat_timeout_ms() do
           {:stop, {:shutdown, :connector_heartbeat_timeout}, state}
         else
+          state = renew_vmm_leases(state)
           schedule_heartbeat()
           {:push, {:text, Protocol.encode(%{"type" => "heartbeat"})}, state}
         end
@@ -3097,17 +3528,44 @@ defmodule SalixWeb.ConnectorSocket do
   # The timer of a credential this run no longer holds.
   def handle_info({:connector_token_expired, _expires_at}, state), do: {:ok, state}
 
+  def handle_info({:station_vmm_superseded, reg_id, _new_owner}, state) do
+    {:ok, %{state | vmm_registrations: Map.delete(state.vmm_registrations, reg_id)}}
+  end
+
   def handle_info({:push_encoded_frame, encoded}, state), do: {:push, {:text, encoded}, state}
 
   def handle_info(_other, state), do: {:ok, state}
 
+  defp renew_vmm_leases(%{vmm_registrations: regs} = state) when map_size(regs) == 0, do: state
+
+  defp renew_vmm_leases(%{vmm_registrations: regs} = state) do
+    kept =
+      Enum.reduce(regs, %{}, fn {reg_id, epoch}, acc ->
+        case SalixWeb.StationVMM.renew_host(reg_id, epoch) do
+          {:ok, _expires_at} -> Map.put(acc, reg_id, epoch)
+          {:error, :stale_epoch} -> acc
+          {:error, _other} -> Map.put(acc, reg_id, epoch)
+        end
+      end)
+
+    %{state | vmm_registrations: kept}
+  end
+
+  defp vmm_station_identity(state) do
+    case state.relay do
+      %{station_id: sid} when is_binary(sid) and sid != "" -> sid
+      _ -> state.device_id
+    end
+  end
+
   defp handle_down(monitor, reason, state) do
     case pop_pending_by_monitor(state.pending, monitor) do
-      {entry, pending} when not is_nil(entry) ->
+      {id, entry, pending} when not is_nil(entry) ->
         Salix.Telemetry.emit_connector_pending_rpc(:caller_down)
-        {:ok, %{state | pending: pending}}
+        state = %{state | pending: pending} |> maybe_drop_unopened_vmm_stream(id)
+        {:ok, state}
 
-      {nil, _pending} ->
+      {nil, nil, _pending} ->
         case pop_write_stream_by_monitor(state.write_streams, monitor) do
           {id, info, write_streams} when not is_nil(info) ->
             fail_write_stream_info(info, :caller_down)
@@ -3354,6 +3812,16 @@ defmodule SalixWeb.ConnectorSocket do
       clear_read_stream_tracking(info)
       FrameStream.cancel(info.receiver, state.disconnect_error)
       Salix.Telemetry.emit_connector_read_stream(:socket_closed)
+    end
+
+    for {id, %{relay: relay}} <- state.vmm_streams do
+      send(relay, {:vmm_stream_closed, id, state.disconnect_error})
+    end
+
+    if Process.whereis(SalixWeb.StationVMM) do
+      for {reg_id, epoch} <- state.vmm_registrations do
+        SalixWeb.StationVMM.unregister_host(reg_id, epoch)
+      end
     end
 
     # Submit durable disconnect before best-effort local cleanup. The retry

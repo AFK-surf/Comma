@@ -140,8 +140,8 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
       }
     }
     let visit = fn(id : Int, n : Int) -> String {
-      match lb_events(got, seen, fn(e : comma_net::NetEvent) { match e { comma_net::NetEvent::LoopbackVisit(i, v, _, _) => i == id && v == n; _ => false } }, 3000) {
-        Some(comma_net::NetEvent::LoopbackVisit(_, _, target, _)) => target
+      match lb_events(got, seen, fn(e : comma_net::NetEvent) { match e { comma_net::NetEvent::LoopbackVisit(i, v, _, _, _) => i == id && v == n; _ => false } }, 3000) {
+        Some(comma_net::NetEvent::LoopbackVisit(_, _, target, _, _)) => target
         _ => ""
       }
     }
@@ -164,7 +164,7 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
       n
     }
     // 1. A plan's listener at a port: a stranger's state waited past, a stray path not found, the right one received.
-    call(comma_net::HostCall::LoopbackListen(9001, 0, "/auth/callback", "subscription", "comma-dev"))
+    call(comma_net::HostCall::LoopbackListen(9001, 0, "/auth/callback", comma_net::authorization_pages("subscription", "comma-dev", "en")))
     match opened(9001) {
       Some((port, verifier, challenge, state)) => {
         check(world, port > 0 && verifier.length() == 43 && challenge == comma_net::pkce_challenge(verifier) && state.length() == 43, "a listener on 127.0.0.1, with a PKCE pair and a state of the system's randomness", failures)
@@ -215,10 +215,10 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
         }
         // 2. Closed: the port is free at once and the same port listens again (a sign-in replacing another).
         call(comma_net::HostCall::LoopbackClose(9001))
-        call(comma_net::HostCall::LoopbackListen(9002, port, "/auth/callback", "subscription", "comma-dev"))
+        call(comma_net::HostCall::LoopbackListen(9002, port, "/auth/callback", comma_net::authorization_pages("subscription", "comma-dev", "en")))
         check(world, opened(9002) is Some(_), "closed, its port listens again at once", failures)
         // 3. Another app holds the port: said; the held one keeps it.
-        call(comma_net::HostCall::LoopbackListen(9003, port, "/auth/callback", "subscription", "comma-dev"))
+        call(comma_net::HostCall::LoopbackListen(9003, port, "/auth/callback", comma_net::authorization_pages("subscription", "comma-dev", "en")))
         check(world, refused(9003) == "authorization_port_in_use", "a port in use is authorization_port_in_use", failures)
         // 4. A return waiting when its sign-in ends: the invalid page; denied fronts the app.
         spawn(s, fn() -> Unit {
@@ -246,7 +246,7 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
       seen.clear()
       h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::TokenDanceConnect("TokenDance")))
       let l = h.loop_listens[h.loop_listens.length() - 1]
-      call(comma_net::HostCall::LoopbackListen(l.0, l.1, l.2, l.3, "comma-dev"))
+      call(comma_net::HostCall::LoopbackListen(l.0, l.1, l.2, comma_net::authorization_pages(l.3, "comma-dev", "en")))
       match opened(l.0) {
         Some(o) => h.loopback_opened(l.0, Ok(o))
         None => return (h, [])
@@ -309,7 +309,7 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
     for e in evs {
       match e {
         comma_net::NetEvent::Http(_, _, _, _) => ()
-        comma_net::NetEvent::LoopbackVisit(_, _, target, _) => if target.contains("td-e2e-secret") { leaked = true }
+        comma_net::NetEvent::LoopbackVisit(_, _, target, _, _) => if target.contains("td-e2e-secret") { leaked = true }
         _ => ()
       }
     }

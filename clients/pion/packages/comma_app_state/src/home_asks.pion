@@ -52,7 +52,7 @@ fn asked_json(l : HomeLayout) -> json::Json {
           ("at", json::Json::Int(at.to_int64())),
           ("id", json::Json::Str(w.id)),
           ("space", json::Json::Str(w.space)),
-          ("size", json::Json::Str(if w.size == WidgetSize::Regular { "regular" } else { "large" })),
+          ("size", json::Json::Str(match w.size { WidgetSize::Small => "small"; WidgetSize::Medium => "medium"; WidgetSize::Large => "large" })),
           ("title", json::Json::Str(w.title)),
           ("source", json::Json::Str(w.source)),
           ("text", json::Json::Str(a.text)),
@@ -111,7 +111,7 @@ fn with_asked(kept : HomeLayout, raw : String) -> HomeLayout {
         failed: x.get("failed") is Some(json::Json::Bool(true)),
         thread: if thread == "" { "home" } else { thread },
       }
-      let size = if ha_text(x, "size") == "regular" { WidgetSize::Regular } else { WidgetSize::Large }
+      let size = match ha_text(x, "size") { "large" => WidgetSize::Large; "medium" => WidgetSize::Medium; _ => WidgetSize::Small }
       let w = HomeWidget::{ ..HomeWidget::new(id, space, HomeWidgetKind::HomePage, size, title=ha_text(x, "title")), asked: Some(asked), source: ha_text(x, "source"), kept: true }
       let mut before = ha_number(x, "at").to_int()
       let mut at = 0

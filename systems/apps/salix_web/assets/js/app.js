@@ -24,6 +24,7 @@ import { TemplateDraft } from "./template_draft.mjs";
 import { PersistentDetails } from "./persistent_details.mjs";
 import { FloatingDropdown } from "./floating_dropdown.mjs";
 import { RoutingTransfer } from "./routing_transfer.mjs";
+import { liveSocketOptions } from "./live_socket_config.mjs";
 
 const Hooks = { ResponsiveNavigation, CommandDraft, TemplateDraft, FloatingDropdown, PersistentDetails, RoutingTransfer };
 
@@ -64,11 +65,11 @@ Hooks.ScrollBottom = {
   },
 };
 
-const liveSocket = new LiveSocket("/dash/live", Socket, {
-  longPollFallbackMs: 2500,
-  params: { _csrf_token: csrfToken },
-  hooks: Hooks,
-});
+const liveSocket = new LiveSocket(
+  "/dash/live",
+  Socket,
+  liveSocketOptions({ csrfToken, hooks: Hooks }),
+);
 
 // Page-load progress bar.
 topbar.config({ barColors: { 0: "#205bff" }, shadowColor: "rgba(0,0,0,.3)" });

@@ -517,6 +517,63 @@ defmodule SalixStore.Loops do
     )
   end
 
+  @doc """
+  Whether `group_id` already has a non-ended built-in preset Task Loop for
+  `cadence` (excluding `exclude_id` when given). Requires a non-null
+  `task_conversation_id` and JSONB boolean `config->'preset' = true` so
+  user-created Agent Loops cannot spoof built-in presets.
+  """
+  @spec live_preset_exists?(String.t(), String.t(), String.t() | nil) :: boolean()
+  def live_preset_exists?(group_id, cadence, exclude_id \\ nil)
+      when is_binary(group_id) and is_binary(cadence) do
+    query =
+      from(r in Row,
+        where:
+          r.group_id == ^group_id and
+            not is_nil(r.task_conversation_id) and
+            r.status != "ended" and
+            fragment("?->'preset' = 'true'::jsonb", r.config) and
+            fragment("?->>'cadence' = ?", r.config, ^cadence)
+      )
+
+    query =
+      if is_binary(exclude_id),
+        do: from(r in query, where: r.id != ^exclude_id),
+        else: query
+
+    Repo.exists?(query, log: false)
+  end
+
+  @doc """
+  Cadences from `cadences` that currently have a live (non-ended) built-in
+  preset Task Loop in `group_id`.
+  """
+  @spec live_preset_cadences(String.t(), [String.t()]) ::
+          {:ok, [String.t()]} | {:error, :unavailable}
+  def live_preset_cadences(group_id, cadences)
+      when is_binary(group_id) and is_list(cadences) do
+    if cadences == [] do
+      {:ok, []}
+    else
+      rows =
+        from(r in Row,
+          where:
+            r.group_id == ^group_id and
+              not is_nil(r.task_conversation_id) and
+              r.status != "ended" and
+              fragment("?->'preset' = 'true'::jsonb", r.config) and
+              fragment("?->>'cadence' = ANY(?)", r.config, ^cadences),
+          distinct: true,
+          select: fragment("?->>'cadence'", r.config)
+        )
+        |> Repo.all(log: false)
+
+      {:ok, Enum.reject(rows, &is_nil/1)}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
   defp stringify_keys(map), do: Map.new(map, fn {key, value} -> {Atom.to_string(key), value} end)
 
   @doc "The Task whose Loop the Session `session_id` of `agent_id` runs, or nil."
@@ -1035,25 +1092,37 @@ defmodule SalixStore.Loops do
           {pos_integer(), pos_integer()},
           admitted_mutation()
         ) :: {:ok, loop_record()} | {:error, term()}
-  def admit_active(agent_id, group_id, {max_agent, max_group}, mutation)
+  def admit_active(agent_id, group_id, limits, mutation)
       when is_binary(agent_id) and is_binary(group_id) do
     Repo.transaction(fn ->
-      Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", ["agent_loops:" <> group_id])
-      {agent_count, group_count} = active_counts!(agent_id, group_id, mutated_id(mutation))
-
-      cond do
-        agent_count >= max_agent ->
-          Repo.rollback({:quota, :agent, max_agent})
-
-        group_count >= max_group ->
-          Repo.rollback({:quota, :group, max_group})
-
-        true ->
-          apply_mutation!(mutation)
-      end
+      admit_active_in_tx(agent_id, group_id, limits, mutation)
     end)
   rescue
     _ -> {:error, :unavailable}
+  end
+
+  @doc false
+  @spec admit_active_in_tx(
+          String.t(),
+          String.t(),
+          {pos_integer(), pos_integer()},
+          admitted_mutation()
+        ) :: loop_record()
+  def admit_active_in_tx(agent_id, group_id, {max_agent, max_group}, mutation)
+      when is_binary(agent_id) and is_binary(group_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", ["agent_loops:" <> group_id])
+    {agent_count, group_count} = active_counts!(agent_id, group_id, mutated_id(mutation))
+
+    cond do
+      agent_count >= max_agent ->
+        Repo.rollback({:quota, :agent, max_agent})
+
+      group_count >= max_group ->
+        Repo.rollback({:quota, :group, max_group})
+
+      true ->
+        apply_mutation!(mutation)
+    end
   end
 
   defp mutated_id({:update, id, _fun}), do: id
@@ -1183,38 +1252,102 @@ defmodule SalixStore.Loops do
   row. A Task whose Loop runs is refused with `{:error, {:task_loop_exists,
   loop_id}}`.
   """
-  @spec put_task_request(loop_record()) :: {:ok, loop_record()} | {:error, term()}
+  @spec put_task_request(loop_record(), keyword()) :: {:ok, loop_record()} | {:error, term()}
   def put_task_request(
-        %{"group_id" => group_id, "task_conversation_id" => task, "status" => "pending"} = record
+        %{"group_id" => group_id, "task_conversation_id" => task, "status" => "pending"} = record,
+        opts \\ []
       )
-      when is_binary(group_id) and is_binary(task) do
+      when is_binary(group_id) and is_binary(task) and is_list(opts) do
     Repo.transaction(fn ->
-      Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", ["agent_loops:" <> group_id])
-
-      case Repo.one(
-             from(r in Row,
-               where: r.group_id == ^group_id and r.task_conversation_id == ^task,
-               lock: "FOR UPDATE"
-             )
-           ) do
-        %Row{status: "pending"} = row ->
-          to_record(row)
-
-        %Row{status: "ended", id: old_id} = row ->
-          Repo.delete_all(from(a in AckRow, where: a.loop_id == ^old_id))
-          Repo.delete!(row)
-          insert_new!(record)
-
-        %Row{id: existing} ->
-          Repo.rollback({:task_loop_exists, existing})
-
-        nil ->
-          insert_new!(record)
-      end
+      %{loop: row} = put_task_request_in_tx(record, opts)
+      row
     end)
   rescue
     _ -> {:error, :unavailable}
   end
+
+  @doc false
+  @spec put_task_request_in_tx(loop_record(), keyword()) :: %{
+          loop: loop_record(),
+          old_ended_id: String.t() | nil,
+          old_owner_widget_id: String.t() | nil
+        }
+  def put_task_request_in_tx(
+        %{"group_id" => group_id, "task_conversation_id" => task, "status" => "pending"} = record,
+        opts \\ []
+      )
+      when is_binary(group_id) and is_binary(task) and is_list(opts) do
+    detach_widget? = Keyword.get(opts, :detach_widget, false)
+    strict_pending? = Keyword.get(opts, :strict_pending_match, false) == true
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", ["agent_loops:" <> group_id])
+
+    case Repo.one(
+           from(r in Row,
+             where: r.group_id == ^group_id and r.task_conversation_id == ^task,
+             lock: "FOR UPDATE"
+           )
+         ) do
+      %Row{status: "pending"} = row ->
+        existing_cfg = row.config || %{}
+        incoming_cfg = record["config"] || %{}
+        existing_widget = present_str(existing_cfg["owned_by_widget_id"])
+        incoming_widget = present_str(incoming_cfg["owned_by_widget_id"])
+
+        widget_compatible? =
+          cond do
+            detach_widget? -> is_nil(existing_widget)
+            is_binary(incoming_widget) -> existing_widget == incoming_widget
+            true -> true
+          end
+
+        spec_compatible? =
+          not strict_pending? or
+            (row.trigger == record["trigger"] and
+               row.max_runs == record["max_runs"] and
+               row.ends_at == record["ends_at"] and
+               row.stop_condition == record["stop_condition"])
+
+        if widget_compatible? and spec_compatible? do
+          %{
+            loop: to_record(row),
+            old_ended_id: nil,
+            old_owner_widget_id: nil
+          }
+        else
+          Repo.rollback({:conflict, :already_bound})
+        end
+
+      %Row{status: "ended", id: old_id} = row ->
+        old_cfg = row.config || %{}
+        old_owner = present_str(old_cfg["owned_by_widget_id"])
+
+        Repo.delete_all(from(a in AckRow, where: a.loop_id == ^old_id))
+        Repo.delete!(row)
+
+        %{
+          loop: insert_new!(record),
+          old_ended_id: old_id,
+          old_owner_widget_id: old_owner
+        }
+
+      %Row{id: existing} ->
+        Repo.rollback({:task_loop_exists, existing})
+
+      nil ->
+        %{
+          loop: insert_new!(record),
+          old_ended_id: nil,
+          old_owner_widget_id: nil
+        }
+    end
+  end
+
+  defp present_str(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp present_str(_), do: nil
 
   defp insert_new!(%{"id" => id} = record) do
     {1, _} = Repo.insert_all(Row, [row_map(record)], log: false)

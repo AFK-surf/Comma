@@ -145,6 +145,7 @@ fn main() -> Int {
   failed += component_state_matrix_shots(dir, wanted)
   failed += whiteboard_shots(dir, wanted)
   failed += shell_split_shots(dir, wanted)
+  failed += workspace_tabs_shots(dir, wanted)
   failed += space_theme_shots(dir, wanted)
   failed += home_spaces_shots(dir, wanted)
   let pages = shot_pages()

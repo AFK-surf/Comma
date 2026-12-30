@@ -1013,6 +1013,131 @@ defmodule SalixIM.PrivacyCftRouterTest do
     end
 
     @tag provider: provider, kind: "standard"
+    test "#{provider}: trusted_internal_chat_ids and trusted_external_user_ids reach the Router while untrusted stay isolated",
+         ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      {:ok, updated} =
+        SalixStore.CasRecord.update(
+          SalixStore.Keys.ctl_im_connect(group_id, connect["connect_id"]),
+          fn rec ->
+            rec
+            |> Map.put("trusted_internal_chat_ids", [@chat_ext])
+            |> Map.put("trusted_external_user_ids", ["ou_trusted_guest"])
+          end
+        )
+
+      # Exempted external group reaches Router and passes GroupTriage.LarkSuite.external_chat?/3.
+      assert {:ok, _} = socket(provider, updated, mention("om_ex1", @chat_ext, "trusted group"))
+      assert binding(updated, @chat_ext) == :none
+      assert router_texts(group_id) =~ "trusted group"
+
+      batch = %{
+        id: "lgt_1",
+        provider: provider,
+        chat_id: @chat_ext,
+        router_agent_id: "agt_router"
+      }
+
+      refute SalixIM.GroupTriage.LarkSuite.external_chat?(batch, updated,
+               provider_call: fn _, _, _, "get_chat", _ -> {:ok, %{"external" => true}} end
+             )
+
+      assert SalixIM.GroupTriage.LarkSuite.external_chat?(batch, connect,
+               provider_call: fn _, _, _, "get_chat", _ -> {:ok, %{"external" => true}} end
+             )
+
+      # Exempted external p2p user reaches Router; untrusted external p2p stays isolated.
+      assert {:ok, _} =
+               socket(
+                 provider,
+                 updated,
+                 p2p("om_ex2", "oc_p2p_trusted",
+                   sender: "ou_trusted_guest",
+                   sender_tenant: "tk_other",
+                   text: "trusted partner dm"
+                 )
+               )
+
+      assert binding(updated, "oc_p2p_trusted") == :none
+      assert router_texts(group_id) =~ "trusted partner dm"
+
+      assert {:ok, _} =
+               socket(
+                 provider,
+                 updated,
+                 p2p("om_ex3", "oc_p2p_untrusted",
+                   sender: "ou_untrusted_guest",
+                   sender_tenant: "tk_other",
+                   text: "untrusted stranger dm"
+                 )
+               )
+
+      assert {:ok, %{"external" => true}} = binding(updated, "oc_p2p_untrusted")
+
+      # Revoking exemptions immediately re-isolates the next message.
+      {:ok, revoked} =
+        SalixStore.CasRecord.update(
+          SalixStore.Keys.ctl_im_connect(group_id, connect["connect_id"]),
+          fn rec ->
+            rec
+            |> Map.put("trusted_internal_chat_ids", [])
+            |> Map.put("trusted_external_user_ids", [])
+          end
+        )
+
+      assert {:ok, _} = socket(provider, revoked, mention("om_ex4", @chat_ext, "after revoke"))
+      assert {:ok, %{"external" => true}} = binding(revoked, @chat_ext)
+
+      assert {:ok, _} =
+               socket(
+                 provider,
+                 revoked,
+                 p2p("om_ex5", "oc_p2p_trusted",
+                   sender: "ou_trusted_guest",
+                   sender_tenant: "tk_other",
+                   text: "after user revoke"
+                 )
+               )
+
+      assert {:ok, %{"external" => true}} = binding(revoked, "oc_p2p_trusted")
+    end
+
+    @tag provider: provider
+    test "#{provider}: privacy project ignores trusted_internal_chat_ids and trusted_external_user_ids",
+         ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      {:ok, exempted} =
+        SalixStore.CasRecord.update(
+          SalixStore.Keys.ctl_im_connect(group_id, connect["connect_id"]),
+          fn rec ->
+            rec
+            |> Map.put("trusted_internal_chat_ids", [@chat_ext])
+            |> Map.put("trusted_external_user_ids", ["ou_trusted_guest"])
+          end
+        )
+
+      assert {:ok, _} = socket(provider, exempted, mention("om_priv1", @chat_ext, "ext group"))
+      assert {:ok, %{"external" => true}} = binding(exempted, @chat_ext)
+
+      assert {:ok, _} =
+               socket(
+                 provider,
+                 exempted,
+                 p2p("om_priv2", "oc_p2p_priv_guest",
+                   sender: "ou_trusted_guest",
+                   sender_tenant: "tk_other",
+                   text: "ext dm"
+                 )
+               )
+
+      assert {:ok, %{"external" => true}} = binding(exempted, "oc_p2p_priv_guest")
+    end
+
+    @tag provider: provider, kind: "standard"
     test "#{provider}: a control command of an external chat does not run", ctx do
       %{connect: connect, group_id: group_id} = ctx
       provider = connect["provider"]

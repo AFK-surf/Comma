@@ -24,6 +24,7 @@ import {
   type ActivityFocus,
   type ActivityFocusTask,
 } from "./activityFocus";
+import { workerDisplayName } from "../../../router-identity/routerDisplayName";
 import { WorkerModelMark } from "./WorkerModelMark";
 import type { WorkerProgress } from "./workerProgress";
 import {
@@ -264,7 +265,9 @@ function TaskRow({
           <span aria-hidden className="comma-chat-activity-card-avatar" />
         )}
         {task.worker ? (
-          <span className="comma-chat-activity-card-meta">{task.worker.name}</span>
+          <span className="comma-chat-activity-card-meta">
+            {workerDisplayName(task.worker.name, messages.chat_actor_worker())}
+          </span>
         ) : task.worker === null ? (
           <span className="comma-chat-activity-card-meta">
             {messages.chat_activity_card_no_worker()}

@@ -1,3 +1,5 @@
+import "agent_supervisor"
+import "station_sys"
 import "station_tasks_core"
 import "json"
 import "fs"
@@ -160,4 +162,241 @@ test "task_profile_env derives api_key/provider envs, expands {route}, and block
   let sub_args = task_codex_extra_args(non_mach_same_id)
   assert(arr_contains_str(sub_args, "features.plugins=false"), "subscription codex still disables plugins")
   assert(!arr_contains_str(sub_args, "model_provider='api'"), "subscription codex does not override model_provider")
+}
+
+test "task_codex_extra_args with single-quote and percent URL/model round-trips through unshimmed .cmd while non-unshimmable .cmd stays rejected" (w : World) {
+  station_sys::set_world(w)
+  let special_doc = match json::parse("{\"id\":\"sp\",\"credential\":\"api_key\",\"source\":\"custom\",\"endpoint\":\"https://proxy.example.com/v1/a'b%20c\",\"protocol\":\"responses\",\"model\":\"org/model'v1%beta\",\"key\":\"sp-sk\"}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let extra = task_codex_extra_args(special_doc)
+  let want_url = "model_providers.api.base_url=\"https://proxy.example.com/v1/a'b%20c\""
+  let want_model = "model=\"org/model'v1%beta\""
+  assert(arr_contains_str(extra, want_url), "custom URL with ' and % uses TOML double-quoted string")
+  assert(arr_contains_str(extra, want_model), "model with ' and % uses TOML double-quoted string")
+
+  let base = fs::temp_dir(w)
+  let dir = match fs::create_temp_dir(w, base, "comma-task-codex-unshim-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let home = fs::join(dir, "home")
+  let _ = fs::create_dir_all(w, home)
+  let native_exe = fs::join(dir, "codex-native.exe")
+  assert(fs::write_file(w, native_exe, "exe".to_bytes()).is_ok(), "write native exe")
+  let shim_cmd = fs::join(dir, "codex.cmd")
+  let shim_body = "@echo off\r\n\"" + native_exe + "\" %*\r\n"
+  assert(fs::write_file(w, shim_cmd, shim_body.to_bytes()).is_ok(), "write forwarding cmd")
+
+  let opts_ok = agent_supervisor::OpenOptions::{
+    ..agent_supervisor::default_open_options("tp-unshim-1", agent_supervisor::RuntimeKind::Codex, dir, home, "http://127.0.0.1:6100/mcp", "tok"),
+    program: shim_cmd,
+    extra_args: extra,
+  }
+  let spec_ok = match agent_supervisor::build_codex_launch(opts_ok, []) {
+    Ok(s) => s
+    Err(e) => panic("build_codex_launch failed: " + e)
+  }
+  let (resolved_prog, resolved_args) = if fs::is_windows() {
+    (spec_ok.program, spec_ok.args)
+  } else {
+    assert(spec_ok.program == shim_cmd, "non-Windows build_codex_launch must keep explicit .cmd unchanged")
+    agent_supervisor::resolve_win_cmd_launch_for_windows(w, spec_ok.program, spec_ok.args, [])
+  }
+  assert(resolved_prog == native_exe, "transparent .cmd unwraps to native exe on Windows")
+  assert(arr_contains_str(resolved_args, want_url), "unshimmed launch preserves URL with ' and %")
+  assert(arr_contains_str(resolved_args, want_model), "unshimmed launch preserves model with ' and %")
+
+  let custom_cmd = fs::join(dir, "custom.cmd")
+  let custom_body = "@echo off\r\nset EXTRA=1\r\n\"" + native_exe + "\" %*\r\n"
+  assert(fs::write_file(w, custom_cmd, custom_body.to_bytes()).is_ok(), "write custom cmd")
+  let opts_bad = agent_supervisor::OpenOptions::{
+    ..agent_supervisor::default_open_options("tp-unshim-2", agent_supervisor::RuntimeKind::Codex, dir, home, "http://127.0.0.1:6100/mcp", "tok"),
+    program: custom_cmd,
+    extra_args: extra,
+  }
+  let spec_bad = match agent_supervisor::build_codex_launch(opts_bad, []) {
+    Ok(s) => s
+    Err(e) => panic("build_codex_launch failed for custom cmd: " + e)
+  }
+  let (bad_prog, bad_args) = agent_supervisor::resolve_win_cmd_launch_for_windows(w, spec_bad.program, spec_bad.args, [])
+  assert(bad_prog == custom_cmd, "custom .cmd stays un-unwrapped")
+  assert(station_sys::win_build_batch_cmdline(bad_prog, bad_args).is_err(), "win_batch_arg_is_unsafe must still reject custom .cmd with quote/percent args")
+
+  let _ = fs::remove_file(w, shim_cmd)
+  let _ = fs::remove_file(w, custom_cmd)
+  let _ = fs::remove_file(w, native_exe)
+  let _ = fs::remove_dir(w, home)
+  let _ = fs::remove_dir(w, dir)
+}
+
+fn build_runtime_matrix_doc(runtimes : Array[String], with_models : Bool) -> json::JsonValue {
+  let profile_vals : Array[json::JsonValue] = []
+  let source_fields : Array[json::JsonField] = []
+  for rt in runtimes {
+    let p_fields : Array[json::JsonField] = [
+      json::field("id", json::JsonValue::JStr("machine-" + rt)),
+      json::field("home", json::JsonValue::JStr("homes/machine-" + rt)),
+      json::field("runtime", json::JsonValue::JStr(rt)),
+      json::field("credential", json::JsonValue::JStr("machine")),
+    ]
+    if with_models {
+      p_fields.push(
+        json::field("models", json::JsonValue::JArr([json::JsonValue::JStr(rt + "-model-1")])),
+      )
+    }
+    profile_vals.push(json::JsonValue::JObj(p_fields))
+    source_fields.push(
+      json::field(rt, json::JsonValue::JObj([json::field("source", json::JsonValue::JStr("local"))])),
+    )
+  }
+  json::JsonValue::JObj([
+    json::field("accountSources", json::JsonValue::JObj([json::field("ws", json::JsonValue::JObj(source_fields))])),
+    json::field("profiles", json::JsonValue::JArr(profile_vals)),
+  ])
+}
+
+fn assert_choose_err(
+  res : Result[station_tasks_core::TaskProfile, String],
+  expected : String,
+  label : String,
+) -> Unit {
+  match res {
+    Err(e) => assert(e == expected, label + ": expected `" + expected + "`, got `" + e + "`")
+    Ok(p) => panic(label + ": expected Err(`" + expected + "`), got Ok(" + p.runtime + "/" + p.profile + ")")
+  }
+}
+
+test "supported task runtime gate filters 8 unimplemented runtimes from task_models and choose_task_profile while preserving config validation" {
+  let supported : Array[String] = ["claude", "codex", "agy"]
+  let unsupported : Array[String] = [
+    "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot",
+  ]
+  let all_runtimes : Array[String] = [
+    "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot", "codex", "agy", "claude",
+  ]
+
+  for rt in supported {
+    assert(is_supported_task_runtime(rt), "expected supported runtime: " + rt)
+  }
+  for rt in unsupported {
+    assert(!is_supported_task_runtime(rt), "expected unsupported runtime: " + rt)
+  }
+  assert(!is_supported_task_runtime(""), "empty runtime must be unsupported")
+  assert(!is_supported_task_runtime("unknown"), "unknown runtime must be unsupported")
+
+  let signals : Map[String, station_tasks_core::ProfileSignals] = Map::new()
+  let auto_req = station_tasks_core::TaskProfile::{ runtime: "", profile: "", model: "", effort: "" }
+
+  for with_models in [true, false] {
+    // 1. Full 11-runtime config stays valid under `check_station_config`, but `capabilities.task_models`
+    // only advertises the 3 implemented runtimes (both non-desktop and desktop modes).
+    let full_doc = build_runtime_matrix_doc(all_runtimes, with_models)
+    match check_station_config(full_doc) {
+      Ok(()) => ()
+      Err(e) => panic("check_station_config must accept all 11 runtimes: " + e)
+    }
+    for is_desktop in [false, true] {
+      let host = if is_desktop { "salix:a" } else { "" }
+      let ws = if is_desktop { "ws" } else { "" }
+      let tm = compute_task_models_from_doc(full_doc, false, is_desktop, host, ws)
+      match tm {
+        json::JsonValue::JObj(fields) =>
+        assert(fields.length() == 3, "task_models must contain exactly 3 supported runtimes")
+        _ => panic("task_models must be a JSON object")
+      }
+      for rt in supported {
+        match json_get_field(tm, rt) {
+          Some(json::JsonValue::JArr(models)) => {
+            if with_models {
+              let ok_model = if models.length() == 1 {
+                match models[0] {
+                  json::JsonValue::JStr(s) => s == rt + "-model-1"
+                  _ => false
+                }
+              } else {
+                false
+              }
+              assert(ok_model, "supported runtime " + rt + " must advertise its configured model")
+            } else {
+              assert(models.length() == 0, "supported runtime " + rt + " without models must have []")
+            }
+          }
+          _ => panic("supported runtime missing from task_models: " + rt)
+        }
+      }
+      for rt in unsupported {
+        assert(
+          json_get_field(tm, rt) is None,
+          "unsupported runtime must not appear in task_models: " + rt,
+        )
+      }
+    }
+
+    // 2. Explicit selection on full config: 8 unsupported -> Err("unsupported runtime"), 3 supported -> Ok.
+    for rt in unsupported {
+      let req = station_tasks_core::TaskProfile::{ ..auto_req, runtime: rt }
+      assert_choose_err(
+        choose_task_profile(full_doc, "salix:a", "ws", false, req, signals, 1L),
+        "unsupported runtime",
+        "explicit unsupported runtime on full config: " + rt,
+      )
+    }
+    for rt in supported {
+      let req = station_tasks_core::TaskProfile::{ ..auto_req, runtime: rt }
+      match choose_task_profile(full_doc, "salix:a", "ws", false, req, signals, 1L) {
+        Ok(picked) =>
+        assert(
+          picked.runtime == rt && picked.profile == "machine-" + rt,
+          "explicit supported runtime mismatch for " + rt,
+        )
+        Err(e) => panic("explicit supported runtime failed for " + rt + ": " + e)
+      }
+    }
+
+    // 3. Auto-selection on mixed config skips the 8 leading unsupported runtimes and selects claude.
+    match choose_task_profile(full_doc, "salix:a", "ws", false, auto_req, signals, 1L) {
+      Ok(picked) => assert(picked.runtime == "claude" && picked.profile == "machine-claude", "auto pick claude")
+      Err(e) => panic("auto pick on full config failed: " + e)
+    }
+
+    // 4. Config with only unsupported runtimes: task_models is {}, auto-selection returns
+    // Err("this station runs no agents"), explicit requests return Err("unsupported runtime").
+    let unsupported_only_doc = build_runtime_matrix_doc(unsupported, with_models)
+    match check_station_config(unsupported_only_doc) {
+      Ok(()) => ()
+      Err(e) => panic("check_station_config must accept unsupported-only config: " + e)
+    }
+    assert(
+      json::stringify(compute_task_models_from_doc(unsupported_only_doc, false, true, "salix:a", "ws")) ==
+      "{}",
+      "unsupported-only config must emit empty task_models",
+    )
+    assert_choose_err(
+      choose_task_profile(unsupported_only_doc, "salix:a", "ws", false, auto_req, signals, 1L),
+      "this station runs no agents",
+      "auto pick on unsupported-only config",
+    )
+    for rt in unsupported {
+      let req = station_tasks_core::TaskProfile::{ ..auto_req, runtime: rt }
+      assert_choose_err(
+        choose_task_profile(unsupported_only_doc, "salix:a", "ws", false, req, signals, 1L),
+        "unsupported runtime",
+        "explicit unsupported runtime on unsupported-only config: " + rt,
+      )
+    }
+  }
+
+  // 5. Empty profiles config: explicit unsupported runtimes must return Err("unsupported runtime")
+  // rather than falling through to compatibility_profile.
+  let empty_doc = json::JsonValue::JObj([])
+  for rt in unsupported {
+    let req = station_tasks_core::TaskProfile::{ ..auto_req, runtime: rt }
+    assert_choose_err(
+      choose_task_profile(empty_doc, "salix:a", "ws", false, req, signals, 1L),
+      "unsupported runtime",
+      "explicit unsupported runtime on empty config: " + rt,
+    )
+  }
 }

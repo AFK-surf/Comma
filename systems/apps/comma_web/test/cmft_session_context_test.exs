@@ -340,4 +340,29 @@ defmodule CommaWeb.CmftSessionContextTest do
     assert mcp.source_message_ids == ["src_61"]
     assert [%{"source_message_id" => "src_61"}] = mcp.trusted_origins
   end
+
+  test "CmftContextBundle.runtime_model/3 allows agy while keeping unset :workspace runtime nil" do
+    assert {"agy", "gemini-4-neon", "medium"} =
+             CommaWeb.CmftContextBundle.runtime_model(
+               %{},
+               %{
+                 cmft_config: %{
+                   "runtime" => "agy",
+                   "model" => "gemini-4-neon",
+                   "effort" => "medium"
+                 }
+               },
+               :workspace
+             )
+
+    assert {"agy", nil, nil} =
+             CommaWeb.CmftContextBundle.runtime_model(
+               %{},
+               %{cmft_config: %{"runtime" => "agy"}},
+               :station
+             )
+
+    assert {nil, nil, nil} = CommaWeb.CmftContextBundle.runtime_model(%{}, %{}, :workspace)
+    assert {"claude", nil, nil} = CommaWeb.CmftContextBundle.runtime_model(%{}, %{}, :station)
+  end
 end

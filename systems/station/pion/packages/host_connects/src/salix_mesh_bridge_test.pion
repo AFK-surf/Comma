@@ -1,0 +1,287 @@
+// Deterministic unit tests for `SalixMeshBridge` (KR3 Step B-2C-1 Split PR 4).
+import "base_codec"
+import "host_runtime"
+import "json"
+import "os"
+import "thread"
+
+fn bridge_test_seed(b : Int) -> Bytes {
+  let out = Bytes::new(32)
+  let mut i = 0
+  while i < 32 { out[i] = ((b + i) & 0xFF).to_byte(); i = i + 1 }
+  out
+}
+
+fn bridge_test_key(b : Int) -> StationKey {
+  match station_key_from_seed(bridge_test_seed(b)) {
+    Ok(k) => k
+    Err(e) => panic("station_key_from_seed: " + e)
+  }
+}
+
+fn bridge_test_facts(ws : String, owner : String, relays : Array[String]) -> base_codec::Json {
+  let r_arr : Array[base_codec::Json] = []
+  for u in relays { r_arr.push(base_codec::json_str(u)) }
+  base_codec::json_obj([
+    ("workspace", base_codec::json_str(ws)),
+    ("owner", base_codec::json_str(owner)),
+    ("relay_urls", base_codec::json_arr(r_arr)),
+  ])
+}
+
+fn bridge_test_facts_jval(ws : String, owner : String, relays : Array[String]) -> json::JsonValue {
+  let r_arr : Array[json::JsonValue] = []
+  for u in relays { r_arr.push(json::JsonValue::JStr(u)) }
+  json::JsonValue::JObj([
+    json::field("workspace", json::JsonValue::JStr(ws)),
+    json::field("owner", json::JsonValue::JStr(owner)),
+    json::field("relay_urls", json::JsonValue::JArr(r_arr)),
+  ])
+}
+
+fn snap_has_relay(snap : Option[station_mesh::TransportSnapshot], url : String) -> Bool {
+  match snap {
+    Some(s) => {
+      for u in s.synced_relays { if u == url { return true } }
+      false
+    }
+    None => false
+  }
+}
+
+fn wait_snap_relay(w : World, bridge : SalixMeshBridge, url : String, want : Bool) -> Bool {
+  let mut i = 0
+  while i < 100 {
+    if snap_has_relay(bridge.snapshot(), url) == want { return true }
+    let _ = os::wait_terminated(w, 5)
+    i = i + 1
+  }
+  false
+}
+
+fn wait_snap_relays_empty(w : World, bridge : SalixMeshBridge) -> Bool {
+  let mut i = 0
+  while i < 100 {
+    match bridge.snapshot() {
+      Some(s) if s.synced_relays.length() == 0 => return true
+      _ => ()
+    }
+    let _ = os::wait_terminated(w, 5)
+    i = i + 1
+  }
+  false
+}
+
+test "salix_mesh_bridge 1: no facts or allow_start=false starts zero transport and zero UDP bind" (w : World) {
+  let skey = bridge_test_key(11)
+  let bridge = salix_mesh_bridge_new(skey.endpoint_id, false)
+  assert(bridge.mesh_told(w, skey, 1L, base_codec::json_null(), Some("salix:1"), true) == Ok(false), "null facts must not start transport")
+  assert(!bridge.is_transport_started() && bridge.snapshot().is_none(), "transport must stay stopped on null facts")
+  assert(bridge.mesh_told(w, skey, 1L, bridge_test_facts("ws_a", "u_1", []), Some("salix:1"), false) == Ok(false), "allow_start=false must not start")
+  assert(!bridge.incoming(bytes_to_hex_lower(bridge_test_seed(1)), "hi".to_bytes(), 1L), "incoming without transport returns false")
+  assert(!bridge.is_transport_started(), "transport must remain stopped")
+  bridge.close()
+}
+
+test "salix_mesh_bridge 2 & 5: lazy start matches skey.endpoint_id, close() races cleanly, and hub refcount reclaims" (w : World) {
+  let skey = bridge_test_key(22)
+  let bridge = salix_mesh_bridge_new(skey.endpoint_id, false)
+  assert(bridge.mesh_told(w, skey, 10L, bridge_test_facts("ws_lazy", "u_owner", []), Some("salix:10"), true) == Ok(true), "lazy start on valid facts")
+  match bridge.snapshot() {
+    Some(snap) => {
+      assert(snap.running && snap.port > 0, "transport running with bound UDP port")
+      assert(snap.endpoint_id == skey.endpoint_id, "endpoint_id mismatch: " + snap.endpoint_id)
+    }
+    None => panic("expected transport snapshot")
+  }
+  bridge.close()
+  bridge.close()
+  assert(!bridge.is_transport_started() && bridge.snapshot().is_none(), "close() clears transport idempotently")
+
+  // Concurrent lazy-start vs close() race must never leak transport or block subsequent start.
+  let race_bridge = salix_mesh_bridge_new(skey.endpoint_id, false)
+  let (rb_bg, w_bg, sk_bg) = (race_bridge, w, skey)
+  let start_job = fn() {
+    let _ = rb_bg.mesh_told(w_bg, sk_bg, 12L, bridge_test_facts("ws_race", "u_owner", []), Some("salix:12"), true)
+  }
+  let th = match thread::start(move start_job) { Ok(t) => t; Err(e) => panic("spawn race start: " + e.to_string()) }
+  race_bridge.close()
+  th.join()
+  assert(!race_bridge.is_transport_started(), "race bridge must be stopped after close() + join()")
+
+  // Concurrent StationDataHub last release vs new acquire_mesh_instance/acquire_mesh_bridge must never collide.
+  let hub = acquire_station_data_hub("")
+  hub.acquire_mesh_instance()
+  let hb = hub.acquire_mesh_bridge(skey.endpoint_id, false)
+  assert(hb.mesh_told(w, skey, 13L, bridge_test_facts("ws_hub", "u_owner", []), Some("salix:13"), true) == Ok(true), "hub bridge started")
+  let (hub_bg, w_h, sk_h) = (hub, w, skey)
+  let acq_ok = AtomicInt::new(0)
+  let ok_bg = acq_ok
+  let rel_job = fn() { hub_bg.release_mesh_instance() }
+  let acq_job = fn() {
+    hub_bg.acquire_mesh_instance()
+    let b2 = hub_bg.acquire_mesh_bridge(sk_h.endpoint_id, false)
+    if b2.mesh_told(w_h, sk_h, 14L, bridge_test_facts("ws_hub2", "u_owner", []), Some("salix:14"), true) == Ok(true) {
+      ok_bg.store(1)
+    }
+  }
+  let t_rel = match thread::start(move rel_job) { Ok(t) => t; Err(e) => panic("spawn rel: " + e.to_string()) }
+  let t_acq = match thread::start(move acq_job) { Ok(t) => t; Err(e) => panic("spawn acq: " + e.to_string()) }
+  t_rel.join()
+  t_acq.join()
+  assert(acq_ok.load() == 1, "concurrent release-to-zero and re-acquire must never hit already_running")
+  hub.release_mesh_instance()
+}
+
+test "salix_mesh_bridge 3: multi-workspace fan-out, affinity, detach drop_run on active run, and dynamic relay_urls sync" (w : World) {
+  let skey = bridge_test_key(33)
+  let bridge = salix_mesh_bridge_new(skey.endpoint_id, false)
+  assert(bridge.mesh_told(w, skey, 101L, bridge_test_facts("ws_1", "u_owner", ["https://r1.invalid"]), Some("salix:1"), true) == Ok(true), "start ws1")
+  assert(bridge.mesh_told(w, skey, 202L, bridge_test_facts("ws_2", "u_owner", ["https://r2.invalid"]), Some("salix:2"), true) == Ok(true), "install ws2")
+  assert(wait_snap_relay(w, bridge, "https://r1.invalid", true) && wait_snap_relay(w, bridge, "https://r2.invalid", true), "relays aggregated across ws1+ws2")
+
+  let sent1 : Mutex[Array[ImmBytes]] = Mutex::new([])
+  let sent2 : Mutex[Array[ImmBytes]] = Mutex::new([])
+  let (u1, u2) = (AtomicInt::new(0), AtomicInt::new(0))
+  bridge.attach(101L, salix_relay_sender_new(u1, sent1, None))
+  bridge.attach(202L, salix_relay_sender_new(u2, sent2, None))
+
+  let peer_bytes = bridge_test_seed(44)
+  let peer_hex = bytes_to_hex_lower(peer_bytes)
+  bridge.dispatch_outbound(peer_hex, "fanout".to_bytes())
+  assert(sent1.with_lock(fn(a) { a.length() }) == 1 && sent2.with_lock(fn(a) { a.length() }) == 1, "unknown peer fans out")
+  match host_runtime::decode_binary(sent1.with_lock(fn(a) { a[0] }).to_bytes()) {
+    host_runtime::BinaryDecodeResult::Relay(p, body) => assert(bytes_to_hex_lower(p) == peer_hex && body == "fanout".to_bytes(), "relay round-trip")
+    _ => panic("expected BinaryDecodeResult::Relay")
+  }
+
+  assert(bridge.incoming_raw_peer(peer_bytes, "in_pkt".to_bytes(), 202L), "incoming fed to transport")
+  assert(bridge.route_for(peer_hex) == Some(202L), "affinity learned on via 202")
+  bridge.dispatch_outbound(peer_hex, "directed".to_bytes())
+  assert(sent1.with_lock(fn(a) { a.length() }) == 1 && sent2.with_lock(fn(a) { a.length() }) == 2, "directed to via 202")
+
+  bridge.detach(202L)
+  assert(bridge.attached_count() == 1 && bridge.route_for(peer_hex).is_none() && bridge.drop_run_count() == 1, "detach purges route and drops run 202")
+  assert(bridge.mesh_told(w, skey, 202L, base_codec::json_null(), Some("salix:2"), true) == Ok(true), "revoke ws2")
+  assert(wait_snap_relay(w, bridge, "https://r1.invalid", true) && wait_snap_relay(w, bridge, "https://r2.invalid", false), "relays updated after ws2 revoke")
+
+  bridge.dispatch_outbound(peer_hex, "fallback".to_bytes())
+  assert(sent1.with_lock(fn(a) { a.length() }) == 2, "falls back to remaining connection")
+  bridge.close()
+}
+
+test "salix_mesh_bridge 4: outbound drops frames past 128 KiB unwritten budget without blocking" {
+  let skey = bridge_test_key(55)
+  let bridge = salix_mesh_bridge_new(skey.endpoint_id, false)
+  let out_q : Mutex[Array[ImmBytes]] = Mutex::new([])
+  let unwritten = AtomicInt::new(0)
+  bridge.attach(301L, salix_relay_sender_new(unwritten, out_q, None))
+  let peer_hex = bytes_to_hex_lower(bridge_test_seed(66))
+  let big = Bytes::new(40960)
+  for _ in 0..<4 { bridge.dispatch_outbound(peer_hex, big) }
+  assert(out_q.with_lock(fn(a) { a.length() }) == 3 && bridge.dropped_budget_count() == 1 && unwritten.load() == 3 * 40993, "4th frame dropped at 128 KiB budget")
+  let _ = unwritten.fetch_add(-(3 * 40993))
+  bridge.dispatch_outbound(peer_hex, big)
+  assert(out_q.with_lock(fn(a) { a.length() }) == 4, "delivery resumes once unwritten budget freed")
+  bridge.close()
+}
+
+test "salix_mesh_bridge 6: MeshTurnState linearized heard/ended, barrier disconnect DropRun, and gapless reconnect" (w : World) {
+  let hub = acquire_station_data_hub("")
+  let skey = match hub.acquire_station_key(w) { Ok(k) => k; Err(e) => panic("key: " + e) }
+  let turn = mesh_turn_state_with_admissions(hub.admissions, "salix:ord")
+  turn.set_bridge_sink(w, hub, false, true)
+  let br = hub.acquire_mesh_bridge(skey.endpoint_id, false)
+
+  // Barrier test: heard enqueues Replace(1L), then disconnect_generation enqueues DropRun(1L) BEFORE drain.
+  // Releasing deliver_mu must execute Replace(1L) first (starting transport) then DropRun(1L) second.
+  turn.begin_connection(1L)
+  let (t1, t2) = (turn, turn)
+  let mut th_h : Option[thread::Thread] = None
+  let mut th_d : Option[thread::Thread] = None
+  turn.with_deliver_lock_for_test(fn() {
+    let h_job = fn() { t1.heard(1L, 1.0, bridge_test_facts_jval("ws_swap", "u_owner", ["https://gen1.invalid"]), true) }
+    th_h = match thread::start(move h_job) { Ok(t) => Some(t); Err(e) => panic("spawn h: " + e.to_string()) }
+    let mut w1 = 0
+    while turn.pending_ops_len_for_test() < 1 && w1 < 500 { let _ = os::wait_terminated(w, 2); w1 = w1 + 1 }
+    assert(turn.pending_ops_len_for_test() == 1, "heard must enqueue Replace(1L) within timeout")
+    let d_job = fn() { t2.disconnect_generation(1L) }
+    th_d = match thread::start(move d_job) { Ok(t) => Some(t); Err(e) => panic("spawn d: " + e.to_string()) }
+    let mut w2 = 0
+    while turn.pending_ops_len_for_test() < 2 && w2 < 500 { let _ = os::wait_terminated(w, 2); w2 = w2 + 1 }
+    assert(turn.pending_ops_len_for_test() == 2, "disconnect_generation must enqueue DropRun(1L) within timeout")
+  })
+  match th_h { Some(t) => t.join(); None => () }
+  match th_d { Some(t) => t.join(); None => () }
+  assert(br.drop_run_count() == 1, "DropRun(1L) must execute strictly after Replace(1L) via pending_ops FIFO")
+  assert(wait_snap_relay(w, br, "https://gen1.invalid", true), "gen1 relay active during grace")
+
+  // Reconnect gapless swap: gen 1 -> gen 2 uses atomic replace_facts.
+  turn.begin_connection(2L)
+  turn.heard(2L, 1.0, bridge_test_facts_jval("ws_swap", "u_owner", ["https://gen2.invalid"]), true)
+  assert(wait_snap_relay(w, br, "https://gen2.invalid", true) && wait_snap_relay(w, br, "https://gen1.invalid", false), "atomic replace swapped gen1->gen2")
+
+  // Concurrent heard(seq=2k, valid) vs heard(seq=2k+1, null): stale valid heard must never restore revoked run.
+  let mut iter = 0
+  while iter < 6 {
+    let s_valid = (2 + iter * 2).to_double()
+    let s_null = (3 + iter * 2).to_double()
+    let t_bg = turn
+    let h_job = fn() { t_bg.heard(2L, s_valid, bridge_test_facts_jval("ws_swap", "u_owner", ["https://stale.invalid"]), true) }
+    let th = match thread::start(move h_job) { Ok(t) => t; Err(e) => panic("spawn heard: " + e.to_string()) }
+    turn.heard(2L, s_null, json::JsonValue::JNull, true)
+    th.join()
+    assert(turn.active_facts().is_none(), "higher seq null must leave turn revoked")
+    assert(wait_snap_relays_empty(w, br), "stale valid heard must never restore revoked transport relays")
+    iter = iter + 1
+  }
+  hub.close_mesh_bridge()
+}
+
+test "salix_mesh_bridge 7: idle_stop_ms auto-releases transport while preserving hub routes and allows clean restart" (w : World) {
+  let skey = bridge_test_key(77)
+  let bridge = salix_mesh_bridge_new_with_idle(skey.endpoint_id, false, 50L)
+  let out_q : Mutex[Array[ImmBytes]] = Mutex::new([])
+  bridge.attach(501L, salix_relay_sender_new(AtomicInt::new(0), out_q, None))
+  let peer_bytes = bridge_test_seed(88)
+  let peer_hex = bytes_to_hex_lower(peer_bytes)
+  assert(bridge.mesh_told(w, skey, 501L, bridge_test_facts("ws_idle", "u_owner", []), Some("salix:501"), true) == Ok(true), "start transport")
+  assert(bridge.incoming_raw_peer(peer_bytes, "hello".to_bytes(), 501L), "learn peer route")
+  assert(bridge.route_for(peer_hex) == Some(501L), "route recorded before idle stop")
+
+  // Revoke last admission -> transport auto-stops after idle_stop_ms (50ms) and frees UDP/owner.
+  assert(bridge.mesh_told(w, skey, 501L, base_codec::json_null(), Some("salix:501"), true) == Ok(true), "revoke last facts")
+  let mut stopped = false
+  let mut i = 0
+  while i < 200 {
+    if !bridge.is_transport_started() { stopped = true; break }
+    let _ = os::wait_terminated(w, 10)
+    i = i + 1
+  }
+  assert(stopped, "transport must auto-stop after idle_stop_ms with empty admissions")
+  assert(bridge.attached_count() == 1 && bridge.route_for(peer_hex) == Some(501L), "active WS routes preserved across idle stop")
+
+  // New facts arriving after idle auto-stop cleanly reap retiring thread and restart transport.
+  assert(bridge.mesh_told(w, skey, 501L, bridge_test_facts("ws_idle2", "u_owner", []), Some("salix:501"), true) == Ok(true), "clean restart after idle stop")
+  assert(bridge.is_transport_started(), "transport running again after restart")
+  bridge.close()
+}
+
+test "salix_mesh_bridge 8: idle_stop_ms=20L deadline race never drops new facts or hits already_running" (w : World) {
+  let skey = bridge_test_key(99)
+  let bridge = salix_mesh_bridge_new_with_idle(skey.endpoint_id, false, 20L)
+  assert(bridge.mesh_told(w, skey, 601L, bridge_test_facts("ws_edge", "u_owner", ["https://e0.invalid"]), Some("salix:601"), true) == Ok(true), "initial start")
+  let mut round = 1
+  while round <= 5 {
+    let relay_url = "https://edge-" + round.to_string() + ".invalid"
+    assert(bridge.mesh_told(w, skey, 601L, base_codec::json_null(), Some("salix:601"), true) == Ok(true), "revoke to arm 20ms idle deadline")
+    // Wait near the 20ms idle cutoff (15..25ms) then push fresh facts synchronously.
+    let _ = os::wait_terminated(w, 15 + round * 2)
+    let res = bridge.mesh_told(w, skey, 601L, bridge_test_facts("ws_edge", "u_owner", [relay_url]), Some("salix:601"), true)
+    assert(res == Ok(true), "new facts at idle cutoff must succeed without already_running")
+    assert(bridge.is_transport_started(), "transport must be active after Ok(true)")
+    assert(wait_snap_relay(w, bridge, relay_url, true), "new facts must take effect in active transport")
+    round = round + 1
+  }
+  bridge.close()
+}

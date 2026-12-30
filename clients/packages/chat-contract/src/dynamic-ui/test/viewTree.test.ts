@@ -203,7 +203,7 @@ describe("dynamic-ui viewTree expression & action engine", () => {
   it("reads $size as where the view is drawn, and as a chat message unless told", () => {
     expect(evaluateWhen("$size=large", {}, "large")).toBe(true);
     expect(evaluateWhen("$size = large | expanded", {}, "expanded")).toBe(true);
-    expect(evaluateWhen("$size=large|expanded", {}, "regular")).toBe(false);
+    expect(evaluateWhen("$size=large|expanded", {}, "small")).toBe(false);
     expect(evaluateWhen("$size!=regular|large", {}, "large")).toBe(false);
     expect(evaluateWhen("$size!=regular", {}, "large")).toBe(true);
     expect(evaluateWhen("$size=chat", {})).toBe(true);
@@ -221,7 +221,7 @@ describe("dynamic-ui viewTree expression & action engine", () => {
       stateChanged: false,
       expand: true,
     });
-    expect(showsAction({ expand: true }, "regular")).toBe(true);
+    expect(showsAction({ expand: true }, "small")).toBe(true);
     expect(showsAction({ expand: true }, "expanded")).toBe(false);
     expect(showsAction({ expand: true }, "chat")).toBe(false);
     expect(showsAction({ request: "Go" }, "chat")).toBe(true);
@@ -237,7 +237,7 @@ describe("dynamic-ui viewTree expression & action engine", () => {
   });
 
   it("limits a text's lines by its author, else by the tile", () => {
-    expect(textLines(undefined, "regular")).toBe(2);
+    expect(textLines(undefined, "small")).toBe(2);
     expect(textLines(undefined, "large")).toBe(3);
     expect(textLines(undefined, "chat")).toBeUndefined();
     expect(textLines(1, "chat")).toBe(1);
@@ -329,7 +329,7 @@ describe("dynamic-ui viewTree expression & action engine", () => {
     const labels = ["a", "b", "c"];
     const line = microChart(
       { type: "chart", chart: "line", labels, values: [10, 30, 20], highlight: "b" },
-      "regular"
+      "small"
     );
     expect(line.mark).toBe(1);
     expect(line.series).toEqual([[0, 1, 0.5]]);
@@ -467,5 +467,18 @@ describe("dynamic-ui viewTree expression & action engine", () => {
     expect(liesUnderWords(box, [box, words])).toBe(true);
     expect(liesUnderWords(box, [box, { ...words, x: 60 }])).toBe(false);
     expect(liesUnderWords({ ...box, fill: false }, [box, words])).toBe(false);
+  });
+
+  it("handles native refresh actions on Home widget sizes and hides them in chat", () => {
+    const res = applyViewAction({ refresh: true }, { a: 1 });
+    expect(res).toEqual({ nextState: { a: 1 }, stateChanged: false, refresh: true });
+
+    expect(showsAction({ refresh: true }, "chat")).toBe(false);
+    expect(showsAction({ refresh: true }, "large", { canRefresh: false })).toBe(false);
+    expect(showsAction({ refresh: true }, "chat", { canRefresh: true })).toBe(true);
+    expect(showsAction({ refresh: true }, "small")).toBe(true);
+    expect(showsAction({ refresh: true }, "medium")).toBe(true);
+    expect(showsAction({ refresh: true }, "large")).toBe(true);
+    expect(showsAction({ refresh: true }, "expanded")).toBe(true);
   });
 });

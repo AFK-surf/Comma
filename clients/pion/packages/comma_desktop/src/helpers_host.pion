@@ -7,7 +7,7 @@
 // - Nearby (`modules/airdrop/lan-nearby.ts`): Comma receivers on the local network, `_comma-nearby._tcp` browsed with
 //   the system's mDNS tools (`dns-sd` on the Mac, `avahi-browse` on Linux; where there is none, this process looks: nearby_lan.pion),
 //   read from their records (name, the receiver's `id` and `airDrop` TXT keys, addresses, port).
-// - NotchHost, MacAppsHost, OpenDropKit (AirDrop), Computer Use (`cua-driver` on Windows) and Blender: found by name in
+// - NotchHost, MacAppsHost, Computer Use (`cua-driver` on Windows) and Blender: found by name in
 //   the package's `native/<os>/<arch>/` (as the Electron package lays them), on PATH, or where their installers put
 //   them. The helpers that run as Comma's child under its macOS permissions (NotchHost, MacAppsHost,
 //   ProactiveFileCardHost, the Computer Use daemon: `Helper::bundled_only`) are found in the app bundle alone, as the Electron app's are
@@ -32,7 +32,6 @@ pub enum Helper {
   Nearby
   NotchHost
   MacAppsHost
-  OpenDropKit
   ComputerUse
   Blender
   ProactiveFileCardHost
@@ -47,7 +46,6 @@ pub fn all_helpers() -> Array[Helper] {
     Helper::Nearby,
     Helper::NotchHost,
     Helper::MacAppsHost,
-    Helper::OpenDropKit,
     Helper::ComputerUse,
     Helper::Blender,
     Helper::ProactiveFileCardHost,
@@ -64,7 +62,6 @@ pub fn Helper::name(self : Helper) -> String {
     Helper::Nearby => "nearby"
     Helper::NotchHost => "notch-host"
     Helper::MacAppsHost => "mac-apps"
-    Helper::OpenDropKit => "opendropkit"
     Helper::ComputerUse => "computer-use"
     Helper::Blender => "blender"
     Helper::ProactiveFileCardHost => "proactive-file-card-host"
@@ -81,7 +78,6 @@ pub fn Helper::on(self : Helper, os : DesktopOs) -> Bool {
     Helper::Nearby => os != DesktopOs::Windows
     Helper::NotchHost
     | Helper::MacAppsHost
-    | Helper::OpenDropKit
     | Helper::ProactiveFileCardHost
     | Helper::ComputerUseDaemon => os == DesktopOs::MacOS
     Helper::ComputerUse => os == DesktopOs::Windows
@@ -98,7 +94,6 @@ pub fn Helper::programs(self : Helper, os : DesktopOs) -> Array[String] {
     Helper::Nearby => if os == DesktopOs::MacOS { ["dns-sd"] } else { ["avahi-browse"] }
     Helper::NotchHost => ["NotchHost"]
     Helper::MacAppsHost => ["MacAppsHost"]
-    Helper::OpenDropKit => ["opendropkit"]
     Helper::ComputerUse => ["cua-driver.exe"]
     Helper::Blender => [exe("blender"), "Blender"]
     Helper::ProactiveFileCardHost => ["ProactiveFileCardHost"]
@@ -172,7 +167,6 @@ pub fn Helper::guide(self : Helper) -> String {
     Helper::Synch => comma_app::msg("desktop_helper_hint_synch")
     Helper::Nearby => comma_app::msg("desktop_helper_hint_nearby")
     Helper::NotchHost | Helper::MacAppsHost => comma_app::msg("desktop_helper_hint_mac_package")
-    Helper::OpenDropKit => comma_app::msg("desktop_helper_hint_opendropkit")
     Helper::ComputerUse => comma_app::msg("desktop_helper_hint_computer_use")
     Helper::Blender => comma_app::msg("desktop_helper_hint_blender")
     Helper::ProactiveFileCardHost | Helper::ComputerUseDaemon => comma_app::msg("desktop_helper_hint_mac_package")
@@ -243,7 +237,6 @@ pub fn Helper::env_name(self : Helper) -> String {
     Helper::Nearby => "COMMA_HELPER_NEARBY"
     Helper::NotchHost => "COMMA_HELPER_NOTCH"
     Helper::MacAppsHost => "COMMA_HELPER_MAC_APPS"
-    Helper::OpenDropKit => "COMMA_HELPER_OPENDROPKIT"
     Helper::ComputerUse => "COMMA_HELPER_COMPUTER_USE"
     Helper::Blender => "COMMA_HELPER_BLENDER"
     Helper::ProactiveFileCardHost => "COMMA_HELPER_PROACTIVE_FILE_CARD_HOST"

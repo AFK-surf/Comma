@@ -176,19 +176,19 @@ fn Bridge::publish_task_media_gen(self : Bridge) -> Unit {
     }
     if kind == comma_app_state::ChatMediaKind::Image {
       for t in self.tasks_seen {
-        if t.image_generation && t.mini_app is None {
+        if t.image_generation && t.mini_app is None && state_of(t) == Some(comma_app_state::TaskState::InProgress) {
           add(t.id)
         }
       }
       for id in self.task_refs.known.keys() {
         match self.task_refs.known.get(id) {
-          Some(t) if t.image_generation && t.mini_app is None => add(id)
+          Some(t) if t.image_generation && t.mini_app is None && state_of(t) == Some(comma_app_state::TaskState::InProgress) => add(id)
           _ => ()
         }
       }
       for x in core.task_ref_previews() {
         match x.2 {
-          comma_core::RefPreview::Ready(p) if p.image_generation && p.mini_app is None => add(x.1)
+          comma_core::RefPreview::Ready(p) if p.image_generation && p.mini_app is None && state_of(p) == Some(comma_app_state::TaskState::InProgress) => add(x.1)
           _ => ()
         }
       }

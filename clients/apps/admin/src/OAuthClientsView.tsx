@@ -190,7 +190,10 @@ function ClientCatalog({
       </ScrollArea>
       <div className="admin-table-footer">
         <p>
-          Showing {state.clients.length} of up to {oauthClientLimit} registered clients
+          {messages.admin_showing_clients({
+            shown: state.clients.length,
+            limit: oauthClientLimit,
+          })}
         </p>
       </div>
     </>

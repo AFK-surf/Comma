@@ -724,6 +724,7 @@ defmodule SalixStore.HomeSpaces do
       source_conversation_id: nil,
       source_message_id: nil,
       builtin_type: "meetings",
+      seed_key: "builtin:meetings",
       state_json: %{},
       revision: rev,
       archived_at: nil,

@@ -179,4 +179,217 @@ describe("station turn failure parsing and projection", () => {
     });
     expect(parseStationHostedTurnFailure("agent", "⚠️ Normal warning")).toBeUndefined();
   });
+
+  it("parses structured worker_task_failure_detail and legacy worker_task_failure reports", () => {
+    const messages = normalizeServerMessages(
+      [
+        stationMessage(
+          "w1",
+          "I stopped without a result: the model service could not continue this request (LLM provider returned HTTP 429). Nothing more will happen on this Task until it receives a new message.",
+          {
+            worker_task_failure: true,
+            worker_task_failure_detail: {
+              reason: "rate_limit",
+              http_status: 429,
+              cause: "LLM provider returned HTTP 429",
+            },
+          }
+        ),
+        stationMessage(
+          "w2",
+          "I stopped without a result: the model service could not continue this request (LLM provider returned HTTP 503). Nothing more will happen on this Task until it receives a new message.",
+          {
+            worker_task_failure: true,
+            worker_task_failure_detail: {
+              reason: "model_failed",
+              cause: "LLM provider returned HTTP 503",
+            },
+          }
+        ),
+        stationMessage(
+          "w3",
+          "I stopped without a result: the runtime ended this execution because my responses stopped making progress. Nothing more will happen on this Task until it receives a new message.",
+          {
+            worker_task_failure: true,
+            worker_task_failure_detail: {
+              reason: "guard_parked",
+              guard: "runaway_guard_parked",
+            },
+          }
+        ),
+        stationMessage(
+          "w4",
+          "I stopped without a result: this Task cannot run (insufficient_credits). This is not a temporary provider failure.",
+          {
+            worker_task_failure: true,
+            worker_task_failure_detail: { reason: "insufficient_credits" },
+          }
+        ),
+        // Legacy messages without worker_task_failure_detail
+        stationMessage(
+          "w5",
+          "I stopped without a result: the model service could not continue this request (LLM provider returned HTTP 429). Nothing more will happen on this Task until it receives a new message.",
+          { worker_task_failure: true }
+        ),
+        stationMessage(
+          "w6",
+          "I stopped without a result: the model service could not continue this request (the model was still producing output (its answer or reasoning) when the time limit for one request ended it). Nothing more will happen on this Task until it receives a new message.",
+          { worker_task_failure: true }
+        ),
+        stationMessage(
+          "w7",
+          "I stopped without a result: this Task cannot run (model_unavailable: no enabled profile serves claude). This is not a temporary provider failure. Call agent.models...",
+          { worker_task_failure: true }
+        ),
+        stationMessage(
+          "w8",
+          "I stopped without a result: the runtime ended this execution because my responses stopped making progress. Nothing more will happen on this Task until it receives a new message.",
+          { worker_task_failure: true }
+        ),
+        stationMessage("w9", "Unexpected custom failure text", {
+          worker_task_failure: true,
+        }),
+        stationMessage(
+          "w10",
+          "I stopped without a result: the model service could not continue this request (the model did not answer in time). Nothing more will happen on this Task until it receives a new message.",
+          { worker_task_failure: true }
+        ),
+        stationMessage(
+          "w11",
+          "I stopped without a result: the model service could not continue this request (upstream socket closed unexpectedly). Nothing more will happen on this Task until it receives a new message.",
+          { worker_task_failure: true }
+        ),
+        stationMessage("w12", "ignored", {
+          worker_task_failure: true,
+          worker_task_failure_detail: {
+            reason: "timeout",
+            cause: "the model did not answer in time",
+          },
+        }),
+        stationMessage("w13", "ignored", {
+          worker_task_failure: true,
+          worker_task_failure_detail: {
+            reason: "timeout_producing",
+            cause: "the model was still producing output",
+          },
+        }),
+        stationMessage("w14", "ignored", {
+          worker_task_failure: true,
+          worker_task_failure_detail: {
+            reason: "model_failed",
+            http_status: 503,
+            cause: "request 14290 failed",
+          },
+        }),
+        stationMessage("w15", "ignored", {
+          worker_task_failure: true,
+          worker_task_failure_detail: {
+            reason: "model_failed",
+            cause: "arbitrary upstream english error",
+          },
+        }),
+      ],
+      [],
+      "agent_task",
+      "task_1"
+    );
+
+    expect(messages[0]!.messageType).toBe(TASK_TURN_FAILED);
+    expect(messages[0]!.turnFailed).toEqual({
+      reason: "rate_limit",
+      code: "worker_rate_limit",
+      error: "HTTP 429",
+    });
+
+    expect(messages[1]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_model_failed",
+      error: "HTTP 503",
+    });
+
+    expect(messages[2]!.turnFailed).toEqual({
+      reason: "no_result",
+      code: "worker_guard_parked",
+      error: "",
+    });
+
+    expect(messages[3]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_insufficient_credits",
+      error: "",
+    });
+
+    expect(messages[4]!.turnFailed).toEqual({
+      reason: "rate_limit",
+      code: "worker_rate_limit",
+      error: "HTTP 429",
+    });
+
+    expect(messages[5]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_timeout_producing",
+      error: "",
+    });
+
+    expect(messages[6]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_model_unavailable",
+      error: "",
+    });
+
+    expect(messages[7]!.turnFailed).toEqual({
+      reason: "no_result",
+      code: "worker_guard_parked",
+      error: "",
+    });
+
+    expect(messages[8]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_model_failed",
+      error: "",
+    });
+
+    expect(messages[9]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_timeout",
+      error: "",
+    });
+
+    expect(messages[10]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_model_failed",
+      error: "",
+    });
+
+    expect(messages[11]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_timeout",
+      error: "",
+    });
+
+    expect(messages[12]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_timeout_producing",
+      error: "",
+    });
+
+    expect(messages[13]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_model_failed",
+      error: "HTTP 503",
+    });
+
+    expect(messages[14]!.turnFailed).toEqual({
+      reason: "failed",
+      code: "worker_model_failed",
+      error: "",
+    });
+
+    expect(taskTurnFailedOf("agent_task", [messages[0]!]).taskTurnFailed).toEqual({
+      messageId: "w1",
+      reason: "rate_limit",
+      code: "worker_rate_limit",
+      error: "HTTP 429",
+    });
+  });
 });

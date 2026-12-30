@@ -194,6 +194,7 @@ export const RightSidebar = <TabId extends string = string>({
   width,
   ...asideProps
 }: RightSidebarProps<TabId>) => {
+  const messages = useCommaMessages();
   const [resizing, setResizing] = useState(false);
   const constrainedWidth = clampWidth(width, minWidth, maxWidth);
   const renderedWidth = hostClampsRenderedWidth
@@ -751,7 +752,7 @@ export const RightSidebar = <TabId extends string = string>({
               ref={tablistRef}
               scrollbar={false}
               viewportProps={{
-                "aria-label": `${ariaLabel} content`,
+                "aria-label": messages.sidebar_content({ name: ariaLabel }),
                 role: "tablist",
                 tabIndex: -1,
               }}
@@ -828,7 +829,7 @@ export const RightSidebar = <TabId extends string = string>({
                     </button>
                     {showsClose ? (
                       <button
-                        aria-label={`Close ${tab.label}`}
+                        aria-label={messages.common_close_named({ name: tab.label })}
                         className="comma-right-sidebar-tab-close pointer-events-none absolute top-1/2 right-xs inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm border-0 bg-transparent p-0 outline-none transition-colors duration-150 focus-visible:shadow-focus-gray"
                         onClick={(event) => {
                           event.stopPropagation();
@@ -843,7 +844,7 @@ export const RightSidebar = <TabId extends string = string>({
                           closeTabs([tab.id], event.detail > 0 ? "strip" : "none");
                         }}
                         tabIndex={selected ? 0 : -1}
-                        title={`Close ${tab.label}`}
+                        title={messages.common_close_named({ name: tab.label })}
                         type="button"
                       >
                         <XIcon
@@ -874,7 +875,7 @@ export const RightSidebar = <TabId extends string = string>({
             ) : null}
             {onAddTab ? (
               <button
-                aria-label="New tab"
+                aria-label={messages.chat_browser_new_tab()}
                 className="comma-right-sidebar-add-tab inline-flex size-7 shrink-0 items-center justify-center rounded-sm border-0 bg-transparent p-xs text-sidebar-icon-primary outline-none transition-[transform,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] focus-visible:shadow-focus-gray"
                 onClick={onAddTab}
                 ref={addTabRef}
@@ -999,7 +1000,7 @@ function RightSidebarResizeHandle({
     <>
       <button
         aria-describedby={resizeDescriptionId}
-        aria-label={`Resize ${ariaLabel.toLocaleLowerCase()}`}
+        aria-label={messages.sidebar_resize({ name: ariaLabel.toLocaleLowerCase() })}
         aria-orientation="vertical"
         aria-valuemax={maxWidth}
         aria-valuemin={minWidth}

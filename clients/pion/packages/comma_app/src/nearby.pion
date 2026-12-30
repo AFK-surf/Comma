@@ -800,7 +800,6 @@ pub fn airdrop_toasts(host : view::View, m : comma_app_state::AppModel, toaster 
     }
     m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDrop(action, id)))
   }
-  comma_ui::transfer_files_label.v = msg("ui_file_transfer_files")
   host.reacts(fn() { (m.nearby.airdrop.get().transfers, locale()) }, fn(k : (Array[comma_app_state::AirDropTransfer], comma_i18n::Locale)) -> Unit {
     let keys : Array[String] = []
     for t in k.0 {

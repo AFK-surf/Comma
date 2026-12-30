@@ -29,7 +29,7 @@ final class WatchPairingBridge: NSObject, ObservableObject, WCSessionDelegate {
     func pair(automatic: Bool = false) async {
         guard let store, store.session == nil, !pairing, !(automatic && pairedBefore) else { return }
         guard WCSession.default.activationState == .activated, WCSession.default.isReachable else {
-            if !automatic { error = "Bring your iPhone nearby, then try again." }
+            if !automatic { error = String(localized: "Bring your iPhone nearby, then try again.") }
             return
         }
         pairing = true
@@ -45,7 +45,7 @@ final class WatchPairingBridge: NSObject, ObservableObject, WCSessionDelegate {
             if let phone = value.baseURL.flatMap(URL.init(string:)), phone.absoluteString != store.configuration.baseURL.absoluteString,
                let environment = BackendEnvironment(url: phone) {
                 BackendEnvironment.choose(environment)
-                throw CommaError.invalidInput("Your iPhone uses \(environment.name). Close Comma on this watch and open it again.")
+                throw CommaError.invalidInput(String(localized: "Your iPhone uses \(environment.name). Close Comma on this watch and open it again."))
             }
             guard let grant = value.pairing, let parent = value.parentSessionID,
                   value.baseURL == store.configuration.baseURL.absoluteString else { throw CommaError.originMismatch }
@@ -66,7 +66,7 @@ final class WatchPairingBridge: NSObject, ObservableObject, WCSessionDelegate {
             // An iPhone that never answers must not leave the watch waiting; the reader can try again.
             DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
                 reply.finish(.failure(CommaError.invalidInput(
-                    "Your iPhone didn't respond. Open Comma on your iPhone, then try again.")))
+                    String(localized: "Your iPhone didn't respond. Open Comma on your iPhone, then try again."))))
             }
         }
     }
@@ -88,7 +88,7 @@ final class WatchPairingBridge: NSObject, ObservableObject, WCSessionDelegate {
             await store.invalidateLocalSession()
             defaults.removeObject(forKey: Self.parentKey)
             pairedBefore = false
-            error = "Your iPhone uses \(environment.name). Close Comma on this watch and open it again."
+            error = String(localized: "Your iPhone uses \(environment.name). Close Comma on this watch and open it again.")
             return
         }
         guard authenticated == false, parent == defaults.string(forKey: Self.parentKey) else { return }

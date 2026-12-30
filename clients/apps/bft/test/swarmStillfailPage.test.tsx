@@ -223,33 +223,41 @@ describe("SwarmStillfailPage", () => {
     expect(usage.queryByText(/unpriced models/)).toBeNull();
   });
 
-  it("connects Monoid from one card and shows the line to paste there", async () => {
+  it("connects Monoid from one card via command line without opening a popup", async () => {
     const api = createBftApi();
     const line = vi
       .spyOn(api, "stillfailLine")
       .mockResolvedValue({ line: "comma https://comma.example salix_conn_1" });
-    const { onRetry, user } = renderPage(
-      { ...baseData, stations: [], tasks: [], usage: [], takeover: takeoverOff },
-      api
-    );
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      const { onRetry, user } = renderPage(
+        { ...baseData, stations: [], tasks: [], usage: [], takeover: takeoverOff },
+        api
+      );
 
-    const card = within(screen.getByRole("region", { name: "Monoid" }));
-    expect(
-      card.getByText(
-        "Connect a Monoid workspace to run this Agent Swarm on your own model subscriptions."
-      )
-    ).toBeVisible();
-    // Nothing to read before it connects: no table, no switch, no tasks or usage.
-    expect(screen.queryByRole("table")).toBeNull();
-    expect(screen.queryByRole("switch")).toBeNull();
-    expect(screen.queryByRole("region", { name: "Tasks" })).toBeNull();
+      const card = within(screen.getByRole("region", { name: "Monoid" }));
+      expect(
+        card.getByText(
+          "Connect a Monoid workspace to run this Agent Swarm on your own model subscriptions."
+        )
+      ).toBeVisible();
+      // Nothing to read before it connects: no table, no switch, no tasks or usage.
+      expect(screen.queryByRole("table")).toBeNull();
+      expect(screen.queryByRole("switch")).toBeNull();
+      expect(screen.queryByRole("region", { name: "Tasks" })).toBeNull();
+      // One-click popup button is hidden: no separate fallback button and no /connect/comma popup.
+      expect(card.queryByRole("button", { name: "Use a command instead" })).toBeNull();
 
-    await user.click(card.getByRole("button", { name: "Connect Monoid" }));
-    expect(line).toHaveBeenCalledWith("acme", "prj_1");
-    expect(
-      await card.findByText("comma https://comma.example salix_conn_1")
-    ).toBeVisible();
-    expect(onRetry).toHaveBeenCalled();
+      await user.click(card.getByRole("button", { name: "Connect Monoid" }));
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(line).toHaveBeenCalledWith("acme", "prj_1");
+      expect(
+        await card.findByText("comma https://comma.example salix_conn_1")
+      ).toBeVisible();
+      expect(onRetry).toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   it("waits for the new station, and makes a new line or cancels it", async () => {
@@ -271,7 +279,9 @@ describe("SwarmStillfailPage", () => {
     );
     // The line was made before this page was opened: it is not shown again.
     await user.click(card.getByRole("button", { name: "New line" }));
-    expect(remove).toHaveBeenCalledWith("acme", "prj_1", "dev_new");
+    expect(remove).toHaveBeenCalledWith("acme", "prj_1", "dev_new", {
+      pendingOnly: true,
+    });
     expect(line).toHaveBeenCalled();
     expect(
       await card.findByText("comma https://comma.example salix_conn_2")
@@ -363,5 +373,90 @@ describe("SwarmStillfailPage", () => {
       card.getByRole("switch", { name: "Use Monoid as the Router" })
     ).toBeDisabled();
     expect(card.queryByRole("button", { name: "Disconnect" })).toBeNull();
+  });
+
+  it("hides Tasks and Usage under ?from=onboarding, renders the back button navigating to /onboarding/team, and ignores arbitrary return_to", async () => {
+    const prevPath = window.location.pathname + window.location.search;
+    try {
+      // 1. Not router yet -> Tasks & Usage hidden, back button navigates to /onboarding/team?org=acme and ignores ?return_to=
+      window.history.replaceState(
+        null,
+        "",
+        "/orgs/acme/projects/prj_1/stillfail?from=onboarding&return_to=https://evil.example"
+      );
+      const { user } = renderPage({ ...oneStation, takeover: takeoverOff });
+      expect(screen.queryByRole("heading", { name: "Tasks" })).toBeNull();
+      expect(screen.queryByText(/Usage by person/)).toBeNull();
+      const backBtn = screen.getByRole("button", { name: "Back to Slack setup" });
+      expect(backBtn).toBeVisible();
+
+      await user.click(backBtn);
+      expect(window.location.pathname).toBe("/onboarding/team");
+      expect(window.location.search).toBe("?org=acme");
+      cleanup();
+
+      // 2. Router active -> Tasks & Usage remain hidden and back button stays visible
+      window.history.replaceState(
+        null,
+        "",
+        "/orgs/acme/projects/prj_1/stillfail?from=onboarding"
+      );
+      renderPage({
+        ...oneStation,
+        takeover: { ...takeoverOff, enabled: true, device_id: "dev_1", ready: true },
+      });
+      expect(screen.queryByRole("heading", { name: "Tasks" })).toBeNull();
+      expect(screen.queryByText(/Usage by person/)).toBeNull();
+      const primaryBack = screen.getByRole("button", { name: "Back to Slack setup" });
+      expect(primaryBack).toBeVisible();
+      cleanup();
+
+      // 3. Normal visit without ?from=onboarding -> Tasks & Usage visible, no back button
+      window.history.replaceState(null, "", "/orgs/acme/projects/prj_1/stillfail");
+      renderPage({ ...oneStation, takeover: takeoverOff });
+      expect(screen.getByRole("heading", { name: "Tasks" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Back to Slack setup" })).toBeNull();
+    } finally {
+      window.history.replaceState(null, "", prevPath);
+    }
+  });
+
+  it("cancels a waiting station with pendingOnly: true without opening a popup", async () => {
+    const api = createBftApi();
+    const removeStillfailStation = vi
+      .spyOn(api, "removeStillfailStation")
+      .mockResolvedValue({ notice: "Cancelled." });
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+
+    try {
+      const { user } = renderPage(
+        {
+          ...oneStation,
+          stations: [
+            {
+              id: "dev_wait_1",
+              name: "Monoid",
+              workspace_id: null,
+              connected: false,
+              connected_at: null,
+              shared: false,
+            },
+          ],
+          takeover: takeoverOff,
+        },
+        api
+      );
+
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(removeStillfailStation).toHaveBeenCalledWith(
+        "acme",
+        "prj_1",
+        "dev_wait_1",
+        { pendingOnly: true }
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

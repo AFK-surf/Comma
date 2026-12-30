@@ -1108,32 +1108,12 @@ defmodule Comma.Compute do
             )
           )
 
-    exports =
-      SalixStore.Repo.all(
-        from(e in SalixStore.ServiceRoutes.Export,
-          where: e.workload_id == ^workload.id and is_nil(e.revoked_at),
-          order_by: e.id,
-          limit: 33,
-          select: %{kind: "service_export", id: e.id, label: e.logical_endpoint}
-        )
-      )
-
-    imports =
-      SalixStore.Repo.all(
-        from(i in SalixStore.ServiceRoutes.Import,
-          where: i.destination_workload_id == ^workload.id and is_nil(i.revoked_at),
-          order_by: i.id,
-          limit: 33,
-          select: %{kind: "service_import", id: i.id, label: i.virtual_service_name}
-        )
-      )
-
     meeting =
       if workload.owner_ref && workload.owner_ref["kind"] == "meeting",
         do: [workload.owner_ref],
         else: []
 
-    pages = [agents, exports, imports]
+    pages = [agents]
 
     %{
       items: meeting ++ Enum.flat_map(pages, &Enum.take(&1, 32)),

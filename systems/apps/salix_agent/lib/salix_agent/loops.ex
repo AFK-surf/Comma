@@ -69,6 +69,8 @@ defmodule SalixAgent.Loops do
   the Task takes it (`task_settle_pending`).
   """
 
+  require Logger
+
   alias SalixAgent.Control
   alias SalixAgent.{AgentWorkspace, EnvDispatch, FileBackend}
   alias SalixAgent.Loops.{Capabilities, Host, Reconciler, TaskOwner, WebhookCompactor}
@@ -253,13 +255,20 @@ defmodule SalixAgent.Loops do
          {:ok, elf} <- read_artifact(ctx, path),
          {:ok, name} <- optional_name(attrs["name"]),
          {:ok, config} <- validate_config(attrs["config"]),
-         {:ok, ownership_stamp} <-
-           resolve_target_widget_ownership(attrs["target_widget_id"], agent["group_id"]),
-         {:ok, config} <- apply_widget_ownership(config, ownership_stamp),
          {:ok, read_only} <- optional_read_only(Map.get(attrs, "read_only", attrs[:read_only])),
          {:ok, trigger} <- trigger(attrs, ctx),
          {:ok, task} <- round_task(ctx),
-         {:ok, existing} <- task_loop(agent, task) do
+         {:ok, existing} <- task_loop(agent, task),
+         {:ok, target_widget_id} <-
+           resolve_create_widget_target(
+             Map.get(attrs, "target_widget_id", attrs[:target_widget_id]),
+             existing,
+             task,
+             ctx,
+             agent["group_id"]
+           ),
+         ownership_stamp = widget_ownership_stamp(target_widget_id, agent["group_id"]),
+         {:ok, config} <- apply_widget_ownership(config, ownership_stamp) do
       program = %{
         "session_id" => session_id,
         "name" => name,
@@ -295,24 +304,31 @@ defmodule SalixAgent.Loops do
         |> then(&if(is_nil(attrs["name"]), do: Map.delete(&1, "name"), else: &1))
         |> then(&if(is_nil(attrs["config"]), do: Map.delete(&1, "config"), else: &1))
 
-      result =
+      expected_owner_widget_id =
+        if is_map(existing) and is_map(existing["config"]) do
+          case existing["config"]["owned_by_widget_id"] do
+            id when is_binary(id) and id != "" -> id
+            _ -> nil
+          end
+        else
+          nil
+        end
+
+      {owner_for_admit, precheck, mutation} =
         case existing do
           %{} = row ->
-            with :ok <- task_program(row, agent_id, trigger) do
-              admit(
-                row,
-                {:update, row["id"],
-                 &put_task_program(
-                   &1,
-                   agent_id,
-                   trigger,
-                   program,
-                   replacement,
-                   ownership_stamp,
-                   now
-                 )}
-              )
-            end
+            {row, task_program(row, agent_id, trigger),
+             {:update, row["id"],
+              &put_task_program(
+                &1,
+                agent_id,
+                trigger,
+                program,
+                replacement,
+                ownership_stamp,
+                expected_owner_widget_id,
+                now
+              )}}
 
           nil ->
             record =
@@ -329,11 +345,41 @@ defmodule SalixAgent.Loops do
                 "updated_at" => now
               })
 
-            admit(agent, {:create, record})
+            {agent, :ok, {:create, record}}
+        end
+
+      worker_role? = Map.get(ctx, :role) == "worker" or Map.get(ctx, "role") == "worker"
+      allow_replace_owned = not worker_role? and is_nil(existing)
+
+      result =
+        with :ok <- precheck do
+          if is_binary(target_widget_id) do
+            SalixStore.HomeWidgets.bind_or_restart_loop(
+              agent["group_id"],
+              target_widget_id,
+              fn ->
+                Store.admit_active_in_tx(
+                  owner_for_admit["agent_id"],
+                  owner_for_admit["group_id"],
+                  {max_active_per_agent(), max_active_per_group()},
+                  mutation
+                )
+              end,
+              task_conversation_id: task,
+              allow_replace_owned: allow_replace_owned,
+              now: now
+            )
+          else
+            with {:ok, created} <- admit(owner_for_admit, mutation) do
+              {:ok, %{loop: created, ended_old_loop: nil}}
+            end
+          end
         end
 
       case result do
-        {:ok, created} ->
+        {:ok, %{loop: created, ended_old_loop: ended_old_loop}} ->
+          settle_replaced_loop(ended_old_loop)
+
           # A replaced program may still run here: its object goes the way
           # a pause retires one before the new incarnation loads. The
           # incarnation bump already fences its host calls and late notices.
@@ -350,7 +396,11 @@ defmodule SalixAgent.Loops do
   end
 
   @doc "Bind the built-in reflection program only while the requested Loop is pending."
-  def install_preset_task_loop(group, task, cadence, name) when cadence == "2h" do
+  def install_preset_task_loop(group, task, cadence, name, opts \\ [])
+
+  def install_preset_task_loop(group, task, cadence, name, opts) when cadence == "2h" do
+    detailed? = Keyword.get(opts, :detailed, false)
+
     with {:ok, [%{"status" => "pending"} = row]} <- Store.list_by_tasks(group, [task]),
          :ok <- preset_capacity(row),
          {:ok, session} <- TaskOwner.worker_session(row),
@@ -386,7 +436,11 @@ defmodule SalixAgent.Loops do
              {:update, row["id"],
               fn
                 %{"status" => "pending"} = current ->
-                  put_task_program(current, ctx.agent_id, nil, program, %{}, nil, now_ms())
+                  if Store.live_preset_exists?(group, cadence, current["id"]) do
+                    {:error, :preset_already_exists}
+                  else
+                    put_task_program(current, ctx.agent_id, nil, program, %{}, nil, nil, now_ms())
+                  end
 
                 _ ->
                   {:error, :already_bound}
@@ -395,14 +449,33 @@ defmodule SalixAgent.Loops do
       wake_owner(ctx.agent_id)
       {:ok, :installed}
     else
-      {:ok, rows} when is_list(rows) -> {:ok, :unchanged}
-      {:error, :already_bound} -> {:ok, :unchanged}
-      {:ok, _, _} -> {:error, :build_failed}
-      error -> error
+      {:ok, [%{"status" => status}]} when status in ["active", "paused", "failed"] ->
+        if detailed?, do: {:ok, :already_active}, else: {:ok, :unchanged}
+
+      {:ok, [%{"status" => "ended"}]} ->
+        if detailed?, do: {:error, :loop_ended}, else: {:ok, :unchanged}
+
+      {:ok, []} ->
+        if detailed?, do: {:error, :task_loop_missing}, else: {:ok, :unchanged}
+
+      {:ok, rows} when is_list(rows) ->
+        {:ok, :unchanged}
+
+      {:error, :already_bound} ->
+        if detailed?, do: {:ok, :already_active}, else: {:ok, :unchanged}
+
+      {:error, :preset_already_exists} ->
+        {:error, :preset_already_exists}
+
+      {:ok, _, _} ->
+        {:error, :build_failed}
+
+      error ->
+        error
     end
   end
 
-  def install_preset_task_loop(_group, _task, cadence, _name),
+  def install_preset_task_loop(_group, _task, cadence, _name, _opts),
     do: {:error, {:unsupported_cadence, cadence}}
 
   # Admission checks again under the Group lock after compilation.
@@ -423,7 +496,7 @@ defmodule SalixAgent.Loops do
   defp task_loop(_agent, nil), do: {:ok, nil}
 
   defp task_loop(agent, task) do
-    with {:ok, rows} <- Store.list_by_tasks(agent["group_id"], [task]) do
+    with {:ok, rows} <- store().list_by_tasks(agent["group_id"], [task]) do
       {:ok, List.first(rows)}
     end
   end
@@ -439,6 +512,9 @@ defmodule SalixAgent.Loops do
       row["status"] == "paused" and row["paused_by"] == "archive" ->
         {:error, :agent_archived}
 
+      row["status"] == "paused" and row["paused_by"] == "widget_archived" ->
+        {:error, :widget_archived}
+
       row["status"] == "paused" and row["paused_by"] in ["user", "admin"] ->
         {:error, :user_paused}
 
@@ -452,10 +528,25 @@ defmodule SalixAgent.Loops do
 
   defp task_program(_row, _agent_id, _trigger), do: {:error, :not_found}
 
-  defp put_task_program(current, agent_id, trigger, program, replacement, ownership_stamp, now) do
+  defp put_task_program(
+         current,
+         agent_id,
+         trigger,
+         program,
+         replacement,
+         ownership_stamp,
+         expected_owner_widget_id,
+         now
+       ) do
     case {task_program(current, agent_id, trigger), current["status"]} do
       {:ok, "pending"} ->
-        with {:ok, merged_changes} <-
+        with :ok <-
+               verify_expected_widget_ownership(
+                 current,
+                 expected_owner_widget_id,
+                 ownership_stamp
+               ),
+             {:ok, merged_changes} <-
                merge_task_program_ownership(
                  current,
                  preserve_read_only(current, program),
@@ -468,7 +559,13 @@ defmodule SalixAgent.Loops do
         end
 
       {:ok, _has_program} ->
-        with {:ok, merged_changes} <-
+        with :ok <-
+               verify_expected_widget_ownership(
+                 current,
+                 expected_owner_widget_id,
+                 ownership_stamp
+               ),
+             {:ok, merged_changes} <-
                merge_task_program_ownership(
                  current,
                  preserve_read_only(current, replacement),
@@ -479,6 +576,31 @@ defmodule SalixAgent.Loops do
 
       {{:error, _} = error, _status} ->
         error
+    end
+  end
+
+  defp verify_expected_widget_ownership(current, expected_owner_widget_id, ownership_stamp) do
+    current_owner =
+      case current["config"] do
+        %{"owned_by_widget_id" => id} when is_binary(id) and id != "" -> id
+        _ -> nil
+      end
+
+    stamp_owner =
+      case ownership_stamp do
+        %{"owned_by_widget_id" => id} when is_binary(id) and id != "" -> id
+        _ -> nil
+      end
+
+    cond do
+      is_binary(expected_owner_widget_id) and current_owner != expected_owner_widget_id ->
+        {:error, :stale_widget_ownership}
+
+      is_binary(stamp_owner) and is_binary(current_owner) and current_owner != stamp_owner ->
+        {:error, :stale_widget_ownership}
+
+      true ->
+        :ok
     end
   end
 
@@ -746,6 +868,10 @@ defmodule SalixAgent.Loops do
                row["paused_by"] == "archive" ->
                  {:ok, row}
 
+               row["status"] == "paused" and row["paused_by"] == "widget_archived" and
+                   paused_by != "archive" ->
+                 {:error, :widget_archived}
+
                row["status"] == "paused" and row["paused_by"] in ["user", "admin"] and
                    paused_by not in ["user", "admin", "archive"] ->
                  {:error, :user_paused}
@@ -777,6 +903,11 @@ defmodule SalixAgent.Loops do
     paused_by = device_wait(device_id)
 
     with {:ok, %{"agent_id" => agent_id} = current} <- owned(loop_id, owner),
+         :ok <-
+           if(current["status"] == "paused" and current["paused_by"] == "widget_archived",
+             do: {:error, :widget_archived},
+             else: :ok
+           ),
          {:ok, _device} <- EnvDispatch.get_device(agent_id, device_id),
          {:ok, _paused} <- pause(owner, loop_id, paused_by) do
       case EnvDispatch.get_device(agent_id, device_id) do
@@ -970,6 +1101,9 @@ defmodule SalixAgent.Loops do
   defp resumable(%{"status" => "active"}), do: {:error, :already_active}
   defp resumable(%{"status" => "paused", "paused_by" => "archive"}), do: {:error, :agent_archived}
 
+  defp resumable(%{"status" => "paused", "paused_by" => "widget_archived"}),
+    do: {:error, :widget_archived}
+
   defp resumable(%{"status" => status}) when status in ["pending", "ended"],
     do: {:error, {:not_active, status}}
 
@@ -1075,26 +1209,76 @@ defmodule SalixAgent.Loops do
   def request_task_loop(%{"task_conversation_id" => task, "trigger" => %{} = trigger} = attrs)
       when is_binary(task) do
     now = now_ms()
-
-    record = %{
-      "id" => Ids.new_loop_id(),
-      "tenant_id" => attrs["tenant_id"],
-      "group_id" => attrs["group_id"],
-      "agent_id" => attrs["agent_id"],
-      "task_conversation_id" => task,
-      "trigger" => trigger,
-      "max_runs" => attrs["max_runs"],
-      "ends_at" => attrs["ends_at"],
-      "stop_condition" => attrs["stop_condition"],
-      "status" => "pending",
-      "created_at" => now,
-      "updated_at" => now
-    }
+    group_id = attrs["group_id"]
+    detach_widget? = attrs["detach_widget"] == true
+    strict_pending? = attrs["strict_pending_match"] == true
 
     with :ok <- valid_trigger(trigger),
-         {:ok, row} <- Store.put_task_request(record),
-         do: {:ok, task_view(row)}
+         {:ok, target_widget_id} <-
+           normalize_request_target_widget_id(attrs["target_widget_id"], group_id) do
+      ownership_stamp = widget_ownership_stamp(target_widget_id, group_id)
+
+      record = %{
+        "id" => Ids.new_loop_id(),
+        "tenant_id" => attrs["tenant_id"],
+        "group_id" => group_id,
+        "agent_id" => attrs["agent_id"],
+        "task_conversation_id" => task,
+        "trigger" => trigger,
+        "max_runs" => attrs["max_runs"],
+        "ends_at" => attrs["ends_at"],
+        "stop_condition" => attrs["stop_condition"],
+        "config" => ownership_stamp || %{},
+        "status" => "pending",
+        "created_at" => now,
+        "updated_at" => now
+      }
+
+      if store() == Store and is_binary(group_id) and group_id != "" do
+        case SalixStore.HomeWidgets.bind_or_restart_loop(
+               group_id,
+               target_widget_id,
+               fn ->
+                 Store.put_task_request_in_tx(record,
+                   detach_widget: detach_widget?,
+                   strict_pending_match: strict_pending?
+                 )
+               end,
+               task_conversation_id: task,
+               allow_replace_owned: false,
+               detach_widget: detach_widget?,
+               now: now
+             ) do
+          {:ok, %{loop: row, ended_old_loop: ended_old_loop}} ->
+            settle_replaced_loop(ended_old_loop)
+            {:ok, task_view(row)}
+
+          {:error, _} = error ->
+            error
+        end
+      else
+        case store().put_task_request(record,
+               detach_widget: detach_widget?,
+               strict_pending_match: strict_pending?
+             ) do
+          {:ok, row} ->
+            {:ok, task_view(row)}
+
+          {:error, _} = error ->
+            error
+        end
+      end
+    end
   end
+
+  defp settle_replaced_loop(%{"id" => old_id, "agent_id" => agent_id} = old_loop)
+       when is_binary(old_id) and is_binary(agent_id) do
+    Reconciler.release_loop_async(agent_id, old_id)
+    TaskOwner.settle_soon(old_loop)
+    :ok
+  end
+
+  defp settle_replaced_loop(_), do: :ok
 
   defp valid_trigger(%{"cron" => cron, "timezone" => timezone}) do
     if schedules_mod().valid_cron?(cron, timezone), do: :ok, else: {:error, {:invalid, "cron"}}
@@ -1119,10 +1303,21 @@ defmodule SalixAgent.Loops do
   @task_view_fields ~w(status paused_by trigger max_runs ends_at stop_condition run_count last_run_at next_run_at started_at ended_at ended_reason exit_code)
 
   defp task_view(record) do
+    owned_by_widget_id =
+      case record["config"] do
+        %{"owned_by_widget_id" => id} when is_binary(id) and id != "" -> id
+        _ -> nil
+      end
+
     record
     |> Map.take(@task_view_fields)
     |> Map.put("loop_id", record["id"])
     |> Map.put("run_count", record["run_count"] || 0)
+    |> then(fn view ->
+      if is_binary(owned_by_widget_id),
+        do: Map.put(view, "owned_by_widget_id", owned_by_widget_id),
+        else: view
+    end)
     |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
 
@@ -1559,38 +1754,59 @@ defmodule SalixAgent.Loops do
 
     cutoff_ms = now_ms() - grace_ms
 
-    case Store.list_widget_archived_expired(cutoff_ms, limit) do
-      {:ok, loops} ->
-        Enum.each(loops, fn loop ->
-          if SalixStore.HomeWidgets.active_loop_ref_count(loop["group_id"], loop["id"]) == 0 do
-            _ =
-              end_loop_if(loop["id"], "widget_archived", true, fn current ->
-                paused_at =
-                  get_in(current, ["config", "paused_at"]) || current["updated_at"] || 0
+    {loop_failures, loop_reasons} =
+      case Store.list_widget_archived_expired(cutoff_ms, limit) do
+        {:ok, loops} ->
+          Enum.reduce(loops, {0, []}, fn loop, {fail_count, reasons} ->
+            case SalixStore.HomeWidgets.reap_widget_archived_loop(
+                   loop["group_id"],
+                   loop["id"],
+                   cutoff_ms
+                 ) do
+              {:ok, :ended, record} ->
+                Reconciler.release_loop(record["agent_id"], record["id"])
+                TaskOwner.settle_soon(record)
+                {fail_count, reasons}
 
-                current["status"] == "paused" and
-                  current["paused_by"] == "widget_archived" and
-                  is_integer(paused_at) and paused_at <= cutoff_ms and
-                  SalixStore.HomeWidgets.active_loop_ref_count(
-                    current["group_id"],
-                    current["id"]
-                  ) == 0
-              end)
-          end
-        end)
+              {:ok, :unchanged} ->
+                {fail_count, reasons}
 
-      {:error, _} ->
-        :ok
-    end
+              {:error, reason} ->
+                {fail_count + 1, [{loop["id"], reason} | reasons]}
+            end
+          end)
 
-    case SalixStore.Schedules.list_widget_archived_expired(cutoff_ms, limit) do
-      {:ok, schedules} ->
-        Enum.each(schedules, fn sched ->
-          _ = SalixStore.Schedules.delete_widget_archived_if_still_paused(sched["id"], cutoff_ms)
-        end)
+        {:error, reason} ->
+          {1, [{:list_loops, reason}]}
+      end
 
-      {:error, _} ->
-        :ok
+    {sched_failures, sched_reasons} =
+      case SalixStore.Schedules.list_widget_archived_expired(cutoff_ms, limit) do
+        {:ok, schedules} ->
+          Enum.reduce(schedules, {0, []}, fn sched, {fail_count, reasons} ->
+            case SalixStore.HomeWidgets.reap_widget_archived_schedule(
+                   sched["owned_by_workspace_id"],
+                   sched["id"],
+                   cutoff_ms
+                 ) do
+              :ok ->
+                {fail_count, reasons}
+
+              {:error, reason} ->
+                {fail_count + 1, [{sched["id"], reason} | reasons]}
+            end
+          end)
+
+        {:error, reason} ->
+          {1, [{:list_schedules, reason}]}
+      end
+
+    if loop_failures > 0 or sched_failures > 0 do
+      Logger.warning(
+        "reap_widget_archived_sources encountered failures: " <>
+          "loop_failures=#{loop_failures} sched_failures=#{sched_failures} " <>
+          "details=#{inspect(Enum.reverse(loop_reasons) ++ Enum.reverse(sched_reasons))}"
+      )
     end
 
     :ok
@@ -2776,28 +2992,109 @@ defmodule SalixAgent.Loops do
 
   defp validate_config(_), do: {:error, {:invalid, "config"}}
 
-  defp resolve_target_widget_ownership(nil, _group_id), do: {:ok, nil}
-  defp resolve_target_widget_ownership("", _group_id), do: {:ok, nil}
+  defp widget_ownership_stamp(widget_id, group_id)
+       when is_binary(widget_id) and widget_id != "" and is_binary(group_id) and group_id != "" do
+    %{"owned_by_widget_id" => widget_id, "owned_by_workspace_id" => group_id}
+  end
 
-  defp resolve_target_widget_ownership(target_widget_id, group_id)
-       when is_binary(target_widget_id) and is_binary(group_id) and group_id != "" do
-    trimmed = String.trim(target_widget_id)
+  defp widget_ownership_stamp(_widget_id, _group_id), do: nil
 
-    if trimmed == "" do
-      {:ok, nil}
-    else
-      case SalixStore.HomeWidgets.get(group_id, trimmed) do
-        {:ok, %{"id" => ^trimmed}} ->
-          {:ok, %{"owned_by_widget_id" => trimmed, "owned_by_workspace_id" => group_id}}
+  defp normalize_request_target_widget_id(nil, _group_id), do: {:ok, nil}
 
-        _ ->
-          {:error, {:invalid, "target_widget_id"}}
+  defp normalize_request_target_widget_id(val, group_id) when is_binary(val) do
+    trimmed = String.trim(val)
+
+    cond do
+      trimmed == "" -> {:ok, nil}
+      is_binary(group_id) and group_id != "" -> {:ok, trimmed}
+      true -> {:error, {:invalid, "target_widget_id"}}
+    end
+  end
+
+  defp normalize_request_target_widget_id(_other, _group_id),
+    do: {:error, {:invalid, "target_widget_id"}}
+
+  defp parse_explicit_target_widget_id(nil), do: {:ok, :none}
+
+  defp parse_explicit_target_widget_id(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: {:ok, :none}, else: {:ok, {:explicit, trimmed}}
+  end
+
+  defp parse_explicit_target_widget_id(_other), do: {:error, {:invalid, "target_widget_id"}}
+
+  defp resolve_create_widget_target(raw_explicit, existing, task, ctx, group_id) do
+    with {:ok, parsed} <- parse_explicit_target_widget_id(raw_explicit),
+         :ok <- ensure_widget_pin_policy_for_loop(parsed, ctx) do
+      existing_widget =
+        if is_map(existing) and is_map(existing["config"]) do
+          case existing["config"]["owned_by_widget_id"] do
+            id when is_binary(id) and id != "" -> id
+            _ -> nil
+          end
+        else
+          nil
+        end
+
+      case {existing_widget, parsed} do
+        {w_task, :none} when is_binary(w_task) ->
+          {:ok, w_task}
+
+        {w_task, {:explicit, w_task}} when is_binary(w_task) ->
+          {:ok, w_task}
+
+        {w_task, {:explicit, _other}} when is_binary(w_task) ->
+          {:error, :forbidden}
+
+        {nil, {:explicit, widget_id}} ->
+          if is_binary(group_id) and group_id != "" do
+            with :ok <- authorize_worker_loop_target(ctx, group_id, widget_id) do
+              {:ok, widget_id}
+            end
+          else
+            {:error, {:invalid, "target_widget_id"}}
+          end
+
+        {nil, :none} ->
+          resolve_sealed_worker_widget_target(ctx, group_id, task, existing)
       end
     end
   end
 
-  defp resolve_target_widget_ownership(_target_widget_id, _group_id),
-    do: {:error, {:invalid, "target_widget_id"}}
+  defp ensure_widget_pin_policy_for_loop({:explicit, _}, ctx) do
+    if SalixAgent.CollaborationPolicy.allowed_tool?(ctx, "home.widget.pin") do
+      :ok
+    else
+      {:error, :forbidden}
+    end
+  end
+
+  defp ensure_widget_pin_policy_for_loop(:none, _ctx), do: :ok
+
+  defp authorize_worker_loop_target(ctx, group_id, widget_id) do
+    if Map.get(ctx, :role) == "worker" or Map.get(ctx, "role") == "worker" do
+      case SalixAgent.Tools.HomeWidgets.authorize_widget_write(group_id, widget_id, ctx) do
+        {:ok, _widget} -> :ok
+        {:error, _} = error -> error
+      end
+    else
+      :ok
+    end
+  end
+
+  defp resolve_sealed_worker_widget_target(ctx, group_id, task, _existing) do
+    if (Map.get(ctx, :role) == "worker" or Map.get(ctx, "role") == "worker") and
+         is_binary(group_id) and group_id != "" and
+         SalixAgent.CollaborationPolicy.allowed_tool?(ctx, "home.widget.pin") do
+      case SalixAgent.Tools.HomeWidgets.resolve_sealed_worker_widget_target(ctx, task) do
+        {:ok, widget_id, :full} -> {:ok, widget_id}
+        {:ok, _widget_id, :content_only} -> {:error, :forbidden}
+        :none -> {:ok, nil}
+      end
+    else
+      {:ok, nil}
+    end
+  end
 
   defp apply_widget_ownership(config, nil), do: {:ok, config}
 

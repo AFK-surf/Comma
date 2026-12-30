@@ -1,4 +1,4 @@
-// Computer Use on Windows: Cua Driver (trycua/cua, MIT), which the desktop app carries as native/windows/cua-driver.exe,
+// Point to Ask uses the desktop's local named pipe. Other Windows actions use Cua Driver (trycua/cua, MIT), which the desktop app carries as native/windows/cua-driver.exe,
 // reached over MCP on its stdio. It reads a window through UI Automation and acts on its elements without bringing the
 // app to the front where Windows allows it. The agent sees the same background-mode actions as on macOS: a
 // get_app_state snapshot names the window, and actions address its elements by index and return the new state.
@@ -9,7 +9,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Effect } from "effect";
 import { wall } from "../ops/fibers.ts";
-import { commaSelfTargetError, type DaemonResponse } from "./computer-use.ts";
+import { sendPointToAsk } from "./computer-use-point-to-ask.ts";
+import { commaSelfTargetError, pointToAskPayload, type DaemonResponse } from "./computer-use.ts";
 
 type Result = Record<string, unknown>;
 type Args = Record<string, unknown>;
@@ -26,8 +27,26 @@ class WindowsUserTookControlError extends Error {
 }
 
 /** What a snapshot remembers: the window it read and its elements, by the index the agent sees. */
-type Snapshot = { id: string; pid: number; windowId: number; captureId?: string; treeMarkdown: string; elements: Map<number, Element> };
-type Element = { token: string; actions: string[]; frame?: { x: number; y: number; w: number; h: number } };
+type Frame = { x: number; y: number; w: number; h: number };
+type Snapshot = {
+  id: string; pid: number; windowId: number; captureId?: string; treeMarkdown: string; elements: Map<number, Element>;
+  screen?: { x: number; y: number; scaleX: number; scaleY: number };
+};
+type Element = { token: string; actions: string[]; frame?: Frame; screenFrame?: Frame };
+
+// Cua Driver reports UIA frame in screen pixels. Only screenshot_frame and screenshot x/y need a transform.
+function screenshotToScreen(s: Args): Snapshot["screen"] {
+  const b = s.window_bounds as Args | undefined;
+  const w = s.screenshot_width, h = s.screenshot_height;
+  const positive = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+  if (!b || !Number.isFinite(b.x) || !Number.isFinite(b.y) ||
+      !positive(b.width) || !positive(b.height) || !positive(w) || !positive(h)) return;
+  return { x: Number(b.x), y: Number(b.y), scaleX: b.width / w, scaleY: b.height / h };
+}
+
+function usableFrame(f?: Frame): f is Frame {
+  return !!f && [f.x, f.y, f.w, f.h].every(Number.isFinite) && f.w > 0 && f.h > 0;
+}
 
 // The model's image limits (aligned with server SalixMedia.ImageInput 1536 px cap): the driver scales the screenshot to fit.
 const MAX_IMAGE_DIMENSION = 1536;
@@ -64,7 +83,9 @@ export type WindowsComputerUseDeps = {
   nowMs?(): number;
   /** Idle lease expiry window (default 15 minutes, matching macOS SessionRegistry). */
   idleTimeoutMs?: number;
-  /** Timer for cancellable batch waits (default `wall.after`). */
+  /** The desktop transport, replaceable by a local test endpoint. */
+  connectPointToAsk?: (path: string) => import("node:net").Socket;
+  /** Timer for cancellable batch waits and Point to Ask calls (default `wall.after`). */
   after?(ms: number, f: () => void): () => void;
 };
 
@@ -125,6 +146,11 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
   let activeSessionId: string | null = null;
   let lastActivityAt: number | null = null;
   const cancelWaits = new Set<() => void>();
+  const pendingBridge = new Set<AbortController>();
+  const clearSnapshots = (reason = new Error("Computer Use session ended")) => {
+    snapshots.clear();
+    for (const pending of pendingBridge) pending.abort(reason);
+  };
 
   const assertNotHeld = () => {
     if (deps.isHeld?.()) throw new WindowsUserTookControlError();
@@ -135,7 +161,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     if (nowMs() - lastActivityAt < idleTimeoutMs) return;
     activeSessionId = null;
     lastActivityAt = null;
-    snapshots.clear();
+    clearSnapshots();
   };
 
   const normalizeSession = (sessionId?: string): string | null => {
@@ -153,7 +179,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
 
   const unwatchHold = deps.watchHold?.((held) => {
     if (!held) return;
-    snapshots.clear();
+    clearSnapshots(new WindowsUserTookControlError());
     for (const cancel of [...cancelWaits]) cancel();
   });
 
@@ -217,7 +243,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
       if (typeof item.element_index !== "number" || typeof item.element_token !== "string") continue;
       const frame = item.screenshot_frame as Element["frame"] | undefined;
       const actions = Array.isArray(item.actions) ? item.actions.filter((action): action is string => typeof action === "string") : [];
-      elements.set(item.element_index, { token: item.element_token, actions, ...(frame ? { frame } : {}) });
+      elements.set(item.element_index, { token: item.element_token, actions, frame, screenFrame: item.frame as Frame | undefined });
     }
     const id = `w${++sequence}`;
     const treeMarkdown = String(s.tree_markdown ?? "").trimEnd();
@@ -227,7 +253,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
         : opts.previous && opts.previous.pid === pid && opts.previous.windowId === windowId
           ? opts.previous.captureId
           : undefined;
-    snapshots.set(id, { id, pid, windowId, ...(inheritedCaptureId ? { captureId: inheritedCaptureId } : {}), treeMarkdown, elements });
+    snapshots.set(id, { id, pid, windowId, ...(inheritedCaptureId ? { captureId: inheritedCaptureId } : {}), treeMarkdown, elements, screen: screenshotToScreen(s) });
     for (const old of snapshots.keys()) if (snapshots.size > SNAPSHOTS_KEPT) snapshots.delete(old);
     const diff =
       !opts.full && opts.previous && opts.previous.pid === pid && opts.previous.windowId === windowId
@@ -282,6 +308,37 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     const element = snapshot.elements.get(index);
     if (!element) throw new Error(`element ${index} is not in that snapshot; call get_app_state again`);
     return element;
+  };
+
+  const bridgeRequest = (args: Args): Args => {
+    const payload = pointToAskPayload(args);
+    const { snapshot_id, element_index, ...request } = payload;
+    const { op } = request;
+    if (!snapshot_id || (op !== "hover" && op !== "select" && op !== "select_region")) return request;
+    const snapshot = snapshotOf(payload);
+    if (!Number.isInteger(snapshot.windowId) || snapshot.windowId <= 0 || snapshot.windowId > 0xffffffff) {
+      throw new Error("Invalid snapshot window; call get_app_state again");
+    }
+    request.expectedWindowId = snapshot.windowId;
+    if (op !== "select_region" && element_index != null) {
+      const element = elementOf(snapshot, payload, true)!;
+      const screen = element.screenFrame;
+      if (usableFrame(screen)) return { ...request, coordinateSpace: "physical", x: screen.x + screen.w / 2, y: screen.y + screen.h / 2 };
+      if (!usableFrame(element.frame)) throw new Error(`element ${element_index} has no usable frame; call get_app_state again`);
+      request.x = element.frame.x + element.frame.w / 2;
+      request.y = element.frame.y + element.frame.h / 2;
+    }
+    if (request.x == null) return request;
+    const screen = snapshot.screen;
+    if (!screen) throw new Error("Snapshot has no screenshot geometry; call get_app_state with screenshot=true");
+    request.coordinateSpace = "physical";
+    request.x = screen.x + Number(request.x) * screen.scaleX;
+    request.y = screen.y + Number(request.y) * screen.scaleY;
+    if (op === "select_region") {
+      request.w = Math.max(1, Number(request.w) * screen.scaleX);
+      request.h = Math.max(1, Number(request.h) * screen.scaleY);
+    }
+    return request;
   };
 
   const target = (snapshot: Snapshot) => ({ pid: snapshot.pid, window_id: snapshot.windowId });
@@ -417,7 +474,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     return { ok: true, text: lines.join("\n") };
   };
 
-  const run = async (action: string, args: Args, sessionId?: string): Promise<Result> => {
+  const run = async (action: string, args: Args, signal: AbortSignal, sessionId?: string, runtimeDir = ""): Promise<Result> => {
     const caller = normalizeSession(sessionId);
     switch (action) {
       case "start": {
@@ -431,7 +488,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
             throw new Error("Computer Use is busy with another session; wait for it to finish before starting a new session");
           }
         }
-        snapshots.clear();
+        clearSnapshots();
         // The connection's own session, which every action's cursor is drawn for.
         await tool("start_session", { cursor_theme: { theme_id: CURSOR_THEME } });
         if (caller !== null) {
@@ -451,7 +508,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
         }
         activeSessionId = null;
         lastActivityAt = null;
-        snapshots.clear();
+        clearSnapshots();
         if (driver) await tool("end_session", {}).catch(() => undefined);
         return { ok: true, text: "session stopped" };
       }
@@ -461,6 +518,22 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
       case "list_apps":
       case "list_applications":
         return listApps();
+      case "point_to_ask": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
+        const request = bridgeRequest(args);
+        const pending = new AbortController();
+        pendingBridge.add(pending);
+        try {
+          const abort = AbortSignal.any([signal, pending.signal]);
+          const reply = await sendPointToAsk(runtimeDir, request, abort, after, deps.connectPointToAsk);
+          abort.throwIfAborted();
+          assertNotHeld();
+          return reply;
+        } finally {
+          pendingBridge.delete(pending);
+        }
+      }
       case "get_app_state":
         ensureSessionOwner(caller, "perform actions on");
         assertNotHeld();
@@ -583,9 +656,9 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
   };
 
   /** The `computer_use` method on Windows: failures are results ({ ok: false, error }), as the agent reads them. */
-  const call = (action: string, args: Args, sessionId?: string): Effect.Effect<Result> =>
-    Effect.promise(() =>
-      run(action, args, sessionId).catch((error: unknown) =>
+  const call = (action: string, args: Args, sessionId?: string, runtimeDir?: string): Effect.Effect<Result> =>
+    Effect.promise((signal) =>
+      run(action, args, signal, sessionId, runtimeDir).catch((error: unknown) =>
         error instanceof WindowsUserTookControlError
           ? { ok: false, error_code: error.code, error: error.message }
           : { ok: false, error: error instanceof Error ? error.message : String(error) },
@@ -599,7 +672,7 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     driver = undefined;
     activeSessionId = null;
     lastActivityAt = null;
-    snapshots.clear();
+    clearSnapshots();
     if (open) await (await open.catch(() => undefined))?.close().catch(() => undefined);
   });
 

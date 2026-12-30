@@ -1581,6 +1581,11 @@ export type ModelControlCommand =
       kind: "multiplier";
       row: Models.PackageMultiplier;
       override: Record<string, string> | null;
+    }
+  | {
+      kind: "purchasable";
+      row: Models.PackageMultiplier;
+      purchasable: boolean;
     };
 
 const modelControlBase = "/v1/comma/admin";
@@ -1636,6 +1641,16 @@ function modelControlApi(request: LenientRequest): ModelControlApi {
               version: command.row.version,
               expected_revision: command.row.override_revision,
               credit_multipliers_override: command.override,
+            },
+          });
+        case "purchasable":
+          return request(`${multipliers}/purchasable`, Schema.Unknown, {
+            method: "PUT",
+            body: {
+              ...envelope,
+              package_code: command.row.package_code,
+              version: command.row.version,
+              purchasable: command.purchasable,
             },
           });
       }

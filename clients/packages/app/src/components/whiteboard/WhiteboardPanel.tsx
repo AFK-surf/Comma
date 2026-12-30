@@ -14,7 +14,8 @@
  * - Drag-and-drop image upload + incoming "Open in Whiteboard" queue
  */
 
-import { useCall, type FileSource } from "@comma/core-client";
+import { taskFileOwner } from "@comma/core/chat";
+import { useCall, useTopic, type FileSource } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
@@ -31,6 +32,7 @@ import { toast } from "@comma/ui/components/toast";
 import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import { cx } from "@comma/ui/components/utils";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -69,6 +71,7 @@ import {
   LodImageCache,
   mergeBoards,
   nextZIndex,
+  normalizeVideoMeta,
   parseHlc,
   placeBatchInGrid,
   placeDerivedNode,
@@ -77,6 +80,7 @@ import {
   placeStandaloneNode,
   resolveCanvasBackground,
   resolveFailedToastTargets,
+  localVideoPosterKey,
   screenToWorld,
   stripLocalUploadPlaceholders,
   summarizeActionLabel,
@@ -99,6 +103,7 @@ import {
   type WhiteboardCollabLayerHandle,
 } from "./WhiteboardCollabLayer";
 import {
+  captureLoadedVideoSnapshot,
   classifyWhiteboardFile,
   decodeVideoMetadataAndPoster,
   detectBlobImageMime,
@@ -168,10 +173,12 @@ import {
   setWhiteboardPanelActive,
   subscribeIncomingWhiteboardBatches,
   subscribeIncomingWhiteboardImages,
+  subscribeIncomingVideoPosterPatches,
   syncLoadedWhiteboardIndex,
   whiteboardMediaSourceKey,
   type IncomingWhiteboardBatch,
   type IncomingWhiteboardImage,
+  type IncomingWhiteboardVideoPosterPatch,
 } from "./whiteboardStore";
 import {
   reorderActionToMode,
@@ -574,13 +581,90 @@ function canRetryFailedNode(
   );
 }
 
-/** Stops an offscreen player and frees its decoder and object URL. */
-function disposeVideoEntry(entry: { video: HTMLVideoElement; url: string }): void {
+/** Stops an offscreen player and frees its decoder and object URL (when fallback blob-backed). */
+function disposeVideoEntry(entry: {
+  video: HTMLVideoElement;
+  url: string | null;
+  streamRequestId: string | null;
+}): void {
   entry.video.pause();
   entry.video.removeAttribute("src");
   entry.video.load();
-  URL.revokeObjectURL(entry.url);
+  if (entry.url) URL.revokeObjectURL(entry.url);
 }
+
+/**
+ * Builds the `FileSource` for streaming a whiteboard video via core `fileStream`.
+ * Always binds `task` to the current whiteboard's Task `conversationId` (never
+ * `node.asset.source_conversation_id`) so cross-workspace collaborators authorize
+ * against the board's Task route instead of hitting the owner's private group route.
+ */
+function whiteboardVideoFileSource(
+  groupId: string,
+  boardTaskId: string,
+  path: string
+): FileSource {
+  const task = taskFileOwner(path, boardTaskId) ?? (boardTaskId || undefined);
+  return {
+    source: "group-file",
+    group: groupId,
+    path,
+    ...(task ? { task } : {}),
+  };
+}
+
+interface VideoStreamRequest {
+  requestId: string;
+  ownerId: string;
+  source: FileSource;
+  mimeType: string;
+}
+
+const WhiteboardVideoStreamSubscriber = memo(function WhiteboardVideoStreamSubscriber({
+  requestId,
+  ownerId,
+  source,
+  mimeType,
+  onStatus,
+}: {
+  requestId: string;
+  ownerId: string;
+  source: FileSource;
+  mimeType: string;
+  onStatus: (
+    requestId: string,
+    ownerId: string,
+    result: { status: "ready"; url: string } | { status: "unsupported" | "failed" }
+  ) => void;
+}) {
+  const { value, loading, error } = useTopic({
+    topic: "fileStream",
+    source: JSON.stringify(source),
+    type: mimeType,
+  });
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+  useEffect(() => {
+    if (error) {
+      onStatusRef.current(requestId, ownerId, { status: "failed" });
+      return;
+    }
+    if (!value) {
+      if (!loading) {
+        onStatusRef.current(requestId, ownerId, { status: "unsupported" });
+      }
+      return;
+    }
+    if (value.status === "ready" && value.url) {
+      onStatusRef.current(requestId, ownerId, { status: "ready", url: value.url });
+      return;
+    }
+    if (value.status === "unsupported" || value.status === "failed") {
+      onStatusRef.current(requestId, ownerId, { status: value.status });
+    }
+  }, [error, loading, ownerId, requestId, value]);
+  return null;
+});
 
 function matchesFocusVisible(el: HTMLElement): boolean {
   try {
@@ -832,7 +916,18 @@ export function WhiteboardPanel({
   );
   /** Active offscreen `<video>` elements by nodeId (for inline playback & frame extraction). */
   const videoElsRef = useRef(
-    new Map<string, { video: HTMLVideoElement; url: string }>()
+    new Map<
+      string,
+      { video: HTMLVideoElement; url: string | null; streamRequestId: string | null }
+    >()
+  );
+  const [videoStreamRequests, setVideoStreamRequests] = useState<
+    readonly VideoStreamRequest[]
+  >([]);
+  const videoStreamSeqRef = useRef(0);
+  const videoStreamWaitersRef = useRef(new Map<string, (url: string | null) => void>());
+  const videoLoadPromisesRef = useRef(
+    new Map<string, Promise<HTMLVideoElement | null>>()
   );
   const playingVideoIdRef = useRef<string | null>(null);
   const [playingVideoId, setPlayingVideoId] = useState<string | null>(null);
@@ -1517,11 +1612,18 @@ export function WhiteboardPanel({
         engine.getDocument().nodes
       );
 
-      if (incoming.blob && incoming.asset.file_path) {
+      if (!isVideo && incoming.blob && incoming.asset.file_path) {
         lodCache.registerBlob(incoming.asset.file_path, incoming.blob);
       }
-      if (incoming.posterBlob && incoming.posterPath) {
-        lodCache.registerBlob(incoming.posterPath, incoming.posterBlob);
+      if (incoming.posterBlob) {
+        if (incoming.posterPath) {
+          lodCache.registerBlob(incoming.posterPath, incoming.posterBlob);
+        } else if (isVideo && incoming.asset.file_path) {
+          lodCache.registerBlob(
+            localVideoPosterKey(incoming.asset.file_path),
+            incoming.posterBlob
+          );
+        }
       }
 
       seqRef.current += 1;
@@ -1597,10 +1699,60 @@ export function WhiteboardPanel({
     [boardId, engine, groupId, lodCache]
   );
 
+  const applyIncomingVideoPosterPatch = useCallback(
+    (patch: IncomingWhiteboardVideoPosterPatch) => {
+      if (effectiveReadOnlyRef.current || !patch.filePath || !patch.posterPath) return;
+      const matches = engine
+        .getDocument()
+        .nodes.filter(
+          (n) =>
+            n.kind === "video" &&
+            n.asset.file_path === patch.filePath &&
+            !n.video?.poster_path
+        );
+      if (matches.length === 0) return;
+      const localKey = localVideoPosterKey(patch.filePath);
+      lodCache.moveAsset(localKey, patch.posterPath);
+      if (patch.posterBlob) {
+        lodCache.registerBlob(patch.posterPath, patch.posterBlob);
+      }
+      const nowMs = uiClock.now();
+      for (const node of matches) {
+        engine.updateNode(
+          node.id,
+          (n) => ({
+            ...n,
+            video: {
+              duration_ms: n.video?.duration_ms ?? 0,
+              ...n.video,
+              poster_path: patch.posterPath,
+            },
+          }),
+          nowMs,
+          false
+        );
+      }
+    },
+    [engine, lodCache]
+  );
+
   useEffect(() => {
     if (!boardReady) return undefined;
-    return subscribeIncomingWhiteboardImages(groupId, boardId, addIncomingImage);
-  }, [addIncomingImage, boardId, boardReady, groupId]);
+    const unsubImages = subscribeIncomingWhiteboardImages(
+      groupId,
+      boardId,
+      addIncomingImage
+    );
+    const unsubPosters = subscribeIncomingVideoPosterPatches(
+      groupId,
+      boardId,
+      applyIncomingVideoPosterPatch
+    );
+    return () => {
+      unsubPosters();
+      unsubImages();
+    };
+  }, [addIncomingImage, applyIncomingVideoPosterPatch, boardId, boardReady, groupId]);
 
   const addIncomingBatch = useCallback(
     (batch: IncomingWhiteboardBatch) => {
@@ -1697,11 +1849,18 @@ export function WhiteboardPanel({
         const isVideo =
           incoming.kind === "video" || incoming.asset.mime_type.startsWith("video/");
 
-        if (incoming.blob && incoming.asset.file_path) {
+        if (!isVideo && incoming.blob && incoming.asset.file_path) {
           lodCache.registerBlob(incoming.asset.file_path, incoming.blob);
         }
-        if (incoming.posterBlob && incoming.posterPath) {
-          lodCache.registerBlob(incoming.posterPath, incoming.posterBlob);
+        if (incoming.posterBlob) {
+          if (incoming.posterPath) {
+            lodCache.registerBlob(incoming.posterPath, incoming.posterBlob);
+          } else if (isVideo && incoming.asset.file_path) {
+            lodCache.registerBlob(
+              localVideoPosterKey(incoming.asset.file_path),
+              incoming.posterBlob
+            );
+          }
         }
 
         seqRef.current += 1;
@@ -1867,7 +2026,9 @@ export function WhiteboardPanel({
                 attIndex
               );
               if (!pinned.path) return;
-              const blob = await boardClient.fetchGroupFileBlob(groupId, pinned.path);
+              const blob = isVid
+                ? null
+                : await boardClient.fetchGroupFileBlob(groupId, pinned.path);
               const resolvedMime = isVid
                 ? inferVideoMimeType(att.fileName || "video.mp4", mime)
                 : blob
@@ -1903,7 +2064,7 @@ export function WhiteboardPanel({
                     viewportSizeRef.current,
                     currentNodes
                   );
-              if (blob) lodCache.registerBlob(pinned.path, blob);
+              if (!isVid && blob) lodCache.registerBlob(pinned.path, blob);
               const nowMs = uiClock.now();
               seqRef.current += 1;
               const nodeId = createWhiteboardId("n", nowMs, seqRef.current);
@@ -1930,6 +2091,16 @@ export function WhiteboardPanel({
                   source_attachment_index: attIndex,
                 },
                 crop: { ...FULL_CROP },
+                ...(isVid
+                  ? {
+                      video: {
+                        duration_ms: 0,
+                        muted: false,
+                        playback_rate: 1,
+                        loop: true,
+                      },
+                    }
+                  : {}),
                 lineage: {
                   parent_node_id: sourceNode ? sourceNode.id : null,
                   source_task_id: conversationId,
@@ -2444,40 +2615,494 @@ export function WhiteboardPanel({
   }, [engine]);
 
   // Sample the 12-frame filmstrip lazily when the editor opens, from its own decoder so
-  // playback never seeks (cached per asset: 0 re-decode on handle drag or reopen)
-  const editorAssetPath =
-    (videoEditorId &&
-      docSnapshot.nodes.find((n) => n.id === videoEditorId)?.asset.file_path) ||
-    null;
+  // playback never seeks (cached per asset: 0 re-decode on handle drag or reopen).
+  // Prefers core `fileStream` so large videos are never downloaded whole into memory.
+  const filmstripNode = videoEditorId
+    ? (docSnapshot.nodes.find((n) => n.id === videoEditorId) ?? null)
+    : null;
+  const editorAssetPath = filmstripNode?.asset.file_path || null;
+  const editorMimeType = filmstripNode
+    ? inferVideoMimeType(
+        filmstripNode.title || filmstripNode.asset.file_path,
+        filmstripNode.asset.mime_type
+      )
+    : "video/mp4";
+
+  const videoMetaSyncedRef = useRef<Set<string>>(new Set());
+  const videoPosterBackfilledRef = useRef<Set<string>>(new Set());
+  const videoWarmupAttemptedRef = useRef<Set<string>>(new Set());
+  const videoWarmupActiveRef = useRef<{ nodeId: string; cancel: () => void } | null>(
+    null
+  );
+  const [videoWarmupTick, setVideoWarmupTick] = useState(0);
+  const videoLifecycleAliveRef = useRef(true);
+
+  const releaseVideoStreamRequest = useCallback(
+    (requestId: string | null | undefined) => {
+      if (!requestId) return;
+      setVideoStreamRequests((prev) =>
+        prev.some((req) => req.requestId === requestId)
+          ? prev.filter((req) => req.requestId !== requestId)
+          : prev
+      );
+      const waiter = videoStreamWaitersRef.current.get(requestId);
+      if (waiter) {
+        videoStreamWaitersRef.current.delete(requestId);
+        waiter(null);
+      }
+    },
+    []
+  );
+
+  const requestVideoStreamUrl = useCallback(
+    (
+      ownerId: string,
+      source: FileSource,
+      mimeType: string
+    ): { requestId: string; promise: Promise<string | null> } => {
+      videoStreamSeqRef.current += 1;
+      const requestId = `${ownerId}#${videoStreamSeqRef.current}`;
+      const promise = new Promise<string | null>((resolve) => {
+        videoStreamWaitersRef.current.set(requestId, resolve);
+        setVideoStreamRequests((prev) => [
+          ...prev,
+          { requestId, ownerId, source, mimeType },
+        ]);
+      });
+      return { requestId, promise };
+    },
+    []
+  );
+
+  const syncVideoMetadata = useCallback(
+    (nodeId: string, video: HTMLVideoElement) => {
+      if (
+        !videoLifecycleAliveRef.current ||
+        effectiveReadOnlyRef.current ||
+        video.readyState < 1 ||
+        !(video.videoWidth > 0) ||
+        !(video.videoHeight > 0) ||
+        videoMetaSyncedRef.current.has(nodeId)
+      ) {
+        return;
+      }
+      const liveNode = engine
+        .getDocument()
+        .nodes.find((n) => n.id === nodeId && n.kind === "video");
+      if (!liveNode) return;
+
+      const realW = Math.max(1, Math.round(video.videoWidth));
+      const realH = Math.max(1, Math.round(video.videoHeight));
+      const realDuration =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? Math.round(video.duration * 1000)
+          : 0;
+      const currentDuration = liveNode.video?.duration_ms ?? 0;
+      const durationMissing = currentDuration <= 0 && realDuration > 0;
+      const durationSkewed =
+        currentDuration > 0 &&
+        realDuration > 0 &&
+        Math.abs(currentDuration - realDuration) > 500 &&
+        (currentDuration > realDuration * 2 || realDuration > currentDuration * 2);
+      const isPlaceholderGeom =
+        liveNode.natural_w <= 1 ||
+        liveNode.natural_h <= 1 ||
+        (liveNode.natural_w === 1280 &&
+          liveNode.natural_h === 720 &&
+          (realW !== 1280 || realH !== 720));
+      const needsNaturalUpdate =
+        liveNode.natural_w !== realW || liveNode.natural_h !== realH;
+
+      videoMetaSyncedRef.current.add(nodeId);
+      if (
+        !durationMissing &&
+        !durationSkewed &&
+        !isPlaceholderGeom &&
+        !needsNaturalUpdate
+      ) {
+        return;
+      }
+
+      engine.updateNode(
+        nodeId,
+        (n) => {
+          let nextX = n.x;
+          let nextY = n.y;
+          let nextW = n.w;
+          let nextH = n.h;
+          const curRatio = n.w / Math.max(1, n.h);
+          const realRatio = realW / Math.max(1, realH);
+          if (isPlaceholderGeom && Math.abs(curRatio - realRatio) > 0.03) {
+            const centerX = n.x + n.w * 0.5;
+            const centerY = n.y + n.h * 0.5;
+            const area = Math.max(1, n.w * n.h);
+            nextW = Math.max(160, Math.round(Math.sqrt(area * realRatio)));
+            nextH = Math.max(90, Math.round(nextW / realRatio));
+            nextX = Math.round(centerX - nextW * 0.5);
+            nextY = Math.round(centerY - nextH * 0.5);
+          }
+
+          const baseVideo = {
+            duration_ms: n.video?.duration_ms ?? 0,
+            ...n.video,
+          };
+          const nextVideo =
+            durationMissing || durationSkewed
+              ? (normalizeVideoMeta({
+                  ...baseVideo,
+                  duration_ms: realDuration,
+                }) ?? { ...baseVideo, duration_ms: realDuration })
+              : baseVideo;
+
+          return {
+            ...n,
+            x: nextX,
+            y: nextY,
+            w: nextW,
+            h: nextH,
+            natural_w: realW,
+            natural_h: realH,
+            video: nextVideo,
+          };
+        },
+        uiClock.now(),
+        false
+      );
+    },
+    [engine]
+  );
+
+  const backfillVideoPoster = useCallback(
+    async (
+      nodeId: string,
+      filePath: string,
+      video: HTMLVideoElement
+    ): Promise<void> => {
+      if (!videoLifecycleAliveRef.current || video.readyState < 2) return;
+      if (!filePath || videoPosterBackfilledRef.current.has(filePath)) return;
+      const liveNode = engine
+        .getDocument()
+        .nodes.find((n) => n.id === nodeId && n.kind === "video");
+      if (!liveNode || liveNode.video?.poster_path) return;
+      videoPosterBackfilledRef.current.add(filePath);
+
+      const snapshot = await captureLoadedVideoSnapshot(video).catch(() => null);
+      if (!videoLifecycleAliveRef.current || !snapshot?.posterBlob) return;
+      const currentNode = engine
+        .getDocument()
+        .nodes.find((n) => n.id === nodeId && n.kind === "video");
+      if (!currentNode || currentNode.video?.poster_path) return;
+
+      const capturedPosterBlob = snapshot.posterBlob;
+      lodCache.registerBlob(localVideoPosterKey(filePath), capturedPosterBlob);
+      rendererRef.current?.requestDraw();
+
+      if (effectiveReadOnlyRef.current) return;
+
+      const posterFileName = `${(currentNode.title || "video").replace(/\.[^.]+$/, "")}-poster.png`;
+      void boardClient
+        .uploadGroupFile(groupId, capturedPosterBlob, posterFileName)
+        .then((uploaded) => {
+          if (
+            !videoLifecycleAliveRef.current ||
+            effectiveReadOnlyRef.current ||
+            !uploaded.path
+          ) {
+            return;
+          }
+          applyIncomingVideoPosterPatch({
+            groupId,
+            boardId,
+            filePath,
+            posterPath: uploaded.path,
+            posterBlob: capturedPosterBlob,
+          });
+        })
+        .catch(() => {
+          /* Keep local poster if upload fails. */
+        });
+    },
+    [applyIncomingVideoPosterPatch, boardClient, boardId, engine, groupId, lodCache]
+  );
+
   useEffect(() => {
     setFilmstripFrames([]);
     if (!editorAssetPath) return undefined;
     let cancelled = false;
+    let streamRequestId: string | null = null;
+    let tempVideo: HTMLVideoElement | null = null;
     void (async () => {
-      const source =
-        lodCache.getBlob(editorAssetPath) ??
-        (await boardClient.fetchGroupFileBlob(groupId, editorAssetPath));
+      let source: Blob | HTMLVideoElement | null = null;
+      if (!boardClient.isGuest) {
+        const req = requestVideoStreamUrl(
+          `filmstrip:${editorAssetPath}`,
+          whiteboardVideoFileSource(groupId, conversationId, editorAssetPath),
+          editorMimeType
+        );
+        streamRequestId = req.requestId;
+        const streamUrl = await req.promise;
+        if (cancelled) {
+          releaseVideoStreamRequest(streamRequestId);
+          streamRequestId = null;
+          return;
+        }
+        if (streamUrl && typeof document !== "undefined") {
+          const video = document.createElement("video");
+          video.crossOrigin = "anonymous";
+          video.muted = true;
+          video.playsInline = true;
+          video.preload = "auto";
+          video.src = streamUrl;
+          tempVideo = video;
+          source = video;
+        } else {
+          streamRequestId = null;
+        }
+      }
+      if (!source) {
+        source = await boardClient.fetchGroupFileBlob(groupId, editorAssetPath);
+      }
       if (cancelled || !source) return;
-      lodCache.registerBlob(editorAssetPath, source);
       const frames = await sampleVideoFilmstrip(
         source,
         VIDEO_EDITOR_FILMSTRIP_FRAMES,
         `${editorAssetPath}#${VIDEO_EDITOR_FILMSTRIP_FRAMES}`
       ).catch(() => []);
       if (!cancelled) setFilmstripFrames(frames);
-    })();
+    })().finally(() => {
+      if (tempVideo) {
+        tempVideo.pause();
+        tempVideo.removeAttribute("src");
+        tempVideo.load();
+        tempVideo = null;
+      }
+      releaseVideoStreamRequest(streamRequestId);
+      streamRequestId = null;
+    });
     return () => {
       cancelled = true;
+      releaseVideoStreamRequest(streamRequestId);
+      streamRequestId = null;
     };
-  }, [editorAssetPath, boardClient, groupId, lodCache]);
+  }, [
+    boardClient,
+    conversationId,
+    editorAssetPath,
+    editorMimeType,
+    groupId,
+    releaseVideoStreamRequest,
+    requestVideoStreamUrl,
+  ]);
 
-  // Cleanup offscreen `<video>` elements on unmount / board switch
+  // Idle serial background streaming warmup for cold/drag/batch/auto-return/legacy videos
+  // missing a poster or duration. Keeps at most 1 temporary decoder active while idle
+  // and 0 active decoders at rest; skipped for Guest sessions (no core `fileStream`).
+  // Lifetime is held in `videoWarmupActiveRef` so `docSnapshot.nodes` updates (including
+  // our own `loadedmetadata` write) do not abort an in-flight warmup before `loadeddata`.
   useEffect(() => {
+    if (
+      !boardReady ||
+      boardClient.isGuest ||
+      playingVideoId !== null ||
+      videoEditorId !== null
+    ) {
+      videoWarmupActiveRef.current?.cancel();
+      return;
+    }
+
+    const active = videoWarmupActiveRef.current;
+    if (active) {
+      if (!docSnapshot.nodes.some((n) => n.id === active.nodeId)) {
+        active.cancel();
+      } else {
+        return;
+      }
+    }
+
+    const candidate = docSnapshot.nodes.find(
+      (n) =>
+        n.kind === "video" &&
+        Boolean(n.asset.file_path) &&
+        !n.pending_task &&
+        !videoWarmupAttemptedRef.current.has(n.asset.file_path) &&
+        ((!n.video?.poster_path &&
+          !lodCache.getBlob(localVideoPosterKey(n.asset.file_path))) ||
+          (n.video?.duration_ms ?? 0) <= 0)
+    );
+    if (!candidate) return;
+
+    const filePath = candidate.asset.file_path;
+    videoWarmupAttemptedRef.current.add(filePath);
+
+    let cancelled = false;
+    let finished = false;
+    let streamRequestId: string | null = null;
+    let tempVideo: HTMLVideoElement | null = null;
+    let cancelTimer: CancelUiTimer | null = null;
+    let removeListeners: (() => void) | null = null;
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      cancelTimer?.();
+      cancelTimer = null;
+      removeListeners?.();
+      removeListeners = null;
+      if (tempVideo) {
+        tempVideo.pause();
+        tempVideo.removeAttribute("src");
+        tempVideo.load();
+        tempVideo = null;
+      }
+      releaseVideoStreamRequest(streamRequestId);
+      streamRequestId = null;
+      if (videoWarmupActiveRef.current === activeHandle) {
+        videoWarmupActiveRef.current = null;
+      }
+      if (!cancelled && videoLifecycleAliveRef.current) {
+        setVideoWarmupTick((t) => t + 1);
+      }
+    };
+
+    const activeHandle = {
+      nodeId: candidate.id,
+      cancel: () => {
+        cancelled = true;
+        finish();
+      },
+    };
+    videoWarmupActiveRef.current = activeHandle;
+
+    void (async () => {
+      const req = requestVideoStreamUrl(
+        `warmup:${candidate.id}`,
+        whiteboardVideoFileSource(groupId, conversationId, filePath),
+        inferVideoMimeType(candidate.title || filePath, candidate.asset.mime_type)
+      );
+      streamRequestId = req.requestId;
+      const streamUrl = await req.promise;
+      if (cancelled || !streamUrl || typeof document === "undefined") {
+        finish();
+        return;
+      }
+
+      const video = document.createElement("video");
+      video.crossOrigin = "anonymous";
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "auto";
+      video.src = streamUrl;
+      tempVideo = video;
+
+      cancelTimer = uiClock.after(5_000, finish);
+
+      const onMeta = () => {
+        if (cancelled || finished) return;
+        syncVideoMetadata(candidate.id, video);
+        const liveNode = engine
+          .getDocument()
+          .nodes.find((n) => n.id === candidate.id && n.kind === "video");
+        if (
+          !liveNode ||
+          Boolean(liveNode.video?.poster_path) ||
+          Boolean(lodCache.getBlob(localVideoPosterKey(filePath)))
+        ) {
+          finish();
+        }
+      };
+      const onData = () => {
+        if (cancelled || finished) return;
+        syncVideoMetadata(candidate.id, video);
+        void backfillVideoPoster(candidate.id, filePath, video).finally(finish);
+      };
+      const onError = () => finish();
+
+      video.addEventListener("loadedmetadata", onMeta, { once: true });
+      video.addEventListener("loadeddata", onData, { once: true });
+      video.addEventListener("error", onError, { once: true });
+      removeListeners = () => {
+        video.removeEventListener("loadedmetadata", onMeta);
+        video.removeEventListener("loadeddata", onData);
+        video.removeEventListener("error", onError);
+      };
+
+      if (video.readyState >= 1) onMeta();
+      if (!finished && video.readyState >= 2) onData();
+    })();
+  }, [
+    backfillVideoPoster,
+    boardClient.isGuest,
+    boardReady,
+    conversationId,
+    docSnapshot.nodes,
+    engine,
+    groupId,
+    lodCache,
+    playingVideoId,
+    releaseVideoStreamRequest,
+    requestVideoStreamUrl,
+    syncVideoMetadata,
+    videoEditorId,
+    videoWarmupTick,
+  ]);
+
+  const handleVideoStreamStatus = useCallback(
+    (
+      requestId: string,
+      ownerId: string,
+      result: { status: "ready"; url: string } | { status: "unsupported" | "failed" }
+    ) => {
+      const waiter = videoStreamWaitersRef.current.get(requestId);
+      if (result.status === "ready") {
+        if (waiter) {
+          videoStreamWaitersRef.current.delete(requestId);
+          waiter(result.url);
+        }
+        const liveEntry = videoElsRef.current.get(ownerId);
+        if (
+          liveEntry &&
+          liveEntry.streamRequestId === requestId &&
+          liveEntry.url === null &&
+          liveEntry.video.getAttribute("src") !== result.url
+        ) {
+          const prevTime = liveEntry.video.currentTime;
+          const wasPlaying = !liveEntry.video.paused && !liveEntry.video.ended;
+          liveEntry.video.crossOrigin = "anonymous";
+          liveEntry.video.src = result.url;
+          if (prevTime > 0) liveEntry.video.currentTime = prevTime;
+          if (wasPlaying) {
+            void liveEntry.video.play().catch(() => {});
+          }
+        }
+        return;
+      }
+      releaseVideoStreamRequest(requestId);
+    },
+    [releaseVideoStreamRequest]
+  );
+
+  // Cleanup offscreen `<video>` elements and fileStream subscriptions on unmount / board switch
+  useEffect(() => {
+    videoLifecycleAliveRef.current = true;
+    videoMetaSyncedRef.current.clear();
+    videoPosterBackfilledRef.current.clear();
+    videoWarmupAttemptedRef.current.clear();
+    videoWarmupActiveRef.current?.cancel();
+    videoWarmupActiveRef.current = null;
     const videos = videoElsRef.current;
+    const waiters = videoStreamWaitersRef.current;
+    const loadPromises = videoLoadPromisesRef.current;
     return () => {
+      videoLifecycleAliveRef.current = false;
+      videoWarmupActiveRef.current?.cancel();
+      videoWarmupActiveRef.current = null;
       playingVideoIdRef.current = null;
       for (const entry of videos.values()) disposeVideoEntry(entry);
       videos.clear();
+      loadPromises.clear();
+      for (const resolve of waiters.values()) resolve(null);
+      waiters.clear();
+      setVideoStreamRequests([]);
     };
   }, [engine]);
 
@@ -2499,80 +3124,193 @@ export function WhiteboardPanel({
   );
 
   // A video gone from the board (deleted, undone, replaced) stops at once and
-  // gives back its decoder and object URL; Undo makes a new one when needed
+  // gives back its decoder, fileStream subscription (even while still opening),
+  // and object URL; Undo makes a new one when needed
   useEffect(() => {
     const videos = videoElsRef.current;
-    if (videos.size === 0) return;
     const live = new Set(docSnapshot.nodes.map((n) => n.id));
     for (const [id, entry] of videos) {
       if (live.has(id)) continue;
       if (playingVideoIdRef.current === id) stopVideoPlayback(id);
       disposeVideoEntry(entry);
       videos.delete(id);
+      releaseVideoStreamRequest(entry.streamRequestId);
     }
-  }, [docSnapshot.nodes, stopVideoPlayback]);
+    setVideoStreamRequests((prev) => {
+      let changed = false;
+      const next: VideoStreamRequest[] = [];
+      for (const req of prev) {
+        const isTransient =
+          req.ownerId.startsWith("filmstrip:") || req.ownerId.startsWith("warmup:");
+        if (!isTransient && !live.has(req.ownerId)) {
+          changed = true;
+          const waiter = videoStreamWaitersRef.current.get(req.requestId);
+          if (waiter) {
+            videoStreamWaitersRef.current.delete(req.requestId);
+            waiter(null);
+          }
+          continue;
+        }
+        next.push(req);
+      }
+      return changed ? next : prev;
+    });
+  }, [docSnapshot.nodes, releaseVideoStreamRequest, stopVideoPlayback]);
 
   const ensureVideoElement = useCallback(
     async (node: WhiteboardNode): Promise<HTMLVideoElement | null> => {
       const existing = videoElsRef.current.get(node.id);
       if (existing) return existing.video;
-      const blob =
-        lodCache.getBlob(node.asset.file_path) ??
-        (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
-      if (!blob) return null;
-      lodCache.registerBlob(node.asset.file_path, blob);
-      // Deleted (or raced by another call) while the blob loaded
-      if (!engine.getDocument().nodes.some((n) => n.id === node.id)) return null;
-      const raced = videoElsRef.current.get(node.id);
-      if (raced) return raced.video;
-      const url = URL.createObjectURL(blob);
-      const video = document.createElement("video");
-      video.playsInline = true;
-      video.preload = "auto";
-      video.muted = Boolean(node.video?.muted);
-      video.playbackRate = node.video?.playback_rate ?? 1;
-      video.src = url;
+      const inflight = videoLoadPromisesRef.current.get(node.id);
+      if (inflight) return inflight;
 
-      video.addEventListener("timeupdate", () => {
-        const liveNode = engine.getDocument().nodes.find((n) => n.id === node.id);
-        const range = effectiveVideoRange(liveNode?.video);
-        const shouldLoop = liveNode?.video?.loop !== false;
-        const curMs = Math.round(video.currentTime * 1000);
-        if (range.endMs > range.startMs && curMs >= range.endMs) {
-          if (shouldLoop) {
+      const loadPromise = (async (): Promise<HTMLVideoElement | null> => {
+        let streamUrl: string | null = null;
+        let streamRequestId: string | null = null;
+        if (!boardClient.isGuest && node.asset.file_path) {
+          const fileSource = whiteboardVideoFileSource(
+            groupId,
+            conversationId,
+            node.asset.file_path
+          );
+          const mimeType = inferVideoMimeType(
+            node.title || node.asset.file_path,
+            node.asset.mime_type
+          );
+          const req = requestVideoStreamUrl(node.id, fileSource, mimeType);
+          streamRequestId = req.requestId;
+          streamUrl = await req.promise;
+          if (!streamUrl) streamRequestId = null;
+        }
+
+        if (!videoLifecycleAliveRef.current) {
+          releaseVideoStreamRequest(streamRequestId);
+          return null;
+        }
+        // Deleted (or raced by another call) while stream/blob resolved
+        if (!engine.getDocument().nodes.some((n) => n.id === node.id)) {
+          releaseVideoStreamRequest(streamRequestId);
+          return null;
+        }
+        const raced = videoElsRef.current.get(node.id);
+        if (raced) {
+          releaseVideoStreamRequest(streamRequestId);
+          return raced.video;
+        }
+
+        let objectUrl: string | null = null;
+        if (!streamUrl) {
+          const blob = await boardClient.fetchGroupFileBlob(
+            groupId,
+            node.asset.file_path
+          );
+          if (
+            !blob ||
+            !videoLifecycleAliveRef.current ||
+            !engine.getDocument().nodes.some((n) => n.id === node.id)
+          ) {
+            return null;
+          }
+          const racedAfterBlob = videoElsRef.current.get(node.id);
+          if (racedAfterBlob) return racedAfterBlob.video;
+          objectUrl = URL.createObjectURL(blob);
+        }
+
+        const video = document.createElement("video");
+        video.playsInline = true;
+        video.preload = "auto";
+        video.muted = Boolean(node.video?.muted);
+        video.playbackRate = node.video?.playback_rate ?? 1;
+        if (streamUrl) {
+          video.crossOrigin = "anonymous";
+          video.src = streamUrl;
+        } else if (objectUrl) {
+          video.src = objectUrl;
+        }
+
+        video.addEventListener("timeupdate", () => {
+          const liveNode = engine.getDocument().nodes.find((n) => n.id === node.id);
+          const range = effectiveVideoRange(liveNode?.video);
+          const shouldLoop = liveNode?.video?.loop !== false;
+          const curMs = Math.round(video.currentTime * 1000);
+          if (range.endMs > range.startMs && curMs >= range.endMs) {
+            if (shouldLoop) {
+              video.currentTime = range.startMs / 1000;
+              setVideoTimeMs(range.startMs);
+            } else {
+              video.currentTime = range.endMs / 1000;
+              setVideoTimeMs(range.endMs);
+              stopVideoPlayback(node.id);
+            }
+          } else {
+            setVideoTimeMs(curMs);
+          }
+          rendererRef.current?.requestDraw();
+        });
+
+        // A finished seek has a new frame for the canvas
+        video.addEventListener("seeked", () => rendererRef.current?.requestDraw());
+
+        video.addEventListener("ended", () => {
+          const liveNode = engine.getDocument().nodes.find((n) => n.id === node.id);
+          const range = effectiveVideoRange(liveNode?.video);
+          const shouldLoop = liveNode?.video?.loop !== false;
+          if (shouldLoop && playingVideoIdRef.current === node.id) {
             video.currentTime = range.startMs / 1000;
             setVideoTimeMs(range.startMs);
+            void video.play().catch(() => stopVideoPlayback(node.id));
           } else {
-            video.currentTime = range.endMs / 1000;
-            setVideoTimeMs(range.endMs);
             stopVideoPlayback(node.id);
           }
-        } else {
-          setVideoTimeMs(curMs);
+        });
+
+        video.addEventListener(
+          "loadedmetadata",
+          () => syncVideoMetadata(node.id, video),
+          { once: true }
+        );
+        video.addEventListener(
+          "loadeddata",
+          () => {
+            rendererRef.current?.requestDraw();
+            syncVideoMetadata(node.id, video);
+            void backfillVideoPoster(node.id, node.asset.file_path, video);
+          },
+          { once: true }
+        );
+
+        videoElsRef.current.set(node.id, {
+          video,
+          url: objectUrl,
+          streamRequestId,
+        });
+        if (video.readyState >= 1) syncVideoMetadata(node.id, video);
+        if (video.readyState >= 2) {
+          void backfillVideoPoster(node.id, node.asset.file_path, video);
         }
-        rendererRef.current?.requestDraw();
-      });
+        return video;
+      })();
 
-      // A finished seek has a new frame for the canvas
-      video.addEventListener("seeked", () => rendererRef.current?.requestDraw());
-
-      video.addEventListener("ended", () => {
-        const liveNode = engine.getDocument().nodes.find((n) => n.id === node.id);
-        const range = effectiveVideoRange(liveNode?.video);
-        const shouldLoop = liveNode?.video?.loop !== false;
-        if (shouldLoop && playingVideoIdRef.current === node.id) {
-          video.currentTime = range.startMs / 1000;
-          setVideoTimeMs(range.startMs);
-          void video.play().catch(() => stopVideoPlayback(node.id));
-        } else {
-          stopVideoPlayback(node.id);
+      videoLoadPromisesRef.current.set(node.id, loadPromise);
+      try {
+        return await loadPromise;
+      } finally {
+        if (videoLoadPromisesRef.current.get(node.id) === loadPromise) {
+          videoLoadPromisesRef.current.delete(node.id);
         }
-      });
-
-      videoElsRef.current.set(node.id, { video, url });
-      return video;
+      }
     },
-    [boardClient, engine, groupId, lodCache, stopVideoPlayback]
+    [
+      backfillVideoPoster,
+      boardClient,
+      conversationId,
+      engine,
+      groupId,
+      releaseVideoStreamRequest,
+      requestVideoStreamUrl,
+      stopVideoPlayback,
+      syncVideoMetadata,
+    ]
   );
 
   const handleToggleVideoPlay = useCallback(
@@ -4362,7 +5100,6 @@ export function WhiteboardPanel({
                 lodCache.registerBlob(posterPath, info.posterBlob);
               }
               if (!isStillPending(nodeId, taskId)) return;
-              lodCache.registerBlob(uploaded.path, file);
               const scale = Math.min(1, 480 / Math.max(1, info.width, info.height));
               const w = Math.max(160, Math.round(info.width * scale));
               const h = Math.max(90, Math.round(info.height * scale));
@@ -4780,33 +5517,10 @@ export function WhiteboardPanel({
             chatMedia.messageId,
             chatMedia.attachmentIndex
           );
-          const blob = await boardClient.fetchGroupFileBlob(groupId, pinned.path);
           if (!isStillPending(placeholderId, taskId)) return;
           const nowMs = uiClock.now();
           if (chatMedia.kind === "video") {
-            const info = blob
-              ? await decodeVideoMetadataAndPoster(blob).catch(() => ({
-                  width: 1280,
-                  height: 720,
-                  durationMs: 0,
-                  posterBlob: null,
-                }))
-              : { width: 1280, height: 720, durationMs: 0, posterBlob: null };
-            let posterPath: string | undefined;
-            if (info.posterBlob) {
-              const posterUp = await boardClient.uploadGroupFile(
-                groupId,
-                info.posterBlob,
-                `${chatMedia.fileName.replace(/\.[^.]+$/, "")}-poster.png`
-              );
-              posterPath = posterUp.path;
-              lodCache.registerBlob(posterPath, info.posterBlob);
-            }
-            if (!isStillPending(placeholderId, taskId)) return;
-            if (blob) lodCache.registerBlob(pinned.path, blob);
-            const scale = Math.min(1, 480 / Math.max(1, info.width, info.height));
-            const w = Math.max(160, Math.round(info.width * scale));
-            const h = Math.max(90, Math.round(info.height * scale));
+            const { w, h } = chatMediaCardSize("video", 1280, 720);
             engine.completePlaceholderNode(
               placeholderId,
               (n) => ({
@@ -4814,8 +5528,8 @@ export function WhiteboardPanel({
                 kind: "video",
                 w,
                 h,
-                natural_w: info.width,
-                natural_h: info.height,
+                natural_w: 1280,
+                natural_h: 720,
                 asset: {
                   file_path: pinned.path,
                   mime_type: inferVideoMimeType(chatMedia.fileName, chatMedia.mimeType),
@@ -4824,8 +5538,7 @@ export function WhiteboardPanel({
                   source_attachment_index: chatMedia.attachmentIndex,
                 },
                 video: {
-                  duration_ms: info.durationMs,
-                  ...(posterPath ? { poster_path: posterPath } : {}),
+                  duration_ms: 0,
                   muted: false,
                   playback_rate: 1,
                   loop: true,
@@ -4841,6 +5554,8 @@ export function WhiteboardPanel({
               isReducedMotionEnabled()
             );
           } else {
+            const blob = await boardClient.fetchGroupFileBlob(groupId, pinned.path);
+            if (!isStillPending(placeholderId, taskId)) return;
             const dims = blob
               ? await measureImageBlobDimensions(blob)
               : { width: 1024, height: 1024 };
@@ -5890,6 +6605,16 @@ export function WhiteboardPanel({
           />
         </CanvasDock>
       )}
+      {videoStreamRequests.map((req) => (
+        <WhiteboardVideoStreamSubscriber
+          key={req.requestId}
+          requestId={req.requestId}
+          ownerId={req.ownerId}
+          source={req.source}
+          mimeType={req.mimeType}
+          onStatus={handleVideoStreamStatus}
+        />
+      ))}
     </div>
   );
 }

@@ -1,0 +1,605 @@
+// Read-only atomic snapshot and per-host safe tombstone pruning for `task_index`.
+// Shared with `host_connects` Salix `task.index` synchronization (`20261230-salix-task-index-contract.md`).
+// Reuses `#9739` `task_index.pion` (`db_ensure_task_index_epoch`, `db_task_index_rev`, `db_meta_get`) as the
+// single source of truth for `meta.task_index_epoch` and `meta.task_index_rev`.
+
+import "sql_db"
+
+pub let TASK_INDEX_EPOCH_META_KEY : String = "task_index_epoch"
+pub let TASK_INDEX_REV_META_KEY : String = "task_index_rev"
+pub let TASK_INDEX_DEVICE_HOST : String = "salix:device"
+pub let TASK_INDEX_OWN_HOST : String = "salix"
+
+/// Explicit host isolation scope for `task_index` reads and tombstone pruning.
+/// Never falls back to full-table reads when a desktop or shared-DB scope is required.
+#derive(Eq)
+pub enum TaskIndexReadScope {
+  /// Desktop workspace instance (`salix:<id>`, where `salix:device` also includes `host IS NULL`).
+  DesktopHost(String)
+  /// Own/Workload Salix sharing `<data_dir>` with desktop instances: strictly `host = 'salix'` only.
+  OwnSalixOnly
+  /// Explicitly exclusive-DB own/Workload Salix (no desktop supervisor shares `<data_dir>`): full table.
+  ExclusiveFull
+}
+
+/// One row from `task_index` as read for `task.index` paging.
+pub struct TaskIndexRow {
+  pub thread : Int64
+  pub rev : Int64
+  pub removed : Bool
+  pub json : String
+}
+
+/// Atomic snapshot of `(epoch, rev, rows)` read in a single SQLite transaction.
+pub struct TaskIndexSnapshot {
+  pub epoch : String
+  pub rev : Int64
+  pub rows : ImmArray[TaskIndexRow]
+}
+
+fn validate_task_index_epoch(epoch : String) -> Result[String, StoreError] {
+  if epoch.length() == 0 || epoch.length() > 64 {
+    return Err(store_err("invalid_task_index_epoch", "meta.task_index_epoch must be non-empty and <= 64 bytes"))
+  }
+  Ok(epoch)
+}
+
+/// Return the store's `task_index_epoch`, delegating initialization to `#9739`
+/// `db_ensure_task_index_epoch` and explicitly validating non-empty bounds.
+pub fn db_task_index_epoch(w : World, db : sql_db::Db) -> Result[String, StoreError] {
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[String, StoreError] {
+      validate_task_index_epoch(db_ensure_task_index_epoch(w, d)?)
+    },
+    sql_err,
+  )
+}
+
+fn validate_read_scope(read_scope : TaskIndexReadScope) -> Result[Unit, StoreError] {
+  match read_scope {
+    TaskIndexReadScope::DesktopHost(h) =>
+    if h.starts_with("salix:") && h.length() > 6 {
+      Ok(())
+    } else {
+      Err(store_err("invalid_host", "scoped task_index reader requires salix:<id> host"))
+    }
+    TaskIndexReadScope::OwnSalixOnly | TaskIndexReadScope::ExclusiveFull => Ok(())
+  }
+}
+
+/// Atomically read `(epoch, rev, rows)` in a single transaction on the caller's `Db`.
+///
+/// Host isolation contract:
+/// - `DesktopHost(h)`: `WHERE rev > ? AND (host = ? OR (host IS NULL AND ? = 'salix:device'))`
+/// - `OwnSalixOnly`: `WHERE rev > ? AND host = 'salix'` (shared-DB own Salix never leaks desktop tasks)
+/// - `ExclusiveFull`: `WHERE rev > ?` (explicit exclusive-DB own/Workload Salix only)
+pub fn db_task_index_snapshot(
+  w : World,
+  db : sql_db::Db,
+  since : Int64,
+  limit : Int,
+  read_scope : TaskIndexReadScope,
+  expected_epoch : Option[String] = None,
+  reset_on_epoch_mismatch : Bool = false,
+) -> Result[TaskIndexSnapshot, StoreError] {
+  validate_read_scope(read_scope)?
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[TaskIndexSnapshot, StoreError] {
+      let epoch = validate_task_index_epoch(db_ensure_task_index_epoch(w, d)?)?
+      let rev = db_task_index_rev(d)?
+      let effective_since = if reset_on_epoch_mismatch {
+        match expected_epoch {
+          Some(ep) if ep == epoch => if since < 0L { 0L } else { since }
+          _ => 0L
+        }
+      } else if since < 0L {
+        0L
+      } else {
+        since
+      }
+      let rows : Array[TaskIndexRow] = []
+      if limit > 0 {
+        match read_scope {
+          TaskIndexReadScope::DesktopHost(h) => {
+            match d.each_row_args(
+              "SELECT thread, rev, removed, json FROM task_index WHERE rev > ?1 AND (host = ?2 OR (host IS NULL AND ?3 = 'salix:device')) ORDER BY rev LIMIT ?4",
+              [
+                sql_db::SqlArg::I64(effective_since),
+                sql_db::SqlArg::Str(h),
+                sql_db::SqlArg::Str(h),
+                sql_db::SqlArg::I64(limit.to_int64()),
+              ],
+              fn(cur : sql_db::RowCursor) {
+                rows.push(
+                  TaskIndexRow::{
+                    thread: cur.raw_i64(0),
+                    rev: cur.raw_i64(1),
+                    removed: cur.raw_i64(2) != 0L,
+                    json: cur.str(3),
+                  },
+                )
+              },
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(sql_err(e))
+            }
+          }
+          TaskIndexReadScope::OwnSalixOnly => {
+            match d.each_row_args(
+              "SELECT thread, rev, removed, json FROM task_index WHERE rev > ?1 AND host = 'salix' ORDER BY rev LIMIT ?2",
+              [sql_db::SqlArg::I64(effective_since), sql_db::SqlArg::I64(limit.to_int64())],
+              fn(cur : sql_db::RowCursor) {
+                rows.push(
+                  TaskIndexRow::{
+                    thread: cur.raw_i64(0),
+                    rev: cur.raw_i64(1),
+                    removed: cur.raw_i64(2) != 0L,
+                    json: cur.str(3),
+                  },
+                )
+              },
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(sql_err(e))
+            }
+          }
+          TaskIndexReadScope::ExclusiveFull => {
+            match d.each_row_args(
+              "SELECT thread, rev, removed, json FROM task_index WHERE rev > ?1 ORDER BY rev LIMIT ?2",
+              [sql_db::SqlArg::I64(effective_since), sql_db::SqlArg::I64(limit.to_int64())],
+              fn(cur : sql_db::RowCursor) {
+                rows.push(
+                  TaskIndexRow::{
+                    thread: cur.raw_i64(0),
+                    rev: cur.raw_i64(1),
+                    removed: cur.raw_i64(2) != 0L,
+                    json: cur.str(3),
+                  },
+                )
+              },
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(sql_err(e))
+            }
+          }
+        }
+      }
+      Ok(TaskIndexSnapshot::{ epoch: epoch, rev: rev, rows: rows.to_imm() })
+    },
+    sql_err,
+  )
+}
+
+/// A single host-scoped safe tombstone delete directive computed inside the actor's prune transaction.
+pub struct TaskIndexPruneTarget {
+  pub read_scope : TaskIndexReadScope
+  pub through : Int64
+  pub include_null_for_exclusive : Bool
+}
+
+struct RegisteredIndexReceiver {
+  mut read_scope : TaskIndexReadScope
+  mut generation : Int64
+  mut token : Int64
+  mut active : Bool
+  mut through : Int64
+}
+
+/// Actor-owned per-`data_dir` multi-receiver tombstone watermark tracker.
+///
+/// Guarantees (P1-2 + P1-3):
+/// - All configured receivers are pre-registered and REMAIN registered when offline/disconnected
+///   (`mark_offline` never removes a receiver; only explicit config removal calls `remove_configured`).
+/// - Restarting/activating a session resets `through = 0` until first ACK on the new `(gen, token)`.
+/// - ACKs are accepted and prune targets executed strictly inside one SQLite transaction on the
+///   `TaskEngine` actor thread, verifying `meta.task_index_epoch == epoch` AND exact
+///   `(receiver_id, active, generation, token)` match before any `DELETE`.
+/// - Tombstones whose ownership cannot be proven (unknown hosts, or `NULL` when shared with desktop
+///   and `salix:device` has not confirmed) are never deleted.
+pub struct TaskIndexPruneTracker {
+  mut epoch : String
+  mut shared_with_desktop : Bool
+  receivers : Map[String, RegisteredIndexReceiver]
+}
+
+pub fn task_index_prune_tracker_new(shared_with_desktop : Bool = false) -> TaskIndexPruneTracker {
+  TaskIndexPruneTracker::{
+    epoch: "",
+    shared_with_desktop: shared_with_desktop,
+    receivers: Map::new(),
+  }
+}
+
+pub fn TaskIndexPruneTracker::set_shared_with_desktop(self : TaskIndexPruneTracker, shared : Bool) -> Unit {
+  if shared {
+    self.shared_with_desktop = true
+  }
+}
+
+/// Pre-register a persistently configured receiver (offline until `activate_session` is called).
+/// Initializes `through = 0` so tombstones belonging to this receiver are never deleted before it confirms.
+pub fn TaskIndexPruneTracker::ensure_configured(
+  self : TaskIndexPruneTracker,
+  receiver_id : String,
+  read_scope : TaskIndexReadScope,
+) -> Unit {
+  if receiver_id == "" || (validate_read_scope(read_scope) is Err(_)) {
+    return
+  }
+  match read_scope {
+    TaskIndexReadScope::DesktopHost(_) | TaskIndexReadScope::OwnSalixOnly =>
+    self.shared_with_desktop = true
+    TaskIndexReadScope::ExclusiveFull => ()
+  }
+  match self.receivers.get(receiver_id) {
+    Some(existing) =>
+    if existing.read_scope != read_scope {
+      existing.read_scope = read_scope
+      existing.through = 0L
+    }
+    None =>
+    self.receivers.set(
+      receiver_id,
+      RegisteredIndexReceiver::{
+        read_scope: read_scope,
+        generation: 0L,
+        token: 0L,
+        active: false,
+        through: 0L,
+      },
+    )
+  }
+}
+
+/// Activate a live sync session `(generation, token)` for `receiver_id`.
+/// Resets `through = 0` before first ACK on the new session and fences older `(generation, token)`.
+pub fn TaskIndexPruneTracker::activate_session(
+  self : TaskIndexPruneTracker,
+  receiver_id : String,
+  read_scope : TaskIndexReadScope,
+  generation : Int64,
+  token : Int64,
+) -> Unit {
+  if receiver_id == "" || generation <= 0L || token <= 0L || (validate_read_scope(read_scope) is Err(_)) {
+    return
+  }
+  match read_scope {
+    TaskIndexReadScope::DesktopHost(_) | TaskIndexReadScope::OwnSalixOnly =>
+    self.shared_with_desktop = true
+    TaskIndexReadScope::ExclusiveFull => ()
+  }
+  match self.receivers.get(receiver_id) {
+    Some(prev) => {
+      if generation < prev.generation || (generation == prev.generation && token < prev.token) {
+        return
+      }
+      prev.read_scope = read_scope
+      prev.generation = generation
+      prev.token = token
+      prev.active = true
+      prev.through = 0L
+    }
+    None =>
+    self.receivers.set(
+      receiver_id,
+      RegisteredIndexReceiver::{
+        read_scope: read_scope,
+        generation: generation,
+        token: token,
+        active: true,
+        through: 0L,
+      },
+    )
+  }
+}
+
+/// Mark a disconnected/downgraded session offline WITHOUT removing the receiver from the tracker.
+/// Late ACKs from the deactivated `(generation, token)` are rejected while the receiver's watermark
+/// continues to protect its tombstones from other receivers.
+pub fn TaskIndexPruneTracker::mark_offline(
+  self : TaskIndexPruneTracker,
+  receiver_id : String,
+  generation : Int64,
+  token : Int64,
+) -> Unit {
+  match self.receivers.get(receiver_id) {
+    Some(cur) if cur.generation == generation && cur.token == token => {
+      cur.active = false
+    }
+    _ => ()
+  }
+}
+
+/// Permanently remove a receiver ONLY when its persistent configuration file has been deleted.
+pub fn TaskIndexPruneTracker::remove_configured(
+  self : TaskIndexPruneTracker,
+  receiver_id : String,
+) -> Unit {
+  let _ = self.receivers.remove(receiver_id)
+}
+
+fn TaskIndexPruneTracker::compute_targets_for_ack(
+  self : TaskIndexPruneTracker,
+  receiver_id : String,
+  generation : Int64,
+  token : Int64,
+  epoch : String,
+  through : Int64,
+) -> Array[TaskIndexPruneTarget] {
+  if receiver_id == "" || epoch == "" || through <= 0L {
+    return []
+  }
+  let rec = match self.receivers.get(receiver_id) {
+    Some(r) => r
+    None => return []
+  }
+  // Strict `(receiver_id, active, generation, token)` verification.
+  if !rec.active || rec.generation != generation || rec.token != token {
+    return []
+  }
+  // Epoch change clears all previous epoch watermarks before applying the new ACK.
+  if self.epoch != epoch {
+    self.epoch = epoch
+    for k in self.receivers.keys() {
+      match self.receivers.get(k) {
+        Some(r) => r.through = 0L
+        None => ()
+      }
+    }
+  }
+  if through > rec.through {
+    rec.through = through
+  }
+
+  let mut has_full = false
+  let mut full_min = 0L
+  let mut has_own = false
+  let mut own_min = 0L
+  let mut has_any_desktop = false
+  let desktop_mins : Map[String, Int64] = Map::new()
+
+  for k in self.receivers.keys() {
+    match self.receivers.get(k) {
+      Some(r) =>
+      match r.read_scope {
+        TaskIndexReadScope::ExclusiveFull => {
+          if !has_full || r.through < full_min {
+            full_min = r.through
+          }
+          has_full = true
+        }
+        TaskIndexReadScope::OwnSalixOnly => {
+          if !has_own || r.through < own_min {
+            own_min = r.through
+          }
+          has_own = true
+        }
+        TaskIndexReadScope::DesktopHost(h) => {
+          has_any_desktop = true
+          match desktop_mins.get(h) {
+            Some(cur_min) => {
+              if r.through < cur_min {
+                desktop_mins.set(h, r.through)
+              }
+            }
+            None => desktop_mins.set(h, r.through)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+
+  let targets : Array[TaskIndexPruneTarget] = []
+  match rec.read_scope {
+    TaskIndexReadScope::DesktopHost(h) => {
+      // Scoped desktop receiver: only ever prune its own host, bounded by any registered
+      // same-host receiver and any registered full-table receiver (online or offline!).
+      let host_min = match desktop_mins.get(h) {
+        Some(v) => v
+        None => 0L
+      }
+      let safe = if has_full {
+        if host_min < full_min { host_min } else { full_min }
+      } else {
+        host_min
+      }
+      if safe > 0L {
+        targets.push(
+          TaskIndexPruneTarget::{
+            read_scope: TaskIndexReadScope::DesktopHost(h),
+            through: safe,
+            include_null_for_exclusive: false,
+          },
+        )
+      }
+    }
+    TaskIndexReadScope::OwnSalixOnly => {
+      // Shared-DB own Salix: only ever prune `host = 'salix'`, bounded by any full-table receiver.
+      let safe = if has_full {
+        if own_min < full_min { own_min } else { full_min }
+      } else {
+        own_min
+      }
+      if safe > 0L {
+        targets.push(
+          TaskIndexPruneTarget::{
+            read_scope: TaskIndexReadScope::OwnSalixOnly,
+            through: safe,
+            include_null_for_exclusive: false,
+          },
+        )
+      }
+    }
+    TaskIndexReadScope::ExclusiveFull => {
+      if full_min > 0L {
+        let salix_safe = if has_own {
+          if own_min < full_min { own_min } else { full_min }
+        } else {
+          full_min
+        }
+        if salix_safe > 0L {
+          // Only prune `host IS NULL` when provably exclusive (NOT shared with desktop and no desktop receivers).
+          let can_prune_null = !self.shared_with_desktop && !has_any_desktop
+          targets.push(
+            TaskIndexPruneTarget::{
+              read_scope: TaskIndexReadScope::ExclusiveFull,
+              through: salix_safe,
+              include_null_for_exclusive: can_prune_null,
+            },
+          )
+        }
+        for h in desktop_mins.keys() {
+          match desktop_mins.get(h) {
+            Some(h_min) => {
+              let safe = if h_min < full_min { h_min } else { full_min }
+              if safe > 0L {
+                targets.push(
+                  TaskIndexPruneTarget::{
+                    read_scope: TaskIndexReadScope::DesktopHost(h),
+                    through: safe,
+                    include_null_for_exclusive: false,
+                  },
+                )
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+  }
+  targets
+}
+
+fn db_exec_prune_target(db : sql_db::Db, target : TaskIndexPruneTarget) -> Result[Int, StoreError] {
+  if target.through <= 0L {
+    return Ok(0)
+  }
+  match target.read_scope {
+    TaskIndexReadScope::DesktopHost(h) => {
+      if h == TASK_INDEX_DEVICE_HOST {
+        match db.run_args(
+          "DELETE FROM task_index WHERE removed = 1 AND rev <= ?1 AND (host = 'salix:device' OR host IS NULL)",
+          [sql_db::SqlArg::I64(target.through)],
+        ) {
+          Ok(n) => Ok(n)
+          Err(e) => Err(sql_err(e))
+        }
+      } else if h.starts_with("salix:") && h.length() > 6 {
+        match db.run_args(
+          "DELETE FROM task_index WHERE removed = 1 AND rev <= ?1 AND host = ?2",
+          [sql_db::SqlArg::I64(target.through), sql_db::SqlArg::Str(h)],
+        ) {
+          Ok(n) => Ok(n)
+          Err(e) => Err(sql_err(e))
+        }
+      } else {
+        Ok(0)
+      }
+    }
+    TaskIndexReadScope::OwnSalixOnly => {
+      match db.run_args(
+        "DELETE FROM task_index WHERE removed = 1 AND rev <= ?1 AND host = 'salix'",
+        [sql_db::SqlArg::I64(target.through)],
+      ) {
+        Ok(n) => Ok(n)
+        Err(e) => Err(sql_err(e))
+      }
+    }
+    TaskIndexReadScope::ExclusiveFull => {
+      if target.include_null_for_exclusive {
+        match db.run_args(
+          "DELETE FROM task_index WHERE removed = 1 AND rev <= ?1 AND (host = 'salix' OR host IS NULL)",
+          [sql_db::SqlArg::I64(target.through)],
+        ) {
+          Ok(n) => Ok(n)
+          Err(e) => Err(sql_err(e))
+        }
+      } else {
+        match db.run_args(
+          "DELETE FROM task_index WHERE removed = 1 AND rev <= ?1 AND host = 'salix'",
+          [sql_db::SqlArg::I64(target.through)],
+        ) {
+          Ok(n) => Ok(n)
+          Err(e) => Err(sql_err(e))
+        }
+      }
+    }
+  }
+}
+
+/// Atomically verify `meta.task_index_epoch == epoch` and `(receiver_id, active, generation, token)`,
+/// advance watermarks, compute safe prune targets, and execute deletions inside a single transaction.
+pub fn db_task_index_ack_and_prune(
+  db : sql_db::Db,
+  tracker : TaskIndexPruneTracker,
+  receiver_id : String,
+  generation : Int64,
+  token : Int64,
+  epoch : String,
+  through : Int64,
+) -> Result[Int, StoreError] {
+  if receiver_id == "" || epoch == "" || through <= 0L {
+    return Ok(0)
+  }
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Int, StoreError] {
+      match db_meta_get(d, TASK_INDEX_EPOCH_META_KEY)? {
+        Some(db_ep) if db_ep != "" && db_ep == epoch => ()
+        _ => return Ok(0)
+      }
+      let targets = tracker.compute_targets_for_ack(receiver_id, generation, token, epoch, through)
+      let mut total = 0
+      for t in targets {
+        total = total + db_exec_prune_target(d, t)?
+      }
+      Ok(total)
+    },
+    sql_err,
+  )
+}
+
+/// Test helper: insert/update a `task_index` row and advance `meta.task_index_rev` in one transaction.
+pub fn Store::upsert_task_index_row_for_test(
+  self : Store,
+  thread : Int64,
+  rev : Int64,
+  removed : Bool,
+  json : String,
+  host : Option[String],
+) -> Result[Unit, StoreError] {
+  self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      let h_arg = match host {
+        Some(h) => sql_db::SqlArg::Str(h)
+        None => sql_db::SqlArg::Null
+      }
+      match d.run_args(
+        "INSERT INTO task_index (thread, rev, json, removed, host) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (thread) DO UPDATE SET rev = excluded.rev, json = excluded.json, removed = excluded.removed, host = excluded.host",
+        [
+          sql_db::SqlArg::I64(thread),
+          sql_db::SqlArg::I64(rev),
+          sql_db::SqlArg::Str(json),
+          sql_db::SqlArg::I64(if removed { 1L } else { 0L }),
+          h_arg,
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let cur_rev = db_task_index_rev(d)?
+      if rev > cur_rev {
+        match d.run_args(
+          "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+          [sql_db::SqlArg::Str(TASK_INDEX_REV_META_KEY), sql_db::SqlArg::Str(rev.to_string())],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+      }
+      Ok(())
+    },
+    sql_err,
+  )
+}

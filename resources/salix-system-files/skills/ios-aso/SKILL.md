@@ -10,7 +10,10 @@ prompt_summary: "Run task-based iOS ASO (repo audit, metadata, keywords, screens
 
 Use this skill when the user asks about an iOS app's App Store page (keywords, title, subtitle, description, screenshots, ratings, reviews, conversion), and after a qualifying iOS Task (rule 1).
 
-The `asc.*` tools live in the hidden `asc` help namespace. Call `help` with `tool: "asc"` to load their schemas before your first call.
+In the internal runtime, use `help({"tool":"asc.public_market"})` directly for public market data.
+For other tools, use `help({"tool":"asc"})` to find names and summaries.
+Read the tool's `input_schema` with its full name before the first call.
+If the session does not expose the required tool, record the coverage gap.
 In the internal LLM runtime, invoke tools with `call(tool="<name>", params={...})`.
 In tool calls, keep tool names, field names, locale codes and commands as they are. Never show them to the user.
 
@@ -139,7 +142,7 @@ Screenshots:
 
 Weekly monitoring after a release uses one Loop Task (read `/.runtime/skills/loop-tasks/SKILL.md`). Each run reads apps, metadata, ratings, reviews, analytics, and IAP offers with `asc.list_apps`, `asc.get_metadata`, `asc.list_reviews`, `asc.get_analytics` (returns Analytics Report Request status and list; reading concrete metric reports requires fetching the generated report instances), and `asc.list_iap`, and reports in a `trend`, `metric` or `feed` card.
 Show reviews in one `feed` card, variant `news`: title "1.0.3 的评价" / "Reviews of 1.0.3", `meta` the average and count in words ("4.8 分，36 条" / "4.8 stars, 36 ratings"), and only the reviews that need action, each with `source` the region and stars in words ("中国区，2 星"), `title` the problem in a few words, `excerpt` one short quote, `status` how many people raised it ("3 人提到"). Leave out draft and version states.
-For a repeated 1–2 star complaint, offer one action named after the fix ("修好录音按钮" / "Fix the record button") that creates an iOS coding Task with the review quotes as evidence; the second action may offer the weekly report ("每周告诉我新评价"). Draft review replies only on request, and send each with `asc.reply_review` only after the user confirms its text.
+For a repeated one-star or two-star complaint, offer one action named after the fix ("修好录音按钮" / "Fix the record button") that creates an iOS coding Task with the review quotes as evidence; the second action may offer the weekly report ("每周告诉我新评价"). Draft review replies only on request, and send each with `asc.reply_review` only after the user confirms its text.
 
 ## Rule 6: TestFlight builds, groups, public link, and testers
 
@@ -154,8 +157,10 @@ When the user asks to check or manage TestFlight (builds, internal/external test
 
 ## Rule 7: Rankings, Discovery analytics, and Sales Reports
 
-- **Category & keyword rankings (no sign-in needed)**: use `asc.public_market` with `action: "category_rankings"` for iPhone and iPad Top 200 category charts, and `action: "keyword_ranks"` for batch keyword positions (`#N` or `>200`).
-- **Discovery analytics**: call `asc.get_analytics` to check whether ongoing analytics reports are enabled, still generating (Apple typically takes 24–48 hours for initial data), or ready. If not enabled and the user wants Discovery analytics turned on, ask for confirmation before calling `asc.enable_analytics`.
+- **Supported languages** appear in `language_codes` for `lookup` and `search`. They do not confirm availability in a country.
+- **App rankings** require no sign-in. Call `asc.public_market` with `action: "category_rankings"`, the two-letter `country` and `app_id`. Use `genre_id: "all"` for the overall chart or omit it for the app's primary category. Check the chart type and category. For ranks below the top ten, `neighbors` shows up to two apps on each side. Read iPhone and iPad separately. Distinguish `feed_updated_at` from the check time (`checked_at`). If the app is absent, report only the verified `chart_size`. Treat `status: "unavailable"` as unknown.
+- **Keyword rankings** require no sign-in. Use `asc.public_market` with `action: "keyword_ranks"` for batch keyword positions.
+- **Discovery analytics**: call `asc.get_analytics` to check whether ongoing analytics reports are enabled, still generating (Apple typically takes 24 to 48 hours for initial data), or ready. If not enabled and the user wants Discovery analytics turned on, ask for confirmation before calling `asc.enable_analytics`.
 - **Sales Reports (downloads, units, proceeds)**: call `asc.get_sales_report` with `days: 30` (or `7`, or a specific `report_date`) to get Last 7 Days / Last 30 Days totals, daily trend series, recent daily units, and proceeds by currency. The account's vendor number is captured automatically during sign-in; never ask the user for a vendor number (if unavailable on an older connection, inspect Sales and Trends in the signed-in browser tab or reconnect). Present figures in a `trend` or `metric` card.
 
 ## Rule 8: App Review, Xcode Cloud, App Information, and App Clip

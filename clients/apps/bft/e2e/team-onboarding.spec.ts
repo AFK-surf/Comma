@@ -181,14 +181,15 @@ function trackConsoleErrors(page: Page) {
 }
 
 async function injectLocale(page: Page, locale: "en" | "zh_Hans") {
-  await page.addInitScript((value) => {
-    document.addEventListener("DOMContentLoaded", () => {
-      const meta = document.createElement("meta");
-      meta.name = "bft-locale";
-      meta.content = value;
-      document.head.appendChild(meta);
+  await page.route("**/*", async (route) => {
+    if (route.request().resourceType() !== "document") return route.fallback();
+    const response = await route.fetch();
+    const meta = `<meta name="bft-locale" content="${locale}" />`;
+    await route.fulfill({
+      response,
+      body: (await response.text()).replace("</head>", `${meta}</head>`),
     });
-  }, locale);
+  });
 }
 
 async function assertNoHorizontalOverflow(page: Page) {
@@ -427,6 +428,19 @@ test("S4 channel picker (desktop light & mobile 390x844 dark) and S5 done stage 
       reportBodies.push(req.body as { connect_id: string; channel_ids: string[] });
       return ok({ triggered: true });
     }
+    if (
+      req.method === "GET" &&
+      req.path === "/orgs/northstar/projects/prj_1/stillfail"
+    ) {
+      return ok({
+        project: { id: "prj_1", name: "Northstar", role: "admin" },
+        days: 30,
+        stations: [],
+        tasks: [],
+        usage: [],
+        takeover: null,
+      });
+    }
     if (req.method === "POST" && req.path === "/onboarding/complete") {
       completeWizardCalls += 1;
       return ok({ redirect: "/orgs/northstar", notice: null });
@@ -447,7 +461,7 @@ test("S4 channel picker (desktop light & mobile 390x844 dark) and S5 done stage 
 
   await desktopPage.goto("/onboarding/team?org=northstar&theme=light");
   await expect(
-    desktopPage.getByRole("heading", { name: "先让 Comma 看一两个频道" })
+    desktopPage.getByRole("heading", { name: "先选一两个频道" })
   ).toBeVisible();
   await expect(desktopPage.getByRole("button", { name: "Slack 已连通" })).toBeVisible();
   await desktopPage.getByRole("checkbox", { name: "#eng" }).click();
@@ -474,10 +488,10 @@ test("S4 channel picker (desktop light & mobile 390x844 dark) and S5 done stage 
     "href",
     "https://slack.com/app_redirect?app=A08K2M4QX7T"
   );
-  await desktopPage.getByRole("button", { name: /顺手连上工具/ }).click();
   await expect(
-    desktopPage.getByRole("link", { name: "连接 Monoid 电脑" })
+    desktopPage.getByRole("link", { name: "团队在用 Monoid？随时可以连上" })
   ).toHaveAttribute("href", "/orgs/northstar/projects/prj_1/stillfail");
+  await expect(desktopPage.getByRole("link", { name: "连接 GitHub" })).toBeVisible();
   expect(completeWizardCalls).toBe(1);
   expect(joinBodies).toEqual([
     { channel_ids: ["C02ENG"], enable_triage: true },
@@ -508,7 +522,7 @@ test("S4 channel picker (desktop light & mobile 390x844 dark) and S5 done stage 
 
   await mobilePage.goto("/onboarding/team?org=northstar&theme=dark");
   await expect(
-    mobilePage.getByRole("heading", { name: "先让 Comma 看一两个频道" })
+    mobilePage.getByRole("heading", { name: "先选一两个频道" })
   ).toBeVisible();
   await expect(mobilePage.getByRole("button", { name: "Slack 已连通" })).toBeVisible();
   // Tap directly on the center of the decorative "+" icon to verify pointer-events pass through to .to-hit
@@ -557,7 +571,10 @@ test("S4 channel picker (desktop light & mobile 390x844 dark) and S5 done stage 
     "href",
     "https://slack.com/app_redirect?app=A08K2M4QX7T"
   );
-  await expect(mobilePage.getByRole("button", { name: /顺手连上工具/ })).toBeVisible();
+  await expect(
+    mobilePage.getByRole("link", { name: "团队在用 Monoid？随时可以连上" })
+  ).toBeVisible();
+  await expect(mobilePage.getByRole("link", { name: "连接 GitHub" })).toBeVisible();
   expect(completeWizardCalls).toBe(1);
   await assertNoHorizontalOverflow(mobilePage);
   await maybeShot(mobilePage, "zanwei-team-onboarding-s5-dark-390x844@3x.png");
@@ -618,6 +635,320 @@ test("missing scope diagnosis shows exact missing scope name on 390x844 mobile",
   await expect(page.getByRole("heading", { name: "还差 1 项权限" })).toBeVisible();
   await expect(page.locator("main").getByText("reactions:write")).toBeVisible();
   await assertNoHorizontalOverflow(page);
+  expect(errors).toEqual([]);
+  await ctx.close();
+});
+
+test("Track 7: S4 -> /stillfail?from=onboarding -> enable Router -> return to S4 -> join with keepalive, non-admin hiding, and custom bot name reload", async ({
+  browser,
+}) => {
+  let takeoverEnabled = false;
+  let joinedCount = 0;
+  let reportCount = 0;
+  let completeWizardCalls = 0;
+  let stillfailRole: "admin" | "member" = "admin";
+  let stations = [
+    {
+      id: "dev_1",
+      name: "Monoid Tokyo",
+      workspace_id: "ws_1",
+      connected: true,
+      connected_at: Date.UTC(2026, 11, 20, 6, 0),
+    },
+  ];
+
+  const handleApi = (req: RecordedRequest) => {
+    if (req.method === "GET" && req.path === "/session") {
+      return ok({
+        user: { id: "u_1", name: "Lin", email: "lin@example.com" },
+        orgs: [{ id: "org_1", slug: "northstar", name: "Northstar", role: "owner" }],
+      });
+    }
+    if (req.method === "GET" && req.path === "/orgs/northstar/context") {
+      return ok({
+        user: { id: "u_1", name: "Lin", email: "lin@example.com" },
+        orgs: [{ slug: "northstar", name: "Northstar" }],
+        org: { slug: "northstar", name: "Northstar", role: "owner" },
+        capabilities: {
+          operations: true,
+          triage: true,
+          data_policy: true,
+          meetings: true,
+          daily_brief: true,
+          settings: true,
+        },
+        projects: [{ id: "prj_1", name: "Northstar" }],
+      });
+    }
+    if (req.method === "GET" && req.path === "/orgs/northstar/overview") {
+      return ok({
+        project_count: 1,
+        used_project_count: 1,
+        conversation_count: 0,
+        token_totals: { input: 0, output: 0, cache_read: 0, cache_write: 0, total: 0 },
+        member_count: 1,
+        runners: { total: 0, online: 0 },
+        projects: [
+          {
+            id: "prj_1",
+            name: "Northstar",
+            conversation_count: 0,
+            token_total: 0,
+            status: "ready",
+            refreshed_at: null,
+          },
+        ],
+        attention: [],
+      });
+    }
+    if (req.method === "GET" && req.path === "/orgs/northstar/onboarding/team") {
+      return ok(
+        onboardingPayload({
+          slack: {
+            status: "installed",
+            connected: true,
+            installed: true,
+            connect_id: "con_slack_1",
+            workspace_name: "Northstar",
+            bot_name: "Northstar AI",
+            install_url: "https://slack.com/oauth/v2/authorize?client_id=1",
+            manifest_create_url: null,
+            missing_scopes: [],
+            scope_status: "known",
+          },
+          milestones: {
+            ...onboardingPayload().milestones,
+            slack_app_configured: {
+              ready: true,
+              status: "installed",
+              connect_id: "con_slack_1",
+              app_id: "A08K2M4QX7T",
+            },
+            slack_oauth_installed: {
+              ready: true,
+              status: "known",
+              workspace_name: "Northstar",
+              missing_scopes: [],
+              scope_status: "known",
+            },
+          },
+        })
+      );
+    }
+    if (
+      req.method === "POST" &&
+      req.path ===
+        "/orgs/northstar/projects/prj_1/connections/slack/con_slack_1/bot-checks"
+    ) {
+      return ok(okBotChecks(joinedCount));
+    }
+    if (
+      req.method === "GET" &&
+      req.path ===
+        "/orgs/northstar/projects/prj_1/connections/slack/con_slack_1/public-channels"
+    ) {
+      return ok(publicChannels);
+    }
+    if (
+      req.method === "GET" &&
+      req.path === "/orgs/northstar/projects/prj_1/stillfail"
+    ) {
+      return ok({
+        project: { id: "prj_1", name: "Northstar", role: stillfailRole },
+        days: 30,
+        stations,
+        tasks: [
+          {
+            id: "st_1:t1",
+            station_id: "st_1",
+            device_id: "dev_1",
+            title: "Hidden during onboarding",
+            url: "https://still.fail/c/t1",
+            status: "running",
+            attention: null,
+            note: null,
+            card_kind: null,
+            waits_for: [],
+            created_by: "lin@example.com",
+            last_activity_at: Date.UTC(2026, 11, 25, 2, 0),
+          },
+        ],
+        usage: [
+          {
+            key: "lin@example.com",
+            calls: 10,
+            input: 1000,
+            cache_read: 0,
+            cache_write: 0,
+            output: 200,
+            cost: 12.34,
+          },
+        ],
+        takeover: {
+          enabled: takeoverEnabled,
+          device_id: takeoverEnabled ? "dev_1" : null,
+          ready: takeoverEnabled,
+          station_ready: true,
+        },
+      });
+    }
+    if (
+      req.method === "PUT" &&
+      req.path === "/orgs/northstar/projects/prj_1/stillfail/takeover"
+    ) {
+      takeoverEnabled = true;
+      return ok({
+        notice: "Monoid now runs this Agent Swarm as its Router.",
+        takeover: {
+          enabled: true,
+          device_id: "dev_1",
+          ready: true,
+          station_ready: true,
+        },
+      });
+    }
+    if (
+      req.method === "POST" &&
+      req.path ===
+        "/orgs/northstar/projects/prj_1/connections/slack/con_slack_1/join-channels"
+    ) {
+      joinedCount = 1;
+      return ok({
+        connect_id: "con_slack_1",
+        triage_enabled: true,
+        results: [
+          {
+            channel_id: "C02ENG",
+            ok: true,
+            name: "eng",
+            is_ext_shared: false,
+            triage_enabled: true,
+            triage_skipped_reason: null,
+            error: null,
+          },
+        ],
+      });
+    }
+    if (
+      req.method === "POST" &&
+      req.path === "/orgs/northstar/projects/prj_1/slack-onboarding-report"
+    ) {
+      reportCount += 1;
+      return ok({ triggered: true });
+    }
+    if (req.method === "POST" && req.path === "/onboarding/complete") {
+      completeWizardCalls += 1;
+      return ok({ redirect: "/orgs/northstar", notice: null });
+    }
+    return undefined;
+  };
+
+  const ctx = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+  });
+  const page = await ctx.newPage();
+  const errors = trackConsoleErrors(page);
+  await injectLocale(page, "zh_Hans");
+  await injectCsrfToken(page);
+  // Spy on fetch keepalive for /onboarding/complete
+  await page.addInitScript(() => {
+    const origFetch = window.fetch.bind(window);
+    (window as unknown as { completeKeepalives: boolean[] }).completeKeepalives = [];
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/onboarding/complete")) {
+        (
+          window as unknown as { completeKeepalives: boolean[] }
+        ).completeKeepalives.push(Boolean(init?.keepalive));
+      }
+      return origFetch(input, init);
+    };
+  });
+  await routeApi(page, handleApi);
+
+  // 1. S4 shows custom bot name + Monoid online state
+  await page.goto("/onboarding/team?org=northstar&theme=light");
+  await expect(page.getByRole("heading", { name: "先选一两个频道" })).toBeVisible();
+  await expect(
+    page.getByText("选好后 Northstar AI 立刻进群，后面都在 Slack 里继续。")
+  ).toBeVisible();
+  await expect(page.getByText("Monoid 已连上，还差一步")).toBeVisible();
+
+  // Reload preserves custom bot name
+  await page.reload();
+  await expect(
+    page.getByText("选好后 Northstar AI 立刻进群，后面都在 Slack 里继续。")
+  ).toBeVisible();
+
+  // 2. Click "去开启" -> /stillfail?from=onboarding (no completeWizard call)
+  await page.getByRole("link", { name: "去开启" }).click();
+  await expect(page).toHaveURL(
+    /\/orgs\/northstar\/projects\/prj_1\/stillfail\?from=onboarding$/
+  );
+  expect(completeWizardCalls).toBe(0);
+
+  // Tasks & Usage are hidden; back button is visible
+  await expect(page.getByText("Hidden during onboarding")).toHaveCount(0);
+  await expect(page.getByText("估算金额")).toHaveCount(0);
+  const backBtn = page.getByRole("button", { name: "回到 Slack 开通" });
+  await expect(backBtn).toBeVisible();
+  const bgBeforeRouter = await backBtn.evaluate(
+    (el) => window.getComputedStyle(el).backgroundColor
+  );
+
+  // 3. Turn on Router takeover -> back button elevates to solid primary background
+  await page
+    .locator("label")
+    .filter({ has: page.getByRole("switch", { name: "用 Monoid 作为 Router" }) })
+    .click();
+  await page.getByRole("dialog").getByRole("button", { name: "开启" }).click();
+  await expect(page.getByText("已接管 Router")).toBeVisible();
+  await expect(backBtn).not.toHaveCSS("background-color", bgBeforeRouter);
+  await expect(backBtn).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+
+  // 4. Click back -> returns to /onboarding/team?org=northstar with "已由 Monoid 接管"
+  await backBtn.click();
+  await expect(page).toHaveURL(/\/onboarding\/team\?org=northstar$/);
+  await expect(page.getByText("已由 Monoid 接管")).toBeVisible();
+  await expect(
+    page.getByText("选好后 Northstar AI 立刻进群，后面都在 Slack 里继续。")
+  ).toBeVisible();
+
+  // 5. Select channel & join -> 1 onboarding report + completeWizard with keepalive: true
+  await page.getByRole("checkbox", { name: "#eng" }).click();
+  const completeResp = page.waitForResponse(
+    (res) =>
+      res.request().method() === "POST" &&
+      res.url().includes("/dashboard/api/v1/onboarding/complete")
+  );
+  await page.getByRole("button", { name: "加入所选频道（1）" }).click();
+  await expect(page.getByRole("heading", { name: "已进 1 个频道" })).toBeVisible();
+  await completeResp;
+  expect(reportCount).toBe(1);
+  expect(completeWizardCalls).toBe(1);
+  const keepalives = await page.evaluate(
+    () => (window as unknown as { completeKeepalives: boolean[] }).completeKeepalives
+  );
+  expect(keepalives).toEqual([true]);
+
+  // 6. Non-admin S4 hides action link
+  joinedCount = 0;
+  takeoverEnabled = false;
+  stillfailRole = "member";
+  stations = [
+    {
+      id: "dev_1",
+      name: "Monoid Tokyo",
+      workspace_id: "ws_1",
+      connected: true,
+      connected_at: Date.UTC(2026, 11, 20, 6, 0),
+    },
+  ];
+  await page.goto("/onboarding/team?org=northstar&theme=light");
+  await expect(page.getByText("Monoid 已连上，还差一步")).toBeVisible();
+  await expect(page.getByRole("link", { name: "去开启" })).toHaveCount(0);
+
   expect(errors).toEqual([]);
   await ctx.close();
 });

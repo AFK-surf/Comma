@@ -103,6 +103,7 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
       tenant_id: "ten1_hwl",
       role: role,
       guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
       home_spaces_enabled: true,
       acting: {:person, %{"provider" => "internal", "conversation_id" => "cnv1_hwl"}, "msg_hwl_1"}
     }
@@ -232,49 +233,85 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
     ws = unique_id("grp1_hwl")
     {:ok, [default_space]} = HomeSpaces.list(ws)
 
-    widget_id = unique_widget_id()
-    loop = create_owned_loop!(ws, widget_id)
-    sched = create_owned_schedule!(ws, widget_id)
+    loop_widget_id = unique_widget_id()
+    sched_widget_id = unique_widget_id()
+    loop = create_owned_loop!(ws, loop_widget_id)
+    sched = create_owned_schedule!(ws, sched_widget_id)
 
-    {:ok, widget} =
+    # Binding both a live Loop and a live Schedule onto a single widget is rejected atomically
+    assert {:error, :already_bound} =
+             HomeWidgets.create(ws, %{
+               "id" => loop_widget_id,
+               "space_id" => default_space["id"],
+               "kind" => "custom_ui",
+               "title" => "Dual Source Rejected",
+               "loop_id" => loop["id"],
+               "schedule_id" => sched["id"],
+               "owns_source" => true
+             })
+
+    {:ok, loop_widget} =
       HomeWidgets.create(ws, %{
-        "id" => widget_id,
+        "id" => loop_widget_id,
         "space_id" => default_space["id"],
         "kind" => "custom_ui",
         "title" => "BTC Price Watch",
         "loop_id" => loop["id"],
+        "owns_source" => true
+      })
+
+    {:ok, sched_widget} =
+      HomeWidgets.create(ws, %{
+        "id" => sched_widget_id,
+        "space_id" => default_space["id"],
+        "kind" => "custom_ui",
+        "title" => "Daily Digest Watch",
         "schedule_id" => sched["id"],
         "owns_source" => true
       })
 
-    refute Map.has_key?(widget["state_json"], "_owns_source")
-    assert widget["source_status"] == "active"
+    refute Map.has_key?(loop_widget["state_json"], "_owns_source")
+    assert loop_widget["source_status"] == "active"
+    assert sched_widget["source_status"] == "active"
 
     # Ownership stamped onto both Loop config and Schedule attrs
     {:ok, stamped_loop} = SalixStore.Loops.get(loop["id"])
-    assert stamped_loop["config"]["owned_by_widget_id"] == widget["id"]
+    assert stamped_loop["config"]["owned_by_widget_id"] == loop_widget["id"]
 
     {:ok, stamped_sched} = Schedules.get(sched["id"])
-    assert stamped_sched["owned_by_widget_id"] == widget["id"]
+    assert stamped_sched["owned_by_widget_id"] == sched_widget["id"]
 
-    # Concurrent delete: exactly one wins, pauses Loop & Schedule atomically
-    results =
+    # Concurrent delete on loop_widget: exactly one wins, pauses Loop atomically
+    loop_results =
       1..4
-      |> Task.async_stream(fn _ -> HomeWidgets.delete_with_meta(ws, widget["id"]) end,
+      |> Task.async_stream(fn _ -> HomeWidgets.delete_with_meta(ws, loop_widget["id"]) end,
         max_concurrency: 4
       )
       |> Enum.map(fn {:ok, res} -> res end)
 
-    oks = Enum.filter(results, &match?({:ok, _}, &1))
-    not_founds = Enum.filter(results, &(&1 == {:error, :not_found}))
-    assert length(oks) == 1
-    assert length(not_founds) == 3
+    loop_oks = Enum.filter(loop_results, &match?({:ok, _}, &1))
+    loop_not_founds = Enum.filter(loop_results, &(&1 == {:error, :not_found}))
+    assert length(loop_oks) == 1
+    assert length(loop_not_founds) == 3
 
-    [{:ok, meta}] = oks
-    assert meta["deleted"] == true
-    assert meta["paused_loop_id"] == loop["id"]
-    assert meta["paused_schedule_id"] == sched["id"]
-    refute Map.has_key?(meta, "shared_loop_still_active")
+    [{:ok, loop_meta}] = loop_oks
+    assert loop_meta["deleted"] == true
+    assert loop_meta["paused_loop_id"] == loop["id"]
+    refute Map.has_key?(loop_meta, "shared_loop_still_active")
+
+    # Concurrent delete on sched_widget: exactly one wins, pauses Schedule atomically
+    sched_results =
+      1..4
+      |> Task.async_stream(fn _ -> HomeWidgets.delete_with_meta(ws, sched_widget["id"]) end,
+        max_concurrency: 4
+      )
+      |> Enum.map(fn {:ok, res} -> res end)
+
+    sched_oks = Enum.filter(sched_results, &match?({:ok, _}, &1))
+    assert length(sched_oks) == 1
+    [{:ok, sched_meta}] = sched_oks
+    assert sched_meta["deleted"] == true
+    assert sched_meta["paused_schedule_id"] == sched["id"]
 
     # Loop is atomically paused and immediately rejects in-flight notifications
     {:ok, paused_loop} = SalixStore.Loops.get(loop["id"])
@@ -288,7 +325,7 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
     {:ok, paused_sched} = Schedules.get(sched["id"])
     assert paused_sched["status"] == "paused"
     assert paused_sched["paused_by"] == "widget_archived"
-    assert paused_sched["paused_by_widget_id"] == widget["id"]
+    assert paused_sched["paused_by_widget_id"] == sched_widget["id"]
     assert is_integer(paused_sched["paused_at"])
 
     {:ok, due} = Schedules.due_candidates(SystemsClock.system_time(:millisecond) + 60_000)
@@ -298,16 +335,26 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
     assert FakeSourceLifecycle.events() == [{:release_after_pause, loop["agent_id"], loop["id"]}]
 
     # Undo (same-ID create) atomically restores Loop & Schedule with 100% intact checkpoint
-    {:ok, restored} =
+    {:ok, restored_loop_widget} =
       HomeWidgets.create(ws, %{
-        "id" => widget["id"],
+        "id" => loop_widget["id"],
         "space_id" => default_space["id"],
         "kind" => "custom_ui",
         "title" => "BTC Price Watch"
       })
 
-    assert restored["id"] == widget["id"]
-    assert restored["source_status"] == "active"
+    {:ok, restored_sched_widget} =
+      HomeWidgets.create(ws, %{
+        "id" => sched_widget["id"],
+        "space_id" => default_space["id"],
+        "kind" => "custom_ui",
+        "title" => "Daily Digest Watch"
+      })
+
+    assert restored_loop_widget["id"] == loop_widget["id"]
+    assert restored_loop_widget["source_status"] == "active"
+    assert restored_sched_widget["id"] == sched_widget["id"]
+    assert restored_sched_widget["source_status"] == "active"
 
     {:ok, resumed_loop} = SalixStore.Loops.get(loop["id"])
     assert resumed_loop["status"] == "active"
@@ -401,22 +448,33 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
     SystemsRuntime.put_env(:salix_agent, :loop_task_owner_mod, FakeTaskOwner)
 
     task_conv_id = unique_id("cnv1_task")
-    widget_id = unique_widget_id()
-    loop = create_owned_loop!(ws, widget_id, %{"task_conversation_id" => task_conv_id})
-    sched = create_owned_schedule!(ws, widget_id)
+    loop_widget_id = unique_widget_id()
+    sched_widget_id = unique_widget_id()
+    loop = create_owned_loop!(ws, loop_widget_id, %{"task_conversation_id" => task_conv_id})
+    sched = create_owned_schedule!(ws, sched_widget_id)
 
-    {:ok, widget} =
+    {:ok, loop_widget} =
       HomeWidgets.create(ws, %{
-        "id" => widget_id,
+        "id" => loop_widget_id,
         "space_id" => default_space["id"],
         "kind" => "custom_ui",
-        "title" => "Expiring Monitor",
+        "title" => "Expiring Loop Monitor",
         "loop_id" => loop["id"],
+        "owns_source" => true
+      })
+
+    {:ok, sched_widget} =
+      HomeWidgets.create(ws, %{
+        "id" => sched_widget_id,
+        "space_id" => default_space["id"],
+        "kind" => "custom_ui",
+        "title" => "Expiring Schedule Monitor",
         "schedule_id" => sched["id"],
         "owns_source" => true
       })
 
-    assert {:ok, _} = HomeWidgets.delete_with_meta(ws, widget["id"])
+    assert {:ok, _} = HomeWidgets.delete_with_meta(ws, loop_widget["id"])
+    assert {:ok, _} = HomeWidgets.delete_with_meta(ws, sched_widget["id"])
 
     # Within the 10-minute grace window: nothing is reaped
     assert :ok = SalixAgent.Loops.reap_widget_archived_sources()
@@ -532,8 +590,22 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
         "title" => "Worker Bound Monitor"
       })
 
-    loop = create_owned_loop!(ws, widget["id"])
-    worker_ctx = Map.put(ctx_for(ws, "worker"), :target_widget_id, widget["id"])
+    worker_ctx =
+      ctx_for(ws, "worker")
+      |> Map.put(:session_id, unique_id("ses1_hwl_proj"))
+      |> Map.put(:trusted_origins, [
+        %{
+          "provider" => "internal",
+          "source" => "home_widget_refresh",
+          "target_widget_id" => widget["id"]
+        }
+      ])
+
+    loop =
+      create_owned_loop!(ws, widget["id"], %{
+        "agent_id" => worker_ctx.agent_id,
+        "session_id" => worker_ctx.session_id
+      })
 
     # Worker binds loop_id with owns_source: true via home.widget.update
     updated_resp =
@@ -1196,8 +1268,19 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
       agent_id: agent_id,
       session_id: session_id,
       role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
       conversation_id: task_conv_1,
-      task_conversation_id: task_conv_1
+      task_conversation_id: task_conv_1,
+      trusted_origins: [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_conv_1,
+          "target_widget_id" => w1["id"]
+        }
+      ]
     }
 
     assert {:ok, %{"loop_id" => ^l1_id}} =
@@ -1241,8 +1324,19 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
       agent_id: agent_id,
       session_id: session_id,
       role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
       conversation_id: task_conv_2,
-      task_conversation_id: task_conv_2
+      task_conversation_id: task_conv_2,
+      trusted_origins: [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_conv_2,
+          "target_widget_id" => w2["id"]
+        }
+      ]
     }
 
     assert {:ok, %{"loop_id" => ^l2_id}} =
@@ -1491,5 +1585,2112 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
 
         calls
     end
+  end
+
+  test "request_task_loop and Loops.create auto-bind HomeWidget, preserve ownership on restart, and enforce bind guards" do
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    SalixAgent.TestSupport.configure_control_fixtures!()
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+    end)
+
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    ws = SalixStore.Ids.new_group_id(tenant_id)
+    other_ws = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(ws, %{"name" => "Auto Bind Home"})
+    SalixAgent.TestSupport.create_control_group!(other_ws, %{"name" => "Other Home"})
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws, %{
+        "name" => "AutoBindWorker",
+        "role" => "worker"
+      })
+
+    agent_id = agent["agent_id"]
+    session_id = SalixStore.Ids.new_session_id()
+    elf_ab = <<0x7F, ?E, ?L, ?F, 1, 1>>
+    {:ok, ev} = SalixAgent.AgentWorkspace.prepare_write(agent_id, "/loops/ab.elf", elf_ab)
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(
+        agent_id,
+        "ab:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{},
+        [ev]
+      )
+
+    {:ok, [sp]} = HomeSpaces.list(ws)
+    {:ok, [other_sp]} = HomeSpaces.list(other_ws)
+
+    {:ok, w_pending} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Shanghai Weather"
+      })
+
+    {:ok, w_create} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "PR Status"
+      })
+
+    {:ok, w_legacy} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Legacy Unlinked"
+      })
+
+    {:ok, w_other} =
+      HomeWidgets.create(other_ws, %{
+        "space_id" => other_sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Cross Workspace"
+      })
+
+    # 1. request_task_loop rejects cross-workspace target_widget_id atomically (no orphan row)
+    xws_conv = unique_id("cnv1_ab_xws")
+
+    assert {:error, :not_found} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => xws_conv,
+               "trigger" => %{"every_minutes" => 15},
+               "target_widget_id" => w_other["id"]
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [xws_conv])
+
+    # 2. request_task_loop with target_widget_id stamps ownership and auto-binds widget immediately
+    task_conv_1 = unique_id("cnv1_ab_1")
+
+    assert {:ok, %{"loop_id" => l1_id}} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => task_conv_1,
+               "trigger" => %{"every_minutes" => 15},
+               "target_widget_id" => w_pending["id"]
+             })
+
+    {:ok, bound_w1} = HomeWidgets.get(ws, w_pending["id"])
+    assert bound_w1["loop_id"] == l1_id
+    assert bound_w1["source_loop_task_id"] == task_conv_1
+    assert bound_w1["source_conversation_id"] == task_conv_1
+
+    # 3. Loops.create with target_widget_id auto-binds widget without a separate home.widget.update
+    task_conv_2 = unique_id("cnv1_ab_2")
+
+    {:ok, %{"loop_id" => l2_id}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_conv_2,
+        "trigger" => %{"every_minutes" => 15}
+      })
+
+    task_ctx_2 = %{
+      agent_id: agent_id,
+      session_id: session_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: task_conv_2,
+      task_conversation_id: task_conv_2,
+      trusted_origins: [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_conv_2,
+          "target_widget_id" => w_create["id"]
+        }
+      ]
+    }
+
+    assert {:ok, %{"loop_id" => ^l2_id}} =
+             SalixAgent.Loops.create(task_ctx_2, %{
+               "path" => "/loops/ab.elf",
+               "config" => %{},
+               "target_widget_id" => w_create["id"]
+             })
+
+    {:ok, bound_w2} = HomeWidgets.get(ws, w_create["id"])
+    assert bound_w2["loop_id"] == l2_id
+    assert bound_w2["source_loop_task_id"] == task_conv_2
+
+    # 4. Loops.create falls back to sealed trusted_origin target_widget_id when omitted
+    task_conv_3 = unique_id("cnv1_ab_3")
+
+    {:ok, %{"loop_id" => l3_id}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_conv_3,
+        "trigger" => %{"every_minutes" => 15}
+      })
+
+    task_ctx_3 = %{
+      agent_id: agent_id,
+      session_id: session_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: task_conv_3,
+      task_conversation_id: task_conv_3,
+      trusted_origins: [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_conv_3,
+          "target_widget_id" => w_legacy["id"]
+        }
+      ]
+    }
+
+    assert {:ok, %{"loop_id" => ^l3_id}} =
+             SalixAgent.Loops.create(task_ctx_3, %{
+               "path" => "/loops/ab.elf",
+               "config" => %{}
+             })
+
+    {:ok, bound_w3} = HomeWidgets.get(ws, w_legacy["id"])
+    assert bound_w3["loop_id"] == l3_id
+    assert bound_w3["source_loop_task_id"] == task_conv_3
+
+    # 5. Restarting an ended widget-owned Loop via request_task_loop preserves owned_by_widget_id
+    #    and rebinds home_widgets.loop_id to the new Loop ID
+    assert {:ok, _} = SalixAgent.Loops.end_loop(l3_id, "max_runs")
+
+    assert {:ok, %{"loop_id" => l3_restarted_id}} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => task_conv_3,
+               "trigger" => %{"every_minutes" => 30}
+             })
+
+    assert l3_restarted_id != l3_id
+    {:ok, rebound_w3} = HomeWidgets.get(ws, w_legacy["id"])
+    assert rebound_w3["loop_id"] == l3_restarted_id
+    assert rebound_w3["source_loop_task_id"] == task_conv_3
+
+    # 6. A different Task's request_task_loop MUST NOT silently kill an existing pending Loop (:already_bound),
+    #    and an independent active Loop is also protected (:already_bound)
+    task_conv_replace = unique_id("cnv1_ab_rep")
+
+    assert {:error, :already_bound} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => task_conv_replace,
+               "trigger" => %{"every_minutes" => 10},
+               "target_widget_id" => w_pending["id"]
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [task_conv_replace])
+
+    assert {:ok, %{"loop_id" => ^l1_id, "source_loop_task_id" => ^task_conv_1}} =
+             HomeWidgets.get(ws, w_pending["id"])
+
+    assert {:ok, %{"status" => "pending"}} = SalixStore.Loops.get(l1_id)
+
+    # Cross-source guard: card with an ended Loop + an active Schedule rejects binding a new Loop
+    {:ok, w_ended_plus_sched} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Ended Loop Plus Active Schedule"
+      })
+
+    ended_conv = unique_id("cnv1_ab_es")
+
+    {:ok, %{"loop_id" => l_ended_first}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => ended_conv,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w_ended_plus_sched["id"]
+      })
+
+    assert {:ok, _} = SalixAgent.Loops.end_loop(l_ended_first, "max_runs")
+
+    sched_now = SystemsClock.system_time(:millisecond)
+    sched_takeover_id = unique_id("sch1_takeover")
+
+    {:ok, _} =
+      SalixStore.Schedules.create(
+        %{
+          "id" => sched_takeover_id,
+          "receiver" => "agent",
+          "agent_id" => agent_id,
+          "session_id" => session_id,
+          "prompt" => "takeover schedule",
+          "interval_minutes" => 20,
+          "status" => "active",
+          "payload" => %{"agent_group_id" => ws},
+          "created_at" => sched_now,
+          "updated_at" => sched_now
+        },
+        sched_now + 60_000
+      )
+
+    {:ok, _} =
+      HomeWidgets.update(ws, w_ended_plus_sched["id"], %{"schedule_id" => sched_takeover_id})
+
+    # Attaching a live Schedule to a card with an ended Loop clears the dead loop_id pointer automatically
+    assert {:ok, %{"loop_id" => nil, "schedule_id" => ^sched_takeover_id}} =
+             HomeWidgets.get(ws, w_ended_plus_sched["id"])
+
+    # Even if a legacy row still carried both an ended loop_id and an active schedule_id, bind_or_restart_loop rejects it
+    SalixStore.Repo.query!(
+      "UPDATE home_widgets SET loop_id = $1 WHERE workspace_id = $2 AND id = $3",
+      [l_ended_first, ws, w_ended_plus_sched["id"]]
+    )
+
+    conflict_conv = unique_id("cnv1_ab_es_new")
+
+    assert {:error, :already_bound} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => conflict_conv,
+               "trigger" => %{"every_minutes" => 15},
+               "target_widget_id" => w_ended_plus_sched["id"]
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [conflict_conv])
+
+    independent_loop = create_loop!(ws)
+
+    {:ok, w_indep} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Shared Loop Card",
+        "loop_id" => independent_loop["id"]
+      })
+
+    indep_task_conv = unique_id("cnv1_ab_indep")
+
+    assert {:error, :already_bound} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => indep_task_conv,
+               "trigger" => %{"every_minutes" => 10},
+               "target_widget_id" => w_indep["id"]
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [indep_task_conv])
+
+    # 7. request_task_loop atomically rejects soft-archived and deleted widgets with zero orphan rows
+    SalixStore.Repo.query!(
+      "UPDATE home_widgets SET phase = 'archived' WHERE id = $1",
+      [w_pending["id"]]
+    )
+
+    archived_task_conv = unique_id("cnv1_ab_arch")
+
+    assert {:error, :widget_archived} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => archived_task_conv,
+               "trigger" => %{"every_minutes" => 10},
+               "target_widget_id" => w_pending["id"]
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [archived_task_conv])
+
+    assert {:ok, _} = HomeWidgets.delete_with_meta(ws, w_pending["id"])
+    deleted_task_conv = unique_id("cnv1_ab_del")
+
+    assert {:error, :widget_archived} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => deleted_task_conv,
+               "trigger" => %{"every_minutes" => 10},
+               "target_widget_id" => w_pending["id"]
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [deleted_task_conv])
+
+    missing_task_conv = unique_id("cnv1_ab_missing")
+
+    assert {:error, :not_found} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => missing_task_conv,
+               "trigger" => %{"every_minutes" => 10},
+               "target_widget_id" => unique_widget_id()
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [missing_task_conv])
+
+    {:ok, layout} = HomeWidgets.get_layout(ws)
+    by_id = Map.new(layout["widgets"], &{&1["id"], &1})
+
+    assert by_id[w_create["id"]]["loop_id"] == l2_id
+    assert by_id[w_create["id"]]["source_loop_task_id"] == task_conv_2
+    assert by_id[w_legacy["id"]]["loop_id"] == l3_restarted_id
+    assert by_id[w_legacy["id"]]["source_loop_task_id"] == task_conv_3
+  end
+
+  test "shared Loop protection on replace, multi-widget migration on restart, and widget_archived pending Loop activation block" do
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    SalixAgent.TestSupport.configure_control_fixtures!()
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+    end)
+
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    ws = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(ws, %{"name" => "Shared Loop & Pending Archive"})
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws, %{
+        "name" => "SharedWorker",
+        "role" => "worker"
+      })
+
+    agent_id = agent["agent_id"]
+    session_id = SalixStore.Ids.new_session_id()
+
+    {:ok, ev} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        agent_id,
+        "/loops/sh.elf",
+        <<0x7F, ?E, ?L, ?F, 1, 1>>
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(
+        agent_id,
+        "sh:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{},
+        [ev]
+      )
+
+    {:ok, [sp]} = HomeSpaces.list(ws)
+    {:ok, sp2} = HomeSpaces.create(ws, %{"name" => "Shared Space"})
+
+    # 1. Two cards (W1, W2) in different spaces share one widget-owned Loop L1: replacing W1's Loop does NOT kill L1 (W2 still uses it)
+    {:ok, w1} =
+      HomeWidgets.create(ws, %{"space_id" => sp["id"], "kind" => "custom_ui", "title" => "W1"})
+
+    task_shared = unique_id("cnv1_sh_1")
+
+    {:ok, %{"loop_id" => l_shared}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_shared,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w1["id"]
+      })
+
+    {:ok, w2} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp2["id"],
+        "kind" => "custom_ui",
+        "title" => "W2",
+        "loop_id" => l_shared
+      })
+
+    assert w1["id"] != w2["id"]
+
+    # Another Task's request_task_loop cannot silently replace W1's pending Loop
+    task_w1_new = unique_id("cnv1_sh_rep")
+
+    assert {:error, :already_bound} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => task_w1_new,
+               "trigger" => %{"every_minutes" => 10},
+               "target_widget_id" => w1["id"]
+             })
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [task_w1_new])
+
+    # Explicit Router replacement (allow_replace_owned: true) swaps W1's Loop to l_w1_new,
+    # keeps l_shared alive because W2 still references it, and transfers owned_by_widget_id -> W2
+    router_replace_ctx = %{
+      agent_id: agent_id,
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: ws,
+      tenant_id: tenant_id,
+      role: "router",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true
+    }
+
+    replaced_loop =
+      Jason.decode!(
+        SalixAgent.Tools.Loops.create(
+          %{
+            "path" => "/loops/sh.elf",
+            "every_minutes" => 10,
+            "target_widget_id" => w1["id"]
+          },
+          router_replace_ctx
+        )
+      )
+
+    l_w1_new = replaced_loop["loop_id"]
+    assert l_w1_new != l_shared
+    assert {:ok, %{"loop_id" => ^l_w1_new}} = HomeWidgets.get(ws, w1["id"])
+
+    # Ownership of l_shared transferred from W1 to W2, so activating l_shared never steals W1 or ends l_w1_new!
+    assert {:ok, %{"status" => "pending", "config" => %{"owned_by_widget_id" => owned_after}}} =
+             SalixStore.Loops.get(l_shared)
+
+    assert owned_after == w2["id"]
+
+    worker_ctx_shared = %{
+      agent_id: agent_id,
+      session_id: session_id,
+      group_id: ws,
+      tenant_id: tenant_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: task_shared,
+      task_conversation_id: task_shared
+    }
+
+    activated_shared =
+      Jason.decode!(
+        SalixAgent.Tools.Loops.create(%{"path" => "/loops/sh.elf"}, worker_ctx_shared)
+      )
+
+    assert activated_shared["loop_id"] == l_shared
+    assert activated_shared["status"] == "active"
+    assert {:ok, %{"loop_id" => ^l_w1_new}} = HomeWidgets.get(ws, w1["id"])
+    assert {:ok, %{"status" => "active"}} = SalixStore.Loops.get(l_w1_new)
+    assert {:ok, %{"loop_id" => ^l_shared}} = HomeWidgets.get(ws, w2["id"])
+
+    # 1b. Active Task B Loop on W_guard: 1-shot Task A Worker authorized on W_guard CANNOT replace Task B's Loop via loop.create
+    {:ok, w_guard} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Active Task B Card"
+      })
+
+    task_b = unique_id("cnv1_sh_tb")
+
+    {:ok, %{"loop_id" => l_task_b}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_b,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w_guard["id"]
+      })
+
+    worker_ctx_b = %{
+      agent_id: agent_id,
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: ws,
+      tenant_id: tenant_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: task_b,
+      task_conversation_id: task_b
+    }
+
+    assert %{"loop_id" => ^l_task_b, "status" => "active"} =
+             Jason.decode!(
+               SalixAgent.Tools.Loops.create(%{"path" => "/loops/sh.elf"}, worker_ctx_b)
+             )
+
+    # 1-shot Task A Worker has sealed target_widget_id on W_guard, tries to call loop.create(target_widget_id: W_guard)
+    task_a_oneshot = unique_id("cnv1_sh_ta")
+
+    worker_ctx_a = %{
+      agent_id: agent_id,
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: ws,
+      tenant_id: tenant_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: task_a_oneshot,
+      task_conversation_id: task_a_oneshot,
+      trusted_origins: [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_a_oneshot,
+          "target_widget_id" => w_guard["id"]
+        }
+      ]
+    }
+
+    assert_raise RuntimeError, ~r/forbidden/, fn ->
+      SalixAgent.Tools.Loops.create(
+        %{
+          "path" => "/loops/sh.elf",
+          "every_minutes" => 10,
+          "target_widget_id" => w_guard["id"]
+        },
+        worker_ctx_a
+      )
+    end
+
+    assert {:ok, %{"status" => "active"}} = SalixStore.Loops.get(l_task_b)
+    assert {:ok, %{"loop_id" => ^l_task_b}} = HomeWidgets.get(ws, w_guard["id"])
+
+    # 1c. Manually paused Loop (paused_by: "user") is protected from auto-replacement
+    assert {:ok, _} =
+             SalixAgent.Loops.pause(
+               %{agent_id: agent_id, session_id: worker_ctx_b.session_id, task: task_b},
+               l_task_b,
+               "user"
+             )
+
+    task_replace_paused = unique_id("cnv1_sh_rp")
+
+    assert {:error, :already_bound} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => task_replace_paused,
+               "trigger" => %{"every_minutes" => 10},
+               "target_widget_id" => w_guard["id"]
+             })
+
+    assert {:ok, %{"status" => "paused", "paused_by" => "user"}} = SalixStore.Loops.get(l_task_b)
+
+    # 2. Restarting an ended shared Loop migrates ALL active referencing widgets (W3 and W4) to the new Loop ID
+    {:ok, w3} =
+      HomeWidgets.create(ws, %{"space_id" => sp["id"], "kind" => "custom_ui", "title" => "W3"})
+
+    task_mig = unique_id("cnv1_sh_mig")
+
+    {:ok, %{"loop_id" => l_mig_old}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_mig,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w3["id"]
+      })
+
+    {:ok, w4} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp2["id"],
+        "kind" => "custom_ui",
+        "title" => "W4",
+        "loop_id" => l_mig_old
+      })
+
+    assert w3["id"] != w4["id"]
+
+    assert {:ok, _} = SalixAgent.Loops.end_loop(l_mig_old, "max_runs")
+
+    assert {:ok, %{"loop_id" => l_mig_new}} =
+             SalixAgent.Loops.request_task_loop(%{
+               "tenant_id" => tenant_id,
+               "group_id" => ws,
+               "agent_id" => agent_id,
+               "task_conversation_id" => task_mig,
+               "trigger" => %{"every_minutes" => 30}
+             })
+
+    assert l_mig_new != l_mig_old
+    assert {:ok, %{"loop_id" => ^l_mig_new}} = HomeWidgets.get(ws, w3["id"])
+    assert {:ok, %{"loop_id" => ^l_mig_new}} = HomeWidgets.get(ws, w4["id"])
+
+    # 3. widget_archived paused pending Loop rejects BOTH Worker loop.create AND Loops.resume; Undo unblocks
+    {:ok, w_pa} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Pending Archive Card"
+      })
+
+    task_pa = unique_id("cnv1_sh_pa")
+
+    {:ok, %{"loop_id" => l_pa}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_pa,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w_pa["id"]
+      })
+
+    assert {:ok, %{"paused_loop_id" => ^l_pa}} = HomeWidgets.delete_with_meta(ws, w_pa["id"])
+
+    assert {:ok, %{"status" => "paused", "paused_by" => "widget_archived"}} =
+             SalixStore.Loops.get(l_pa)
+
+    worker_ctx_pa = %{
+      agent_id: agent_id,
+      session_id: session_id,
+      group_id: ws,
+      tenant_id: tenant_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: task_pa,
+      task_conversation_id: task_pa,
+      trusted_origins: [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_pa,
+          "target_widget_id" => w_pa["id"]
+        }
+      ]
+    }
+
+    assert_raise RuntimeError, ~r/target widget is archived/, fn ->
+      SalixAgent.Tools.Loops.create(%{"path" => "/loops/sh.elf"}, worker_ctx_pa)
+    end
+
+    assert {:error, :widget_archived} =
+             SalixAgent.Loops.resume(
+               %{agent_id: agent_id, session_id: session_id, task: task_pa},
+               l_pa
+             )
+
+    # loop.pause and pause_until_device MUST NOT overwrite paused_by: "widget_archived"
+    assert_raise RuntimeError, ~r/widget was archived/, fn ->
+      SalixAgent.Tools.Loops.pause(%{"loop_id" => l_pa}, worker_ctx_pa)
+    end
+
+    assert {:error, :widget_archived} =
+             SalixAgent.Loops.pause_until_device(
+               %{agent_id: agent_id, session_id: session_id, task: task_pa},
+               l_pa,
+               "dev1_test"
+             )
+
+    assert {:ok, %{"status" => "paused", "paused_by" => "widget_archived"}} =
+             SalixStore.Loops.get(l_pa)
+
+    # Undo restores the widget and reactivates the Loop so Worker loop.create succeeds
+    assert {:ok, _restored} =
+             HomeWidgets.create(ws, %{
+               "id" => w_pa["id"],
+               "space_id" => sp["id"],
+               "kind" => "custom_ui",
+               "title" => "Pending Archive Card",
+               "loop_id" => l_pa
+             })
+
+    activated =
+      Jason.decode!(SalixAgent.Tools.Loops.create(%{"path" => "/loops/sh.elf"}, worker_ctx_pa))
+
+    assert activated["loop_id"] == l_pa
+    assert activated["status"] == "active"
+
+    # Re-archive and verify reaper still reaps expired widget_archived Loop once grace window elapses
+    assert {:ok, %{"paused_loop_id" => ^l_pa}} = HomeWidgets.delete_with_meta(ws, w_pa["id"])
+    past_ms = SystemsClock.system_time(:millisecond) - 700_000
+
+    SalixStore.Repo.query!(
+      "UPDATE agent_loops SET config = jsonb_set(config, '{paused_at}', to_jsonb($1::bigint)) WHERE id = $2",
+      [past_ms, l_pa]
+    )
+
+    assert :ok = SalixAgent.Loops.reap_widget_archived_sources()
+
+    assert {:ok, %{"status" => "ended", "ended_reason" => "widget_archived"}} =
+             SalixStore.Loops.get(l_pa)
+  end
+
+  test "shared delete/rebind transfers owner, live binding supersedes stale trusted_origin, sealed worker fails closed, and max_runs final refresh succeeds while cancelled fails" do
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    ws = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(ws, %{"name" => "R3F"})
+    {:ok, [sp]} = HomeSpaces.list(ws)
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws, %{
+        "name" => "R3FWorker",
+        "role" => "worker"
+      })
+
+    agent_id = agent["agent_id"]
+    session_id = SalixStore.Ids.new_session_id()
+
+    {:ok, ev_r3f} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        agent_id,
+        "/loops/r3f.elf",
+        <<0x7F, ?E, ?L, ?F, 1, 1>>
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(
+        agent_id,
+        "hwl-r3f:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{},
+        [ev_r3f]
+      )
+
+    # 1. Shared Loop: deleting or rebinding primary widget transfers owned_by_widget_id to remaining sharer,
+    #    and Worker loop.create still activates cleanly against the remaining sharer.
+    {:ok, w_primary} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Primary"
+      })
+
+    {:ok, w_secondary} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Secondary"
+      })
+
+    task_shared = unique_id("cnv1_r3f_sh")
+
+    {:ok, %{"loop_id" => shared_lid}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_shared,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w_primary["id"]
+      })
+
+    {:ok, _} = HomeWidgets.update(ws, w_secondary["id"], %{"loop_id" => shared_lid})
+
+    assert {:ok, %{"shared_loop_still_active" => true}} =
+             HomeWidgets.delete_with_meta(ws, w_primary["id"])
+
+    {:ok, transferred_loop} = SalixStore.Loops.get(shared_lid)
+    assert transferred_loop["config"]["owned_by_widget_id"] == w_secondary["id"]
+
+    worker_shared_ctx = %{
+      agent_id: agent_id,
+      session_id: session_id,
+      group_id: ws,
+      tenant_id: tenant_id,
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      conversation_id: task_shared,
+      task_conversation_id: task_shared
+    }
+
+    activated_shared =
+      Jason.decode!(
+        SalixAgent.Tools.Loops.create(%{"path" => "/loops/r3f.elf"}, worker_shared_ctx)
+      )
+
+    assert activated_shared["loop_id"] == shared_lid
+    assert activated_shared["status"] == "active"
+
+    # Shared Schedule: rebinding primary widget via HomeWidgets.update transfers owned_by_widget_id to sharer
+    {:ok, ws_primary} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Sched Primary"
+      })
+
+    {:ok, ws_sharer} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Sched Sharer"
+      })
+
+    shared_sched = create_owned_schedule!(ws, ws_primary["id"])
+    {:ok, _} = HomeWidgets.update(ws, ws_primary["id"], %{"schedule_id" => shared_sched["id"]})
+    {:ok, _} = HomeWidgets.update(ws, ws_sharer["id"], %{"schedule_id" => shared_sched["id"]})
+    {:ok, _} = HomeWidgets.update(ws, ws_primary["id"], %{"schedule_id" => nil})
+
+    {:ok, transferred_sched} = Schedules.get(shared_sched["id"])
+    assert transferred_sched["owned_by_widget_id"] == ws_sharer["id"]
+
+    # 2. Card rebound to Task B's live Loop rejects old Loop Task Worker holding stale trusted_origin["target_widget_id"]
+    stale_loop_task = unique_id("cnv1_r3f_stale_loop")
+
+    {:ok, %{"loop_id" => stale_old_lid}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => stale_loop_task,
+        "trigger" => %{"every_minutes" => 15}
+      })
+
+    assert {:ok, _} = SalixAgent.Loops.end_loop(stale_old_lid, "max_runs")
+
+    stale_loop_worker_ctx =
+      Map.merge(worker_shared_ctx, %{
+        conversation_id: stale_loop_task,
+        task_conversation_id: stale_loop_task,
+        session_id: SalixStore.Ids.new_session_id(),
+        trusted_origins: [
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => stale_loop_task,
+            "target_widget_id" => w_secondary["id"]
+          }
+        ]
+      })
+
+    assert %{"error" => "forbidden"} =
+             Jason.decode!(
+               WidgetTool.widget_update(
+                 %{"widget_id" => w_secondary["id"], "title" => "Stale Hijack"},
+                 stale_loop_worker_ctx
+               )
+             )
+
+    assert %{"error" => "forbidden"} =
+             Jason.decode!(
+               WidgetTool.widget_pin(
+                 %{"widget_id" => w_secondary["id"], "title" => "Stale Pin Hijack"},
+                 stale_loop_worker_ctx
+               )
+             )
+
+    # 3. Worker with sealed target_widget_id failing/conflicting fails closed on loop.create (never creates independent Loop)
+    stale_task = unique_id("cnv1_r3f_stale")
+
+    stale_worker_ctx =
+      Map.merge(worker_shared_ctx, %{
+        conversation_id: stale_task,
+        task_conversation_id: stale_task,
+        session_id: SalixStore.Ids.new_session_id(),
+        trusted_origins: [
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => stale_task,
+            "target_widget_id" => w_secondary["id"]
+          }
+        ]
+      })
+
+    assert_raise RuntimeError, ~r/already bound/, fn ->
+      SalixAgent.Tools.Loops.create(
+        %{"path" => "/loops/r3f.elf", "every_minutes" => 15},
+        stale_worker_ctx
+      )
+    end
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [stale_task])
+
+    archived_sealed_ctx =
+      put_in(
+        stale_worker_ctx,
+        [:trusted_origins],
+        [
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => stale_task,
+            "target_widget_id" => w_primary["id"]
+          }
+        ]
+      )
+
+    assert_raise RuntimeError, ~r/archived/, fn ->
+      SalixAgent.Tools.Loops.create(
+        %{"path" => "/loops/r3f.elf", "every_minutes" => 15},
+        archived_sealed_ctx
+      )
+    end
+
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [stale_task])
+
+    # 4. max_runs: 2 two-run test: delayed 1st-run source is rejected after 2nd run ends the Loop,
+    #    exact final 2nd-run source refreshes cleanly, whereas end_loop("cancelled") blocks refresh.
+    {:ok, w_maxruns} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "MaxRuns Card"
+      })
+
+    task_mr = unique_id("cnv1_r3f_mr")
+
+    {:ok, %{"loop_id" => mr_lid}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_mr,
+        "trigger" => %{"every_minutes" => 15},
+        "max_runs" => 2,
+        "target_widget_id" => w_maxruns["id"]
+      })
+
+    mr_worker_ctx = %{
+      worker_shared_ctx
+      | conversation_id: task_mr,
+        task_conversation_id: task_mr,
+        session_id: SalixStore.Ids.new_session_id()
+    }
+
+    _ = Jason.decode!(SalixAgent.Tools.Loops.create(%{"path" => "/loops/r3f.elf"}, mr_worker_ctx))
+    {:ok, mr_active} = SalixStore.Loops.get(mr_lid)
+    mr_inc = mr_active["incarnation"]
+
+    src_run_1 = "loop:#{mr_lid}:tick1"
+    src_run_2 = "loop:#{mr_lid}:tick2"
+
+    # Run 1 keeps Loop active; Run 2 hits max_runs: 2 -> status: "ended", ended_reason: "max_runs"
+    assert :ok = SalixAgent.Loops.record_run(mr_lid, mr_inc, src_run_1)
+    assert :ok = SalixAgent.Loops.record_run(mr_lid, mr_inc, src_run_2)
+    {:ok, mr_ended} = SalixStore.Loops.get(mr_lid)
+    assert mr_ended["status"] == "ended"
+    assert mr_ended["ended_reason"] == "max_runs"
+    assert mr_ended["last_run_source"] == src_run_2
+
+    # Delayed Run 1 wake MUST NOT overwrite card after Run 2 ended the Loop
+    mr_delayed_run1_ctx =
+      mr_worker_ctx
+      |> Map.put(:trusted_origins, [
+        %{
+          "provider" => "loop",
+          "loop_id" => mr_lid,
+          "loop_incarnation" => mr_inc,
+          "source_message_id" => src_run_1,
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_mr
+        }
+      ])
+
+    {_delayed_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Delayed run 1 summary",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Delayed Run 1 Stale Refresh",
+            "children" => [%{"type" => "text", "text" => "Should NOT land"}]
+          }
+        },
+        mr_delayed_run1_ctx
+      )
+
+    {:ok, after_delayed_w} = HomeWidgets.get(ws, w_maxruns["id"])
+    assert is_nil(get_in(after_delayed_w, ["ui_payload", "view", "title"]))
+
+    # Final Run 2 wake batched with a human acting origin SUCCEEDS (human source_message_id never pollutes Loop sources)
+    mr_human_batched_ctx =
+      mr_worker_ctx
+      |> Map.put(
+        :acting,
+        {:person, %{"provider" => "internal", "source_actor_type" => "person"}, "msg_human_batch"}
+      )
+      |> Map.put(:trusted_origins, [
+        %{
+          "provider" => "internal",
+          "source_actor_type" => "person",
+          "source_message_id" => "msg_human_batch"
+        },
+        %{
+          "provider" => "loop",
+          "loop_id" => mr_lid,
+          "loop_incarnation" => mr_inc,
+          "source_message_id" => src_run_2,
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_mr
+        }
+      ])
+
+    {mr_human_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Final max_runs batched with human",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Final MaxRuns Human Batch",
+            "children" => [%{"type" => "text", "text" => "Done with human"}]
+          }
+        },
+        mr_human_batched_ctx
+      )
+
+    assert %{"ui_ref" => _} = Jason.decode!(mr_human_json)
+    {:ok, refreshed_human_w} = HomeWidgets.get(ws, w_maxruns["id"])
+
+    assert get_in(refreshed_human_w, ["ui_payload", "view", "title"]) ==
+             "Final MaxRuns Human Batch"
+
+    # Penultimate Run 1 + Final Run 2 batched together (same incarnation, two source_message_ids) SUCCEEDS
+    mr_dual_wake_ctx =
+      mr_worker_ctx
+      |> Map.put(:trusted_origins, [
+        %{
+          "provider" => "loop",
+          "loop_id" => mr_lid,
+          "loop_incarnation" => mr_inc,
+          "source_message_id" => src_run_1,
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_mr
+        },
+        %{
+          "provider" => "loop",
+          "loop_id" => mr_lid,
+          "loop_incarnation" => mr_inc,
+          "source_message_id" => src_run_2,
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_mr
+        }
+      ])
+
+    {mr_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Final max_runs summary",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Final MaxRuns Refresh",
+            "children" => [%{"type" => "text", "text" => "Done"}]
+          }
+        },
+        mr_dual_wake_ctx
+      )
+
+    assert %{"ui_ref" => _} = Jason.decode!(mr_json)
+
+    {:ok, refreshed_mr_w} = HomeWidgets.get(ws, w_maxruns["id"])
+    assert get_in(refreshed_mr_w, ["ui_payload", "view", "title"]) == "Final MaxRuns Refresh"
+
+    # Cancelled Loop rejects stale refresh
+    {:ok, w_cancel} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Cancel Card"
+      })
+
+    task_cancel = unique_id("cnv1_r3f_can")
+
+    {:ok, %{"loop_id" => can_lid}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_cancel,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w_cancel["id"]
+      })
+
+    can_worker_ctx = %{
+      worker_shared_ctx
+      | conversation_id: task_cancel,
+        task_conversation_id: task_cancel,
+        session_id: SalixStore.Ids.new_session_id()
+    }
+
+    _ =
+      Jason.decode!(SalixAgent.Tools.Loops.create(%{"path" => "/loops/r3f.elf"}, can_worker_ctx))
+
+    {:ok, can_active} = SalixStore.Loops.get(can_lid)
+    can_inc = can_active["incarnation"] || 1
+    assert {:ok, _} = SalixAgent.Loops.end_loop(can_lid, "cancelled")
+
+    can_wake_ctx =
+      Map.put(can_worker_ctx, :trusted_origins, [
+        %{
+          "provider" => "loop",
+          "loop_id" => can_lid,
+          "loop_incarnation" => can_inc,
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_cancel
+        }
+      ])
+
+    {can_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Cancelled refresh summary",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Cancelled Stale Refresh",
+            "children" => [%{"type" => "text", "text" => "Should NOT land"}]
+          }
+        },
+        can_wake_ctx
+      )
+
+    assert %{"ui_ref" => _} = Jason.decode!(can_json)
+
+    {:ok, untouched_cancel_w} = HomeWidgets.get(ws, w_cancel["id"])
+    assert is_nil(get_in(untouched_cancel_w, ["ui_payload", "view", "title"]))
+  end
+
+  defmodule OwnershipTransferRaceLoopsStore do
+    @moduledoc false
+    def list_by_tasks(group_id, tasks) do
+      res = SalixStore.Loops.list_by_tasks(group_id, tasks)
+
+      case SystemsRuntime.PersistentTerm.get({__MODULE__, :hook}, nil) do
+        fun when is_function(fun, 0) ->
+          SystemsRuntime.PersistentTerm.erase({__MODULE__, :hook})
+          fun.()
+
+        _ ->
+          :ok
+      end
+
+      res
+    end
+
+    def get(id), do: SalixStore.Loops.get(id)
+    def update(id, fun), do: SalixStore.Loops.update(id, fun)
+    def put_task_request(rec, opts), do: SalixStore.Loops.put_task_request(rec, opts)
+  end
+
+  test "one-shot delegated worker can edit content of live-bound widget while old Loop task and source mutations remain forbidden; Loops.create fences concurrent ownership transfer" do
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    ws = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(ws, %{"name" => "R5"})
+    {:ok, [sp]} = HomeSpaces.list(ws)
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws, %{
+        "name" => "R5Worker",
+        "role" => "worker"
+      })
+
+    agent_id = agent["agent_id"]
+
+    {:ok, w_live} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Live Monitored Card"
+      })
+
+    # Bind live Loop owned by Task A
+    task_a = unique_id("cnv1_r5_ta")
+
+    {:ok, %{"loop_id" => lid_a}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_a,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w_live["id"]
+      })
+
+    # Part 1: One-shot delegated Worker WITH sealed home_widget_write_mode: "content_only"
+    # can perform content-only update/pin/ui.create(pin), but CANNOT mutate layout/lifecycle/source fields or create Loop.
+    task_oneshot = unique_id("cnv1_r5_oneshot")
+
+    oneshot_ctx = %{
+      agent_id: agent_id,
+      tenant_id: tenant_id,
+      group_id: ws,
+      role: "worker",
+      conversation_id: task_oneshot,
+      task_conversation_id: task_oneshot,
+      session_id: SalixStore.Ids.new_session_id(),
+      home_spaces_enabled: true,
+      collaboration_policy: :ordinary,
+      guest_policy: :ordinary,
+      trusted_origins: [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => task_oneshot,
+          "target_widget_id" => w_live["id"],
+          "home_widget_write_mode" => "content_only"
+        }
+      ]
+    }
+
+    assert %{"widget" => %{"title" => "Restyled by One-Shot Worker"}} =
+             Jason.decode!(
+               WidgetTool.widget_update(
+                 %{"widget_id" => w_live["id"], "title" => "Restyled by One-Shot Worker"},
+                 oneshot_ctx
+               )
+             )
+
+    {ui_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Restyled UI",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Restyled Surface",
+            "children" => [%{"type" => "text", "text" => "Polished"}]
+          },
+          "pin" => %{"widget_id" => w_live["id"], "title" => "Restyled Pin"}
+        },
+        oneshot_ctx
+      )
+
+    assert %{"pinned" => true} = Jason.decode!(ui_json)
+
+    # Layout, lifecycle, and source-mutating calls by one-shot content_only Worker MUST remain forbidden
+    {:ok, sp_other} = HomeSpaces.create(ws, %{"name" => "Forbidden Target Space"})
+
+    for forbidden_patch <- [
+          %{"loop_id" => nil},
+          %{"schedule_id" => nil},
+          %{"space_id" => sp_other["id"]},
+          %{"sort_order" => 5},
+          %{"col" => 1},
+          %{"size" => "large"},
+          %{"phase" => "working"}
+        ] do
+      assert %{"error" => "forbidden"} =
+               Jason.decode!(
+                 WidgetTool.widget_update(
+                   Map.put(forbidden_patch, "widget_id", w_live["id"]),
+                   oneshot_ctx
+                 )
+               )
+    end
+
+    assert {:ok, %{"loop_id" => ^lid_a}} = HomeWidgets.get(ws, w_live["id"])
+
+    # Old Loop Task (no home_widget_write_mode sealed) carrying stale target_widget_id is STILL forbidden
+    # even if its own Loop row is hard-deleted (list_by_tasks == [])!
+    task_old_loop = unique_id("cnv1_r5_oldloop")
+
+    {:ok, %{"loop_id" => old_lid}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_old_loop,
+        "trigger" => %{"every_minutes" => 15}
+      })
+
+    assert :ok = SalixStore.Loops.delete_agent_owned(old_lid, agent_id)
+    assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [task_old_loop])
+
+    old_loop_worker_ctx = %{
+      oneshot_ctx
+      | conversation_id: task_old_loop,
+        task_conversation_id: task_old_loop,
+        session_id: SalixStore.Ids.new_session_id(),
+        trusted_origins: [
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => task_old_loop,
+            "target_widget_id" => w_live["id"]
+          }
+        ]
+    }
+
+    assert %{"error" => "forbidden"} =
+             Jason.decode!(
+               WidgetTool.widget_update(
+                 %{"widget_id" => w_live["id"], "title" => "Old Loop Hijack"},
+                 old_loop_worker_ctx
+               )
+             )
+
+    # Part 2: Loops.create lock-in expected_owner_widget_id fences concurrent W1 -> W2 ownership transfer
+    {:ok, w1} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Race Owner W1"
+      })
+
+    {:ok, w2} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Race Sharer W2"
+      })
+
+    task_race = unique_id("cnv1_r5_race")
+
+    {:ok, %{"loop_id" => race_lid}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => task_race,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w1["id"]
+      })
+
+    {:ok, _} = HomeWidgets.update(ws, w2["id"], %{"loop_id" => race_lid})
+
+    prev_store = SystemsRuntime.get_env(:salix_agent, :loops_store_mod)
+    prev_elf_builder = SystemsRuntime.get_env(:salix_agent, :loops_elf_builder)
+    prev_reconciler = SystemsRuntime.get_env(:salix_agent, :loops_reconciler)
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({OwnershipTransferRaceLoopsStore, :hook})
+
+      if is_nil(prev_store),
+        do: SystemsRuntime.delete_env(:salix_agent, :loops_store_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :loops_store_mod, prev_store)
+
+      if is_nil(prev_elf_builder),
+        do: SystemsRuntime.delete_env(:salix_agent, :loops_elf_builder),
+        else: SystemsRuntime.put_env(:salix_agent, :loops_elf_builder, prev_elf_builder)
+
+      if is_nil(prev_reconciler),
+        do: SystemsRuntime.delete_env(:salix_agent, :loops_reconciler),
+        else: SystemsRuntime.put_env(:salix_agent, :loops_reconciler, prev_reconciler)
+    end)
+
+    {:ok, ev_r5} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        agent_id,
+        "/loops/r5_race.elf",
+        <<0x7F, ?E, ?L, ?F, 1, 1>>
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(
+        agent_id,
+        "hwl-r5:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{},
+        [ev_r5]
+      )
+
+    # Hook simulates concurrent transfer of ownership W1 -> W2 (leaving W1 active & unbound)
+    # right between pre-read in Loops.create and lock acquisition in bind_or_restart_loop.
+    SystemsRuntime.PersistentTerm.put({OwnershipTransferRaceLoopsStore, :hook}, fn ->
+      {:ok, _} = HomeWidgets.update(ws, w1["id"], %{"loop_id" => nil})
+    end)
+
+    SystemsRuntime.put_env(:salix_agent, :loops_store_mod, OwnershipTransferRaceLoopsStore)
+
+    race_worker_ctx = %{
+      oneshot_ctx
+      | conversation_id: task_race,
+        task_conversation_id: task_race,
+        session_id: SalixStore.Ids.new_session_id(),
+        trusted_origins: []
+    }
+
+    assert_raise RuntimeError, ~r/ownership changed concurrently/, fn ->
+      SalixAgent.Tools.Loops.create(%{"path" => "/loops/r5_race.elf"}, race_worker_ctx)
+    end
+
+    # W1 stayed unbound and Loop ownership stayed on W2 (never overwritten back to W1!)
+    assert {:ok, %{"loop_id" => nil}} = HomeWidgets.get(ws, w1["id"])
+    assert {:ok, %{"loop_id" => ^race_lid}} = HomeWidgets.get(ws, w2["id"])
+
+    assert {:ok, %{"config" => %{"owned_by_widget_id" => w2_owner}}} =
+             SalixStore.Loops.get(race_lid)
+
+    assert w2_owner == w2["id"]
+  end
+
+  test "content_only worker stays restricted on empty and ended-loop widgets, blocks loop/schedule binding, and preserves provenance on pin/ui.create(pin)" do
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    ws = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(ws, %{"name" => "R7"})
+    {:ok, [sp]} = HomeSpaces.list(ws)
+    {:ok, sp_other} = HomeSpaces.create(ws, %{"name" => "R7 Other Space"})
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws, %{
+        "name" => "R7Worker",
+        "role" => "worker"
+      })
+
+    agent_id = agent["agent_id"]
+
+    {:ok, ev_r7} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        agent_id,
+        "/loops/r7_content_only.elf",
+        <<0x7F, ?E, ?L, ?F, 1, 1>>
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(
+        agent_id,
+        "hwl-r7:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{},
+        [ev_r7]
+      )
+
+    # 1. Empty widget (no live source) and ended-loop widget: content_only worker can edit content,
+    #    but MUST be forbidden from layout/phase mutations, schedule.create, and loop.create (omitted or explicit target).
+    {:ok, w_empty} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Empty Card"
+      })
+
+    {:ok, w_ended} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Ended Loop Card"
+      })
+
+    ended_loop_task = unique_id("cnv1_r7_ended")
+
+    {:ok, %{"loop_id" => ended_lid}} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => tenant_id,
+        "group_id" => ws,
+        "agent_id" => agent_id,
+        "task_conversation_id" => ended_loop_task,
+        "trigger" => %{"every_minutes" => 15},
+        "target_widget_id" => w_ended["id"]
+      })
+
+    assert {:ok, _} = SalixAgent.Loops.end_loop(ended_lid, "max_runs")
+
+    for target_widget <- [w_empty, w_ended] do
+      task_co = unique_id("cnv1_r7_co")
+
+      co_ctx = %{
+        agent_id: agent_id,
+        tenant_id: tenant_id,
+        group_id: ws,
+        role: "worker",
+        conversation_id: task_co,
+        task_conversation_id: task_co,
+        session_id: SalixStore.Ids.new_session_id(),
+        home_spaces_enabled: true,
+        collaboration_policy: :ordinary,
+        guest_policy: :ordinary,
+        trusted_origins: [
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => task_co,
+            "target_widget_id" => target_widget["id"],
+            "home_widget_write_mode" => "content_only"
+          }
+        ]
+      }
+
+      # Pure content edit succeeds
+      assert %{"widget" => %{"title" => "Content Updated"}} =
+               Jason.decode!(
+                 WidgetTool.widget_update(
+                   %{"widget_id" => target_widget["id"], "title" => "Content Updated"},
+                   co_ctx
+                 )
+               )
+
+      # Phase / space_id / size mutations forbidden
+      for forbidden_patch <- [
+            %{"phase" => "working"},
+            %{"space_id" => sp_other["id"]},
+            %{"size" => "large"}
+          ] do
+        assert %{"error" => "forbidden"} =
+                 Jason.decode!(
+                   WidgetTool.widget_update(
+                     Map.put(forbidden_patch, "widget_id", target_widget["id"]),
+                     co_ctx
+                   )
+                 )
+      end
+
+      # schedule.create with target_widget_id forbidden
+      assert_raise RuntimeError, ~r/forbidden/, fn ->
+        SalixAgent.Tools.Schedules.create_schedule(
+          %{
+            "prompt" => "try bind schedule from content_only",
+            "interval_minutes" => 15,
+            "target_widget_id" => target_widget["id"]
+          },
+          co_ctx
+        )
+      end
+
+      # loop.create with omitted target_widget_id AND explicit target_widget_id both forbidden (no independent Loop created!)
+      assert_raise RuntimeError, ~r/forbidden/, fn ->
+        SalixAgent.Tools.Loops.create(
+          %{"path" => "/loops/r7_content_only.elf", "every_minutes" => 15},
+          co_ctx
+        )
+      end
+
+      assert_raise RuntimeError, ~r/forbidden/, fn ->
+        SalixAgent.Tools.Loops.create(
+          %{
+            "path" => "/loops/r7_content_only.elf",
+            "every_minutes" => 15,
+            "target_widget_id" => target_widget["id"]
+          },
+          co_ctx
+        )
+      end
+
+      assert {:ok, []} = SalixStore.Loops.list_by_tasks(ws, [task_co])
+    end
+
+    # 2. Schedule-only widget with original source_conversation_id & source_message_id:
+    #    one-shot content_only Task B carrying real acting updates content via BOTH home.widget.pin and ui.create(pin),
+    #    and preserves source_conversation_id, source_message_id, schedule_id, and phase.
+    orig_conv_id = unique_id("cnv1_r7_orig_router")
+    orig_msg_id = "msg_r7_orig_1"
+
+    {:ok, w_sched} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "phase" => "pinned",
+        "title" => "Original Schedule Card",
+        "source_conversation_id" => orig_conv_id,
+        "source_message_id" => orig_msg_id
+      })
+
+    sched = create_owned_schedule!(ws, w_sched["id"])
+    {:ok, _} = HomeWidgets.update(ws, w_sched["id"], %{"schedule_id" => sched["id"]})
+    sched_id = sched["id"]
+
+    task_b = unique_id("cnv1_r7_oneshot_b")
+    msg_b = "msg_r7_oneshot_b_1"
+
+    origin_b = %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => task_b,
+      "target_widget_id" => w_sched["id"],
+      "home_widget_write_mode" => "content_only"
+    }
+
+    ctx_b = %{
+      agent_id: agent_id,
+      tenant_id: tenant_id,
+      group_id: ws,
+      role: "worker",
+      conversation_id: task_b,
+      task_conversation_id: task_b,
+      session_id: SalixStore.Ids.new_session_id(),
+      home_spaces_enabled: true,
+      collaboration_policy: :ordinary,
+      guest_policy: :ordinary,
+      acting: {:person, origin_b, msg_b},
+      trusted_origins: [origin_b]
+    }
+
+    # 2a. Update via home.widget.pin (after registering a valid ui_ref)
+    pin_ui_ref = "88888888-8888-4888-8888-888888888887"
+
+    :ok =
+      HomeWidgets.register_ui_view(ws, pin_ui_ref, %{
+        "view" => %{
+          "type" => "surface",
+          "title" => "Pinned Via WidgetTool",
+          "children" => [%{"type" => "text", "text" => "v2"}]
+        }
+      })
+
+    pin_res =
+      Jason.decode!(
+        WidgetTool.widget_pin(
+          %{
+            "widget_id" => w_sched["id"],
+            "title" => "Pinned Via WidgetTool",
+            "ui_ref" => pin_ui_ref
+          },
+          ctx_b
+        )
+      )
+
+    assert %{"widget" => pinned_w} = pin_res
+    assert pinned_w["title"] == "Pinned Via WidgetTool"
+    assert pinned_w["ui_ref"] == pin_ui_ref
+    assert pinned_w["source_conversation_id"] == orig_conv_id
+    assert pinned_w["source_message_id"] == orig_msg_id
+    assert pinned_w["schedule_id"] == sched_id
+    assert pinned_w["phase"] == "pinned"
+
+    assert {:ok,
+            %{
+              "title" => "Pinned Via WidgetTool",
+              "ui_ref" => ^pin_ui_ref,
+              "source_conversation_id" => ^orig_conv_id,
+              "source_message_id" => ^orig_msg_id,
+              "schedule_id" => ^sched_id,
+              "phase" => "pinned"
+            }} = HomeWidgets.get(ws, w_sched["id"])
+
+    # 2b. Update via ui.create(pin: ...)
+    {dui_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Pinned Via DynamicUI",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Pinned Via DynamicUI",
+            "children" => [%{"type" => "text", "text" => "v3"}]
+          },
+          "pin" => %{"widget_id" => w_sched["id"], "title" => "Pinned Via DynamicUI"}
+        },
+        ctx_b
+      )
+
+    dui_res = Jason.decode!(dui_json)
+    assert dui_res["pinned"] == true
+    dui_ui_ref = dui_res["ui_ref"]
+    assert is_binary(dui_ui_ref) and dui_ui_ref != pin_ui_ref
+    assert dui_res["widget"]["title"] == "Pinned Via DynamicUI"
+    assert dui_res["widget"]["source_conversation_id"] == orig_conv_id
+    assert dui_res["widget"]["source_message_id"] == orig_msg_id
+    assert dui_res["widget"]["schedule_id"] == sched_id
+    assert dui_res["widget"]["phase"] == "pinned"
+
+    assert {:ok,
+            %{
+              "title" => "Pinned Via DynamicUI",
+              "ui_ref" => ^dui_ui_ref,
+              "source_conversation_id" => ^orig_conv_id,
+              "source_message_id" => ^orig_msg_id,
+              "schedule_id" => ^sched_id,
+              "phase" => "pinned"
+            }} = HomeWidgets.get(ws, w_sched["id"])
+
+    # 3. Two independent phase: "working" cards updated by content_only Worker via home.widget.pin and ui.create(pin):
+    #    both update ui_ref while preserving phase: "working" and original source_conversation_id/source_message_id.
+    w_working_conv_1 = unique_id("cnv1_r8_wk1")
+    w_working_msg_1 = "msg_r8_wk1"
+
+    {:ok, w_working_pin} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "phase" => "working",
+        "title" => "Working Pin Card",
+        "source_conversation_id" => w_working_conv_1,
+        "source_message_id" => w_working_msg_1
+      })
+
+    w_working_conv_2 = unique_id("cnv1_r8_wk2")
+    w_working_msg_2 = "msg_r8_wk2"
+
+    {:ok, w_working_dui} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "phase" => "working",
+        "title" => "Working DynamicUI Card",
+        "source_conversation_id" => w_working_conv_2,
+        "source_message_id" => w_working_msg_2
+      })
+
+    wk_pin_ui_ref = "88888888-8888-4888-8888-888888888888"
+
+    :ok =
+      HomeWidgets.register_ui_view(ws, wk_pin_ui_ref, %{
+        "view" => %{
+          "type" => "surface",
+          "title" => "Working Card View V2",
+          "children" => [%{"type" => "text", "text" => "still working"}]
+        }
+      })
+
+    task_wk1 = unique_id("cnv1_r8_co_wk1")
+
+    origin_wk1 = %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => task_wk1,
+      "target_widget_id" => w_working_pin["id"],
+      "home_widget_write_mode" => "content_only"
+    }
+
+    ctx_wk1 = %{
+      ctx_b
+      | conversation_id: task_wk1,
+        task_conversation_id: task_wk1,
+        session_id: SalixStore.Ids.new_session_id(),
+        acting: {:person, origin_wk1, "msg_co_wk1"},
+        trusted_origins: [origin_wk1]
+    }
+
+    assert %{"widget" => wk1_res} =
+             Jason.decode!(
+               WidgetTool.widget_pin(
+                 %{
+                   "widget_id" => w_working_pin["id"],
+                   "ui_ref" => wk_pin_ui_ref,
+                   "title" => "Working Pin Updated"
+                 },
+                 ctx_wk1
+               )
+             )
+
+    assert wk1_res["ui_ref"] == wk_pin_ui_ref
+    assert wk1_res["phase"] == "working"
+    assert wk1_res["source_conversation_id"] == w_working_conv_1
+    assert wk1_res["source_message_id"] == w_working_msg_1
+
+    assert {:ok,
+            %{
+              "ui_ref" => ^wk_pin_ui_ref,
+              "phase" => "working",
+              "source_conversation_id" => ^w_working_conv_1,
+              "source_message_id" => ^w_working_msg_1
+            }} = HomeWidgets.get(ws, w_working_pin["id"])
+
+    task_wk2 = unique_id("cnv1_r8_co_wk2")
+
+    origin_wk2 = %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => task_wk2,
+      "target_widget_id" => w_working_dui["id"],
+      "home_widget_write_mode" => "content_only"
+    }
+
+    ctx_wk2 = %{
+      ctx_b
+      | conversation_id: task_wk2,
+        task_conversation_id: task_wk2,
+        session_id: SalixStore.Ids.new_session_id(),
+        acting: {:person, origin_wk2, "msg_co_wk2"},
+        trusted_origins: [origin_wk2]
+    }
+
+    {wk2_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Working DynamicUI V2",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Working DynamicUI V2",
+            "children" => [%{"type" => "text", "text" => "still working dui"}]
+          },
+          "pin" => %{"widget_id" => w_working_dui["id"], "title" => "Working DynamicUI Updated"}
+        },
+        ctx_wk2
+      )
+
+    wk2_res = Jason.decode!(wk2_json)
+    assert wk2_res["pinned"] == true
+    wk2_ui_ref = wk2_res["ui_ref"]
+    assert is_binary(wk2_ui_ref)
+    assert wk2_res["widget"]["phase"] == "working"
+    assert wk2_res["widget"]["source_conversation_id"] == w_working_conv_2
+    assert wk2_res["widget"]["source_message_id"] == w_working_msg_2
+
+    assert {:ok,
+            %{
+              "ui_ref" => ^wk2_ui_ref,
+              "phase" => "working",
+              "source_conversation_id" => ^w_working_conv_2,
+              "source_message_id" => ^w_working_msg_2
+            }} = HomeWidgets.get(ws, w_working_dui["id"])
+
+    # 4. Title-only home.widget.pin by content_only Worker preserves existing ui_ref, ui_payload, and view_rev
+    {:ok, w_before_title_only} = HomeWidgets.get(ws, w_sched["id"])
+    orig_view_rev = w_before_title_only["view_rev"]
+    orig_ui_payload = w_before_title_only["ui_payload"]
+    assert is_map(orig_ui_payload)
+
+    assert %{"widget" => title_only_res} =
+             Jason.decode!(
+               WidgetTool.widget_pin(
+                 %{"widget_id" => w_sched["id"], "title" => "Title Only Content Pin"},
+                 ctx_b
+               )
+             )
+
+    assert title_only_res["title"] == "Title Only Content Pin"
+    assert title_only_res["ui_ref"] == dui_ui_ref
+    assert title_only_res["view_rev"] == orig_view_rev
+
+    assert {:ok,
+            %{
+              "title" => "Title Only Content Pin",
+              "ui_ref" => ^dui_ui_ref,
+              "ui_payload" => ^orig_ui_payload,
+              "view_rev" => ^orig_view_rev
+            }} = HomeWidgets.get(ws, w_sched["id"])
+
+    # 5. Archived sealed target widget: Worker omitting widget_id/target_widget_id on home.widget.pin
+    #    and ui.create(pin) MUST fail (never fall back to creating a duplicate card), and Undo restores only W.
+    ws_arch = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(ws_arch, %{"name" => "R8Arch"})
+    {:ok, [sp_arch]} = HomeSpaces.list(ws_arch)
+
+    arch_agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws_arch, %{
+        "name" => "R8ArchWorker",
+        "role" => "worker"
+      })
+
+    {:ok, w_sealed_arch} =
+      HomeWidgets.create(ws_arch, %{
+        "space_id" => sp_arch["id"],
+        "kind" => "custom_ui",
+        "phase" => "pinned",
+        "title" => "Sealed Card Before Archive"
+      })
+
+    non_builtin_ids = fn workspace ->
+      {:ok, widgets} = HomeWidgets.list(workspace)
+      widgets |> Enum.reject(&(&1["kind"] == "builtin")) |> Enum.map(& &1["id"])
+    end
+
+    w_sealed_arch_id = w_sealed_arch["id"]
+    assert {:ok, _meta} = HomeWidgets.delete_with_meta(ws_arch, w_sealed_arch_id)
+    assert [] == non_builtin_ids.(ws_arch)
+
+    task_arch = unique_id("cnv1_r8_arch")
+
+    origin_arch = %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => task_arch,
+      "target_widget_id" => w_sealed_arch_id
+    }
+
+    ctx_arch = %{
+      agent_id: arch_agent["agent_id"],
+      tenant_id: tenant_id,
+      group_id: ws_arch,
+      role: "worker",
+      conversation_id: task_arch,
+      task_conversation_id: task_arch,
+      session_id: SalixStore.Ids.new_session_id(),
+      home_spaces_enabled: true,
+      collaboration_policy: :ordinary,
+      guest_policy: :ordinary,
+      acting: {:person, origin_arch, "msg_r8_arch"},
+      trusted_origins: [origin_arch]
+    }
+
+    arch_ui_ref = "88888888-8888-4888-8888-888888888889"
+
+    :ok =
+      HomeWidgets.register_ui_view(ws_arch, arch_ui_ref, %{
+        "view" => %{
+          "type" => "surface",
+          "title" => "Should Not Duplicate",
+          "children" => [%{"type" => "text", "text" => "no dup"}]
+        }
+      })
+
+    assert %{"error" => "not_found"} =
+             Jason.decode!(
+               WidgetTool.widget_pin(
+                 %{"title" => "Should Not Duplicate", "ui_ref" => arch_ui_ref},
+                 ctx_arch
+               )
+             )
+
+    assert [] == non_builtin_ids.(ws_arch)
+
+    {arch_dui_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Should Not Duplicate DUI",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Should Not Duplicate DUI",
+            "children" => [%{"type" => "text", "text" => "no dup dui"}]
+          },
+          "pin" => %{"title" => "Should Not Duplicate DUI"}
+        },
+        ctx_arch
+      )
+
+    assert %{"pinned" => false, "pin_error" => "not_found"} = Jason.decode!(arch_dui_json)
+    assert [] == non_builtin_ids.(ws_arch)
+
+    assert {:ok, restored_w} =
+             HomeWidgets.create(ws_arch, %{
+               "id" => w_sealed_arch_id,
+               "space_id" => sp_arch["id"],
+               "kind" => "custom_ui",
+               "phase" => "pinned",
+               "title" => "Sealed Card Before Archive"
+             })
+
+    assert restored_w["id"] == w_sealed_arch_id
+    assert [w_sealed_arch_id] == non_builtin_ids.(ws_arch)
+
+    # 6. content_only pin merges state_json over existing state (preserving asked.request)
+    #    and derives title from new view when title is omitted (both home.widget.pin and ui.create(pin)).
+    {:ok, w_state_merge} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "phase" => "working",
+        "title" => "Initial State Card",
+        "state_json" => %{"asked" => %{"request" => "req_keep_1"}}
+      })
+
+    task_sm = unique_id("cnv1_r9_sm")
+
+    origin_sm = %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => task_sm,
+      "target_widget_id" => w_state_merge["id"],
+      "home_widget_write_mode" => "content_only"
+    }
+
+    ctx_sm = %{
+      ctx_b
+      | conversation_id: task_sm,
+        task_conversation_id: task_sm,
+        session_id: SalixStore.Ids.new_session_id(),
+        acting: {:person, origin_sm, "msg_r9_sm"},
+        trusted_origins: [origin_sm]
+    }
+
+    # 6a. home.widget.pin with title + partial state_json merges over existing asked.request and preserves phase: "working"
+    assert %{"widget" => sm_pin_res} =
+             Jason.decode!(
+               WidgetTool.widget_pin(
+                 %{
+                   "widget_id" => w_state_merge["id"],
+                   "title" => "Merged State Title",
+                   "state_json" => %{"city" => "Tokyo"}
+                 },
+                 ctx_sm
+               )
+             )
+
+    assert sm_pin_res["phase"] == "working"
+
+    assert sm_pin_res["state_json"] == %{
+             "asked" => %{"request" => "req_keep_1"},
+             "city" => "Tokyo"
+           }
+
+    assert {:ok,
+            %{
+              "phase" => "working",
+              "state_json" => %{"asked" => %{"request" => "req_keep_1"}, "city" => "Tokyo"}
+            }} = HomeWidgets.get(ws, w_state_merge["id"])
+
+    # 6b. home.widget.pin with new registered ui_ref and omitted title derives title from view
+    derived_ui_ref = "88888888-8888-4888-8888-888888888890"
+
+    :ok =
+      HomeWidgets.register_ui_view(ws, derived_ui_ref, %{
+        "view" => %{
+          "type" => "surface",
+          "title" => "Derived Title From Registered View",
+          "children" => [%{"type" => "text", "text" => "derived"}]
+        }
+      })
+
+    assert %{"widget" => sm_derived_pin} =
+             Jason.decode!(
+               WidgetTool.widget_pin(
+                 %{"widget_id" => w_state_merge["id"], "ui_ref" => derived_ui_ref},
+                 ctx_sm
+               )
+             )
+
+    assert sm_derived_pin["title"] == "Derived Title From Registered View"
+    assert sm_derived_pin["phase"] == "working"
+
+    assert {:ok, %{"title" => "Derived Title From Registered View", "phase" => "working"}} =
+             HomeWidgets.get(ws, w_state_merge["id"])
+
+    # 6c. ui.create(pin) with partial state_json and omitted title derives title from new view AND preserves existing state keys
+    {sm_dui_json, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "summary" => "Summary Fallback",
+          "view" => %{
+            "type" => "surface",
+            "title" => "Derived Title From DynamicUI View",
+            "children" => [%{"type" => "text", "text" => "derived dui"}]
+          },
+          "pin" => %{
+            "widget_id" => w_state_merge["id"],
+            "state_json" => %{"unit" => "celsius"}
+          }
+        },
+        ctx_sm
+      )
+
+    sm_dui_res = Jason.decode!(sm_dui_json)
+    assert sm_dui_res["pinned"] == true
+    assert sm_dui_res["widget"]["title"] == "Derived Title From DynamicUI View"
+    assert sm_dui_res["widget"]["phase"] == "working"
+
+    assert sm_dui_res["widget"]["state_json"] == %{
+             "asked" => %{"request" => "req_keep_1"},
+             "city" => "Tokyo",
+             "unit" => "celsius"
+           }
+
+    assert {:ok,
+            %{
+              "title" => "Derived Title From DynamicUI View",
+              "phase" => "working",
+              "state_json" => %{
+                "asked" => %{"request" => "req_keep_1"},
+                "city" => "Tokyo",
+                "unit" => "celsius"
+              }
+            }} = HomeWidgets.get(ws, w_state_merge["id"])
   end
 end

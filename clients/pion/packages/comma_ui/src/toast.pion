@@ -500,7 +500,7 @@ pub fn toaster_node(layer : Layer, toaster : Toaster, lives_with~ : Option[view:
     let stack = ToastStack::new()
     // (before the toasts are made and let go: each finds its place as it comes)
     col.reacts(fn() { toaster.shown.get() }, fn(now : Array[ToastSaid]) { stack.came(now) })
-    let _ = headless::toaster(
+    let region = headless::toaster(
       col,
       fn() { toaster.shown.get() },
       fn(t : ToastSaid) -> String { "\{t.id}" },
@@ -522,9 +522,10 @@ pub fn toaster_node(layer : Layer, toaster : Toaster, lives_with~ : Option[view:
         }
       },
       key="comma-toast",
-      label="Notifications",
       leave=comma_tokens::ms_toast_exit,
     )
+    // The headless label is fixed at construction. Keep the live region mounted on a language change.
+    let _ = region.says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=ui_message("settings_notifications"))) }))
   }).lives_with(owner)
 }
 
@@ -672,7 +673,7 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
             let _ = w.words(view::Live::By(fn() { said().description }), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_secondary }))
           })
         })
-        let _ = headless::button(r, fn() { "Close" }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
+        let _ = headless::button(r, fn() { ui_message("common_close") }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
           holds(x)
           let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
           let _ = x

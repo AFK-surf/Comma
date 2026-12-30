@@ -12,6 +12,8 @@ defmodule SalixEnv.StillfailDevices do
   the shared Group device prefix.
   """
 
+  require Logger
+
   alias SalixEnv.{ConnectorTokens, Registry}
   alias SalixStore.{Ids, Keys, S3, StillfailStations}
 
@@ -59,6 +61,198 @@ defmodule SalixEnv.StillfailDevices do
   """
   def connect_swarm_line(group_id, tenant_id, meta) when is_map(meta),
     do: connect_line(group_id, tenant_id, meta, max: @swarm_stations)
+
+  @doc """
+  Same as `connect_swarm_line/3`, returning `{:ok, %{"line" => line, "device_id" => device_id}}`
+  so clients can bind automatic takeover strictly to the station minted by this session.
+  """
+  @spec connect_swarm_line_with_device(String.t(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def connect_swarm_line_with_device(group_id, tenant_id, meta) when is_map(meta) do
+    with {:ok, line, device_id} <-
+           connect_line_with_device(group_id, tenant_id, meta, max: @swarm_stations) do
+      {:ok, %{"line" => line, "device_id" => device_id}}
+    end
+  end
+
+  @doc """
+  Registers a client-generated SHA-256 `token_hash` for a CFT Agent Swarm's
+  Monoid station without minting or returning a plaintext token.
+
+  CAS semantics via `replace_device_id`:
+    * When `replace_device_id` is `nil`, the Swarm must currently have **0**
+      still.fail directory rows (so a delayed older offer can never overwrite a
+      newer registration that already landed).
+    * When `replace_device_id` is a non-empty string, that exact device must be
+      the Swarm's sole row, owned (`source_group_id == nil`), unclaimed
+      (`workspace_id == nil`), and `pending_unpaired?`. The new token is
+      registered first and the directory row is replaced atomically under the
+      Group's advisory lock (cleaning up the replaced credentials only after
+      commit).
+  """
+  @spec attach_swarm_token_hash(String.t(), String.t(), String.t(), map(), String.t() | nil) ::
+          {:ok, map()} | {:error, term()}
+  def attach_swarm_token_hash(
+        group_id,
+        tenant_id,
+        token_hash,
+        meta \\ %{},
+        replace_device_id \\ nil
+      )
+
+  def attach_swarm_token_hash(group_id, tenant_id, token_hash, meta, replace_device_id)
+      when is_binary(group_id) and is_binary(tenant_id) and is_binary(token_hash) and
+             is_map(meta) and (is_nil(replace_device_id) or is_binary(replace_device_id)) do
+    normalized_replace =
+      case replace_device_id do
+        nil ->
+          nil
+
+        id ->
+          case String.trim(id) do
+            "" -> nil
+            trimmed -> trimmed
+          end
+      end
+
+    if ConnectorTokens.valid_token_hash?(token_hash) do
+      with {:ok, replace_plan} <-
+             inspect_replaceable_swarm_registration(tenant_id, group_id, normalized_replace),
+           {:ok, registered} <-
+             ConnectorTokens.register_group_connector_token_hash(
+               group_id,
+               tenant_id,
+               token_hash,
+               %{
+                 "default_name" => "Monoid",
+                 "meta" => Map.merge(meta, %{"surface" => "comma", "device_kind" => "stillfail"})
+               }
+             ) do
+        commit_result =
+          case replace_plan do
+            :none ->
+              StillfailStations.register(
+                tenant_id,
+                group_id,
+                registered["device_id"],
+                max: @swarm_stations
+              )
+
+            {:replace, old_device_id} ->
+              StillfailStations.replace_unclaimed_and_register(
+                tenant_id,
+                group_id,
+                old_device_id,
+                registered["device_id"],
+                fn row ->
+                  verify_pending_unpaired(tenant_id, group_id, row, :too_many_stillfail_stations)
+                end
+              )
+          end
+
+        case commit_result do
+          {:ok, _station} ->
+            case replace_plan do
+              {:replace, old_device_id} ->
+                case rollback_minted_device(tenant_id, group_id, old_device_id) do
+                  :ok ->
+                    :ok
+
+                  {:error, reason} ->
+                    Logger.warning(
+                      "stillfail_devices_replaced_credential_cleanup_failed group_id=#{group_id} old_device_id=#{old_device_id} reason=#{inspect(reason)}"
+                    )
+                end
+
+              :none ->
+                :ok
+            end
+
+            {:ok,
+             %{
+               "server" => registered["server"],
+               "device_id" => registered["device_id"]
+             }}
+
+          {:error, _reason} = error ->
+            _ = rollback_minted_device(tenant_id, group_id, registered["device_id"])
+            error
+        end
+      end
+    else
+      {:error, :invalid_token_hash}
+    end
+  end
+
+  def attach_swarm_token_hash(_group_id, _tenant_id, _token_hash, _meta, _replace_device_id),
+    do: {:error, :invalid_token_hash}
+
+  defp inspect_replaceable_swarm_registration(tenant_id, group_id, expected_replace_id) do
+    with {:ok, rows} <- StillfailStations.list_stations(tenant_id, group_id) do
+      case {expected_replace_id, rows} do
+        {nil, []} ->
+          {:ok, :none}
+
+        {nil, _non_empty} ->
+          {:error, :too_many_stillfail_stations}
+
+        {expected_id,
+         [
+           %StillfailStations.Station{
+             source_group_id: nil,
+             workspace_id: nil,
+             device_id: expected_id
+           } = row
+         ]} ->
+          case verify_pending_unpaired(tenant_id, group_id, row, :too_many_stillfail_stations) do
+            :ok -> {:ok, {:replace, expected_id}}
+            {:error, _} = error -> error
+          end
+
+        _other ->
+          {:error, :too_many_stillfail_stations}
+      end
+    end
+  end
+
+  defp verify_pending_unpaired(tenant_id, group_id, row, busy_error) do
+    case Registry.get_device(tenant_id, group_id, row.device_id) do
+      {:ok, device} ->
+        if stillfail?(device) and pending_unpaired?(row, device),
+          do: :ok,
+          else: {:error, busy_error}
+
+      {:error, :not_found} ->
+        :ok
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc """
+  Removes a single owned, unclaimed, never-connected still.fail registration
+  (`device_id`) without affecting connected, claimed, or shared stations.
+  Returns `{:error, :already_connected}` if the station is already connected,
+  has claimed a workspace, or is shared.
+  """
+  @spec cancel_pending(String.t(), String.t()) ::
+          :ok | {:error, :not_found | :already_connected | term()}
+  def cancel_pending(group_id, device_id) when is_binary(group_id) and is_binary(device_id) do
+    with {:ok, tenant_id} <- tenant_for_group(group_id),
+         {:ok, :removed} <-
+           StillfailStations.remove_unclaimed_owned(
+             tenant_id,
+             group_id,
+             device_id,
+             fn row -> verify_pending_unpaired(tenant_id, group_id, row, :already_connected) end
+           ),
+         :ok <- rollback_minted_device(tenant_id, group_id, device_id) do
+      :ok
+    end
+  end
+
+  def cancel_pending(_group_id, _device_id), do: {:error, :not_found}
 
   @doc """
   Whether the Group has at least one still.fail device registered in its
@@ -307,10 +501,21 @@ defmodule SalixEnv.StillfailDevices do
   @doc """
   Ensures a server-verified still.fail device has a directory row when it
   connects (covers devices minted before this release during rolling upgrade).
+  When `require_registered: true` is passed, refuses with
+  `{:error, :not_registered}` instead of creating a row.
   """
-  def ensure_registered(tenant_id, group_id, device_id)
-      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) do
-    with {:ok, _station} <- StillfailStations.ensure(tenant_id, group_id, device_id), do: :ok
+  def ensure_registered(tenant_id, group_id, device_id, opts \\ [])
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) and
+             is_list(opts) do
+    if Keyword.get(opts, :require_registered, false) do
+      case StillfailStations.get_in_group(tenant_id, group_id, device_id) do
+        {:ok, %StillfailStations.Station{}} -> :ok
+        {:ok, nil} -> {:error, :not_registered}
+        {:error, _} = error -> error
+      end
+    else
+      with {:ok, _station} <- StillfailStations.ensure(tenant_id, group_id, device_id), do: :ok
+    end
   end
 
   @doc """
@@ -318,14 +523,14 @@ defmodule SalixEnv.StillfailDevices do
   When another live still.fail device of the Group already holds `workspace`,
   returns `{:error, {:workspace_held, holder_display_name}}`.
   """
-  def claim_workspace(tenant_id, group_id, device_id, workspace)
+  def claim_workspace(tenant_id, group_id, device_id, workspace, opts \\ [])
       when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) and
-             is_binary(workspace) do
-    do_claim_workspace(tenant_id, group_id, device_id, workspace, 1)
+             is_binary(workspace) and is_list(opts) do
+    do_claim_workspace(tenant_id, group_id, device_id, workspace, opts, 1)
   end
 
-  defp do_claim_workspace(tenant_id, group_id, device_id, workspace, retries) do
-    case StillfailStations.claim_workspace(tenant_id, group_id, device_id, workspace) do
+  defp do_claim_workspace(tenant_id, group_id, device_id, workspace, opts, retries) do
+    case StillfailStations.claim_workspace(tenant_id, group_id, device_id, workspace, opts) do
       {:ok, %{newly_claimed: newly_claimed}} ->
         {:ok, %{newly_claimed: newly_claimed}}
 
@@ -341,7 +546,7 @@ defmodule SalixEnv.StillfailDevices do
           {:error, :not_found} when retries > 0 ->
             # Stale PG row whose S3 Device was already removed; clear and retry once.
             _ = StillfailStations.remove(holder_device_id)
-            do_claim_workspace(tenant_id, group_id, device_id, workspace, retries - 1)
+            do_claim_workspace(tenant_id, group_id, device_id, workspace, opts, retries - 1)
 
           {:error, :not_found} ->
             {:error, {:workspace_held, "Monoid"}}
@@ -674,7 +879,8 @@ defmodule SalixEnv.StillfailDevices do
   defp rollback_minted_device(tenant_id, group_id, device_id) do
     case Registry.get_device(tenant_id, group_id, device_id) do
       {:ok, device} -> ConnectorTokens.remove_device(device)
-      _ -> :ok
+      {:error, :not_found} -> :ok
+      {:error, _} = error -> error
     end
   end
 

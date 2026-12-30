@@ -1,0 +1,1173 @@
+// Tests for the Windows system tray floating chat panel (W2-2):
+// - W1: `tray_click_route` full truth table across Windows/macOS/Linux, signed-in/out, primary/keyboard/secondary;
+// - W2: `tray_chat_placement_win` vectors (4 taskbar edges, overflow point anchor, right clamp, short screen 400,
+//       100%/150%/200% DPI snapping, negative-origin monitors) and `tray_chat_win_shell_top` fixed-edge growth;
+// - W3: `TrayChatHost` Windows lifecycle (zero `tray_update`/`tray_place`, `cornerRadius:8`, 500 ms double-click guard,
+//       250 ms blur debounce, 300 ms no-focus check without re-steal, 10 s no-pointer auto-close & pointer-enter cancel,
+//       0 ms display/DPI/work-area instant close, 2000 ms `close_watch` fallback);
+// - W4: `Shell` Windows integration (`tray_head` left/right event JSON, `ActiveProposalArbiter::set_explicit("tray_chat")`,
+//       right-click switch to tray menu) and `tray_chat_win_tree` Tester UI craft + reduced-motion + Esc + hit-rect tests.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+struct WinFakePorts {
+  opens : Array[String]
+  frames : Array[(Int, Double, Double, Double, Double)]
+  vis : Array[(Int, Bool)]
+  focus_calls : signals::Ref[Int]
+  ignores : Array[(Int, Bool)]
+  hit_rects : Array[Array[(Double, Double, Double, Double)]]
+  closes : Array[Int]
+  tray_updates : signals::Ref[Int]
+  tray_places : signals::Ref[Int]
+  wakes : Array[Double]
+  main_fronts : signals::Ref[Int]
+  alive_wid : signals::Ref[Int]
+  next_wid : signals::Ref[Int]
+  focused : signals::Ref[Bool]
+}
+
+fn WinFakePorts::new(focused~ : Bool = true) -> WinFakePorts {
+  WinFakePorts::{
+    opens: [],
+    frames: [],
+    vis: [],
+    focus_calls: signals::ref_new(0),
+    ignores: [],
+    hit_rects: [],
+    closes: [],
+    tray_updates: signals::ref_new(0),
+    tray_places: signals::ref_new(0),
+    wakes: [],
+    main_fronts: signals::ref_new(0),
+    alive_wid: signals::ref_new(0),
+    next_wid: signals::ref_new(300),
+    focused: signals::ref_new(focused),
+  }
+}
+
+fn WinFakePorts::ports(self : WinFakePorts) -> TrayChatPorts {
+  TrayChatPorts::{
+    open: fn(spec : String) {
+      self.opens.push(spec)
+      self.next_wid.v += 1
+      self.alive_wid.v = self.next_wid.v
+      self.alive_wid.v
+    },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) {
+      self.frames.push((wid, x, y, w, h))
+    },
+    set_visible: fn(wid : Int, on : Bool) {
+      self.vis.push((wid, on))
+    },
+    focus_no_activate: fn(_wid : Int) {
+      self.focus_calls.v += 1
+    },
+    close: fn(wid : Int) {
+      self.closes.push(wid)
+      if self.alive_wid.v == wid {
+        self.alive_wid.v = 0
+      }
+    },
+    is_open: fn(wid : Int) {
+      wid > 0 && wid == self.alive_wid.v
+    },
+    set_hit_rects: fn(_wid : Int, rects : Array[(Double, Double, Double, Double)]) {
+      self.hit_rects.push(rects)
+    },
+    ignores_mouse: fn(wid : Int, on : Bool) {
+      self.ignores.push((wid, on))
+    },
+    tray_update: fn(_u : hostapi::TrayUpdate) {
+      self.tray_updates.v += 1
+      false
+    },
+    tray_place: fn() {
+      self.tray_places.v += 1
+      None
+    },
+    window_focused: fn(wid : Int) {
+      wid > 0 && wid == self.alive_wid.v && self.focused.v
+    },
+    bring_main_front: fn() {
+      self.main_fronts.v += 1
+    },
+    call_icon: fn(_l : String) { None },
+    wake_after: fn(ms : Double) {
+      self.wakes.push(ms)
+    },
+  }
+}
+
+fn win_ev(
+  kind : String,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  work_x : Double,
+  work_y : Double,
+  work_w : Double,
+  work_h : Double,
+  scale : Double,
+) -> hostapi::TrayActivate {
+  hostapi::TrayActivate::{ kind, x, y, w, h, work_x, work_y, work_w, work_h, scale }
+}
+
+fn assert_win_card_in_work(
+  p : comma_app::TrayChatWinPlacement,
+  ev : hostapi::TrayActivate,
+  label : String,
+) -> Unit {
+  let card_x = p.win_x + p.panel_x
+  let card_y = p.win_y + p.panel_y
+  let card_r = card_x + p.panel_w
+  let card_b = card_y + p.expanded_h
+  let pad = comma_app::TRAY_SHADOW_PAD
+  let s = if ev.scale > 0.0 { ev.scale } else { 1.0 }
+  debug_assert(p.panel_w > 0.0 && p.panel_w <= comma_app::TRAY_CHAT_WIDTH + 1e-6, label + ": panel_w bounded")
+  // Strict 8 pt work-area margins.
+  debug_assert(card_x >= ev.work_x + TRAY_SCREEN_MARGIN - 1e-6, label + ": left margin")
+  debug_assert(card_r <= ev.work_x + ev.work_w - TRAY_SCREEN_MARGIN + 1e-6, label + ": right margin")
+  debug_assert(card_y >= ev.work_y + TRAY_SCREEN_MARGIN - 1e-6, label + ": top margin")
+  debug_assert(card_b <= ev.work_y + ev.work_h - TRAY_SCREEN_MARGIN + 1e-6, label + ": bottom margin")
+  // Integer window frame with >= 12 pt shadow gutter on all four sides.
+  debug_assert((p.win_x - p.win_x.floor()).abs() < 1e-9, label + ": win_x int")
+  debug_assert((p.win_y - p.win_y.floor()).abs() < 1e-9, label + ": win_y int")
+  debug_assert((p.win_w - p.win_w.ceil()).abs() < 1e-9, label + ": win_w int")
+  debug_assert((p.win_h - p.win_h.ceil()).abs() < 1e-9, label + ": win_h int")
+  debug_assert(p.panel_x >= pad - 1e-6, label + ": pad left")
+  debug_assert(p.panel_y >= pad - 1e-6, label + ": pad top")
+  debug_assert(p.win_w - (p.panel_x + p.panel_w) >= pad - 1e-6, label + ": pad right")
+  debug_assert(p.win_h - (p.panel_y + p.expanded_h) >= pad - 1e-6, label + ": pad bottom")
+  // Physical-pixel alignment at `ev.scale`.
+  debug_assert(((card_x * s) - (card_x * s).round()).abs() < 1e-6, label + ": card_x pixel snap")
+  debug_assert(((card_y * s) - (card_y * s).round()).abs() < 1e-6, label + ": card_y pixel snap")
+}
+
+// W1: full truth table for `tray_click_route` including Windows.
+test "tray_chat_win: W1 tray_click_route truth table" {
+  // Windows signed-in: primary/keyboard/click/"" -> TrayChat; secondary -> TrayMenu.
+  debug_assert(tray_click_route(false, true, "primary", windows=true) == TrayClickRoute::TrayChat, "win primary")
+  debug_assert(tray_click_route(false, true, "keyboard", windows=true) == TrayClickRoute::TrayChat, "win keyboard")
+  debug_assert(tray_click_route(false, true, "click", windows=true) == TrayClickRoute::TrayChat, "win click")
+  debug_assert(tray_click_route(false, true, "", windows=true) == TrayClickRoute::TrayChat, "win empty")
+  debug_assert(tray_click_route(false, true, "secondary", windows=true) == TrayClickRoute::TrayMenu, "win secondary")
+  // Windows signed-out: always TrayMenu.
+  debug_assert(tray_click_route(false, false, "primary", windows=true) == TrayClickRoute::TrayMenu, "win signed-out primary")
+  debug_assert(tray_click_route(false, false, "keyboard", windows=true) == TrayClickRoute::TrayMenu, "win signed-out keyboard")
+  debug_assert(tray_click_route(false, false, "secondary", windows=true) == TrayClickRoute::TrayMenu, "win signed-out secondary")
+  // Linux (mac=false, windows=false): always TrayMenu.
+  debug_assert(tray_click_route(false, true, "primary") == TrayClickRoute::TrayMenu, "linux primary")
+  debug_assert(tray_click_route(false, true, "secondary") == TrayClickRoute::TrayMenu, "linux secondary")
+  // macOS unchanged.
+  debug_assert(tray_click_route(true, true, "primary") == TrayClickRoute::TrayChat, "mac primary")
+  debug_assert(tray_click_route(true, true, "secondary") == TrayClickRoute::TrayMenu, "mac secondary")
+  debug_assert(tray_click_route(true, false, "primary") == TrayClickRoute::TrayMenu, "mac signed-out")
+}
+
+// W2a: `tray_chat_placement_win` across all 4 taskbar edges, overflow point anchor, right clamp, and short screen.
+test "tray_chat_win: W2 placement four edges, overflow, right clamp, and short screen" {
+  // Bottom taskbar (Win11 default, right-aligned icon -> clamped to right edge - 8).
+  let ev_bot_right = win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  let p_bot = tray_chat_placement_win(ev_bot_right)
+  debug_assert(p_bot.anchor_bottom, "bottom taskbar fixes bottom edge")
+  debug_assert((p_bot.expanded_h - 640.0).abs() < 1e-6, "bottom expanded_h=640")
+  debug_assert(((p_bot.win_x + p_bot.panel_x) - (1920.0 - 340.0 - 8.0)).abs() < 1e-6, "bottom right-clamped x")
+  debug_assert(((p_bot.win_y + p_bot.panel_y + p_bot.expanded_h) - (1032.0 - 8.0)).abs() < 1e-6, "bottom card sits 8pt above taskbar")
+  assert_win_card_in_work(p_bot, ev_bot_right, "bottom-right")
+
+  // Bottom taskbar centered icon (unclamped: icon center aligns to card center).
+  let ev_bot_mid = win_ev("primary", 948.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  let p_mid = tray_chat_placement_win(ev_bot_mid)
+  debug_assert(p_mid.anchor_bottom, "bottom mid anchor_bottom")
+  debug_assert(((p_mid.win_x + p_mid.panel_x) - (960.0 - 170.0)).abs() < 1e-6, "bottom mid centered")
+  assert_win_card_in_work(p_mid, ev_bot_mid, "bottom-mid")
+
+  // Top taskbar: top edge fixed at work_y + 8, grows downward.
+  let ev_top = win_ev("primary", 1760.0, 0.0, 24.0, 48.0, 0.0, 48.0, 1920.0, 1032.0, 1.0)
+  let p_top = tray_chat_placement_win(ev_top)
+  debug_assert(!p_top.anchor_bottom, "top taskbar fixes top edge")
+  debug_assert(((p_top.win_y + p_top.panel_y) - (48.0 + 8.0)).abs() < 1e-6, "top card sits 8pt below taskbar")
+  assert_win_card_in_work(p_top, ev_top, "top")
+
+  // Left taskbar: card at work_x + 8; lower half -> bottom fixed, upper half -> top fixed.
+  let ev_left_lo = win_ev("primary", 0.0, 880.0, 62.0, 24.0, 62.0, 0.0, 1858.0, 1080.0, 1.0)
+  let p_left_lo = tray_chat_placement_win(ev_left_lo)
+  debug_assert(p_left_lo.anchor_bottom, "left lower fixes bottom")
+  debug_assert(((p_left_lo.win_x + p_left_lo.panel_x) - (62.0 + 8.0)).abs() < 1e-6, "left card at work_x + 8")
+  assert_win_card_in_work(p_left_lo, ev_left_lo, "left-lower")
+
+  let ev_left_hi = win_ev("primary", 0.0, 120.0, 62.0, 24.0, 62.0, 0.0, 1858.0, 1080.0, 1.0)
+  let p_left_hi = tray_chat_placement_win(ev_left_hi)
+  debug_assert(!p_left_hi.anchor_bottom, "left upper fixes top")
+  assert_win_card_in_work(p_left_hi, ev_left_hi, "left-upper")
+
+  // Right taskbar: card right edge at work_right - 8; lower half -> bottom fixed, upper half -> top fixed.
+  let ev_right_lo = win_ev("primary", 1858.0, 900.0, 62.0, 24.0, 0.0, 0.0, 1858.0, 1080.0, 1.0)
+  let p_right_lo = tray_chat_placement_win(ev_right_lo)
+  debug_assert(p_right_lo.anchor_bottom, "right lower fixes bottom")
+  debug_assert(((p_right_lo.win_x + p_right_lo.panel_x + 340.0) - (1858.0 - 8.0)).abs() < 1e-6, "right card right edge")
+  assert_win_card_in_work(p_right_lo, ev_right_lo, "right-lower")
+
+  let ev_right_hi = win_ev("primary", 1858.0, 120.0, 62.0, 24.0, 0.0, 0.0, 1858.0, 1080.0, 1.0)
+  let p_right_hi = tray_chat_placement_win(ev_right_hi)
+  debug_assert(!p_right_hi.anchor_bottom, "right upper fixes top")
+  assert_win_card_in_work(p_right_hi, ev_right_hi, "right-upper")
+
+  // Overflow tray point anchor inside work area (lower half -> bottom edge = ev.y - 4; upper half -> top = ev.y + ev.h + 4).
+  let ev_ov_lo = win_ev("primary", 1680.0, 920.0, 32.0, 32.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  let p_ov_lo = tray_chat_placement_win(ev_ov_lo)
+  debug_assert(p_ov_lo.anchor_bottom, "overflow lower fixes bottom")
+  debug_assert(((p_ov_lo.win_y + p_ov_lo.panel_y + p_ov_lo.expanded_h) - (920.0 - 4.0)).abs() < 1e-6, "overflow lower bottom=ev.y-4")
+  assert_win_card_in_work(p_ov_lo, ev_ov_lo, "overflow-lower")
+
+  let ev_ov_hi = win_ev("primary", 1680.0, 140.0, 32.0, 32.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  let p_ov_hi = tray_chat_placement_win(ev_ov_hi)
+  debug_assert(!p_ov_hi.anchor_bottom, "overflow upper fixes top")
+  debug_assert(((p_ov_hi.win_y + p_ov_hi.panel_y) - (140.0 + 32.0 + 4.0)).abs() < 1e-6, "overflow upper top=ev.y+ev.h+4")
+  assert_win_card_in_work(p_ov_hi, ev_ov_hi, "overflow-upper")
+
+  // Short screen work_h = 400 -> expanded_h = 384, fits cleanly within 8 pt top/bottom margins.
+  let ev_short = win_ev("primary", 1100.0, 400.0, 24.0, 40.0, 0.0, 0.0, 1280.0, 400.0, 1.0)
+  let p_short = tray_chat_placement_win(ev_short)
+  debug_assert((p_short.expanded_h - 384.0).abs() < 1e-6, "short screen expanded_h=384")
+  assert_win_card_in_work(p_short, ev_short, "short-screen")
+}
+
+// W2b: Multi-DPI (100%, 150%, 200%) pixel snapping, negative-origin monitors, and fixed-edge shell top math.
+test "tray_chat_win: W2b multi-DPI snapping, negative origins, and shell_top" {
+  let scales = [1.0, 1.5, 2.0]
+  let origins : Array[(Double, Double)] = [(0.0, 0.0), (-2560.0, 0.0), (0.0, -1440.0)]
+  for sc in scales {
+    for orig in origins {
+      let wx = orig.0
+      let wy = orig.1
+      let ww = 1600.0
+      let wh = 960.0
+      // Bottom taskbar with fractional icon center to exercise subpixel snapping at 150%.
+      let ev_b = win_ev("primary", wx + 1313.33, wy + wh, 23.0, 40.0, wx, wy, ww, wh, sc)
+      let pb = tray_chat_placement_win(ev_b)
+      debug_assert(pb.anchor_bottom, "neg/dpi bottom")
+      assert_win_card_in_work(pb, ev_b, "neg-dpi-bottom")
+      // Top taskbar on same monitor.
+      let ev_t = win_ev("primary", wx + 501.33, wy, 23.0, 40.0, wx, wy + 40.0, ww, wh - 40.0, sc)
+      let pt = tray_chat_placement_win(ev_t)
+      debug_assert(!pt.anchor_bottom, "neg/dpi top")
+      assert_win_card_in_work(pt, ev_t, "neg-dpi-top")
+    }
+  }
+  // Fixed-edge growth: bottom-anchored keeps bottom edge invariant; top-anchored keeps top edge invariant.
+  let top_compact_b = comma_app::tray_chat_win_shell_top(12.0, 640.0, 128.0, true)
+  let top_expand_b = comma_app::tray_chat_win_shell_top(12.0, 640.0, 640.0, true)
+  debug_assert((top_compact_b + 128.0 - (12.0 + 640.0)).abs() < 1e-9, "bottom fixed compact")
+  debug_assert((top_expand_b + 640.0 - (12.0 + 640.0)).abs() < 1e-9, "bottom fixed expanded")
+  debug_assert((top_expand_b - 12.0).abs() < 1e-9, "bottom expanded top == panel_y")
+  let top_compact_t = comma_app::tray_chat_win_shell_top(12.0, 640.0, 128.0, false)
+  let top_expand_t = comma_app::tray_chat_win_shell_top(12.0, 640.0, 640.0, false)
+  debug_assert((top_compact_t - 12.0).abs() < 1e-9, "top fixed compact")
+  debug_assert((top_expand_t - 12.0).abs() < 1e-9, "top fixed expanded")
+}
+
+// W3a: `TrayChatHost` Windows spec, zero macOS tray calls, 500 ms double-click guard, and 250 ms blur debounce.
+test "tray_chat_win: W3a spec, double-click guard, and blur debounce" {
+  let fp = WinFakePorts::new(focused=true)
+  let host = TrayChatHost::new(ports=fp.ports(), windows=true)
+  let ev = win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.5)
+  let opened_events : Array[Bool] = []
+  host.set_on_open_changed(fn(on : Bool) { opened_events.push(on) })
+
+  debug_assert(host.on_activate(ev, 1000L), "first open succeeds")
+  debug_assert(host.open && host.wid > 0, "open state")
+  debug_assert(fp.opens.length() == 1 && fp.opens[0].contains("\"cornerRadius\":8"), "spec carries cornerRadius:8")
+  debug_assert(fp.opens[0].contains("\"stepDownOnResign\":true"), "spec carries stepDownOnResign:true")
+  debug_assert(fp.tray_updates.v == 0 && fp.tray_places.v == 0, "zero macOS tray_update/tray_place calls")
+  debug_assert(opened_events.length() == 1 && opened_events[0], "reported open=true")
+
+  // Second click within 500 ms is ignored (Windows double-click guard).
+  debug_assert(!host.on_activate(ev, 1499L), "499ms double-click returns false")
+  debug_assert(host.open && host.last_activate_reason == "double_click_ignored", "double-click stays open")
+
+  // Click at >= 500 ms toggles closed; during 80 ms closing tail, ignores_mouse stays false (swallows clicks).
+  let ignores_before_close = fp.ignores.length()
+  let rects_before_close = fp.hit_rects.length()
+  debug_assert(!host.on_activate(ev, 1500L), "500ms click toggles close")
+  debug_assert(!host.open && host.closing && host.last_activate_reason == "toggled_closed", "toggled closed")
+  debug_assert(fp.ignores.length() == ignores_before_close, "begin_close keeps ignores_mouse=false during 80ms tail")
+  debug_assert(fp.hit_rects.length() == rects_before_close, "begin_close keeps card hit rect during 80ms tail")
+  debug_assert(opened_events.length() == 2 && !opened_events[1], "reported open=false")
+  host.on_close_finished()
+  debug_assert(!host.closing, "close finished")
+  debug_assert(fp.ignores.length() == ignores_before_close + 1 && fp.ignores[ignores_before_close].1, "on_close_finished enables ignores_mouse=true")
+  debug_assert(fp.hit_rects.length() == rects_before_close + 1 && fp.hit_rects[rects_before_close] == [(0.0, 0.0, 0.0, 0.0)], "on_close_finished clears hit rects")
+  debug_assert(fp.tray_updates.v == 0 && fp.tray_places.v == 0, "still zero macOS tray calls")
+
+  // Open again, blur at t=2000 -> click at 2249 debounced, click at 2250 reopens.
+  debug_assert(host.on_activate(ev, 1900L), "reopen")
+  debug_assert(host.on_blur(host.wid, 2000L), "blur begins close")
+  host.on_close_finished()
+  debug_assert(!host.on_activate(ev, 2249L) && host.last_activate_reason == "debounced", "249ms debounced")
+  debug_assert(host.on_activate(ev, 2250L) && host.open, "250ms reopens")
+  host.close_panel()
+  debug_assert(fp.tray_updates.v == 0 && fp.tray_places.v == 0, "destroy makes zero macOS tray calls")
+}
+
+// W3b: focus-refused result retention, 300 ms no-focus check without re-steal, pointer-enter pause & pointer-leave resume, 0 ms env close, 2 s close_watch.
+test "tray_chat_win: W3b no-focus watchdog, pointer pause/leave resume, env instant close, close_watch" {
+  let fp = WinFakePorts::new(focused=false)
+  let host = TrayChatHost::new(ports=fp.ports(), windows=true)
+  let ev = win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  let env_rect = signals::ref_new((0.0, 0.0, 1920.0, 1032.0, 1.0))
+  let focus_attempts = signals::ref_new(0)
+  host.set_win_focus_no_activate(fn(_wid : Int) {
+    focus_attempts.v += 1
+    false
+  })
+  host.set_win_env_probe(fn(_wid : Int) { Some(env_rect.v) })
+
+  // 1) Focus refused (`false`), pointer never enters -> 300 ms marks checked without re-stealing, 10 s auto-closes.
+  debug_assert(host.on_activate(ev, 1000L), "open without fg")
+  debug_assert(!host.win_focus_granted, "retained refused focus_no_activate result")
+  debug_assert(focus_attempts.v == 1, "exactly one focus_no_activate on open")
+  debug_assert(!host.win_watch(1200L) && !host.win_focus_checked, "200ms not checked yet")
+  debug_assert(!host.win_watch(1300L) && host.win_focus_checked, "300ms marked checked")
+  debug_assert(focus_attempts.v == 1, "never re-steals foreground at 300ms")
+  debug_assert(!host.win_watch(10_999L) && host.open, "9999ms still open")
+  debug_assert(host.win_watch(11_000L) && !host.open && host.closing && host.last_activate_reason == "no_focus_timeout", "10s auto-close")
+  debug_assert(focus_attempts.v == 1, "still never re-stole focus")
+
+  // Stalled close animation -> 2000 ms `close_watch` forces completion.
+  debug_assert(!host.close_watch(11_000L) && host.closing, "close_watch arms")
+  debug_assert(!host.close_watch(12_999L) && host.closing, "close_watch waits 2000ms")
+  debug_assert(host.close_watch(13_000L) && !host.closing, "close_watch finishes stuck close")
+
+  // 2) Focus refused -> pointer enters pauses countdown -> pointer leaves immediately resumes fresh 10 s countdown.
+  debug_assert(host.on_activate(ev, 20_000L), "reopen without fg")
+  host.on_pointer_entered()
+  debug_assert(host.win_pointer_inside, "pointer inside paused")
+  debug_assert(!host.win_watch(35_000L) && host.open, "stays open while pointer remains inside card")
+  host.on_pointer_left(35_000L)
+  debug_assert(!host.win_pointer_inside, "pointer leave resumed countdown")
+  debug_assert(!host.win_watch(44_999L) && host.open, "still open at 9999ms after pointer leave")
+  debug_assert(host.win_watch(45_000L) && !host.open && host.closing && host.last_activate_reason == "no_focus_timeout", "auto-closes 10s after pointer leave")
+  host.on_close_finished()
+
+  // 3) Display / taskbar work area changes while open -> 0 ms instant hide.
+  debug_assert(host.on_activate(ev, 50_000L), "reopen for env check")
+  let vis_before = fp.vis.length()
+  env_rect.v = (0.0, 0.0, 1920.0, 992.0, 1.0)
+  debug_assert(host.win_watch(50_100L), "env change closes")
+  debug_assert(!host.open && !host.closing && host.last_activate_reason == "env_changed", "0ms instant close")
+  debug_assert(fp.vis.length() == vis_before + 1 && !fp.vis[vis_before].1, "immediately hidden")
+}
+
+// W4a: Windows `Shell` routing, `tray_head` left/right JSON, and `ActiveProposalArbiter::set_explicit("tray_chat")`.
+test "tray_chat_win: W4a shell routing, tray JSON, and proposal arbiter yield" {
+  let saved = stc_save_look()
+  // Verify Windows tray menu JSON emits both left and right click events.
+  let json = menus_json(false, true, windows=true)
+  debug_assert(json.contains("\"left\":\"event\""), "win tray JSON has left event")
+  debug_assert(json.contains("\"right\":\"event\""), "win tray JSON has right event")
+
+  // Build Windows Shell with fake tray chat ports + FileCardPresenter sharing an ActiveProposalArbiter.
+  let mono = signals::ref_new(1000L)
+  let fp = WinFakePorts::new(focused=true)
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 21L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Windows,
+    traffic_lights: false,
+  })
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_w1\",\"expires_in\":600}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_w1\",\"token\":\"tok_w1\",\"user\":{\"id\":\"u_w1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_w1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_w1\",\"group_id\":\"g_w1\",\"name\":\"Alpha\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_w1\",\"group_id\":\"g_w1\",\"name\":\"Alpha\"}}")
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(b, windows=true)
+  let sh = install_shell(b, channel, "", updates, mini, mono_ms=fn() { mono.v }, tray_chat=fp.ports(), mac=false)
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let arb = ActiveProposalArbiter::new()
+  sh.file_card_presenter = Some(FileCardPresenter::new(None, supported=false, arbiter=Some(arb)))
+
+  debug_assert(sh.tray_chat_windows, "shell enabled Windows tray chat mode")
+  let ev_l = win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  let ev_r = win_ev("secondary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+
+  // Left click opens Windows Tray Chat and registers explicit surface `"tray_chat"` on arbiter.
+  sh.tray_activate(ev_l, mac=false)
+  match sh.tray_chat {
+    Some(tc) => debug_assert(tc.open && tc.windows, "win tray chat opened")
+    None => debug_assert(false, "tray_chat missing")
+  }
+  debug_assert(arb.explicit_active(), "arbiter marks tray_chat explicit active")
+  debug_assert(arb.request_explicit_file_card().0 == ArbiterVerdict::Suppressed, "explicit file card yields to tray_chat")
+
+  // Right click closes tray chat, releases arbiter, and routes to tray menu.
+  mono.v = 2000L
+  sh.tray_activate(ev_r, mac=false)
+  match sh.tray_chat {
+    Some(tc) => debug_assert(!tc.open && tc.closing, "right click closes win tray chat")
+    None => debug_assert(false, "tray_chat missing")
+  }
+  debug_assert(!arb.explicit_active(), "arbiter released when tray_chat closes")
+  debug_assert(arb.request_explicit_file_card().0 == ArbiterVerdict::Show, "file card allowed again after close")
+  stc_restore_look(saved)
+}
+
+// W4b: `tray_chat_win_tree` UI craft, click-through gutter, bottom-fixed expansion, pointer enter, Esc dismiss, reduced motion.
+test "tray_chat_win: W4b tree UI craft, hit rects, expand, Esc, and reduced motion" {
+  let saved = stc_save_look()
+  ui::set_reduced_motion(Some(true))
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    w=comma_app::TRAY_CHAT_WIDTH,
+    h=comma_app::TRAY_CHAT_EXPANDED_HEIGHT,
+    platform=comma_app_state::Platform::Windows,
+    tasks=[],
+  )
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{
+      id: "m-win-0",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 120000L,
+      parts: [comma_app_state::Part::Said("Can you summarize today's notes?")],
+    },
+    comma_app_state::Message::{
+      id: "m-win-1",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 60000L,
+      parts: [comma_app_state::Part::Markdown("Ready whenever you want to review the summary.")],
+    },
+  ]))
+
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let p = comma_app::tray_chat_win_placement_default
+  let place_sig = signals::signal(p)
+  place_sig.set_broadcast(true)
+
+  let hit_rects : Array[Array[(Double, Double, Double, Double)]] = []
+  let dismissed = signals::ref_new(0)
+  let close_done = signals::ref_new(0)
+  let ptr_entered = signals::ref_new(0)
+  let ptr_left = signals::ref_new(0)
+  let cbs = comma_app::TrayChatWinCallbacks::{
+    on_hit_rects: fn(r) { hit_rects.push(r) },
+    on_close_finished: fn() { close_done.v += 1 },
+    on_dismiss: fn() {
+      dismissed.v += 1
+      comma_ui::cause(fn() { open_sig.set(false) })
+    },
+    on_to_main: fn() { () },
+    on_pointer_entered: fn() { ptr_entered.v += 1 },
+    on_pointer_left: fn() { ptr_left.v += 1 },
+    on_scale: fn(_s) { () },
+    on_env_changed: fn() { () },
+  }
+
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      comma_app::tray_chat_win_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { true },
+        cbs,
+        backdrop=false,
+      )
+    },
+    w=p.win_w,
+    h=p.win_h,
+    theme=comma_ui::ui_theme,
+    platform=3,
+    fanout_limit=0,
+  )
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+
+  // Compact hit rect stays anchored at bottom (not full window: shadow gutter at (1, 1) is click-through).
+  debug_assert(hit_rects.length() > 0, "emitted initial hit rect")
+  let compact_r = hit_rects[hit_rects.length() - 1]
+  debug_assert(compact_r.length() == 1, "single panel hit rect")
+  debug_assert((compact_r[0].2 - comma_app::TRAY_CHAT_WIDTH).abs() < 1e-6, "hit rect width == 340")
+  debug_assert(compact_r[0].3 < p.expanded_h - 100.0, "compact hit rect smaller than expanded")
+  debug_assert((compact_r[0].1 + compact_r[0].3 - (p.panel_y + p.expanded_h)).abs() < 1.5, "compact bottom anchored")
+  t.assert_ui_craft()
+
+  // Hovering inside card fires `on_pointer_entered`; moving outside fires `on_pointer_left`.
+  t.move_to(p.panel_x + 170.0, compact_r[0].1 + 30.0)
+  t.frame(ms=16.0)
+  debug_assert(ptr_entered.v > 0, "pointer enter notified host")
+  t.move_to(1.0, 1.0)
+  t.frame(ms=16.0)
+  debug_assert(ptr_left.v > 0, "pointer leave notified host")
+
+  // Expanding under reduced motion jumps immediately to full expanded_h with bottom edge fixed.
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("router_chat_expand")).is_some(), "expand button missing")
+  t.click(view::Role::Button, label=comma_app::msg("router_chat_expand"))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let exp_r = hit_rects[hit_rects.length() - 1]
+  debug_assert(exp_r.length() == 1 && (exp_r[0].3 - p.expanded_h).abs() < 1.5, "expanded hit rect == expanded_h")
+  debug_assert((exp_r[0].1 - p.panel_y).abs() < 1.5, "expanded top == panel_y")
+  t.assert_ui_craft()
+
+  // Pressing Esc dismisses and finishes immediately under reduced motion.
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  debug_assert(dismissed.v == 1, "Esc called on_dismiss")
+  debug_assert(close_done.v == 1, "reduced motion finished close immediately")
+
+  t.dispose()
+  ui::set_reduced_motion(None)
+  stc_restore_look(saved)
+}
+
+test "tray_chat_win: W2c mixed-DPI 100% primary + 200% negative-origin left secondary hidden-phase placement" {
+  // Primary 100% [0,0,1920,1080]; left secondary 200% physical [-1920,0,1920,1080] -> DIP [-960,0,960,500] (40 pt taskbar).
+  let trace : Array[String] = []
+  let frames : Array[(Double, Double, Double, Double)] = []
+  let opened_specs : Array[String] = []
+  let ports = TrayChatPorts::{
+    open: fn(spec) {
+      opened_specs.push(spec)
+      trace.push("open")
+      42
+    },
+    set_frame: fn(_wid, x, y, w, h) {
+      frames.push((x, y, w, h))
+      trace.push("set_frame")
+    },
+    set_visible: fn(_wid, vis) {
+      trace.push(if vis { "show" } else { "hide" })
+    },
+    focus_no_activate: fn(_wid) { trace.push("focus") },
+    close: fn(_wid) { () },
+    is_open: fn(wid) { wid == 42 },
+    set_hit_rects: fn(_wid, _r) { trace.push("hit_rects") },
+    ignores_mouse: fn(_wid, _on) { () },
+    tray_update: fn(_u) { true },
+    tray_place: fn() { None },
+    window_focused: fn(_wid) { true },
+    bring_main_front: fn() { () },
+    call_icon: fn(_l) { None },
+    wake_after: fn(_ms) { () },
+  }
+  let tc = TrayChatHost::new(ports~, windows=true)
+  tc.set_win_move_to_cursor(fn(wid) {
+    debug_assert(wid == 42, "move_to_cursor received opened wid")
+    trace.push("move_to_cursor")
+    true
+  })
+  tc.set_win_env_probe(fn(wid) {
+    debug_assert(wid == 42, "env probe received opened wid")
+    trace.push("env_probe")
+    Some((-960.0, 0.0, 960.0, 500.0, 2.0))
+  })
+
+  // First-open event whose coords were emitted under primary 100% scale (-1400, 1020) without target work area:
+  // hidden-phase move_to_cursor + env_probe must rescale into 200% DIP (-700, 510) and clamp inside [-960+8, 0-8].
+  let ev_mixed = win_ev("primary", -1400.0, 1020.0, 24.0, 24.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  debug_assert(tc.on_activate(ev_mixed, 2000L), "mixed-DPI first open succeeded")
+  debug_assert(opened_specs.length() == 1 && opened_specs[0].contains("\"visible\":false"), "opened hidden before landing on target monitor")
+  // Verify exact hidden-phase sequence: open -> move_to_cursor -> env_probe -> set_frame -> hit_rects -> show -> focus.
+  debug_assert(
+    trace.length() >= 7
+      && trace[0] == "open"
+      && trace[1] == "move_to_cursor"
+      && trace[2] == "env_probe"
+      && trace[3] == "set_frame"
+      && trace[4] == "hit_rects"
+      && trace[5] == "show"
+      && trace[6] == "focus",
+    "hidden-phase mixed-DPI order must land & set_frame before show",
+  )
+  let p = signals::untracked(fn() { tc.win_placement_sig.get() })
+  let card_x = p.win_x + p.panel_x
+  let card_y = p.win_y + p.panel_y
+  debug_assert(p.scale == 2.0, "reconciled scale == 2.0")
+  debug_assert(p.anchor_bottom, "bottom taskbar on left 200% monitor anchors bottom")
+  debug_assert(card_x >= -960.0 + TRAY_SCREEN_MARGIN - 1e-6 && card_x + comma_app::TRAY_CHAT_WIDTH <= 0.0 - TRAY_SCREEN_MARGIN + 1e-6, "reconciled card_x inside left negative-origin work area")
+  debug_assert(card_y >= 0.0 + TRAY_SCREEN_MARGIN - 1e-6 && card_y + p.expanded_h <= 500.0 - TRAY_SCREEN_MARGIN + 1e-6, "reconciled card_y inside 200% short work area")
+  debug_assert(((card_x * 2.0) - (card_x * 2.0).round()).abs() < 1e-6, "reconciled card_x pixel-aligned at 200% DPI")
+  debug_assert(frames.length() == 1 && frames[0] == (p.win_x, p.win_y, p.win_w, p.win_h), "set_frame committed final reconciled frame on first open")
+
+  // Re-check pure `tray_chat_win_reconcile_ev` preserves already-correct 200% DIP events without double-scaling.
+  let ev_already_2x = win_ev("primary", -120.0, 508.0, 20.0, 20.0, -960.0, 0.0, 960.0, 500.0, 2.0)
+  let rec_same = tray_chat_win_reconcile_ev(ev_already_2x, (-960.0, 0.0, 960.0, 500.0, 2.0))
+  debug_assert((rec_same.x - (-120.0)).abs() < 1e-6 && (rec_same.y - 508.0).abs() < 1e-6 && rec_same.scale == 2.0, "already-2x event not rescaled")
+}
+
+test "tray_chat_win: W4c real comma_host window_kind(\"tray-chat\") routes and mounts Windows panel on frame 1" {
+  let saved = stc_save_look()
+  let prev_host = hostapi::host()
+  ui::set_reduced_motion(Some(false))
+
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=3, fanout_limit=0)
+  let mono = signals::ref_new(2000L)
+  let fp = StcFakePorts::new(use_real_windows=true)
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 22L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Windows,
+    traffic_lights: false,
+  })
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_w4c\",\"expires_in\":600}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_w4c\",\"token\":\"tok_w4c\",\"user\":{\"id\":\"u_w4c\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_w4c\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_w4c\",\"group_id\":\"g_w4c\",\"name\":\"Alpha\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_w4c\",\"group_id\":\"g_w4c\",\"name\":\"Alpha\"}}")
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(b, windows=true)
+  let sh = install_shell(b, channel, "", updates, mini, mono_ms=fn() { mono.v }, tray_chat=fp.ports(), mac=false)
+  let _ = sigs.apply(host.core)
+  b.sync()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let tc = match sh.tray_chat {
+    Some(h) => h
+    None => { debug_assert(false, "Windows shell must have tray_chat"); return }
+  }
+
+  // Activate via Shell without manual `ui::set_window_tree` override: routes through real `comma_host::window_kind("tray-chat")`.
+  let ev_125 = win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.25)
+  sh.tray_activate(ev_125, mac=false)
+  debug_assert(tc.open && tc.wid > 0, "Windows panel opened through real window_open_here")
+  debug_assert(fp.opens.length() == 1, "one spec opened")
+  let spec = fp.opens[0]
+  debug_assert(comma_host::spec_what(spec) == TRAY_CHAT_WHAT, "spec what == TRAY_CHAT_WHAT")
+  debug_assert(comma_host::kind_of(comma_host::spec_what(spec)) == "tray-chat", "what colon prefix matches window_kind(\"tray-chat\")")
+  debug_assert(spec.contains("\"cornerRadius\":8"), "Windows spec carries cornerRadius: 8")
+  debug_assert(spec.contains("\"stepDownOnResign\":true"), "Windows spec carries stepDownOnResign: true")
+
+  // P1-1 + P2-1 regression (non-reduced_motion, asserted on frame 1): beside window defaults to scale 2.0 at tree
+  // build, then OS publishes 125% (1.25) on frame 1. First real frame must latch 1.25 without falsely closing.
+  let wid = tc.wid
+  let rects_before = fp.hit_rects.length()
+  t.set_window_beside_scale(wid, 1.25)
+  t.frame(ms=16.0)
+
+  debug_assert(tc.open, "125% non-reduced-motion cold open must stay open on frame 1 (no false DPI close)")
+  debug_assert((tc.win_live_scale - 1.25).abs() < 1e-6, "host recorded real 1.25 pixel_scale on frame 1")
+  let mut found_expand = false
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::Button, label=comma_app::msg("router_chat_expand")) {
+      Some(_) => found_expand = true
+      None => ()
+    }
+  })
+  debug_assert(found_expand, "real window_kind(\"tray-chat\") mounted tray_chat_win_tree with expand button on frame 1")
+  debug_assert(fp.hit_rects.length() > rects_before, "mounted Windows tree emitted live panel hit rects on frame 1")
+  let last_r = fp.hit_rects[fp.hit_rects.length() - 1]
+  debug_assert(last_r.length() == 1 && last_r[0].2 > 0.0 && last_r[0].3 > 0.0, "live hit rect w/h > 0 after 125% frame 1")
+
+  // P2-1 regression: full close at 1.25 -> same-monitor in-place reopen at 1.25 (neither layout bounds nor scale
+  // changes) must still sample 1.25 baseline via `ui::after_drawn_frame`, so a subsequent 1.25 -> 1.5 change closes.
+  tc.begin_close()
+  debug_assert(!tc.open && tc.closing, "full close begins 80 ms fade-out")
+  t.frame(ms=16.0)
+  t.frame(ms=120.0)
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && !tc.closing, "full close finished hiding panel")
+
+  mono.v = 3000L
+  sh.tray_activate(ev_125, mac=false)
+  debug_assert(tc.open, "same-monitor 1.25 reopen succeeded after full close")
+  t.frame(ms=16.0)
+  debug_assert(tc.open && (tc.win_live_scale - 1.25).abs() < 1e-6, "same-DPI full-close reopen latched 1.25 via after_drawn_frame")
+
+  t.set_window_beside_scale(wid, 1.5)
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && !tc.closing && tc.last_activate_reason == "dpi_changed", "real DPI change 1.25 -> 1.5 after same-DPI reopen triggers instant close")
+
+  // Warm reopen at 100% (1.0) also latches cleanly without false close.
+  mono.v = 4000L
+  sh.tray_activate(win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0), mac=false)
+  t.set_window_beside_scale(wid, 1.0)
+  t.frame(ms=16.0)
+  debug_assert(tc.open && (tc.win_live_scale - 1.0).abs() < 1e-6, "100% reopen latches 1.0 without false close")
+
+  tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_reduced_motion(None)
+  ui::set_pointing(None)
+  stc_restore_look(saved)
+}
+
+// P2-1 regression: keyboard activation on primary monitor while cursor sits on secondary monitor, plus real scale probe.
+test "tray_chat_win: W2d keyboard primary activation ignores cursor monitor and live scale probe" {
+  let fp = WinFakePorts::new(focused=true)
+  let tc = TrayChatHost::new(ports=fp.ports(), windows=true)
+  let moves = signals::ref_new(0)
+  // Window starts on primary monitor `[0,0,1920,1032]`; if `move_to_cursor` were mistakenly called, it would move
+  // onto the left 200% secondary monitor `[-960,0,960,500]` where the mouse cursor sits.
+  let win_mon_work = signals::ref_new((0.0, 0.0, 1920.0, 1032.0))
+  tc.set_win_move_to_cursor(fn(_wid : Int) {
+    moves.v += 1
+    win_mon_work.v = (-960.0, 0.0, 960.0, 500.0)
+    true
+  })
+  tc.set_win_env_probe(fn(_wid : Int) {
+    let w = win_mon_work.v
+    Some((w.0, w.1, w.2, w.3, tc.win_live_scale))
+  })
+
+  let ev_kb = win_ev("keyboard", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  debug_assert(tc.on_activate(ev_kb, 1000L), "keyboard activation opened")
+  debug_assert(moves.v == 0, "keyboard activation never calls win_move_to_cursor")
+  let p = signals::untracked(fn() { tc.win_placement_sig.get() })
+  let card_x = p.win_x + p.panel_x
+  debug_assert(card_x >= 0.0 && card_x + p.panel_w <= 1920.0, "panel stayed on primary monitor")
+  assert_win_card_in_work(p, ev_kb, "keyboard-primary")
+
+  // Real observed scale `win_live_scale` flows into probe; first latch stays open, subsequent DPI change closes.
+  tc.on_win_scale(1.25)
+  debug_assert((tc.win_live_scale - 1.25).abs() < 1e-6, "live scale updated to 1.25")
+  debug_assert(!tc.win_watch(1100L) && tc.open, "baseline 1.25 latched with no false close")
+  tc.on_win_scale(1.5)
+  debug_assert(tc.win_watch(1200L) && !tc.open && tc.last_activate_reason == "env_changed", "probe scale change 1.25 -> 1.5 closes")
+}
+
+// P2-2 regression: 320x192 DIP ultra-small work area clamping + Esc 80 ms closing-tail reopen without (0,0) jump.
+test "tray_chat_win: W2e ultra-small 320x192 work area and Esc closing-tail reopen in place" {
+  // 1) 320x192 DIP work area at 100% and 150%: both width and height stay strictly inside 8 pt margins.
+  for sc in [1.0, 1.5] {
+    let ev_tiny_bot = win_ev("primary", 280.0, 192.0, 24.0, 32.0, 0.0, 0.0, 320.0, 192.0, sc)
+    let pb = tray_chat_placement_win(ev_tiny_bot)
+    debug_assert(pb.panel_w <= 304.0 + 1e-6 && pb.expanded_h <= 176.0 + 1e-6, "320x192 bottom fits inside 304x176")
+    assert_win_card_in_work(pb, ev_tiny_bot, "tiny-320x192-bot")
+
+    let ev_tiny_top = win_ev("primary", 280.0, 0.0, 24.0, 32.0, 0.0, 32.0, 320.0, 192.0, sc)
+    let pt = tray_chat_placement_win(ev_tiny_top)
+    debug_assert(pt.panel_w <= 304.0 + 1e-6 && pt.expanded_h <= 176.0 + 1e-6, "320x192 top fits inside 304x176")
+    assert_win_card_in_work(pt, ev_tiny_top, "tiny-320x192-top")
+  }
+
+  // 2) Esc close starts 80 ms closing tail; reopening within 80 ms cancels close in-place with zero move_to_cursor / (0,0) flash.
+  let fp = WinFakePorts::new(focused=true)
+  let tc = TrayChatHost::new(ports=fp.ports(), windows=true)
+  let moves = signals::ref_new(0)
+  tc.set_win_move_to_cursor(fn(_wid : Int) {
+    moves.v += 1
+    true
+  })
+  let ev = win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+  debug_assert(tc.on_activate(ev, 1000L) && tc.open, "initial open")
+  let saved_frame = tc.last_frame
+  let moves_before = moves.v
+  let frames_before = fp.frames.length()
+  // Esc triggers `begin_close()` (no blur debounce) -> panel is visible in its 80 ms closing tail.
+  tc.begin_close()
+  debug_assert(!tc.open && tc.closing, "in 80ms closing tail")
+  // Reopen 40 ms later during closing tail -> cancels in-place, zero `move_to_cursor`, zero `set_frame` jump.
+  debug_assert(tc.on_activate(ev, 1040L), "reopen mid-close succeeds")
+  debug_assert(tc.open && !tc.closing && tc.last_activate_reason == "reopened_mid_close", "reopened_mid_close")
+  debug_assert(moves.v == moves_before, "zero move_to_cursor calls during closing-tail reopen")
+  debug_assert(fp.frames.length() == frames_before, "zero set_frame jump on same-spot closing-tail reopen")
+  debug_assert(tc.last_frame == saved_frame, "frame unchanged in place")
+}
+
+// P2-3 regression: 0-frame-lag animated hit rect via `shell.on_layout` and 80 ms closing-tail click swallowing.
+test "tray_chat_win: W4d same-frame animated hit rects and closing-tail click swallow" {
+  let saved = stc_save_look()
+  ui::set_reduced_motion(Some(false))
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    w=comma_app::TRAY_CHAT_WIDTH,
+    h=comma_app::TRAY_CHAT_EXPANDED_HEIGHT,
+    platform=comma_app_state::Platform::Windows,
+    tasks=[],
+  )
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let p = comma_app::tray_chat_win_placement_default
+  let place_sig = signals::signal(p)
+  place_sig.set_broadcast(true)
+
+  let hit_rects : Array[Array[(Double, Double, Double, Double)]] = []
+  let close_done = signals::ref_new(0)
+  let cbs = comma_app::TrayChatWinCallbacks::{
+    ..comma_app::tray_chat_win_callbacks_noop,
+    on_hit_rects: fn(r) { hit_rects.push(r) },
+    on_close_finished: fn() { close_done.v += 1 },
+    on_dismiss: fn() { comma_ui::cause(fn() { open_sig.set(false) }) },
+  }
+
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      comma_app::tray_chat_win_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { true },
+        cbs,
+        backdrop=false,
+      )
+    },
+    w=p.win_w,
+    h=p.win_h,
+    theme=comma_ui::ui_theme,
+    platform=3,
+    fanout_limit=0,
+  )
+  // Let 120 ms open fade settle.
+  t.frame(ms=16.0)
+  t.frame(ms=140.0)
+  let r_compact = hit_rects[hit_rects.length() - 1]
+  debug_assert(r_compact.length() == 1 && r_compact[0].3 < p.expanded_h - 100.0, "compact hit rect before expand")
+
+  // Trigger animated expand and step one frame (32 ms): `shell.on_layout` must emit the expanded mid-flight height on THAT SAME frame.
+  let rects_before_expand = hit_rects.length()
+  t.click(view::Role::Button, label=comma_app::msg("router_chat_expand"))
+  t.frame(ms=32.0)
+  debug_assert(hit_rects.length() > rects_before_expand, "hit rect updated on the very first animated expand frame")
+  let r_mid = hit_rects[hit_rects.length() - 1]
+  debug_assert(r_mid.length() == 1 && r_mid[0].3 > r_compact[0].3 + 10.0, "same-frame hit rect grew during expand animation")
+
+  // Let expand settle, then press Esc to enter 80 ms closing tail (non-reduced motion).
+  t.frame(ms=600.0)
+  let r_exp = hit_rects[hit_rects.length() - 1]
+  debug_assert(r_exp.length() == 1 && (r_exp[0].3 - p.expanded_h).abs() < 2.0, "expanded hit rect settled")
+
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  debug_assert(close_done.v == 0, "still inside 80ms closing tail at 16ms")
+  let r_tail = hit_rects[hit_rects.length() - 1]
+  debug_assert(r_tail.length() == 1 && r_tail[0].2 > 100.0 && r_tail[0].3 > 100.0, "closing tail keeps card hit rect active (zero click-through)")
+  // Inner interactive buttons are disabled while closing (`points=open`, `presses=open`).
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("router_chat_restore")).is_some(), "restore button still in tree while fading")
+
+  // After 80 ms fade-out completes, `finish_close` clears hit rect to (0,0,0,0) and fires `on_close_finished`.
+  t.frame(ms=90.0)
+  t.frame(ms=16.0)
+  debug_assert(close_done.v == 1, "on_close_finished fired after 80ms tail")
+  let r_done = hit_rects[hit_rects.length() - 1]
+  debug_assert(r_done == [(0.0, 0.0, 0.0, 0.0)], "hit rect cleared to click-through only after close finishes")
+
+  t.dispose()
+  ui::set_reduced_motion(None)
+  stc_restore_look(saved)
+}
+
+// P2-4 regression: Windows lock screen closes tray chat instantly, and `DesktopLoaded(in_menu_bar: false)` closes open panel.
+test "tray_chat_win: W4e lock screen instant close and DesktopLoaded in_menu_bar false closes panel" {
+  let saved = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let locked = signals::ref_new(false)
+  let lock_polls = signals::ref_new(0)
+  let frame_ticks = signals::ref_new(0)
+  let fp = WinFakePorts::new(focused=true)
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 23L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Windows,
+    traffic_lights: false,
+  })
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_w4e\",\"expires_in\":600}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_w4e\",\"token\":\"tok_w4e\",\"user\":{\"id\":\"u_w4e\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_w4e\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_w4e\",\"group_id\":\"g_w4e\",\"name\":\"Alpha\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_w4e\",\"group_id\":\"g_w4e\",\"name\":\"Alpha\"}}")
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let _ = sigs.apply(host.core)
+  b.sync()
+
+  // Install Shell inside `Tester::tree(begun=...)` so `Tester::tree`'s `reset_globals()` does not clear
+  // `ui::on_app_change` before the test drives visibility transitions.
+  let sh_ref : signals::Ref[Option[Shell]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    match sh_ref.v {
+      Some(sh) => sh.follow(root)
+      None => ()
+    }
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=3, fanout_limit=0, begun=fn() {
+    let mini = comma_host::install_mini_app_host(b, windows=true)
+    sh_ref.v = Some(install_shell(b, channel, "", updates, mini, mono_ms=fn() { mono.v }, tray_chat=fp.ports(), mac=false, screen_locked=fn() {
+      lock_polls.v += 1
+      locked.v
+    }))
+  })
+  let tick_hook = ui::on_before_frame(fn() { frame_ticks.v += 1 })
+  let sh = match sh_ref.v {
+    Some(s) => s
+    None => { debug_assert(false, "shell missing"); ui::remove_before_frame(tick_hook); return }
+  }
+  let tc = match sh.tray_chat {
+    Some(h) => h
+    None => { debug_assert(false, "tray_chat missing"); ui::remove_before_frame(tick_hook); return }
+  }
+  t.frame(ms=16.0)
+  // Drive frames strictly by clock so `t.app_state(false, false, awake=true)` produces truly 0 frames.
+  t.set_frame_period(16.0)
+  t.frames_by_clock(true)
+  let ev = win_ev("primary", 1800.0, 1032.0, 24.0, 48.0, 0.0, 0.0, 1920.0, 1032.0, 1.0)
+
+  // 0) Closed panel must perform 0 `screen_locked()` probes across both frame syncs and app visibility drops.
+  sh.tray_call_sync(mac=false)
+  sh.tray_call_sync(mac=false)
+  t.app_state(false, false, awake=true)
+  t.app_state(true, true)
+  debug_assert(lock_polls.v == 0, "closed panel must make 0 screen_locked polls, got \{lock_polls.v}")
+
+  // 1) Direct WTS session lock (`shown=false`, `locked=true`) with truly 0 frames closes synchronously.
+  sh.tray_activate(ev, mac=false)
+  t.frame(ms=16.0)
+  debug_assert(tc.open, "opened before direct WTS lock")
+  let ticks_before_lock = frame_ticks.v
+  locked.v = true
+  t.app_state(false, false, awake=true)
+  debug_assert(frame_ticks.v == ticks_before_lock, "direct WTS lock ran truly 0 frames (ticks=\{frame_ticks.v}, before=\{ticks_before_lock})")
+  debug_assert(!tc.open && !tc.closing && tc.last_activate_reason == "screen_locked", "direct WTS lock closed tray chat synchronously via on_app_change")
+  locked.v = false
+  t.app_state(true, true)
+  let polls_after_lock = lock_polls.v
+  sh.tray_call_sync(mac=false)
+  debug_assert(lock_polls.v == polls_after_lock, "0 additional screen_locked polls once panel is closed")
+
+  // 2) Display off first (`shown=false`, `locked=false`) -> subsequent WTS lock (`locked=true`, merged as UNCHANGED
+  // in `win_suspend.h` with 0 frames) -> direct unlock (`shown=true`, `locked=false`): panel closes on display-off
+  // with 0 frames and does not linger after unlock.
+  mono.v = 3000L
+  sh.tray_activate(ev, mac=false)
+  t.frame(ms=16.0)
+  debug_assert(tc.open, "opened before display-off -> lock sequence")
+  let ticks_before_off = frame_ticks.v
+  locked.v = false
+  t.app_state(false, false, awake=true)
+  debug_assert(frame_ticks.v == ticks_before_off, "display-off ran truly 0 frames (ticks=\{frame_ticks.v}, before=\{ticks_before_off})")
+  debug_assert(!tc.open && !tc.closing && tc.last_activate_reason == "app_hidden", "display-off dismissed open tray chat synchronously")
+  locked.v = true
+  // Session locks while display is off (no second app_state edge, 0 frames), then unlocks directly.
+  locked.v = false
+  t.app_state(true, true)
+  debug_assert(frame_ticks.v == ticks_before_off, "0-frame unlock left frame count unchanged")
+  debug_assert(!tc.open && !tc.closing, "panel stays closed after display-off -> lock -> unlock with no lingering window")
+  let polls_after_off = lock_polls.v
+  sh.tray_call_sync(mac=false)
+  debug_assert(lock_polls.v == polls_after_off, "0 additional screen_locked polls after display-off close")
+
+  // 3) Reopen after unlock, then `DesktopLoaded` turns `in_menu_bar` off -> `Shell::follow` closes and destroys panel.
+  mono.v = 4000L
+  sh.tray_activate(ev, mac=false)
+  debug_assert(tc.open && tc.wid > 0, "reopened after unlock")
+  let cur_prefs = signals::untracked(fn() { b.model.desktop.get() })
+  let _ = b.model.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..cur_prefs, in_menu_bar: false }))
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && !tc.closing && tc.wid == 0, "DesktopLoaded(in_menu_bar=false) closed open tray chat panel")
+
+  ui::remove_before_frame(tick_hook)
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+// P1 regression (physical Invar `win_app.c` `panel_dip_scale` model):
+// Main window sits on a 100% monitor; tray icon sits on a `(0, 0)` 200% short monitor (`work = 960x500 DIP`,
+// `rcMonitor = [0, 1920) x [0, 1080) px`, icon `(860, 500, 20, 40)` with valid `ev.work`). Outer 12 DIP shadow puts
+// final `win_y = -4.0`. Opening directly at `(600, -4)` misses `tray_last_mon` (`-4 * 2 = -8 < 0`) and falls back to
+// main window 100% DPI -> half-size `364x508 px` HWND. Safe-origin hidden landing must hit 200% DPI during open and
+// finish at full `728x1016 px` (`364x508 DIP`) with zero clipping (both cold open and warm 100% -> 200% reopen).
+test "tray_chat_win: W2f mixed-DPI short screen safe-origin open hits 200% monitor and yields full 728x1016 px HWND" {
+  // Parse simple numeric field `"k":123.45` from tray_chat_win_spec JSON.
+  let parse_num = fn(json : String, key : String) -> Double {
+    let needle = "\"\{key}\":"
+    let n = json.length()
+    let m = needle.length()
+    let mut i = 0
+    while i + m <= n {
+      let mut ok = true
+      let mut j = 0
+      while j < m {
+        if json.code_unit_at(i + j) != needle.code_unit_at(j) {
+          ok = false
+          break
+        }
+        j += 1
+      }
+      if ok {
+        let mut k = i + m
+        while k < n {
+          let c = json.code_unit_at(k)
+          let is_num = (c >= 48 && c <= 57) || c == 45 || c == 46
+          if !is_num {
+            break
+          }
+          k += 1
+        }
+        let mut neg = false
+        let mut idx = i + m
+        if idx < k && json.code_unit_at(idx) == 45 {
+          neg = true
+          idx += 1
+        }
+        let mut num = 0.0
+        let mut frac = 0.0
+        while idx < k {
+          let ch = json.code_unit_at(idx)
+          if ch == 46 {
+            frac = 0.1
+          } else if ch >= 48 && ch <= 57 {
+            let d = (ch - 48).to_double()
+            if frac > 0.0 {
+              num += d * frac
+              frac *= 0.1
+            } else {
+              num = num * 10.0 + d
+            }
+          }
+          idx += 1
+        }
+        return if neg { -num } else { num }
+      }
+      i += 1
+    }
+    0.0
+  }
+
+  // Exact `win_app.c:5675-5690` `panel_dip_scale(h, panel=1, x, y)` model:
+  // - Main window `hwnd`: 100% (`1.0`).
+  // - `tray_last_mon`: 200% (`2.0`) covering physical `rcMonitor = [0, 1920) x [0, 1080)`.
+  let main_scale = 1.0
+  let tray_last_scale = signals::ref_new(2.0)
+  let tray_mon_px = signals::ref_new((0, 0, 1920, 1080))
+  let hwnd_created = signals::ref_new(false)
+  let hwnd_dpi_scale = signals::ref_new(main_scale)
+  let hwnd_px_rect = signals::ref_new((0, 0, 0, 0))
+  let open_hit_scale = signals::ref_new(0.0)
+  let visible = signals::ref_new(false)
+
+  let panel_dip_scale = fn(has_h : Bool, x : Double, y : Double) -> Double {
+    let ts = tray_last_scale.v
+    let (ml, mt, mr, mb) = tray_mon_px.v
+    let px = (x * ts).round().to_int()
+    let py = (y * ts).round().to_int()
+    if px >= ml && px < mr && py >= mt && py < mb {
+      return ts
+    }
+    if has_h { hwnd_dpi_scale.v } else { main_scale }
+  }
+
+  let apply_phys_rect = fn(has_h : Bool, x : Double, y : Double, w : Double, h : Double) -> Double {
+    let k = panel_dip_scale(has_h, x, y)
+    let px = (x * k).round().to_int()
+    let py = (y * k).round().to_int()
+    let pw = (w * k).round().to_int()
+    let ph = (h * k).round().to_int()
+    hwnd_px_rect.v = (px, py, pw, ph)
+    // Windows assigns window DPI from monitor containing the largest intersection area of the HWND.
+    let (ml, mt, mr, mb) = tray_mon_px.v
+    let ix0 = if px > ml { px } else { ml }
+    let iy0 = if py > mt { py } else { mt }
+    let ix1 = if px + pw < mr { px + pw } else { mr }
+    let iy1 = if py + ph < mb { py + ph } else { mb }
+    let inter = (if ix1 > ix0 { ix1 - ix0 } else { 0 }) * (if iy1 > iy0 { iy1 - iy0 } else { 0 })
+    if inter > 0 && inter * 2 >= pw * ph {
+      hwnd_dpi_scale.v = tray_last_scale.v
+    } else {
+      hwnd_dpi_scale.v = main_scale
+    }
+    k
+  }
+
+  let base_ports = WinFakePorts::new(focused=true).ports()
+  let ports = TrayChatPorts::{
+    ..base_ports,
+    open: fn(spec : String) -> Int {
+      let sx = parse_num(spec, "x")
+      let sy = parse_num(spec, "y")
+      let sw = parse_num(spec, "w")
+      let sh = parse_num(spec, "h")
+      open_hit_scale.v = apply_phys_rect(false, sx, sy, sw, sh)
+      hwnd_created.v = true
+      42
+    },
+    is_open: fn(wid : Int) -> Bool { wid == 42 && hwnd_created.v },
+    set_visible: fn(_wid : Int, vis : Bool) { visible.v = vis },
+    set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) {
+      let _ = apply_phys_rect(true, x, y, w, h)
+    },
+    close: fn(_wid : Int) { hwnd_created.v = false; visible.v = false },
+  }
+
+  let tc = TrayChatHost::new(ports=ports, windows=true)
+  let short_ev = win_ev("primary", 860.0, 500.0, 20.0, 40.0, 0.0, 0.0, 960.0, 500.0, 2.0)
+  let expected = tray_chat_placement_win(short_ev)
+  debug_assert(expected.win_x == 600.0 && expected.win_y == -4.0 && expected.win_w == 364.0 && expected.win_h == 508.0, "short 960x500 placement puts shadow origin at (600,-4) with 364x508 DIP frame")
+
+  // 1) Cold open with valid `ev.work`: hidden open must clamp origin inside work area -> hits 200% monitor ->
+  // final shadow `set_frame` produces full 728x1016 px (`364x508 DIP`) at `(1200, -8)`.
+  debug_assert(tc.on_activate(short_ev, 1000L), "cold open on 200% short screen succeeds")
+  debug_assert(visible.v, "window shown after hidden safe-origin landing")
+  debug_assert((open_hit_scale.v - 2.0).abs() < 1e-6, "hidden open hit 200% tray monitor DPI, got \{open_hit_scale.v}")
+  debug_assert((hwnd_dpi_scale.v - 2.0).abs() < 1e-6, "final HWND stays on 200% monitor")
+  let (px, py, pw, ph) = hwnd_px_rect.v
+  debug_assert(px == 1200 && py == -8 && pw == 728 && ph == 1016, "final HWND must be full 728x1016 px at (1200,-8), got (\{px},\{py},\{pw},\{ph})")
+
+  // 2) Warm cross-monitor reopen: close panel, park hidden HWND back on 100% main monitor, reopen on 200% short screen.
+  tc.close_instant(reason="test_hide")
+  hwnd_dpi_scale.v = main_scale
+  hwnd_px_rect.v = (2000, 100, 364, 508)
+  debug_assert(tc.on_activate(short_ev, 2000L), "warm cross-monitor reopen on 200% short screen succeeds")
+  let (px2, py2, pw2, ph2) = hwnd_px_rect.v
+  debug_assert((hwnd_dpi_scale.v - 2.0).abs() < 1e-6, "warm reopen landed on 200% monitor")
+  debug_assert(px2 == 1200 && py2 == -8 && pw2 == 728 && ph2 == 1016, "warm reopen HWND must be full 728x1016 px at (1200,-8), got (\{px2},\{py2},\{pw2},\{ph2})")
+}

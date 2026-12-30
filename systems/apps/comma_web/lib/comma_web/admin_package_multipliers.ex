@@ -1,21 +1,36 @@
 defmodule CommaWeb.AdminPackageMultipliers do
   @moduledoc false
 
-  alias BillingCommerce.PackageCatalog
+  alias BillingCommerce.{PackageCatalog, ProviderPrices}
   alias Comma.Billing.PricingV1
 
   @values ~w(0.125 0.25 0.32 0.4 0.5 0.625 0.64 0.8 1)
   @fields ~w(package_code version credit_multipliers_override expected_revision reason idempotency_key confirmation)
 
+  @sale_fields ~w(package_code version purchasable reason idempotency_key confirmation)
+
   def list do
-    with {:ok, %{data: rows}} <- PackageCatalog.list_package_versions(%{issuable_only?: true}) do
+    with {:ok, %{data: rows}} <- list_issuable_versions() do
       current = current_versions()
+
+      prices =
+        current
+        |> Map.values()
+        |> ProviderPrices.list_stripe_prices()
+        |> Map.new(&{&1.provider_lookup_key, &1})
 
       {:ok,
        %{
          "data" =>
-           for row <- rows, MapSet.member?(current, {row.package_code, row.version}) do
-             public(row)
+           for row <- rows, key = {row.package_code, row.version}, Map.has_key?(current, key) do
+             case prices[current[key]] do
+               %{package_code: code, package_version: version} = price
+               when {code, version} == key ->
+                 public_sale(row, price)
+
+               _ ->
+                 public_sale(row, nil)
+             end
            end
        }}
     end
@@ -26,6 +41,100 @@ defmodule CommaWeb.AdminPackageMultipliers do
     target = target(attrs)
 
     CommaWeb.AdminModelCommand.run(conn, attrs, "billing_policy", target, &prepare/1, &execute/2)
+  end
+
+  def put_purchasable(conn) do
+    attrs = conn.body_params || %{}
+
+    CommaWeb.AdminModelCommand.run(
+      conn,
+      attrs,
+      "billing_policy",
+      target(attrs),
+      &prepare_purchasable/1,
+      &execute_purchasable/2
+    )
+  end
+
+  defp prepare_purchasable(attrs) do
+    with [] <- Map.keys(attrs) -- @sale_fields,
+         %{"package_code" => code, "version" => version, "purchasable" => purchasable} <- attrs,
+         true <- is_binary(code) and is_binary(version) and is_boolean(purchasable) do
+      target = target(attrs)
+
+      {:ok,
+       %{
+         command: {{code, version}, purchasable},
+         target_type: "billing_policy",
+         target_id: target,
+         expected_confirmation: "update-package-purchasable:#{target}",
+         fingerprint: Map.take(attrs, ~w(package_code version purchasable))
+       }}
+    else
+      _ -> {:error, :invalid_package_purchasable}
+    end
+  end
+
+  defp execute_purchasable(command_id, {{code, version} = key, purchasable}) do
+    with {:ok, lookup_key} <- Map.fetch(current_versions(), key),
+         {:ok, row} <- issuable_version(key) do
+      result =
+        ProviderPrices.with_locked_stripe_price(lookup_key, fn
+          %{package_code: ^code, package_version: ^version} = price ->
+            with :ok <-
+                   BillingStripe.update_purchasable(
+                     price.provider_price_id,
+                     purchasable,
+                     command_id
+                   ),
+                 {:ok, updated} <-
+                   BillingCommerce.put_provider_price(%{
+                     price
+                     | metadata: %{"comma_purchasable" => purchasable}
+                   }) do
+              {:ok, public_sale(row, updated)}
+            end
+
+          _ ->
+            {:error, :provider_price_not_synced}
+        end)
+
+      with {:ok, public} <- result,
+           :ok <- Comma.Admin.record_receipt(command_id, %{"result" => public}) do
+        {:ok, public}
+      end
+    else
+      :error -> {:error, :historical_package_version}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp list_issuable_versions do
+    case PackageCatalog.list_package_versions(%{issuable_only?: true}) do
+      {:ok, _} = result -> result
+      {:error, _} -> {:error, :billing_policy_unavailable}
+    end
+  end
+
+  defp issuable_version({code, version} = key) do
+    with {:ok, %{data: rows}} <- list_issuable_versions() do
+      case Enum.find(rows, &({&1.package_code, &1.version} == key)) do
+        nil ->
+          case PackageCatalog.get_package_version(%{package_code: code, version: version}) do
+            {:error, :not_found} -> {:error, :provider_price_not_synced}
+            {:ok, _} -> {:error, :historical_package_version}
+          end
+
+        row ->
+          case PackageCatalog.ensure_issuable(row, SystemsClock.utc_now()) do
+            :ok -> {:ok, row}
+            {:error, _} -> {:error, :historical_package_version}
+          end
+      end
+    end
+  rescue
+    _error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      {:error, :billing_policy_unavailable}
   end
 
   defp prepare(attrs) do
@@ -78,7 +187,7 @@ defmodule CommaWeb.AdminPackageMultipliers do
   end
 
   defp authorized_version(key) do
-    if MapSet.member?(current_versions(), {key.package_code, key.version}) do
+    if Map.has_key?(current_versions(), {key.package_code, key.version}) do
       case PackageCatalog.get_package_version(key) do
         {:ok, %{kind: "subscription"} = row} ->
           case PackageCatalog.ensure_issuable(row, SystemsClock.utc_now()) do
@@ -113,10 +222,27 @@ defmodule CommaWeb.AdminPackageMultipliers do
     personal =
       PricingV1.purchasable_keys()
       |> Enum.map(&PricingV1.version_for_key/1)
-      |> Enum.map(&{&1.package_code, &1.version})
+      |> Map.new(&{{&1.package_code, &1.version}, &1.provider_lookup_key})
 
-    {code, version, _lookup} = List.last(BillingCore.TeamsAccess.self_serve_seat_products())
-    MapSet.new([{code, version} | personal])
+    {code, version, lookup} = List.last(BillingCore.TeamsAccess.self_serve_seat_products())
+    Map.put(personal, {code, version}, lookup)
+  end
+
+  defp public_sale(row, price) do
+    synced? = price != nil
+
+    Map.merge(public(row), %{
+      "surface" => row.surface,
+      "package_name" => row.package_name,
+      "billing_period" => row.billing_period,
+      "amount_minor" => row.amount_minor,
+      "currency" => row.currency,
+      "grant_credits" => row.grant_credits,
+      "stripe_synced" => synced?,
+      "provider_price_id" => price && price.provider_price_id,
+      "purchasable" => synced? and price.metadata["comma_purchasable"] == true,
+      "purchasable_editable" => synced?
+    })
   end
 
   defp public(row) do

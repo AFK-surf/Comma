@@ -191,10 +191,10 @@ fn tool_slash_at(s : String, i : Int) -> Option[(String, String, Int)] {
   }
   let wire = u_slice(s, i, j)
   let label = match lower_ascii(wire) {
-    "/computer-use" => "Computer use"
-    "/browser-use" => "Browser use"
-    "/new-task" => "New task"
-    "/mini-app-builder" => "New app"
+    "/computer-use" => msg("chat_command_computer_use_label")
+    "/browser-use" => msg("chat_command_browser_use_label")
+    "/new-task" => msg("chat_command_new_task_label")
+    "/mini-app-builder" => msg("chat_command_new_app_label")
     _ => return None
   }
   Some((label, wire, j))

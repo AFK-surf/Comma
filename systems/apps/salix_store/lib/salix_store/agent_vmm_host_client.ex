@@ -12,7 +12,7 @@ defmodule SalixStore.AgentVMMHostClient do
   (`SalixStore.AgentVMM.Worker.session_call/5`).
   """
 
-  alias SalixStore.{AgentVMM, Compute}
+  alias SalixStore.{AgentVMM, Compute, StationVMMLease}
   alias SalixStore.AgentVMM.Worker
 
   defstruct [
@@ -26,7 +26,14 @@ defmodule SalixStore.AgentVMMHostClient do
     :workload_generation,
     :container_id,
     :container_instance_id,
-    :workspace_volume_id
+    :workspace_volume_id,
+    station_vmm_active: false,
+    station_vmm_env_id: nil,
+    station_vmm_owner_node: nil,
+    station_vmm_epoch: nil,
+    station_vmm_boot: nil,
+    station_vmm_scope_id: nil,
+    station_vmm_capabilities: %{}
   ]
 
   @workspace_volume_operations ~w(
@@ -206,6 +213,37 @@ defmodule SalixStore.AgentVMMHostClient do
     end
   end
 
+  @doc """
+  Open a bidirectional credit-flow-controlled stream against the current
+  Workload when its VMM Host holds an active `ConnectorSocket` (`station_vmm`)
+  lease. Returns `{:error, :station_vmm_stream_unavailable}` when the host is
+  only reachable over the legacy worker transport.
+  """
+  def open_stream(workload_id, kind, params, relay, opts \\ [])
+      when is_binary(workload_id) and is_binary(kind) and is_map(params) and is_pid(relay) do
+    with {:ok, resolved} <- resolve_current(workload_id),
+         :ok <- unexpired(resolved.expires_at) do
+      if resolved.station_vmm_active and
+           station_vmm_capability_supported?(resolved.station_vmm_capabilities, "vmm.stream_open") do
+        stream_params =
+          params
+          |> maybe_attach_station_vmm_boot(resolved.station_vmm_boot)
+          |> Map.put("registration_id", resolved.registration_id)
+          |> Map.put("allocation_id", resolved.allocation_id)
+          |> Map.put("allocation_generation", resolved.allocation_generation)
+          |> Map.put("connection_epoch", resolved.station_vmm_epoch)
+
+        if station_vmm_stream_params_ready?(kind, stream_params) do
+          dispatch_station_vmm_open_stream(resolved, kind, stream_params, relay, opts)
+        else
+          {:error, :station_vmm_stream_unavailable}
+        end
+      else
+        {:error, :station_vmm_stream_unavailable}
+      end
+    end
+  end
+
   defp resolve_current(workload_id), do: resolve_target(workload_id, :command)
 
   defp resolve_provider(workload_id), do: resolve_target(workload_id, :provider)
@@ -265,7 +303,7 @@ defmodule SalixStore.AgentVMMHostClient do
       authority == :provider or verifying or (authority == :command and workload.kind == "shell") ->
         :ok
 
-      runtime.status == "connected" and runtime.readiness == "ready" and
+      not is_nil(runtime) and runtime.status == "connected" and runtime.readiness == "ready" and
         runtime.caught_up_epoch == runtime.connection_epoch and
           Compute.runtime_control_matches?(runtime, allocation, session) ->
         :ok
@@ -275,13 +313,22 @@ defmodule SalixStore.AgentVMMHostClient do
     end
   end
 
-  defp resolve_session(%{session: session, workload: workload, allocation: allocation}) do
+  defp resolve_session(
+         %{session: session, workload: workload, allocation: allocation} = projection
+       ) do
     container = allocation.provider_observation["current_container"] || %{}
+    registration = Map.get(projection, :registration)
+
+    station_vmm_active =
+      station_vmm_routing_enabled?() and StationVMMLease.active_lease?(registration)
 
     # A node that runs workers reaches every session through them. Whether the
-    # holding worker answers is known only when an operation runs.
+    # holding worker answers is known only when an operation runs. Hosts with an
+    # active ConnectorSocket (`station_vmm`) lease are directly reachable without
+    # a legacy worker.
     if not is_nil(session_caller()) or Worker.enabled?() or
-         Worker.online?(session.gateway_instance_id) do
+         Worker.online?(session.gateway_instance_id) or
+         station_vmm_active do
       {:ok,
        %__MODULE__{
          session_id: session.id,
@@ -294,7 +341,17 @@ defmodule SalixStore.AgentVMMHostClient do
          workload_generation: workload.generation,
          container_id: container["id"],
          container_instance_id: container["instance_id"],
-         workspace_volume_id: workspace_volume_id(workload)
+         workspace_volume_id: workspace_volume_id(workload),
+         station_vmm_active: station_vmm_active,
+         station_vmm_env_id: if(station_vmm_active, do: registration.station_vmm_env_id),
+         station_vmm_owner_node: if(station_vmm_active, do: registration.station_vmm_owner_node),
+         station_vmm_epoch:
+           if(station_vmm_active, do: Integer.to_string(registration.station_vmm_epoch)),
+         station_vmm_boot:
+           if(station_vmm_active, do: extract_station_vmm_boot(allocation.provider_observation)),
+         station_vmm_scope_id: if(station_vmm_active, do: registration.group_id),
+         station_vmm_capabilities:
+           if(station_vmm_active, do: registration.station_vmm_capabilities || %{}, else: %{})
        }}
     else
       {:error, :runtime_execution_target_unavailable}
@@ -333,17 +390,58 @@ defmodule SalixStore.AgentVMMHostClient do
       connection_epoch: resolved.connection_epoch
     }
 
+    station_vmm_session = %{
+      registration_id: resolved.registration_id,
+      allocation_id: resolved.allocation_id,
+      allocation_generation: resolved.allocation_generation,
+      connection_epoch: resolved.station_vmm_epoch
+    }
+
+    with true <- resolved.station_vmm_active,
+         {:ok, vmm_method, vmm_params} <-
+           map_operation_to_station_vmm(
+             station_vmm_session,
+             operation,
+             payload,
+             resolved
+           ),
+         true <- station_vmm_capability_supported?(resolved.station_vmm_capabilities, vmm_method) do
+      case dispatch_station_vmm_call(resolved, vmm_method, vmm_params, timeout_ms) do
+        {:error, reason} when reason in [:vmm_owner_node_unavailable, :vmm_env_not_registered] ->
+          # Pre-send transport unavailability: safe to fall back transparently
+          # to the legacy worker path without double execution.
+          legacy_worker_call(
+            resolved.gateway_instance_id,
+            session,
+            operation,
+            payload,
+            timeout_ms
+          )
+
+        other ->
+          normalize_station_vmm_result(other)
+      end
+    else
+      _ ->
+        legacy_worker_call(resolved.gateway_instance_id, session, operation, payload, timeout_ms)
+    end
+  end
+
+  defp legacy_worker_call(nil, _session, _operation, _payload, _timeout_ms),
+    do: {:error, :gateway_unavailable}
+
+  defp legacy_worker_call(gateway_instance_id, session, operation, payload, timeout_ms) do
     case session_caller() do
       fun when is_function(fun, 5) ->
-        fun.(resolved.gateway_instance_id, session, operation, payload, timeout_ms)
+        fun.(gateway_instance_id, session, operation, payload, timeout_ms)
 
       mod when is_atom(mod) and not is_nil(mod) ->
-        mod.session_call(resolved.gateway_instance_id, session, operation, payload, timeout_ms)
+        mod.session_call(gateway_instance_id, session, operation, payload, timeout_ms)
 
       nil ->
-        if Worker.online?(resolved.gateway_instance_id) do
+        if Worker.online?(gateway_instance_id) do
           Worker.session_call(
-            resolved.gateway_instance_id,
+            gateway_instance_id,
             session,
             operation,
             payload,
@@ -354,6 +452,260 @@ defmodule SalixStore.AgentVMMHostClient do
         end
     end
   end
+
+  defp station_vmm_routing_enabled? do
+    SystemsRuntime.get_env(:salix_store, :station_vmm_routing_enabled, true) == true
+  end
+
+  defp station_vmm_client do
+    SystemsRuntime.get_env(:salix_store, :station_vmm_client, :"Elixir.SalixWeb.StationVMM")
+  end
+
+  defp station_vmm_capability_supported?(%{"methods" => methods}, vmm_method)
+       when is_list(methods) do
+    vmm_method in methods
+  end
+
+  defp station_vmm_capability_supported?(caps, vmm_method) when is_map(caps) do
+    Map.get(caps, vmm_method) == true
+  end
+
+  defp station_vmm_capability_supported?(_, _), do: false
+
+  defp dispatch_station_vmm_call(resolved, vmm_method, vmm_params, timeout_ms) do
+    client = station_vmm_client()
+
+    cond do
+      is_function(client, 4) ->
+        client.(resolved.registration_id, vmm_method, vmm_params, timeout: timeout_ms)
+
+      is_atom(client) and Code.ensure_loaded?(client) and
+          function_exported?(client, :call_leased, 6) ->
+        client.call_leased(
+          resolved.registration_id,
+          resolved.station_vmm_env_id,
+          resolved.station_vmm_owner_node,
+          vmm_method,
+          vmm_params,
+          timeout: timeout_ms
+        )
+
+      is_atom(client) and Code.ensure_loaded?(client) and function_exported?(client, :call, 4) ->
+        client.call(resolved.registration_id, vmm_method, vmm_params, timeout: timeout_ms)
+
+      true ->
+        {:error, :gateway_unavailable}
+    end
+  end
+
+  defp dispatch_station_vmm_open_stream(resolved, kind, params, relay, opts) do
+    client = station_vmm_client()
+
+    cond do
+      is_atom(client) and Code.ensure_loaded?(client) and
+          function_exported?(client, :open_stream_leased, 7) ->
+        client.open_stream_leased(
+          resolved.registration_id,
+          resolved.station_vmm_env_id,
+          resolved.station_vmm_owner_node,
+          kind,
+          params,
+          relay,
+          opts
+        )
+
+      is_atom(client) and Code.ensure_loaded?(client) and
+          function_exported?(client, :open_stream, 5) ->
+        client.open_stream(resolved.registration_id, kind, params, relay, opts)
+
+      true ->
+        {:error, :station_vmm_stream_unavailable}
+    end
+  end
+
+  defp map_operation_to_station_vmm(session, operation, payload, resolved) do
+    capabilities = resolved.station_vmm_capabilities
+
+    base =
+      payload
+      |> Map.put("registration_id", session.registration_id)
+      |> Map.put("allocation_id", session.allocation_id)
+      |> Map.put("allocation_generation", session.allocation_generation)
+      |> Map.put("connection_epoch", session.connection_epoch)
+
+    case operation do
+      "compute.exec" ->
+        params = maybe_attach_station_vmm_boot(base, resolved.station_vmm_boot)
+        if has_station_vmm_boot?(params), do: {:ok, "vmm.exec", params}, else: :unmapped
+
+      "compute.build.run" ->
+        if is_map(base["scope"]) or
+             (base["op"] == "settle" and present_string?(base["build_id"])) do
+          {:ok, "vmm.build_vm", base}
+        else
+          :unmapped
+        end
+
+      "compute.image.import" ->
+        url = base["url"] || base["x-comma-archive-url"]
+        sha256 = base["sha256"] || base["x-comma-archive-sha256"]
+
+        if present_string?(url) and present_string?(sha256) do
+          method =
+            if station_vmm_capability_supported?(capabilities, "vmm.image.import") and
+                 not station_vmm_capability_supported?(capabilities, "vmm.image_import") do
+              "vmm.image.import"
+            else
+              "vmm.image_import"
+            end
+
+          {:ok, method, base}
+        else
+          :unmapped
+        end
+
+      "compute.image.list" ->
+        {:ok, "vmm.image.list", base}
+
+      "compute.container.list" ->
+        {:ok, "vmm.container.list", base}
+
+      "compute.container." <> op when op in ["create", "start"] ->
+        params =
+          if is_map(base["boot"]) or not is_map(resolved.station_vmm_boot) do
+            base
+          else
+            Map.put(base, "boot", resolved.station_vmm_boot)
+          end
+
+        cond do
+          is_map(params["start"]) ->
+            {:ok, "vmm.container." <> op, params}
+
+          is_map(params["definition"]) and is_map(params["boot"]) ->
+            {:ok, "vmm.container." <> op, params}
+
+          is_map(params["key"]) and is_map(params["overlay"]) and is_nil(params["definition"]) ->
+            {:ok, "vmm.container." <> op, params}
+
+          true ->
+            :unmapped
+        end
+
+      "compute.container." <> op when op in ["stop", "delete"] ->
+        params = maybe_attach_station_vmm_boot(base, resolved.station_vmm_boot)
+
+        if has_station_vmm_boot?(params),
+          do: {:ok, "vmm.container." <> op, params},
+          else: :unmapped
+
+      "compute.volume.list" ->
+        {:ok, "vmm.volume.list", base}
+
+      "compute.volume.create" ->
+        params = maybe_attach_station_vmm_scope(base, resolved.station_vmm_scope_id)
+
+        if is_map(params["volume"]) or
+             (present_string?(params["scope_id"]) and present_string?(params["volume_id"])) do
+          {:ok, "vmm.volume.create", params}
+        else
+          :unmapped
+        end
+
+      "compute.volume.delete" ->
+        params = maybe_attach_station_vmm_scope(base, resolved.station_vmm_scope_id)
+
+        if present_string?(params["scope_id"]) and present_string?(params["volume_id"]) do
+          {:ok, "vmm.volume.delete", params}
+        else
+          :unmapped
+        end
+
+      "process.start" ->
+        params = maybe_attach_station_vmm_boot(base, resolved.station_vmm_boot)
+        if has_station_vmm_boot?(params), do: {:ok, "vmm.process.start", params}, else: :unmapped
+
+      "process." <> op when op in ["write", "tail", "stop"] ->
+        params = maybe_attach_station_vmm_boot(base, resolved.station_vmm_boot)
+
+        if has_station_vmm_boot?(params) and present_string?(params["process_id"]) do
+          {:ok, "vmm.process." <> op, params}
+        else
+          :unmapped
+        end
+
+      "compute.workspace." <> op when op in ["list", "read", "write"] ->
+        params =
+          base
+          |> Map.put("op", op)
+          |> maybe_attach_station_vmm_boot(resolved.station_vmm_boot)
+
+        if has_station_vmm_boot?(params), do: {:ok, "vmm.workspace", params}, else: :unmapped
+
+      _unmapped ->
+        :unmapped
+    end
+  end
+
+  defp extract_station_vmm_boot(obs) when is_map(obs) do
+    cond do
+      is_map(obs["boot"]) ->
+        obs["boot"]
+
+      is_map(get_in(obs, ["current_container", "boot"])) ->
+        get_in(obs, ["current_container", "boot"])
+
+      true ->
+        nil
+    end
+  end
+
+  defp extract_station_vmm_boot(_), do: nil
+
+  defp maybe_attach_station_vmm_boot(params, boot) when is_map(boot) do
+    if has_station_vmm_boot?(params), do: params, else: Map.put(params, "boot", boot)
+  end
+
+  defp maybe_attach_station_vmm_boot(params, _), do: params
+
+  defp maybe_attach_station_vmm_scope(params, scope_id)
+       when is_binary(scope_id) and scope_id != "" do
+    if present_string?(params["scope_id"]),
+      do: params,
+      else: Map.put(params, "scope_id", scope_id)
+  end
+
+  defp maybe_attach_station_vmm_scope(params, _), do: params
+
+  defp has_station_vmm_boot?(params) do
+    is_map(params["boot"]) or present_string?(params["boot_json"])
+  end
+
+  defp station_vmm_stream_params_ready?("guest", params) do
+    is_nil(params["port"]) or params["port"] == 8183
+  end
+
+  defp station_vmm_stream_params_ready?(kind, params) when kind in ["exec", "logs"] do
+    (is_nil(params["port"]) or params["port"] == 8180) and
+      is_map(params["boot"]) and is_map(params["request"])
+  end
+
+  defp station_vmm_stream_params_ready?(_kind, _params), do: false
+
+  defp present_string?(value), do: is_binary(value) and value != ""
+
+  defp normalize_station_vmm_result({:ok, %{"status" => status, "body" => body}})
+       when is_integer(status),
+       do: {:ok, status, body}
+
+  defp normalize_station_vmm_result({:ok, %{"error" => %{"code" => _} = err}}),
+    do: {:ok, 503, err}
+
+  defp normalize_station_vmm_result({:ok, body}) when is_map(body),
+    do: {:ok, 200, body}
+
+  defp normalize_station_vmm_result({:error, _reason}),
+    do: {:error, :gateway_unavailable}
 
   defp worker_result({:ok, status, body}, interpret), do: interpret.(status, body)
   defp worker_result({:error, _} = error, _interpret), do: error

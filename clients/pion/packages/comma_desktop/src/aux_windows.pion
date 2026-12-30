@@ -40,6 +40,7 @@ pub fn AuxWindows::reset_close(self : AuxWindows) -> Unit {
     Some(pa) => pa.close_windows()
     None => ()
   }
+  close_browser_passkey_window()
 }
 
 ///|
@@ -54,4 +55,5 @@ pub fn AuxWindows::quit_close(self : AuxWindows) -> Unit {
     Some(s) => s.close_for_quit()
     None => ()
   }
+  close_browser_passkey_window()
 }

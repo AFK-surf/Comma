@@ -126,6 +126,20 @@ pub fn AppModel::end_board_flight(self : AppModel, seq~ : Int = 0) -> Unit {
 // Ends a way whose card will not come: picture `media_key`'s refused (its pin, its upload), or with none named whichever
 // goes to the board (its reading failed).
 fn AppModel::fail_board_flight(self : AppModel, board_id : String, media_key? : String) -> Unit {
+  let mk = match media_key {
+    Some(k) if k != "" => k
+    _ =>
+      match self.board_flight_now() {
+        Some(f) if f.board_id == board_id && f.node_id == "" => f.media_key
+        _ => ""
+      }
+  }
+  if mk != "" {
+    match self.more.whiteboard.slots.get(board_id) {
+      Some(slot) => slot.pending_video_poster_uploads.remove(original_key(mk))
+      None => ()
+    }
+  }
   match self.board_flight_now() {
     Some(f) if f.board_id == board_id && f.node_id == "" && media_key.unwrap_or(f.media_key) == f.media_key => self.end_board_flight(seq=f.seq)
     _ => ()
@@ -146,8 +160,58 @@ fn AppModel::board_media_here(self : AppModel, board_id : String, node_id : Stri
     }
   }
   slot.bring_into_view.set(node_id)
-  if media_key != "" && !n.is_video() {
-    slot.stand_ins.set(n.asset.file_path, media_key)
+  if media_key != "" {
+    if !n.is_video() {
+      slot.stand_ins.set(n.asset.file_path, media_key)
+    } else {
+      let norm_mk = original_key(media_key)
+      slot.video_source_keys.set(norm_mk, node_id)
+      slot.video_source_keys.set(node_id, norm_mk)
+      match slot.video_posters.get(norm_mk) {
+        Some(pk) => {
+          slot.video_posters.set(node_id, pk)
+          if n.asset.file_path != "" {
+            slot.video_posters.set(n.asset.file_path, pk)
+          }
+          slot.bump_paint()
+        }
+        None => ()
+      }
+      match slot.video_poster_bytes.get(norm_mk) {
+        Some(pb) => {
+          slot.video_poster_bytes.set(node_id, pb)
+          if n.asset.file_path != "" {
+            slot.video_poster_bytes.set(n.asset.file_path, pb)
+          }
+        }
+        None => ()
+      }
+      let queued = match slot.pending_video_poster_uploads.get(norm_mk) {
+        Some(pair) => {
+          slot.pending_video_poster_uploads.remove(norm_mk)
+          Some(pair)
+        }
+        None =>
+          if n.asset.file_path != "" {
+            match slot.pending_video_poster_uploads.get(n.asset.file_path) {
+              Some(pair) => {
+                slot.pending_video_poster_uploads.remove(n.asset.file_path)
+                Some(pair)
+              }
+              None => None
+            }
+          } else {
+            None
+          }
+      }
+      match queued {
+        Some((t, png)) => {
+          let now = self.board_now_ms(board_id)
+          let _ = self.upload_board_video_poster(board_id, node_id, t, png, now)
+        }
+        None => ()
+      }
+    }
   }
   match self.board_flight_now() {
     Some(f) if f.board_id == board_id && f.node_id == "" && f.media_key == media_key => {

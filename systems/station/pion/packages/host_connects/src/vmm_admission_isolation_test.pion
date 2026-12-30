@@ -1,0 +1,1009 @@
+import "dial"
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "station_vmm"
+import "thread"
+
+fn make_vmm_temp_dir(w : World, _label : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "hc_XXXXXX") {
+    Ok(path) => match fs::canonicalize_existing(w, path) {
+      Ok(canon) => canon
+      Err(_) => path
+    }
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+}
+
+fn test_vmm_ipc_endpoint(w : World, dir : String, name : String) -> String {
+  if fs::is_windows() {
+    "\\\\.\\pipe\\host_connects_vmm_" + os::pid(w).to_string() + "_" + name
+  } else {
+    dir + "/" + name + ".sock"
+  }
+}
+
+fn make_req_msg(id : String, method : String, params : json::JsonValue) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr(method)),
+      json::field("params", params),
+    ],
+    Option::None,
+  )
+}
+
+fn sample_test_boot(scope_id : String, sandbox_id : String, instance_id : String) -> json::JsonValue {
+  let hash : Array[json::JsonValue] = []
+  let mut i = 0
+  while i < 32 {
+    hash.push(json::JsonValue::JInt((i + 1).to_int64()))
+    i = i + 1
+  }
+  json::JsonValue::JObj([
+    json::field(
+      "sandbox",
+      json::JsonValue::JObj([
+        json::field("scope_id", json::JsonValue::JStr(scope_id)),
+        json::field("sandbox_id", json::JsonValue::JStr(sandbox_id)),
+        json::field("generation_id", json::JsonValue::JStr("gen-1")),
+      ]),
+    ),
+    json::field("instance_id", json::JsonValue::JStr(instance_id)),
+    json::field("boot_token_hash", json::JsonValue::JArr(hash)),
+  ])
+}
+
+fn has_outbound_for_id(shared : SharedConnectorState, req_id : String, needle : String) -> Bool {
+  let id_tag = "\"id\":\"" + req_id + "\""
+  shared.outbound.with_lock(fn(q) {
+    for f in q {
+      if f.text.contains(id_tag) && f.text.contains(needle) {
+        return true
+      }
+    }
+    false
+  })
+}
+
+fn vmm_read_exact(w : World, conn : dial::LocalConn, n : Int) -> Result[Bytes, String] {
+  let bytes = Bytes::new(n)
+  let mut offset = 0
+  while offset < n {
+    match dial::local_read(w, conn, n - offset, 5000) {
+      Ok(chunk) => {
+        if chunk.length() == 0 {
+          return Err("eof")
+        }
+        for i in 0..<chunk.length() {
+          bytes[offset + i] = chunk[i]
+        }
+        offset = offset + chunk.length()
+      }
+      Err(e) => return Err(e.to_string())
+    }
+  }
+  Ok(bytes)
+}
+
+fn vmm_read_frame(w : World, conn : dial::LocalConn) -> Result[json::JsonValue, String] {
+  let hdr = vmm_read_exact(w, conn, 4)?
+  let mut size = 0
+  for i in 0..<4 {
+    size = size * 256 + hdr[i].to_int()
+  }
+  if size <= 0 || size > 65536 {
+    return Err("bad size")
+  }
+  let body = vmm_read_exact(w, conn, size)?
+  json::parse(body.to_string())
+}
+
+fn vmm_write_frame(w : World, conn : dial::LocalConn, payload : String) -> Unit {
+  let data = payload.to_bytes()
+  let n = data.length()
+  let frame = Bytes::new(4 + n)
+  for i in 0..<4 {
+    frame[i] = ((n >> (8 * (3 - i))) & 255).to_byte()
+  }
+  for i in 0..<n {
+    frame[4 + i] = data[i]
+  }
+  let _ = dial::local_write_all(w, conn, frame)
+}
+
+fn start_barrier_dom0_server(
+  w : World,
+  sock_path : String,
+  hold_exec_count : Int,
+  entered_ch : Channel[Unit],
+  release_ch : Channel[Unit],
+  stop_flag : AtomicInt,
+) -> (Channel[Unit], thread::Thread) {
+  let ready_ch : Channel[Unit] = Channel::new(1)
+  let ready_t = ready_ch
+  let entered_t = entered_ch
+  let release_t = release_ch
+  let stop_t = stop_flag
+  let sock_t = sock_path
+  let tw = w
+  let worker = fn() {
+    let listener = match dial::local_listen(tw, sock_t) {
+      Ok(l) => l
+      Err(_) => {
+        let _ = ready_t.send(())
+        return
+      }
+    }
+    let _ = ready_t.send(())
+    let held_conns : Array[dial::LocalConn] = []
+    let mut held_seen = 0
+    let mut released = false
+    while stop_t.load() == 0 {
+      if !released && held_seen >= hold_exec_count {
+        let _ = release_t.recv()
+        released = true
+        for hc in held_conns {
+          vmm_write_frame(tw, hc, "{\"Ok\":\"exec-ok\"}")
+          dial::local_close(tw, hc)
+        }
+        held_conns.clear()
+      }
+      match dial::local_accept(tw, listener, 200) {
+        Ok(conn) => {
+          let req_kind = match vmm_read_frame(tw, conn) {
+            Ok(json::JsonValue::JArr(arr)) if arr.length() == 2 => match arr[1] {
+              json::JsonValue::JStr("Inspect") => "Inspect"
+              json::JsonValue::JObj(_) if json::obj_get(arr[1], "Exec") is Some(_) => "Exec"
+              _ => "Other"
+            }
+            _ => "Bad"
+          }
+          if req_kind == "Inspect" {
+            vmm_write_frame(tw, conn, "{\"Ok\":[]}")
+            dial::local_close(tw, conn)
+          } else if req_kind == "Exec" && !released && held_seen < hold_exec_count {
+            held_seen = held_seen + 1
+            held_conns.push(conn)
+            let _ = entered_t.send(())
+          } else {
+            vmm_write_frame(tw, conn, "{\"Ok\":\"exec-ok\"}")
+            dial::local_close(tw, conn)
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    for hc in held_conns {
+      dial::local_close(tw, hc)
+    }
+    dial::local_listener_close(tw, listener)
+  }
+  let handle = match thread::start(move worker) {
+    Ok(h) => h
+    Err(e) => {
+      assert(false, "start_barrier_dom0_server failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  (ready_ch, handle)
+}
+
+test "station_vmm: metadata gating omits vmm.* when host unready and advertises honest methods + streams when ready" {
+  let base_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    vmm_ready: false,
+  }
+  let msg_off = host_runtime::encode_message_json(
+    build_metadata_message_full(base_cfg, false, AccessLevel::Full, "full", false, None, None),
+  )
+  assert(!msg_off.contains("\"vmm.exec\""), "unready must omit vmm.exec")
+  assert(!msg_off.contains("\"vmm_embedded\""), "unready must omit vmm_embedded")
+  assert(!msg_off.contains("\"vmm.unregister\""), "must never advertise reverse vmm.unregister")
+
+  let ready_cfg = ConnectorConfig::{
+    ..base_cfg,
+    vmm_ready: true,
+  }
+  let msg_on = host_runtime::encode_message_json(
+    build_metadata_message_full(ready_cfg, false, AccessLevel::Full, "full", false, None, None),
+  )
+  assert(msg_on.contains("\"vmm.exec\""), "ready must advertise vmm.exec")
+  assert(msg_on.contains("\"vmm.retire\""), "ready must advertise vmm.retire")
+  assert(msg_on.contains("\"vmm.container.create\""), "ready must advertise vmm.container.create")
+  assert(msg_on.contains("\"vmm.stream_open\""), "ready must advertise vmm.stream_open")
+  assert(msg_on.contains("\"vmm.stream_close\""), "ready must advertise vmm.stream_close")
+  assert(msg_on.contains("\"vmm_embedded\":true"), "ready must advertise vmm_embedded")
+  assert(!msg_on.contains("\"vmm.image.list\""), "must not advertise unimplemented vmm.image.list")
+  assert(!msg_on.contains("\"vmm.volume.list\""), "must not advertise unimplemented vmm.volume.list")
+  assert(!msg_on.contains("\"vmm.process.write\""), "must not advertise unimplemented vmm.process.write")
+  assert(!msg_on.contains("\"vmm.process.stop\""), "must not advertise unimplemented vmm.process.stop")
+  assert(!msg_on.contains("\"vmm.unregister\""), "must never advertise reverse vmm.unregister")
+}
+
+test "station_vmm: build_vmm_register_message advertises honest implemented methods without fake stubs" {
+  let msg = build_vmm_register_message("vmm_reg_1", "reg-abc")
+  let encoded = host_runtime::encode_message_json(msg)
+  let parsed = match json::parse(encoded) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "failed to parse register message: " + e)
+      json::JsonValue::JNull
+    }
+  }
+  assert(json::as_str(json::obj_get(parsed, "method").unwrap_or(json::JsonValue::JNull)).unwrap_or("") == "vmm.register", "expected method vmm.register")
+  let params = json::obj_get(parsed, "params").unwrap_or(json::JsonValue::JNull)
+  let caps = json::obj_get(params, "capabilities").unwrap_or(json::JsonValue::JNull)
+  let methods_arr = json::as_arr(json::obj_get(caps, "methods").unwrap_or(json::JsonValue::JNull)).unwrap_or([])
+  let present : Map[String, Bool] = Map::new()
+  for item in methods_arr {
+    match json::as_str(item) {
+      Some(m) => present.set(m, true)
+      None => ()
+    }
+  }
+  let required_methods : Array[String] = [
+    "vmm.exec",
+    "vmm.container.create",
+    "vmm.container.start",
+    "vmm.container.list",
+    "vmm.container.stop",
+    "vmm.container.delete",
+    "vmm.image.import",
+    "vmm.image_import",
+    "vmm.volume.create",
+    "vmm.volume.delete",
+    "vmm.process.tail",
+    "vmm.build_vm",
+    "vmm.stream_open",
+    "vmm.stream_close",
+  ]
+  for m in required_methods {
+    assert(present.get(m).unwrap_or(false), "vmm.register capabilities.methods missing " + m)
+  }
+  assert(!present.get("vmm.workspace").unwrap_or(false), "must not advertise partial vmm.workspace without list")
+  assert(!present.get("vmm.image.list").unwrap_or(false), "must not advertise fake vmm.image.list")
+  assert(!present.get("vmm.volume.list").unwrap_or(false), "must not advertise fake vmm.volume.list")
+  assert(!present.get("vmm.process.write").unwrap_or(false), "must not advertise fake vmm.process.write")
+  assert(!present.get("vmm.process.stop").unwrap_or(false), "must not advertise fake vmm.process.stop")
+
+  // Structured dom0_fault encodes as response with result.error.{code, message}
+  let fault_json = host_runtime::encode_message_json(
+    vmm_error_message("req-f1", "vmm.exec", "dom0_fault:fenced:stale_boot"),
+  )
+  assert(fault_json.contains("\"type\":\"response\""), "structured dom0_fault must use response envelope: " + fault_json)
+  assert(fault_json.contains("\"code\":\"fenced\""), "structured dom0_fault must include result.error.code: " + fault_json)
+  assert(fault_json.contains("\"message\":\"stale_boot\""), "structured dom0_fault must include result.error.message: " + fault_json)
+}
+
+test "station_vmm: dispatch_incoming_connector_request enforces non-blocking admission on both vmm_ch and ctrl_ch" (w : World) {
+  let dir = make_vmm_temp_dir(w, "dual_admission")
+  let sock = test_vmm_ipc_endpoint(w, dir, "dual_dom0")
+  let _ = fs::write_file(w, dir + "/probe.txt", "ok".to_bytes())
+
+  let entered_ch : Channel[Unit] = Channel::new(8)
+  let release_ch : Channel[Unit] = Channel::new(1)
+  let stop_dom0 = AtomicInt::new(0)
+  let (ready_ch, dom0_handle) = start_barrier_dom0_server(
+    w,
+    sock,
+    4,
+    entered_ch,
+    release_ch,
+    stop_dom0,
+  )
+  let _ = ready_ch.recv()
+
+  let svc_cfg = station_vmm::VmmHostConfig::{
+    ..station_vmm::empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-vmm-isolation",
+    endpoint_mode: "linux",
+    dom0_socket: sock,
+  }
+  let svc = match station_vmm::start_vmm_host_service(w, svc_cfg) {
+    Ok(s) => s
+    Err(e) => {
+      assert(false, "start_vmm_host_service failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let _ = svc.call_op("register", "init-reg", "reg-vmm-isolation", "", "", "")
+
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let stream_session = stream_session_new(stop, outbound, waker)
+  stream_session.set_vmm_service(Some(svc))
+  stream_session.open_generation(1L)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: dir,
+    vmm_ready: true,
+  }
+  assert(cfg.max_concurrent_requests == 16, "test must run with default 16 inflight")
+  let shared = SharedConnectorState::{
+    stop: stop,
+    inflight: Mutex::new(inflight_table_new(cfg.max_concurrent_requests)),
+    outbound: outbound,
+    active_waker: waker,
+    scope_state: init_runtime_scope_state(w, cfg),
+    proc_table: process_table_new(stop),
+    req_cancels: request_cancel_registry_new(),
+    stream_session: stream_session,
+    task_index_available: false,
+  }
+  shared.inflight.with_lock(fn(tbl) { tbl.set_active_generation(1L) })
+
+  let work_ch : Channel[WorkItem] = Channel::new(16)
+  let ctrl_ch : Channel[WorkItem] = Channel::new(16)
+  let vmm_ch : Channel[WorkItem] = Channel::new(16)
+  let work_pool = match start_worker_pool_with_count(w, cfg, shared, work_ch, 2) {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "work_pool failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let vmm_pool = match start_worker_pool_with_count(w, cfg, shared, vmm_ch, 4) {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "vmm_pool failed: " + e)
+      panic("unreachable")
+    }
+  }
+
+  let exec_params = json::JsonValue::JObj([
+    json::field("boot", sample_test_boot("s-iso", "sb-iso", "i-iso")),
+    json::field("command", json::JsonValue::JArr([json::JsonValue::JStr("/bin/true")])),
+  ])
+  let mut i = 0
+  while i < 8 {
+    assert(
+      dispatch_incoming_connector_request(
+        w,
+        shared,
+        work_ch,
+        ctrl_ch,
+        vmm_ch,
+        1L,
+        make_req_msg("vmm-exec-" + i.to_string(), "vmm.exec", exec_params),
+      ),
+      "vmm.exec dispatch should succeed",
+    )
+    i = i + 1
+  }
+  let mut seen = 0
+  while seen < 4 {
+    let _ = entered_ch.recv()
+    seen = seen + 1
+  }
+  assert(shared.stream_session.vmm_admitted_count() == 8, "expected 8 admitted vmm requests")
+
+  assert(
+    dispatch_incoming_connector_request(
+      w,
+      shared,
+      work_ch,
+      ctrl_ch,
+      vmm_ch,
+      1L,
+      make_req_msg("vmm-exec-9", "vmm.exec", exec_params),
+    ),
+    "9th vmm.exec must not close pool",
+  )
+  assert(
+    has_outbound_for_id(shared, "vmm-exec-9", "vmm capacity exhausted"),
+    "9th vmm.exec must return busy on its own frame",
+  )
+  assert(shared.stream_session.vmm_admitted_count() == 8, "9th rejection must not leak admission")
+
+  let phase_params = json::JsonValue::JObj([
+    json::field("registration_id", json::JsonValue::JStr("reg-vmm-isolation")),
+  ])
+  let mut c = 0
+  while c < 2 {
+    assert(
+      dispatch_incoming_connector_request(
+        w,
+        shared,
+        work_ch,
+        ctrl_ch,
+        vmm_ch,
+        1L,
+        make_req_msg("vmm-phase-" + c.to_string(), "vmm.phase", phase_params),
+      ),
+      "vmm.phase dispatch should succeed",
+    )
+    c = c + 1
+  }
+  assert(shared.stream_session.vmm_ctrl_admitted_count() == 2, "expected 2 admitted vmm_ctrl")
+  assert(
+    dispatch_incoming_connector_request(
+      w,
+      shared,
+      work_ch,
+      ctrl_ch,
+      vmm_ch,
+      1L,
+      make_req_msg("vmm-phase-overflow", "vmm.phase", phase_params),
+    ),
+    "3rd vmm.phase must not block",
+  )
+  assert(
+    has_outbound_for_id(shared, "vmm-phase-overflow", "vmm control capacity exhausted"),
+    "3rd vmm.phase must return busy on its own frame",
+  )
+
+  assert(
+    dispatch_incoming_connector_request(
+      w,
+      shared,
+      work_ch,
+      ctrl_ch,
+      vmm_ch,
+      1L,
+      make_req_msg(
+        "stat-fast-1",
+        "stat",
+        json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("probe.txt"))]),
+      ),
+    ),
+    "stat dispatch should succeed under full VMM saturation",
+  )
+  stop_worker_pool(work_ch, work_pool)
+  assert(
+    has_outbound_for_id(shared, "stat-fast-1", "\"type\":\"response\""),
+    "stat must complete with response while VMM saturated",
+  )
+
+  let ctrl_pool = match start_control_worker(w, cfg, shared, ctrl_ch) {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "ctrl_pool failed: " + e)
+      panic("unreachable")
+    }
+  }
+  stop_worker_pool(ctrl_ch, ctrl_pool)
+  assert(has_outbound_for_id(shared, "vmm-phase-0", "\"type\":\"response\""), "vmm.phase-0 completed")
+  assert(shared.stream_session.vmm_ctrl_admitted_count() == 0, "vmm_ctrl counter returned to 0")
+
+  let _ = release_ch.send(())
+  stop_worker_pool(vmm_ch, vmm_pool)
+  assert(shared.stream_session.vmm_admitted_count() == 0, "vmm counter returned to 0")
+
+  stop_dom0.store(1)
+  shared.stream_session.shutdown_vmm_service()
+  let _ = dom0_handle.join()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "station_vmm: vmm and vmm_credit stream frames route non-blockingly without consuming stream_slots" (w : World) {
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let stream_session = stream_session_new(stop, outbound, waker)
+  stream_session.open_generation(1L)
+
+  let dir = make_vmm_temp_dir(w, "vmm_stream_route")
+  let cfg = ConnectorConfig::{ ..default_connector_config(), root: dir, vmm_ready: true }
+  let scope_state = init_runtime_scope_state(w, cfg)
+
+  let s = match stream_session.vmm_streams.open("vs-1", 1L, "reg-1", "exec", 16, 12) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "open vmm stream failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(stream_session.stream_slots_in_use() == 0, "vmm stream must not consume stream_slots")
+
+  let data_msg = vmm_stream_data_frame_message("vs-1", "ping".to_bytes(), false, 0L)
+  handle_incoming_stream_frame(w, 1L, scope_state, stream_session, data_msg)
+  assert(s.peer_send_credit() == 12, "expected peer credit 12 after 4-byte ping")
+  match s.pop_inbox() {
+    Some(chunk) => assert(chunk.data.to_string() == "ping", "expected ping payload")
+    None => assert(false, "expected ping chunk in inbox")
+  }
+
+  let credit_msg = vmm_stream_credit_frame_message("vs-1", 8)
+  handle_incoming_stream_frame(w, 1L, scope_state, stream_session, credit_msg)
+  assert(s.local_send_credit() == 20, "expected local credit 20 after +8 grant")
+
+  let peer_eof_msg = vmm_stream_data_frame_message("vs-1", "".to_bytes(), true, 1L)
+  handle_incoming_stream_frame(w, 1L, scope_state, stream_session, peer_eof_msg)
+  assert(s.is_peer_eof() && !s.is_closed(), "single-direction peer EOF must not close stream")
+
+  // Credit grant after peer EOF is still accepted for outbound flow control
+  let post_eof_credit = vmm_stream_credit_frame_message("vs-1", 4)
+  handle_incoming_stream_frame(w, 1L, scope_state, stream_session, post_eof_credit)
+  assert(s.local_send_credit() == 24 && !s.is_closed(), "credit grant after peer EOF must expand local credit")
+
+  // Excess credit grant exceeding max_credit fails closed
+  let overflow_credit = vmm_stream_credit_frame_message("vs-1", station_vmm::VMM_STREAM_MAX_CREDIT)
+  handle_incoming_stream_frame(w, 1L, scope_state, stream_session, overflow_credit)
+  assert(s.is_closed() && stream_session.vmm_streams.active_count() == 0, "overflow credit must close stream")
+
+  // Peer exceeding peer_send_credit fails closed
+  let s2 = match stream_session.vmm_streams.open("vs-2", 1L, "reg-1", "exec", 4, 16) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "open vs-2 failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let over_data = vmm_stream_data_frame_message("vs-2", "12345".to_bytes(), false, 0L)
+  handle_incoming_stream_frame(w, 1L, scope_state, stream_session, over_data)
+  assert(s2.is_closed() && stream_session.vmm_streams.active_count() == 0, "excess peer data must close stream")
+
+  // Permission downgrade (read-only) fails closed with vmm_scope_forbidden
+  let s3 = match stream_session.vmm_streams.open("vs-3", 1L, "reg-1", "exec", 16, 16) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "open vs-3 failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let ro_handled = stream_session.route_vmm_stream_frame(
+    1L,
+    true,
+    vmm_stream_data_frame_message("vs-3", "hi".to_bytes(), false, 0L),
+  )
+  assert(ro_handled && s3.is_closed() && stream_session.vmm_streams.active_count() == 0, "read-only downgrade must close stream")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "station_vmm: vmm.stream_open enforces required boot/request, reserves admission before dial, handles half-close pong, and isolates reconnect IDs" (w : World) {
+  let dir = make_vmm_temp_dir(w, "vmm_stream_e2e")
+  let carrier_sock = test_vmm_ipc_endpoint(w, dir, "cs")
+  let lock_path = dir + "/c.lock"
+
+  let lock_opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, mode: 0x180 }
+  let lock_file = match fs::open(w, lock_path, lock_opts) {
+    Ok(f) => f
+    Err(e) => {
+      assert(false, "open carrier.lock failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  assert(fs::try_lock_whole(w, lock_file) == Ok(true), "acquire mock carrier lock")
+
+  let ready_ch : Channel[Unit] = Channel::new(1)
+  let half_close_seen_ch : Channel[Unit] = Channel::new(1)
+  let stream_exec_calls = AtomicInt::new(0)
+  let stop_server = AtomicInt::new(0)
+  let ready_t = ready_ch
+  let hc_t = half_close_seen_ch
+  let calls_t = stream_exec_calls
+  let stop_t = stop_server
+  let sock_t = carrier_sock
+  let tw = w
+  let carrier_worker = fn() {
+    let listener = match dial::local_listen(tw, sock_t) {
+      Ok(l) => l
+      Err(_) => {
+        let _ = ready_t.send(())
+        return
+      }
+    }
+    let _ = ready_t.send(())
+    while stop_t.load() == 0 {
+      match dial::local_accept(tw, listener, 150) {
+        Ok(conn) => {
+          match vmm_read_frame(tw, conn) {
+            Ok(json::JsonValue::JArr(arr)) if arr.length() == 2 => {
+              vmm_write_frame(tw, conn, "\"Stream\"")
+            }
+            _ => {
+              dial::local_close(tw, conn)
+              continue
+            }
+          }
+          match vmm_read_frame(tw, conn) {
+            Ok(json::JsonValue::JArr(arr)) if arr.length() == 2 => {
+              match arr[1] {
+                json::JsonValue::JStr("Inspect") => {
+                  vmm_write_frame(tw, conn, "{\"Ok\":[]}")
+                  dial::local_close(tw, conn)
+                }
+                json::JsonValue::JObj(_) if json::obj_get(arr[1], "StreamExec") is Some(se) => {
+                  let _ = calls_t.fetch_add(1)
+                  let req_obj = json::obj_get(se, "request").unwrap_or(json::JsonValue::JNull)
+                  let cmd_arr = json::as_arr(json::obj_get(req_obj, "command").unwrap_or(json::JsonValue::JNull)).unwrap_or([])
+                  let first_cmd = if cmd_arr.length() > 0 { json::as_str(cmd_arr[0]).unwrap_or("") } else { "" }
+                  if first_cmd == "fenced-handshake" {
+                    vmm_write_frame(tw, conn, "{\"Err\":\"Fenced\"}")
+                    dial::local_close(tw, conn)
+                  } else if first_cmd == "hang-handshake" {
+                    // Hold open without replying so caller can test handshake cancellation
+                    let mut ticks = 0
+                    while stop_t.load() == 0 && ticks < 50 {
+                      match dial::local_read(tw, conn, 1, 50) {
+                        Ok(c) if c.length() == 0 => break
+                        _ => ()
+                      }
+                      ticks = ticks + 1
+                    }
+                    dial::local_close(tw, conn)
+                  } else if first_cmd == "reverse-eof" {
+                    // Write output and close server write-half BEFORE reading Cloud's tail input!
+                    vmm_write_frame(tw, conn, "{\"Ok\":null}")
+                    let _ = dial::local_write_all(tw, conn, "early!".to_bytes())
+                    match vmm_read_exact(tw, conn, 7) {
+                      Ok(got) if got.to_string() == "tail-in" => {
+                        let _ = hc_t.send(())
+                      }
+                      _ => ()
+                    }
+                    dial::local_close(tw, conn)
+                  } else {
+                    vmm_write_frame(tw, conn, "{\"Ok\":null}")
+                    // Read "hello" and verify write-half EOF (0-byte read) on POSIX before replying "pong!".
+                    // Windows Named Pipes do not support SHUT_WR half-close, so reply directly after "hello".
+                    match vmm_read_exact(tw, conn, 5) {
+                      Ok(got) if got.to_string() == "hello" => {
+                        if fs::is_windows() {
+                          let _ = hc_t.send(())
+                          let _ = dial::local_write_all(tw, conn, "pong!".to_bytes())
+                        } else {
+                          match dial::local_read(tw, conn, 1, 2000) {
+                            Ok(eof_chunk) if eof_chunk.length() == 0 => {
+                              let _ = hc_t.send(())
+                              let _ = dial::local_write_all(tw, conn, "pong!".to_bytes())
+                            }
+                            _ => ()
+                          }
+                        }
+                      }
+                      _ => ()
+                    }
+                    dial::local_close(tw, conn)
+                  }
+                }
+                _ => {
+                  vmm_write_frame(tw, conn, "{\"Err\":\"Invalid\"}")
+                  dial::local_close(tw, conn)
+                }
+              }
+            }
+            _ => dial::local_close(tw, conn)
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    dial::local_listener_close(tw, listener)
+  }
+  let server_handle = match thread::start(move carrier_worker) {
+    Ok(h) => h
+    Err(e) => {
+      assert(false, "carrier_worker failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  let _ = ready_ch.recv()
+
+  let svc_cfg = station_vmm::VmmHostConfig::{
+    ..station_vmm::empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-stream-e2e",
+    endpoint_mode: "carrier",
+    dom0_socket: carrier_sock,
+    carrier_lock: lock_path,
+  }
+  let svc = match station_vmm::start_vmm_host_service(w, svc_cfg) {
+    Ok(s) => s
+    Err(e) => {
+      stop_server.store(1)
+      let _ = server_handle.join()
+      assert(false, "start_vmm_host_service failed: " + e)
+      panic("unreachable")
+    }
+  }
+
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let stream_session = stream_session_new(stop, outbound, waker)
+  stream_session.set_vmm_service(Some(svc))
+  stream_session.open_generation(1L)
+
+  let cfg = ConnectorConfig::{ ..default_connector_config(), root: dir, vmm_ready: true }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let proc_table = process_table_new(stop)
+
+  // 1. Missing boot/request MUST be rejected without dialing dom0!
+  let bad_params = json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("exec"))])
+  let bad_out = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    1L,
+    stop,
+    "stream-bad-1",
+    "vmm.stream_open",
+    bad_params,
+  )
+  assert(host_runtime::encode_message_json(bad_out.reply).contains("\"type\":\"error\""), "missing boot must error")
+  assert(stream_exec_calls.load() == 0, "invalid params must not dial dom0")
+
+  // 2. Full capacity (8 slots) MUST reject 9th vmm.stream_open BEFORE dialing dom0!
+  let mut k = 0
+  while k < station_vmm::VMM_STREAM_MAX_CONCURRENT {
+    assert(stream_session.vmm_streams.open("pre-" + k.to_string(), 1L, "reg-stream-e2e", "exec", 64, 64).is_ok(), "fill slot")
+    k = k + 1
+  }
+  let valid_params = json::JsonValue::JObj([
+    json::field("registration_id", json::JsonValue::JStr("reg-stream-e2e")),
+    json::field("kind", json::JsonValue::JStr("exec")),
+    json::field("initial_credit", json::JsonValue::JInt(1024L)),
+    json::field("boot", sample_test_boot("s-e2e", "sb-e2e", "i-e2e")),
+    json::field(
+      "request",
+      json::JsonValue::JObj([
+        json::field("command", json::JsonValue::JArr([json::JsonValue::JStr("/bin/sh"), json::JsonValue::JStr("-c"), json::JsonValue::JStr("cat")])),
+        json::field("timeout_ms", json::JsonValue::JInt(30000L)),
+        json::field("max_output_bytes", json::JsonValue::JInt(65536L)),
+      ]),
+    ),
+  ])
+  let cap_out = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    1L,
+    stop,
+    "stream-over-9",
+    "vmm.stream_open",
+    valid_params,
+  )
+  assert(host_runtime::encode_message_json(cap_out.reply).contains("capacity exhausted"), "9th stream must reject")
+  assert(stream_exec_calls.load() == 0, "capacity rejection MUST happen before dialing dom0")
+  let _ = stream_session.vmm_streams.close_all("clear")
+
+  // 3. Real bidirectional StreamExec + write-half EOF -> dom0 replies "pong!" (base64 "cG9uZyE=") + EOF!
+  let out = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    1L,
+    stop,
+    "stream-e2e-1",
+    "vmm.stream_open",
+    valid_params,
+  )
+  let reply_json = host_runtime::encode_message_json(out.reply)
+  assert(reply_json.contains("\"type\":\"response\""), "vmm.stream_open must return response, got: " + reply_json)
+  assert(stream_exec_calls.load() == 1, "expected 1 StreamExec dial")
+
+  let in_msg = vmm_stream_data_frame_message("stream-e2e-1", "hello".to_bytes(), true, 0L)
+  handle_incoming_stream_frame(w, 1L, scope_state, stream_session, in_msg)
+
+  match half_close_seen_ch.recv_timeout(5000L) {
+    Ok(Some(())) => ()
+    _ => assert(false, "dom0 did not observe write-half EOF after Cloud sent eof:true")
+  }
+
+  let mut wait_iters = 0
+  while stream_session.vmm_streams.active_count() > 0 && wait_iters < 200 {
+    let ch : Channel[Unit] = Channel::new(1)
+    let _ = ch.recv_timeout(10L)
+    wait_iters = wait_iters + 1
+  }
+
+  let (saw_credit, saw_pong, saw_eof, dump) = outbound.with_lock(fn(q) {
+    let mut got_credit = false
+    let mut got_pong = false
+    let mut got_eof = false
+    let sb = StringBuilder::new()
+    for f in q {
+      sb.write_string(f.text)
+      sb.write_string(" | ")
+      if f.text.contains("\"channel\":\"vmm_credit\"") && f.text.contains("\"credit\":5") {
+        got_credit = true
+      }
+      if f.text.contains("\"channel\":\"vmm\"") && f.text.contains("\"data\":\"cG9uZyE=\"") {
+        got_pong = true
+      }
+      if f.text.contains("\"channel\":\"vmm\"") && f.text.contains("\"eof\":true") {
+        got_eof = true
+      }
+    }
+    (got_credit, got_pong, got_eof, sb.to_string())
+  })
+  assert(stream_session.vmm_streams.active_count() == 0, "active_count must return to 0 after E2E stream finishes")
+  assert(saw_credit, "expected vmm_credit +5, outbound=" + dump)
+  assert(saw_pong, "expected base64 pong! (cG9uZyE=) payload, outbound=" + dump)
+  assert(saw_eof, "expected outbound eof:true frame, outbound=" + dump)
+
+  // 4. Reverse-order flow: dom0 emits data early while Cloud still flushes tail-in + EOF.
+  let rev_params = json::JsonValue::JObj([
+    json::field("registration_id", json::JsonValue::JStr("reg-stream-e2e")),
+    json::field("kind", json::JsonValue::JStr("exec")),
+    json::field("initial_credit", json::JsonValue::JInt(1024L)),
+    json::field("boot", sample_test_boot("s-e2e", "sb-e2e", "i-e2e")),
+    json::field(
+      "request",
+      json::JsonValue::JObj([
+        json::field("command", json::JsonValue::JArr([json::JsonValue::JStr("reverse-eof")])),
+        json::field("timeout_ms", json::JsonValue::JInt(30000L)),
+        json::field("max_output_bytes", json::JsonValue::JInt(65536L)),
+      ]),
+    ),
+  ])
+  let rev_out = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    1L,
+    stop,
+    "stream-rev-1",
+    "vmm.stream_open",
+    rev_params,
+  )
+  assert(host_runtime::encode_message_json(rev_out.reply).contains("\"type\":\"response\""), "reverse-eof open ok")
+  handle_incoming_stream_frame(
+    w,
+    1L,
+    scope_state,
+    stream_session,
+    vmm_stream_data_frame_message("stream-rev-1", "tail-in".to_bytes(), true, 0L),
+  )
+  match half_close_seen_ch.recv_timeout(5000L) {
+    Ok(Some(())) => ()
+    _ => assert(false, "dom0 did not receive full tail-in payload during reverse-eof")
+  }
+  let mut wait_rev = 0
+  while stream_session.vmm_streams.active_count() > 0 && wait_rev < 200 {
+    let ch : Channel[Unit] = Channel::new(1)
+    let _ = ch.recv_timeout(10L)
+    wait_rev = wait_rev + 1
+  }
+  assert(stream_session.vmm_streams.active_count() == 0, "active_count must return to 0 after reverse-eof")
+
+  // 5. Handshake cancellation via vmm.stream_close aborts hanging StreamExec immediately.
+  // Windows Named Pipes do not support POSIX O_NONBLOCK + poll interrupt on blocking read,
+  // and Windows does not run agent-vmm-carrier / l4h-dom0d.
+  if !fs::is_windows() {
+    let hang_params_str = json::stringify(
+      json::JsonValue::JObj([
+        json::field("registration_id", json::JsonValue::JStr("reg-stream-e2e")),
+        json::field("kind", json::JsonValue::JStr("exec")),
+        json::field("initial_credit", json::JsonValue::JInt(1024L)),
+        json::field("boot", sample_test_boot("s-e2e", "sb-e2e", "i-e2e")),
+        json::field(
+          "request",
+          json::JsonValue::JObj([
+            json::field("command", json::JsonValue::JArr([json::JsonValue::JStr("hang-handshake")])),
+            json::field("timeout_ms", json::JsonValue::JInt(30000L)),
+            json::field("max_output_bytes", json::JsonValue::JInt(65536L)),
+          ]),
+        ),
+      ]),
+    )
+    let cancel_done : Channel[String] = Channel::new(1)
+    let cd_t = cancel_done
+    let ss_t = stream_session
+    let sc_t = scope_state
+    let pt_t = proc_table
+    let st_t = stop
+    let cfg_t = cfg
+    let tw2 = w
+    let hp_t = hang_params_str
+    let open_h = match thread::start(fn() {
+      let parsed_hp = json::parse(hp_t).unwrap_or(json::JsonValue::JNull)
+      let r = dispatch_request_with_stream(
+        tw2,
+        cfg_t,
+        sc_t,
+        pt_t,
+        ss_t,
+        1L,
+        st_t,
+        "stream-cancel-1",
+        "vmm.stream_open",
+        parsed_hp,
+      )
+      let _ = cd_t.send(host_runtime::encode_message_json(r.reply))
+    }) {
+      Ok(h) => h
+      Err(e) => {
+        assert(false, "open_h spawn failed: " + e.to_string())
+        panic("unreachable")
+      }
+    }
+    let mut wait_reg = 0
+    while stream_session.vmm_streams.get("stream-cancel-1") is None && wait_reg < 200 {
+      let ch : Channel[Unit] = Channel::new(1)
+      let _ = ch.recv_timeout(10L)
+      wait_reg = wait_reg + 1
+    }
+    assert(stream_session.vmm_streams.close_for_gen("stream-cancel-1", 1L, "cancelled"), "close_for_gen cancels in-flight open")
+    match cancel_done.recv_timeout(3000L) {
+      Ok(Some(rep)) => assert(rep.contains("\"type\":\"error\""), "cancelled handshake must error, got: " + rep)
+      _ => assert(false, "hanging StreamExec handshake did not abort on stream close")
+    }
+    let _ = open_h.join()
+    assert(stream_session.vmm_streams.active_count() == 0, "cancelled open must leave active_count == 0")
+  }
+
+  // 5b. Fenced dom0 fault during vmm.stream_open handshake MUST emit top-level type:"error"
+  //     (never type:"response") and roll back active_count to 0.
+  let fenced_params = json::JsonValue::JObj([
+    json::field("registration_id", json::JsonValue::JStr("reg-stream-e2e")),
+    json::field("kind", json::JsonValue::JStr("exec")),
+    json::field("initial_credit", json::JsonValue::JInt(1024L)),
+    json::field("boot", sample_test_boot("s-e2e", "sb-e2e", "i-e2e")),
+    json::field(
+      "request",
+      json::JsonValue::JObj([
+        json::field("command", json::JsonValue::JArr([json::JsonValue::JStr("fenced-handshake")])),
+        json::field("timeout_ms", json::JsonValue::JInt(30000L)),
+        json::field("max_output_bytes", json::JsonValue::JInt(65536L)),
+      ]),
+    ),
+  ])
+  let fenced_out = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    1L,
+    stop,
+    "stream-fenced-1",
+    "vmm.stream_open",
+    fenced_params,
+  )
+  let fenced_json = host_runtime::encode_message_json(fenced_out.reply)
+  assert(fenced_json.contains("\"type\":\"error\""), "Fenced stream_open must emit top-level error frame, got: " + fenced_json)
+  assert(!fenced_json.contains("\"type\":\"response\""), "Fenced stream_open must NEVER emit response frame, got: " + fenced_json)
+  assert(stream_session.vmm_streams.active_count() == 0, "Fenced stream_open must roll back active_count to 0")
+
+  // 6. Reconnect generation isolation: closing gen 1 stream ID never clobbers gen 2 stream with same ID.
+  let gen1_s = match stream_session.vmm_streams.open("reuse-id", 1L, "reg-stream-e2e", "exec", 64, 64) {
+    Ok(s) => s
+    Err(e) => {
+      assert(false, "open gen1 reuse-id failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let gen1_inst = gen1_s.instance_id
+  let _ = stream_session.vmm_streams.close_for_gen("reuse-id", 1L, "disconnect")
+  stream_session.open_generation(2L)
+  let gen2_s = match stream_session.vmm_streams.open("reuse-id", 2L, "reg-stream-e2e", "exec", 64, 64) {
+    Ok(s) => s
+    Err(e) => {
+      assert(false, "open gen2 reuse-id failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(!stream_session.vmm_streams.close_instance("reuse-id", 1L, gen1_inst, "stale_exit"), "stale gen1 exit must not clobber gen2")
+  assert(!gen2_s.is_closed() && stream_session.vmm_streams.active_count() == 1, "gen2 stream must remain live")
+  let _ = stream_session.vmm_streams.close_all("cleanup")
+
+  stop.store(1)
+  stop_server.store(1)
+  proc_table.shutdown(w)
+  stream_session.shutdown_vmm_service()
+  let _ = server_handle.join()
+  let _ = fs::unlock(w, lock_file)
+  let _ = fs::close(w, lock_file)
+  let _ = fs::remove_all(w, dir)
+}

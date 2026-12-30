@@ -428,7 +428,7 @@ export const Composer = memo(function Composer({
         return [
           {
             skillId: skill.skill_id,
-            label: command?.label ?? skill.name,
+            label: command?.label(messages, locale) ?? skill.name,
             description: command
               ? command.describe(messages)
               : skill.description || skill.location,
@@ -440,7 +440,7 @@ export const Composer = memo(function Composer({
           },
         ];
       }),
-    [messages, skills]
+    [locale, messages, skills]
   );
   const richValueFromText = useCallback(
     (text: string) => projectMentionTokens(text, projectableSkills),
@@ -817,37 +817,40 @@ export const Composer = memo(function Composer({
         {
           id: "tool-commands",
           label: messages.chat_tool_commands_group(),
-          items: toolCommands.flatMap(({ describe, icon, label, skillId }) => {
-            // New widget stands before New task, also where that skill is not there.
-            const here: AiInputMenuItem[] =
-              ownCommand && skillId === "new-task"
-                ? [
-                    {
-                      id: ownCommand.id,
-                      label: ownCommand.label,
-                      description: ownCommand.description,
-                      searchText: ownCommand.id,
-                      icon: ownCommand.icon,
-                      descriptionPlacement: "inline",
-                      action: ownCommand.run,
-                    },
-                  ]
-                : [];
-            const skill = skills.find((entry) => entry.skill_id === skillId);
-            if (!skill || excludedLocations.has(skill.location)) return here;
-            here.push({
-              id: skill.skill_id,
-              label,
-              description: describe(messages),
-              searchText: `${skill.skill_id} ${label.toLowerCase().replace(/\s+/g, "-")}`,
-              icon,
-              tokenVariant: "command",
-              descriptionPlacement: "inline",
-              plainText: `/${skill.skill_id}`,
-              data: { location: skill.location },
-            });
-            return here;
-          }),
+          items: toolCommands.flatMap(
+            ({ describe, icon, label: getLabel, skillId }) => {
+              const label = getLabel(messages, locale);
+              // New widget stands before New task, also where that skill is not there.
+              const here: AiInputMenuItem[] =
+                ownCommand && skillId === "new-task"
+                  ? [
+                      {
+                        id: ownCommand.id,
+                        label: ownCommand.label,
+                        description: ownCommand.description,
+                        searchText: ownCommand.id,
+                        icon: ownCommand.icon,
+                        descriptionPlacement: "inline",
+                        action: ownCommand.run,
+                      },
+                    ]
+                  : [];
+              const skill = skills.find((entry) => entry.skill_id === skillId);
+              if (!skill || excludedLocations.has(skill.location)) return here;
+              here.push({
+                id: skill.skill_id,
+                label,
+                description: describe(messages),
+                searchText: `${skill.skill_id} ${skillId === "mini-app-builder" ? "new-app new app" : skillId.replaceAll("-", " ")}`,
+                icon,
+                tokenVariant: "command",
+                descriptionPlacement: "inline",
+                plainText: `/${skill.skill_id}`,
+                data: { location: skill.location },
+              });
+              return here;
+            }
+          ),
         },
         ...(controlCommandsEnabled
           ? [

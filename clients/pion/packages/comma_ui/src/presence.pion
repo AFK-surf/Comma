@@ -50,6 +50,7 @@ pub fn side_panel_node(
   width : () -> Double,
   body : (view::View) -> Unit,
   resize? : (Double) -> Unit,
+  max_width~ : () -> Double = fn() { side_panel_max_width },
   tip? : (Layer, () -> String),
   split~ : Bool = false,
   whole~ : () -> Bool = fn() { false },
@@ -79,7 +80,7 @@ pub fn side_panel_node(
       body(s)
     })
     match resize {
-      Some(on_resize) => holder.show(fn() { open() && !whole() }, fn(wrap : view::View) -> Unit { panel_divider(wrap, width, on_resize, tip?=tip, split~) })
+      Some(on_resize) => holder.show(fn() { open() && !whole() }, fn(wrap : view::View) -> Unit { panel_divider(wrap, width, on_resize, max_width~, tip?=tip, split~) })
       None => ()
     }
   })
@@ -117,7 +118,7 @@ fn turning(n : view::View, open : () -> Bool, ms : Double, ease : comma_tokens::
 // press goes back to 440; with the keys on it ← and → step by 16, Home and End go to the bounds. Its 1px line on the
 // edge shows while the pointer or the keys are on it or it is dragged (`.comma-chat-sidebar-resize-handle::after`: clear
 // at 10% and 90% of its height, fg-quinary-hover at its middle, 140ms ease))
-fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -> Unit, tip? : (Layer, () -> String), split~ : Bool = false) -> Unit {
+fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -> Unit, max_width~ : () -> Double = fn() { side_panel_max_width }, tip? : (Layer, () -> String), split~ : Bool = false) -> Unit {
   let _ = wrap.over(view::Live::Is(true)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).points(view::Live::Is(false))
   let words = fn() -> String { match tip { Some((_, w)) => w(); None => "Resize" } }
   let inside = comma_tokens::space_xs
@@ -132,7 +133,14 @@ fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -
     .focusable(view::Live::Is(true))
     // (`:focus-visible`: 2px border-brand, 2 in)
     .edge(view::Live::By(fn() { if h.focus_shown() { (2.0, colors().border_brand) } else { (0.0, 0L) } }))
-    .says(view::Live::By(fn() { Some(view::said(view::Role::Separator, label=words(), value="\{width().round().to_int()}", range=(side_panel_min_width, width(), side_panel_max_width))) }))
+    .says(view::Live::By(fn() {
+      let lo = side_panel_min_width
+      let hi_raw = max_width()
+      let hi = if hi_raw < lo { lo } else { hi_raw }
+      let cur_raw = width()
+      let cur = if cur_raw < lo { lo } else if cur_raw > hi { hi } else { cur_raw }
+      Some(view::said(view::Role::Separator, label=words(), value="\{cur.round().to_int()}", range=(lo, cur, hi)))
+    }))
     let _ = h.on_drag(fn(d : view::Drag) {
       match d.kind {
         view::DragIs::Down => {
@@ -174,7 +182,7 @@ fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -
       } else if k.code == ui::key_code_home {
         side_panel_min_width
       } else if k.code == ui::key_code_end {
-        side_panel_max_width
+        signals::untracked(max_width)
       } else {
         return false
       }

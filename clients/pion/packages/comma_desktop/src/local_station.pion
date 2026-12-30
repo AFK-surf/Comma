@@ -329,6 +329,8 @@ pub struct LocalStation {
   pub app_dir : String
   pub data_dir : String
   pub bin_override : String
+  pub channel : String
+  pub vmm_dir : String
   pub os : DesktopOs
   mut handle : Int
   pub mut started_at_ms : Int64
@@ -354,11 +356,13 @@ pub struct LocalStation {
   pub mut log : (String) -> Unit
 }
 
-pub fn LocalStation::new(app_dir : String, data_dir : String, os : DesktopOs, bin_override~ : String = "") -> LocalStation {
+pub fn LocalStation::new(app_dir : String, data_dir : String, os : DesktopOs, bin_override~ : String = "", channel~ : String = "", vmm_dir~ : String = "") -> LocalStation {
   LocalStation::{
     app_dir,
     data_dir,
     bin_override,
+    channel,
+    vmm_dir,
     os,
     handle: -1,
     started_at_ms: 0L,
@@ -450,6 +454,15 @@ pub fn LocalStation::start(self : LocalStation, now_ms : Int64, path_env~ : Stri
     "COMMA_APP_PID=" + unsafe { comma_proc_pid() }.to_string(),
     "PATH=" + path_env,
   ]
+  if self.channel != "" {
+    envs.push("COMMA_DESKTOP_CHANNEL=" + self.channel)
+  }
+  if self.vmm_dir != "" {
+    envs.push("COMMA_VMM_POOL_DIR=" + self.vmm_dir + "/pool")
+    envs.push("COMMA_VMM_DOM0_SOCKET=" + self.vmm_dir + "/carrier.sock")
+    envs.push("COMMA_VMM_CARRIER_LOCK=" + self.vmm_dir + "/instance/carrier.lock")
+    envs.push("COMMA_VMM_RESET_LEGACY_POOL=1")
+  }
   let argv_b = pack_nul_strings(args)
   let env_b = pack_nul_strings(envs)
   let argv_s = argv_b.to_string()

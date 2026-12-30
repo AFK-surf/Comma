@@ -56,6 +56,35 @@ defmodule Salix.Control.GroupApiKeysTest do
     assert listed["name"] == "Zendesk"
   end
 
+  test "an api key is its own kind, and an agent cannot mint one", ctx do
+    assert {:ok, created} =
+             GroupApiKeys.create(
+               ctx.group_id,
+               ctx.tenant_id,
+               %{"name" => "CI"},
+               "comma_user:u1",
+               "api"
+             )
+
+    assert "salix_ak_" <> secret = created["key"]
+    assert {:ok, %{"kind" => "api"}} = GroupApiKeys.validate(created["key"])
+    assert GroupApiKeys.validate("salix_gk_" <> secret) == {:error, :unauthorized}
+    assert {:ok, []} = GroupApiKeys.list(ctx.group_id, ctx.tenant_id)
+    assert {:ok, [_]} = GroupApiKeys.list(ctx.group_id, ctx.tenant_id, "api")
+
+    assert {:error, {:bad_request, _}} =
+             GroupApiKeys.create(
+               ctx.group_id,
+               ctx.tenant_id,
+               %{"name" => "CI"},
+               "agent:a1",
+               "api"
+             )
+
+    assert :ok = GroupApiKeys.revoke_group(ctx.group_id, ctx.tenant_id)
+    assert GroupApiKeys.validate(created["key"]) == {:error, :unauthorized}
+  end
+
   test "a presented key resolves only while active, unexpired, and its group exists", ctx do
     {:ok, created} =
       GroupApiKeys.create(ctx.group_id, ctx.tenant_id, %{"name" => "Zendesk"}, "salix_admin")

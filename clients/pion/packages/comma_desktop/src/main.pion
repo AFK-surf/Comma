@@ -173,28 +173,29 @@ pub fn is_allowed_windows_qcc_driver_basename(path : String) -> Bool {
 }
 
 ///|
-/// Mirrors `systems/station/native/launcher/src/engine.rs:requested`:
-/// returns true only when `COMMA_STATION_ENGINE` (or `<station_data>/config.json`'s `"engine"` field
-/// when env is unset) explicitly selects `"pion"`. Missing/invalid config or `"node"` returns false.
+/// Match the launcher's requested engine for Windows Quick Control. Only an absent
+/// setting uses the channel default. Invalid settings do not select Pion.
 pub fn station_engine_is_pion(
   env_engine : String,
   config_path : String,
   read_file : (String) -> Option[String],
+  default_pion~ : Bool = false,
 ) -> Bool {
   let raw_eng = if env_engine != "" {
     env_engine
   } else {
     if config_path == "" {
-      return false
+      return default_pion
     }
     match read_file(config_path) {
-      None => return false
+      None => return default_pion
       Some(raw) => match json::parse(raw) {
-        Ok(v) => match v.get_str("engine") {
-          Some(s) => s
-          None => return false
+        Ok(json::Json::Object(config)) => match config.get("engine") {
+          None => return default_pion
+          Some(json::Json::Str(s)) => s
+          Some(_) => return false
         }
-        Err(_) => return false
+        _ => return false
       }
     }
   }
@@ -763,7 +764,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     None
   }
   if host_data_notice.v {
-    bridge.model.say("Browser sign-ins are not saved this time", title_zh="本次不会保存浏览器的登录", detail="Comma could not use its data folder. Sites you sign in to in the sidebar browser will ask again next time.", tone=comma_app_state::NoticeTone::NoticeFailed, stays=true)
+    bridge.model.say("Browser sign-ins are not saved this time", title_zh="本次不会保存浏览器登录状态", detail_zh="Comma 无法使用数据文件夹。下次访问侧边栏浏览器中的网站时，你需要重新登录。", detail="Comma could not use its data folder. Sites you sign in to in the sidebar browser will ask again next time.", tone=comma_app_state::NoticeTone::NoticeFailed, stays=true)
   }
   // (this computer's data held this launch: what its pages tell people, comma_app_state local_hold.pion; a code that
   // notice does not know is told as needing help, and named here for the log)
@@ -942,6 +943,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let (cua_apps_worker, cua_apps_ctx) : (ui::Worker[CuaAppCmd, CuaAppEv], ui::WorkerCtx[CuaAppCmd, CuaAppEv]) = ui::Worker::pair()
   let cua_apps_stop = AtomicInt::new(0)
   let windows = desktop_os() == DesktopOs::Windows
+  let station_staging = opts.channel == comma_protocol::CommaChannel::Staging
   let win_station_cfg = resolve_station_config_path(
     dir + "/station",
     env_get(w, "COMMA_STATION_CONFIG").unwrap_or(""),
@@ -950,7 +952,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let win_station_pion = windows && station_engine_is_pion(
     env_get(w, "COMMA_STATION_ENGINE").unwrap_or(""),
     win_station_cfg,
-    fn(p : String) { match fs_read(w, p) { Ok(raw) => Some(raw); Err(_) => None } },
+    fn(p : String) {
+      match fs_read(w, p) {
+        Ok(raw) => Some(raw)
+        // Treat an unreadable file as invalid. Only a missing file gets the default.
+        Err(_) => if fs_exists(w, p) { Some("") } else { None }
+      }
+    },
+    default_pion=windows && station_staging,
   )
   let win_res = resources_dir(w)
   let win_station_dir = if win_res != "" {
@@ -992,7 +1001,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   })
   desk.on_reset_done(fn() { mac_apps.reset_done() })
   // (nearby and AirDrop: nearby_host.pion, a thread for each of its lanes; `nearby_stopped` set once its critical
-  // lanes have exited, so a quit waits for Bonjour/Avahi/OpenDropKit/LAN listener to stop cleanly)
+  // lanes have exited, so a quit waits for Bonjour/Avahi/AirDrop/LAN listener to stop cleanly)
   let (nearby_lanes, nearby_ctxs) = nearby_workers()
   let nearby = install_nearby(bridge, desk, nearby_lanes, dir)
   let nearby_stopped = AtomicInt::new(0)
@@ -1018,10 +1027,31 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // (the person's home and the file system's answers for Lane F: `proactivity_stat`, run off the render thread via `proactivity_fs_worker`)
   // (the draft preview's lease and undo timers woken by a clock of their own, the preview window shown or not)
   let preview_wake = wake_hub.slot()
-  let file_card_presenter = FileCardPresenter::new(if mac { Some(proactivity_fc_worker) } else { None }, supported=mac)
+  let win_fc = if windows {
+    let fc_wake = wake_hub.slot()
+    let h = FileCardWinHost::new(ports=file_card_win_ports(now_ms=fn() { qc_mono_ms() }, wake_at=fn(at : Int64) { fc_wake.wake_at(at) }))
+    h.install()
+    Some(h)
+  } else { None }
+  let file_card_presenter = FileCardPresenter::new(if mac { Some(proactivity_fc_worker) } else { None }, supported=mac || windows, win_host=win_fc)
+  if windows {
+    let win_cua_surface_active = signals::ref_new(false)
+    let _ = ui::on_before_frame(fn() {
+      let skydive_on = match cua.skydive {
+        Some(sh) => sh.active || signals::untracked(fn() { sh.overlay.get().phase != comma_app_state::QuickCuaPhase::CuaIdle })
+        None => false
+      }
+      file_card_sync_computer_use_surface(file_card_presenter, skydive_on, signals::untracked(fn() { cua.cua.overlay.get().phase }), win_cua_surface_active)
+      file_card_presenter.drain()
+    })
+  }
   nearby.set_on_prompting(fn(active : Bool) { file_card_presenter.set_explicit_surface("nearby", active) })
   shell.file_card_presenter = Some(file_card_presenter)
-  if mac { let cd = CallDeliveryPresenter::new(file_card_presenter, dir, worker=Some(call_delivery_worker), labels=fn() { file_card_labels(signals::untracked(fn() { comma_app::locale_id(comma_app::locale()) })) }, appearance=fn() { proactivity_appearance_of(signals::untracked(fn() { bridge.model.theme.get() })) }); cd.cleanup_expired(); shell.call_delivery = Some(cd) }
+  if mac || windows {
+    let cd = CallDeliveryPresenter::new(file_card_presenter, dir, worker=Some(call_delivery_worker), labels=fn() { file_card_labels(signals::untracked(fn() { comma_app::locale_id(comma_app::locale()) })) }, appearance=fn() { proactivity_appearance_of(signals::untracked(fn() { bridge.model.theme.get() })) })
+    cd.cleanup_expired()
+    shell.call_delivery = Some(cd)
+  }
   let proactivity_host = ProactivityHost::new(None, if mac { Some(proactivity_sensor_worker) } else { None }, presenter=Some(file_card_presenter), api_worker=if mac { Some(proactivity_api_worker) } else { None }, fs_worker=if mac { Some(proactivity_fs_worker) } else { None }, prewarm_worker=if mac { Some(proactivity_prewarm_worker) } else { None }, live=proactivity_live, local_cli_worker=if mac { Some(proactivity_cli_worker) } else { None }, sse_worker=if mac { Some(proactivity_sse_worker) } else { None }, sse_interrupt=proactivity_sse_interrupt, supported=mac, wall_ms=Some(fn() { clock_now_ms(w) }), mono_ms=Some(fn() { clock_monotonic_us() / 1000L }), home_directory=user_home(w), tmp_directories=[node_tmpdir(comma_store::temp_dir())], downloads_dir=downloads_dir(w), watch_has_events=ls_proactivity_watch_has_events, stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } })
   if mac { let gp = dir + "/proactivity-governance.json"; proactivity_host.attach_governance_store(fs_read(w, gp).unwrap_or(""), fn(g) { let _ = fs_write_atomic(gp, encode_persisted_governance(g), mode_0600=true) }) }
   shell.proactivity = Some(proactivity_host)
@@ -1106,10 +1136,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   cua.pair_with(point_ask)
   point_ask.attach_station_host(station_host)
   let (pta_worker,pta_ctx) : (ui::Worker[PointLease,Unit],ui::WorkerCtx[PointLease,Unit]) = ui::Worker::pair()
-  if mac {
-    let temp = env_get(w,"TMPDIR").unwrap_or("")
+  if mac || windows {
+    let temp = if windows {
+      let t = env_get(w,"TEMP").unwrap_or("")
+      if t != "" { t } else { env_get(w,"TMP").unwrap_or("") }
+    } else {
+      env_get(w,"TMPDIR").unwrap_or("")
+    }
     point_ask.endpoint = Some(PointBridge::{supervisor:pta_worker,root:point_path(dir),
-      temp:if temp == "" { "/tmp" } else { point_path(temp) },owner:"",current:None})
+      temp:if temp == "" { if windows { "" } else { "/tmp" } } else { point_path(temp) },owner:"",current:None})
   }
   shell.point_ask = Some(point_ask)
   aux.point_ask = Some(point_ask)
@@ -1151,7 +1186,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
             desk.release_drive(resources_dir(w), env_get(w, "PATH").unwrap_or(""), inherit=inherited_layout)
           }) {
             Some(shown) => {
-              early.say("handoff: within the launch: the station " + (if shown.0 == "" { "runs" } else { "waits (" + v.0 + ")" }) + ", the Drive node " + (if shown.1 == "" { "runs" } else { "waits (" + v.1 + ")" }), handoff_now_ms())
+              say_early("handoff: within the launch: the station " + (if shown.0 == "" { "runs" } else { "waits (" + v.0 + ")" }) + ", the Drive node " + (if shown.1 == "" { "runs" } else { "waits (" + v.1 + ")" }))
               let _ = bridge.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(shown.0, shown.1, clock_now_ms(w).to_string())))
             }
             None => ()
@@ -1269,6 +1304,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     sound_worker.close()
   })
   quit_ctl.reg.on_quit("passkeys", fn() {
+    close_browser_passkey_window()
     passkeys.close_all()
     passkey_worker.close()
   })
@@ -1339,7 +1375,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     if station_hold == "" || handoff_retrying {
       spawn(s, fn() -> Unit {
         let cu_env = env_get(w, if desktop_os() == DesktopOs::MacOS { Helper::ComputerUseDaemon.env_name() } else { Helper::ComputerUse.env_name() }).unwrap_or("")
-        let st_state = StationWorkerState::new(if res != "" { packaged_station_dir(res, desktop_os(), inherited_layout) } else { exe_dir(w) }, dir, user_home(w), desktop_os(), resources=res, inherit=inherited_layout, synch_bin~, drive_grants~, computer_use_env=cu_env, darwin_major=host_darwin_major(w, desktop_os()))
+        let st_state = StationWorkerState::new(
+          if res != "" { packaged_station_dir(res, desktop_os(), inherited_layout) } else { exe_dir(w) },
+          dir, user_home(w), desktop_os(),
+          channel=if station_staging { "staging" } else { "prod" },
+          resources=res, inherit=inherited_layout, synch_bin~, drive_grants~,
+          computer_use_env=cu_env, darwin_major=host_darwin_major(w, desktop_os()),
+          vmm_dir=if desktop_os() == DesktopOs::MacOS && compute_eligible(w) { dir + "/vmm" } else { "" },
+        )
         st_state.station.log = fn(line : String) { hostapi::log(line) }
         match bl_control {
           Some((_, port)) => st_state.connector.client_control = ("http://127.0.0.1:" + port.to_string(), bl_token)
@@ -1452,6 +1495,12 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
       spawn(s, fn() -> Unit { call_delivery_ctx.run_loop(fn(cmd, emit) { call_delivery_worker_step(w, opts.api(), place, cmd, emit) }) })
       spawn(s, fn() -> Unit { while ls_proactivity_watch_wait() { ui::wake_now() } })
     }
+    if windows {
+      let cd_slot = quit_ctl.reg.register_slot("call_delivery", fn() { call_delivery_worker.close() })
+      spawn(s, fn() -> Unit {
+        cd_slot.run(fn() { call_delivery_ctx.run_loop(fn(cmd, emit) { call_delivery_worker_step(w, opts.api(), place, cmd, emit) }) })
+      })
+    }
     spawn(s, fn() -> Unit { cal_ctx.run_loop(fn(cmd : CalCmd, emit : (CalEv) -> Unit) { mini_calendar_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_util_ctx.run_loop(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) { audio_util_step(w, cmd, emit) }) })
@@ -1507,7 +1556,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
       let order : Array[Int] = []
       drive_folder_ctx.run_loop(fn(cmd : DriveFolderCmd, emit : (DriveFolderEv) -> Unit) { drive_folder_step(w, cmd, emit, roots, order) })
     })
-    if mac { spawn(s, fn() -> Unit { run_point_bridge(pta_ctx,fn(ok) { if !ok { hostapi::log("point_ask: bridge unavailable") } }) }) }
+    if mac || windows {
+      let point_bridge_slot = quit_ctl.reg.register_slot("the point bridge", fn() {
+        match point_ask.endpoint { Some(ep) => ep.stop(); None => () }
+        pta_worker.close()
+      })
+      spawn(s, fn() -> Unit {
+        point_bridge_slot.run(fn() { run_point_bridge(pta_ctx,fn(ok) { if !ok { hostapi::log("point_ask: bridge unavailable") } }) })
+      })
+    }
     spawn(s, fn() -> Unit { run_point_worker(point_ctx, point_hover_gen) })
     spawn(s, fn() -> Unit {
       let env = real_browser_import_env(w, desktop_os())
@@ -1604,7 +1661,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
           }
         })
         install_window_view(root, bridge, mac~)
-        comma_bridge::render_app(root, bridge)
+        comma_bridge::render_app(root, bridge, workspace_tabs=true)
         shell.follow(root)
         nearby.mount(root)
         os_sys.follow(root)
@@ -1723,7 +1780,7 @@ fn demo(w : World, run_app : String) -> Int {
   ui::run(
     "Comma (demo)",
     fn(root : view::View) {
-      comma_bridge::render_app(root, bridge)
+      comma_bridge::render_app(root, bridge, workspace_tabs=true)
       comma_bridge::install_keys(root, bridge)
     },
     theme=comma_ui::ui_theme,

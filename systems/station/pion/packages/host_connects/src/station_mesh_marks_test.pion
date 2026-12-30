@@ -1,0 +1,1029 @@
+// Comprehensive tests for KR3 Batch 2a-2A Thread Marks on the single `TaskEngine` actor:
+// - `PUT /threads/:id/status` (done/cancelled/in_progress, pending-card needs_review, task_index update, invalid 400, non-Comma 400, cross-host 404)
+// - `PUT /threads/:id/labels` (dedup+sort, empty clear, TASK_LABELS_MAX=20, >128 UTF-16 400, empty item 400, non-Comma 400, cross-host 404)
+// - `PUT /threads/:id/title`  (trim + 80 Unicode code points cap, empty/null/non-object clears to null, returns full threadView matching GET /threads/:id, task_index update, non-Comma 400, cross-host 404)
+// - `PUT /threads/:id/read`   (monotonic watermark, n=0 valid, negative/float/non-int 400, allowed on Slack thread owned by host, cross-host 404)
+// - Permission matrix: `read_only` (`role: "viewer"`) allowed on `read`, rejected 403 on `status`/`labels`/`title`
+// - Body framing: >1 MiB -> 413, invalid JSON -> 400, non-object JSON -> `{}`
+// - Live `poll_ms = 0` `GET /events` SSE push on `PUT /threads/:id/title` and `PUT /threads/:id/read`, plus `notify_chats_changed` on `status`/`labels`
+// - Fail-closed 503 after `StationTasksHubGuard::stop_and_join()`
+
+import "base_codec"
+import "fs"
+import "json"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+fn mm_read_task_index_json(w : World, data_dir : String, tid : Int64) -> Option[(Int64, String)] {
+  let ro = match station_store::Store::open_readonly(w, fs::join(data_dir, "station.db"), fs::join(data_dir, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly: " + e.message)
+  }
+  let mut out : Option[(Int64, String)] = None
+  match ro.db().each_row_args(
+    "SELECT rev, json FROM task_index WHERE thread = ? AND removed = 0",
+    [sql_db::SqlArg::I64(tid)],
+    fn(cur : sql_db::RowCursor) {
+      out = Some((cur.raw_i64(0), cur.str(1)))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => {
+      ro.close(w)
+      panic("query task_index: " + e.message)
+    }
+  }
+  ro.close(w)
+  out
+}
+
+fn mm_seed_slack_thread(w : World, data_dir : String, host : String) -> Int64 {
+  let st = match station_store::Store::open(w, fs::join(data_dir, "station.db"), Some(fs::join(data_dir, "archive")), fn() { 1700000000000L }) {
+    Ok(s) => s
+    Err(e) => panic("open store for slack seed: " + e.message)
+  }
+  let skey = "slack:c-mark-slack"
+  assert(
+    st.insert_session(station_store::NewSession::{
+      key: skey,
+      connect: "slack",
+      session_scope: Some("all"),
+      title: None,
+      created_by: Some("lin@example.com"),
+      runtime: "claude",
+      profile: "p-claude-a",
+      profile_pinned: false,
+      model: Some("claude-sonnet"),
+      effort: None,
+      fast: None,
+      workspace: fs::join(data_dir, "ws-slack"),
+      cwd: None,
+      runtime_session_id: None,
+      token: "tok-slack-mark",
+      created_at: 1700000000000L,
+      last_active_at: 1700000000000L,
+      host: Some(host),
+    }) is Ok(()),
+    "insert slack session",
+  )
+  let tid = match st.open_thread("slack", "C999", "1700000099.000000", Some("Slack Thread"), None) {
+    Ok(row) => row.id
+    Err(e) => panic("open slack thread: " + e.message)
+  }
+  assert(st.join_thread(tid, skey, "slack") is Ok(_), "join slack thread")
+  st.close(w)
+  tid
+}
+
+fn mm_insert_pending_card(w : World, data_dir : String, tid : Int64, skey : String) -> Unit {
+  let st = match station_store::Store::open(w, fs::join(data_dir, "station.db"), Some(fs::join(data_dir, "archive")), fn() { 1700000001000L }) {
+    Ok(s) => s
+    Err(e) => panic("open store for card seed: " + e.message)
+  }
+  let card_val = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Ship"))])])),
+  ])
+  let entry = station_store::EntryRow::{
+    agent_identity: None,
+    thread: tid,
+    n: 1L,
+    kind: "message",
+    target: None,
+    ts: Some("1700000001.000000"),
+    author_kind: "agent",
+    author: skey,
+    text: Some("Need decision"),
+    attachments: [],
+    quotes: [],
+    declared: Some("need_human"),
+    client: None,
+    profile: None,
+    options: None,
+    card: Some(card_val),
+    at: 1700000001000L,
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+  assert(station_store::db_insert_entry_in_tx(st.db(), entry) is Ok(()), "insert pending card entry")
+  st.close(w)
+}
+
+test "station_mesh_marks: status, labels, title, read + permissions + validation + cross-host + non-Comma + shutdown" (w : World) {
+  let tmp = mw_setup_dir(w, "marks_matrix")
+  let hub = acquire_station_data_hub(tmp)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+  let host_a = Some("salix:inst-a")
+  let host_b = Some("salix:inst-b")
+
+  // Create a Comma thread on host A through the single actor.
+  let (st_c, body_c, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(1L, "POST", "/sessions", host_a, "owner", "{\"runtime\":\"codex\",\"title\":\"Initial\"}"),
+  ))
+  assert(st_c == 200, "POST /sessions expected 200, got " + st_c.to_string() + " " + body_c)
+  let made = mw_decode_made(body_c)
+  let tid_s = made.thread.to_string()
+
+  // Seed a Slack (non-Comma) thread owned by host A.
+  let slack_tid = mm_seed_slack_thread(w, tmp, "salix:inst-a")
+  let slack_s = slack_tid.to_string()
+
+  // --- 1. PUT /threads/:id/status ---
+  let (st_s1, body_s1, hdr_s1) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(2L, "PUT", "/threads/" + tid_s + "/status", host_a, "owner", "{\"status\":\"done\"}"),
+  ))
+  assert(st_s1 == 200 && mw_has_idem_headers(hdr_s1), "PUT status done expected 200: " + body_s1)
+  let doc_s1 = match json::parse(body_s1) { Ok(v) => v; Err(e) => panic(e) }
+  assert(mw_json_i64_field(doc_s1, "thread") == Some(made.thread), "status thread id mismatch")
+  assert(json_get_str(doc_s1, "status") == Some("done"), "status must be done: " + body_s1)
+  let (rev_done, ti_done) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after status done")
+  }
+  assert(ti_done.contains("\"status\":\"done\""), "task_index must reflect done: " + ti_done)
+
+  let (st_s2, body_s2, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(3L, "PUT", "/threads/" + tid_s + "/status", host_a, "owner", "{\"status\":\"cancelled\"}"),
+  ))
+  assert(st_s2 == 200, "PUT status cancelled expected 200")
+  let doc_s2 = match json::parse(body_s2) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(doc_s2, "status") == Some("cancelled"), "status must be cancelled")
+  let (rev_can, ti_can) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after cancelled")
+  }
+  assert(rev_can > rev_done && ti_can.contains("\"status\":\"cancelled\""), "task_index must bump rev and reflect cancelled")
+
+  // Clearing mark with "in_progress" reverts to derived status (in_progress when idle, needs_review when pending card exists).
+  let (st_s3, body_s3, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(4L, "PUT", "/threads/" + tid_s + "/status", host_a, "owner", "{\"status\":\"in_progress\"}"),
+  ))
+  assert(st_s3 == 200, "PUT status in_progress expected 200")
+  let doc_s3 = match json::parse(body_s3) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(doc_s3, "status") == Some("in_progress"), "status must revert to in_progress")
+
+  mm_insert_pending_card(w, tmp, made.thread, made.key)
+  let (st_s4, body_s4, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(5L, "PUT", "/threads/" + tid_s + "/status", host_a, "owner", "{\"status\":\"in_progress\"}"),
+  ))
+  assert(st_s4 == 200, "PUT status in_progress with pending card expected 200")
+  let doc_s4 = match json::parse(body_s4) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(doc_s4, "status") == Some("needs_review"), "clearing mark with pending card must return derived needs_review: " + body_s4)
+
+  // Invalid status values, invalid JSON, non-object JSON, non-Comma thread, cross-host, bad id.
+  for bad_body in ["{\"status\":\"archived\"}", "{\"status\":\"\"}", "{}", "[1,2]", "{bad"] {
+    let (st_b, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(6L, "PUT", "/threads/" + tid_s + "/status", host_a, "owner", bad_body),
+    ))
+    assert(st_b == 400, "expected 400 for bad status body " + bad_body + ", got " + st_b.to_string())
+  }
+  let (st_s_slack, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(7L, "PUT", "/threads/" + slack_s + "/status", host_a, "owner", "{\"status\":\"done\"}"),
+  ))
+  assert(st_s_slack == 400, "status on non-Comma thread must return 400, got " + st_s_slack.to_string())
+  let (st_s_xhost, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(8L, "PUT", "/threads/" + tid_s + "/status", host_b, "owner", "{\"status\":\"done\"}"),
+  ))
+  assert(st_s_xhost == 404, "cross-host status must return 404, got " + st_s_xhost.to_string())
+  let (st_s_badid, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(9L, "PUT", "/threads/not-a-num/status", host_a, "owner", "{\"status\":\"done\"}"),
+  ))
+  assert(st_s_badid == 404, "non-integer thread id must return 404")
+
+  // --- 2. PUT /threads/:id/labels ---
+  let (st_l1, body_l1, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(10L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", "{\"labels\":[\"zeta\",\"alpha\",\"zeta\"]}"),
+  ))
+  assert(st_l1 == 200, "PUT labels expected 200: " + body_l1)
+  assert(body_l1 == "{\"thread\":" + tid_s + ",\"labels\":[\"alpha\",\"zeta\"]}", "labels response mismatch: " + body_l1)
+  let (_, ti_lb) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after labels")
+  }
+  assert(ti_lb.contains("\"labels\":[\"alpha\",\"zeta\"]"), "task_index must contain deduplicated sorted labels: " + ti_lb)
+
+  // Boundary: exactly 20 labels (OK), 21 labels (400), 128-char label (OK), 129-char label (400), empty item (400).
+  let sb20 = StringBuilder::new()
+  sb20.write_string("{\"labels\":[")
+  for i in 0..<20 {
+    if i > 0 { sb20.write_string(",") }
+    sb20.write_string("\"l" + i.to_string() + "\"")
+  }
+  sb20.write_string("]}")
+  let (st_l20, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(11L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", sb20.to_string()),
+  ))
+  assert(st_l20 == 200, "20 labels must succeed, got " + st_l20.to_string())
+
+  let sb21 = StringBuilder::new()
+  sb21.write_string("{\"labels\":[")
+  for i in 0..<21 {
+    if i > 0 { sb21.write_string(",") }
+    sb21.write_string("\"l" + i.to_string() + "\"")
+  }
+  sb21.write_string("]}")
+  let (st_l21, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(12L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", sb21.to_string()),
+  ))
+  assert(st_l21 == 400, "21 labels must return 400, got " + st_l21.to_string())
+
+  let mut s128 = ""
+  for _ in 0..<128 { s128 = s128 + "x" }
+  let (st_l128, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(13L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", "{\"labels\":[\"" + s128 + "\"]}"),
+  ))
+  assert(st_l128 == 200, "128-char label must succeed, got " + st_l128.to_string())
+  let (st_l129, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(14L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", "{\"labels\":[\"" + s128 + "y\"]}"),
+  ))
+  assert(st_l129 == 400, "129-char label must return 400, got " + st_l129.to_string())
+
+  for bad_lb in ["{\"labels\":[\"\"]}", "{\"labels\":[123]}", "{\"labels\":\"a\"}", "{}", "[]"] {
+    let (st_bl, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(15L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", bad_lb),
+    ))
+    assert(st_bl == 400, "bad labels " + bad_lb + " must return 400, got " + st_bl.to_string())
+  }
+  let (st_l_empty, body_l_empty, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(16L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", "{\"labels\":[]}"),
+  ))
+  assert(st_l_empty == 200 && body_l_empty == "{\"thread\":" + tid_s + ",\"labels\":[]}", "empty labels must clear")
+  let (st_l_slack, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(17L, "PUT", "/threads/" + slack_s + "/labels", host_a, "owner", "{\"labels\":[\"a\"]}"),
+  ))
+  assert(st_l_slack == 400, "labels on non-Comma thread must return 400")
+  let (st_l_xhost, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(18L, "PUT", "/threads/" + tid_s + "/labels", host_b, "owner", "{\"labels\":[\"a\"]}"),
+  ))
+  assert(st_l_xhost == 404, "cross-host labels must return 404")
+
+  // --- 3. PUT /threads/:id/title ---
+  // Trim + 80 Unicode code points cap (85 CJK chars -> 80 CJK chars) and full threadView parity with GET /threads/:id.
+  let mut cjk80 = ""
+  for _ in 0..<80 { cjk80 = cjk80 + "测" }
+  let cjk85 = "  " + cjk80 + "试一二三四  "
+  let (st_t1, body_t1, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(19L, "PUT", "/threads/" + tid_s + "/title", host_a, "owner", "{\"title\":\"" + cjk85 + "\"}"),
+  ))
+  assert(st_t1 == 200, "PUT title expected 200: " + body_t1)
+  let doc_t1 = match json::parse(body_t1) { Ok(v) => v; Err(e) => panic(e) }
+  assert(mw_json_i64_field(doc_t1, "id") == Some(made.thread), "PUT title must return threadView with id")
+  assert(json_get_str(doc_t1, "title") == Some(cjk80), "PUT title must trim and cap at 80 Unicode chars")
+  let (st_get_t, body_get_t, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(20L, "GET", "/threads/" + tid_s, host_a, "owner", ""),
+  ))
+  assert(st_get_t == 200 && body_t1 == body_get_t, "PUT title response must match GET /threads/:id byte-for-byte")
+  let (_, ti_title) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after title")
+  }
+  assert(ti_title.contains("\"title\":\"" + cjk80 + "\""), "task_index must reflect updated title")
+
+  // Whitespace-only (including Unicode U+3000) or non-object JSON `[]` clears title to null.
+  for clear_body in ["{\"title\":\"   \"}", "{\"title\":\"\u{3000}\u{3000}\"}", "[]", "{\"title\":null}"] {
+    let (st_tc, body_tc, _) = mw_reply_status_body(dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(21L, "PUT", "/threads/" + tid_s + "/title", host_a, "owner", clear_body),
+    ))
+    assert(st_tc == 200, "clear title " + clear_body + " expected 200")
+    let doc_tc = match json::parse(body_tc) { Ok(v) => v; Err(e) => panic(e) }
+    assert(json_get_field(doc_tc, "title") is Some(json::JsonValue::JNull), "cleared title must be null")
+  }
+  let (_, ti_cleared) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after U+3000 clear")
+  }
+  assert(ti_cleared.contains("\"title\":null") || !ti_cleared.contains("\u{3000}"), "task_index must clear U+3000 title")
+
+  // P1-1: U+3000 leading/trailing whitespace is trimmed BEFORE the 80-char cap (keeps all 80 '测').
+  let (st_tu3, body_tu3, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(210L, "PUT", "/threads/" + tid_s + "/title", host_a, "owner", "{\"title\":\"\u{3000}" + cjk80 + "\u{3000}\"}"),
+  ))
+  assert(st_tu3 == 200, "U+3000 + 80 CJK title expected 200")
+  let doc_tu3 = match json::parse(body_tu3) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(doc_tu3, "title") == Some(cjk80), "U+3000 trim must preserve all 80 CJK chars")
+  let (_, ti_u3) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after U+3000 + 80 CJK title")
+  }
+  assert(ti_u3.contains("\"title\":\"" + cjk80 + "\""), "task_index must match U+3000-trimmed 80 CJK title")
+
+  // P2-1: Labels sort by UTF-16 code units ("😀" before "！") and repeating same set does not bump rev.
+  let (st_lu16, body_lu16, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(211L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", "{\"labels\":[\"！\",\"😀\"]}"),
+  ))
+  assert(
+    st_lu16 == 200 && body_lu16 == "{\"thread\":" + tid_s + ",\"labels\":[\"😀\",\"！\"]}",
+    "UTF-16 label sort mismatch: " + body_lu16,
+  )
+  let (rev_lu16, ti_lu16) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after UTF-16 labels")
+  }
+  assert(ti_lu16.contains("\"labels\":[\"😀\",\"！\"]"), "task_index labels must use UTF-16 order: " + ti_lu16)
+  let (st_lu16_rep, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(212L, "PUT", "/threads/" + tid_s + "/labels", host_a, "owner", "{\"labels\":[\"😀\",\"！\"]}"),
+  ))
+  assert(st_lu16_rep == 200, "repeat UTF-16 labels expected 200")
+  let (rev_lu16_rep, _) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after repeat UTF-16 labels")
+  }
+  assert(rev_lu16_rep == rev_lu16, "repeating same UTF-16 labels must not bump task_index rev")
+
+  // P1-2: Interleaved idempotency-key retry must replay first reply without overwriting newer write or bumping rev.
+  let (st_ia, body_ia, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      213L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"Title A\"}",
+      headers=[("idempotency-key", "k-mark-title-a")],
+    ),
+  ))
+  assert(st_ia == 200 && body_ia.contains("\"title\":\"Title A\""), "idem PUT title A expected 200")
+  let (st_ib, body_ib, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      214L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"Title B\"}",
+      headers=[("idempotency-key", "k-mark-title-b")],
+    ),
+  ))
+  assert(st_ib == 200 && body_ib.contains("\"title\":\"Title B\""), "idem PUT title B expected 200")
+  let (rev_before_retry, _) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index before idem retry")
+  }
+  let (st_ia_retry, body_ia_retry, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      215L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"Title A\"}",
+      headers=[("idempotency-key", "k-mark-title-a")],
+    ),
+  ))
+  assert(st_ia_retry == 200 && body_ia_retry == body_ia, "idem retry must replay Title A response verbatim")
+  let (st_get_after_retry, body_get_after_retry, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(216L, "GET", "/threads/" + tid_s, host_a, "owner", ""),
+  ))
+  assert(
+    st_get_after_retry == 200 && body_get_after_retry.contains("\"title\":\"Title B\""),
+    "idem retry must NOT overwrite Title B: " + body_get_after_retry,
+  )
+  let (rev_after_retry, _) = match mm_read_task_index_json(w, tmp, made.thread) {
+    Some(p) => p
+    None => panic("missing task_index after idem retry")
+  }
+  assert(rev_after_retry == rev_before_retry, "idem retry must NOT bump task_index rev")
+  let (st_ia_xhost, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      217L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_b,
+      "owner",
+      "{\"title\":\"Title A\"}",
+      headers=[("idempotency-key", "k-mark-title-a")],
+    ),
+  ))
+  assert(st_ia_xhost == 404, "cross-host retry with same idempotency-key must return 404")
+  let (st_t_slack, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(22L, "PUT", "/threads/" + slack_s + "/title", host_a, "owner", "{\"title\":\"Nope\"}"),
+  ))
+  assert(st_t_slack == 400, "title on non-Comma thread must return 400")
+  let (st_t_xhost, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(23L, "PUT", "/threads/" + tid_s + "/title", host_b, "owner", "{\"title\":\"Nope\"}"),
+  ))
+  assert(st_t_xhost == 404, "cross-host title must return 404")
+
+  // --- 4. PUT /threads/:id/read ---
+  let (st_r0, body_r0, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(24L, "PUT", "/threads/" + tid_s + "/read", host_a, "owner", "{\"n\":0}"),
+  ))
+  assert(st_r0 == 200 && body_r0 == "{\"viewer\":\"lin@example.com\",\"thread\":" + tid_s + ",\"n\":0}", "read n=0 mismatch: " + body_r0)
+  let (st_r3, body_r3, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(25L, "PUT", "/threads/" + tid_s + "/read", host_a, "owner", "{\"n\":3}"),
+  ))
+  assert(st_r3 == 200 && body_r3 == "{\"viewer\":\"lin@example.com\",\"thread\":" + tid_s + ",\"n\":3}", "read n=3 mismatch")
+  // Monotonic: lower n does not move watermark backward.
+  let (st_r1, body_r1, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(26L, "PUT", "/threads/" + tid_s + "/read", host_a, "owner", "{\"n\":1}"),
+  ))
+  assert(st_r1 == 200 && body_r1 == "{\"viewer\":\"lin@example.com\",\"thread\":" + tid_s + ",\"n\":3}", "read must not regress: " + body_r1)
+  // Works on Slack (non-Comma) thread owned by host.
+  let (st_r_slack, body_r_slack, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(27L, "PUT", "/threads/" + slack_s + "/read", host_a, "owner", "{\"n\":2}"),
+  ))
+  assert(st_r_slack == 200 && body_r_slack == "{\"viewer\":\"lin@example.com\",\"thread\":" + slack_s + ",\"n\":2}", "read on Slack thread must succeed")
+  for bad_r in ["{\"n\":-1}", "{\"n\":1.5}", "{\"n\":\"2\"}", "{}", "[]", "{bad"] {
+    let (st_br, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(28L, "PUT", "/threads/" + tid_s + "/read", host_a, "owner", bad_r),
+    ))
+    assert(st_br == 400, "bad read " + bad_r + " must return 400, got " + st_br.to_string())
+  }
+  let (st_r_xhost, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(29L, "PUT", "/threads/" + tid_s + "/read", host_b, "owner", "{\"n\":5}"),
+  ))
+  assert(st_r_xhost == 404, "cross-host read must return 404")
+
+  // --- 5. Read-only (`role: "viewer"`) permission matrix ---
+  let (st_ro_read, body_ro_read, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(30L, "PUT", "/threads/" + tid_s + "/read", host_a, "viewer", "{\"n\":4}", email="ro@example.com"),
+  ))
+  assert(st_ro_read == 200 && body_ro_read == "{\"viewer\":\"ro@example.com\",\"thread\":" + tid_s + ",\"n\":4}", "read_only viewer must be allowed on PUT /read")
+  for ro_denied in ["status", "labels", "title"] {
+    let (st_ro, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(31L, "PUT", "/threads/" + tid_s + "/" + ro_denied, host_a, "viewer", "{}", email="ro@example.com"),
+    ))
+    assert(st_ro == 403, "read_only viewer must get 403 on " + ro_denied + ", got " + st_ro.to_string())
+  }
+
+  // --- 6. R2 P1 + P2-2: oversize body is stripped before actor queueing, skips mesh_idem, and does NOT preempt 404/400 ---
+  let big_sb = StringBuilder::new()
+  for _ in 0..<1_000_001 { big_sb.write_byte((97).to_byte()) }
+  let big_body = big_sb.to_string()
+  let raw_big_req = mw_make_req(
+    319L,
+    "PUT",
+    "/threads/" + tid_s + "/title",
+    host_a,
+    "owner",
+    big_body,
+    headers=[("idempotency-key", "k-oversize-mark")],
+  )
+  assert(raw_big_req.body.length() == 1_000_001, "oversize fixture must be 1,000,001 bytes")
+  let stripped_big_req = mesh_strip_oversize_mark_req(raw_big_req, true)
+  assert(stripped_big_req.body.length() == 0, "oversize mark request must strip body to 0 bytes before queueing")
+  assert(stripped_big_req.stream_id == 319L && stripped_big_req.host == host_a, "stripping body must preserve request metadata")
+  let normal_req = mw_make_req(318L, "PUT", "/threads/" + tid_s + "/title", host_a, "owner", "{\"title\":\"ok\"}")
+  assert(mesh_strip_oversize_mark_req(normal_req, false).body.length() == normal_req.body.length(), "non-oversize body must be kept")
+  let (st_big_404, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(320L, "PUT", "/threads/" + tid_s + "/title", host_b, "owner", big_body, headers=[("idempotency-key", "k-oversize-mark")]),
+  ))
+  assert(st_big_404 == 404, "oversize body on cross-host thread must return 404, got " + st_big_404.to_string())
+  let (st_big_400, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(321L, "PUT", "/threads/" + slack_s + "/status", host_a, "owner", big_body, headers=[("idempotency-key", "k-oversize-mark")]),
+  ))
+  assert(st_big_400 == 400, "oversize body on non-Comma thread must return 400, got " + st_big_400.to_string())
+  let (st_413, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(32L, "PUT", "/threads/" + tid_s + "/title", host_a, "owner", big_body, headers=[("idempotency-key", "k-oversize-mark")]),
+  ))
+  assert(st_413 == 413, "oversize >1 MiB body on valid Comma thread must return 413, got " + st_413.to_string())
+  let (st_after_big, body_after_big, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      322L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"After Oversize\"}",
+      headers=[("idempotency-key", "k-oversize-mark")],
+    ),
+  ))
+  assert(
+    st_after_big == 200 && body_after_big.contains("\"title\":\"After Oversize\""),
+    "oversize 413 must NOT pollute mesh_idem cache: status=" + st_after_big.to_string() + " body=" + body_after_big,
+  )
+
+  // --- 6b. R2 P2: mixed-host Slack thread PUT /read same-key replay -> 200; ownership transfer same-host same-key replay -> 404 ---
+  let mix_tid = {
+    let st_mix = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000010000L }) {
+      Ok(s) => s
+      Err(e) => panic("open store for mixed-host seed: " + e.message)
+    }
+    for pair in [("slack:c-mix-a", "salix:inst-a"), ("slack:c-mix-b", "salix:inst-b")] {
+      let (skey, shost) = pair
+      assert(
+        st_mix.insert_session(station_store::NewSession::{
+          key: skey,
+          connect: "slack",
+          session_scope: Some("all"),
+          title: None,
+          created_by: Some("lin@example.com"),
+          runtime: "claude",
+          profile: "p-claude-a",
+          profile_pinned: false,
+          model: Some("claude-sonnet"),
+          effort: None,
+          fast: None,
+          workspace: fs::join(tmp, "ws-" + skey),
+          cwd: None,
+          runtime_session_id: None,
+          token: "tok-" + skey,
+          created_at: 1700000010000L,
+          last_active_at: 1700000010000L,
+          host: Some(shost),
+        }) is Ok(()),
+        "insert mixed-host slack session " + skey,
+      )
+    }
+    let mtid = match st_mix.open_thread("slack", "C888", "1700000188.000000", Some("Mixed Slack"), Some("salix:inst-a")) {
+      Ok(row) => row.id
+      Err(e) => panic("open mixed-host slack thread: " + e.message)
+    }
+    assert(st_mix.join_thread(mtid, "slack:c-mix-a", "slack") is Ok(_), "join mix-a")
+    assert(st_mix.join_thread(mtid, "slack:c-mix-b", "slack") is Ok(_), "join mix-b")
+    st_mix.close(w)
+    mtid
+  }
+  let mix_s = mix_tid.to_string()
+  let (st_mix_r1, body_mix_r1, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      323L,
+      "PUT",
+      "/threads/" + mix_s + "/read",
+      host_a,
+      "owner",
+      "{\"n\":5}",
+      headers=[("idempotency-key", "k-mix-read")],
+    ),
+  ))
+  assert(
+    st_mix_r1 == 200 && body_mix_r1 == "{\"viewer\":\"lin@example.com\",\"thread\":" + mix_s + ",\"n\":5}",
+    "first PUT /read on mixed-host Slack thread must return 200, got " + st_mix_r1.to_string(),
+  )
+  let (st_mix_r2, body_mix_r2, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      324L,
+      "PUT",
+      "/threads/" + mix_s + "/read",
+      host_a,
+      "owner",
+      "{\"n\":5}",
+      headers=[("idempotency-key", "k-mix-read")],
+    ),
+  ))
+  assert(
+    st_mix_r2 == 200 && body_mix_r2 == body_mix_r1,
+    "same-key PUT /read replay on mixed-host Slack thread must return 200, got " + st_mix_r2.to_string(),
+  )
+
+  // Visible non-home member removal: home stays on host_a, removing a cached visible member makes PUT /title replay return 404.
+  {
+    let st_vis = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000015000L }) {
+      Ok(s) => s
+      Err(e) => panic("open store for visible member seed: " + e.message)
+    }
+    assert(
+      st_vis.insert_session(station_store::NewSession::{
+        key: "chat:c-vis-extra",
+        connect: "chat",
+        session_scope: Some("all"),
+        title: None,
+        created_by: Some("lin@example.com"),
+        runtime: "claude",
+        profile: "p-claude-a",
+        profile_pinned: false,
+        model: Some("claude-sonnet"),
+        effort: None,
+        fast: None,
+        workspace: fs::join(tmp, "ws-vis-extra"),
+        cwd: None,
+        runtime_session_id: None,
+        token: "tok-vis-extra",
+        created_at: 1700000015000L,
+        last_active_at: 1700000015000L,
+        host: host_a,
+      }) is Ok(()),
+      "insert extra visible session",
+    )
+    assert(st_vis.join_thread(made.thread, "chat:c-vis-extra", "chat") is Ok(_), "join extra visible session")
+    st_vis.close(w)
+  }
+  let (st_vis_t1, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      3241L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"With Extra Member\"}",
+      headers=[("idempotency-key", "k-vis-member-title")],
+    ),
+  ))
+  assert(st_vis_t1 == 200, "PUT /title with extra visible member expected 200")
+  {
+    let st_rm = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000016000L }) {
+      Ok(s) => s
+      Err(e) => panic("open store for member removal: " + e.message)
+    }
+    assert(
+      st_rm.db().run_args("DELETE FROM thread_sessions WHERE thread = ? AND session = ?", [sql_db::SqlArg::I64(made.thread), sql_db::SqlArg::Str("chat:c-vis-extra")]) is Ok(_),
+      "remove extra visible member from thread_sessions",
+    )
+    match st_rm.thread_host_of(made.thread) {
+      Ok(h) => assert(h == host_a, "thread home must still belong to host_a")
+      Err(e) => panic("thread_host_of: " + e.message)
+    }
+    st_rm.close(w)
+  }
+  let (st_vis_t2, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      3242L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"With Extra Member\"}",
+      headers=[("idempotency-key", "k-vis-member-title")],
+    ),
+  ))
+  assert(
+    st_vis_t2 == 404,
+    "same-host same-key PUT /title replay after removing cached visible member must return 404, got " + st_vis_t2.to_string(),
+  )
+
+  // Ownership transfer: same host + same idempotency-key hits mesh_idem cache, then VerifyReplay returns 404.
+  let (st_pre_tx_title, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      325L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"Before Transfer\"}",
+      headers=[("idempotency-key", "k-transfer-title")],
+    ),
+  ))
+  assert(st_pre_tx_title == 200, "pre-transfer PUT /title expected 200")
+  let (st_pre_tx_read, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      326L,
+      "PUT",
+      "/threads/" + tid_s + "/read",
+      host_a,
+      "owner",
+      "{\"n\":7}",
+      headers=[("idempotency-key", "k-transfer-read")],
+    ),
+  ))
+  assert(st_pre_tx_read == 200, "pre-transfer PUT /read expected 200")
+  {
+    let st_tx = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000020000L }) {
+      Ok(s) => s
+      Err(e) => panic("open store for transfer: " + e.message)
+    }
+    assert(
+      st_tx.db().run_args("UPDATE sessions SET host = ? WHERE key = ?", [sql_db::SqlArg::Str("salix:inst-b"), sql_db::SqlArg::Str(made.key)]) is Ok(_),
+      "transfer session host to host_b",
+    )
+    match st_tx.thread_host_of(made.thread) {
+      Ok(h) => assert(h == host_b, "thread_host_of must resolve to host_b after session host transfer")
+      Err(e) => panic("thread_host_of: " + e.message)
+    }
+    st_tx.close(w)
+  }
+  let (st_post_tx_title, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      327L,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      host_a,
+      "owner",
+      "{\"title\":\"Before Transfer\"}",
+      headers=[("idempotency-key", "k-transfer-title")],
+    ),
+  ))
+  assert(
+    st_post_tx_title == 404,
+    "same-host same-key PUT /title replay after ownership transfer must return 404, got " + st_post_tx_title.to_string(),
+  )
+  let (st_post_tx_read, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      328L,
+      "PUT",
+      "/threads/" + tid_s + "/read",
+      host_a,
+      "owner",
+      "{\"n\":7}",
+      headers=[("idempotency-key", "k-transfer-read")],
+    ),
+  ))
+  assert(
+    st_post_tx_read == 404,
+    "same-host same-key PUT /read replay after ownership transfer must return 404, got " + st_post_tx_read.to_string(),
+  )
+
+  // --- 7. Shutdown fail-closed 503 ---
+  hub_guard.stop_and_join()
+  let (st_closed, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(33L, "PUT", "/threads/" + tid_s + "/status", host_a, "owner", "{\"status\":\"done\"}"),
+  ))
+  assert(st_closed == 503, "PUT mark after actor shutdown must fail closed with 503, got " + st_closed.to_string())
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "station_mesh_marks: poll_ms=0 GET /events SSE wakes on PUT title, read, status, and labels" (w : World) {
+  let tmp = mw_setup_dir(w, "marks_sse")
+  let skey = bridge_test_key(171)
+  let sign_seed = bridge_test_seed(172)
+  let cli_seed = bridge_test_seed(173)
+  let cli_key = match station_key_from_seed(cli_seed) { Ok(k) => k; Err(e) => panic("cli_key: " + e) }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k-marks-sse")) { Ok(k) => k; Err(e) => panic(e) }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some("k-marks-sse"),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str("ws-a")),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str("lin@example.com")),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str("owner")),
+      ("sid", base_codec::json_str("sid_marks_sse")),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(t) => t
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-a")),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str("k-marks-sse")),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+  let parsed_facts = match station_mesh::parse_device_mesh_facts(facts) {
+    Some(f) => f
+    None => panic("parse_device_mesh_facts failed")
+  }
+
+  let hub = acquire_station_data_hub(tmp)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // 1. Open GET /events stream with poll_ms = 0.
+    let cli_ev = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_ev = match tr.loopback_open_request(cli_ev, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (ev_st, _, ev_rest, _) = match tr.loopback_read_header(sid_ev, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(ev_st == 200, "GET /events must return 200")
+    let (_, rem0) = events_test_read_sse_until(tr, sid_ev, ev_rest.to_string(), 2)
+
+    // 2. Create session via POST /sessions.
+    let (st_c, _, body_c) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/sessions",
+      "{\"runtime\":\"codex\",\"title\":\"Before Rename\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    assert(st_c == 200, "POST /sessions must return 200")
+    let made = mw_decode_made(body_c.to_string())
+    let tid_s = made.thread.to_string()
+    let (ev_c, rem1) = events_test_read_sse_labeled(tr, sid_ev, rem0, 1, "marks-sse-create")
+    assert(ev_c[0].event == Some("chat"), "expected chat event on create")
+
+    // 3. PUT /threads/:id/title must wake GET /events and push updated title.
+    let (st_t, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "PUT",
+      "/threads/" + tid_s + "/title",
+      "{\"title\":\"Renamed Live\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    assert(st_t == 200, "PUT title over loopback must return 200")
+    let (ev_t, rem2) = events_test_read_sse_labeled(tr, sid_ev, rem1, 1, "marks-sse-title")
+    assert(
+      ev_t[0].event == Some("chat") && ev_t[0].data.unwrap_or("").index_of("Renamed Live") >= 0,
+      "poll_ms=0 GET /events must receive renamed title chat event",
+    )
+
+    // 4. Insert an unread agent message, then PUT /threads/:id/read must push unread:false over SSE.
+    mm_insert_pending_card(w, tmp, made.thread, made.key)
+    hub.notify_chats_changed(Some("salix:inst-a"))
+    let (ev_u, rem3) = events_test_read_sse_labeled(tr, sid_ev, rem2, 1, "marks-sse-unread")
+    assert(ev_u[0].data.unwrap_or("").index_of("\"unread\":true") >= 0, "expected unread:true before PUT /read")
+
+    let (st_r, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "PUT",
+      "/threads/" + tid_s + "/read",
+      "{\"n\":1}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    assert(st_r == 200, "PUT read over loopback must return 200")
+    let (ev_r, _) = events_test_read_sse_labeled(tr, sid_ev, rem3, 1, "marks-sse-read")
+    assert(
+      ev_r[0].event == Some("chat") && ev_r[0].data.unwrap_or("").index_of("\"unread\":false") >= 0,
+      "poll_ms=0 GET /events must receive unread:false after PUT /read",
+    )
+
+    // 5. P2-3: PUT status and PUT labels must EACH independently trigger a live poll_ms=0 refresh.
+    let st_entered : Channel[Unit] = Channel::new(1)
+    let st_release : Channel[Unit] = Channel::new(1)
+    hub.mesh_events.set_after_poll_read_gate(Some((st_entered, st_release)))
+    let (st_st, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "PUT",
+      "/threads/" + tid_s + "/status",
+      "{\"status\":\"done\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    assert(st_st == 200, "PUT status over loopback must return 200")
+    assert(
+      st_entered.recv_timeout(5000L) == Ok(Some(())),
+      "PUT status alone must wake live poll_ms=0 MeshEventsHub refresh",
+    )
+    hub.mesh_events.set_after_poll_read_gate(None)
+    let _ = st_release.try_send(())
+
+    let lb_entered : Channel[Unit] = Channel::new(1)
+    let lb_release : Channel[Unit] = Channel::new(1)
+    hub.mesh_events.set_after_poll_read_gate(Some((lb_entered, lb_release)))
+    let (st_lb, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "PUT",
+      "/threads/" + tid_s + "/labels",
+      "{\"labels\":[\"p0\"]}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    assert(st_lb == 200, "PUT labels over loopback must return 200")
+    assert(
+      lb_entered.recv_timeout(5000L) == Ok(Some(())),
+      "PUT labels alone must wake live poll_ms=0 MeshEventsHub refresh",
+    )
+    hub.mesh_events.set_after_poll_read_gate(None)
+    let _ = lb_release.try_send(())
+
+    assert(tr.loopback_stop_stream(sid_ev, timeout_ms=5000L) is Ok(_), "stop sid_ev")
+    tr.loopback_close(cli_ev, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  hub_guard.stop_and_join()
+  hub.mesh_events.set_poll_ms_override(None)
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}

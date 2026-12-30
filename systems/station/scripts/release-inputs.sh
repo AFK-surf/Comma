@@ -1,6 +1,7 @@
 #!/bin/sh
 # Prints the input hash of the station's standalone release at revision REV (default HEAD): the sha256 of the git tree
-# entries of what its build reads (excluding systems/station/pion/ and systems/station/test/). station-release.yml
+# entries of what its build reads (excluding systems/station/pion/, systems/station/test/, and
+# systems/station/native/qcc-driver/). station-release.yml
 # publishes main's release under it (inputs/<hash>.json), and a Comma release pins the manifest of its own revision's
 # hash. Only trees are read (unless --rev-script is passed and REV's script blob differs from this file).
 #
@@ -29,6 +30,6 @@ raw=$(git -c core.quotePath=false ls-tree -r --full-tree "$rev" -- \
   clients/packages/mesh \
   .github/actions/station-zig \
   .github/workflows/station-release.yml)
-entries=$(printf '%s\n' "$raw" | awk -F '\t' 'NF >= 2 { p = $2; sub(/^"/, "", p); if (p !~ /^systems\/station\/(pion|test)\//) print }')
+entries=$(printf '%s\n' "$raw" | awk -F '\t' 'NF >= 2 { p = $2; sub(/^"/, "", p); if (p !~ /^systems\/station\/(pion|test|native\/qcc-driver)\//) print }')
 [ -n "$entries" ] || { echo "release-inputs.sh: no inputs at $rev" >&2; exit 1; }
 printf '%s\n' "$entries" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64

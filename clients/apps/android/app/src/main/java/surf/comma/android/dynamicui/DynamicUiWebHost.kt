@@ -22,8 +22,9 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import org.json.JSONObject
+import surf.comma.android.R
 
 /**
  * The Android Dynamic UI container. The trusted host page (`dynamic-ui-host.js`: the shared runtime and the host
@@ -45,7 +46,7 @@ class DynamicUiWebHost(context: Context, private val onFrame: (DynamicUiFrame) -
     private var connected = false
     private var started = false
     private var stopped = false
-    private val timeout = Runnable { if (!connected && !stopped) onFrame(DynamicUiFrame.Failed("Interactive content did not start.")) }
+    private val timeout = Runnable { if (!connected && !stopped) onFrame(DynamicUiFrame.HostFailure(R.string.dynamic_ui_start_failed)) }
 
     init {
         webView.settings.apply {
@@ -152,7 +153,7 @@ class DynamicUiWebHost(context: Context, private val onFrame: (DynamicUiFrame) -
             }
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            if (!stopped) onFrame(DynamicUiFrame.Failed("Interactive content stopped."))
+            if (!stopped) onFrame(DynamicUiFrame.HostFailure(R.string.dynamic_ui_stopped))
             stop()
             return true
         }

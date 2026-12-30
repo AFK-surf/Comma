@@ -8,16 +8,42 @@ import "comma_store"
 
 // A store kept on the device, as a SQLite cache that opened says it is.
 struct KeptStore {
-  mem : dyn comma_store::KvStore
+  mem : comma_store::MemoryStore
+  err : Option[String]
 }
 
 impl comma_store::KvStore for KeptStore {
   fn get(self : KeptStore, key : String) -> Option[String] { self.mem.get(key) }
-  fn put(self : KeptStore, key : String, value : String) -> Result[Unit, String] { self.mem.put(key, value) }
-  fn delete(self : KeptStore, key : String) -> Result[Unit, String] { self.mem.delete(key) }
-  fn delete_prefix(self : KeptStore, prefix : String) -> Result[Unit, String] { self.mem.delete_prefix(prefix) }
-  fn batch(self : KeptStore, writes : Array[comma_store::StoreWrite]) -> Result[Unit, String] { self.mem.batch(writes) }
-  fn entries(self : KeptStore) -> Result[Array[(String, String)], String] { self.mem.entries() }
+  fn put(self : KeptStore, key : String, value : String) -> Result[Unit, String] {
+    match self.err {
+      Some(why) => Err(why)
+      None => self.mem.put(key, value)
+    }
+  }
+  fn delete(self : KeptStore, key : String) -> Result[Unit, String] {
+    match self.err {
+      Some(why) => Err(why)
+      None => self.mem.delete(key)
+    }
+  }
+  fn delete_prefix(self : KeptStore, prefix : String) -> Result[Unit, String] {
+    match self.err {
+      Some(why) => Err(why)
+      None => self.mem.delete_prefix(prefix)
+    }
+  }
+  fn batch(self : KeptStore, writes : Array[comma_store::StoreWrite]) -> Result[Unit, String] {
+    match self.err {
+      Some(why) => Err(why)
+      None => self.mem.batch(writes)
+    }
+  }
+  fn entries(self : KeptStore) -> Result[Array[(String, String)], String] {
+    match self.err {
+      Some(why) => Err(why)
+      None => self.mem.entries()
+    }
+  }
   fn on_device(self : KeptStore) -> Bool {
     let _ = self
     true
@@ -28,7 +54,7 @@ impl comma_store::KvStore for KeptStore {
 }
 
 test "cache: the host log says the cache is on the device, or that it is an UnkeptStore and why" {
-  let kept = KeptStore::{ mem: comma_store::MemoryStore::new() }
+  let kept = KeptStore::{ mem: comma_store::MemoryStore::new(), err: None }
   debug_assert(cache_said(kept) == "cache: on the device", "a cache that opens: " + cache_said(kept))
   let lost = comma_store::UnkeptStore::new("cannot open the cache at C:/x/cache.sqlite (26: file is not a database)")
   let said = cache_said(lost)
@@ -36,7 +62,7 @@ test "cache: the host log says the cache is on the device, or that it is an Unke
 }
 
 test "cache: an on-device store that fails its scan reports the error" {
-  let damaged = KeptStore::{ mem: comma_store::UnkeptStore::new("bad page") }
+  let damaged = KeptStore::{ mem: comma_store::MemoryStore::new(), err: Some("bad page") }
   debug_assert(cache_said(damaged) == "cache: unreadable on device: bad page", cache_said(damaged))
 }
 

@@ -44,7 +44,7 @@ extension CommaStore {
         let suspended = miniAppSessions.filter { $0.value.isSuspended }
         for (key, session) in suspended {
             miniAppSessions.removeValue(forKey: key)
-            session.failed(CoreError(code: "unavailable", message: "This app was released to free memory. Reload it to continue."))
+            session.failed(CoreError(code: "unavailable", message: String(localized: "This app was released to free memory. Reload it to continue.")))
         }
         stopObservingMemoryIfEmpty()
     }
@@ -172,7 +172,7 @@ final class MiniAppSession {
             var params: [String: Any] = ["app": target.appID, "via": via, "platform": "ios"]
             if target.shareToken == nil, let version = target.version { params["version"] = version }
             let opened = try await core.object("miniApps.session.open", params)
-            guard let id = opened.string("session") else { throw CoreError(code: "invalid", message: "The app has no session.") }
+            guard let id = opened.string("session") else { throw CoreError(code: "invalid", message: String(localized: "The app has no session.")) }
             guard current == generation, !Task.isCancelled else {
                 _ = try? await core.call("miniApps.session.close", ["session": id])
                 return
@@ -187,7 +187,7 @@ final class MiniAppSession {
     func approve() { if session != nil { approved = true; needsConsent = false } }
 
     func bundle() async throws -> NSDictionary {
-        guard approved, let session else { throw CoreError(code: "denied", message: "Cloud access was not approved.") }
+        guard approved, let session else { throw CoreError(code: "denied", message: String(localized: "Cloud access was not approved.")) }
         let current = generation
         let bundle = try await core.object("miniApps.bundle", ["session": session])
         guard current == generation, !Task.isCancelled else { throw CancellationError() }
@@ -281,7 +281,7 @@ final class MiniAppSession {
     }
 
     private func requestPhotos(_ args: NSDictionary) async throws -> [MiniAppPhotoAsset] {
-        guard photoRequest == nil, hostRequest == nil else { throw CoreError(code: "rate_limited", message: "Finish the current photo request first.") }
+        guard photoRequest == nil, hostRequest == nil else { throw CoreError(code: "rate_limited", message: String(localized: "Finish the current photo request first.")) }
         let request = try MiniAppPhotoRequest(args: args)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
@@ -301,7 +301,7 @@ final class MiniAppSession {
               assets.reduce(0, { $0 + $1.data.count }) <= 8 * 1024 * 1024 else {
             let reply = photoReply
             photoReply = nil; photoRequest = nil
-            reply?.resume(throwing: CoreError(code: "quota_exceeded", message: "The photo selection is too large."))
+            reply?.resume(throwing: CoreError(code: "quota_exceeded", message: String(localized: "The photo selection is too large.")))
             return
         }
         let reply = photoReply
@@ -376,7 +376,7 @@ struct MiniAppPhotoRequest: Identifiable {
         let accept = args["accept"] as? [String] ?? ["image/*"]
         let jpeg = accept.isEmpty || accept.contains { ["image/*", "*/*", "image/jpeg", ".jpg", ".jpeg"].contains($0.lowercased()) }
         let png = accept.contains { ["image/*", "*/*", "image/png", ".png"].contains($0.lowercased()) }
-        guard jpeg || png else { throw CoreError(code: "unsupported", message: "This device can select JPEG and PNG photos.") }
+        guard jpeg || png else { throw CoreError(code: "unsupported", message: String(localized: "This device can select JPEG and PNG photos.")) }
         self.png = !jpeg && png
         multiple = args["multiple"] as? Bool ?? false
     }

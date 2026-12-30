@@ -104,15 +104,19 @@ test("remote browser paints frames and admits mouse and keyboard only after take
   await expect(panel.getByRole("alert")).toHaveText(
     "Some browser changes were saved. Recent changes on other sites may be missing after recovery."
   );
-  // From the Properties panel it opens floating, docks to the Chat Sidebar, and pops out again.
+  // From the Properties panel it opens inline, pops out to floating, docks to the Chat Sidebar, and pops out again.
   const tab = page.getByRole("tab", { name: "Cloud browser" });
   await expect(tab).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Pop out" })).toBeVisible();
+  await panel.getByRole("button", { name: "Pop out" }).click();
   await expect(panel.getByRole("button", { name: "Dock to sidebar" })).toBeVisible();
   await panel.getByRole("button", { name: "Dock to sidebar" }).click();
   await expect(tab).toBeVisible();
   await expect(panel.getByRole("button", { name: "Pop out" })).toBeVisible();
   await panel.getByRole("button", { name: "Pop out" }).click();
   await expect(tab).toHaveCount(0);
+  await panel.getByRole("button", { name: "Hide browser" }).click();
+  await expect(panel.getByRole("button", { name: "Pop out" })).toBeVisible();
   await panel.getByRole("button", { name: "Hide browser" }).click();
   await expect(panel).not.toBeVisible();
   const stopped = (await state()).streams;

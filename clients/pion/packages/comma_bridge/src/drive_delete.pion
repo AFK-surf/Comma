@@ -5,6 +5,7 @@
 // confirmation opens and checked again here: where the workspace or the source has changed since, nothing is deleted.
 
 import "comma_app"
+import "comma_app_state"
 import "comma_core"
 import "signals"
 
@@ -121,6 +122,21 @@ fn Bridge::drive_delete_told(self : Bridge, d : DriveDeleting, why : String) -> 
   self.surf.drive_deletes.clear()
   for x in keep {
     self.surf.drive_deletes.push(x)
+  }
+  // When an earlier cloud file in a multi-file batch succeeded (`d.at > 0`) before a later file failed (`why != ""`),
+  // immediately purge the confirmed-deleted file IDs (`0 ..< d.at`) scoped to `d.asked.workspace` so `⇧⌘T` or restart
+  // can never resurrect already-deleted files while keeping unconfirmed items and the failure banner intact!
+  if why != "" && d.at > 0 && signals::untracked(fn() { self.model.workspace_tabs.enabled.get() }) {
+    let confirmed_ids : Array[String] = []
+    let limit = if d.at < d.asked.files.length() { d.at } else { d.asked.files.length() }
+    for i in 0..<limit {
+      confirmed_ids.push(d.asked.files[i].id)
+    }
+    if confirmed_ids.length() > 0 {
+      self.act(comma_app_state::AppAction::WorkspaceTabs(
+        comma_app_state::WorkspaceTabAct::PurgeDriveFilesIn(d.asked.workspace, confirmed_ids),
+      ))
+    }
   }
   (d.done)(why)
 }

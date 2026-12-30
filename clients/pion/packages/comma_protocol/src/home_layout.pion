@@ -628,7 +628,7 @@ pub fn HomeLayoutRows::after(self : HomeLayoutRows, v : json::Json) -> HomeLayou
               }
               dismissed = left
             }
-            let loop_conv = if (row.kind == "loop_ui" || row.kind == "schedule_ui" || row.loop_id != "" || row.schedule_id != "") && row.conversation_id != "" { row.conversation_id } else { "" }
+            let loop_conv = if row.source_loop_task_id != "" { row.source_loop_task_id } else if (row.kind == "loop_ui" || row.kind == "schedule_ui" || row.loop_id != "" || row.schedule_id != "") && row.conversation_id != "" { row.conversation_id } else { "" }
             if loop_conv != "" && dismissed_loops.contains(loop_conv) {
               let left : Array[String] = []
               for id in dismissed_loops {
@@ -697,7 +697,7 @@ pub fn HomeLayoutRows::after(self : HomeLayoutRows, v : json::Json) -> HomeLayou
             dismissed = dismissed.copy()
             dismissed.push(w.builtin)
           }
-          let loop_conv = if (w.kind == "loop_ui" || w.kind == "schedule_ui" || w.loop_id != "" || w.schedule_id != "") && w.conversation_id != "" { w.conversation_id } else { "" }
+          let loop_conv = if w.source_loop_task_id != "" { w.source_loop_task_id } else if (w.kind == "loop_ui" || w.kind == "schedule_ui" || w.loop_id != "" || w.schedule_id != "") && w.conversation_id != "" { w.conversation_id } else { "" }
           if loop_conv != "" && !dismissed_loops.contains(loop_conv) {
             dismissed_loops = dismissed_loops.copy()
             dismissed_loops.push(loop_conv)
@@ -775,6 +775,7 @@ pub fn encode_home_layout(l : HomeLayoutRows) -> json::Json {
       ("loop_id", jstr(w.loop_id)),
       ("schedule_id", jstr(w.schedule_id)),
       ("source_conversation_id", jstr(w.conversation_id)),
+      ("source_loop_task_id", jstr(w.source_loop_task_id)),
       ("source_message_id", jstr(w.message_id)),
       ("builtin_type", jstr(w.builtin)),
       ("state_json", kept_json(w.state)),

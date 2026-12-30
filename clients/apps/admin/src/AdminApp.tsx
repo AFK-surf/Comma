@@ -45,7 +45,7 @@ const sectionLabels: Record<AdminSection, () => string> = {
   cmft: messages.admin_section_cmft,
   compute: messages.admin_section_compute,
   guest: messages.admin_section_guest,
-  "models-providers": () => "Models & Providers",
+  "models-providers": messages.admin_section_models_providers,
   oauth: messages.admin_section_oauth,
   organizations: messages.admin_section_organizations,
   overview: messages.admin_section_overview,
@@ -106,18 +106,18 @@ interface AdminObservabilityLink {
   label: string;
 }
 
-const stagingObservabilityLinks: AdminObservabilityLink[] = [
+const stagingObservabilityLinks = (): AdminObservabilityLink[] => [
   {
     href: "https://afksurf.grafana.net/d/comma-staging-comma-product",
-    label: "Comma product",
+    label: messages.admin_grafana_product(),
   },
   {
     href: "https://afksurf.grafana.net/d/comma-staging-billing",
-    label: "Billing",
+    label: messages.admin_grafana_billing(),
   },
   {
     href: "https://afksurf.grafana.net/d/comma-staging-platform-overview",
-    label: "Platform overview",
+    label: messages.admin_grafana_overview(),
   },
 ];
 
@@ -132,7 +132,7 @@ export function observabilityLinksForApiBaseUrl(
       hostname === "127.0.0.1" ||
       hostname === "localhost"
     ) {
-      return stagingObservabilityLinks;
+      return stagingObservabilityLinks();
     }
   } catch {
     return [];

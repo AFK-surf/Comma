@@ -67,6 +67,7 @@ impl Gateway {
             current.references -= 1;
             if current.references == 0 {
                 live.remove(registration_id);
+                self.control.remove_command_subscription(registration_id);
             }
         }
     }

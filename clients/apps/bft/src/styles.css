@@ -2189,6 +2189,40 @@ p.bft-health-reasons {
   gap: 10px;
 }
 
+.bft-sched-missing-presets {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--bft-line);
+  background: var(--bft-sidebar);
+}
+
+.bft-sched-missing-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+}
+
+.bft-sched-missing-preset-row + .bft-sched-missing-preset-row {
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-sched-missing-preset-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bft-sched-missing-preset-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--bft-muted);
+}
+
 .bft-sched-edit-context {
   display: flex;
   flex-direction: column;

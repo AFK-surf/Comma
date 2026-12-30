@@ -299,18 +299,63 @@ test "palette: groups by the words typed, arrows go round, a choice runs" {
   debug_assert(m.palette.get() == None, "Escape closes it")
 }
 
-test "chat sidebar: tabs open it, its width held to 320–720 and to the route's minimum" {
+test "chat sidebar: tabs open it, its width held to 320 and to the route's minimum" {
   let m = AppModel::new(w=1440.0)
   let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Files))
   debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == SidebarTab::Files, "a tab opens it")
   let _ = m.dispatch(AppAction::ResizeSidebar(100.0))
   debug_assert(m.sidebar_width.get() == chat_sidebar_min_width, "no narrower than 320")
   let _ = m.dispatch(AppAction::ResizeSidebar(2000.0))
-  debug_assert(m.sidebar_width.get() == chat_sidebar_max_width, "no wider than 720")
+  let max_1440 = 1440.0 - comma_tokens::space_xs - left_rail_width - home_content_min_width - split_panel_gap
+  debug_assert(m.sidebar_width.get() == max_1440 && m.sidebar_width.get() == m.max_sidebar_width(), "grows past 720 up to frame room: \{m.sidebar_width.get()}")
+  debug_assert(m.sidebar_width.get() == m.clamped_sidebar_width(), "stored max matches drawn width: \{m.sidebar_width.get()} vs \{m.clamped_sidebar_width()}")
+  let w2560 = AppModel::new(w=2560.0)
+  let _ = w2560.dispatch(AppAction::ResizeSidebar(1200.0))
+  debug_assert(w2560.sidebar_width.get() == 1200.0 && w2560.clamped_sidebar_width() == 1200.0, "2560pt wide window allows dragging past 720pt: \{w2560.sidebar_width.get()}")
+  let _ = w2560.dispatch(AppAction::ResizeSidebar(5000.0))
+  let max_2560 = 2560.0 - comma_tokens::space_xs - left_rail_width - home_content_min_width - split_panel_gap
+  debug_assert(w2560.sidebar_width.get() == max_2560 && w2560.clamped_sidebar_width() == max_2560, "2560pt max matches drawn width: \{w2560.sidebar_width.get()}")
+  debug_assert(sidebar_max_width_for(0.0, home_content_min_width) == chat_sidebar_max_width, "unmeasured frame falls back to 720")
+  debug_assert(sidebar_width_for(2000.0, 0.0, home_content_min_width) == chat_sidebar_max_width, "unmeasured resize clamps to 720")
   let n = AppModel::new(w=1000.0)
   let _ = n.dispatch(AppAction::ResizeSidebar(2000.0))
-  debug_assert(n.sidebar_width.get() == 1000.0 - left_rail_width - home_content_min_width - split_panel_gap, "Home keeps its 425 and the gap its 8: \{n.sidebar_width.get()}")
+  let max_1000 = 1000.0 - comma_tokens::space_xs - left_rail_width - home_content_min_width - split_panel_gap
+  debug_assert(n.sidebar_width.get() == max_1000 && n.sidebar_width.get() == n.clamped_sidebar_width(), "Home keeps its 425, 4px gutter, and 8px gap: \{n.sidebar_width.get()}")
   debug_assert(n.route_width() == 1000.0 - left_rail_width - 4.0, "closed, it takes nothing (4px window gutter)")
+}
+
+test "chat sidebar: Apps dual panels (app_running + right_sidebar_open) share room so gallery stays >= 240pt" {
+  let m = AppModel::new(w=2560.0, route=Route::Place(Nav::Apps))
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Files))
+  let _ = m.dispatch(AppAction::ResizeSidebar(1400.0))
+  debug_assert(m.sidebar_width.get() == 1400.0 && m.clamped_sidebar_width() == 1400.0, "single panel at 1400pt")
+  // Open a Mini App alongside the already-open right sidebar: both share the 2264pt spare room (1132pt each).
+  let _ = m.dispatch(AppAction::RunApp(Some("app-1")))
+  debug_assert(m.max_sidebar_width() == 1132.0, "dual-panel max is 1132pt: \{m.max_sidebar_width()}")
+  debug_assert(m.clamped_sidebar_width() == 1132.0, "dual-panel drawn width clamps to 1132pt: \{m.clamped_sidebar_width()}")
+  debug_assert(m.route_width() - m.clamped_sidebar_width() == default_primary_content_min_width, "Apps gallery keeps 240pt min: \{m.route_width() - m.clamped_sidebar_width()}")
+  // Closing one panel restores the pre-dragged 1400pt width and single-panel max.
+  let _ = m.dispatch(AppAction::RunApp(None))
+  debug_assert(m.clamped_sidebar_width() == 1400.0 && m.max_sidebar_width() == 2264.0, "back to single panel restores 1400pt and 2264pt max")
+  // Re-open dual panels and try resizing past the dual-panel cap.
+  let _ = m.dispatch(AppAction::RunApp(Some("app-1")))
+  let _ = m.dispatch(AppAction::ResizeSidebar(2000.0))
+  debug_assert(m.sidebar_width.get() == 1132.0 && m.clamped_sidebar_width() == 1132.0, "dual-panel resize clamps to 1132pt: \{m.sidebar_width.get()}")
+  // Closing right_sidebar_open leaves only app_running (single panel) and restores single-panel max.
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(!m.right_sidebar_open.get() && m.max_sidebar_width() == 2264.0, "single panel after closing right sidebar")
+}
+
+test "chat sidebar: wide -> narrow -> wide window resize shrinks drawn width then restores chosen width" {
+  let m = AppModel::new(w=2560.0)
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Files))
+  let _ = m.dispatch(AppAction::ResizeSidebar(1200.0))
+  debug_assert(m.sidebar_width.get() == 1200.0 && m.clamped_sidebar_width() == 1200.0, "wide window at 1200pt")
+  let _ = m.dispatch(AppAction::Resized(900.0, 720.0, 10.0))
+  let narrow_room = 900.0 - comma_tokens::space_xs - left_rail_width - home_content_min_width - split_panel_gap
+  debug_assert(m.clamped_sidebar_width() == narrow_room && m.route_width() == home_content_min_width, "narrow window shrinks drawn width to protect Home: \{m.clamped_sidebar_width()}")
+  let _ = m.dispatch(AppAction::Resized(2560.0, 1440.0, 20.0))
+  debug_assert(m.sidebar_width.get() == 1200.0 && m.clamped_sidebar_width() == 1200.0, "wide window restores chosen 1200pt: \{m.clamped_sidebar_width()}")
 }
 
 test "cards: a question starts on its recommendation and answers once; a request needs its fields" {

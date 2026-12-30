@@ -19,6 +19,9 @@ struct HomeLayoutState {
   mut open : Bool
   // The workspace followed ("" none), and the lease it is followed under.
   mut ws : String
+  mut locale : String
+  mut locale_dirty : Bool
+  mut awaiting_locale_snapshot : Bool
   mut lease : Int
   mut rows : Option[comma_protocol::HomeLayoutRows]
   // High-water mark of top-level / entity revisions observed for `ws`; stale snapshots below this are dropped.
@@ -52,7 +55,7 @@ struct HomeLayoutState {
 }
 
 fn new_home_layout_state() -> HomeLayoutState {
-  HomeLayoutState::{ open: false, ws: "", lease: 0, rows: None, max_seen_revision: 0L, dismissed_revisions: Map::new(), dismissed_loop_revisions: Map::new(), reader: comma_protocol::SseReader::new(), stream: None, again: None, lost: 0, absent: false, writes: [], writing: false, writing_base_rev: 0L, reconciling: false, records: Map::new(), records_due: None, epoch: 0, tries: 0, failures: 0, refreshing: [], refresh_failures: 0, ver: 0 }
+  HomeLayoutState::{ open: false, ws: "", locale: "", locale_dirty: false, awaiting_locale_snapshot: false, lease: 0, rows: None, max_seen_revision: 0L, dismissed_revisions: Map::new(), dismissed_loop_revisions: Map::new(), reader: comma_protocol::SseReader::new(), stream: None, again: None, lost: 0, absent: false, writes: [], writing: false, writing_base_rev: 0L, reconciling: false, records: Map::new(), records_due: None, epoch: 0, tries: 0, failures: 0, refreshing: [], refresh_failures: 0, ver: 0 }
 }
 
 ///|
@@ -310,20 +313,30 @@ fn Core::take_home_records(self : Core, rows : comma_protocol::HomeLayoutRows) -
   }
 }
 
-fn home_layout_key(ws : String) -> String {
-  snapshot_key(ws, "home_layout", "")
+fn home_layout_key(ws : String, locale : String) -> String {
+  snapshot_key(ws, "home_layout", locale)
 }
 
 // Follows the workspace shown, under the lease now: another of either starts anew, from what this device kept.
 fn Core::observe_home_layout(self : Core) -> Unit {
   let h = self.home_rows
   let ws = if h.open && self.home_spaces_enabled() && self.lease() is Some(_) { self.current_workspace.unwrap_or("") } else { "" }
+  // The server prefers the saved profile over Accept-Language. Page changes can be optimistic.
+  let locale = if self.locale_saves > 0 && h.locale != "" {
+    h.locale
+  } else if self.profile is Some(p) && p.locale is Some(tag) && (tag == "en" || tag == "zh-CN") {
+    tag
+  } else {
+    self.page_locale
+  }
   if ws != h.ws || (ws != "" && self.lease_gen() != h.lease) {
     self.let_home_layout_go()
-    // (the same workspace under a new lease keeps what it shows)
     if ws != h.ws {
+      h.awaiting_locale_snapshot = false
+      h.locale_dirty = false
+      h.locale = locale
       h.rows = if ws == "" { None } else {
-        match self.snapshot(home_layout_key(ws)) {
+        match self.snapshot(home_layout_key(ws, h.locale)) {
           Some(v) => comma_protocol::decode_home_layout(v)
           None => None
         }
@@ -349,13 +362,23 @@ fn Core::observe_home_layout(self : Core) -> Unit {
     h.lost = 0
     h.absent = false
   }
-  if ws != "" && h.stream is None && h.again is None && !h.absent {
+  if ws != "" && self.locale_saves == 0 && (h.locale != locale || h.locale_dirty) {
+    // Only the reader changes. Keep writes, record batches and revision guards.
+    self.close_home_reader()
+    self.save_snapshot(home_layout_key(ws, h.locale), None)
+    h.locale = locale
+    h.locale_dirty = false
+    h.awaiting_locale_snapshot = true
+    h.lost = 0
+    h.absent = false
+  }
+  if ws != "" && self.locale_saves == 0 && h.stream is None && h.again is None && !h.absent {
     h.reader = comma_protocol::SseReader::new()
-    h.stream = self.open_stream(comma_protocol::home_layout_path(ws, "events"))
+    h.stream = self.open_stream(comma_protocol::home_layout_path(ws, "events"), language=h.locale)
   }
 }
 
-fn Core::let_home_layout_go(self : Core) -> Unit {
+fn Core::close_home_reader(self : Core) -> Unit {
   let h = self.home_rows
   match h.stream {
     Some(id) => self.emit(Effect::CloseStream(id))
@@ -365,12 +388,17 @@ fn Core::let_home_layout_go(self : Core) -> Unit {
     Some(id) => self.cancel_timer(id)
     None => ()
   }
+  h.stream = None
+  h.again = None
+}
+
+fn Core::let_home_layout_go(self : Core) -> Unit {
+  let h = self.home_rows
+  self.close_home_reader()
   match h.records_due {
     Some(id) => self.cancel_timer(id)
     None => ()
   }
-  h.stream = None
-  h.again = None
   // (this device keeps it: what the server still lacks goes with the next thing done in that page)
   h.records = Map::new()
   h.records_due = None
@@ -411,7 +439,7 @@ fn Core::on_home_layout_opened(self : Core, id : Int, status : Int, body : Bytes
     h.dismissed_revisions = Map::new()
     h.dismissed_loop_revisions = Map::new()
     h.ver += 1
-    self.save_snapshot(home_layout_key(h.ws), None)
+    self.drop_snapshots_prefix(h.ws, "home_layout")
   } else {
     self.home_layout_lost(false)
   }
@@ -429,7 +457,7 @@ fn Core::on_home_layout_chunk(self : Core, bytes : Bytes) -> Unit {
     match e.event {
       Some("snapshot") =>
       match comma_protocol::decode_home_layout(e.value) {
-        Some(rows) => self.keep_home_snapshot(e.value, rows)
+        Some(rows) => self.keep_home_snapshot(e.value, rows, stream=true)
         None => ()
       }
       Some("layout_changed") => {
@@ -466,10 +494,11 @@ fn Core::home_layout_lost(self : Core, ended : Bool) -> Unit {
   }
 }
 
-fn Core::keep_home_snapshot(self : Core, raw : json::Json, rows : comma_protocol::HomeLayoutRows) -> Unit {
+fn Core::keep_home_snapshot(self : Core, raw : json::Json, rows : comma_protocol::HomeLayoutRows, stream~ : Bool = false) -> Unit {
   let h = self.home_rows
+  let replacing = stream && h.awaiting_locale_snapshot
   let snap_rev = match comma_protocol::home_layout_revision(raw) {
-    Some(rev) if rev < h.max_seen_revision => return
+    Some(rev) if !replacing && rev < h.max_seen_revision => return
     Some(rev) => rev
     None => rows.revision
   }
@@ -513,10 +542,11 @@ fn Core::keep_home_snapshot(self : Core, raw : json::Json, rows : comma_protocol
     comma_protocol::HomeLayoutRows::{ ..base, dismissed: merged_dismissed, dismissed_loops: merged_dismissed_loops }
   }
   self.reconcile_refreshing_on_snapshot(h.rows, merged)
-  self.keep_home_layout(merged)
+  if replacing { h.awaiting_locale_snapshot = false }
+  self.keep_home_layout(merged, replace_cache=replacing)
 }
 
-fn Core::keep_home_layout(self : Core, rows : comma_protocol::HomeLayoutRows) -> Unit {
+fn Core::keep_home_layout(self : Core, rows : comma_protocol::HomeLayoutRows, replace_cache~ : Bool = false) -> Unit {
   let h = self.home_rows
   if rows.revision > h.max_seen_revision {
     h.max_seen_revision = rows.revision
@@ -541,21 +571,22 @@ fn Core::keep_home_layout(self : Core, rows : comma_protocol::HomeLayoutRows) ->
         _ => ()
       }
     }
-    if (w.kind == "loop_ui" || w.kind == "schedule_ui" || w.loop_id != "" || w.schedule_id != "") && w.conversation_id != "" && w.phase != "archived" && w.phase != "done" {
-      match h.dismissed_loop_revisions.get(w.conversation_id) {
-        Some(dismissed_rev) if w.revision > dismissed_rev => h.dismissed_loop_revisions.remove(w.conversation_id)
+    let loop_key = if w.source_loop_task_id != "" { w.source_loop_task_id } else if (w.kind == "loop_ui" || w.kind == "schedule_ui" || w.loop_id != "" || w.schedule_id != "") && w.conversation_id != "" { w.conversation_id } else { "" }
+    if loop_key != "" && w.phase != "archived" && w.phase != "done" {
+      match h.dismissed_loop_revisions.get(loop_key) {
+        Some(dismissed_rev) if w.revision > dismissed_rev => h.dismissed_loop_revisions.remove(loop_key)
         _ => ()
       }
     }
   }
-  if h.rows == Some(rows) {
+  if !replace_cache && h.rows == Some(rows) {
     return
   }
   self.take_home_records(rows)
   h.rows = Some(rows)
   h.ver += 1
-  if h.writes.length() == 0 {
-    self.save_snapshot(home_layout_key(h.ws), Some(comma_protocol::encode_home_layout(rows)))
+  if !h.awaiting_locale_snapshot && h.writes.length() == 0 {
+    self.save_snapshot(home_layout_key(h.ws, h.locale), Some(comma_protocol::encode_home_layout(rows)))
   }
 }
 
@@ -583,19 +614,24 @@ fn Core::home_write_refused(self : Core, reconcile~ : Bool = true) -> Unit {
   h.tries = 0
   h.failures += 1
   if reconcile && h.ws != "" && !h.absent && !h.reconciling {
-    if self.live_request("GET", comma_protocol::home_layout_path(h.ws, "layout"), None, LiveReq::HomeLayoutSnapshot(h.epoch)) {
+    if self.live_request("GET", comma_protocol::home_layout_path(h.ws, "layout"), None, LiveReq::HomeLayoutSnapshot(h.epoch, h.locale)) {
       h.reconciling = true
     }
   }
   h.ver += 1
 }
 
-fn Core::on_home_layout_snapshot(self : Core, gen : Int, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_home_layout_snapshot(self : Core, gen : Int, epoch : Int, locale : String, r : HttpResult, timed_out : Bool) -> Unit {
   let h = self.home_rows
   if epoch != h.epoch {
     return
   }
   h.reconciling = false
+  if locale != h.locale {
+    h.ver += 1
+    self.send_home_write()
+    return
+  }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_home_layout(v) {
       Some(rows) => self.keep_home_snapshot(v, rows)

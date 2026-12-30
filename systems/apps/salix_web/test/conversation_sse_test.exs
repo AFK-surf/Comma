@@ -182,7 +182,8 @@ defmodule SalixWeb.ConversationSSETest do
 
   test "shutdown flushes the final chunk and rejects a late stream", %{group: group_id} do
     on_exit(fn ->
-      :ok = SystemsRuntime.Registry.put_meta(SalixWeb.EventStreams, :draining, false)
+      for registry <- [SalixWeb.EventStreams, SalixWeb.ExternalAPI.Calls],
+          do: :ok = SystemsRuntime.Registry.put_meta(registry, :draining, false)
     end)
 
     client = open_group_stream(group_id)

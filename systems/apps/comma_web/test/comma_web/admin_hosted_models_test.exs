@@ -677,6 +677,185 @@ defmodule CommaWeb.AdminHostedModelsTest do
     assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(catalog)
   end
 
+  defmodule SaleStripeAPI do
+    def update_price(id, params, opts) do
+      send(self(), {:stripe_price_update, id, params, opts})
+
+      case opts[:api_key] do
+        "sk_test_sale_failure" -> {:error, :timeout}
+        "sk_test_sale" -> {:ok, %{id: id}}
+      end
+    end
+  end
+
+  @tag epoch: ~U[2027-01-11 00:00:00Z]
+  test "package sale status updates Stripe and the storefront and replays its receipt", %{
+    admin: admin
+  } do
+    pricing = Comma.Billing.PricingV1
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
+    configure_sale_stripe("sk_test_sale")
+
+    rows = Enum.map(pricing.purchasable_keys(), &pricing.version_for_key/1)
+    monthly = Enum.find(rows, &(&1.kind == "subscription"))
+    teams_catalog = BridgeForTeams.TeamWorkspaceSeats.catalog()
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(teams_catalog)
+    teams = Enum.find(teams_catalog.versions, &(&1.version == "2027-01-monthly"))
+    assert teams.package_code == "bridge_team_workspace_seat"
+
+    permanent = Enum.find(rows, &(&1.kind == "one_time"))
+    path = "/v1/comma/admin/billing/package-multipliers"
+    storefront = fn -> conn(:get, "/v1/comma/billing/plans") |> call() |> json(200) end
+
+    for version <- [monthly, permanent, teams] do
+      key = version.provider_lookup_key
+      price_id = seed_sale_price(version)
+      code = version.package_code
+      number = version.version
+      amount = version.amount_minor
+      credits = version.grant_credits
+
+      assert %{
+               "stripe_synced" => true,
+               "provider_price_id" => ^price_id,
+               "purchasable" => false,
+               "purchasable_editable" => true,
+               "amount_minor" => ^amount,
+               "grant_credits" => ^credits
+             } =
+               Enum.find(get!(admin, path)["data"], fn row ->
+                 row["package_code"] == code and row["version"] == number
+               end)
+
+      refute Enum.any?(storefront.()["data"], &(&1["plan_key"] == key))
+
+      enable = sale_attrs(version, true)
+
+      assert %{"purchasable" => true, "provider_price_id" => ^price_id} =
+               saved = put!(admin, path <> "/purchasable", enable, 200)
+
+      assert_received {:stripe_price_update, ^price_id,
+                       %{metadata: %{"comma_purchasable" => "true"}} = patch, opts}
+
+      assert patch == %{metadata: %{"comma_purchasable" => "true"}}
+      assert "comma:price:" <> _ = opts[:headers]["Idempotency-Key"]
+      assert opts[:connect_timeout] == 3_000
+      assert opts[:recv_timeout] == 8_000
+
+      assert [%{metadata: %{"comma_purchasable" => true, "keep" => "local"}}] =
+               BillingCommerce.ProviderPrices.list_stripe_prices([key])
+
+      assert saved in get!(admin, path)["data"]
+
+      assert Enum.any?(storefront.()["data"], &(&1["plan_key"] == key)) ==
+               (version.surface == "comma")
+
+      assert put!(admin, path <> "/purchasable", enable, 200) == saved
+      refute_received {:stripe_price_update, _, _, _}
+
+      assert %{"purchasable" => false} =
+               put!(admin, path <> "/purchasable", sale_attrs(version, false), 200)
+
+      assert_received {:stripe_price_update, ^price_id,
+                       %{metadata: %{"comma_purchasable" => "false"}}, _opts}
+
+      assert [%{metadata: %{"comma_purchasable" => false, "keep" => "local"}}] =
+               BillingCommerce.ProviderPrices.list_stripe_prices([key])
+
+      refute Enum.any?(storefront.()["data"], &(&1["plan_key"] == key))
+    end
+  end
+
+  @tag epoch: ~U[2027-01-11 00:00:00Z]
+  test "package sale rejects invalid commands and leaves the catalog intact on Stripe failure", %{
+    admin: admin,
+    member: member
+  } do
+    pricing = Comma.Billing.PricingV1
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
+    version = pricing.version_for_key(hd(pricing.purchasable_keys()))
+    plans_path = "/v1/comma/admin/billing/package-multipliers"
+    path = plans_path <> "/purchasable"
+    configure_sale_stripe("sk_test_sale")
+
+    assert %{
+             "stripe_synced" => false,
+             "provider_price_id" => nil,
+             "purchasable" => false,
+             "purchasable_editable" => false
+           } =
+             Enum.find(get!(admin, plans_path)["data"], fn row ->
+               row["package_code"] == version.package_code and row["version"] == version.version
+             end)
+
+    assert %{"error" => "provider_price_not_synced"} =
+             put!(admin, path, sale_attrs(version, true), 422)
+
+    price_id = seed_sale_price(version)
+    assert %{"error" => "forbidden"} = put!(member, path, sale_attrs(version, true), 403)
+
+    assert %{"error" => "invalid_admin_confirmation"} =
+             put!(admin, path, Map.put(sale_attrs(version, true), "confirmation", "wrong"), 400)
+
+    SystemsRuntime.delete_env(:billing_stripe, :secret_key)
+
+    assert %{"error" => "stripe_not_configured"} =
+             put!(admin, path, sale_attrs(version, true), 503)
+
+    refute_received {:stripe_price_update, _, _, _}
+    SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale_failure")
+
+    assert %{"error" => "stripe_price_update_failed"} =
+             put!(admin, path, sale_attrs(version, true), 503)
+
+    assert_received {:stripe_price_update, ^price_id, _, _}
+
+    assert [%{metadata: %{"comma_purchasable" => false, "keep" => "local"}}] =
+             BillingCommerce.ProviderPrices.list_stripe_prices([version.provider_lookup_key])
+  end
+
+  defp configure_sale_stripe(key) do
+    for {name, value} <- [secret_key: key, stripe_api: SaleStripeAPI] do
+      previous = SystemsRuntime.get_env(:billing_stripe, name)
+      SystemsRuntime.put_env(:billing_stripe, name, value)
+
+      on_exit(fn ->
+        if is_nil(previous),
+          do: SystemsRuntime.delete_env(:billing_stripe, name),
+          else: SystemsRuntime.put_env(:billing_stripe, name, previous)
+      end)
+    end
+  end
+
+  defp seed_sale_price(version) do
+    id = "price_sale_#{n()}"
+
+    assert {:ok, _} =
+             BillingCommerce.put_provider_price(%{
+               package_code: version.package_code,
+               package_version: version.version,
+               provider: "stripe",
+               provider_lookup_key: version.provider_lookup_key,
+               provider_price_id: id,
+               amount_minor: version.amount_minor,
+               currency: version.currency,
+               metadata: %{"comma_purchasable" => false, "keep" => "local"}
+             })
+
+    id
+  end
+
+  defp sale_attrs(version, value) do
+    %{
+      "package_code" => version.package_code,
+      "version" => version.version,
+      "purchasable" => value,
+      "reason" => "Test package sale state",
+      "idempotency_key" => "package-sale-#{n()}",
+      "confirmation" => "update-package-purchasable:#{version.package_code}:#{version.version}"
+    }
+  end
+
   test "provider route overrides resolve in order and a pinned Profile cannot be disabled or deleted",
        %{admin: admin} do
     path = "/v1/comma/admin/models"

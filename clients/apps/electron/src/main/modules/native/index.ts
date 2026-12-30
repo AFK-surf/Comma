@@ -1,7 +1,3 @@
-import type {
-  LocalComputeOverview,
-  LocalComputeDisposalResult,
-} from "@comma/native-bridge";
 import type { ConnectorService } from "../../connector";
 import { applicationMenuProvider } from "../../application-menu-provider";
 import {
@@ -48,7 +44,6 @@ import {
   type WindowCreateInput,
   type WindowTargetInput,
   type ComputeNodeConfigureInput,
-  type ComputeNodeExpectedBinding,
   type ComputeNodeState,
   type ConnectorRuntimeScopeSnapshot,
   type ConnectorScopeState,
@@ -195,40 +190,11 @@ export interface TransportStatusProvider {
 }
 
 export interface ComputeNodeProvider {
-  hostMaintenanceState(
-    input: void
-  ): Promise<import("@comma/native-bridge").HostMaintenanceState>;
-  maintainHost(
-    input: import("@comma/native-bridge").HostMaintenanceInput
-  ): Promise<import("@comma/native-bridge").HostMaintenanceState>;
-  resumeHostMaintenance(input: {
-    requestId: string;
-  }): Promise<import("@comma/native-bridge").HostMaintenanceState>;
-  recoveryCandidates(input: {
-    workspaceId: string;
-    cursor?: string;
-  }): Promise<import("@comma/native-bridge").ComputeRecoveryCandidates>;
-  recover(input: { key: string; confirmationId: string }): Promise<ComputeNodeState>;
-  localWorkloads(input: {
-    key: string;
-    cursor?: string;
-  }): Promise<import("@comma/native-bridge").LocalComputeWorkloads>;
-  localOverview(input: {
-    cursor?: string;
-    workspaceId?: string;
-  }): Promise<LocalComputeOverview>;
-  disposeLocal(input: { key: string }): Promise<LocalComputeDisposalResult>;
-  resumeLocalDisposal(input: {
-    requestId: string;
-  }): Promise<LocalComputeDisposalResult>;
-
-  continue(input: void): Promise<ComputeNodeState>;
-  reauthorize(input: ComputeNodeExpectedBinding): Promise<ComputeNodeState>;
-  refresh(input: void): Promise<ComputeNodeState>;
   state(input: void): Promise<ComputeNodeState> | ComputeNodeState;
   configure(input: ComputeNodeConfigureInput): Promise<ComputeNodeState>;
-  drain(input?: ComputeNodeExpectedBinding): Promise<ComputeNodeState>;
-  remove(input?: ComputeNodeExpectedBinding): Promise<ComputeNodeState>;
+  refresh(input: void): Promise<ComputeNodeState>;
+  clearCache(input: void): Promise<ComputeNodeState>;
+  retry(input: void): Promise<ComputeNodeState>;
 }
 
 type SessionBound<Input> = Input & { session: SessionProductLease };

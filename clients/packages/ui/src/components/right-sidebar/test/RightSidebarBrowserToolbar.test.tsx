@@ -1,5 +1,6 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import { act, fireEvent, render, screen } from "@comma/test-utils/render";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { motionDuration } from "../../../tokens/motion";
 import { RightSidebarBrowserToolbar } from "../RightSidebarBrowserToolbar";
 
@@ -356,3 +357,52 @@ describe("RightSidebarBrowserToolbar", () => {
     expect(props.onOpenExternal).toHaveBeenCalledTimes(2);
   });
 });
+
+const toolbar = (active: boolean) => (
+  <RightSidebarBrowserToolbar
+    address=""
+    canGoBack={false}
+    canGoForward={false}
+    onAddressChange={vi.fn()}
+    onAddressSubmit={vi.fn()}
+    onBack={vi.fn()}
+    onForward={vi.fn()}
+    onReload={vi.fn()}
+    onInspect={vi.fn()}
+    inspecting={active}
+    loading={active}
+  />
+);
+
+it.each(["en", "zh-CN"] as const)(
+  "labels browser navigation and selection states in %s",
+  (locale) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const zh = locale === "zh-CN";
+    const { rerender } = render(toolbar(false));
+    expect(
+      screen.getByRole("form", { name: zh ? "浏览器导航" : "Browser navigation" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText(zh ? "搜索或输入网址" : "Search or enter URL")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: zh ? "重新加载" : "Reload" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: zh ? "选择元素" : "Select element" })
+    ).toBeInTheDocument();
+    rerender(toolbar(true));
+    expect(
+      screen.getByRole("button", { name: zh ? "停止加载" : "Stop loading" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: zh ? "取消选择元素" : "Cancel element selection",
+      })
+    ).toBeInTheDocument();
+  }
+);

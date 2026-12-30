@@ -64,4 +64,17 @@ defmodule SalixAgent.ProfilesTest do
            ) ==
              []
   end
+
+  test "paid plans with remaining allowance rank before free-tier plans" do
+    paid =
+      account("paid", [{10_080, 9, @now + 5 * 24 * @hour, nil}])
+      |> put_in(["quota", "plan_type"], "self_serve_business_prolite")
+
+    free =
+      account("free", [])
+      |> put_in(["quota", "plan_type"], "free")
+
+    assert ids(Profiles.rank([free, paid], now: @now)) == ["paid", "free"]
+    assert ids(Profiles.rank([free], now: @now)) == ["free"]
+  end
 end

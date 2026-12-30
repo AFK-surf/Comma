@@ -98,6 +98,21 @@ pub trait Process {
     fn tell(&self, op: &str);
 }
 
+/// What the launcher should do after an unexpected child exit is recorded by `Os::record_exit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitAction {
+    /// Normal restart/failure accounting.
+    Normal,
+    /// Dual-engine circuit breaker tripped to Node: reset failures/backoff and switch immediately every time.
+    SwitchNow,
+    /// Pure-Pion circuit breaker tripped to `pion-prev`: switch immediately on the first unhealthy switch, then
+    /// preserve backoff across repeated switches until a process stays healthy for `Times::stable`.
+    SwitchFallback,
+    /// Fallback `pion-prev` also crashed 3 times: breaker cleared for half-open retry of the release Pion under
+    /// exponential backoff (reset startup `failures` so the launcher does not permanently exit 1, keep backoff).
+    RetryWithBackoff,
+}
+
 /// What the launcher does to processes, and its clock: the system's, or a test's.
 pub trait Os {
     type Node: Process;
@@ -107,8 +122,11 @@ pub trait Os {
     /// Ends a Node whose end has not been seen yet.
     fn kill(&mut self, node: &mut Self::Node);
     fn is_pion(&self, _pid: u32) -> bool { false }
-    /// True only on the exit that opens the circuit breaker.
-    fn record_exit(&mut self, _pid: u32, _unexpected: bool, _how: &str) -> bool { false }
+    /// Records a child exit and returns whether the circuit breaker wants an immediate switch or half-open backoff.
+    fn record_exit(&mut self, _pid: u32, _unexpected: bool, _how: &str) -> ExitAction { ExitAction::Normal }
+    /// Called once the serving process has been ready and taken over for `Times::stable`. Returns true when done
+    /// (or nothing to save); false retries after another `Times::stable` interval.
+    fn record_stable(&mut self, _pid: u32) -> bool { true }
     /// --with-parent: whether the launcher's parent is gone.
     fn parent_gone(&mut self) -> bool;
     /// What `spawn` starts, for what is said when it does not.
@@ -130,6 +148,8 @@ pub struct Node<P> {
     take_by: Option<Instant>,
     /// Taken over: station.json says its start.
     taken: bool,
+    /// When `Os::record_stable` is next due (`None` once saved).
+    stable_at: Option<Instant>,
     /// It came in by a handover (a failure to take over is the handover's).
     handed: bool,
     /// Being ended for not taking over.
@@ -164,6 +184,9 @@ pub struct Lifecycle<O: Os> {
     restart_at: Option<Instant>,
     failures: u32,
     backoff_step: u32,
+    /// Set after the first `SwitchNow` fallback; cleared once a process stays healthy for `Times::stable` (or stops).
+    /// Prevents repeated `SwitchNow` cycles from resetting `backoff_step` to 0 when both engines crash continuously.
+    switched_unhealthy: bool,
     drained_at: Option<Instant>,
     last_started_ms: u64,
     /// No Node started before then (Times::rollback).
@@ -188,6 +211,7 @@ impl<O: Os> Lifecycle<O> {
             restart_at: None,
             failures: 0,
             backoff_step: 0,
+            switched_unhealthy: false,
             drained_at: None,
             last_started_ms: 0,
             restart_floor: None,
@@ -197,7 +221,7 @@ impl<O: Os> Lifecycle<O> {
     }
 
     fn node(process: O::Node) -> Node<O::Node> {
-        Node { process, ready: None, version: String::new(), served: vec![], take_by: None, taken: false, handed: false, given_up: false }
+        Node { process, ready: None, version: String::new(), served: vec![], take_by: None, taken: false, stable_at: None, handed: false, given_up: false }
     }
 
     /// The Node serving has taken over once it serves every entrance and the one before it is gone: station.json says
@@ -206,15 +230,43 @@ impl<O: Os> Lifecycle<O> {
         if self.retiring.is_some() || self.stopping.is_some() {
             return;
         }
+        let now = self.os.now();
+        let stable = self.times.stable;
         let Some(node) = self.current.as_mut() else { return };
         if node.taken || node.ready.is_none() || !node.serves_all() {
             return;
         }
         node.taken = true;
         node.take_by = None;
+        node.stable_at = Some(now + stable);
         log::info(&format!("Node {} has taken over", node.process.pid()));
         self.failures = 0;
         self.say_started();
+        self.check_stable();
+    }
+
+    fn check_stable(&mut self) {
+        if self.retiring.is_some() || self.stopping.is_some() {
+            return;
+        }
+        let now = self.os.now();
+        let pid = match self.current.as_ref() {
+            Some(node) if node.taken && !node.given_up => {
+                if node.stable_at.is_some_and(|at| now >= at) {
+                    node.process.pid()
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        let saved = self.os.record_stable(pid);
+        self.switched_unhealthy = false;
+        if let Some(node) = self.current.as_mut()
+            && node.process.pid() == pid
+        {
+            node.stable_at = if saved { None } else { Some(now + self.times.stable) };
+        }
     }
 
     /// The Node serving did not take over (`why`): ended, and started again as after a crash; after a handover, once
@@ -290,11 +342,12 @@ impl<O: Os> Lifecycle<O> {
         self.restart_at = Some(at);
     }
 
-    /// station.json says this Node's start: the installer takes a new startedAt with the same pid for "handed over".
+    /// station.json records the serving process's engine and start: the installer takes a new startedAt with the same pid for "handed over".
     fn say_started(&mut self) {
         let Some(node) = &self.current else { return };
         self.last_started_ms = now_ms().max(self.last_started_ms.saturating_add(1));
-        let text = data::station_json(std::process::id(), self.last_started_ms, &node.version);
+        let engine = if self.os.is_pion(node.process.pid()) { "pion" } else { "node" };
+        let text = data::station_json(std::process::id(), self.last_started_ms, &node.version, engine);
         if let Err(error) = write_whole(&self.run.join("station.json"), &text) {
             log::warn(&format!("station.json not written: {error}"));
         }
@@ -450,6 +503,7 @@ impl<O: Os> Lifecycle<O> {
             return;
         }
         self.restart_at = None;
+        self.switched_unhealthy = false;
         self.stopping = Some(self.os.now() + self.times.stop);
         if let Some(node) = &self.current {
             node.process.tell("stop");
@@ -465,12 +519,30 @@ impl<O: Os> Lifecycle<O> {
         let slot = self.slot_of(pid);
         // A clean exit without a request still leaves the station unavailable.
         let unexpected = self.stopping.is_none() && matches!(slot, Some(Slot::Current | Slot::Next));
-        let tripped = self.os.record_exit(pid, unexpected, how);
-        if tripped {
-            self.failures = 0;
-            self.backoff_step = 0;
-            self.restart_floor = None;
-        }
+        let action = self.os.record_exit(pid, unexpected, how);
+        let immediate_switch = match action {
+            ExitAction::SwitchNow => {
+                self.failures = 0;
+                self.backoff_step = 0;
+                self.restart_floor = None;
+                true
+            }
+            ExitAction::SwitchFallback => {
+                self.failures = 0;
+                self.restart_floor = None;
+                let first = !self.switched_unhealthy;
+                if first {
+                    self.backoff_step = 0;
+                    self.switched_unhealthy = true;
+                }
+                first
+            }
+            ExitAction::RetryWithBackoff => {
+                self.failures = 0;
+                false
+            }
+            ExitAction::Normal => false,
+        };
         match slot {
             Some(Slot::Current) => {
                 let node = self.current.take().unwrap();
@@ -478,10 +550,16 @@ impl<O: Os> Lifecycle<O> {
                 self.reroute(&node.served);
                 log::info(&format!("Node {pid} {how}"));
                 if self.stopping.is_none() {
-                    if tripped && self.next.is_none() {
-                        self.restart_at = Some(self.os.now());
-                    } else {
-                        self.crashed(node);
+                    match action {
+                        ExitAction::SwitchNow | ExitAction::SwitchFallback if self.next.is_none() => {
+                            if immediate_switch {
+                                self.restart_at = Some(self.os.now());
+                            } else {
+                                self.schedule_restart();
+                            }
+                        }
+                        ExitAction::RetryWithBackoff if self.next.is_none() => self.schedule_restart(),
+                        _ => self.crashed(node),
                     }
                 }
             }
@@ -493,7 +571,7 @@ impl<O: Os> Lifecycle<O> {
                 }
                 drop(node);
                 if self.current.is_none() && self.stopping.is_none() && self.restart_at.is_none() {
-                    if tripped {
+                    if matches!(action, ExitAction::SwitchNow | ExitAction::SwitchFallback) && immediate_switch {
                         self.restart_at = Some(self.os.now());
                     } else {
                         self.schedule_restart();
@@ -573,6 +651,7 @@ impl<O: Os> Lifecycle<O> {
         if self.restart_at.is_some_and(|at| now >= at) && self.stopping.is_none() {
             self.start();
         }
+        self.check_stable();
         if let Some(at) = self.drained_at
             && now >= at + self.times.drained
         {
@@ -598,6 +677,10 @@ impl<O: Os> Lifecycle<O> {
             self.next.as_ref().filter(|n| !n.2).map(|n| n.1),
             self.retiring.as_ref().map(|n| n.1),
             self.current.as_ref().and_then(|n| n.take_by).filter(|_| self.stopping.is_none()),
+            self.current
+                .as_ref()
+                .filter(|n| n.taken && !n.given_up && self.stopping.is_none() && self.retiring.is_none())
+                .and_then(|n| n.stable_at),
             self.stopping,
             self.restart_at,
             self.drained_at.map(|at| at + self.times.drained),
@@ -648,6 +731,9 @@ mod tests {
         pid: u32,
         told: Vec<(u32, Rc<RefCell<Vec<String>>>)>,
         killed: Vec<u32>,
+        pion_pid: Option<u32>,
+        stable_pids: Vec<u32>,
+        exit_action: ExitAction,
         parent_gone: bool,
         /// Where the entrances were told to go, in turn.
         routes: Vec<(String, Option<u16>)>,
@@ -666,6 +752,16 @@ mod tests {
             let told = Rc::new(RefCell::new(vec![]));
             self.told.push((self.pid, told.clone()));
             Ok(FakeNode { pid: self.pid, told })
+        }
+        fn is_pion(&self, pid: u32) -> bool {
+            self.pion_pid == Some(pid)
+        }
+        fn record_exit(&mut self, _pid: u32, _unexpected: bool, _how: &str) -> ExitAction {
+            self.exit_action
+        }
+        fn record_stable(&mut self, pid: u32) -> bool {
+            self.stable_pids.push(pid);
+            true
         }
         fn kill(&mut self, node: &mut FakeNode) {
             self.killed.push(node.pid);
@@ -699,7 +795,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let run = data.join("run");
         std::fs::create_dir_all(&run).unwrap();
-        let fake = Fake { dir: data, now: Instant::now(), pid: 100, told: vec![], killed: vec![], parent_gone: false, routes: vec![] };
+        let fake = Fake { dir: data, now: Instant::now(), pid: 100, told: vec![], killed: vec![], pion_pid: None, stable_pids: vec![], exit_action: ExitAction::Normal, parent_gone: false, routes: vec![] };
         let times = Times { ready: s(60), exit: s(30), stop: s(30), backoff: s(1), backoff_max: s(4), stable: s(60), parent: s(2), drained: s(300), take: s(90), rollback: s(10) };
         let mut station = Lifecycle::new(fake, times, run, with_parent);
         station.start();
@@ -750,6 +846,20 @@ mod tests {
         fn station_json(&self) -> Value {
             serde_json::from_str(&self.file("station.json").unwrap()).unwrap()
         }
+    }
+
+    #[test]
+    fn station_json_tracks_the_serving_engine_after_a_restart() {
+        let mut station = station("engine", false);
+        let pion = station.last();
+        station.os.pion_pid = Some(pion);
+        station.up(Slot::Current, "0.1.0", 5000);
+        assert_eq!(station.station_json()["engine"], "pion");
+
+        station.ended(pion, EXITED_1);
+        station.pass(s(1));
+        station.up(Slot::Current, "0.1.0", 5000);
+        assert_eq!(station.station_json()["engine"], "node");
     }
 
     #[test]
@@ -1049,5 +1159,77 @@ mod tests {
         station.pass(MS);
         assert!(station.file("drained").is_none());
         assert!(station.stopping.is_none() && station.told(node).is_empty());
+    }
+
+    #[test]
+    fn record_stable_fires_once_after_takeover_and_stable_window() {
+        let mut station = station("stable-hook", false);
+        let node = station.last();
+        station.up(Slot::Current, "0.1.0", 5000);
+        assert!(station.os.stable_pids.is_empty());
+        station.pass(s(60) - MS);
+        assert!(station.os.stable_pids.is_empty());
+        station.pass(MS);
+        assert_eq!(station.os.stable_pids, [node]);
+        // Fires at most once per process.
+        station.pass(s(60));
+        assert_eq!(station.os.stable_pids, [node]);
+    }
+
+    #[test]
+    fn record_stable_starts_at_takeover_not_ready() {
+        let mut station = station("stable-delayed-takeover", false);
+        let node = station.last();
+        // Ready at t=0, but takeover is delayed 70s (> stable=60s).
+        station.said(Slot::Current, ready("0.1.0"));
+        station.pass(s(70));
+        assert!(station.os.stable_pids.is_empty(), "must not save before takeover");
+        station.said(Slot::Current, serving("admin", 5000));
+        station.said(Slot::Current, serving("mcp", 5001));
+        assert!(station.os.stable_pids.is_empty(), "must not save immediately on takeover after delayed ready");
+        station.pass(s(60) - MS);
+        assert!(station.os.stable_pids.is_empty(), "must wait full Times::stable after takeover");
+        station.pass(MS);
+        assert_eq!(station.os.stable_pids, [node]);
+    }
+
+    #[test]
+    fn dual_engine_switch_now_is_always_immediate_while_pion_fallback_preserves_backoff() {
+        // Dual-engine SwitchNow always switches immediately, even repeatedly without becoming stable.
+        let mut dual = station("dual-switch-immediate", false);
+        dual.os.exit_action = ExitAction::SwitchNow;
+        for _ in 0..4 {
+            let pid = dual.last();
+            dual.ended(pid, EXITED_1);
+            assert_eq!(dual.restart_at, Some(dual.os.now));
+            dual.pass(Duration::ZERO);
+            assert_ne!(dual.last(), pid);
+        }
+
+        // Pure-Pion SwitchFallback switches immediately once, then climbs backoff to backoff_max (4s) until stable.
+        let mut station = station("switch-backoff", false);
+        station.os.exit_action = ExitAction::SwitchFallback;
+        let first = station.last();
+        station.ended(first, EXITED_1);
+        assert_eq!(station.restart_at, Some(station.os.now));
+        station.pass(Duration::ZERO);
+        assert_ne!(station.last(), first);
+
+        for expected_ms in [1000u64, 2000, 4000, 4000] {
+            let pid = station.last();
+            station.ended(pid, EXITED_1);
+            station.pass(Duration::from_millis(expected_ms) - MS);
+            assert_eq!(station.last(), pid, "must wait {expected_ms}ms before restarting");
+            station.pass(MS);
+            assert_ne!(station.last(), pid, "must restart at {expected_ms}ms");
+        }
+
+        // Once a process stays up for Times::stable, switched_unhealthy resets so the next SwitchFallback is immediate again.
+        let healthy = station.last();
+        station.up(Slot::Current, "0.1.0", 5000);
+        station.pass(s(60));
+        assert_eq!(station.os.stable_pids, [healthy]);
+        station.ended(healthy, EXITED_1);
+        assert_eq!(station.restart_at, Some(station.os.now));
     }
 }

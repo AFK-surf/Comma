@@ -745,6 +745,7 @@ defmodule SalixIM.ProviderConnects do
     with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
          {:ok, current} <- get_active_connect_by_id(group_id, connect_id, "slack"),
          true <- current["tenant_id"] == tenant_id,
+         {:ok, exemptions} <- validate_audience_exemptions(attrs),
          next_app_id <- nonblank(attrs["app_id"], current["app_id"]),
          {:ok, inbound_agent, inbound_tasks} <- resolve_slack_inbound(group, attrs, current),
          :ok <- ProviderIdentity.ensure_available("slack", next_app_id, connect_id) do
@@ -795,6 +796,7 @@ defmodule SalixIM.ProviderConnects do
               |> put_inbound_tasks(inbound_tasks)
               |> maybe_reset_slack_oauth(new_oauth_state)
               |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
+              |> put_audience_exemptions(exemptions)
               |> Map.put("updated_at", now())
             end)
           end
@@ -877,6 +879,51 @@ defmodule SalixIM.ProviderConnects do
 
   defp put_telegram_allowed_chats(rec, nil), do: rec
   defp put_telegram_allowed_chats(rec, allowed), do: Map.put(rec, "allowed_chat_ids", allowed)
+
+  @audience_exemption_ids_max 200
+
+  defp validate_audience_exemptions(attrs) do
+    with {:ok, chats} <- audience_exemption_ids(attrs, "trusted_internal_chat_ids"),
+         {:ok, users} <- audience_exemption_ids(attrs, "trusted_external_user_ids") do
+      {:ok, {chats, users}}
+    end
+  end
+
+  defp audience_exemption_ids(attrs, key) do
+    case Map.fetch(attrs, key) do
+      :error ->
+        {:ok, :unchanged}
+
+      {:ok, ids} when is_list(ids) ->
+        if Enum.all?(ids, &is_binary/1) do
+          normalized =
+            ids
+            |> Enum.map(&String.trim/1)
+            |> Enum.reject(&(&1 == ""))
+            |> Enum.uniq()
+
+          if length(normalized) <= @audience_exemption_ids_max,
+            do: {:ok, normalized},
+            else:
+              {:error,
+               {:bad_request, "#{key} has more than #{@audience_exemption_ids_max} entries"}}
+        else
+          {:error, {:bad_request, "#{key} must be a list of strings"}}
+        end
+
+      {:ok, _other} ->
+        {:error, {:bad_request, "#{key} must be a list of strings"}}
+    end
+  end
+
+  defp put_audience_exemptions(rec, {chats, users}) do
+    rec
+    |> maybe_put_audience_exemption("trusted_internal_chat_ids", chats)
+    |> maybe_put_audience_exemption("trusted_external_user_ids", users)
+  end
+
+  defp maybe_put_audience_exemption(rec, _key, :unchanged), do: rec
+  defp maybe_put_audience_exemption(rec, key, ids), do: Map.put(rec, key, ids)
 
   @doc "The chats noted on a connect, allowed or not, so an admin can pick the ones it serves."
   def list_telegram_observed_chats(tenant_id, group_id, connect_id) do
@@ -1018,22 +1065,38 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  # A request with `allowed_chat_ids` and no token changes which chats the bot
-  # serves and nothing else: the token path below also rewinds the update offset.
+  @telegram_external_user_exemption_error "trusted_external_user_ids is not supported for telegram connects; use trusted_internal_chat_ids for groups or allowed_chat_ids for private chats"
+
+  defp validate_telegram_audience_exemptions(attrs) do
+    if Map.has_key?(attrs, "trusted_external_user_ids") do
+      {:error, {:bad_request, @telegram_external_user_exemption_error}}
+    else
+      validate_audience_exemptions(attrs)
+    end
+  end
+
+  # A request with `allowed_chat_ids` or audience exemptions and no token
+  # changes those lists and nothing else: the token path below also rewinds
+  # the update offset.
   def update_telegram_im_connect(
         tenant_id,
         group_id,
         connect_id,
-        %{"allowed_chat_ids" => _ids} = attrs
+        attrs
       )
-      when not is_map_key(attrs, "bot_token") do
+      when is_map(attrs) and not is_map_key(attrs, "bot_token") and
+             (is_map_key(attrs, "allowed_chat_ids") or
+                is_map_key(attrs, "trusted_internal_chat_ids") or
+                is_map_key(attrs, "trusted_external_user_ids")) do
     with :ok <- reject_managed_telegram_mutation(group_id, connect_id),
          {:ok, current} <- get_active_or_disabled_connect(group_id, connect_id),
          true <- current["tenant_id"] == tenant_id and current["provider"] == "telegram",
-         {:ok, allowed} <- telegram_allowed_chats(attrs) do
+         {:ok, allowed} <- telegram_allowed_chats(attrs),
+         {:ok, exemptions} <- validate_telegram_audience_exemptions(attrs) do
       update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
         rec
         |> put_telegram_allowed_chats(allowed)
+        |> put_audience_exemptions(exemptions)
         |> Map.put("updated_at", now())
       end)
       |> public_result()
@@ -1048,7 +1111,8 @@ defmodule SalixIM.ProviderConnects do
          {:ok, current} <- get_active_or_disabled_connect(group_id, connect_id),
          true <- current["tenant_id"] == tenant_id and current["provider"] == "telegram",
          {:ok, bot} <- validate_telegram_bot_token(attrs["bot_token"]),
-         {:ok, allowed} <- telegram_allowed_chats(attrs) do
+         {:ok, allowed} <- telegram_allowed_chats(attrs),
+         {:ok, exemptions} <- validate_telegram_audience_exemptions(attrs) do
       ProviderIdentity.update(
         "telegram",
         tenant_id,
@@ -1068,6 +1132,7 @@ defmodule SalixIM.ProviderConnects do
               rec
               |> put_telegram_bot_fields(attrs, bot)
               |> put_telegram_allowed_chats(allowed)
+              |> put_audience_exemptions(exemptions)
             end
           )
         end
@@ -1131,11 +1196,32 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
+  def update_feishu_im_connect(tenant_id, group_id, connect_id, attrs)
+      when is_map(attrs) and not is_map_key(attrs, "app_id") and
+             not is_map_key(attrs, "app_secret") and
+             (is_map_key(attrs, "trusted_internal_chat_ids") or
+                is_map_key(attrs, "trusted_external_user_ids")) do
+    with {:ok, current} <- get_active_or_disabled_connect(group_id, connect_id),
+         true <- current["tenant_id"] == tenant_id and current["provider"] == "feishu",
+         {:ok, exemptions} <- validate_audience_exemptions(attrs) do
+      update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
+        rec
+        |> put_audience_exemptions(exemptions)
+        |> Map.put("updated_at", now())
+      end)
+      |> public_result()
+    else
+      false -> {:error, :not_found}
+      other -> other
+    end
+  end
+
   def update_feishu_im_connect(tenant_id, group_id, connect_id, attrs) when is_map(attrs) do
     app_id = trim(attrs["app_id"])
 
     with {:ok, current} <- get_active_or_disabled_connect(group_id, connect_id),
          true <- current["tenant_id"] == tenant_id and current["provider"] == "feishu",
+         {:ok, exemptions} <- validate_audience_exemptions(attrs),
          {:ok, attrs, own_secret} <- feishu_connect_secrets(tenant_id, current, attrs),
          {:ok, token} <- validate_feishu_credentials(app_id, attrs["app_secret"]),
          :ok <- ProviderIdentity.ensure_available("feishu", app_id, connect_id) do
@@ -1187,6 +1273,7 @@ defmodule SalixIM.ProviderConnects do
               |> put_own_feishu_secret(own_secret)
               |> Map.put("bot_open_id", bot_open_id)
               |> put_feishu_events(Map.merge(Map.take(current, @feishu_event_fields), attrs))
+              |> put_audience_exemptions(exemptions)
               |> Map.put("status", "connected")
               |> Map.put("last_error", "")
               |> Map.put("connected_at", now())
@@ -1617,11 +1704,32 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
+  def update_lark_im_connect(tenant_id, group_id, connect_id, attrs)
+      when is_map(attrs) and not is_map_key(attrs, "app_id") and
+             not is_map_key(attrs, "app_secret") and
+             (is_map_key(attrs, "trusted_internal_chat_ids") or
+                is_map_key(attrs, "trusted_external_user_ids")) do
+    with {:ok, current} <- get_active_or_disabled_connect(group_id, connect_id),
+         true <- current["tenant_id"] == tenant_id and current["provider"] == "lark",
+         {:ok, exemptions} <- validate_audience_exemptions(attrs) do
+      update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
+        rec
+        |> put_audience_exemptions(exemptions)
+        |> Map.put("updated_at", now())
+      end)
+      |> public_result()
+    else
+      false -> {:error, :not_found}
+      other -> other
+    end
+  end
+
   def update_lark_im_connect(tenant_id, group_id, connect_id, attrs) when is_map(attrs) do
     app_id = trim(attrs["app_id"])
 
     with {:ok, current} <- get_active_or_disabled_connect(group_id, connect_id),
          true <- current["tenant_id"] == tenant_id and current["provider"] == "lark",
+         {:ok, exemptions} <- validate_audience_exemptions(attrs),
          :ok <- validate_lark_attrs(attrs),
          {:ok, bot} <- validate_lark_credentials(attrs),
          :ok <- ProviderIdentity.ensure_available("lark", app_id, connect_id) do
@@ -1655,6 +1763,7 @@ defmodule SalixIM.ProviderConnects do
               rec
               |> put_lark_connect_fields(attrs, bot)
               |> put_optional_nonblank("tenant_key", tenant_key)
+              |> put_audience_exemptions(exemptions)
             end
           )
         end
@@ -4967,6 +5076,7 @@ defmodule SalixIM.ProviderConnects do
       "updated_at"
     ])
     |> Map.put("bot_token_configured", trim(rec["bot_token"]) != "")
+    |> Map.put("trusted_internal_chat_ids", List.wrap(rec["trusted_internal_chat_ids"]))
   end
 
   defp wecom_connect_public(rec) do
@@ -5062,6 +5172,7 @@ defmodule SalixIM.ProviderConnects do
     |> Map.put("verification_token_configured", trim(rec["verification_token"]) != "")
     |> Map.put("encrypt_key_configured", trim(rec["encrypt_key"]) != "")
     |> put_member_fields(rec)
+    |> put_audience_exemption_fields(rec)
   end
 
   defp feishu_connect_public(rec) do
@@ -5095,6 +5206,7 @@ defmodule SalixIM.ProviderConnects do
     |> Map.put("verification_token_configured", trim(app["verification_token"]) != "")
     |> Map.put("encrypt_key_configured", trim(app["encrypt_key"]) != "")
     |> put_member_fields(rec)
+    |> put_audience_exemption_fields(rec)
   end
 
   defp slack_connect_public(rec) do
@@ -5130,6 +5242,13 @@ defmodule SalixIM.ProviderConnects do
     |> Map.put("signing_secret_configured", trim(rec["signing_secret"]) != "")
     |> Map.put("oauth_url", slack_oauth_url(rec))
     |> put_member_fields(rec)
+    |> put_audience_exemption_fields(rec)
+  end
+
+  defp put_audience_exemption_fields(public, rec) do
+    public
+    |> Map.put("trusted_internal_chat_ids", List.wrap(rec["trusted_internal_chat_ids"]))
+    |> Map.put("trusted_external_user_ids", List.wrap(rec["trusted_external_user_ids"]))
   end
 
   # Whose people the connect's people are (`SalixIM.ProviderConnects.Members`).

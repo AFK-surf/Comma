@@ -1,0 +1,569 @@
+// Scoped batch read helpers for `/chats` (host-filtered ember threads, batch sessions/stats/watches,
+// and same-host Slack origin threads without full-DB scans or N+1 queries).
+
+import "base_codec"
+import "sql_db"
+import "sqlite_ffi"
+
+/// Safe O(1) SQLite database file stamp via `sqlite_ffi::file_stamp(path)`.
+/// On Unix, reuses a per-inode cached `O_RDONLY` fd + `pread()` and never closes it while
+/// `open_dbs > 0`, preserving all POSIX `fcntl(F_SETLK)` record locks held by SQLite.
+pub fn db_file_stamp(db_path : String) -> Option[(Int64, Int64, Int64, Int64)] {
+  sqlite_ffi::file_stamp(db_path)
+}
+
+fn sql_placeholders(count : Int) -> String {
+  let mut out = ""
+  for i in 0..<count {
+    if i > 0 {
+      out = out + ","
+    }
+    out = out + "?"
+  }
+  out
+}
+
+/// Maximum number of host ember threads returned before bounded rejection (`too_many_chats`).
+pub let HOST_EMBER_THREADS_MAX : Int = 5000
+
+/// Read SQLite's O(1) `PRAGMA data_version` on this connection to detect commits from other connections
+/// without running any business queries.
+pub fn Store::data_version(self : Store) -> Result[Int64, StoreError] {
+  let mut ver : Int64 = 0L
+  match self.db.each_row_args(
+    "PRAGMA data_version",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      ver = cur.raw_i64(0)
+    },
+  ) {
+    Ok(_) => Ok(ver)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// List `ember` threads owned by `host` that have at least one visible same-host member
+/// (matching `thread_host_of` deterministic `ORDER BY ts.joined_at ASC, ts.rowid ASC LIMIT 1` rules
+/// and `archived` / `alone` visibility semantics).
+/// Bounded at `HOST_EMBER_THREADS_MAX + 1` (5001) at the SQL layer so only truly valid visible
+/// rows count toward the 5000-row protocol limit.
+pub fn Store::list_host_ember_threads(
+  self : Store,
+  host : String,
+  archived : Bool,
+) -> Result[Array[ThreadRow], StoreError] {
+  let out : Array[ThreadRow] = []
+  if host.length() == 0 {
+    return Ok(out)
+  }
+  let hidden_cond = if archived { "hidden_at IS NOT NULL" } else { "hidden_at IS NULL" }
+  let visible_member_cond = if archived {
+    "EXISTS (SELECT 1 FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = threads.id AND s.host = ? AND (threads.home IS NULL OR s.archived_at IS NOT NULL))"
+  } else {
+    "EXISTS (SELECT 1 FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = threads.id AND s.host = ? AND s.archived_at IS NULL)"
+  }
+  let limit_sql = (HOST_EMBER_THREADS_MAX + 1).to_string()
+  let sql =
+  "SELECT " + THREAD_COLS + " FROM threads " +
+  "WHERE surface = ? AND " + hidden_cond + " AND (" +
+  "  (home IS NOT NULL AND home != '' AND (SELECT s.host FROM sessions s WHERE s.key = threads.home) = ?) " +
+  "  OR " +
+  "  ((home IS NULL OR home = '') AND (SELECT s.host FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = threads.id AND s.host IS NOT NULL ORDER BY ts.joined_at ASC, ts.rowid ASC LIMIT 1) = ?)" +
+  ") AND " + visible_member_cond + " ORDER BY id LIMIT " + limit_sql
+  match self.db.each_row_args(
+    sql,
+    [
+      sql_db::SqlArg::Str(COMMA_STATION_SURFACE),
+      sql_db::SqlArg::Str(host),
+      sql_db::SqlArg::Str(host),
+      sql_db::SqlArg::Str(host),
+    ],
+    fn(cur : sql_db::RowCursor) {
+      out.push(read_thread_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// Batch-fetch sessions by key (chunked to stay well under SQLite variable limits).
+pub fn Store::sessions_by_keys(
+  self : Store,
+  keys : Array[String],
+) -> Result[Map[String, SessionRow], StoreError] {
+  let out : Map[String, SessionRow] = Map::new()
+  let mut offset = 0
+  while offset < keys.length() {
+    let mut end = offset + 200
+    if end > keys.length() {
+      end = keys.length()
+    }
+    let chunk_len = end - offset
+    let args : Array[sql_db::SqlArg] = []
+    for i in offset..<end {
+      args.push(sql_db::SqlArg::Str(keys[i]))
+    }
+    let sql = "SELECT " + SESSION_COLS + " FROM sessions WHERE key IN (" + sql_placeholders(chunk_len) + ")"
+    match self.db.each_row_args(
+      sql,
+      args,
+      fn(cur : sql_db::RowCursor) {
+        let row = read_session_cursor(cur)
+        out.set(row.key, row)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    offset = end
+  }
+  Ok(out)
+}
+
+/// Scoped per-session stats (`pending` + `last_turn` only, no full-DB scan or unused subqueries).
+pub fn Store::session_stats_for_keys(
+  self : Store,
+  keys : Array[String],
+) -> Result[Map[String, SessionStatsRow], StoreError] {
+  let out : Map[String, SessionStatsRow] = Map::new()
+  let mut offset = 0
+  while offset < keys.length() {
+    let mut end = offset + 200
+    if end > keys.length() {
+      end = keys.length()
+    }
+    let chunk_len = end - offset
+    let args : Array[sql_db::SqlArg] = []
+    for i in offset..<end {
+      args.push(sql_db::SqlArg::Str(keys[i]))
+    }
+    let sql =
+    "SELECT s.key, " +
+    "(SELECT COUNT(*) FROM deliveries d WHERE d.session = s.key AND d.delivered_at IS NULL) AS pending, " +
+    "l.kind, l.outcome, l.declared, l.wait_seconds, l.wait_for, l.need, l.about_thread, l.about_n, l.about_ts, l.detail, l.started_at, l.ended_at " +
+    "FROM sessions s " +
+    "LEFT JOIN turns l ON l.id = (SELECT id FROM turns t2 WHERE t2.session_key = s.key ORDER BY t2.started_at DESC LIMIT 1) " +
+    "WHERE s.key IN (" + sql_placeholders(chunk_len) + ")"
+    match self.db.each_row_args(
+      sql,
+      args,
+      fn(cur : sql_db::RowCursor) {
+        let key = cur.str(0)
+        let last_turn = if cur.is_null(12) {
+          None
+        } else {
+          Some(TurnSummaryRow::{
+            kind: cur.str(2),
+            outcome: cur.opt_str(3),
+            declared: cur.opt_str(4),
+            wait_seconds: cur.opt_i64(5),
+            wait_for: cur.opt_str(6),
+            need: cur.opt_str(7),
+            about_thread: cur.opt_i64(8),
+            about_n: cur.opt_i64(9),
+            about_ts: cur.opt_str(10),
+            detail: cur.opt_str(11),
+            started_at: cur.raw_i64(12),
+            ended_at: cur.opt_i64(13),
+          })
+        }
+        out.set(
+          key,
+          SessionStatsRow::{
+            pending: cur.raw_i64(1),
+            last_turn: last_turn,
+          },
+        )
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    offset = end
+  }
+  Ok(out)
+}
+
+fn thread_latest_msg_at(store : Store, w : World, t : ThreadRow) -> Result[Int64, StoreError] {
+  if store.is_thread_archived(t.id)? {
+    match store.last_message(w, t.id)? {
+      Some(m) => return Ok(m.created_at)
+      None => return Ok(0L)
+    }
+  }
+  let mut at : Int64 = 0L
+  match store.db.each_row_args(
+    "SELECT at FROM entries WHERE thread = ? AND kind = 'message' ORDER BY n DESC LIMIT 1",
+    [sql_db::SqlArg::I64(t.id)],
+    fn(cur : sql_db::RowCursor) {
+      at = cur.raw_i64(0)
+    },
+  ) {
+    Ok(_) => Ok(at)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn origin_ranks_before(
+  a_at : Int64,
+  a_t : ThreadRow,
+  b_at : Int64,
+  b_t : ThreadRow,
+) -> Bool {
+  if a_at != b_at {
+    a_at > b_at
+  } else if a_t.created_at != b_t.created_at {
+    a_t.created_at > b_t.created_at
+  } else {
+    a_t.id > b_t.id
+  }
+}
+
+/// Latest same-host non-ember (e.g. Slack) origin thread for each session in `keys`,
+/// matching `read/views.ts:369-378` & `read/store.ts:384-392` (including archived threads and
+/// max-`n` latest message timestamp) while strictly enforcing `thread_host_of = host`.
+pub fn Store::slack_origins_for_sessions(
+  self : Store,
+  w : World,
+  host : String,
+  keys : Array[String],
+) -> Result[Map[String, ThreadRow], StoreError] {
+  let out : Map[String, ThreadRow] = Map::new()
+  if host.length() == 0 || keys.length() == 0 {
+    return Ok(out)
+  }
+  let unique_threads : Map[Int64, ThreadRow] = Map::new()
+  let thread_ids : Array[Int64] = []
+  let pairs : Array[(String, Int64)] = []
+  let mut offset = 0
+  while offset < keys.length() {
+    let mut end = offset + 200
+    if end > keys.length() {
+      end = keys.length()
+    }
+    let chunk_len = end - offset
+    let args : Array[sql_db::SqlArg] = [
+      sql_db::SqlArg::Str(COMMA_STATION_SURFACE),
+      sql_db::SqlArg::Str(host),
+      sql_db::SqlArg::Str(host),
+    ]
+    for i in offset..<end {
+      args.push(sql_db::SqlArg::Str(keys[i]))
+    }
+    let sql =
+    "SELECT t.id, t.surface, t.channel, t.thread_ts, t.title, t.auto_title, t.created_by, t.created_at, t.home, t.hidden_at, t.hidden_by, t.shown_at, ts.session " +
+    "FROM thread_sessions ts " +
+    "JOIN threads t ON t.id = ts.thread " +
+    "WHERE t.surface != ? AND (" +
+    "  (t.home IS NOT NULL AND t.home != '' AND (SELECT s.host FROM sessions s WHERE s.key = t.home) = ?) " +
+    "  OR " +
+    "  ((t.home IS NULL OR t.home = '') AND (SELECT s.host FROM thread_sessions ts2 JOIN sessions s ON s.key = ts2.session WHERE ts2.thread = t.id AND s.host IS NOT NULL ORDER BY ts2.joined_at ASC, ts2.rowid ASC LIMIT 1) = ?)" +
+    ") AND ts.session IN (" + sql_placeholders(chunk_len) + ")"
+    match self.db.each_row_args(
+      sql,
+      args,
+      fn(cur : sql_db::RowCursor) {
+        let row = read_thread_cursor(cur)
+        let sk = cur.str(12)
+        if unique_threads.get(row.id) is None {
+          unique_threads.set(row.id, row)
+          thread_ids.push(row.id)
+        }
+        pairs.push((sk, row.id))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    offset = end
+  }
+  let latest_by_tid : Map[Int64, Int64] = Map::new()
+  for tid in thread_ids {
+    match unique_threads.get(tid) {
+      Some(t) => latest_by_tid.set(tid, thread_latest_msg_at(self, w, t)?)
+      None => ()
+    }
+  }
+  let best_at : Map[String, Int64] = Map::new()
+  for p in pairs {
+    let sk = p.0
+    let tid = p.1
+    let cand_t = match unique_threads.get(tid) {
+      Some(t) => t
+      None => continue
+    }
+    let cand_at = latest_by_tid.get(tid).unwrap_or(0L)
+    match out.get(sk) {
+      None => {
+        out.set(sk, cand_t)
+        best_at.set(sk, cand_at)
+      }
+      Some(cur_t) => {
+        let cur_at = best_at.get(sk).unwrap_or(0L)
+        if origin_ranks_before(cand_at, cand_t, cur_at, cur_t) {
+          out.set(sk, cand_t)
+          best_at.set(sk, cand_at)
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// Running watch jobs scoped to `keys` with single-query `job_notices` aggregation (zero N+1).
+pub fn Store::watching_for_keys(
+  self : Store,
+  keys : Array[String],
+) -> Result[Map[String, base_codec::Json], StoreError] {
+  let jobs_by_sess : Map[String, Array[(String, Int64, Int64)]] = Map::new()
+  let found_keys : Array[String] = []
+  let mut offset = 0
+  while offset < keys.length() {
+    let mut end = offset + 200
+    if end > keys.length() {
+      end = keys.length()
+    }
+    let chunk_len = end - offset
+    let args : Array[sql_db::SqlArg] = []
+    for i in offset..<end {
+      args.push(sql_db::SqlArg::Str(keys[i]))
+    }
+    let sql =
+    "SELECT j.session_key, j.name, j.started_at, " +
+    "COALESCE((SELECT MAX(n.at) FROM job_notices n WHERE n.job_id = j.id), j.started_at) AS latest_at " +
+    "FROM jobs j " +
+    "WHERE j.watch != 0 AND j.state = 'running' AND j.session_key IN (" + sql_placeholders(chunk_len) + ") " +
+    "ORDER BY j.started_at ASC"
+    match self.db.each_row_args(
+      sql,
+      args,
+      fn(cur : sql_db::RowCursor) {
+        let sk = cur.str(0)
+        let name = cur.str(1)
+        let started = cur.raw_i64(2)
+        let nat = cur.raw_i64(3)
+        let latest = if nat > started { nat } else { started }
+        match jobs_by_sess.get(sk) {
+          Some(arr) => arr.push((name, started, latest))
+          None => {
+            jobs_by_sess.set(sk, [(name, started, latest)])
+            found_keys.push(sk)
+          }
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    offset = end
+  }
+  let out : Map[String, base_codec::Json] = Map::new()
+  for sk in found_keys {
+    let arr = match jobs_by_sess.get(sk) {
+      Some(xs) => xs
+      None => continue
+    }
+    if arr.length() == 0 {
+      continue
+    }
+    let names : Array[base_codec::Json] = []
+    let since = arr[0].1
+    let mut latest_at = since
+    for item in arr {
+      names.push(base_codec::json_str(item.0))
+      if item.2 > latest_at {
+        latest_at = item.2
+      }
+    }
+    out.set(
+      sk,
+      base_codec::json_obj([
+        ("names", base_codec::json_arr(names)),
+        ("since", base_codec::json_int64(since)),
+        ("at", base_codec::json_int64(latest_at)),
+      ]),
+    )
+  }
+  Ok(out)
+}
+
+/// Batch-lookup `(author_kind, author)` for message entries across multiple threads matching
+/// `(thread, ts)` pairs. Performs a single batched archived-thread check (chunked at 200) and
+/// chunked `entries` queries (100 pairs / 200 bind vars per chunk), falling back to archive reads
+/// only for threads that are actually archived.
+pub fn Store::entry_authors_by_thread_ts(
+  self : Store,
+  w : World,
+  pairs : Array[(Int64, String)],
+) -> Result[Map[Int64, Map[String, (String, String)]], StoreError] {
+  let out : Map[Int64, Map[String, (String, String)]] = Map::new()
+  if pairs.length() == 0 {
+    return Ok(out)
+  }
+  let unique_pairs : Array[(Int64, String)] = []
+  let pair_seen : Map[String, Bool] = Map::new()
+  let thread_ids : Array[Int64] = []
+  let thread_seen : Map[Int64, Bool] = Map::new()
+  for p in pairs {
+    let tid = p.0
+    let ts = p.1
+    if ts.length() == 0 {
+      continue
+    }
+    let pk = tid.to_string() + "\n" + ts
+    if pair_seen.get(pk) is None {
+      pair_seen.set(pk, true)
+      unique_pairs.push((tid, ts))
+      if thread_seen.get(tid) is None {
+        thread_seen.set(tid, true)
+        thread_ids.push(tid)
+      }
+    }
+  }
+  if unique_pairs.length() == 0 {
+    return Ok(out)
+  }
+  let archived_set : Map[Int64, Bool] = Map::new()
+  let mut toff = 0
+  while toff < thread_ids.length() {
+    let mut tend = toff + 200
+    if tend > thread_ids.length() {
+      tend = thread_ids.length()
+    }
+    let args : Array[sql_db::SqlArg] = []
+    for i in toff..<tend {
+      args.push(sql_db::SqlArg::I64(thread_ids[i]))
+    }
+    let sql =
+    "SELECT id FROM threads WHERE archived_at IS NOT NULL AND id IN (" +
+    sql_placeholders(tend - toff) +
+    ")"
+    match self.db.each_row_args(
+      sql,
+      args,
+      fn(cur : sql_db::RowCursor) {
+        archived_set.set(cur.i64(0, 0L), true)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    toff = tend
+  }
+  let live_pairs : Array[(Int64, String)] = []
+  let archived_threads : Array[Int64] = []
+  let archived_want : Map[Int64, Map[String, Bool]] = Map::new()
+  for p in unique_pairs {
+    let tid = p.0
+    let ts = p.1
+    if archived_set.get(tid) is Some(_) {
+      match archived_want.get(tid) {
+        Some(m) => m.set(ts, true)
+        None => {
+          let m : Map[String, Bool] = Map::new()
+          m.set(ts, true)
+          archived_want.set(tid, m)
+          archived_threads.push(tid)
+        }
+      }
+    } else {
+      live_pairs.push((tid, ts))
+    }
+  }
+  let mut offset = 0
+  while offset < live_pairs.length() {
+    let mut end = offset + 100
+    if end > live_pairs.length() {
+      end = live_pairs.length()
+    }
+    let args : Array[sql_db::SqlArg] = []
+    let mut cond = ""
+    for i in offset..<end {
+      if i > offset {
+        cond = cond + " OR "
+      }
+      cond = cond + "(thread = ? AND ts = ?)"
+      args.push(sql_db::SqlArg::I64(live_pairs[i].0))
+      args.push(sql_db::SqlArg::Str(live_pairs[i].1))
+    }
+    let sql =
+    "SELECT thread, ts, author_kind, author FROM entries WHERE kind = 'message' AND (" +
+    cond +
+    ")"
+    match self.db.each_row_args(
+      sql,
+      args,
+      fn(cur : sql_db::RowCursor) {
+        let tid = cur.i64(0, 0L)
+        match cur.opt_str(1) {
+          Some(ts) => {
+            let entry = (cur.str(2), cur.str(3))
+            match out.get(tid) {
+              Some(m) => m.set(ts, entry)
+              None => {
+                let m : Map[String, (String, String)] = Map::new()
+                m.set(ts, entry)
+                out.set(tid, m)
+              }
+            }
+          }
+          None => ()
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    offset = end
+  }
+  for tid in archived_threads {
+    let want = match archived_want.get(tid) {
+      Some(m) => m
+      None => continue
+    }
+    let all_entries = self.entries_after(w, tid, 0L)?
+    for e in all_entries {
+      if e.kind == "message" {
+        match e.ts {
+          Some(ts) if want.get(ts) is Some(_) =>
+          match out.get(tid) {
+            Some(m) => m.set(ts, (e.author_kind, e.author))
+            None => {
+              let m : Map[String, (String, String)] = Map::new()
+              m.set(ts, (e.author_kind, e.author))
+              out.set(tid, m)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// Batch-lookup `(author_kind, author)` for message entries in `thread` matching `ts_list`.
+/// Delegates to `entry_authors_by_thread_ts` so single-thread and multi-thread callers share
+/// identical chunking and archive-fallback semantics.
+pub fn Store::entry_authors_by_ts(
+  self : Store,
+  w : World,
+  thread : Int64,
+  ts_list : Array[String],
+) -> Result[Map[String, (String, String)], StoreError] {
+  if ts_list.length() == 0 {
+    return Ok(Map::new())
+  }
+  let pairs : Array[(Int64, String)] = []
+  for ts in ts_list {
+    if ts.length() > 0 {
+      pairs.push((thread, ts))
+    }
+  }
+  let by_thread = self.entry_authors_by_thread_ts(w, pairs)?
+  match by_thread.get(thread) {
+    Some(m) => Ok(m)
+    None => Ok(Map::new())
+  }
+}

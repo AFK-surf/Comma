@@ -1,0 +1,2169 @@
+// Embedded VMM Host glue aligned with `AFK-surf/agent-vmm` `origin/main`
+// (`pion/packages/vmm_host` `user_version = 2` and `pion/packages/vmm_dev/src/wire.pion`).
+// Links against the station's bundled static SQLite (`sqlite_ffi`) and talks
+// directly to Guest `dom0` over `carrier.sock` (`OpenVsock(8180/8183)`) or a
+// Linux `dom0` Unix socket without any external backend daemon.
+
+import "dial"
+import "fs"
+import "ioerr"
+import "json"
+import "net"
+import "proc"
+
+// Ensure `sqlite_ffi` is linked into the final binary so `sqlite3_*` symbols resolve
+// from the static bundled SQLite archive.
+import "sqlite_ffi"
+
+pub let DOM0_CONTROL_PORT : Int = 8180
+pub let DOM0_GUEST_PORT : Int = 8183
+pub let CARRIER_FRAME_LIMIT : Int = 1048576
+pub let DOM0_FRAME_LIMIT : Int = 33554432
+
+let VMM_SQLITE_APP_ID : String = "1447906610"
+let VMM_LEGACY_APP_ID : String = "1447906627" // 0x564d4d43 ("VMMC")
+
+extern "C" fn vmm_posix_shutdown(fd : Int, how : Int) -> Int = "shutdown"
+
+struct VmmDatabase {
+  mut handle : Ptr
+}
+
+struct VmmStatement {
+  handle : Ptr
+}
+
+extern "C" fn sqlite3_open_v2(path : Ptr, out : Ptr, flags : Int, vfs : Ptr) -> Int
+extern "C" fn sqlite3_close(db : Ptr) -> Int
+extern "C" fn sqlite3_prepare_v2(db : Ptr, sql : Ptr, size : Int, out : Ptr, tail : Ptr) -> Int
+extern "C" fn sqlite3_step(stmt : Ptr) -> Int
+extern "C" fn sqlite3_finalize(stmt : Ptr) -> Int
+extern "C" fn sqlite3_column_count(stmt : Ptr) -> Int
+extern "C" fn sqlite3_column_text(stmt : Ptr, column : Int) -> Ptr
+extern "C" fn sqlite3_column_bytes(stmt : Ptr, column : Int) -> Int
+extern "C" fn sqlite3_bind_text(stmt : Ptr, column : Int, text : Ptr, size : Int, destroy : Ptr) -> Int
+
+pub enum VmmEndpoint {
+  Carrier(String, String)
+  Linux(String)
+}
+
+pub struct VmmHost {
+  db : VmmDatabase
+  lock : fs::File
+  mut reconciled : Bool
+}
+
+pub struct Reconciliation {
+  pub adopted : Int
+  pub unverified : Int
+  pub absent : Int
+  pub unowned : Int
+  pub retired : Int
+  pub blocked : ImmArray[(String, String)]
+}
+
+pub struct Observation {
+  pub boot_json : String
+  pub vm_id : Option[String]
+  pub phase : String
+}
+
+struct Boot {
+  scope_id : String
+  sandbox : String
+  generation : String
+  instance : String
+  hash : Array[json::JsonValue]
+}
+
+struct LiveVm {
+  boot : Option[Boot]
+  vm_id : String
+  quiesced : Bool
+  state : String
+}
+
+enum PoolInitError {
+  LegacyVmmcDatabase
+  CorruptDatabase(String)
+  UnsupportedDatabase(String)
+  Other(String)
+}
+
+fn pool_init_error_string(e : PoolInitError) -> String {
+  match e {
+    PoolInitError::LegacyVmmcDatabase => "Legacy 0x564d4d43 VMM database requires explicit metadata reset"
+    PoolInitError::CorruptDatabase(msg) => "Corrupt VMM database: " + msg
+    PoolInitError::UnsupportedDatabase(msg) => "Unsupported VMM database: " + msg
+    PoolInitError::Other(msg) => msg
+  }
+}
+
+fn is_sqlite_corruption_error(msg : String) -> Bool {
+  msg == "SQLite prepare: 26" ||
+  msg == "SQLite prepare: 11" ||
+  msg == "SQLite step: 26" ||
+  msg == "SQLite step: 11" ||
+  msg == "SQLite open: 26" ||
+  msg == "SQLite open: 11"
+}
+
+fn io[T](result : Result[T, ioerr::IoError]) -> Result[T, String] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => Err(error.to_string())
+  }
+}
+
+fn required[T](value : Option[T], error : String) -> Result[T, String] {
+  match value {
+    Some(item) => Ok(item)
+    None => Err(error)
+  }
+}
+
+fn private_directory(info : fs::Metadata) -> Bool {
+  match info.kind {
+    fs::FileKind::Dir => true
+    _ => false
+  }
+}
+
+fn bind_and_step(
+  statement : VmmStatement,
+  args : Array[String],
+  buffers : Array[VmmStatement],
+) -> Result[Array[Array[String]], String] {
+  let stmt = statement.handle
+  for i in 0..<args.length() {
+    let arg = args[i]
+    let bytes = arg.to_bytes()
+    let buffer = unsafe { ptr_alloc(bytes.length().to_int64() + 1L) }
+    unsafe { bytes_copy_to_ptr(bytes, 0, buffer, bytes.length()) }
+    buffers.push(VmmStatement::{ handle: buffer })
+    let rc = unsafe { sqlite3_bind_text(stmt, i + 1, buffer, bytes.length(), ptr_null()) }
+    if rc != 0 {
+      return Err("SQLite bind: " + rc.to_string())
+    }
+  }
+  let rows : Array[Array[String]] = []
+  let columns = unsafe { sqlite3_column_count(stmt) }
+  while true {
+    let rc = unsafe { sqlite3_step(stmt) }
+    if rc == 101 {
+      return Ok(rows)
+    }
+    if rc != 100 {
+      return Err("SQLite step: " + rc.to_string())
+    }
+    let row : Array[String] = []
+    for i in 0..<columns {
+      let value = unsafe { sqlite3_column_text(stmt, i) }
+      let n = unsafe { sqlite3_column_bytes(stmt, i) }
+      row.push(if n == 0 { "" } else { unsafe { bytes_from_ptr(value, n) }.to_string() })
+    }
+    rows.push(row)
+  }
+  Ok(rows)
+}
+
+fn query(db : VmmDatabase, sql : String, args : Array[String] = []) -> Result[Array[Array[String]], String] {
+  if unsafe { ptr_is_null(db.handle) } {
+    return Err("Pool is closed")
+  }
+  let out = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { sqlite3_prepare_v2(db.handle, sql.as_cstr(), -1, out, ptr_null()) }
+  let stmt = unsafe { ptr_read_ptr(out, 0L) }
+  unsafe { ptr_free(out) }
+  if rc != 0 {
+    return Err("SQLite prepare: " + rc.to_string())
+  }
+  let buffers : Array[VmmStatement] = []
+  let result = bind_and_step(VmmStatement::{ handle: stmt }, args, buffers)
+  let _ = unsafe { sqlite3_finalize(stmt) }
+  for buffer in buffers {
+    unsafe { ptr_free(buffer.handle) }
+  }
+  result
+}
+
+fn query_scalar(db : VmmDatabase, sql : String, label : String) -> Result[String, String] {
+  let rows = query(db, sql)?
+  if rows.length() == 0 || rows[0].length() == 0 {
+    return Err("Missing row for " + label)
+  }
+  Ok(rows[0][0])
+}
+
+fn transaction[T](db : VmmDatabase, run : () -> Result[T, String]) -> Result[T, String] {
+  let _ = query(db, "BEGIN IMMEDIATE")?
+  match run() {
+    Ok(value) => match query(db, "COMMIT") {
+      Ok(_) => Ok(value)
+      Err(error) => {
+        let _ = query(db, "ROLLBACK")
+        Err(error)
+      }
+    }
+    Err(error) => {
+      let _ = query(db, "ROLLBACK")
+      Err(error)
+    }
+  }
+}
+
+fn open_db(path : String) -> Result[VmmDatabase, String] {
+  // Touch sqlite_ffi so the linker always retains the bundled SQLite archive.
+  let _ = sqlite_ffi::SQLITE_OK
+  let out = unsafe { ptr_alloc(8L) }
+  // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW
+  let rc = unsafe { sqlite3_open_v2(path.as_cstr(), out, 0x01000006, ptr_null()) }
+  let db = unsafe { ptr_read_ptr(out, 0L) }
+  unsafe { ptr_free(out) }
+  if rc == 0 {
+    return Ok(VmmDatabase::{ handle: db })
+  }
+  let _ = unsafe { sqlite3_close(db) }
+  Err("SQLite open: " + rc.to_string())
+}
+
+fn map_sqlite_init_err(e : String) -> PoolInitError {
+  if is_sqlite_corruption_error(e) {
+    PoolInitError::CorruptDatabase(e)
+  } else {
+    PoolInitError::Other(e)
+  }
+}
+
+fn initialize_classified(db : VmmDatabase) -> Result[Unit, PoolInitError] {
+  match query(db, "PRAGMA busy_timeout=5000") {
+    Ok(_) => ()
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  // Always inspect application_id + user_version BEFORE running PRAGMA quick_check so a
+  // newer (e.g. v3+) or foreign database is NEVER misclassified as resettable corruption.
+  let app = match query_scalar(db, "PRAGMA application_id", "application_id") {
+    Ok(v) => v
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  let version = match query_scalar(db, "PRAGMA user_version", "user_version") {
+    Ok(v) => v
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  if app == VMM_LEGACY_APP_ID {
+    if version == "1" || version == "2" {
+      return Err(PoolInitError::LegacyVmmcDatabase)
+    }
+    return Err(
+      PoolInitError::UnsupportedDatabase(
+        "legacy application_id=" + app + " unsupported user_version=" + version,
+      ),
+    )
+  }
+  if app == VMM_SQLITE_APP_ID {
+    if version != "1" && version != "2" {
+      // Newer or unknown schema version (e.g. user_version >= 3) MUST NEVER be reset.
+      return Err(PoolInitError::UnsupportedDatabase("unknown user_version=" + version))
+    }
+  } else if app != "0" || version != "0" {
+    // Unknown application_id or foreign version MUST NEVER be reset.
+    return Err(PoolInitError::UnsupportedDatabase("application_id=" + app + " user_version=" + version))
+  } else {
+    let schema_rows = match query(db, "SELECT name FROM sqlite_schema") {
+      Ok(r) => r
+      Err(e) => return Err(map_sqlite_init_err(e))
+    }
+    if schema_rows.length() != 0 {
+      // Non-empty foreign database with app_id=0/version=0 MUST NEVER be reset.
+      return Err(PoolInitError::UnsupportedDatabase("application_id=" + app + " user_version=" + version))
+    }
+  }
+
+  let check_val = match query_scalar(db, "PRAGMA quick_check", "quick_check") {
+    Ok(v) => v
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  if check_val != "ok" {
+    return Err(PoolInitError::CorruptDatabase(check_val))
+  }
+
+  if app == VMM_SQLITE_APP_ID && version == "1" {
+    match transaction(db, fn() {
+      let _ = query(db, "ALTER TABLE pool DROP COLUMN reconcile_epoch")?
+      let _ = query(db, "PRAGMA user_version=2")?
+      Ok(())
+    }) {
+      Ok(()) => ()
+      Err(e) => return Err(map_sqlite_init_err(e))
+    }
+  } else if app == VMM_SQLITE_APP_ID && version == "2" {
+    // Verify pool singleton row exists; only explicit corruption errors (SQLITE_CORRUPT /
+    // SQLITE_NOTADB) or missing required v2 singleton row map to CorruptDatabase.
+    // Transient I/O (SQLITE_IOERR) or lock contention (SQLITE_BUSY) MUST map to Other
+    // and never trigger metadata reset.
+    match query(db, "SELECT id FROM pool WHERE id=1") {
+      Ok(rows) if rows.length() == 1 => ()
+      Ok(_) => return Err(PoolInitError::CorruptDatabase("Missing row for pool.id=1"))
+      Err(e) => return Err(map_sqlite_init_err(e))
+    }
+  } else {
+    match transaction(db, fn() {
+      let _ = query(db, "CREATE TABLE pool (id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT)")?
+      let _ = query(db, "INSERT INTO pool VALUES (1,NULL)")?
+      let _ = query(db, "CREATE TABLE registrations (id TEXT PRIMARY KEY NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('active','retiring','retired')))")?
+      let _ = query(db, "CREATE TABLE scopes (id TEXT PRIMARY KEY NOT NULL, registration TEXT NOT NULL REFERENCES registrations(id))")?
+      let _ = query(db, "CREATE TABLE requests (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL)")?
+      let _ = query(db, "CREATE TABLE boots (scope TEXT NOT NULL REFERENCES scopes(id), sandbox TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(scope,sandbox))")?
+      let _ = query(db, "CREATE TABLE observations (scope TEXT NOT NULL, sandbox TEXT NOT NULL, vm_id TEXT, phase TEXT NOT NULL CHECK(phase IN ('running','quiesced','absent','unverified')), PRIMARY KEY(scope,sandbox), FOREIGN KEY(scope,sandbox) REFERENCES boots(scope,sandbox) ON DELETE CASCADE)")?
+      let _ = query(db, "PRAGMA application_id=1447906610")?
+      let _ = query(db, "PRAGMA user_version=2")?
+      Ok(())
+    }) {
+      Ok(()) => ()
+      Err(e) => return Err(map_sqlite_init_err(e))
+    }
+  }
+  let journal = match query_scalar(db, "PRAGMA journal_mode=WAL", "journal_mode") {
+    Ok(v) => v
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  if journal != "wal" {
+    return Err(PoolInitError::Other("WAL unavailable"))
+  }
+  match query(db, "PRAGMA synchronous=FULL") {
+    Ok(_) => ()
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  match query(db, "PRAGMA foreign_keys=ON") {
+    Ok(_) => ()
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  Ok(())
+}
+
+fn remove_if_exists(w : World, path : String) -> Result[Bool, String] {
+  match fs::remove_file(w, path) {
+    Ok(()) => Ok(true)
+    Err(e) => {
+      if ioerr::is_not_found(e) {
+        Ok(false)
+      } else {
+        Err("Failed to remove " + path + ": " + e.to_string())
+      }
+    }
+  }
+}
+
+/// Remove ONLY the SQLite metadata files (`vmm.sqlite`, `-wal`, `-shm`) inside a locked
+/// pool directory. Never touches `pool.raw` (disk cleanup is performed by the caller only
+/// after stopping the carrier daemon).
+pub fn reset_metadata_db_files(w : World, root : String) -> Result[Unit, String] {
+  let _ = remove_if_exists(w, root + "/vmm.sqlite")?
+  let _ = remove_if_exists(w, root + "/vmm.sqlite-wal")?
+  let _ = remove_if_exists(w, root + "/vmm.sqlite-shm")?
+  Ok(())
+}
+
+fn can_reset_init_error(err : PoolInitError) -> Bool {
+  match err {
+    PoolInitError::LegacyVmmcDatabase => true
+    PoolInitError::CorruptDatabase(_) => true
+    PoolInitError::UnsupportedDatabase(_) => false
+    PoolInitError::Other(_) => false
+  }
+}
+
+/// Open the VMM pool metadata database under its exclusive `vmm.lock`.
+/// When `allow_reset` is `true`, ONLY resets `vmm.sqlite` (+ `-wal`/`-shm`) for
+/// legacy `0x564d4d43` (v1/v2) or explicitly corrupt databases; unknown or newer schema
+/// versions (e.g. `user_version >= 3`) and transient I/O errors are ALWAYS rejected
+/// without deleting files. Never touches `pool.raw`.
+pub fn open_with_reset(w : World, root : String, allow_reset : Bool) -> Result[(VmmHost, Bool), String] {
+  let info = io(fs::lstat(w, root))?
+  if !private_directory(info) || (!fs::is_windows() && (info.mode & 0x3f) != 0) {
+    return Err("Expected a private pool directory")
+  }
+  let root = io(fs::canonicalize_existing(w, root))?
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, mode: 0x180 }
+  let lock = io(fs::open(w, root + "/vmm.lock", options))?
+  match fs::try_lock_whole(w, lock) {
+    Ok(true) => ()
+    Ok(false) => {
+      let _ = fs::close(w, lock)
+      return Err("Pool writer is already running")
+    }
+    Err(e) => {
+      let _ = fs::close(w, lock)
+      return Err(e.to_string())
+    }
+  }
+
+  let db_path = root + "/vmm.sqlite"
+  let first_attempt : Result[VmmDatabase, PoolInitError] = match open_db(db_path) {
+    Ok(db) => match initialize_classified(db) {
+      Ok(()) => Ok(db)
+      Err(e) => {
+        let _ = unsafe { sqlite3_close(db.handle) }
+        Err(e)
+      }
+    }
+    Err(e) => Err(map_sqlite_init_err(e))
+  }
+
+  match first_attempt {
+    Ok(db) => Ok((VmmHost::{ db, lock, reconciled: false }, false))
+    Err(err) => {
+      if allow_reset && can_reset_init_error(err) {
+        match reset_metadata_db_files(w, root) {
+          Ok(()) => ()
+          Err(re) => {
+            let _ = fs::unlock(w, lock)
+            let _ = fs::close(w, lock)
+            return Err(re)
+          }
+        }
+        match open_db(db_path) {
+          Ok(db) => {
+            match initialize_classified(db) {
+              Ok(()) => Ok((VmmHost::{ db, lock, reconciled: false }, true))
+              Err(init_err) => {
+                let _ = unsafe { sqlite3_close(db.handle) }
+                let _ = fs::unlock(w, lock)
+                let _ = fs::close(w, lock)
+                Err(pool_init_error_string(init_err))
+              }
+            }
+          }
+          Err(open_err) => {
+            let _ = fs::unlock(w, lock)
+            let _ = fs::close(w, lock)
+            Err(open_err)
+          }
+        }
+      } else {
+        let _ = fs::unlock(w, lock)
+        let _ = fs::close(w, lock)
+        Err(pool_init_error_string(err))
+      }
+    }
+  }
+}
+
+pub fn open(w : World, root : String) -> Result[VmmHost, String] {
+  let (host, _) = open_with_reset(w, root, false)?
+  Ok(host)
+}
+
+pub fn close(w : World, host : VmmHost) -> Unit {
+  if unsafe { ptr_is_null(host.db.handle) } {
+    return
+  }
+  let _ = unsafe { sqlite3_close(host.db.handle) }
+  host.db.handle = unsafe { ptr_null() }
+  let _ = fs::unlock(w, host.lock)
+  let _ = fs::close(w, host.lock)
+}
+
+fn change(
+  host : VmmHost,
+  request_id : String,
+  payload_str : String,
+  apply : () -> Result[String, String],
+) -> Result[String, String] {
+  if request_id == "" || request_id.contains("\u{0}") {
+    return Err("Request ID is required")
+  }
+  let db = host.db
+  transaction(db, fn() {
+    let previous = query(db, "SELECT payload,result FROM requests WHERE id=?", [request_id])?
+    if previous.length() != 0 {
+      if previous[0][0] == payload_str {
+        return Ok(previous[0][1])
+      }
+      return Err("Request ID already has another payload")
+    }
+    let result = apply()?
+    let _ = query(db, "INSERT INTO requests VALUES (?,?,?)", [request_id, payload_str, result])?
+    Ok(result)
+  })
+}
+
+fn payload(operation : String, args : Array[String]) -> String {
+  let fields : Array[json::JsonValue] = [json::JsonValue::JStr(operation)]
+  for arg in args {
+    fields.push(json::JsonValue::JStr(arg))
+  }
+  json::stringify(json::JsonValue::JArr(fields))
+}
+
+fn field(value : json::JsonValue, name : String) -> Result[json::JsonValue, String] {
+  required(json::obj_get(value, name), "Missing field " + name)
+}
+
+fn text_field(value : json::JsonValue, name : String) -> Result[String, String] {
+  let s = json::as_str(field(value, name)?).unwrap_or("")
+  if s == "" || s.contains("\u{0}") {
+    Err("Invalid field " + name)
+  } else {
+    Ok(s)
+  }
+}
+
+fn parse_boot(value : json::JsonValue) -> Result[Boot, String] {
+  let key = field(value, "sandbox")?
+  let hash = required(json::as_arr(field(value, "boot_token_hash")?), "Invalid boot hash")?
+  if hash.length() != 32 {
+    return Err("Invalid boot hash length")
+  }
+  for byte in hash {
+    let n = json::as_int(byte).unwrap_or(-1L)
+    if n < 0L || n > 255L {
+      return Err("Invalid boot hash byte")
+    }
+  }
+  Ok(Boot::{
+    scope_id: text_field(key, "scope_id")?,
+    sandbox: text_field(key, "sandbox_id")?,
+    generation: text_field(key, "generation_id")?,
+    instance: text_field(value, "instance_id")?,
+    hash,
+  })
+}
+
+fn boot_value(boot : Boot) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field(
+      "sandbox",
+      json::JsonValue::JObj([
+        json::field("scope_id", json::JsonValue::JStr(boot.scope_id)),
+        json::field("sandbox_id", json::JsonValue::JStr(boot.sandbox)),
+        json::field("generation_id", json::JsonValue::JStr(boot.generation)),
+      ]),
+    ),
+    json::field("instance_id", json::JsonValue::JStr(boot.instance)),
+    json::field("boot_token_hash", json::JsonValue::JArr(boot.hash)),
+  ])
+}
+
+fn encode_boot(boot : Boot) -> String {
+  json::stringify(boot_value(boot))
+}
+
+pub fn register(host : VmmHost, request_id : String, id : String) -> Result[String, String] {
+  if id == "" || id.contains("\u{0}") {
+    return Err("Registration ID is required")
+  }
+  change(host, request_id, payload("register", [id]), fn() {
+    let _ = query(host.db, "INSERT INTO registrations VALUES (?,'active')", [id])?
+    Ok("active")
+  })
+}
+
+pub fn begin_retirement(host : VmmHost, request_id : String, id : String) -> Result[String, String] {
+  change(host, request_id, payload("retire", [id]), fn() {
+    let rows = query(host.db, "SELECT phase FROM registrations WHERE id=?", [id])?
+    if rows.length() == 0 {
+      return Err("Unknown registration")
+    }
+    let _ = query(host.db, "UPDATE registrations SET phase='retiring' WHERE id=? AND phase='active'", [id])?
+    Ok(if rows[0][0] == "retired" { "retired" } else { "retiring" })
+  })
+}
+
+pub fn record_boot(host : VmmHost, request_id : String, id : String, boot_json : String) -> Result[String, String] {
+  let boot = parse_boot(json::parse(boot_json)?)?
+  let identity = encode_boot(boot)
+  change(host, request_id, payload("boot", [id, identity]), fn() {
+    let rows = query(host.db, "SELECT phase FROM registrations WHERE id=?", [id])?
+    if rows.length() == 0 || rows[0][0] != "active" {
+      return Err("Registration does not admit boots")
+    }
+    let _ = query(host.db, "INSERT INTO scopes VALUES (?,?) ON CONFLICT(id) DO NOTHING", [boot.scope_id, id])?
+    let owner = query(host.db, "SELECT registration FROM scopes WHERE id=?", [boot.scope_id])?
+    if owner.length() == 0 || owner[0][0] != id {
+      return Err("Scope belongs to another registration")
+    }
+    let active = query(
+      host.db,
+      "SELECT b.identity,COALESCE(o.phase,'pending') FROM boots b LEFT JOIN observations o USING(scope,sandbox) WHERE b.scope=? AND b.sandbox=?",
+      [boot.scope_id, boot.sandbox],
+    )?
+    if active.length() == 0 {
+      let _ = query(host.db, "INSERT INTO boots VALUES (?,?,?)", [boot.scope_id, boot.sandbox, identity])?
+    } else {
+      if active[0][1] != "absent" || active[0][0] == identity {
+        return Err("Previous boot has not yielded to a new identity")
+      }
+      let _ = query(host.db, "UPDATE boots SET identity=? WHERE scope=? AND sandbox=?", [identity, boot.scope_id, boot.sandbox])?
+      let _ = query(host.db, "DELETE FROM observations WHERE scope=? AND sandbox=?", [boot.scope_id, boot.sandbox])?
+    }
+    Ok("recorded")
+  })
+}
+
+pub fn registration_phase(host : VmmHost, id : String) -> Result[String, String] {
+  let rows = query(host.db, "SELECT phase FROM registrations WHERE id=?", [id])?
+  if rows.length() == 0 {
+    Err("Unknown registration")
+  } else {
+    Ok(rows[0][0])
+  }
+}
+
+pub fn observations(host : VmmHost, registration_id : String) -> Result[Array[Observation], String] {
+  let _ = registration_phase(host, registration_id)?
+  let rows = query(
+    host.db,
+    "SELECT b.identity,COALESCE(o.vm_id,''),COALESCE(o.phase,'pending') FROM boots b JOIN scopes s ON s.id=b.scope LEFT JOIN observations o USING(scope,sandbox) WHERE s.registration=? ORDER BY b.scope,b.sandbox",
+    [registration_id],
+  )?
+  let result : Array[Observation] = []
+  for row in rows {
+    let adopted = row[2] == "running" || row[2] == "quiesced"
+    let vm_id = if adopted && row[1] != "" { Some(row[1]) } else { None }
+    result.push(Observation::{ boot_json: row[0], vm_id, phase: row[2] })
+  }
+  Ok(result)
+}
+
+pub fn convert_oci(
+  w : World,
+  helper : String,
+  archive : String,
+  manifest_hex : String,
+  output : String,
+) -> Result[String, String] {
+  if !helper.starts_with("/") || !archive.starts_with("/") || !output.starts_with("/") {
+    return Err("Expected absolute helper, archive, and output paths")
+  }
+  let options = proc::OutputOptions::{ ..proc::output_options(), max_bytes: 16777216 }
+  let run = io(proc::output(w, [helper, archive, manifest_hex, output], proc::spawn_options(), options))?
+  if !run.status.success() {
+    return Err("OCI conversion failed: " + run.stderr.to_string())
+  }
+  let metadata = run.stdout.to_string()
+  let _ = json::parse(metadata)?
+  Ok(metadata)
+}
+
+/// Extract a structured `(fault_code, message)` pair from a `dom0` `Fault` JSON value.
+fn classify_dom0_fault(jval : json::JsonValue) -> (String, String) {
+  match jval {
+    json::JsonValue::JStr("Missing") => ("missing", "remote resource not found")
+    json::JsonValue::JStr("Conflict") => ("conflict", "remote resource conflict")
+    json::JsonValue::JStr("Fenced") => ("fenced", "stale authority or resource identity")
+    json::JsonValue::JStr("Draining") => ("draining", "admission is closed")
+    json::JsonValue::JStr("Invalid") => ("invalid", "invalid remote request")
+    json::JsonValue::JStr("Slots") => ("slots", "compute slots exhausted")
+    json::JsonValue::JStr("Pids") => ("pids", "process limit exhausted")
+    json::JsonValue::JStr("Storage") => ("storage", "storage headroom exhausted")
+    json::JsonValue::JStr("Interrupted") => ("interrupted", "backend operation interrupted")
+    json::JsonValue::JStr("ReadOnlyWorkspace") => ("read_only_workspace", "read-only workspace")
+    json::JsonValue::JStr(other) => ("unknown", other)
+    json::JsonValue::JObj(_) => {
+      match json::obj_get(jval, "Io") {
+        Some(inner) => ("io", json::as_str(inner).unwrap_or("unknown io error"))
+        None => ("unknown", json::stringify(jval))
+      }
+    }
+    _ => ("unknown", json::stringify(jval))
+  }
+}
+
+/// Parse a structured `dom0_fault:<code>:<message>` error returned by `station_vmm`
+/// so callers (`stat_method.pion`) can propagate structured fault codes without loss.
+pub fn parse_dom0_fault(err : String) -> Option[(String, String)] {
+  let prefix = "dom0_fault:"
+  if !err.starts_with(prefix) {
+    return None
+  }
+  let rest = err.slice(prefix.length(), err.length())
+  let colon = rest.index_of(":")
+  if colon <= 0 {
+    return None
+  }
+  let code = rest.slice(0, colon)
+  let msg = rest.slice(colon + 1, rest.length())
+  Some((code, msg))
+}
+
+fn unwrap_dom0_reply(resp : json::JsonValue) -> Result[json::JsonValue, String] {
+  match json::obj_get(resp, "Ok") {
+    Some(v) => Ok(v)
+    None => match json::obj_get(resp, "Err") {
+      Some(e) => {
+        let (code, msg) = classify_dom0_fault(e)
+        Err("dom0_fault:" + code + ":" + msg)
+      }
+      None => Err("Invalid dom0 reply: " + json::stringify(resp))
+    }
+  }
+}
+
+fn read_exact_with_stop(
+  w : World,
+  conn : dial::LocalConn,
+  n : Int,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[Bytes, String] {
+  let bytes = Bytes::new(n)
+  let mut offset = 0
+  while offset < n {
+    match stop_opt {
+      Some(stop) if stop.load() != 0 => return Err("station shutting down")
+      _ => ()
+    }
+    let remaining = deadline - proc::monotonic_ms(w)
+    if remaining <= 0L {
+      return Err("Socket read deadline exceeded")
+    }
+    let slice_ms = match stop_opt {
+      Some(_) => if remaining > 250L { 250 } else { remaining.to_int() }
+      None => if remaining > 5000L { 5000 } else { remaining.to_int() }
+    }
+    match dial::local_read(w, conn, n - offset, slice_ms) {
+      Ok(chunk) => {
+        if chunk.length() == 0 {
+          return Err("Incomplete socket frame")
+        }
+        for i in 0..<chunk.length() {
+          bytes[offset + i] = chunk[i]
+        }
+        offset = offset + chunk.length()
+      }
+      Err(err) => {
+        match stop_opt {
+          Some(stop) if stop.load() != 0 => return Err("station shutting down")
+          _ => ()
+        }
+        if err.kind == ioerr::ErrorKind::TimedOut && proc::monotonic_ms(w) < deadline {
+          continue
+        }
+        return Err(err.to_string())
+      }
+    }
+  }
+  Ok(bytes)
+}
+
+fn write_frame(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[Unit, String] {
+  let data = request.to_bytes()
+  let n = data.length()
+  if n > limit {
+    return Err("Request exceeds frame limit")
+  }
+  let frame = Bytes::new(4 + n)
+  for i in 0..<4 {
+    frame[i] = ((n >> (8 * (3 - i))) & 255).to_byte()
+  }
+  for i in 0..<n {
+    frame[4 + i] = data[i]
+  }
+  io(dial::local_write_all(w, conn, frame))
+}
+
+fn read_frame_with_stop(
+  w : World,
+  conn : dial::LocalConn,
+  limit : Int,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  let header = read_exact_with_stop(w, conn, 4, deadline, stop_opt)?
+  let mut size = 0L
+  for i in 0..<4 {
+    size = size * 256L + header[i].to_int().to_int64()
+  }
+  if size <= 0L || size > limit.to_int64() {
+    return Err("Invalid socket frame size")
+  }
+  json::parse(read_exact_with_stop(w, conn, size.to_int(), deadline, stop_opt)?.to_string())
+}
+
+fn read_frame(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int64) -> Result[json::JsonValue, String] {
+  read_frame_with_stop(w, conn, limit, timeout_ms, None)
+}
+
+fn exchange_timeout_with_stop(
+  w : World,
+  conn : dial::LocalConn,
+  request : String,
+  limit : Int,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  write_frame(w, conn, request, limit)?
+  read_frame_with_stop(w, conn, limit, timeout_ms, stop_opt)
+}
+
+fn check_stop_or_cancel(stop_opt : Option[AtomicInt], cancel_opt : Option[AtomicInt]) -> Result[Unit, String] {
+  match stop_opt {
+    Some(stop) if stop.load() != 0 => return Err("station shutting down")
+    _ => ()
+  }
+  match cancel_opt {
+    Some(cancel) if cancel.load() != 0 => return Err("stream cancelled")
+    _ => ()
+  }
+  Ok(())
+}
+
+fn write_bytes_nb_with_stop(
+  w : World,
+  poller : net::Poller,
+  fd : Int,
+  data : Bytes,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+  cancel_opt : Option[AtomicInt] = None,
+) -> Result[Unit, String] {
+  let total = data.length()
+  let mut offset = 0
+  while offset < total {
+    check_stop_or_cancel(stop_opt, cancel_opt)?
+    let remaining = deadline - proc::monotonic_ms(w)
+    if remaining <= 0L {
+      return Err("Socket write deadline exceeded")
+    }
+    match net::tcp_write_bytes_nb_result(w, fd, data, offset) {
+      net::IoResult::Bytes(written) => {
+        if written <= 0 {
+          return Err("Socket write returned zero bytes")
+        }
+        offset = offset + written
+      }
+      net::IoResult::WouldBlock => {
+        let cap_ms = match cancel_opt {
+          Some(_) => 50L
+          None => 250L
+        }
+        let wait_ms = if remaining > cap_ms { cap_ms.to_int() } else { remaining.to_int() }
+        let _ = net::poller_wait(w, poller, wait_ms)
+      }
+      net::IoResult::Eof | net::IoResult::Error => return Err("Socket write failed")
+    }
+  }
+  Ok(())
+}
+
+fn write_frame_nb_with_stop(
+  w : World,
+  poller : net::Poller,
+  fd : Int,
+  request : String,
+  limit : Int,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+  cancel_opt : Option[AtomicInt] = None,
+) -> Result[Unit, String] {
+  let data = request.to_bytes()
+  let n = data.length()
+  if n > limit {
+    return Err("Request exceeds frame limit")
+  }
+  let frame = Bytes::new(4 + n)
+  for i in 0..<4 {
+    frame[i] = ((n >> (8 * (3 - i))) & 255).to_byte()
+  }
+  for i in 0..<n {
+    frame[4 + i] = data[i]
+  }
+  write_bytes_nb_with_stop(w, poller, fd, frame, deadline, stop_opt, cancel_opt)
+}
+
+fn read_exact_nb_with_stop(
+  w : World,
+  poller : net::Poller,
+  fd : Int,
+  n : Int,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+  cancel_opt : Option[AtomicInt] = None,
+) -> Result[Bytes, String] {
+  let sb = StringBuilder::new()
+  let mut got = 0
+  while got < n {
+    check_stop_or_cancel(stop_opt, cancel_opt)?
+    let remaining = deadline - proc::monotonic_ms(w)
+    if remaining <= 0L {
+      return Err("Socket read deadline exceeded")
+    }
+    match net::tcp_read_nb_result(w, fd, sb, n - got) {
+      net::IoResult::Bytes(read_n) => {
+        got = got + read_n
+      }
+      net::IoResult::WouldBlock => {
+        let cap_ms = match cancel_opt {
+          Some(_) => 50L
+          None => 250L
+        }
+        let wait_ms = if remaining > cap_ms { cap_ms.to_int() } else { remaining.to_int() }
+        let _ = net::poller_wait(w, poller, wait_ms)
+      }
+      net::IoResult::Eof => return Err("Incomplete socket frame")
+      net::IoResult::Error => return Err("Socket read failed")
+    }
+  }
+  Ok(sb.to_string().to_bytes())
+}
+
+fn read_frame_nb_with_stop(
+  w : World,
+  poller : net::Poller,
+  fd : Int,
+  limit : Int,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+  cancel_opt : Option[AtomicInt] = None,
+) -> Result[json::JsonValue, String] {
+  let hdr = read_exact_nb_with_stop(w, poller, fd, 4, deadline, stop_opt, cancel_opt)?
+  let mut size = 0L
+  for i in 0..<4 {
+    size = size * 256L + hdr[i].to_int().to_int64()
+  }
+  if size <= 0L || size > limit.to_int64() {
+    return Err("Invalid socket frame size")
+  }
+  let body = read_exact_nb_with_stop(w, poller, fd, size.to_int(), deadline, stop_opt, cancel_opt)?
+  json::parse(body.to_string())
+}
+
+fn carrier_alive(w : World, lock_path : String) -> Result[Unit, String] {
+  if lock_path == "" {
+    return Ok(())
+  }
+  let lock = io(fs::open_read_nofollow(w, lock_path))?
+  let held = fs::try_lock_whole(w, lock)
+  let unlocked = match held {
+    Ok(true) => fs::unlock(w, lock)
+    _ => Ok(())
+  }
+  let _ = fs::close(w, lock)
+  io(unlocked)?
+  match held {
+    Ok(false) => Ok(())
+    Ok(true) => Err("Carrier does not hold its lock")
+    Err(e) => Err(e.to_string())
+  }
+}
+
+fn open_vsock_request_json(port : Int) -> String {
+  "[1,{\"OpenVsock\":{\"port\":" + port.to_string() + "}}]"
+}
+
+/// Cross-platform live `dom0` stream connection supporting non-blocking cancellable
+/// reads/writes and write-half shutdown (`SHUT_WR`) on POSIX AF_UNIX sockets.
+struct Dom0StreamState {
+  mut fd : Int
+  mut pipe : Option[dial::LocalConn]
+}
+
+pub struct Dom0StreamConn {
+  inner : Mutex[Dom0StreamState]
+}
+
+pub fn dom0_stream_close(w : World, conn : Dom0StreamConn) -> Unit {
+  conn.inner.with_lock(fn(st) {
+    if st.fd >= 0 {
+      tcp_close(w, st.fd)
+      st.fd = -1
+    }
+    match st.pipe {
+      Some(c) => {
+        dial::local_close(w, c)
+        st.pipe = None
+      }
+      None => ()
+    }
+  })
+}
+
+/// Signal write-half EOF (`SHUT_WR`) to `dom0` after draining all inbound Cloud frames.
+pub fn dom0_stream_shutdown_write(conn : Dom0StreamConn) -> Unit {
+  conn.inner.with_lock(fn(st) {
+    if st.fd >= 0 {
+      let _ = unsafe { vmm_posix_shutdown(st.fd, 1) }
+    }
+  })
+}
+
+/// Non-blocking / bounded-wait write chunk to `dom0`. Returns `Ok(written)` (`0` on
+/// temporary backpressure / `WouldBlock` within `wait_ms`), or `Err(msg)` on real I/O failure.
+pub fn dom0_stream_write_once(
+  w : World,
+  conn : Dom0StreamConn,
+  data : Bytes,
+  offset : Int,
+  wait_ms : Int,
+) -> Result[Int, String] {
+  conn.inner.with_lock(fn(st) -> Result[Int, String] {
+    if st.fd >= 0 {
+      let fd = st.fd
+      match net::tcp_write_bytes_nb_result(w, fd, data, offset) {
+        net::IoResult::Bytes(n) => {
+          if n <= 0 {
+            Err("dom0 stream write returned zero bytes")
+          } else {
+            Ok(n)
+          }
+        }
+        net::IoResult::WouldBlock => {
+          if wait_ms <= 0 {
+            return Ok(0)
+          }
+          let poller = match net::poller_new(w) {
+            Ok(p) => p
+            Err(e) => return Err(e)
+          }
+          if net::poller_add(w, poller, fd, net::EV_WRITE) {
+            let _ = net::poller_wait(w, poller, wait_ms)
+          }
+          net::poller_close(w, poller)
+          match net::tcp_write_bytes_nb_result(w, fd, data, offset) {
+            net::IoResult::Bytes(n) if n > 0 => Ok(n)
+            net::IoResult::WouldBlock => Ok(0)
+            _ => Err("dom0 stream write failed")
+          }
+        }
+        net::IoResult::Eof | net::IoResult::Error => Err("dom0 stream write failed")
+      }
+    } else {
+      match st.pipe {
+        Some(c) => {
+          let slice = if offset == 0 {
+            data
+          } else {
+            let rem = data.length() - offset
+            let out = Bytes::new(rem)
+            for i in 0..<rem {
+              out[i] = data[offset + i]
+            }
+            out
+          }
+          io(dial::local_write_all(w, c, slice))?
+          Ok(slice.length())
+        }
+        None => Err("dom0 stream is closed")
+      }
+    }
+  })
+}
+
+/// Non-blocking / bounded-wait read chunk from `dom0`.
+/// Returns `Ok(Some(bytes))` for data, `Ok(None)` for EOF, `Err(false)` for timeout/wouldblock,
+/// or `Err(true)` for real I/O error.
+pub fn dom0_stream_read_once(
+  w : World,
+  conn : Dom0StreamConn,
+  max_bytes : Int,
+  wait_ms : Int,
+) -> Result[Option[ImmBytes], Bool] {
+  conn.inner.with_lock(fn(st) -> Result[Option[ImmBytes], Bool] {
+    if st.fd >= 0 {
+      let fd = st.fd
+      let sb = StringBuilder::new()
+      match net::tcp_read_nb_result(w, fd, sb, max_bytes) {
+        net::IoResult::Bytes(_) => Ok(Some(sb.to_string().to_bytes().to_imm()))
+        net::IoResult::Eof => Ok(None)
+        net::IoResult::Error => Err(true)
+        net::IoResult::WouldBlock => {
+          let poller = match net::poller_new(w) {
+            Ok(p) => p
+            Err(_) => return Err(true)
+          }
+          if net::poller_add(w, poller, fd, net::EV_READ) {
+            let _ = net::poller_wait(w, poller, if wait_ms > 0 { wait_ms } else { 15 })
+          }
+          net::poller_close(w, poller)
+          let sb2 = StringBuilder::new()
+          match net::tcp_read_nb_result(w, fd, sb2, max_bytes) {
+            net::IoResult::Bytes(_) => Ok(Some(sb2.to_string().to_bytes().to_imm()))
+            net::IoResult::Eof => Ok(None)
+            net::IoResult::WouldBlock => Err(false)
+            net::IoResult::Error => Err(true)
+          }
+        }
+      }
+    } else {
+      match st.pipe {
+        Some(c) => {
+          match dial::local_read(w, c, max_bytes, wait_ms) {
+            Ok(chunk) => {
+              if chunk.length() == 0 {
+                Ok(None)
+              } else {
+                Ok(Some(chunk.to_imm()))
+              }
+            }
+            Err(e) if ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) => Err(false)
+            Err(_) => Err(true)
+          }
+        }
+        None => Err(true)
+      }
+    }
+  })
+}
+
+/// Open a live `Dom0StreamConn` to `dom0` (or Guest RPC port `8183`) over either
+/// `carrier.sock` (`OpenVsock(port)`) or a Linux `dom0` Unix socket, optionally
+/// completing a `StreamExec`/`StreamLogs` handshake.
+pub fn open_dom0_stream_mutex_with_stop(
+  w : World,
+  endpoint : VmmEndpoint,
+  port : Int,
+  handshake_ms : Int64,
+  stream_req_opt : Option[String],
+  stop_opt : Option[AtomicInt],
+  cancel_opt : Option[AtomicInt] = None,
+) -> Result[Dom0StreamConn, String] {
+  check_stop_or_cancel(stop_opt, cancel_opt)?
+  let (path, is_carrier) = match endpoint {
+    VmmEndpoint::Carrier(lock, sock) => {
+      carrier_alive(w, lock)?
+      (sock, true)
+    }
+    VmmEndpoint::Linux(sock) => (sock, false)
+  }
+  let connect_ms = if handshake_ms > 0L && handshake_ms < 5000L {
+    handshake_ms.to_int()
+  } else {
+    5000
+  }
+  let effective_ms = if handshake_ms > 0L { handshake_ms } else { 15000L }
+
+  if !fs::is_windows() && !path.starts_with("\\\\") {
+    let deadline = proc::monotonic_ms(w) + effective_ms
+    let fd = io(dial::unix_connect_timeout(w, path, connect_ms))?
+    match net::tcp_set_nonblock_result(w, fd, true) {
+      Ok(()) => ()
+      Err(code) => {
+        tcp_close(w, fd)
+        return Err("tcp_set_nonblock failed: " + code.to_string())
+      }
+    }
+    let poller = match net::poller_new(w) {
+      Ok(p) => p
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+    if !net::poller_add(w, poller, fd, net::EV_WRITE) {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      return Err("poller_add EV_WRITE failed")
+    }
+    let hs_res : Result[Unit, String] = (fn() {
+      if is_carrier {
+        write_frame_nb_with_stop(
+          w,
+          poller,
+          fd,
+          open_vsock_request_json(port),
+          CARRIER_FRAME_LIMIT,
+          deadline,
+          stop_opt,
+          cancel_opt,
+        )?
+        if !net::poller_mod(w, poller, fd, net::EV_READ) {
+          return Err("poller_mod EV_READ failed")
+        }
+        let hs = read_frame_nb_with_stop(w, poller, fd, CARRIER_FRAME_LIMIT, deadline, stop_opt, cancel_opt)?
+        match hs {
+          json::JsonValue::JStr("Stream") => ()
+          other => return Err("Carrier refused dom0 stream: " + json::stringify(other))
+        }
+        if !net::poller_mod(w, poller, fd, net::EV_WRITE) {
+          return Err("poller_mod EV_WRITE failed")
+        }
+      }
+      match stream_req_opt {
+        Some(hs_req) => {
+          write_frame_nb_with_stop(
+            w,
+            poller,
+            fd,
+            "[1," + hs_req + "]",
+            DOM0_FRAME_LIMIT,
+            deadline,
+            stop_opt,
+            cancel_opt,
+          )?
+          if !net::poller_mod(w, poller, fd, net::EV_READ) {
+            return Err("poller_mod EV_READ failed")
+          }
+          let reply = read_frame_nb_with_stop(w, poller, fd, DOM0_FRAME_LIMIT, deadline, stop_opt, cancel_opt)?
+          let _ = unwrap_dom0_reply(reply)?
+        }
+        None => ()
+      }
+      Ok(())
+    })()
+    net::poller_close(w, poller)
+    match hs_res {
+      Ok(()) => return Ok(Dom0StreamConn::{ inner: Mutex::new(Dom0StreamState::{ fd, pipe: None }) })
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+  }
+
+  let pipe_conn = Dom0StreamConn::{
+    inner: Mutex::new(Dom0StreamState::{ fd: -1, pipe: Some(io(dial::local_connect_timeout(w, path, connect_ms))?) }),
+  }
+  let hs_res : Result[Unit, String] = pipe_conn.inner.with_lock(fn(st) -> Result[Unit, String] {
+    match st.pipe {
+      Some(conn) => {
+        if is_carrier {
+          let limit_ms = if handshake_ms > 0L && handshake_ms < 10000L {
+            handshake_ms
+          } else {
+            10000L
+          }
+          match exchange_timeout_with_stop(
+            w,
+            conn,
+            open_vsock_request_json(port),
+            CARRIER_FRAME_LIMIT,
+            limit_ms,
+            stop_opt,
+          ) {
+            Ok(json::JsonValue::JStr("Stream")) => ()
+            Ok(other) => return Err("Carrier refused dom0 stream: " + json::stringify(other))
+            Err(e) => return Err(e)
+          }
+        }
+        match stream_req_opt {
+          Some(hs_req) => {
+            let reply = exchange_timeout_with_stop(
+              w,
+              conn,
+              "[1," + hs_req + "]",
+              DOM0_FRAME_LIMIT,
+              15000L,
+              stop_opt,
+            )?
+            let _ = unwrap_dom0_reply(reply)?
+          }
+          None => ()
+        }
+        Ok(())
+      }
+      None => Err("dom0 pipe missing")
+    }
+  })
+  match hs_res {
+    Ok(()) => Ok(pipe_conn)
+    Err(e) => {
+      dom0_stream_close(w, pipe_conn)
+      Err(e)
+    }
+  }
+}
+
+/// Open a lease-holding `dom0` connection (`AcquireWorkspace` or `AcquireBuild`),
+/// returning both the `Ok(...)` reply JSON and the live connection `Mutex` that MUST
+/// remain open until the lease is explicitly released/closed.
+pub fn open_dom0_lease_with_stop(
+  w : World,
+  endpoint : VmmEndpoint,
+  request_json : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[(json::JsonValue, Mutex[dial::LocalConn]), String] {
+  let conn_mu = open_dom0_local_conn_mutex_with_stop(w, endpoint, DOM0_CONTROL_PORT, timeout_ms, stop_opt)?
+  let reply_res : Result[String, String] = conn_mu.with_lock(fn(conn) {
+    let raw = exchange_timeout_with_stop(
+      w,
+      conn,
+      "[1," + request_json + "]",
+      DOM0_FRAME_LIMIT,
+      timeout_ms,
+      stop_opt,
+    )?
+    let unwrapped = unwrap_dom0_reply(raw)?
+    Ok(json::stringify(unwrapped))
+  })
+  match reply_res {
+    Ok(reply_str) => Ok((json::parse(reply_str)?, conn_mu))
+    Err(e) => {
+      conn_mu.with_lock(fn(conn) { dial::local_close(w, conn) })
+      Err(e)
+    }
+  }
+}
+
+/// Close a held `AcquireBuild` lease by writing the protocol close byte (`0x01`),
+/// awaiting `dom0`'s `Result<(), Fault>` confirmation frame, and closing the socket.
+pub fn close_dom0_build_lease_with_stop(
+  w : World,
+  conn_mu : Mutex[dial::LocalConn],
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[Unit, String] {
+  let res : Result[Unit, String] = conn_mu.with_lock(fn(conn) {
+    let close_byte = Bytes::new(1)
+    close_byte[0] = 1.to_byte()
+    io(dial::local_write_all(w, conn, close_byte))?
+    let reply = read_frame_with_stop(w, conn, DOM0_FRAME_LIMIT, timeout_ms, stop_opt)?
+    let _ = unwrap_dom0_reply(reply)?
+    Ok(())
+  })
+  conn_mu.with_lock(fn(conn) { dial::local_close(w, conn) })
+  res
+}
+
+fn open_dom0_local_conn_mutex_with_stop(
+  w : World,
+  endpoint : VmmEndpoint,
+  port : Int,
+  handshake_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[Mutex[dial::LocalConn], String] {
+  match stop_opt {
+    Some(stop) if stop.load() != 0 => return Err("station shutting down")
+    _ => ()
+  }
+  let (path, is_carrier) = match endpoint {
+    VmmEndpoint::Carrier(lock, sock) => {
+      carrier_alive(w, lock)?
+      (sock, true)
+    }
+    VmmEndpoint::Linux(sock) => (sock, false)
+  }
+  let connect_ms = if handshake_ms > 0L && handshake_ms < 5000L {
+    handshake_ms.to_int()
+  } else {
+    5000
+  }
+  let conn_mu = Mutex::new(io(dial::local_connect_timeout(w, path, connect_ms))?)
+  if is_carrier {
+    let limit_ms = if handshake_ms > 0L && handshake_ms < 10000L {
+      handshake_ms
+    } else {
+      10000L
+    }
+    let hs : Result[Unit, String] = conn_mu.with_lock(fn(conn) {
+      match exchange_timeout_with_stop(
+        w,
+        conn,
+        open_vsock_request_json(port),
+        CARRIER_FRAME_LIMIT,
+        limit_ms,
+        stop_opt,
+      ) {
+        Ok(json::JsonValue::JStr("Stream")) => Ok(())
+        Ok(other) => Err("Carrier refused dom0 stream: " + json::stringify(other))
+        Err(e) => Err(e)
+      }
+    })
+    match hs {
+      Ok(()) => ()
+      Err(e) => {
+        conn_mu.with_lock(fn(conn) { dial::local_close(w, conn) })
+        return Err(e)
+      }
+    }
+  }
+  Ok(conn_mu)
+}
+
+fn dom0_exchange_posix_nb_with_stop(
+  w : World,
+  socket_path : String,
+  is_carrier : Bool,
+  port : Int,
+  request : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  match stop_opt {
+    Some(stop) if stop.load() != 0 => return Err("station shutting down")
+    _ => ()
+  }
+  let effective_ms = if timeout_ms > 0L { timeout_ms } else { 30000L }
+  let deadline = proc::monotonic_ms(w) + effective_ms
+  let connect_ms = if effective_ms < 5000L { effective_ms.to_int() } else { 5000 }
+  let fd = io(dial::unix_connect_timeout(w, socket_path, connect_ms))?
+  match net::tcp_set_nonblock_result(w, fd, true) {
+    Ok(()) => ()
+    Err(code) => {
+      tcp_close(w, fd)
+      return Err("tcp_set_nonblock failed: " + code.to_string())
+    }
+  }
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      tcp_close(w, fd)
+      return Err(e)
+    }
+  }
+  if !net::poller_add(w, poller, fd, net::EV_WRITE) {
+    net::poller_close(w, poller)
+    tcp_close(w, fd)
+    return Err("poller_add EV_WRITE failed")
+  }
+  if is_carrier {
+    match write_frame_nb_with_stop(
+      w,
+      poller,
+      fd,
+      open_vsock_request_json(port),
+      CARRIER_FRAME_LIMIT,
+      deadline,
+      stop_opt,
+    ) {
+      Ok(()) => ()
+      Err(e) => {
+        net::poller_close(w, poller)
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+    if !net::poller_mod(w, poller, fd, net::EV_READ) {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      return Err("poller_mod EV_READ failed")
+    }
+    let hs = match read_frame_nb_with_stop(w, poller, fd, CARRIER_FRAME_LIMIT, deadline, stop_opt) {
+      Ok(v) => v
+      Err(e) => {
+        net::poller_close(w, poller)
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+    match hs {
+      json::JsonValue::JStr("Stream") => ()
+      other => {
+        net::poller_close(w, poller)
+        tcp_close(w, fd)
+        return Err("Carrier refused dom0 stream: " + json::stringify(other))
+      }
+    }
+    if !net::poller_mod(w, poller, fd, net::EV_WRITE) {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      return Err("poller_mod EV_WRITE failed")
+    }
+  }
+  match write_frame_nb_with_stop(
+    w,
+    poller,
+    fd,
+    "[1," + request + "]",
+    DOM0_FRAME_LIMIT,
+    deadline,
+    stop_opt,
+  ) {
+    Ok(()) => ()
+    Err(e) => {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      return Err(e)
+    }
+  }
+  if !net::poller_mod(w, poller, fd, net::EV_READ) {
+    net::poller_close(w, poller)
+    tcp_close(w, fd)
+    return Err("poller_mod EV_READ failed")
+  }
+  let reply = match read_frame_nb_with_stop(w, poller, fd, DOM0_FRAME_LIMIT, deadline, stop_opt) {
+    Ok(v) => v
+    Err(e) => {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      return Err(e)
+    }
+  }
+  net::poller_close(w, poller)
+  tcp_close(w, fd)
+  unwrap_dom0_reply(reply)
+}
+
+/// Send one framed `[1, <request>]` RPC directly to Guest `dom0` over `carrier.sock`
+/// (`OpenVsock(port)`) or Linux `dom0` Unix socket, respecting `timeout_ms` and `stop_opt`.
+pub fn dom0_call_port_timeout_with_stop(
+  w : World,
+  endpoint : VmmEndpoint,
+  port : Int,
+  request : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  match stop_opt {
+    Some(stop) if stop.load() != 0 => return Err("station shutting down")
+    _ => ()
+  }
+  let (socket_path, is_carrier) = match endpoint {
+    VmmEndpoint::Carrier(lock, sock) => {
+      carrier_alive(w, lock)?
+      (sock, true)
+    }
+    VmmEndpoint::Linux(sock) => (sock, false)
+  }
+  let effective_ms = if timeout_ms > 0L { timeout_ms } else { 30000L }
+  if !fs::is_windows() && !socket_path.starts_with("\\\\") {
+    return dom0_exchange_posix_nb_with_stop(
+      w,
+      socket_path,
+      is_carrier,
+      port,
+      request,
+      effective_ms,
+      stop_opt,
+    )
+  }
+  let conn_mu = open_dom0_local_conn_mutex_with_stop(w, endpoint, port, effective_ms, stop_opt)?
+  let reply_str : Result[String, String] = conn_mu.with_lock(fn(conn) -> Result[String, String] {
+    let raw = exchange_timeout_with_stop(
+      w,
+      conn,
+      "[1," + request + "]",
+      DOM0_FRAME_LIMIT,
+      effective_ms,
+      stop_opt,
+    )?
+    Ok(json::stringify(unwrap_dom0_reply(raw)?))
+  })
+  conn_mu.with_lock(fn(conn) { dial::local_close(w, conn) })
+  json::parse(reply_str?)
+}
+
+pub fn dom0_call_timeout_with_stop(
+  w : World,
+  endpoint : VmmEndpoint,
+  request : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  dom0_call_port_timeout_with_stop(w, endpoint, DOM0_CONTROL_PORT, request, timeout_ms, stop_opt)
+}
+
+fn dom0_exchange(w : World, endpoint : VmmEndpoint, request : String) -> Result[json::JsonValue, String] {
+  dom0_call_timeout_with_stop(w, endpoint, request, 30000L, None)
+}
+
+fn stream_file_to_nb_fd_with_stop(
+  w : World,
+  poller : net::Poller,
+  fd : Int,
+  path : String,
+  expected_size : Int64,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[Unit, String] {
+  let f = io(fs::open_read_nofollow(w, path))?
+  let mut sent = 0L
+  while true {
+    match check_stop_or_cancel(stop_opt, None) {
+      Ok(()) => ()
+      Err(e) => {
+        let _ = fs::close(w, f)
+        return Err(e)
+      }
+    }
+    if proc::monotonic_ms(w) >= deadline {
+      let _ = fs::close(w, f)
+      return Err("image upload deadline exceeded")
+    }
+    match fs::read(w, f, 65536) {
+      Ok(fs::ReadChunk::Data(chunk)) => {
+        if chunk.length() == 0 {
+          break
+        }
+        match write_bytes_nb_with_stop(w, poller, fd, chunk, deadline, stop_opt) {
+          Ok(()) => sent = sent + chunk.length().to_int64()
+          Err(e) => {
+            let _ = fs::close(w, f)
+            return Err(e)
+          }
+        }
+      }
+      Ok(fs::ReadChunk::Eof) => break
+      Err(e) => {
+        let _ = fs::close(w, f)
+        return Err(e.to_string())
+      }
+    }
+  }
+  let _ = fs::close(w, f)
+  if sent != expected_size {
+    return Err("Incomplete OCI archive upload")
+  }
+  Ok(())
+}
+
+fn stream_file_to_conn_with_stop(
+  w : World,
+  conn : dial::LocalConn,
+  path : String,
+  expected_size : Int64,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[Unit, String] {
+  let f = io(fs::open_read_nofollow(w, path))?
+  let mut sent = 0L
+  while true {
+    match check_stop_or_cancel(stop_opt, None) {
+      Ok(()) => ()
+      Err(e) => {
+        let _ = fs::close(w, f)
+        return Err(e)
+      }
+    }
+    if proc::monotonic_ms(w) >= deadline {
+      let _ = fs::close(w, f)
+      return Err("image upload deadline exceeded")
+    }
+    match fs::read(w, f, 65536) {
+      Ok(fs::ReadChunk::Data(chunk)) => {
+        if chunk.length() == 0 {
+          break
+        }
+        match dial::local_write_all(w, conn, chunk) {
+          Ok(_) => sent = sent + chunk.length().to_int64()
+          Err(e) => {
+            let _ = fs::close(w, f)
+            return Err(e.to_string())
+          }
+        }
+      }
+      Ok(fs::ReadChunk::Eof) => break
+      Err(e) => {
+        let _ = fs::close(w, f)
+        return Err(e.to_string())
+      }
+    }
+  }
+  let _ = fs::close(w, f)
+  if sent != expected_size {
+    return Err("Incomplete OCI archive upload")
+  }
+  Ok(())
+}
+
+/// Stage an OCI tar file directly to `dom0` via `StageImage`, HOLD the staging
+/// connection open through `Install` (matching `vmm-dom0/src/remote/image.rs` so
+/// dom0 does not discard the staged extent), verify `ImageInstalled`, and only
+/// then close the staging connection. All phases share a single `timeout_ms` deadline
+/// and use cancellable non-blocking writes on POSIX.
+pub fn stage_and_install_oci_tar_file(
+  w : World,
+  endpoint : VmmEndpoint,
+  manifest_digest : json::JsonValue,
+  tar_path : String,
+  tar_size : Int64,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let effective_ms = if timeout_ms > 0L { timeout_ms } else { 30000L }
+  let deadline = proc::monotonic_ms(w) + effective_ms
+  let open_ms = {
+    let rem = deadline - proc::monotonic_ms(w)
+    if rem <= 0L {
+      return Err("image import deadline exceeded")
+    }
+    if rem > 30000L { 30000L } else { rem }
+  }
+  let stage_conn = open_dom0_stream_mutex_with_stop(w, endpoint, DOM0_CONTROL_PORT, open_ms, None, stop_opt)?
+  let stage_req = json::stringify(
+    json::JsonValue::JObj([
+      json::field("StageImage", json::JsonValue::JArr([manifest_digest, json::JsonValue::JInt(tar_size)])),
+    ]),
+  )
+  let stage_res : Result[(String, Int64), String] = stage_conn.inner.with_lock(fn(st) -> Result[(String, Int64), String] {
+    if st.fd >= 0 {
+      let fd = st.fd
+      let poller = match net::poller_new(w) {
+        Ok(p) => p
+        Err(e) => return Err(e)
+      }
+      if !net::poller_add(w, poller, fd, net::EV_WRITE) {
+        net::poller_close(w, poller)
+        return Err("poller_add EV_WRITE failed")
+      }
+      let nb_res : Result[(String, Int64), String] = (fn() {
+        write_frame_nb_with_stop(w, poller, fd, "[1," + stage_req + "]", DOM0_FRAME_LIMIT, deadline, stop_opt)?
+        if !net::poller_mod(w, poller, fd, net::EV_READ) {
+          return Err("poller_mod EV_READ failed")
+        }
+        let ack = read_frame_nb_with_stop(w, poller, fd, DOM0_FRAME_LIMIT, deadline, stop_opt)?
+        let _ = unwrap_dom0_reply(ack)?
+        if !net::poller_mod(w, poller, fd, net::EV_WRITE) {
+          return Err("poller_mod EV_WRITE failed")
+        }
+        stream_file_to_nb_fd_with_stop(w, poller, fd, tar_path, tar_size, deadline, stop_opt)?
+        if !net::poller_mod(w, poller, fd, net::EV_READ) {
+          return Err("poller_mod EV_READ failed")
+        }
+        let done_reply = unwrap_dom0_reply(read_frame_nb_with_stop(w, poller, fd, DOM0_FRAME_LIMIT, deadline, stop_opt)?)?
+        let arr = required(json::as_arr(done_reply), "Invalid StageImage reply")?
+        if arr.length() != 2 {
+          return Err("Expected [staged_extent, physical_bytes]")
+        }
+        let extent = required(json::as_str(arr[0]), "Invalid staged_extent")?
+        let bytes = required(json::as_int(arr[1]), "Invalid physical_bytes")?
+        Ok((extent, bytes))
+      })()
+      net::poller_close(w, poller)
+      nb_res
+    } else {
+      match st.pipe {
+        Some(conn) => {
+          let ack_ms = deadline - proc::monotonic_ms(w)
+          if ack_ms <= 0L {
+            return Err("image import deadline exceeded")
+          }
+          let ack_lim = if ack_ms > 30000L { 30000L } else { ack_ms }
+          let ack = exchange_timeout_with_stop(w, conn, "[1," + stage_req + "]", DOM0_FRAME_LIMIT, ack_lim, stop_opt)?
+          let _ = unwrap_dom0_reply(ack)?
+          stream_file_to_conn_with_stop(w, conn, tar_path, tar_size, deadline, stop_opt)?
+          let done_ms = deadline - proc::monotonic_ms(w)
+          if done_ms <= 0L {
+            return Err("image import deadline exceeded")
+          }
+          let done_reply = unwrap_dom0_reply(read_frame_with_stop(w, conn, DOM0_FRAME_LIMIT, done_ms, stop_opt)?)?
+          let arr = required(json::as_arr(done_reply), "Invalid StageImage reply")?
+          if arr.length() != 2 {
+            return Err("Expected [staged_extent, physical_bytes]")
+          }
+          let extent = required(json::as_str(arr[0]), "Invalid staged_extent")?
+          let bytes = required(json::as_int(arr[1]), "Invalid physical_bytes")?
+          Ok((extent, bytes))
+        }
+        None => Err("dom0 staging connection is closed")
+      }
+    }
+  })
+  let (staged_extent, physical_bytes) = match stage_res {
+    Ok(pair) => pair
+    Err(e) => {
+      dom0_stream_close(w, stage_conn)
+      return Err(e)
+    }
+  }
+  // Keep `stage_conn` OPEN while `Install` commits the staged extent!
+  let install_req = json::stringify(
+    json::JsonValue::JObj([
+      json::field(
+        "Install",
+        json::JsonValue::JArr([
+          manifest_digest,
+          json::JsonValue::JStr(staged_extent),
+          json::JsonValue::JInt(physical_bytes),
+        ]),
+      ),
+    ]),
+  )
+  let install_ms = deadline - proc::monotonic_ms(w)
+  if install_ms <= 0L {
+    dom0_stream_close(w, stage_conn)
+    return Err("image import deadline exceeded")
+  }
+  let install_res = dom0_call_timeout_with_stop(w, endpoint, install_req, install_ms, stop_opt)
+  dom0_stream_close(w, stage_conn)
+  let artifact = install_res?
+  let check_ms = deadline - proc::monotonic_ms(w)
+  if check_ms <= 0L {
+    return Err("image import deadline exceeded")
+  }
+  let check_lim = if check_ms > 30000L { 30000L } else { check_ms }
+  let check_req = json::stringify(json::JsonValue::JObj([json::field("ImageInstalled", manifest_digest)]))
+  let installed = dom0_call_timeout_with_stop(w, endpoint, check_req, check_lim, stop_opt)?
+  if !json::as_bool(installed).unwrap_or(false) {
+    return Err("dom0 reported ImageInstalled=false after Install")
+  }
+  Ok(artifact)
+}
+
+/// Parse `dom0` `Inspect` response objects matching `crates/vmm-core/src/backend.rs:59-73`
+/// (`InspectedVm { boot: Option<BootIdentity>, l4h_vm_id: String, state: "verified"|"retiring"|"unverified", quiesced: bool }`).
+fn parse_inspect_entries(jval : json::JsonValue) -> Result[Array[LiveVm], String] {
+  let entries = required(json::as_arr(jval), "Invalid VM inventory")?
+  let live : Array[LiveVm] = []
+  let vm_ids : Map[String, Bool] = Map::new()
+  for entry in entries {
+    let vm_id = text_field(entry, "l4h_vm_id")?
+    if vm_ids.get(vm_id).unwrap_or(false) {
+      return Err("Duplicate VM ID in inventory")
+    }
+    vm_ids.set(vm_id, true)
+    let status = text_field(entry, "state")?
+    if status != "verified" && status != "retiring" && status != "unverified" {
+      return Err("Invalid VM inspection state")
+    }
+    let boot = match field(entry, "boot")? {
+      json::JsonValue::JNull if status == "unverified" => None
+      value => Some(parse_boot(value)?)
+    }
+    live.push(LiveVm::{
+      boot,
+      vm_id,
+      quiesced: required(json::as_bool(field(entry, "quiesced")?), "Invalid VM quiesce status")?,
+      state: status,
+    })
+  }
+  Ok(live)
+}
+
+fn list_live(w : World, endpoint : VmmEndpoint) -> Result[Array[LiveVm], String] {
+  parse_inspect_entries(dom0_exchange(w, endpoint, "\"Inspect\"")?)
+}
+
+fn destroy(w : World, endpoint : VmmEndpoint, boot : Boot) -> Result[Unit, String] {
+  let _ = dom0_exchange(w, endpoint, "{\"Destroy\":" + encode_boot(boot) + "}")?
+  Ok(())
+}
+
+struct RetirementProgress {
+  mut attempted_destroy : Bool
+}
+
+fn resume_retirement(
+  w : World,
+  host : VmmHost,
+  endpoint : VmmEndpoint,
+  inventory : Array[LiveVm],
+  id : String,
+  progress : RetirementProgress,
+) -> Result[Unit, String] {
+  let db = host.db
+  let scopes : Map[String, Bool] = Map::new()
+  for row in query(db, "SELECT id FROM scopes WHERE registration=?", [id])? {
+    scopes.set(row[0], true)
+  }
+  let boots = query(
+    db,
+    "SELECT b.identity,COALESCE(o.vm_id,'') FROM boots b JOIN scopes s ON s.id=b.scope LEFT JOIN observations o USING(scope,sandbox) WHERE s.registration=?",
+    [id],
+  )?
+  let identities : Map[String, String] = Map::new()
+  let prior_ids : Map[String, Bool] = Map::new()
+  for row in boots {
+    identities.set(row[0], row[1])
+    if row[1] != "" {
+      prior_ids.set(row[1], true)
+    }
+  }
+  for vm in inventory {
+    match vm.boot {
+      Some(boot) if scopes.get(boot.scope_id).unwrap_or(false) => {
+        match identities.get(encode_boot(boot)) {
+          Some(prior) if prior == "" || prior == vm.vm_id => ()
+          _ => return Err("Unverified VM in retiring registration")
+        }
+      }
+      None if prior_ids.get(vm.vm_id).unwrap_or(false) => {
+        return Err("Unidentified VM in retiring registration")
+      }
+      _ => ()
+    }
+  }
+  for row in boots {
+    let boot = parse_boot(json::parse(row[0])?)?
+    progress.attempted_destroy = true
+    destroy(w, endpoint, boot)?
+  }
+  if boots.length() > 0 {
+    for vm in list_live(w, endpoint)? {
+      match vm.boot {
+        Some(boot) if scopes.get(boot.scope_id).unwrap_or(false) => {
+          return Err("Retiring VM still present")
+        }
+        None if prior_ids.get(vm.vm_id).unwrap_or(false) => {
+          return Err("Unidentified VM in retiring registration")
+        }
+        _ => ()
+      }
+    }
+  }
+  transaction(db, fn() {
+    let _ = query(db, "DELETE FROM boots WHERE scope IN (SELECT id FROM scopes WHERE registration=?)", [id])?
+    let _ = query(db, "UPDATE registrations SET phase='retired' WHERE id=?", [id])?
+    Ok(())
+  })
+}
+
+fn resume_retirements(
+  w : World,
+  host : VmmHost,
+  endpoint : VmmEndpoint,
+  inventory : Array[LiveVm],
+  progress : RetirementProgress,
+) -> Result[(Int, Array[(String, String)]), String] {
+  let rows = query(host.db, "SELECT id FROM registrations WHERE phase='retiring' ORDER BY id")?
+  let blocked : Array[(String, String)] = []
+  let mut retired = 0
+  for row in rows {
+    match resume_retirement(w, host, endpoint, inventory, row[0], progress) {
+      Ok(_) => retired = retired + 1
+      Err(error) => blocked.push((row[0], error))
+    }
+  }
+  Ok((retired, blocked))
+}
+
+fn record_inventory(
+  host : VmmHost,
+  live : Array[LiveVm],
+  retired : Int,
+  blocked : Array[(String, String)],
+) -> Result[Reconciliation, String] {
+  let db = host.db
+  transaction(db, fn() {
+    let rows = query(
+      db,
+      "SELECT b.scope,b.sandbox,b.identity,COALESCE(o.vm_id,''),r.phase FROM boots b LEFT JOIN observations o USING(scope,sandbox) JOIN scopes s ON s.id=b.scope JOIN registrations r ON r.id=s.registration WHERE r.phase IN ('active','retiring')",
+    )?
+    let claimed : Map[String, Bool] = Map::new()
+    let mut adopted = 0
+    let mut unverified = 0
+    let mut absent = 0
+    for row in rows {
+      let prior = row[3]
+      let mut candidates = 0
+      let mut exact : Option[LiveVm] = None
+      for vm in live {
+        match vm.boot {
+          Some(boot) if boot.scope_id == row[0] && boot.sandbox == row[1] => {
+            candidates = candidates + 1
+            if vm.state == "verified" &&
+            row[4] == "active" &&
+            encode_boot(boot) == row[2] &&
+            (prior == "" || prior == vm.vm_id) {
+              exact = Some(vm)
+            }
+          }
+          _ => {
+            if prior != "" && vm.vm_id == prior {
+              candidates = candidates + 1
+            }
+          }
+        }
+      }
+      let mut phase = "unverified"
+      let mut vm_id = prior
+      match exact {
+        Some(vm) if candidates == 1 && !claimed.get(vm.vm_id).unwrap_or(false) => {
+          phase = if vm.quiesced { "quiesced" } else { "running" }
+          vm_id = vm.vm_id
+          claimed.set(vm_id, true)
+          adopted = adopted + 1
+        }
+        _ => {
+          if candidates == 0 {
+            phase = "absent"
+            vm_id = ""
+            absent = absent + 1
+          } else {
+            unverified = unverified + 1
+          }
+        }
+      }
+      let _ = query(
+        db,
+        "INSERT INTO observations VALUES (?,?,NULLIF(?,''),?) ON CONFLICT(scope,sandbox) DO UPDATE SET vm_id=excluded.vm_id,phase=excluded.phase",
+        [row[0], row[1], vm_id, phase],
+      )?
+    }
+    Ok(Reconciliation::{ adopted, unverified, absent, unowned: live.length() - adopted, retired, blocked: blocked.to_imm() })
+  })
+}
+
+fn is_windows_named_pipe(path : String) -> Bool {
+  path.starts_with("\\\\.\\pipe\\") || path.starts_with("//./pipe/")
+}
+
+fn canonicalize_endpoint_path(w : World, path : String) -> Result[String, String] {
+  if is_windows_named_pipe(path) {
+    Ok(path)
+  } else {
+    io(fs::canonicalize(w, path))
+  }
+}
+
+pub fn reconcile_after_restart(
+  w : World,
+  host : VmmHost,
+  endpoint : VmmEndpoint,
+) -> Result[Reconciliation, String] {
+  host.reconciled = false
+  let binding = match endpoint {
+    VmmEndpoint::Carrier(lock, socket) =>
+    payload("carrier", [canonicalize_endpoint_path(w, lock)?, canonicalize_endpoint_path(w, socket)?])
+    VmmEndpoint::Linux(socket) =>
+    payload("linux", [canonicalize_endpoint_path(w, socket)?])
+  }
+  let saved_rows = query(host.db, "SELECT endpoint FROM pool WHERE id=1")?
+  if saved_rows.length() == 0 || saved_rows[0].length() == 0 {
+    return Err("Corrupt VMM database: missing pool row (id=1)")
+  }
+  let saved = saved_rows[0][0]
+  if saved != "" && saved != binding {
+    return Err("Pool is bound to another dom0 endpoint")
+  }
+  let inventory = list_live(w, endpoint)?
+  if saved == "" {
+    let _ = query(host.db, "UPDATE pool SET endpoint=? WHERE id=1", [binding])?
+  }
+  let progress = RetirementProgress::{ attempted_destroy: false }
+  let (retired, blocked) = resume_retirements(w, host, endpoint, inventory, progress)?
+  let final_inventory = if progress.attempted_destroy || retired > 0 {
+    list_live(w, endpoint)?
+  } else {
+    inventory
+  }
+  let report = record_inventory(host, final_inventory, retired, blocked)?
+  host.reconciled = true
+  Ok(report)
+}
+
+struct EmbeddedHostSlot {
+  mut host : Option[VmmHost]
+}
+
+/// Thread-safe handle around an embedded in-process `VmmHost` serialized by a `Mutex`.
+pub struct EmbeddedVmmHost {
+  inner : Mutex[EmbeddedHostSlot]
+}
+
+pub fn embedded_vmm_host_empty() -> EmbeddedVmmHost {
+  EmbeddedVmmHost::{ inner: Mutex::new(EmbeddedHostSlot::{ host: None }) }
+}
+
+pub fn embedded_vmm_host_open(w : World, pool_dir : String) -> Result[EmbeddedVmmHost, String] {
+  let host = open(w, pool_dir)?
+  Ok(EmbeddedVmmHost::{ inner: Mutex::new(EmbeddedHostSlot::{ host: Some(move host) }) })
+}
+
+pub fn EmbeddedVmmHost::open_pool(self : EmbeddedVmmHost, w : World, pool_dir : String) -> Result[Unit, String] {
+  let host = open(w, pool_dir)?
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(prev) => close(w, prev)
+      None => ()
+    }
+    slot.host = Some(move host)
+  })
+  Ok(())
+}
+
+pub fn EmbeddedVmmHost::is_open(self : EmbeddedVmmHost) -> Bool {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(_) => true
+      None => false
+    }
+  })
+}
+
+pub fn EmbeddedVmmHost::close(self : EmbeddedVmmHost, w : World) -> Unit {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(host) => {
+        close(w, host)
+        slot.host = None
+      }
+      None => ()
+    }
+  })
+}
+
+pub fn EmbeddedVmmHost::register(
+  self : EmbeddedVmmHost,
+  request_id : String,
+  id : String,
+) -> Result[String, String] {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(host) => register(host, request_id, id)
+      None => Err("Embedded VMM host is closed")
+    }
+  })
+}
+
+pub fn EmbeddedVmmHost::registration_phase(
+  self : EmbeddedVmmHost,
+  id : String,
+) -> Result[String, String] {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(host) => registration_phase(host, id)
+      None => Err("Embedded VMM host is closed")
+    }
+  })
+}
+
+pub fn EmbeddedVmmHost::record_boot(
+  self : EmbeddedVmmHost,
+  request_id : String,
+  id : String,
+  boot_json : String,
+) -> Result[String, String] {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(host) => record_boot(host, request_id, id, boot_json)
+      None => Err("Embedded VMM host is closed")
+    }
+  })
+}
+
+pub fn EmbeddedVmmHost::begin_retirement(
+  self : EmbeddedVmmHost,
+  request_id : String,
+  id : String,
+) -> Result[String, String] {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(host) => begin_retirement(host, request_id, id)
+      None => Err("Embedded VMM host is closed")
+    }
+  })
+}
+
+pub fn EmbeddedVmmHost::observations_json(
+  self : EmbeddedVmmHost,
+  registration_id : String,
+) -> Result[String, String] {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(host) => {
+        let obs = observations(host, registration_id)?
+        let arr : Array[json::JsonValue] = []
+        for o in obs {
+          let fields : Array[json::JsonField] = [
+            json::field("boot_json", json::JsonValue::JStr(o.boot_json)),
+            json::field("phase", json::JsonValue::JStr(o.phase)),
+          ]
+          match o.vm_id {
+            Some(vid) => fields.push(json::field("vm_id", json::JsonValue::JStr(vid)))
+            None => ()
+          }
+          arr.push(json::JsonValue::JObj(fields))
+        }
+        Ok(json::stringify(json::JsonValue::JArr(arr)))
+      }
+      None => Err("Embedded VMM host is closed")
+    }
+  })
+}
+
+pub fn EmbeddedVmmHost::reconcile_after_restart(
+  self : EmbeddedVmmHost,
+  w : World,
+  endpoint : VmmEndpoint,
+) -> Result[Reconciliation, String] {
+  self.inner.with_lock(fn(slot) {
+    match slot.host {
+      Some(host) => reconcile_after_restart(w, host, endpoint)
+      None => Err("Embedded VMM host is closed")
+    }
+  })
+}

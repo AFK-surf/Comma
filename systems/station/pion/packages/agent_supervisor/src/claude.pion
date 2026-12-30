@@ -147,11 +147,12 @@ pub fn build_claude_launch(opts : OpenOptions, inherited_env : Array[String]) ->
   env = env_set_default(env, "CLAUDE_CODE_CERT_STORE", "bundled")
   env = env_set_default(env, "CLAUDE_CODE_SILENT_TURN_REMINDER", "0")
   env = env_merge(env, claude_privacy_env())
+  let (resolved_program, resolved_args) = resolve_win_cmd_launch(opts.program, args, env)
 
   Ok(LaunchSpec::{
     runtime: RuntimeKind::Claude,
-    program: opts.program,
-    args: args,
+    program: resolved_program,
+    args: resolved_args,
     env: env_to_pairs(env),
     cwd: opts.cwd,
     session_id: Some(sid),

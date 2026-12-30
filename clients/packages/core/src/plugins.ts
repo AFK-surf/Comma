@@ -269,6 +269,26 @@ const pluginRow = madeOnce(
   (p: Plugin, activity: object): PluginRow => ({ ...p, ...activity }) as PluginRow
 );
 
+function categoryId(name: string): string {
+  switch (name) {
+    case "中国服务":
+    case "China Services":
+      return "china-services";
+    case "Design":
+      return "design";
+    case "Compute":
+      return "compute";
+    case "Developer":
+      return "developer";
+    case "Mac":
+      return "mac";
+    case "Integrations":
+      return "integrations";
+    default:
+      return "custom-" + encodeURIComponent(name);
+  }
+}
+
 /** The catalog's installed plugins and the categories of the others, less the `unlisted` ones. */
 function listsOf(
   catalog: readonly Plugin[],
@@ -279,12 +299,12 @@ function listsOf(
   for (const p of listed) {
     if (p.installed) continue;
     const source = p.category.trim();
-    const id = source || "Integrations";
+    const id = categoryId(source || "Integrations");
     let category = categories.get(id);
     if (!category) {
       category = {
-        id: id.toLocaleLowerCase().replace(/[^a-z0-9]+/g, "-"),
-        name: id === "Integrations" ? null : id,
+        id,
+        name: id === "integrations" ? null : source,
         plugins: [],
       };
       categories.set(id, category);

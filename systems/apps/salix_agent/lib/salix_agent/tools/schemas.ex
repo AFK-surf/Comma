@@ -213,6 +213,30 @@ defmodule SalixAgent.Tools.Schemas do
         "query" => %{
           "type" => "string",
           "description" => "Specific and relevant search query for up-to-date web information"
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 10,
+          "description" => "Maximum number of results (default 5)."
+        },
+        "include_domains" => %{
+          "type" => "array",
+          "minItems" => 1,
+          "maxItems" => 10,
+          "items" => %{"type" => "string", "maxLength" => 253},
+          "description" => "Restrict results to these DNS hostnames, without schemes or paths."
+        },
+        "exclude_domains" => %{
+          "type" => "array",
+          "minItems" => 1,
+          "maxItems" => 10,
+          "items" => %{"type" => "string", "maxLength" => 253},
+          "description" => "Exclude these DNS hostnames. Do not combine with include_domains."
+        },
+        "start_published_date" => %{
+          "type" => "string",
+          "description" => "Published since YYYY-MM-DD UTC or ISO 8601 with time zone."
         }
       },
       "required" => ["query"]
@@ -1284,14 +1308,16 @@ defmodule SalixAgent.Tools.Schemas do
     "im.provider_apis_list" => %{
       "type" => "object",
       "properties" => %{
-        "provider" => %{"type" => "string", "description" => "Provider id."},
+        "provider" => %{
+          "type" => "string",
+          "description" => "Provider id (optional when connect_id is provided)."
+        },
         "connect_id" => %{
           "type" => "string",
           "description" =>
-            "Optional connect_id used to scope returned operation ids to one visible connect."
+            "Optional connect_id used to scope returned operation ids to one visible connect (infers provider when omitted)."
         }
-      },
-      "required" => ["provider"]
+      }
     },
     # ---- schedules ----
     "schedule.create" => %{
@@ -1325,6 +1351,17 @@ defmodule SalixAgent.Tools.Schemas do
           "description" =>
             "Optional HomeWidget ID in the same workspace that exclusively owns this schedule. " <>
               "When set, the server stamps owned_by_widget_id so archiving the widget pauses and later reaps the schedule."
+        },
+        "replace_schedule_id" => %{
+          "type" => "string",
+          "description" =>
+            "Optional existing schedule ID owned by target_widget_id to atomically replace when the widget already has an active or paused schedule. Requires expected_revision."
+        },
+        "expected_revision" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "description" =>
+            "Positive integer HomeWidget revision fence on target_widget_id. Required when replace_schedule_id is set; optional otherwise."
         },
         "interval_minutes" => %{
           "type" => "integer",

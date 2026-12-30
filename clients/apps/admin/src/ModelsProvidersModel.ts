@@ -1,3 +1,4 @@
+import { messages } from "@comma/i18n";
 import { Effect, FiberHandle, SubscriptionRef } from "effect";
 import { AdminApi, AdminApiError, type ModelControlCommand } from "./adminApi";
 import { AdminBrowser } from "./adminBrowser";
@@ -12,6 +13,25 @@ import type {
   Providers,
   Resolution,
 } from "./modelControlSchemas";
+
+const fieldLabels = new Map<string, () => string>([
+  ["text", messages.admin_models_slot_text],
+  ["image", messages.admin_models_slot_image],
+  ["video", messages.admin_models_slot_video],
+  ["audio", messages.admin_models_slot_audio],
+  ["voice", messages.admin_models_slot_voice],
+  ["router", messages.admin_models_slot_router],
+  ["worker", messages.admin_models_slot_worker],
+  ["summary", messages.admin_models_slot_summary],
+  ["media", messages.admin_models_slot_media],
+  ["llm", messages.admin_models_slot_llm],
+  ["input", messages.admin_models_slot_input],
+  ["output", messages.admin_models_slot_output],
+  ["enabled", messages.admin_models_slot_enabled],
+]);
+export function modelFieldLabel(field: string) {
+  return fieldLabels.get(field)?.() ?? field;
+}
 
 export const modelTabs = [
   "Providers",
@@ -61,7 +81,7 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
         onSuccess: (data) => SubscriptionRef.set(ref, { data }),
         onFailure: (error) =>
           failures
-            .read(error, "Unable to load model controls.")
+            .read(error, messages.admin_models_load_error())
             .pipe(
               Effect.flatMap((message) =>
                 message ? SubscriptionRef.set(ref, { error: message }) : Effect.void
@@ -106,7 +126,8 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
     title: string,
     target: string,
     changes: readonly ConfirmationChange[],
-    onSaved: () => void
+    onSaved: () => void,
+    explanation?: string
   ) => {
     let code: string;
     let refresh: Effect.Effect<void>;
@@ -128,9 +149,14 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
         code = `update-package-multipliers:${command.row.package_code}:${command.row.version}`;
         refresh = loadTab("Plans");
         break;
+      case "purchasable":
+        code = `update-package-purchasable:${command.row.package_code}:${command.row.version}`;
+        refresh = loadTab("Plans");
+        break;
     }
     return confirmation.open({
       title,
+      ...(explanation ? { explanation } : {}),
       typed: target,
       changes,
       destructive: command.kind === "provider-delete",
@@ -145,9 +171,22 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
                 error.status === 409 &&
                 error.code === "model_in_use"
               ) {
-                return Effect.fail(
-                  "This change would remove a route referenced by a platform default or an active routing rule. Move the protected reference or add another serving route first."
-                );
+                return Effect.fail(messages.admin_models_in_use());
+              }
+              if (
+                command.kind === "purchasable" &&
+                error instanceof AdminApiError &&
+                error.status === 422 &&
+                error.code === "provider_price_not_synced"
+              ) {
+                return Effect.fail(messages.admin_models_stripe_unsynced());
+              }
+              if (
+                command.kind === "purchasable" &&
+                error instanceof AdminApiError &&
+                error.status === 503
+              ) {
+                return Effect.fail(messages.admin_models_stripe_unavailable());
               }
               return failures.command(error).pipe(Effect.flatMap(Effect.fail));
             }),

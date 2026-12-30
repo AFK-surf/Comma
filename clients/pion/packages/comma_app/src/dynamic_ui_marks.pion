@@ -10,8 +10,18 @@ import "signals"
 import "ui"
 import "view"
 
+fn duv_norm_key(raw : Option[String]) -> Option[String] {
+  match raw {
+    Some(s) => {
+      let t = cir_ascii_lower(s.trim())
+      if t == "" { None } else { Some(t) }
+    }
+    None => None
+  }
+}
+
 fn duv_status_tone(status : Option[String]) -> Option[String] {
-  match status {
+  match duv_norm_key(status) {
     Some("done") => Some("success")
     Some("active") => Some("info")
     Some("waiting") => Some("warning")
@@ -21,9 +31,21 @@ fn duv_status_tone(status : Option[String]) -> Option[String] {
   }
 }
 
+fn duv_normalize_tone(raw : Option[String]) -> Option[String] {
+  match duv_norm_key(raw) {
+    Some("positive") | Some("success") => Some("success")
+    Some("danger") | Some("error") => Some("error")
+    Some("accent") | Some("brand") => Some("brand")
+    Some("muted") | Some("neutral") => Some("neutral")
+    Some("info") => Some("info")
+    Some("warning") => Some("warning")
+    _ => None
+  }
+}
+
 // (the tone a part, a surface, a row or a badge, is in: its own, else its status's, `partTone`)
 fn duv_part_tone(part : json::Json) -> Option[String] {
-  match part.get_str("tone") {
+  match duv_normalize_tone(part.get_str("tone")) {
     Some(t) => Some(t)
     None => duv_status_tone(part.get_str("status"))
   }
@@ -39,7 +61,7 @@ fn duv_glyph_ink(tone : Option[String]) -> Int64 {
 
 // (the glyph each `icon` name draws: `ICONS`)
 fn duv_icon(name : Option[String]) -> Option[comma_icons::Icon] {
-  match name {
+  match duv_norm_key(name) {
     Some("sun") => Some(comma_icons::outlined_sun)
     Some("moon") => Some(comma_icons::outlined_moon)
     Some("cloud") => Some(comma_icons::outlined_cloud)
@@ -57,14 +79,25 @@ fn duv_icon(name : Option[String]) -> Option[comma_icons::Icon] {
     Some("airplane") => Some(comma_icons::outlined_airplane)
     Some("car") => Some(comma_icons::outlined_car_front_view)
     Some("shopping-bag") => Some(comma_icons::outlined_shopping_bag_3)
+    Some("git-pr") | Some("git-pull-request") => Some(comma_icons::outlined_pull_request)
+    Some("git-merge") => Some(comma_icons::outlined_merged)
+    Some("git-commit") => Some(comma_icons::outlined_git_commit)
+    Some("git-branch") => Some(comma_icons::outlined_branch)
+    Some("circle-dot") => Some(comma_icons::filled_record)
+    Some("file-text") => Some(comma_icons::outlined_file_text)
+    Some("users") => Some(comma_icons::outlined_people_group_2)
+    Some("message-square") => Some(comma_icons::outlined_message_circle)
+    Some("check-circle") => Some(comma_icons::outlined_circle_check)
+    Some("alert-circle") => Some(comma_icons::filled_exclamation_circle)
     _ => None
   }
 }
 
 // (the logo each service's name draws: viewBrandLogos.ts)
 fn duv_brand(name : Option[String]) -> Option[String] {
-  match name {
+  match duv_norm_key(name) {
     Some("github") => Some("GithubProviderLogo")
+    Some("jira") => Some("JiraProviderLogo")
     Some("linear") => Some("LinearProviderLogo")
     Some("slack") => Some("SlackProviderLogo")
     Some("notion") => Some("NotionProviderLogo")
@@ -72,7 +105,7 @@ fn duv_brand(name : Option[String]) -> Option[String] {
     Some("stripe") => Some("StripeProviderLogo")
     Some("google") => Some("GoogleProviderLogo")
     Some("gmail") => Some("GmailProviderLogo")
-    Some("google-calendar") => Some("GoogleCalendarProviderLogo")
+    Some("google-calendar") | Some("gcal") | Some("calendar-google") => Some("GoogleCalendarProviderLogo")
     Some("google-drive") => Some("GoogleDriveProviderLogo")
     Some("google-meet") => Some("GoogleMeetProviderLogo")
     Some("zoom") => Some("ZoomProviderLogo")
@@ -242,10 +275,11 @@ fn duv_mark_node_with_media(
     })
     return
   }
-  match (duv_brand(name), duv_icon(name)) {
+  let norm = duv_norm_key(name)
+  match (duv_brand(norm), duv_icon(norm)) {
     (Some(brand), _) => { let _ = comma_ui::brand_logo_node(parent, brand, side) }
     (None, Some(glyph)) => {
-      let named = match (tone, name) {
+      let named = match (tone, norm) {
         (Some(_), _) => tone
         (None, Some("sun")) | (None, Some("partly-cloudy")) => Some("warning")
         (None, Some("moon")) | (None, Some("rain")) | (None, Some("snow")) => Some("info")
@@ -263,7 +297,7 @@ fn duv_mark_node(parent : view::View, name : Option[String], side : Double, tone
 
 // (one glyph for each `status`: `STATUS_ICONS`)
 fn duv_status_icon(status : Option[String]) -> Option[comma_icons::Icon] {
-  match status {
+  match duv_norm_key(status) {
     Some("done") => Some(comma_icons::filled_circle_check)
     Some("active") => Some(comma_icons::outlined_loading_circle)
     Some("waiting") => Some(comma_icons::filled_exclamation_circle)
@@ -274,21 +308,22 @@ fn duv_status_icon(status : Option[String]) -> Option[comma_icons::Icon] {
 }
 
 fn duv_status_name(status : String) -> String {
-  match status {
-    "done" => msg("tasks_done")
-    "active" => msg("tasks_in_progress")
-    "waiting" => msg("tasks_activity_waiting")
-    "failed" => msg("tasks_activity_failed")
+  match duv_norm_key(Some(status)) {
+    Some("done") => msg("tasks_done")
+    Some("active") => msg("tasks_in_progress")
+    Some("waiting") => msg("tasks_activity_waiting")
+    Some("failed") => msg("tasks_activity_failed")
     _ => msg("chat_ui_status_todo")
   }
 }
 
 // (a `status` as its glyph alone, `size-4`, in its one colour, read out by its name)
 fn duv_status_node(parent : view::View, status : String) -> Unit {
-  match duv_status_icon(Some(status)) {
+  let norm = duv_norm_key(Some(status))
+  match duv_status_icon(norm) {
     Some(icon) => {
-      let tone = duv_status_tone(Some(status))
-      let _ = comma_ui::icon_node(parent, icon, comma_ui::tw(4.0), fn() { if status == "todo" { comma_ui::colors().fg_quaternary } else { duv_tone_fill(tone) } }, label=duv_status_name(status))
+      let tone = duv_status_tone(norm)
+      let _ = comma_ui::icon_node(parent, icon, comma_ui::tw(4.0), fn() { if norm == Some("todo") { comma_ui::colors().fg_quaternary } else { duv_tone_fill(tone) } }, label=duv_status_name(status))
     }
     None => ()
   }
@@ -296,14 +331,80 @@ fn duv_status_node(parent : view::View, status : String) -> Unit {
 
 // (a pill in the tone of `part`, its status's glyph before the words where `marked`)
 fn duv_badge(parent : view::View, words : () -> String, part : json::Json, marked~ : Bool = true) -> Unit {
-  let _ = comma_ui::badge_node(parent, words, tone=duv_badge_tone(duv_part_tone(part)), icon?=if marked { duv_status_icon(part.get_str("status")) } else { None })
+  let icon = if marked { duv_status_icon(part.get_str("status")) } else { None }
+  let pill = comma_ui::badge_node(parent, words, tone=duv_badge_tone(duv_part_tone(part)), icon?=icon)
+  if icon is Some(_) {
+    // (`pl-sm`: a glyph's own margin stands in for part of the padding on its side; the rest is the badge's `px-2 py-0.5`)
+    let _ = pill.padding(view::Live::Is((comma_tokens::space_sm, comma_ui::tw(0.5), comma_ui::tw(2.0), comma_ui::tw(0.5))))
+  }
 }
 
-// (the names in `part`'s `people`)
-fn duv_people(part : json::Json) -> Array[String] {
-  let out : Array[String] = []
+// (media cache key for safe dynamic UI images: https:// uses credential-free web_picture_key; signed in-site
+// `/v1/comma/cas/ui/...` paths use the dedicated `ui-cas:` source routed to `FileSource::UiCasMedia`)
+fn duv_media_key(src : String) -> Option[String] {
+  if !cir_is_safe_media_src(src) { return None }
+  if src.starts_with("https://") {
+    Some(web_picture_key(src))
+  } else if src.starts_with("/v1/comma/cas/ui/") {
+    Some("ui-cas:" + src)
+  } else {
+    None
+  }
+}
+
+fn duv_load_picture(parent : view::View, m : comma_app_state::AppModel, src : String, usable : (Bytes) -> Bool, draw : (view::View, String, Bytes) -> Unit) -> Unit {
+  let key = match duv_media_key(src) {
+    Some(k) => k
+    None => return
+  }
+  ask_avatar(parent, m, fn() { key })
+  let good : signals::Ref[Option[Bool]] = signals::ref_new(None)
+  parent.show(fn() {
+    match m.media_of(key) {
+      Some(comma_app_state::MediaState::MediaHere(bytes, _)) => {
+        if good.v is None {
+          good.v = Some(usable(bytes))
+        }
+        good.v == Some(true)
+      }
+      _ => {
+        good.v = None
+        false
+      }
+    }
+  }, fn(v : view::View) -> Unit {
+    match signals::untracked(fn() { m.media_of(key) }) {
+      Some(comma_app_state::MediaState::MediaHere(bytes, _)) => draw(v, mem_key(key), bytes)
+      _ => ()
+    }
+  })
+}
+
+// (the people in `part`'s `people`: either bare names or `{ name, src? }` objects)
+fn duv_people(part : json::Json) -> Array[(String, Option[String])] {
+  let out : Array[(String, Option[String])] = []
   match part.get("people") {
-    Some(json::Json::Array(xs)) => { for x in xs { match x { json::Json::Str(name) => out.push(name); _ => () } } }
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(name) if name != "" => out.push((name, None))
+          _ => match x.as_obj() {
+            Some(_) => {
+              let name = match x.get("name") {
+                Some(json::Json::Str(s)) => s
+                Some(json::Json::Null) | None => ""
+                Some(other) => cir_to_str(other)
+              }
+              let src = x.get_str("src")
+              if name != "" || src is Some(_) {
+                out.push((if name != "" { name } else { "?" }, src))
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
     _ => ()
   }
   out
@@ -316,16 +417,18 @@ pub fn duv_face_pile(count : Int) -> (Int, Int) {
   (shown, count - shown)
 }
 
-// (people by name, each a `size-5` circle of their initials in a colour that is always theirs, laid 2 px (`-space-x-xxs`)
-// over one another with a 1.5 px ring of the card's ground between them (`ring-[1.5px]`); one image to who listens)
-fn duv_faces_node(parent : view::View, people : Array[String], state : signals::Signal[Array[(String, DuvVal)]]) -> Unit {
+// (people by name or `{ name, src? }`, each a `size-5` circle of their photo (safe URL, initials fallback) or initials
+// in a colour that is always theirs, laid 2 px (`-space-x-xxs`) over one another with a 1.5 px ring of the card's
+// ground between them (`ring-[1.5px]`); one image to who listens)
+fn duv_faces_node(parent : view::View, people : Array[(String, Option[String])], state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx) -> Unit {
   if people.length() == 0 { return }
   let names = fn() -> Array[String] {
     let out : Array[String] = []
-    for p in people { out.push(duv_interpolate(p, state.get())) }
+    for p in people { out.push(duv_interpolate(p.0, state.get())) }
     out
   }
   let (shown, more) = duv_face_pile(people.length())
+  let side = comma_ui::tw(5.0)
   let seat = fn(row : view::View, first : Bool, body : (view::View) -> Unit) {
     row.box(fn(at : view::View) -> Unit {
       let _ = at.shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full))
@@ -344,14 +447,32 @@ fn duv_faces_node(parent : view::View, people : Array[String], state : signals::
     pile.box(fn(row : view::View) -> Unit {
       let _ = row.row(view::Live::Is(true)).hides(view::Live::Is(true))
       for i in 0..<shown {
+        let person = people[i]
         seat(row, i == 0, fn(at : view::View) {
           let name = fn() -> String { names()[i] }
-          let _ = comma_ui::avatar_node(at, name, size=comma_ui::AvatarSize::AvatarCompact, tint=fn() { Some(comma_ui::workspace_tint(name())) })
+          // Never run duv_interpolate on avatar src URLs (prevents {stateKey} template injection & exfiltration)
+          let safe_src = match person.1 {
+            Some(raw) => if cir_is_safe_media_src(raw) { Some(raw) } else { None }
+            None => None
+          }
+          match (cx.app, safe_src) {
+            (Some(m), Some(url)) => {
+              let _ = at.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).clips(view::Live::Is(true))
+              let _ = comma_ui::avatar_node(at, name, size=comma_ui::AvatarSize::AvatarCompact, tint=fn() { Some(comma_ui::workspace_tint(name())) })
+              duv_load_picture(at, m, url, fn(b : Bytes) { match pixels::image_size(b) { Some((w, h)) => w > 0 && h > 0; None => false } }, fn(v : view::View, img_src : String, bytes : Bytes) {
+                ui::add_image(img_src, bytes)
+                let _ = v.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).radius(view::Live::Is(comma_tokens::radius_full)).image(view::Live::Is(Some((img_src, "", 0)))).image_covers(view::Live::Is(true)).image_fades(view::Live::Is(false))
+              })
+            }
+            _ => {
+              let _ = comma_ui::avatar_node(at, name, size=comma_ui::AvatarSize::AvatarCompact, tint=fn() { Some(comma_ui::workspace_tint(name())) })
+            }
+          }
         })
       }
       if more > 0 {
         seat(row, false, fn(at : view::View) {
-          let _ = at.width(view::Live::Is(Some(comma_ui::tw(5.0)))).height(view::Live::Is(Some(comma_ui::tw(5.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+          let _ = at.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
           // (`text-[9px] leading-none`, the faces' own)
           let _ = duv_figure_node(at, fn() { "+" + more.to_string() }, comma_tokens::TypeRole::{ size: 9.0, line: 9.0, tracking: 0.0 }, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_semibold)
         })
@@ -388,4 +509,62 @@ fn duv_row_marks(item : json::Json, marker : Option[String]) -> (DuvLead, Bool, 
     DuvLead::Bare
   }
   (lead, marker == Some("number") && !(lead is DuvLead::Status), status && !(lead is DuvLead::Status), people > 0 && !(lead is DuvLead::Face))
+}
+
+fn duv_redundant_status_mark(icon : Option[String], status : Option[String]) -> Bool {
+  match (duv_norm_key(icon), duv_norm_key(status)) {
+    (Some(ic), Some(st)) => {
+      if (ic == "git-merge" || ic == "check-circle") && st == "done" { return true }
+      if ic == "alert-circle" && (st == "waiting" || st == "failed" || st == "blocked") { return true }
+      false
+    }
+    _ => false
+  }
+}
+
+fn duv_redundant_status_badge(
+  badge : String,
+  icon : Option[String],
+  status : Option[String],
+) -> Bool {
+  let norm_b = cir_ascii_lower(badge.trim())
+  if norm_b == "" { return false }
+  // Only suppress when a rendered status-carrying icon or normalized status conveys the exact same semantic.
+  if duv_has_mark(icon) {
+    match duv_norm_key(icon) {
+      Some("git-merge") => if norm_b == "merged" || norm_b == "merge" { return true }
+      Some("check-circle") => match norm_b {
+        "done" | "ready" | "pass" | "passed" | "ok" | "completed" => return true
+        _ => ()
+      }
+      Some("alert-circle") => match norm_b {
+        "failed" | "error" | "blocked" | "warning" => return true
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  match duv_norm_key(status) {
+    Some("done") => match norm_b {
+      "done" | "completed" | "passed" | "pass" | "ok" | "ready" | "merged" => true
+      _ => false
+    }
+    Some("waiting") => match norm_b {
+      "waiting" | "pending" => true
+      _ => false
+    }
+    Some("active") => match norm_b {
+      "active" | "running" | "in progress" => true
+      _ => false
+    }
+    Some("todo") => match norm_b {
+      "todo" | "open" => true
+      _ => false
+    }
+    Some("failed") => match norm_b {
+      "failed" | "error" | "blocked" | "warning" => true
+      _ => false
+    }
+    _ => false
+  }
 }

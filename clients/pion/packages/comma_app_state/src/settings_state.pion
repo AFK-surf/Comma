@@ -34,6 +34,7 @@ pub struct BillingPlanRow {
   period : String
   package_code : String
   package_version : String
+  sale_multiplier : Option[String]
 }
 
 ///|

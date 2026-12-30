@@ -344,6 +344,58 @@ export interface DecodedVideoInfo {
 }
 
 /**
+ * Reads dimensions, duration, and a best-effort first-frame PNG poster from an
+ * already-loaded `<video>` element with zero network I/O. Returns metadata as
+ * soon as `readyState >= 1` (`HAVE_METADATA`), and captures a canvas poster
+ * frame when `readyState >= 2` (`HAVE_CURRENT_DATA`).
+ */
+export async function captureLoadedVideoSnapshot(
+  videoEl: HTMLVideoElement
+): Promise<DecodedVideoInfo | null> {
+  if (
+    videoEl.readyState < 1 ||
+    !(videoEl.videoWidth > 0) ||
+    !(videoEl.videoHeight > 0)
+  ) {
+    return null;
+  }
+
+  const width = Math.max(1, Math.round(videoEl.videoWidth));
+  const height = Math.max(1, Math.round(videoEl.videoHeight));
+  const durationMs =
+    Number.isFinite(videoEl.duration) && videoEl.duration > 0
+      ? Math.round(videoEl.duration * 1000)
+      : 0;
+
+  let posterBlob: Blob | null = null;
+  if (videoEl.readyState >= 2 && typeof document !== "undefined") {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (ctx && typeof canvas.toBlob === "function") {
+        ctx.drawImage(videoEl, 0, 0, width, height);
+        posterBlob = await new Promise<Blob | null>((resolve) => {
+          try {
+            canvas.toBlob(
+              (out) => resolve(out && out.size > 0 ? out : null),
+              "image/png"
+            );
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    } catch {
+      posterBlob = null;
+    }
+  }
+
+  return { width, height, durationMs, posterBlob };
+}
+
+/**
  * Decodes a video Blob's natural dimensions, duration, and first-frame PNG
  * poster using an offscreen `<video>` element.
  */

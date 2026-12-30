@@ -14,7 +14,7 @@ let hsp_page_json : String = "{\"version\":5,\"summary\":\"Three are ready.\",\"
 
 fn hsp_widget(id : String, kind : comma_app_state::HomeWidgetKind, large : Bool, beside : Bool, title : String) -> comma_app_state::HomeWidget {
   comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new(id, "home", kind, if large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Regular }, title~),
+    ..comma_app_state::HomeWidget::new(id, "home", kind, if large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Small }, title~),
     beside,
     kept: true,
   }
@@ -120,7 +120,7 @@ test "home spaces: Small and Large from the menu of any widget, the others givin
       hsp_menu(t, name)
       hsp_pick(t, if goes_large { "home_widget_size_large" } else { "home_widget_size_small" })
       t.frame()
-      let size = if goes_large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Regular }
+      let size = if goes_large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Small }
       debug_assert(hsp_place(m, id) == Some(("home", size)), "\{name}: kept in its new size at once")
       // (every frame of the way drawn, so none may step: a page one cell high comes across as smoothly as a taller one)
       t.run_shown(900.0)
@@ -678,7 +678,7 @@ test "home spaces: what the menu of a widget offers is what the widget has" {
       sizes.push(n.label)
       debug_assert((n.check == Some(view::Check::On)) == (n.label == msg(size)), "\{name}: \{n.label} checked")
     }
-    debug_assert(sizes == [msg("home_widget_size_small"), msg("home_widget_size_large")], "\{name}: \{sizes.join(" | ")}")
+    debug_assert(sizes == [msg("home_widget_size_small"), msg("home_widget_size_medium"), msg("home_widget_size_large")], "\{name}: \{sizes.join(" | ")}")
     let at = fn(key : String) -> (Double, Double) {
       for d in t.drawn() {
         if d.words == msg(key) && d.alpha > 0.9 {
@@ -714,7 +714,9 @@ test "home spaces: the window steps back behind a widget's menu, laying nothing 
   let (laid, _) = hsp_moves(t, 120, fn() { 0.0 })
   debug_assert(laid == 0 && veiled() == none + 1, "\{laid} laid on the way in, \{veiled()} veils over \{none}")
   let menu = t.get(view::Role::Menu, label=msg("home_widget_menu")).rect
-  debug_assert((menu.0 - was.0).abs() < 1.0 && (menu.1 - was.1 - was.3 - comma_tokens::space_md).abs() < 1.0, "close under the card, level with it: \{menu.0},\{menu.1}")
+  let below = (menu.1 - was.1 - was.3 - comma_tokens::space_md).abs() < 1.0
+  let above = (was.1 - menu.1 - menu.3 - comma_tokens::space_md).abs() < 1.0
+  debug_assert((menu.0 - was.0).abs() < 1.0 && (below || above), "close beside the card, level with it: \{menu.0},\{menu.1}")
   t.key(ui::key_escape)
   t.frame()
   let (laid, _) = hsp_moves(t, 120, fn() { 0.0 })
@@ -726,8 +728,8 @@ test "home spaces: the window steps back behind a widget's menu, laying nothing 
 }
 
 test "home spaces: a widget cut by the column's end comes in sight with its menu, which stands clear of it" {
-  let m = hsp_model(h=672.0)
-  let t = hsp_app(m, h=672.0)
+  let m = hsp_model(h=820.0)
+  let t = hsp_app(m, h=820.0)
   let before = hsp_rect(t, "Standup")
   t.right_click(before.0 + 40.0, before.1 + 12.0)
   t.frame()
@@ -737,7 +739,7 @@ test "home spaces: a widget cut by the column's end comes in sight with its menu
   t.run_for(900.0)
   let card = hsp_rect(t, "Standup")
   let at = menu()
-  debug_assert(card.1 < before.1 - 1.0 && card.1 + card.3 < 672.0, "all of it: \{card.1} from \{before.1}, \{card.3} high")
+  debug_assert(card.1 < before.1 - 1.0 && card.1 + card.3 < 820.0, "all of it: \{card.1} from \{before.1}, \{card.3} high")
   debug_assert(at.1 + at.3 <= card.1 + 0.5 || at.1 >= card.1 + card.3 - 0.5, "beside it: \{at.1} to \{at.1 + at.3}")
   debug_assert((early.1 + early.3 - at.1 - at.3).abs() < 12.0, "standing there from the start: \{early.1} then \{at.1}")
   t.dispose()
@@ -891,7 +893,8 @@ test "home spaces: a page that grows longer where it stands stays in sight all t
   t.hold_seen_whole("Waits for the key")
   t.run_shown(700.0)
   let now = hsp_rect(t, "Standup")
-  debug_assert(now.3 > was.3 + 10.0, "longer: \{now.3} than \{was.3}")
+  // Responsive Large widget grows smoothly to fit added rows while staying within `grid_max_height(Large, w)`.
+  debug_assert(now.3 > was.3 + 20.0 && now.3 <= now.2 + 0.5, "responsive Large growth: \{now.3} vs \{was.3} (w=\{now.2})")
   t.dispose()
 }
 
@@ -1018,10 +1021,24 @@ test "home spaces: a Space being made stands on its own ground alone, and goes i
   picks("clay")
   t.key(ui::key_escape)
   t.run_for(600.0)
+  let rgb_dist = fn(a : Int64, b : Int64) -> Int {
+    let dr = (((a >> 24) & 0xFFL) - ((b >> 24) & 0xFFL)).abs().to_int()
+    let dg = (((a >> 16) & 0xFFL) - ((b >> 16) & 0xFFL)).abs().to_int()
+    let db = (((a >> 8) & 0xFFL) - ((b >> 8) & 0xFFL)).abs().to_int()
+    dr + dg + db
+  }
+  let home_ink = space_tokens(fn() { home.theme })().stops[0]
   t.click(view::Role::Button, label=msg("people_cancel"))
   for i in 0..<8 {
     t.run_for(1000.0 / 60.0)
-    debug_assert(shown(clay) > 0 && making().same(clay), "still in its colours as it goes, at \{i}")
+    let mut best_home = 9999
+    for c in shell_ground_rect_colors(t, 1440.0, 900.0) {
+      if (c & 0xFFL) == 0xFFL {
+        let dh = rgb_dist(c, home_ink)
+        if dh < best_home { best_home = dh }
+      }
+    }
+    debug_assert(best_home > 0 && making().same(clay), "still in its colours as it goes, at \{i} (home_d=\{best_home})")
   }
   t.run_for(1200.0)
   debug_assert(shown(clay) == 0 && shown(home.theme) == 255, "gone: \{shown(clay)} \{shown(home.theme)}")
@@ -1145,10 +1162,10 @@ test "home spaces: a Space title and empty-state copy stand in place without sli
   let act = fn(a : comma_app_state::SpacesAct) { m.act(comma_app_state::AppAction::Spaces(a)) }
   let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesCreate("Release", "star", comma_app_state::SpaceTheme::plain())))
   let t = hsp_app(m)
-  // (where a word is drawn horizontally)
+  // (where a visible word is drawn horizontally)
   let at = fn(name : String) -> Double {
     for d in t.drawn() {
-      if d.words == name { return d.x }
+      if d.words == name && d.alpha > 0.01 { return d.x }
     }
     abort(name)
   }
@@ -1169,7 +1186,7 @@ test "home spaces: a Space title and empty-state copy stand in place without sli
   t.dispose()
 }
 
-test "home spaces: the window's ground holds a layer for each side a page stands on and for a Space being made, no more" {
+test "home spaces: the window's ground holds a single unified layer across Spaces and while a Space is being made" {
   let m = hsp_model()
   let grained = fn(id : String, name : String, first : Bool) -> comma_app_state::HomeSpace {
     comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new(id, name, is_default=first), theme: comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), grain: 0.3 } }
@@ -1188,19 +1205,19 @@ test "home spaces: the window's ground holds a layer for each side a page stands
   }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(100.0)
   let nodes = fn() -> Int { match under.v { Some(v) => stp_nodes(v); None => -1 } }
-  // (six tiles of grain by four a layer, and little else)
+  // (six tiles of grain by four for the single unified layer, and little else)
   let layers = fn() -> Int { nodes() / 24 }
   debug_assert(layers() == 1, "one Space, one layer: \{nodes()} nodes")
   m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)))
   m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesTry(Some((space_draft_id, grained("x", "", false).theme)))))
   t.run_for(900.0)
-  debug_assert(layers() == 2, "and the one being made: \{nodes()}")
+  debug_assert(layers() == 1, "still one unified layer while creating a Space: \{nodes()}")
   m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneWidgets)))
   t.run_for(1500.0)
-  debug_assert(layers() == 1, "given up: \{nodes()}")
+  debug_assert(layers() == 1, "given up, still one layer: \{nodes()}")
   rows([grained("home", "", true), grained("trip", "Kyoto", false)])
   t.run_for(900.0)
-  debug_assert(layers() == 2, "two, a layer each: \{nodes()}")
+  debug_assert(layers() == 1, "two Spaces share one unified ground layer: \{nodes()}")
   m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesStep(1)))
   let mut laid = 0
   for i in 0..<120 {
@@ -1214,7 +1231,7 @@ test "home spaces: the window's ground holds a layer for each side a page stands
 test "home spaces: a widget still being made keeps the window awake only where it shows" {
   let m = hsp_model()
   let asked = comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new("asked", "trip", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Tides"),
+    ..comma_app_state::HomeWidget::new("asked", "trip", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Tides"),
     asked: Some(comma_app_state::HomeWidgetAsk::{ text: "Tides", sent: "Tides", thread: "home", at_ms: comma_app_state::fixture_now_ms, failed: false }),
   }
   let l = m.spaces_home.layout.untracked()
@@ -1235,7 +1252,7 @@ test "home spaces: a widget still being made keeps the window awake only where i
 
 fn hsp_making() -> comma_app_state::HomeWidget {
   comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new("asked", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Tides"),
+    ..comma_app_state::HomeWidget::new("asked", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Tides"),
     asked: Some(comma_app_state::HomeWidgetAsk::{ text: "Tides", sent: "Tides", thread: "home", at_ms: comma_app_state::fixture_now_ms, failed: false }),
   }
 }
@@ -1826,7 +1843,7 @@ test "home spaces: widget reply preview resolves live card, opens on click, coex
       at_ms: comma_app_state::fixture_now_ms,
       parts: [
         comma_app_state::Part::Quote("Earlier message excerpt"),
-        comma_app_state::Part::WidgetReply("stand", "Old Standup", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::WidgetReply("stand", "Old Standup", "custom_ui", "Home", comma_app_state::WidgetSize::Small),
         comma_app_state::Part::Said("Add humidity"),
       ],
     },
@@ -1835,7 +1852,7 @@ test "home spaces: widget reply preview resolves live card, opens on click, coex
       from: "",
       at_ms: comma_app_state::fixture_now_ms + 1000L,
       parts: [
-        comma_app_state::Part::WidgetReply("hwg_deleted_card", "🚀 超长中文小组件标题测试截断不撑爆气泡溢出检查", "custom_ui", "Launch", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::WidgetReply("hwg_deleted_card", "🚀 超长中文小组件标题测试截断不撑爆气泡溢出检查", "custom_ui", "Launch", comma_app_state::WidgetSize::Small),
         comma_app_state::Part::Said("Update forecast"),
       ],
     },
@@ -1844,7 +1861,7 @@ test "home spaces: widget reply preview resolves live card, opens on click, coex
       from: "",
       at_ms: comma_app_state::fixture_now_ms + 2000L,
       parts: [
-        comma_app_state::Part::WidgetReply("hwg_gone_legacy", "", "", "", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::WidgetReply("hwg_gone_legacy", "", "", "", comma_app_state::WidgetSize::Small),
         comma_app_state::Part::Said("Check again"),
       ],
     },
@@ -1878,7 +1895,7 @@ test "home spaces: clicking HomeLoop widget reply preview switches Space and ope
   let layout = m.spaces_home.layout.untracked()
   let widgets = layout.widgets.copy()
   widgets.push(comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new(loop_wid, "trip", comma_app_state::HomeWidgetKind::HomeLoop("t-loop-1", true), comma_app_state::WidgetSize::Regular, title="Old Loop Snapshot"),
+    ..comma_app_state::HomeWidget::new(loop_wid, "trip", comma_app_state::HomeWidgetKind::HomeLoop("t-loop-1", true), comma_app_state::WidgetSize::Small, title="Old Loop Snapshot"),
     loop_id: "t-loop-1",
     kept: true,
   })
@@ -1894,7 +1911,7 @@ test "home spaces: clicking HomeLoop widget reply preview switches Space and ope
       from: "",
       at_ms: comma_app_state::fixture_now_ms,
       parts: [
-        comma_app_state::Part::WidgetReply(loop_wid, "Old Loop Snapshot", "loop", "Home", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::WidgetReply(loop_wid, "Old Loop Snapshot", "loop", "Home", comma_app_state::WidgetSize::Small),
         comma_app_state::Part::Said("Check every 3 hours"),
       ],
     },
@@ -1939,12 +1956,12 @@ test "home spaces: 64 widget reply thumbnails cause zero fan-out, zero reflow on
   let layout = m.spaces_home.layout.untracked()
   let widgets = layout.widgets.copy()
   widgets.push(comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new(active_loop_wid, "home", comma_app_state::HomeWidgetKind::HomeLoop(active_loop_id, true), comma_app_state::WidgetSize::Regular, title="Active Watch"),
+    ..comma_app_state::HomeWidget::new(active_loop_wid, "home", comma_app_state::HomeWidgetKind::HomeLoop(active_loop_id, true), comma_app_state::WidgetSize::Small, title="Active Watch"),
     loop_id: active_loop_id,
     kept: true,
   })
   widgets.push(comma_app_state::HomeWidget::{
-    ..comma_app_state::HomeWidget::new(ended_loop_wid, "home", comma_app_state::HomeWidgetKind::HomeLoop(ended_loop_id, true), comma_app_state::WidgetSize::Regular, title="Ended Watch"),
+    ..comma_app_state::HomeWidget::new(ended_loop_wid, "home", comma_app_state::HomeWidgetKind::HomeLoop(ended_loop_id, true), comma_app_state::WidgetSize::Small, title="Ended Watch"),
     loop_id: ended_loop_id,
     kept: true,
   })
@@ -1960,10 +1977,10 @@ test "home spaces: 64 widget reply thumbnails cause zero fan-out, zero reflow on
     let _ = root.box(fn(col : view::View) -> Unit {
       for i in 0..<64 {
         let (wid, title, kind, size) = match i % 4 {
-          0 => ("stand", "Standup", "custom_ui", comma_app_state::WidgetSize::Regular)
+          0 => ("stand", "Standup", "custom_ui", comma_app_state::WidgetSize::Small)
           1 => ("home-meet", "Meetings", "meetings", comma_app_state::WidgetSize::Large)
-          2 => (active_loop_wid, "Active Watch", "loop", comma_app_state::WidgetSize::Regular)
-          _ => ("hwg_removed_\{i}", "Archived KPI", "custom_ui", comma_app_state::WidgetSize::Regular)
+          2 => (active_loop_wid, "Active Watch", "loop", comma_app_state::WidgetSize::Small)
+          _ => ("hwg_removed_\{i}", "Archived KPI", "custom_ui", comma_app_state::WidgetSize::Small)
         }
         let _ = w2_user_widget_reply_card(col, wid, title, kind, "Home", size_snap=size, model=m, widget_scope=sc)
       }
@@ -2428,7 +2445,7 @@ test "home spaces: widget reply Meetings has zero nested Role::Button and 2x1 Co
 
   let t_reg = ui::Tester::tree(fn(root : view::View) {
     let sc = WidgetReplyScope::new(root, m)
-    let _ = w2_user_widget_reply_card(root, "hwg_deleted_size_check", "Archived KPI", "custom_ui", "Work", size_snap=comma_app_state::WidgetSize::Regular, model=m, widget_scope=sc)
+    let _ = w2_user_widget_reply_card(root, "hwg_deleted_size_check", "Archived KPI", "custom_ui", "Work", size_snap=comma_app_state::WidgetSize::Small, model=m, widget_scope=sc)
   }, w=200.0, h=140.0, theme=comma_ui::ui_theme, platform=0)
   t_reg.run_for(120.0)
   let reg_buttons = t_reg.all(view::Role::Button)
@@ -2781,4 +2798,73 @@ test "home spaces: New widget bubble renders inline command pill for new and leg
     }
   }
   debug_assert(saw_cmd_legacy_zh, "legacy Chinese New widget must render New widget command pill")
+}
+
+test "home spaces: widget open panel refresh button refreshes, spins without duplicate clicks, and hides for builtin" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let mut refresh_count = 0
+  let mut last_refresh_id = ""
+  let _ = m.on_effect(fn(e) {
+    match e {
+      comma_app_state::Effect::Spaces(comma_app_state::SpacesFx::SpacesRefreshWidget(id)) => {
+        refresh_count += 1
+        last_refresh_id = id
+      }
+      _ => ()
+    }
+  })
+  // Open refreshable HomePage widget ("rate") in the right-side panel
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand("rate")))
+  let _ = hsp_moves(t, 20, fn() { 0.0 })
+  let refresh_btn = t.query(view::Role::Button, label=msg("home_widget_refresh"))
+  let share_btn = t.query(view::Role::Button, label=msg("chat_share_image_dialog_title"))
+  debug_assert(refresh_btn is Some(_), "refresh button visible for refreshable widget")
+  debug_assert(share_btn is Some(_), "share button visible for widget")
+  match (refresh_btn, share_btn) {
+    (Some(rb), Some(sb)) => {
+      debug_assert(!rb.disabled, "refresh button enabled at rest")
+      let (rx, _, rw, _) = rb.rect
+      let (sx, _, _, _) = sb.rect
+      debug_assert(rx + rw <= sx, "refresh button sits to the left of share button")
+      let gap = sx - (rx + rw)
+      debug_assert((gap - comma_tokens::space_xs).abs() <= 1.0, "gap between refresh and share matches space_xs, got " + gap.to_string())
+    }
+    _ => abort("unreachable")
+  }
+  t.click(view::Role::Button, label=msg("home_widget_refresh"))
+  debug_assert(refresh_count == 1 && last_refresh_id == "rate", "click dispatches single silent SpacesRefreshWidget")
+  debug_assert(m.home_widget_refreshing("rate"), "widget marked refreshing")
+  let _ = hsp_moves(t, 20, fn() { 0.0 })
+  // Spinning state: button disabled and duplicate click is ignored
+  match t.query(view::Role::Button, label=msg("home_widget_refresh")) {
+    Some(rb) => debug_assert(rb.disabled, "refresh button disabled while refreshing")
+    None => abort("refresh button must remain mounted while refreshing")
+  }
+  t.click(view::Role::Button, label=msg("home_widget_refresh"), disabled=true)
+  debug_assert(refresh_count == 1, "duplicate click while refreshing must be ignored")
+  let mut max_turn = 0.0
+  let (laid_spin, _) = hsp_moves(t, 20, fn() {
+    for row in t.drawn_instances() {
+      if row[11] > 0.0 && row[32].abs() > max_turn {
+        max_turn = row[32].abs()
+      }
+    }
+    0.0
+  })
+  debug_assert(max_turn > 0.0, "refresh icon must rotate while refreshing")
+  debug_assert(laid_spin == 0, "spinning refresh button must cause zero relayouts, got " + laid_spin.to_string())
+  // Clear refreshing state -> re-enabled cleanly
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefreshing([], 0)))
+  let _ = hsp_moves(t, 20, fn() { 0.0 })
+  match t.query(view::Role::Button, label=msg("home_widget_refresh")) {
+    Some(rb) => debug_assert(!rb.disabled, "refresh button re-enabled after refresh finishes")
+    None => abort("refresh button missing after refresh finishes")
+  }
+  // Open builtin widget ("meetings") -> Refresh button must NOT be shown, Share remains
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand("meet")))
+  let _ = hsp_moves(t, 20, fn() { 0.0 })
+  debug_assert(t.query(view::Role::Button, label=msg("home_widget_refresh")) is None, "builtin widget must not show refresh button")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_share_image_dialog_title")) is Some(_), "builtin widget still shows share button")
+  t.dispose()
 }

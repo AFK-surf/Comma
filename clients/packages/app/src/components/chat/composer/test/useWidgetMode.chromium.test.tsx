@@ -79,7 +79,7 @@ function messageDraft(first: string) {
 
 function Chat({
   draft,
-  size = "regular",
+  size = "small",
   withTaskPanel = false,
 }: {
   draft: ReturnType<typeof messageDraft>;
@@ -330,7 +330,7 @@ it("sends words on a widget with its name and Space, each under an id of its own
 });
 
 it.each([
-  ["regular", 158],
+  ["small", 158],
   ["large", 328],
 ] as const)(
   "stands a %s widget over the composer as wide as on Home, its close in its corner",

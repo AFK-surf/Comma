@@ -1,11 +1,17 @@
+import "dial"
 import "fs"
 import "host_runtime"
 import "ioerr"
 import "json"
+import "station_vmm"
+import "thread"
 
 pub let READ_STREAM_CHUNK_BYTES : Int = 262144
 pub let MAX_PENDING_WRITE_STREAMS : Int = 16
 pub let MAX_CONCURRENT_STREAM_WRITES : Int = 4
+pub let VMM_MAX_ADMITTED_REQUESTS : Int = 8
+pub let VMM_CTRL_MAX_ADMITTED_REQUESTS : Int = 2
+pub let CTRL_MAX_ADMITTED_REQUESTS : Int = 6
 pub let READ_STREAM_ACK_TIMEOUT_MS : Int64 = 60000L
 pub let CONNECTION_DRAIN_TIMEOUT_MS : Int64 = 2500L
 pub let ERR_CONNECTION_WORKERS_STUCK : String = "ConnectionWorkersStuck"
@@ -106,6 +112,77 @@ pub fn stream_error_done_message(id : String, error : String) -> host_runtime::C
     Option::Some(
       host_runtime::StreamPayload::{
         channel: Option::Some("done"),
+        data: host_runtime::StreamData::Absent,
+        eof: Option::Some(true),
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [],
+      },
+    ),
+  )
+}
+
+pub fn is_vmm_stream_channel(channel : String) -> Bool {
+  channel == "vmm" || channel == "vmm_credit"
+}
+
+/// Build an outbound `vmm` data stream frame.
+pub fn vmm_stream_data_frame_message(
+  id : String,
+  data : Bytes,
+  eof : Bool,
+  seq : Int64,
+) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("vmm"),
+        data: if data.length() > 0 {
+          host_runtime::StreamData::RawBytes(data)
+        } else {
+          host_runtime::StreamData::Absent
+        },
+        eof: Option::Some(eof),
+        seq: host_runtime::StreamSeq::Int(seq),
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Build an outbound `vmm_credit` window grant frame.
+pub fn vmm_stream_credit_frame_message(id : String, credit : Int) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("vmm_credit"),
+        data: host_runtime::StreamData::Absent,
+        eof: Option::None,
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [json::field("credit", json::JsonValue::JInt(credit.to_int64()))],
+      },
+    ),
+  )
+}
+
+/// Build an outbound `vmm` EOF error frame when peer violates credit or framing.
+pub fn vmm_stream_error_eof_message(id : String, error : String) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+      json::field("error", json::JsonValue::JStr(error)),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("vmm"),
         data: host_runtime::StreamData::Absent,
         eof: Option::Some(true),
         seq: host_runtime::StreamSeq::Absent,
@@ -341,6 +418,10 @@ struct StreamSlotState {
   waiters : Array[Channel[Unit]]
 }
 
+struct VmmServiceSlot {
+  mut service : Option[station_vmm::VmmHostService]
+}
+
 /// Generation-fenced session state for bidirectional `0x02` streams (`read_stream`, `write_stream`, `read_ref`).
 /// Mirrors `systems/station/src/connector/session.ts` pending writes, ACK waits, and live identity checks.
 pub struct StreamSession {
@@ -355,6 +436,11 @@ pub struct StreamSession {
   next_token : AtomicInt
   ack_timeout_ms : Int64
   pub tunnels : LanTunnelRegistry
+  pub vmm_streams : station_vmm::VmmStreamRegistry
+  vmm_service : Mutex[VmmServiceSlot]
+  vmm_admitted : AtomicInt
+  vmm_ctrl_admitted : AtomicInt
+  ctrl_admitted : AtomicInt
 }
 
 pub fn stream_session_new_with_timeout(
@@ -382,7 +468,96 @@ pub fn stream_session_new_with_timeout(
     next_token: AtomicInt::new(0),
     ack_timeout_ms: if ack_timeout_ms > 0L { ack_timeout_ms } else { READ_STREAM_ACK_TIMEOUT_MS },
     tunnels: lan_tunnel_registry_new(),
+    vmm_streams: station_vmm::vmm_stream_registry_new(),
+    vmm_service: Mutex::new(VmmServiceSlot::{ service: None }),
+    vmm_admitted: AtomicInt::new(0),
+    vmm_ctrl_admitted: AtomicInt::new(0),
+    ctrl_admitted: AtomicInt::new(0),
   }
+}
+
+pub fn StreamSession::set_vmm_service(
+  self : StreamSession,
+  svc : Option[station_vmm::VmmHostService],
+) -> Unit {
+  self.vmm_service.with_lock(fn(slot) {
+    slot.service = svc
+  })
+}
+
+pub fn StreamSession::vmm_service(self : StreamSession) -> Option[station_vmm::VmmHostService] {
+  self.vmm_service.with_lock(fn(slot) { slot.service })
+}
+
+pub fn StreamSession::shutdown_vmm_service(self : StreamSession) -> Unit {
+  let svc_opt = self.vmm_service.with_lock(fn(slot) {
+    let cur = slot.service
+    slot.service = None
+    cur
+  })
+  match svc_opt {
+    Some(svc) => svc.shutdown()
+    None => ()
+  }
+}
+
+fn try_admit_counter(counter : AtomicInt, limit : Int) -> Bool {
+  let prev = counter.fetch_add(1)
+  if prev >= limit {
+    let _ = counter.fetch_add(-1)
+    false
+  } else {
+    true
+  }
+}
+
+fn release_counter(counter : AtomicInt) -> Unit {
+  let prev = counter.fetch_add(-1)
+  if prev <= 0 {
+    let _ = counter.fetch_add(1)
+  }
+}
+
+/// Non-blocking admission for VMM data-plane RPCs (8 <= vmm_ch cap 16).
+pub fn StreamSession::try_admit_vmm(self : StreamSession) -> Bool {
+  try_admit_counter(self.vmm_admitted, VMM_MAX_ADMITTED_REQUESTS)
+}
+
+pub fn StreamSession::release_vmm_admission(self : StreamSession) -> Unit {
+  release_counter(self.vmm_admitted)
+}
+
+pub fn StreamSession::vmm_admitted_count(self : StreamSession) -> Int {
+  self.vmm_admitted.load()
+}
+
+/// Non-blocking admission for VMM control-plane RPCs (`vmm.retire`, `vmm.phase`).
+/// Combined with `VMM_MAX_ADMITTED_REQUESTS` (8 + 2 = 10 <= 16 default inflight) and
+/// `CTRL_MAX_ADMITTED_REQUESTS` (2 + 6 = 8 < ctrl_ch cap 16), `ctrl_ch.send` never
+/// blocks the WS receive loop and VMM traffic always leaves >=6 slots for `stat` + `device_access`.
+pub fn StreamSession::try_admit_vmm_ctrl(self : StreamSession) -> Bool {
+  try_admit_counter(self.vmm_ctrl_admitted, VMM_CTRL_MAX_ADMITTED_REQUESTS)
+}
+
+pub fn StreamSession::release_vmm_ctrl_admission(self : StreamSession) -> Unit {
+  release_counter(self.vmm_ctrl_admitted)
+}
+
+pub fn StreamSession::vmm_ctrl_admitted_count(self : StreamSession) -> Int {
+  self.vmm_ctrl_admitted.load()
+}
+
+/// Non-blocking admission for `device_access` control-plane RPCs on `ctrl_ch`.
+pub fn StreamSession::try_admit_ctrl(self : StreamSession) -> Bool {
+  try_admit_counter(self.ctrl_admitted, CTRL_MAX_ADMITTED_REQUESTS)
+}
+
+pub fn StreamSession::release_ctrl_admission(self : StreamSession) -> Unit {
+  release_counter(self.ctrl_admitted)
+}
+
+pub fn StreamSession::ctrl_admitted_count(self : StreamSession) -> Int {
+  self.ctrl_admitted.load()
 }
 
 pub fn StreamSession::stream_slots_in_use(self : StreamSession) -> Int {
@@ -549,7 +724,393 @@ pub fn StreamSession::close_generation(self : StreamSession, w : World, reason :
       (),
     )
   })
-  self.abort_pending_transfers(w, if reason == "" { "connection closed" } else { reason })
+  let reason_str = if reason == "" { "connection closed" } else { reason }
+  let _ = self.vmm_streams.close_all(reason_str)
+  self.abort_pending_transfers(w, reason_str)
+}
+
+/// Route an incoming `vmm` or `vmm_credit` stream frame non-blockingly on the
+/// WS receive loop without consuming `stream_slots` or `work_ch`.
+pub fn StreamSession::route_vmm_stream_frame(
+  self : StreamSession,
+  conn_gen : Int64,
+  is_read_only : Bool,
+  msg : host_runtime::ConnectorMessage,
+) -> Bool {
+  let id = msg_get_str(msg, "id")
+  let stream = match msg.stream {
+    Option::Some(s) => s
+    Option::None => return false
+  }
+  if id == "" {
+    return false
+  }
+  let channel = match stream.channel {
+    Option::Some(c) => c
+    Option::None => ""
+  }
+  if is_read_only {
+    let _ = self.vmm_streams.close(id, "vmm_scope_forbidden")
+    let _ = self.send_stream_message(conn_gen, vmm_stream_error_eof_message(id, "vmm_scope_forbidden"))
+    return true
+  }
+  let entry = match self.vmm_streams.get(id) {
+    Some(s) => s
+    None => return false
+  }
+  if entry.conn_gen != conn_gen {
+    return false
+  }
+  let top_err = msg_get_str(msg, "error")
+  if top_err != "" {
+    let _ = self.vmm_streams.close(id, top_err)
+    return true
+  }
+  if channel == "vmm" {
+    let eof = match stream.eof {
+      Option::Some(b) => b
+      Option::None => false
+    }
+    let bytes = match host_runtime::stream_bytes(stream) {
+      Ok(decoded) => decoded
+      Err(_) => {
+        let _ = self.vmm_streams.close(id, "invalid_vmm_frame")
+        let _ = self.send_stream_message(conn_gen, vmm_stream_error_eof_message(id, "invalid_vmm_frame"))
+        return true
+      }
+    }
+    match entry.on_peer_data(bytes, eof) {
+      Ok(_) => {
+        if entry.is_closed() {
+          let _ = self.vmm_streams.close(id, "eof")
+        }
+        true
+      }
+      Err(err_reason) => {
+        let _ = self.vmm_streams.close(id, err_reason)
+        let _ = self.send_stream_message(conn_gen, vmm_stream_error_eof_message(id, err_reason))
+        true
+      }
+    }
+  } else if channel == "vmm_credit" {
+    let mut credit_raw = -1L
+    let mut found_credit = false
+    for f in stream.extra {
+      if f.key == "credit" {
+        match json::as_int(f.value) {
+          Some(v) => {
+            credit_raw = v
+            found_credit = true
+          }
+          None => ()
+        }
+      }
+    }
+    let max_credit_i64 = station_vmm::VMM_STREAM_MAX_CREDIT.to_int64()
+    if !found_credit || credit_raw < 1L || credit_raw > max_credit_i64 {
+      let _ = self.vmm_streams.close(id, "invalid_vmm_credit")
+      let _ = self.send_stream_message(conn_gen, vmm_stream_error_eof_message(id, "invalid_vmm_credit"))
+      return true
+    }
+    match entry.on_peer_credit(credit_raw.to_int()) {
+      Ok(_) => true
+      Err(err_reason) => {
+        let _ = self.vmm_streams.close(id, err_reason)
+        let _ = self.send_stream_message(conn_gen, vmm_stream_error_eof_message(id, err_reason))
+        true
+      }
+    }
+  } else {
+    false
+  }
+}
+
+/// Format a VMM error reply. When `msg` carries a structured `dom0_fault:<code>:<detail>`,
+/// return a `response` envelope with `result.error.{code, message}` so `SalixEnv.Protocol.outcome/1`
+/// and `SalixStore.AgentVMMHostClient.normalize_station_vmm_result/1` preserve the structured
+/// fault code instead of collapsing it to `:gateway_unavailable`.
+pub fn vmm_error_message(
+  id : String,
+  method : String,
+  msg : String,
+) -> host_runtime::ConnectorMessage {
+  match station_vmm::parse_dom0_fault(msg) {
+    Some((code, detail)) => {
+      host_runtime::response_message(
+        id,
+        json::JsonValue::JObj([
+          json::field(
+            "error",
+            json::JsonValue::JObj([
+              json::field("code", json::JsonValue::JStr(code)),
+              json::field("message", json::JsonValue::JStr(detail)),
+            ]),
+          ),
+        ]),
+      )
+    }
+    None => host_runtime::error_message(id, method + ": " + msg)
+  }
+}
+
+fn run_vmm_stream_pump(
+  w : World,
+  stream_session : StreamSession,
+  stream : station_vmm::VmmStream,
+  conn : station_vmm::Dom0StreamConn,
+  conn_gen : Int64,
+  stop : AtomicInt,
+) -> Unit {
+  let id = stream.id
+  let inst_id = stream.instance_id
+  let mut seq = 0L
+  let mut dom0_eof = false
+  let mut write_shutdown_sent = false
+  let mut pending_eof = false
+  let mut has_pending = false
+  let mut pending_data = Bytes::new(0)
+  let mut pending_off = 0
+
+  while stop.load() == 0 && stream_session.is_gen_open(conn_gen) {
+    if stream.is_closed() {
+      break
+    }
+
+    // 1. Drain inbound frames (Cloud -> dom0) non-blockingly with persistent byte offset:
+    //    on WouldBlock (0 bytes written), immediately yield to step 2 (dom0 -> Cloud) so
+    //    full send/recv buffers on both peers never deadlock.
+    let mut progressed = false
+    let mut write_failed = false
+    while !write_shutdown_sent {
+      if stream.is_closed() || stop.load() != 0 || !stream_session.is_gen_open(conn_gen) {
+        write_failed = true
+        break
+      }
+      if !has_pending {
+        match stream.pop_inbox() {
+          Some(chunk) => {
+            has_pending = true
+            pending_data = chunk.data.to_bytes()
+            pending_off = 0
+            pending_eof = chunk.eof
+          }
+          None => break
+        }
+      }
+      let total = pending_data.length()
+      if pending_off < total {
+        // Never block the write side when the read side is still active and has credit.
+        let write_wait = if !dom0_eof && stream.local_send_credit() > 0 { 0 } else { 5 }
+        match station_vmm::dom0_stream_write_once(w, conn, pending_data, pending_off, write_wait) {
+          Ok(wrote) => {
+            if wrote > 0 {
+              pending_off = pending_off + wrote
+              progressed = true
+            } else {
+              // Backpressured (WouldBlock): keep pending_data + pending_off and yield to read side!
+              break
+            }
+          }
+          Err(_) => {
+            write_failed = true
+            if !stream.is_closed() {
+              let _ = stream_session.vmm_streams.close_instance(id, conn_gen, inst_id, "dom0_write_failed")
+              let _ = stream_session.send_stream_message(
+                conn_gen,
+                vmm_stream_error_eof_message(id, "dom0_write_failed"),
+              )
+            }
+            break
+          }
+        }
+      }
+      if pending_off >= total {
+        if total > 0 {
+          match stream.replenish_peer_credit(total) {
+            Ok(grant) => {
+              let _ = stream_session.send_vmm_credit_frame(conn_gen, id, grant)
+            }
+            Err(_) => ()
+          }
+        }
+        let chunk_eof = pending_eof
+        has_pending = false
+        pending_data = Bytes::new(0)
+        pending_off = 0
+        pending_eof = false
+        progressed = true
+        if chunk_eof {
+          write_shutdown_sent = true
+          station_vmm::dom0_stream_shutdown_write(conn)
+          break
+        }
+      }
+    }
+    if write_failed || stop.load() != 0 || !stream_session.is_gen_open(conn_gen) || stream.is_closed() {
+      break
+    }
+    if dom0_eof && write_shutdown_sent && !has_pending && !stream.has_pending_inbox() {
+      break
+    }
+
+    // 2. Read from dom0 -> Cloud only when local_send_credit > 0 (strict backpressure).
+    if !dom0_eof {
+      let avail = stream.local_send_credit()
+      if avail > 0 {
+        let max_read = if avail > 16384 { 16384 } else { avail }
+        let read_wait = if has_pending { 2 } else { 15 }
+        let read_res = station_vmm::dom0_stream_read_once(w, conn, max_read, read_wait)
+        match read_res {
+          Ok(None) => {
+            dom0_eof = true
+            let _ = stream.try_consume_local_credit_with_eof(0, true)
+            let _ = stream_session.send_stream_message(
+              conn_gen,
+              vmm_stream_data_frame_message(id, Bytes::new(0), true, seq),
+            )
+            seq = seq + 1L
+            if write_shutdown_sent && !has_pending && !stream.has_pending_inbox() {
+              break
+            }
+          }
+          Ok(Some(chunk_imm)) => {
+            progressed = true
+            let chunk = chunk_imm.to_bytes()
+            match stream.try_consume_local_credit_with_eof(chunk.length(), false) {
+              Ok(_) => {
+                let _ = stream_session.send_stream_message(
+                  conn_gen,
+                  vmm_stream_data_frame_message(id, chunk, false, seq),
+                )
+                seq = seq + 1L
+              }
+              Err(_) => ()
+            }
+          }
+          Err(false) => ()
+          Err(true) => {
+            if !stream.is_closed() {
+              let _ = stream_session.vmm_streams.close_instance(id, conn_gen, inst_id, "dom0_read_failed")
+              let _ = stream_session.send_stream_message(
+                conn_gen,
+                vmm_stream_error_eof_message(id, "dom0_read_failed"),
+              )
+            }
+            break
+          }
+        }
+      } else if !progressed {
+        stream.wait_event(15L)
+      }
+    } else if !progressed && !has_pending {
+      stream.wait_event(15L)
+    }
+  }
+  stream.close("closed")
+  let _ = stream_session.vmm_streams.close_instance(id, conn_gen, inst_id, "closed")
+  station_vmm::dom0_stream_close(w, conn)
+}
+
+/// Open a bidirectional credit-flow-controlled VMM stream directly against the
+/// embedded `station_vmm` `dom0` endpoint (`carrier.sock` `OpenVsock(8180/8183)`
+/// or Linux `dom0` socket) and start its background pump thread.
+///
+/// Admission order: validates parameters and reserves 1 of 8 stream slots BEFORE
+/// dialing `dom0` / sending `StreamExec`, rolling back immediately on failure so
+/// capacity exhaustion never launches a remote command.
+pub fn execute_vmm_stream_open(
+  w : World,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  id : String,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let svc = match stream_session.vmm_service() {
+    Some(s) if s.is_ready() => s
+    _ => return Err("embedded vmm host is not ready")
+  }
+  let kind = match json::obj_get(params, "kind") {
+    Some(v) => json::as_str(v).unwrap_or("")
+    None => ""
+  }
+  if kind == "" {
+    return Err("kind is required")
+  }
+  let _ = station_vmm::validate_dom0_stream_params(kind, params)?
+  let registration_id = match json::obj_get(params, "registration_id") {
+    Some(v) => json::as_str(v).unwrap_or("")
+    None => svc.registration_id
+  }
+  let local_initial_credit = match json::obj_get(params, "initial_credit") {
+    Some(v) => {
+      let n = json::as_int(v).unwrap_or(station_vmm::VMM_STREAM_DEFAULT_CREDIT.to_int64())
+      if n >= 1L && n <= station_vmm::VMM_STREAM_MAX_CREDIT.to_int64() {
+        n.to_int()
+      } else {
+        return Err("invalid initial_credit")
+      }
+    }
+    None => station_vmm::VMM_STREAM_DEFAULT_CREDIT
+  }
+  let peer_initial_credit = station_vmm::VMM_STREAM_DEFAULT_CREDIT
+
+  // 1. Reserve stream admission slot BEFORE dialing dom0 or launching StreamExec.
+  let stream = stream_session.vmm_streams.open(
+    id,
+    conn_gen,
+    registration_id,
+    kind,
+    peer_initial_credit,
+    local_initial_credit,
+  )?
+  let inst_id = stream.instance_id
+
+  // 2. Dial dom0 and perform mandatory StreamExec/StreamLogs handshake; propagate both
+  //    process `stop` and per-stream `cancel_flag` so disconnect/close cancels immediately.
+  let conn = match station_vmm::open_dom0_stream_for_params(
+    w,
+    svc,
+    kind,
+    params,
+    Some(stop),
+    Some(stream.cancel_flag),
+  ) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = stream_session.vmm_streams.close_instance(id, conn_gen, inst_id, "open_failed")
+      return Err(e)
+    }
+  }
+  if stop.load() != 0 || stream.is_closed() || !stream_session.is_gen_open(conn_gen) {
+    let _ = stream_session.vmm_streams.close_instance(id, conn_gen, inst_id, "cancelled_during_open")
+    station_vmm::dom0_stream_close(w, conn)
+    return Err("stream cancelled during open")
+  }
+
+  let tw = w
+  let ts = stream_session
+  let tstream = stream
+  let tstop = stop
+  let tconn = conn
+  match thread::start(fn() {
+    run_vmm_stream_pump(tw, ts, tstream, tconn, conn_gen, tstop)
+  }) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = stream_session.vmm_streams.close_instance(id, conn_gen, inst_id, "pump_spawn_failed")
+      station_vmm::dom0_stream_close(w, conn)
+      return Err("failed to spawn vmm stream pump: " + e.to_string())
+    }
+  }
+  Ok(
+    json::JsonValue::JObj([
+      json::field("ok", json::JsonValue::JBool(true)),
+      json::field("stream_id", json::JsonValue::JStr(id)),
+      json::field("kind", json::JsonValue::JStr(kind)),
+      json::field("initial_credit", json::JsonValue::JInt(peer_initial_credit.to_int64())),
+    ]),
+  )
 }
 
 pub fn StreamSession::is_gen_open(self : StreamSession, conn_gen : Int64) -> Bool {
@@ -617,7 +1178,12 @@ pub fn StreamSession::send_stream_message(
           metadata_scope: None,
           metadata_access: None,
           metadata_version: None,
+          metadata_revoke_epoch: None,
           task_lease: 0,
+          index_token: 0L,
+          index_revoke_epoch: 0L,
+          index_req_id: "",
+          index_deadline_us: 0L,
           metadata_task_models: None,
         },
       )
@@ -630,11 +1196,64 @@ pub fn StreamSession::send_stream_message(
           metadata_scope: None,
           metadata_access: None,
           metadata_version: None,
+          metadata_revoke_epoch: None,
           task_lease: 0,
+          index_token: 0L,
+          index_revoke_epoch: 0L,
+          index_req_id: "",
+          index_deadline_us: 0L,
           metadata_task_models: None,
         },
       )
     }
+  })
+  self.wake_active()
+  Ok(())
+}
+
+/// Enqueue a `vmm_credit` JSON stream frame directly so `"stream":{"channel":"vmm_credit","credit":N}`
+/// preserves `"credit"` on the wire (`encode_stream_obj` only emits channel/data/eof/seq).
+pub fn StreamSession::send_vmm_credit_frame(
+  self : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  credit : Int,
+) -> Result[Unit, String] {
+  let open = self.meta.with_lock(fn(m) { m.conn_open && m.active_gen == conn_gen })
+  if !open {
+    return Err("connection closed")
+  }
+  let txt = json::stringify(
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+      json::field(
+        "stream",
+        json::JsonValue::JObj([
+          json::field("channel", json::JsonValue::JStr("vmm_credit")),
+          json::field("credit", json::JsonValue::JInt(credit.to_int64())),
+        ]),
+      ),
+    ]),
+  )
+  self.outbound.with_lock(fn(q) {
+    q.push(
+      OutboundFrame::{
+        conn_gen: conn_gen,
+        text: txt,
+        binary: None,
+        metadata_scope: None,
+        metadata_access: None,
+        metadata_version: None,
+        metadata_revoke_epoch: None,
+        task_lease: 0,
+        index_token: 0L,
+        index_revoke_epoch: 0L,
+        index_req_id: "",
+        index_deadline_us: 0L,
+        metadata_task_models: None,
+      },
+    )
   })
   self.wake_active()
   Ok(())
@@ -963,6 +1582,7 @@ pub fn StreamSession::abort_pending_writes_for_scope(
     let _ = self.send_stream_message(pending.conn_gen, stream_error_done_message(id, msg_reason))
   }
   self.tunnels.finish_all(w, self, SCOPE_ABORT_TUNNEL_REASON, true)
+  let _ = self.vmm_streams.close_all("vmm_scope_forbidden")
 }
 
 /// Non-blockingly abort all pending writes AND wake every blocked ACK waiter (disconnect / shutdown).
@@ -998,6 +1618,7 @@ pub fn StreamSession::abort_pending_transfers(self : StreamSession, w : World, r
     let _ = wt.ch.send(wake_reason)
   }
   self.tunnels.finish_all(w, self, SOCKET_CLOSED_TUNNEL_REASON, false)
+  let _ = self.vmm_streams.close_all(wake_reason)
 }
 
 fn stream_seq_i64(seq : host_runtime::StreamSeq) -> Int64 {
@@ -1284,6 +1905,14 @@ pub fn dispatch_incoming_stream_frame_async(
     )
     return
   }
+  if is_vmm_stream_channel(channel) {
+    let _ = stream_session.route_vmm_stream_frame(
+      conn_gen,
+      scope_state.current_scope() == SCOPE_LOCAL_FILE_READ,
+      msg,
+    )
+    return
+  }
   if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
     // Per-frame gate: a frame received after a scope downgrade cannot write.
     stream_session.finish_pending_write_for_gen(w, conn_gen, id)
@@ -1369,6 +1998,14 @@ pub fn handle_incoming_stream_frame(
   if is_tunnel_channel(channel) {
     let _ = stream_session.route_tunnel_frame(
       w,
+      conn_gen,
+      scope_state.current_scope() == SCOPE_LOCAL_FILE_READ,
+      msg,
+    )
+    return
+  }
+  if is_vmm_stream_channel(channel) {
+    let _ = stream_session.route_vmm_stream_frame(
       conn_gen,
       scope_state.current_scope() == SCOPE_LOCAL_FILE_READ,
       msg,

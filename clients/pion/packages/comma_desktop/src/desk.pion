@@ -35,7 +35,7 @@ extern "C" fn comma_audio_play_wav(path : Ptr) -> Int
 ///|
 /// The files the desktop keeps in its data directory beside the core's cache and vault (and its recordings,
 /// `recording-<n>.wav`; `mac-apps` holds the Mac apps' switches, mac_apps_host.pion): what a reset removes.
-pub let DESK_FILES : ImmArray[String] = ImmArray::from_array(["desktop-prefs.json", "site-permissions.json", "mac-apps", "computer-use"])
+pub let DESK_FILES : ImmArray[String] = ImmArray::from_array(["desktop-prefs.json", "site-permissions.json", "mac-apps", "computer-use", "local-sandbox.json", "vmm"])
 
 ///|
 /// What the desk worker is asked.
@@ -67,8 +67,8 @@ pub enum DeskCmd {
   Play(String)
   // (candidate userData dirs, workspace_id): read Electron/Pion connector device identity off the render thread.
   ReadLocalDevice(ImmArray[String], String)
-  // Persistent AirDrop receiver (`opendropkit receive --name ... --require-approval`): (prog, name, receive_dir, identity_dir)
-  AirDropStart(String, String, String, String)
+  // Persistent in-process AirDrop receiver: (name, receive_dir, identity_dir)
+  AirDropStart(String, String, String)
   AirDropStop
   // Persistent NotchHost child process: (prog)
   NotchStart(String)
@@ -280,7 +280,7 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
       }
     }
     // (the receiver is the nearby host's (`DeskHost::airdrop_to`, nearby_host.pion): a desk without one has none to start)
-    DeskCmd::AirDropStart(_, _, _, _) => emit(DeskEv::AirDropResult("", false))
+    DeskCmd::AirDropStart(_, _, _) => emit(DeskEv::AirDropResult("", false))
     DeskCmd::AirDropStop => emit(DeskEv::AirDropResult("", true))
     DeskCmd::NotchStart(prog) => {
       emit(DeskEv::NotchResult(prog, true))
@@ -694,6 +694,7 @@ pub struct DeskHost {
   pub book : comma_host::WindowBook
   pub sites : comma_host::SitePermissions
   pub awake : AwakeGuard
+  pub mut airdrop_available : Bool
   pub mut airdrop_active_key : String
   mut airdrop_pending_key : String
   // (who runs the AirDrop receiver: the nearby host; none, the desk worker says it has none)
@@ -769,6 +770,7 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     book,
     sites: comma_host::SitePermissions::new(),
     awake: match awake { Some(a) => a; None => AwakeGuard::new() },
+    airdrop_available: airdrop_supported(),
     airdrop_active_key: "",
     airdrop_pending_key: "",
     airdrop_to: None,
@@ -1266,8 +1268,8 @@ fn DeskHost::airdrop_cmd(self : DeskHost, cmd : DeskCmd) -> Unit {
 }
 
 ///|
-/// Reconciles persistent `opendropkit receive --name <name> --model Comma ... --require-approval` child process with
-/// current preferences & probed helper path. Called on toggle, rename, AND cold-start recovery (`Loaded` / `Probed`).
+/// Reconciles persistent in-process AirDrop receiver (`comma_airdrop` + `apple_network`) with
+/// current preferences. Called on toggle, rename, AND cold-start recovery (`Loaded` / `Probed`).
 pub fn DeskHost::apply_airdrop_state(self : DeskHost) -> Unit {
   let p = signals::untracked(fn() { self.prefs.get() })
   if !p.show_in_airdrop {
@@ -1278,33 +1280,32 @@ pub fn DeskHost::apply_airdrop_state(self : DeskHost) -> Unit {
     }
     return
   }
-  let prog = self.helper_program("opendropkit")
-  if prog == "" {
-    // (no OpenDropKit here: no AirDrop receiver, the preference untouched)
+  if !self.airdrop_available {
+    // (platform without native AirDrop transport: no AirDrop receiver, preference untouched)
     self.airdrop_active_key = ""
     self.airdrop_pending_key = ""
     return
   }
   let name = self.effective_airdrop_name(p.airdrop_name)
-  let key = prog + "\n" + name
+  let key = name
   // Only mark `airdrop_active_key` when worker confirms `DeskEv::AirDropResult(key, true)`.
   if self.airdrop_active_key != key && self.airdrop_pending_key != key {
     self.airdrop_pending_key = key
     let base_dir = if self.dir != "" { self.dir + "/airdrop" } else { "/tmp/comma-airdrop" }
-    self.airdrop_cmd(DeskCmd::AirDropStart(prog, name, base_dir + "/received", base_dir + "/identity"))
+    self.airdrop_cmd(DeskCmd::AirDropStart(name, base_dir + "/received", base_dir + "/identity"))
   }
 }
 
 ///|
-/// macOS General › Show in AirDrop (P1-148): persists preference and starts/stops persistent `opendropkit receive`.
+/// macOS General › Show in AirDrop (P1-148): persists preference and starts/stops persistent in-process AirDrop receiver.
 pub fn DeskHost::set_show_in_airdrop(self : DeskHost, on : Bool) -> Unit {
   self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, show_in_airdrop: on } })
   self.apply_airdrop_state()
 }
 
 ///|
-/// macOS General › AirDrop device name (P1-148): persists custom device name ("" = default) and restarts `opendropkit`
-/// with the new `--name` when active.
+/// macOS General › AirDrop device name (P1-148): persists custom device name ("" = default) and restarts AirDrop receiver
+/// with the new display name when active.
 pub fn DeskHost::set_airdrop_name(self : DeskHost, name : String) -> Unit {
   // (`airDropNameSchema`: one it refuses is not kept, the name in effect left as it is)
   let clean = if comma_app_state::airdrop_name_typed(name) == "" {
@@ -1430,6 +1431,7 @@ pub fn DeskHost::reset(self : DeskHost, done~ : () -> Unit = fn() { () }) -> Boo
   for f in self.closers {
     f()
   }
+  compute_node_stop_for_reset()
   // (the browser's data, every partition of it, while `browserPartitions` still names them)
   drop_all_browser_partitions(self.bridge)
   // (the session: revoked at the server, the vault's entry let go, the account's cache with it)

@@ -101,7 +101,6 @@ function makeMacBundle(root, { full = false, badSleepGuardProg = false, helpers 
     writeFile(join(res, "node/bin/node"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "station/main.js"), "export {};\n");
     writeFile(join(res, "native/darwin/arm64/synch"), "#!/bin/sh\n", { exec: true });
-    writeFile(join(res, "native/darwin/arm64/opendropkit"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "native/macos/CommaSleepGuard"), "#!/bin/sh\n", { exec: true });
     if (helpers) {
       writeFile(join(res, "native/darwin/arm64/NotchHost"), "#!/bin/sh\n", { exec: true });
@@ -267,7 +266,6 @@ test("check-package-bundle: macOS default mode stays lightweight while --staging
     assert.notEqual(lightStrict.status, 0);
     assert.match(lightStrict.stderr, /comma-station launcher/);
     assert.match(lightStrict.stderr, /synch \(arm64\)/);
-    assert.match(lightStrict.stderr, /opendropkit \(arm64\)/);
     assert.match(lightStrict.stderr, /CommaSleepGuard daemon/);
 
     const full = makeMacBundle(join(root, "full"), { full: true });
@@ -515,13 +513,10 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
     chmodSync(synchBin, 0o755);
     const extraDaemonArgs = [];
     if (process.platform === "darwin") {
-      const odk = join(root, "opendropkit");
       const sg = join(root, "CommaSleepGuard");
-      copyFileSync(hostBin, odk);
-      chmodSync(odk, 0o755);
       copyFileSync(hostBin, sg);
       chmodSync(sg, 0o755);
-      extraDaemonArgs.push("--opendropkit", odk, "--sleep-guard", sg);
+      extraDaemonArgs.push("--sleep-guard", sg);
     }
     for (const [channel, appName, plistName] of [
       ["staging", "Comma Staging.app", "surf.comma.desktop.pion.staging.sleep-guard.plist"],
@@ -551,7 +546,6 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       assert.match(ok.stdout, /^synch \d+$/m);
       assert.match(ok.stdout, /^comma_station \d+$/m);
       if (process.platform === "darwin") {
-        assert.match(ok.stdout, /^opendropkit \d+$/m);
         assert.match(ok.stdout, /^sleep_guard \d+$/m);
         const appDir = join(outDir, appName);
         assert.equal(existsSync(appDir), true, `expected ${appName}`);
@@ -589,7 +583,7 @@ const ELECTRON_INFO_PLIST_USAGE = {
   NSAudioCaptureUsageDescription: "Comma records meeting audio playing on this Mac so it can transcribe and summarize it.",
   NSBluetoothAlwaysUsageDescription: "Comma uses Bluetooth to connect devices you choose in mini-apps, set up Comma devices, and sign in with a passkey from your phone.",
   NSBluetoothPeripheralUsageDescription: "This app needs access to Bluetooth",
-  NSBonjourServices: ["_comma-nearby._tcp"],
+  NSBonjourServices: ["_comma-nearby._tcp", "_airdrop._tcp"],
   NSCalendarsFullAccessUsageDescription: "When you turn on Calendar in Plugins, Comma's Agent can read and create events for you.",
   NSCameraUsageDescription: "Websites you allow can use your camera for video meetings.",
   NSContactsUsageDescription: "When you turn on Contacts in Plugins, Comma's Agent can look up people's phone numbers and email addresses for you.",
@@ -910,6 +904,145 @@ test("unified-win-archive.py: what Velopack puts in current\\, its own programs 
     assert.notEqual(refused.status, 0);
     assert.match(refused.stderr, /no invar-updater\.exe/);
     assert.notEqual(make(pack("unsafe.nupkg", { ...app, "lib/app/../../x": "x" })).status, 0);
+
+    // Mixed ZIP_DEFLATED, ZIP_STORED, non-ASCII UTF-8 filenames, and data-descriptor (0x8) fallback.
+    const mixedNupkg = join(root, "mixed.nupkg");
+    const mixedOut = join(root, "mixed-out.zip");
+    const buildMixed = spawnSync("python3", ["-c", `
+import struct, sys, zlib, zipfile
+nupkg_path = sys.argv[1]
+with zipfile.ZipFile(nupkg_path, "w") as z:
+    zi_def = zipfile.ZipInfo("lib/app/comma-staging.exe", (2026, 12, 30, 12, 0, 0))
+    zi_def.compress_type = zipfile.ZIP_DEFLATED
+    z.writestr(zi_def, b"deflated-exe-" * 2000)
+
+    zi_sto = zipfile.ZipInfo("lib/app/sq.version", (2026, 12, 30, 12, 0, 0))
+    zi_sto.compress_type = zipfile.ZIP_STORED
+    z.writestr(zi_sto, b"2.0.0-pion.99")
+
+    zi_upd = zipfile.ZipInfo("lib/app/invar-updater.exe", (2026, 12, 30, 12, 0, 0))
+    zi_upd.compress_type = zipfile.ZIP_DEFLATED
+    z.writestr(zi_upd, b"updater-body-" * 500)
+
+    zi_utf8 = zipfile.ZipInfo("lib/app/resources/\\u4e2d\\u6587-\\u03b1.txt", (2026, 12, 30, 12, 0, 0))
+    zi_utf8.compress_type = zipfile.ZIP_DEFLATED
+    z.writestr(zi_utf8, "UTF-8 \\u5185\\u5bb9".encode("utf-8"))
+
+    zi_empty = zipfile.ZipInfo("lib/app/resources/empty.bin", (2026, 12, 30, 12, 0, 0))
+    zi_empty.compress_type = zipfile.ZIP_STORED
+    z.writestr(zi_empty, b"")
+
+    # Entry with data-descriptor flag (0x8) and zeroed local header sizes: forces fallback path.
+    dd_name = b"lib/app/resources/build.json"
+    dd_payload = b'{"channel":"staging","fallback":true}'
+    dd_crc = zlib.crc32(dd_payload) & 0xFFFFFFFF
+    co = zlib.compressobj(6, zlib.DEFLATED, -zlib.MAX_WBITS)
+    dd_comp = co.compress(dd_payload) + co.flush()
+    dd_offset = z.fp.tell()
+    local_hdr = struct.pack("<4s5H3I2H", b"PK\\x03\\x04", 20, 0x8, zipfile.ZIP_DEFLATED, 0, 0, 0, 0, 0, len(dd_name), 0)
+    z.fp.write(local_hdr + dd_name + dd_comp + struct.pack("<4s3I", b"PK\\x07\\x08", dd_crc, len(dd_comp), len(dd_payload)))
+    zi_dd = zipfile.ZipInfo("lib/app/resources/build.json", (1980, 1, 1, 0, 0, 0))
+    zi_dd.compress_type = zipfile.ZIP_DEFLATED
+    zi_dd.flag_bits = 0x8
+    zi_dd.CRC = dd_crc
+    zi_dd.compress_size = len(dd_comp)
+    zi_dd.file_size = len(dd_payload)
+    zi_dd.header_offset = dd_offset
+    z.filelist.append(zi_dd)
+    z.NameToInfo[zi_dd.filename] = zi_dd
+    z._didModify = True
+    z.start_dir = z.fp.tell()
+`, mixedNupkg], { encoding: "utf8" });
+    assert.equal(buildMixed.status, 0, buildMixed.stderr);
+
+    const runMixed = spawnSync("python3", [join(scriptsDir, "unified-win-archive.py"), mixedNupkg, "comma-staging.exe", mixedOut], { encoding: "utf8" });
+    assert.equal(runMixed.status, 0, runMixed.stderr);
+
+    // Verify integrity via Python testzip(), exact bytes vs source, compression types preserved, and UTF-8 flag.
+    const verifyMixed = spawnSync("python3", ["-c", `
+import sys, zipfile
+src_p, out_p = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(src_p) as s, zipfile.ZipFile(out_p) as o:
+    assert o.testzip() is None, "testzip failed"
+    want = {e.filename[len("lib/app/"):]: (s.read(e), e.compress_type, e.flag_bits) for e in s.infolist() if e.filename.startswith("lib/app/")}
+    got = {e.filename: (o.read(e), e.compress_type, e.flag_bits) for e in o.infolist()}
+    assert set(got) == set(want), (sorted(got), sorted(want))
+    for name in want:
+        assert got[name][0] == want[name][0], f"content mismatch: {name}"
+    assert got["sq.version"][1] == zipfile.ZIP_STORED
+    assert got["resources/empty.bin"][1] == zipfile.ZIP_STORED
+    assert got["comma-staging.exe"][1] == zipfile.ZIP_DEFLATED
+    assert got["resources/build.json"][1] == zipfile.ZIP_DEFLATED
+    assert (got["resources/build.json"][2] & 0x8) == 0
+    assert (got["resources/\\u4e2d\\u6587-\\u03b1.txt"][2] & 0x800) == 0x800
+`, mixedNupkg, mixedOut], { encoding: "utf8" });
+    assert.equal(verifyMixed.status, 0, verifyMixed.stderr);
+
+    if (spawnSync("unzip", ["-v"], { encoding: "utf8" }).status === 0) {
+      const unzipTest = spawnSync("unzip", ["-t", mixedOut], { encoding: "utf8" });
+      assert.equal(unzipTest.status, 0, unzipTest.stderr + unzipTest.stdout);
+    }
+
+    // Unsupported compress_type (ZIP_BZIP2) must gracefully fall back without corrupt output.
+    const fallbackOut = join(root, "fallback-out.zip");
+    const bzipNupkg = join(root, "bzip.nupkg");
+    const makeBzip = spawnSync("python3", ["-c", `
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    for n, d, ct in [
+        ("lib/app/comma-staging.exe", b"exe-data", zipfile.ZIP_DEFLATED),
+        ("lib/app/sq.version", b"2.0.0", zipfile.ZIP_BZIP2),
+        ("lib/app/invar-updater.exe", b"upd", zipfile.ZIP_DEFLATED),
+        ("lib/app/resources/build.json", b"{}", zipfile.ZIP_DEFLATED),
+    ]:
+        zi = zipfile.ZipInfo(n, (2026, 12, 30, 12, 0, 0))
+        zi.compress_type = ct
+        z.writestr(zi, d)
+`, bzipNupkg], { encoding: "utf8" });
+    if (makeBzip.status === 0) {
+      const runBzip = spawnSync("python3", [join(scriptsDir, "unified-win-archive.py"), bzipNupkg, "comma-staging.exe", fallbackOut], { encoding: "utf8" });
+      assert.equal(runBzip.status, 0, runBzip.stderr);
+      const checkBzip = spawnSync("python3", ["-c", `
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as o:
+    assert o.testzip() is None
+    assert o.read("sq.version") == b"2.0.0"
+    assert o.getinfo("sq.version").compress_type == zipfile.ZIP_DEFLATED
+`, fallbackOut], { encoding: "utf8" });
+      assert.equal(checkBzip.status, 0, checkBzip.stderr);
+    }
+
+    // Mismatched local header CRC/size forces fallback rather than emitting a corrupt raw stream.
+    const mismatchNupkg = join(root, "mismatch.nupkg");
+    const mismatchOut = join(root, "mismatch-out.zip");
+    const makeMismatch = spawnSync("python3", ["-c", `
+import struct, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    for n, d in [
+        ("lib/app/comma-staging.exe", b"exe-data"),
+        ("lib/app/sq.version", b"2.0.0"),
+        ("lib/app/invar-updater.exe", b"upd"),
+        ("lib/app/resources/build.json", b"{}"),
+    ]:
+        zi = zipfile.ZipInfo(n, (2026, 12, 30, 12, 0, 0))
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(zi, d)
+# Flip local header CRC field while keeping central-directory CRC valid: raw copy rejects and falls back.
+data = bytearray(open(sys.argv[1], "rb").read())
+assert data[:4] == b"PK\\x03\\x04"
+data[14] ^= 0xFF
+open(sys.argv[1], "wb").write(data)
+`, mismatchNupkg], { encoding: "utf8" });
+    assert.equal(makeMismatch.status, 0, makeMismatch.stderr);
+    const runMismatch = spawnSync("python3", [join(scriptsDir, "unified-win-archive.py"), mismatchNupkg, "comma-staging.exe", mismatchOut], { encoding: "utf8" });
+    assert.equal(runMismatch.status, 0, runMismatch.stderr);
+    const checkMismatch = spawnSync("python3", ["-c", `
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as o:
+    assert o.testzip() is None
+    assert o.read("comma-staging.exe") == b"exe-data"
+`, mismatchOut], { encoding: "utf8" });
+    assert.equal(checkMismatch.status, 0, checkMismatch.stderr);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

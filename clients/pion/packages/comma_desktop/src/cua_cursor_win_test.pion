@@ -1,0 +1,1017 @@
+// Windows AI floating cursor unit tests:
+// 1) Pure `cua_cursor_runway(work, scale)` geometry vectors across standard, 4K HiDPI (100/125/150/200/300%),
+//    ultrawide, short screens, and negative-coordinate secondary monitors.
+// 2) Arrow polygon, single-source SVG generation, window spec routing (`what="quick-cua-cursor:main"`), and animation
+//    curve 1:1 parity against `cua_cursor_mac.m`.
+// 3) Real `comma_host/src/windows.pion` registration & lookup routing with `ui::Tester::tree(..., windows_beside=true)`
+//    verifying zero prefix collision with `"quick-cua"`, strictly 1 capsule mount, first-frame `Arrive` delivery, and
+//    real per-HWND `pixel_scale()` -> `on_window_scale` re-framing across 100/125/150/200%.
+// 4) Fake-port `CuaCursorHost` state machine: show, settle, close(fly=true/false), mid-leave re-show reusing confirmed
+//    HWND exclusion (never calling `set_exclude_from_capture` while visible), hidden-first re-verification & denial
+//    call ordering, mixed-DPI left secondary monitor `(-3840,0,3840,2080)`, mid-flight dynamic reduced-motion toggle,
+//    generation stale-timer defense, fail-closed refusal, display change, and shutdown (`moved_while_visible == 0`).
+// 5) Real display-period `Tester::frame_as_host()` verification (no `set_self_drive`): active flight frames with
+//    changing presented instances and zero relayout (`laid/made/let_go/measured == 0`), 0 drawn frames over 2000 ms
+//    at rest, plus leave and mid-flight interrupt coverage.
+
+import "comma_app"
+import "comma_host"
+import "signals"
+import "ui"
+import "view"
+
+fn cua_approx(a : Double, b : Double, eps : Double) -> Bool {
+  (a - b).abs() <= eps
+}
+
+fn cua_is_pixel_aligned(v : Double, s : Double) -> Bool {
+  let px = v * s
+  (px - px.round()).abs() <= 0.0001
+}
+
+fn cua_index_of_prefix(log : Array[String], prefix : String, start~ : Int = 0) -> Int {
+  for i in start..<log.length() {
+    if log[i].starts_with(prefix) {
+      return i
+    }
+  }
+  -1
+}
+
+test "cua_cursor_runway: geometry vectors across 100/125/150/200% HiDPI, ultrawide, short screen, and negative secondary monitors" {
+  // 1) 1920x1080 (taskbar 40pt bottom -> work 1920x1040) @ 100%, 125%, 150%, 200%
+  for scale in [1.0, 1.25, 1.5, 2.0] {
+    let rw = cua_cursor_runway((0.0, 0.0, 1920.0, 1040.0), scale)
+    debug_assert(cua_is_pixel_aligned(rw.land_x, scale) && cua_is_pixel_aligned(rw.land_y, scale), "L pixel-aligned")
+    debug_assert(cua_is_pixel_aligned(rw.origin_x, scale) && cua_is_pixel_aligned(rw.origin_y, scale), "O pixel-aligned")
+    debug_assert(cua_is_pixel_aligned(rw.win_x, scale) && cua_is_pixel_aligned(rw.win_y, scale), "win origin pixel-aligned")
+    debug_assert(cua_is_pixel_aligned(rw.win_w, scale) && cua_is_pixel_aligned(rw.win_h, scale), "win size pixel-aligned")
+    let half_px = 0.5 / scale + 0.001
+    debug_assert(cua_approx(rw.land_x, 960.0, half_px) && cua_approx(rw.land_y, 520.0, half_px), "L at work center")
+    debug_assert(cua_approx(rw.origin_x, 960.0, half_px) && cua_approx(rw.origin_y, 995.0, half_px), "O at pill center (bottom - 45)")
+    let d = rw.origin_y - rw.land_y
+    debug_assert(cua_approx(rw.ctrl_x, rw.land_x - 0.22 * d, 0.01), "control point shifts left by 0.22*D")
+    debug_assert(cua_approx(rw.ctrl_y, (rw.origin_y + rw.land_y) * 0.5, 0.01), "control point centered vertically")
+    debug_assert(rw.local_land_x >= 32.0 && rw.win_w - rw.local_land_x >= 32.0, "horizontal margin around L >= 32")
+    let bulge_local_x = rw.local_land_x - 0.11 * d
+    debug_assert(bulge_local_x >= 32.0 - 0.001, "left margin around arc bulge >= 32")
+    debug_assert(rw.local_land_y >= 32.0 && rw.win_h - rw.local_origin_y >= 32.0, "vertical margin >= 32")
+    debug_assert(rw.win_w < 160.0 && rw.win_h < 600.0, "compact runway strip, not full-screen")
+  }
+
+  // 2) 150% DPI fractional center
+  let rw150 = cua_cursor_runway((0.0, 0.0, 1280.0, 693.0), 1.5)
+  debug_assert(cua_is_pixel_aligned(rw150.land_y, 1.5), "fractional work center snaps to 1.5x pixel grid")
+  debug_assert(cua_is_pixel_aligned(rw150.local_land_y, 1.5), "local L stays 1.5x pixel-aligned")
+
+  // 3) Ultrawide (3440x1400 @ 100%)
+  let rw_uw = cua_cursor_runway((0.0, 0.0, 3440.0, 1400.0), 1.0)
+  debug_assert(cua_approx(rw_uw.land_x, 1720.0, 0.01) && cua_approx(rw_uw.land_y, 700.0, 0.01), "ultrawide center")
+  debug_assert(rw_uw.win_w < 200.0, "ultrawide runway stays narrow")
+
+  // 4) Short & degenerate screens
+  let rw_short = cua_cursor_runway((0.0, 0.0, 800.0, 400.0), 1.0)
+  debug_assert(rw_short.win_w >= 64.0 && rw_short.win_h >= 64.0, "short screen valid positive runway")
+  debug_assert(rw_short.local_land_y >= 32.0 && rw_short.local_origin_y <= rw_short.win_h - 32.0, "short screen arc inside runway")
+  let rw_tiny = cua_cursor_runway((0.0, 0.0, 800.0, 80.0), 1.0)
+  debug_assert(rw_tiny.win_w >= 64.0 && rw_tiny.win_h >= 64.0, "degenerate short screen never yields non-positive size")
+  debug_assert(rw_tiny.local_land_y >= 32.0 && rw_tiny.local_origin_y >= 32.0, "degenerate points remain inside runway")
+
+  // 5) Negative-coordinate secondary monitors (left 4K @ 200% and top @ 200%)
+  let rw_left4k = cua_cursor_runway((-3840.0, 0.0, 3840.0, 2080.0), 2.0)
+  debug_assert(cua_approx(rw_left4k.land_x, -1920.0, 0.5) && cua_approx(rw_left4k.land_y, 1040.0, 0.5), "left 4K monitor center")
+  debug_assert(rw_left4k.win_x < -1920.0 && rw_left4k.local_land_x >= 32.0 && rw_left4k.local_land_x <= rw_left4k.win_w - 32.0, "left 4K local L in bounds")
+
+  let rw_top = cua_cursor_runway((0.0, -1440.0, 1920.0, 1400.0), 2.0)
+  debug_assert(cua_approx(rw_top.land_y, -740.0, 0.5) && rw_top.win_y < -740.0, "top negative monitor runway")
+  debug_assert(rw_top.local_land_y >= 32.0 && rw_top.local_origin_y <= rw_top.win_h - 32.0, "top monitor local points in bounds")
+
+  // 6) Non-positive scale sanitizes safely to 1.0.
+  let rw_zero_s = cua_cursor_runway((0.0, 0.0, 1920.0, 1040.0), 0.0)
+  debug_assert(rw_zero_s.scale == 1.0 && rw_zero_s.win_w > 64.0, "zero scale falls back to 1.0")
+}
+
+test "cua_cursor: macOS 1:1 arrow polygon, single-source SVG, window routing spec, and animation timing parity" {
+  // Arrow polygon 1:1 from cua_cursor_mac.m (Y-axis flipped) and single-source SVG generation.
+  let verts = comma_app::cua_cursor_arrow_vertices()
+  debug_assert(verts.length() == 4, "4 polygon vertices")
+  let u = 30.8 / 101.0
+  debug_assert(cua_approx(verts[0].0, 0.0, 0.0001) && cua_approx(verts[0].1, 0.0, 0.0001), "tip at (0,0)")
+  debug_assert(cua_approx(verts[1].0, 58.0 * u, 0.0001) && cua_approx(verts[1].1, 23.0 * u, 0.0001), "vertex 1")
+  debug_assert(cua_approx(verts[2].0, 30.0 * u, 0.0001) && cua_approx(verts[2].1, 33.0 * u, 0.0001), "vertex 2")
+  debug_assert(cua_approx(verts[3].0, 21.0 * u, 0.0001) && cua_approx(verts[3].1, 62.0 * u, 0.0001), "vertex 3")
+  debug_assert(cua_approx(comma_app::cua_cursor_outer_stroke_w, 5.28, 0.0001), "outer white stroke 5.28")
+  debug_assert(cua_approx(comma_app::cua_cursor_inner_stroke_w, 1.6, 0.0001), "inner blue stroke 1.6")
+  debug_assert(cua_approx(comma_app::cua_cursor_ripple_radius, 13.86, 0.0001), "ripple radius 13.86")
+
+  let path_d = comma_app::cua_cursor_arrow_path_d()
+  let svg = comma_app::cua_cursor_arrow_svg()
+  debug_assert(svg.contains("d=\"" + path_d + "\""), "SVG path generated directly from cua_cursor_arrow_vertices()")
+  debug_assert(path_d.starts_with("M0,0 L") && path_d.ends_with(" Z"), "closed polygon path starting at tip (0,0)")
+
+  // Window spec matches §3a exact keys AND routes to `"quick-cua-cursor"` (never colliding with `"quick-cua"`).
+  let rw = cua_cursor_runway((0.0, 0.0, 1920.0, 1040.0), 2.0)
+  let spec = cua_cursor_window_spec(rw)
+  debug_assert(spec.contains("\"what\":\"quick-cua-cursor:main\""), "what uses quick-cua-cursor prefix")
+  debug_assert(spec.contains("\"role\":\"quick-cua-cursor\""), "role")
+  debug_assert(comma_host::spec_what(spec) == "quick-cua-cursor:main", "comma_host::spec_what extracts cursor what")
+  debug_assert(comma_host::kind_of(comma_host::spec_what(spec)) == "quick-cua-cursor", "comma_host::kind_of routes to quick-cua-cursor, not quick-cua")
+  debug_assert(spec.contains("\"panel\":true") && spec.contains("\"clear\":true"), "panel & clear")
+  debug_assert(spec.contains("\"noActivate\":true") && spec.contains("\"level\":\"status\""), "noActivate & status level")
+  debug_assert(spec.contains("\"ignoresMouseEvents\":true") && spec.contains("\"excludeFromCapture\":true"), "click-through & capture excluded")
+  debug_assert(spec.contains("\"visible\":false") && spec.contains("\"minW\":1") && spec.contains("\"minH\":1"), "hidden on open & min 1x1")
+
+  // Analytical arrival curve samples: fade 140ms, arc 560ms, tilt keyframes, ripple 459..959ms.
+  let tl_in = comma_app::cua_cursor_transition(
+    comma_app::CuaCursorTimeline::{
+      kind: comma_app::CuaCursorTimelineKind::TlHidden,
+      runway: rw,
+      start_ms: 0.0,
+      end_ms: -1.0,
+      from_x: rw.local_land_x,
+      from_y: rw.local_land_y,
+      from_tilt: 0.0,
+      from_alpha: 0.0,
+    },
+    comma_app::CuaCursorAction::Arrive(rw, false),
+    0.0,
+  )
+  let s0 = comma_app::cua_cursor_sample(tl_in, 0.0)
+  let s70 = comma_app::cua_cursor_sample(tl_in, 70.0)
+  let s90 = comma_app::cua_cursor_sample(tl_in, 90.0)
+  let s140 = comma_app::cua_cursor_sample(tl_in, 140.0)
+  let s280 = comma_app::cua_cursor_sample(tl_in, 280.0)
+  let s459 = comma_app::cua_cursor_sample(tl_in, 459.0)
+  let s530 = comma_app::cua_cursor_sample(tl_in, 530.0)
+  let s560 = comma_app::cua_cursor_sample(tl_in, 560.0)
+  let s959 = comma_app::cua_cursor_sample(tl_in, 959.0)
+  debug_assert(cua_approx(s0.x, rw.local_origin_x, 0.01) && cua_approx(s0.y, rw.local_origin_y, 0.01), "t=0 starts at O")
+  debug_assert(cua_approx(s0.arrow_alpha, 0.0, 0.001) && cua_approx(s70.arrow_alpha, 0.5, 0.01) && cua_approx(s140.arrow_alpha, 1.0, 0.001), "140ms linear fade")
+  debug_assert(cua_approx(s0.tilt_rad, 0.32, 0.001), "t=0 tilt +18.3 deg")
+  debug_assert(s90.x < rw.local_land_x - 35.0 && s280.x < rw.local_land_x - 5.0, "flight arc bulges smoothly left")
+  debug_assert(cua_approx(s459.ripple_alpha, 0.0, 0.01) && s530.ripple_alpha > 0.5, "ripple blooms after 459ms")
+  debug_assert(cua_approx(s560.x, rw.local_land_x, 0.01) && cua_approx(s560.y, rw.local_land_y, 0.01) && cua_approx(s560.tilt_rad, 0.0, 0.001), "t=560 landed at L with tilt 0")
+  debug_assert(cua_approx(s959.ripple_alpha, 0.0, 0.001) && cua_approx(s959.arrow_alpha, 1.0, 0.001), "t=959 ripple finished and arrow at rest")
+
+  // Mid-flight interrupt at 200ms leaves straight from interrupted position back to O over 320ms.
+  let s200 = comma_app::cua_cursor_sample(tl_in, 200.0)
+  let tl_leave = comma_app::cua_cursor_transition(tl_in, comma_app::CuaCursorAction::Leave(false), 200.0)
+  let l0 = comma_app::cua_cursor_sample(tl_leave, 200.0)
+  let l112 = comma_app::cua_cursor_sample(tl_leave, 312.0)
+  let l320 = comma_app::cua_cursor_sample(tl_leave, 520.0)
+  debug_assert(cua_approx(l0.x, s200.x, 0.01) && cua_approx(l0.y, s200.y, 0.01) && cua_approx(l0.tilt_rad, s200.tilt_rad, 0.001), "leave starts at interrupted pose")
+  debug_assert(cua_approx(l112.arrow_alpha, 1.0, 0.01), "leave holds opacity through 35% (112ms)")
+  debug_assert(cua_approx(l320.x, rw.local_origin_x, 0.01) && cua_approx(l320.y, rw.local_origin_y, 0.01) && cua_approx(l320.arrow_alpha, 0.0, 0.001) && cua_approx(l320.tilt_rad, -0.32, 0.001), "leave ends at O with alpha 0 and -18.3 deg")
+}
+
+struct FakeCursorRig {
+  host : CuaCursorHost
+  log : Array[String]
+  mut clock : Int64
+  mut scale : Double
+  mut work : (Double, Double, Double, Double)
+  mut target_work : (Double, Double, Double, Double)
+  mut target_scale : Double
+  mut reduced : Bool
+  mut exclude_ok : Bool
+  mut next_wid : Int
+  mut open_wid : Int
+  mut currently_visible : Bool
+  mut moved_while_visible : Int
+  mut exclude_calls : Int
+  mut exclude_while_visible : Int
+  mut last_framed : Option[(Double, Double, Double, Double)]
+}
+
+fn make_fake_cursor_rig(
+  initial_scale~ : Double = 0.0,
+  initial_work~ : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0),
+  target_work~ : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0),
+  target_scale~ : Double = 0.0,
+) -> FakeCursorRig {
+  let rig_ref : signals::Ref[Option[FakeCursorRig]] = signals::ref_new(None)
+  let log : Array[String] = []
+  let ports = CuaCursorPorts::{
+    open: fn(spec : String) {
+      match rig_ref.v {
+        Some(r) => {
+          r.next_wid = r.next_wid + 1
+          r.open_wid = r.next_wid
+          r.currently_visible = false
+          r.log.push("open:" + r.open_wid.to_string() + ":" + comma_host::kind_of(comma_host::spec_what(spec)))
+          r.open_wid
+        }
+        None => 0
+      }
+    },
+    close: fn(wid : Int) {
+      match rig_ref.v {
+        Some(r) => {
+          r.log.push("close:" + wid.to_string())
+          if r.open_wid == wid {
+            r.open_wid = 0
+            r.currently_visible = false
+          }
+        }
+        None => ()
+      }
+    },
+    is_open: fn(wid : Int) {
+      match rig_ref.v {
+        Some(r) => wid != 0 && r.open_wid == wid
+        None => false
+      }
+    },
+    move_to_cursor: fn(wid : Int) {
+      match rig_ref.v {
+        Some(r) => {
+          if r.currently_visible {
+            r.moved_while_visible = r.moved_while_visible + 1
+          }
+          r.log.push("move:" + wid.to_string())
+          if r.target_work.2 > 0.0 && r.target_work.3 > 0.0 {
+            r.work = r.target_work
+          }
+          if r.target_scale > 0.0 {
+            r.scale = r.target_scale
+          }
+          true
+        }
+        None => false
+      }
+    },
+    full_area: fn(_wid : Int) {
+      match rig_ref.v {
+        Some(r) => r.work
+        None => (0.0, 0.0, 0.0, 0.0)
+      }
+    },
+    work_area: fn(_wid : Int) {
+      match rig_ref.v {
+        Some(r) => r.work
+        None => (0.0, 0.0, 0.0, 0.0)
+      }
+    },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) {
+      match rig_ref.v {
+        Some(r) => {
+          if r.currently_visible {
+            r.moved_while_visible = r.moved_while_visible + 1
+          }
+          r.last_framed = Some((x, y, w, h))
+          r.log.push("frame:" + wid.to_string() + ":" + x.round().to_int().to_string() + "," + y.round().to_int().to_string() + "," + w.round().to_int().to_string() + "," + h.round().to_int().to_string())
+        }
+        None => ()
+      }
+    },
+    set_visible: fn(wid : Int, vis : Bool) {
+      match rig_ref.v {
+        Some(r) => {
+          r.currently_visible = vis
+          r.log.push("vis:" + wid.to_string() + ":" + if vis { "1" } else { "0" })
+        }
+        None => ()
+      }
+    },
+    set_exclude_from_capture: fn(wid : Int, ex : Bool) {
+      match rig_ref.v {
+        Some(r) => {
+          r.exclude_calls = r.exclude_calls + 1
+          if r.currently_visible {
+            r.exclude_while_visible = r.exclude_while_visible + 1
+          }
+          r.log.push("exclude:" + wid.to_string() + ":" + if ex && r.exclude_ok { "ok" } else { "deny" })
+          ex && r.exclude_ok
+        }
+        None => false
+      }
+    },
+    window_scale: fn(_wid : Int) {
+      match rig_ref.v {
+        Some(r) => r.scale
+        None => 0.0
+      }
+    },
+    reduced_motion: fn() {
+      match rig_ref.v {
+        Some(r) => r.reduced
+        None => false
+      }
+    },
+    now_ms: fn() {
+      match rig_ref.v {
+        Some(r) => r.clock
+        None => 0L
+      }
+    },
+  }
+  let host = CuaCursorHost::new(ports)
+  let rig = FakeCursorRig::{
+    host,
+    log,
+    clock: 1000L,
+    scale: initial_scale,
+    work: initial_work,
+    target_work,
+    target_scale,
+    reduced: false,
+    exclude_ok: true,
+    next_wid: 10,
+    open_wid: 0,
+    currently_visible: false,
+    moved_while_visible: 0,
+    exclude_calls: 0,
+    exclude_while_visible: 0,
+    last_framed: None,
+  }
+  rig_ref.v = Some(rig)
+  rig
+}
+
+test "CuaCursorHost: lifecycle, same-HWND exclusion reuse, hidden-first reverify, dynamic reduced motion, fail-closed, display change, shutdown" {
+  let work_a = (0.0, 0.0, 1920.0, 1040.0)
+  let work_b = (-2560.0, 0.0, 2560.0, 1400.0)
+
+  // 1) Normal lifecycle: show -> settle -> close(fly=true) -> tick hides after 320ms.
+  let r = make_fake_cursor_rig(initial_scale=2.0, initial_work=work_a, target_work=work_a, target_scale=2.0)
+  debug_assert(r.host.show(work_a), "show succeeds")
+  debug_assert(r.exclude_calls == 1 && r.exclude_while_visible == 0, "capture exclusion verified once while hidden")
+  debug_assert(r.host.exclude_confirmed_wid == 11, "HWND exclusion cached")
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.visible && r.host.next_due() == 1959L, "arriving with 959ms settle")
+  r.clock = 1959L
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Resting && r.host.next_due() == -1L, "resting has no pending wakeups")
+  r.host.close(true)
+  let leave_gen = r.host.generation
+  debug_assert(r.host.state == CuaCursorState::Leaving && r.host.visible && r.host.next_due() == 2279L, "leaving for 320ms")
+  r.clock = 2278L
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Leaving && r.host.visible, "still visible before 320ms")
+  r.clock = 2279L
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Closed && !r.host.visible && r.host.next_due() == -1L, "hidden at 320ms")
+  debug_assert(!r.host.complete_timer(leave_gen), "expired timer generation ignored")
+
+  // 2) P1-2: Re-summon while Leaving (window visible) reuses confirmed HWND exclusion (NO exclude call on visible window!).
+  r.clock = 3000L
+  debug_assert(r.host.show(work_a), "warm re-show reuses window")
+  debug_assert(r.host.wid == 11 && r.exclude_calls == 1, "reuses warm HWND and confirmed capture exclusion")
+  r.clock = 3200L
+  r.host.close(true)
+  let stale_leave_gen = r.host.generation
+  debug_assert(r.host.state == CuaCursorState::Leaving && r.host.visible, "mid-arrival interrupt enters Leaving while visible")
+  r.clock = 3350L
+  debug_assert(r.host.show(work_a), "show during Leaving cancels leave")
+  debug_assert(r.exclude_calls == 1 && r.exclude_while_visible == 0, "re-summon while Leaving MUST NOT call set_exclude_from_capture on visible window")
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.visible, "re-arriving")
+  debug_assert(!r.host.complete_timer(stale_leave_gen), "stale leave timer rejected by generation guard")
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.visible, "cursor stays visible after stale timer")
+
+  // 3) P1-2: Forced re-verification while visible hides STRICTLY BEFORE calling set_exclude_from_capture; refusal stays Suppressed & hidden.
+  let mark = r.log.length()
+  r.exclude_ok = false
+  debug_assert(!r.host.reverify_capture_exclusion(), "reverify returns false on refusal")
+  let hide_idx = cua_index_of_prefix(r.log, "vis:11:0", start=mark)
+  let excl_idx = cua_index_of_prefix(r.log, "exclude:11:deny", start=mark)
+  let show_after = cua_index_of_prefix(r.log, "vis:11:1", start=mark)
+  debug_assert(hide_idx >= mark && excl_idx > hide_idx, "reverify hides strictly before calling set_exclude_from_capture")
+  debug_assert(show_after == -1 && r.exclude_while_visible == 0, "never calls exclude while visible and never re-shows after refusal")
+  debug_assert(r.host.state == CuaCursorState::Suppressed && !r.host.visible && r.host.exclude_confirmed_wid == 0, "Suppressed & hidden after refusal")
+
+  // Restore exclusion and verify invalidate + show while visible also hides first.
+  r.exclude_ok = true
+  r.clock = 4000L
+  debug_assert(r.host.show(work_a), "show recovers once exclusion succeeds while hidden")
+  debug_assert(r.host.visible && r.host.exclude_confirmed_wid == 11, "visible again with confirmed exclusion")
+  let mark2 = r.log.length()
+  r.host.invalidate_capture_exclusion()
+  r.exclude_ok = false
+  debug_assert(!r.host.show(work_a), "re-verify during show fails closed when refused")
+  let hide_idx2 = cua_index_of_prefix(r.log, "vis:11:0", start=mark2)
+  let excl_idx2 = cua_index_of_prefix(r.log, "exclude:11:deny", start=mark2)
+  debug_assert(hide_idx2 >= mark2 && excl_idx2 > hide_idx2 && r.exclude_while_visible == 0, "invalidated show hides before exclude")
+  debug_assert(cua_index_of_prefix(r.log, "vis:11:1", start=mark2) == -1 && r.host.state == CuaCursorState::Suppressed, "refusal never reveals")
+
+  // 4) Instant close(fly=false) and reduced motion 160ms in/out.
+  r.exclude_ok = true
+  r.clock = 4500L
+  debug_assert(r.host.show(work_a), "show ok")
+  r.host.close(false)
+  debug_assert(r.host.state == CuaCursorState::Closed && !r.host.visible && r.host.next_due() == -1L, "close(false) hides at 0ms")
+
+  r.reduced = true
+  r.clock = 5000L
+  debug_assert(r.host.show(work_a), "reduced show")
+  debug_assert(r.host.next_due() == 5160L, "reduced arrive settles at 160ms")
+  match r.host.cmd.untracked().action {
+    comma_app::CuaCursorAction::Arrive(_, true) => ()
+    _ => debug_assert(false, "reduced show sends in-place Arrive")
+  }
+  r.clock = 5160L
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Resting, "reduced resting")
+  r.host.close(true)
+  debug_assert(r.host.next_due() == 5320L, "reduced leave hides at 160ms")
+  r.clock = 5320L
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Closed && !r.host.visible, "reduced hidden at 160ms")
+
+  // 5) P2-1: Dynamic reduced-motion toggle mid-flight (`cua_cursor_mac.m` `motion:` parity).
+  r.reduced = false
+  r.clock = 6000L
+  debug_assert(r.host.show(work_a), "normal arrive starts")
+  let excl_before_toggle = r.exclude_calls
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.next_due() == 6959L, "normal 959ms arrival")
+  r.clock = 6200L
+  r.reduced = true
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.next_due() == 6360L, "mid-arrive reduced toggle snaps to 160ms in-place fade")
+  match r.host.cmd.untracked().action {
+    comma_app::CuaCursorAction::Arrive(_, true) => ()
+    _ => debug_assert(false, "mid-arrive reduced toggle emits in-place Arrive")
+  }
+  debug_assert(r.exclude_calls == excl_before_toggle, "mid-arrive reduced toggle reuses confirmed HWND exclusion")
+  // Toggle during Leaving -> immediate 0ms hide.
+  r.clock = 6360L
+  r.host.tick(r.clock)
+  r.host.close(true)
+  debug_assert(r.host.state == CuaCursorState::Leaving && r.host.visible, "leaving active")
+  r.reduced = false
+  r.clock = 6400L
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Closed && !r.host.visible && r.host.next_due() == -1L, "mid-leave reduced-motion toggle hides immediately")
+
+  // 6) Display / DPI change while visible: 0ms hide -> re-frame while hidden -> 160ms in-place fade-in at new L.
+  r.reduced = false
+  r.clock = 7000L
+  debug_assert(r.host.show(work_a), "show on monitor A")
+  r.clock = 8000L
+  r.host.tick(r.clock)
+  debug_assert(r.host.state == CuaCursorState::Resting, "resting on A")
+  r.host.on_display_changed(work_b, 1.5)
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.visible && r.host.next_due() == 8160L, "display change fades in place over 160ms")
+  match r.host.cmd.untracked().action {
+    comma_app::CuaCursorAction::Arrive(rw, true) => debug_assert(rw.scale == 1.5 && rw.win_x < -1280.0, "recomputed for new monitor & scale")
+    _ => debug_assert(false, "display change must use in-place fade, not re-fly")
+  }
+  debug_assert(r.moved_while_visible == 0, "window NEVER moved or resized while visible")
+
+  // 7) Shutdown closes window cleanly and clears confirmed exclusion.
+  r.host.shutdown()
+  debug_assert(r.host.wid == 0 && !r.host.visible && r.host.exclude_confirmed_wid == 0 && r.host.state == CuaCursorState::Closed, "shutdown closes window")
+
+  // 8) Fail-closed security red line on fresh HWND.
+  let rf = make_fake_cursor_rig(initial_scale=1.0, initial_work=work_a)
+  rf.exclude_ok = false
+  debug_assert(!rf.host.show(work_a), "show returns false when capture exclusion denied")
+  debug_assert(rf.host.state == CuaCursorState::Suppressed && !rf.host.visible, "Suppressed and hidden")
+  debug_assert(cua_index_of_prefix(rf.log, "vis:11:1") == -1, "fail-closed: set_visible(true) must NEVER be called when capture exclusion is refused")
+  rf.host.shutdown()
+}
+
+test "P1-1 mixed-DPI multi-monitor: 100/125/150/200% and left secondary (-3840,0,3840,2080) without pre-filled scale" {
+  // Scenario A: Main window at 100% (0,0,1920,1040); cursor on left 200% secondary (-3840,0,3840,2080).
+  // `window_scale` starts at 0.0 (UNKNOWN, NOT pre-filled!) until the first real backing-scale callback arrives.
+  let main_work = (0.0, 0.0, 1920.0, 1040.0)
+  let left_200_work = (-3840.0, 0.0, 3840.0, 2080.0)
+  let r = make_fake_cursor_rig(initial_scale=0.0, initial_work=main_work, target_work=left_200_work, target_scale=0.0)
+  debug_assert(r.host.show(left_200_work), "first open succeeds")
+  // First open MUST NOT skip set_frame by pre-caching creation spec, and MUST move hidden to target monitor first.
+  let move_idx = cua_index_of_prefix(r.log, "move:11")
+  let frame_idx = cua_index_of_prefix(r.log, "frame:11:")
+  let vis_idx = cua_index_of_prefix(r.log, "vis:11:1")
+  debug_assert(move_idx >= 0 && frame_idx > move_idx && vis_idx > frame_idx, "move -> frame -> reveal order strictly hidden")
+  debug_assert(r.host.last_work == left_200_work, "verified actual work area of left secondary monitor")
+  debug_assert(r.moved_while_visible == 0, "zero moves while visible on first open")
+
+  // Now the FIRST real backing-scale report (2.0) arrives from the mounted window (previously blocked by `prev > 0`!).
+  // R3 P1-3: initial DPI calibration MUST use `Reanchor(rw)` preserving the full 959 ms arrival flight + landing ripple
+  // (never downgrading 125/150/200% monitors to a 160 ms in-place fade).
+  let deferred : Array[() -> Unit] = []
+  r.host.on_window_scale(11, 2.0, fn(f) { deferred.push(f) })
+  debug_assert(deferred.length() == 1, "first real scale report (0 -> 2.0) MUST schedule re-frame, never dropped by prev > 0")
+  (deferred[0])()
+  let want_rw = cua_cursor_runway(left_200_work, 2.0)
+  let want_frame = (want_rw.win_x, want_rw.win_y, want_rw.win_w, want_rw.win_h)
+  debug_assert(r.host.last_scale == 2.0 && r.host.last_frame == Some(want_frame) && r.last_framed == Some(want_frame), "re-framed accurately to 200% left secondary runway")
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.next_due() == 1959L, "initial DPI calibration preserves full 959ms arrival deadline")
+  match r.host.cmd.untracked().action {
+    comma_app::CuaCursorAction::Reanchor(rw) => debug_assert(rw == want_rw, "initial DPI calibration emits Reanchor (not 160ms fade)")
+    _ => debug_assert(false, "initial DPI calibration must emit Reanchor, not Arrive(_, true)")
+  }
+  debug_assert(want_rw.win_x < -1920.0 && want_rw.local_land_x >= 32.0 && want_rw.local_land_x <= want_rw.win_w - 32.0, "no misplacement or clipping on negative left monitor")
+  debug_assert(r.moved_while_visible == 0, "re-frame on first real DPI report hides first (moved_while_visible == 0)")
+
+  // Subsequent runtime DPI switch AFTER initial calibration (2.0 -> 1.5) MUST still use 160ms in-place fade (`on_display_changed`).
+  let deferred2 : Array[() -> Unit] = []
+  r.host.on_window_scale(11, 1.5, fn(f) { deferred2.push(f) })
+  debug_assert(deferred2.length() == 1, "subsequent runtime DPI switch schedules re-frame")
+  (deferred2[0])()
+  debug_assert(r.host.state == CuaCursorState::Arriving && r.host.next_due() == 1160L, "runtime DPI switch after calibration uses 160ms in-place fade")
+  match r.host.cmd.untracked().action {
+    comma_app::CuaCursorAction::Arrive(rw, true) => debug_assert(rw.scale == 1.5, "runtime DPI switch emits Arrive(rw, true)")
+    _ => debug_assert(false, "runtime DPI switch must use Arrive(rw, true)")
+  }
+  r.host.shutdown()
+
+  // Scenario B: Matrix across 100%, 125%, 150%, 200% where real DPI arrives only after open (never pre-filled).
+  let cases : Array[((Double, Double, Double, Double), Double)] = [
+    ((0.0, 0.0, 1920.0, 1040.0), 1.0),
+    ((0.0, 0.0, 1536.0, 824.0), 1.25),
+    ((-2560.0, 0.0, 2560.0, 1400.0), 1.5),
+    ((-3840.0, 0.0, 3840.0, 2080.0), 2.0),
+  ]
+  for c in cases {
+    let (work, real_scale) = c
+    let rig = make_fake_cursor_rig(initial_scale=0.0, initial_work=main_work, target_work=work, target_scale=0.0)
+    debug_assert(rig.host.show(work), "show succeeds for scale " + real_scale.to_string())
+    let q : Array[() -> Unit] = []
+    rig.host.on_window_scale(11, real_scale, fn(f) { q.push(f) })
+    for f in q { f() }
+    let exp = cua_cursor_runway(work, real_scale)
+    let exp_frame = (exp.win_x, exp.win_y, exp.win_w, exp.win_h)
+    debug_assert(rig.host.last_scale == real_scale && rig.host.last_frame == Some(exp_frame), "cached frame matches runway at scale " + real_scale.to_string())
+    debug_assert(rig.last_framed == Some(exp_frame), "set_frame received exact runway at scale " + real_scale.to_string())
+    debug_assert(rig.host.state == CuaCursorState::Arriving && rig.host.next_due() == 1959L, "959ms arrival preserved at scale " + real_scale.to_string())
+    debug_assert(rig.moved_while_visible == 0 && rig.exclude_while_visible == 0, "strictly hidden framing & exclusion at scale " + real_scale.to_string())
+    rig.host.shutdown()
+  }
+}
+
+test "P0 + P1-1 real comma_host windows routing: quick-cua-cursor:main mounts cursor (never 2nd capsule), delivers Arrive on first frame, and handles real pixel_scale" {
+  let capsule_mounts = [0]
+  let mut cursor_host_opt : Option[CuaCursorHost] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true))
+  }, w=1280.0, h=800.0, scale=1.0, windows_beside=true)
+  t.set_windows_in_process(true)
+
+  // Register REAL `"quick-cua"` (capsule) and REAL `install_cua_cursor_win()` (`"quick-cua-cursor"`) through `comma_host::window_kind`.
+  comma_host::window_kind("quick-cua", fn(root : view::View, _wid : Int, _what : String) {
+    capsule_mounts[0] = capsule_mounts[0] + 1
+    let _ = root.over(view::Live::Is(true))
+  })
+  let cursor = install_cua_cursor_win()
+  cursor_host_opt = Some(cursor)
+
+  // 1) Open real capsule window with `quick-cua:main`.
+  let work = (0.0, 0.0, 1280.0, 800.0)
+  let cap_wid = ui::window_open_here(quick_cua_window_spec(work))
+  debug_assert(cap_wid > 0, "capsule aux window opened")
+  t.frame(ms=0.0)
+  debug_assert(capsule_mounts[0] == 1, "capsule mounted once")
+
+  // 2) Show Windows cursor via REAL `ui::window_open_here(cua_cursor_window_spec(...))` — MUST route to `"quick-cua-cursor"`, NOT `"quick-cua"`!
+  debug_assert(cursor.show(work), "cursor.show opens real aux window")
+  let cur_wid = cursor.wid
+  debug_assert(cur_wid > 0 && cur_wid != cap_wid, "distinct cursor aux window id")
+  let rw1 = cua_cursor_runway(work, 1.0)
+  t.set_window_beside_size(cur_wid, rw1.win_w, rw1.win_h)
+  t.set_window_beside_scale(cur_wid, 1.0)
+
+  // Mount frame (`ms=16`): mounts cursor tree (`capsule_mounts` STAYS 1!), observes real `pixel_scale(1.0)`, and latches
+  // already-emitted `Arrive` at `elapsed=0` (`arrow_alpha(0)=0`); the next frame (`ms=48`, `elapsed=32ms`) renders visible quads.
+  t.frame(ms=16.0)
+  debug_assert(capsule_mounts[0] == 1, "P0 guard: opening cursor window MUST NOT mount a second capsule!")
+  debug_assert(cursor.observed_scale == 1.0, "real pixel_scale(1.0) observed on mount frame")
+
+  t.frame(ms=48.0)
+  let mut flight_inst0 : Array[Float] = []
+  t.in_window(cur_wid, fn() { flight_inst0 = t.presented_instances() })
+  debug_assert(flight_inst0.length() > 0, "cursor aux window received emitted Arrive and drew on active flight frame")
+
+  t.frame(ms=160.0)
+  let mut flight_inst1 : Array[Float] = []
+  t.in_window(cur_wid, fn() { flight_inst1 = t.presented_instances() })
+  debug_assert(flight_inst1.length() > 0 && flight_inst1 != flight_inst0, "cursor animates along flight arc in its real aux window")
+
+  // 3) Mixed-DPI switch (1.0 -> 2.0) on live cursor aux window triggers deferred re-frame to 2.0x and renders cleanly.
+  let rw2 = cua_cursor_runway(work, 2.0)
+  t.set_window_beside_size(cur_wid, rw2.win_w, rw2.win_h)
+  t.set_window_beside_scale(cur_wid, 2.0)
+  t.frame(ms=176.0)
+  debug_assert(cursor.observed_scale == 2.0, "mixed-DPI pixel_scale(2.0) observed from aux window")
+  t.frame(ms=192.0)
+  debug_assert(cursor.last_scale == 2.0, "cursor re-framed to 2.0x via deferred on_window_scale")
+  t.frame(ms=260.0)
+  let mut hidpi_inst : Array[Float] = []
+  t.in_window(cur_wid, fn() { hidpi_inst = t.presented_instances() })
+  debug_assert(hidpi_inst.length() > 0, "cursor renders at 2.0x after mixed-DPI re-frame")
+
+  // 4) Cold first-ever open directly onto a 2.0x secondary monitor (observed_scale starts at 0.0 -> first callback 2.0).
+  cursor.shutdown()
+  t.frame(ms=276.0)
+  debug_assert(cursor.wid == 0 && cursor.observed_scale == 0.0, "shutdown resets window and observed scale")
+  debug_assert(cursor.show(work), "cold reopen on 2.0x monitor")
+  let cur_wid2 = cursor.wid
+  debug_assert(cur_wid2 > 0 && cur_wid2 != cap_wid, "fresh cursor aux window opened")
+  t.set_window_beside_size(cur_wid2, rw2.win_w, rw2.win_h)
+  t.set_window_beside_scale(cur_wid2, 2.0)
+  t.frame(ms=292.0)
+  debug_assert(capsule_mounts[0] == 1, "cold reopen still mounts strictly 1 capsule")
+  debug_assert(cursor.observed_scale == 2.0, "first-ever pixel_scale(2.0) observed on fresh aux window")
+  t.frame(ms=308.0)
+  debug_assert(cursor.last_scale == 2.0, "first-ever pixel_scale(0 -> 2.0) triggers deferred re-frame (not blocked by prev > 0)")
+  t.frame(ms=380.0)
+  let mut cold_hidpi_inst : Array[Float] = []
+  t.in_window(cur_wid2, fn() { cold_hidpi_inst = t.presented_instances() })
+  debug_assert(cold_hidpi_inst.length() > 0, "fresh 2.0x cursor aux window renders after initial DPI alignment")
+
+  // Close & shutdown cleanly.
+  cursor.close(false)
+  t.frame(ms=396.0)
+  debug_assert(cursor.state == CuaCursorState::Closed && !cursor.visible, "cursor closed cleanly")
+  cursor.shutdown()
+  comma_host::close_aux_window(cap_wid)
+  t.frame(ms=412.0)
+  let _ = cursor_host_opt
+  t.dispose()
+}
+
+test "P1-3 cua_cursor_node: frame_as_host proves active flight movement with zero relayout, 0 drawn frames over 2000ms rest, plus leave and interrupt" {
+  let rw = cua_cursor_runway((0.0, 0.0, 1920.0, 1040.0), 2.0)
+  let cmd : signals::Signal[comma_app::CuaCursorCommand] = signals::signal(comma_app::cua_cursor_cmd_hide())
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true)).points(view::Live::Is(false))
+    comma_app::cua_cursor_node(root, fn() { cmd.get() })
+  }, w=rw.win_w, h=rw.win_h, scale=2.0)
+  // Real 60 Hz display period — NO `set_self_drive(true)`!
+  t.set_frame_period(16.6666666667)
+
+  // 1) Initial hidden state: 0 frames drawn over 500 ms (30 display ticks).
+  t.frame(ms=0.0)
+  debug_assert(t.idle_said() is None, "hidden cursor is idle")
+  t.tree_frames_from_now()
+  let mut hidden_drawn = 0
+  for _i in 0..<30 {
+    if t.frame_as_host() { hidden_drawn = hidden_drawn + 1 }
+  }
+  debug_assert(hidden_drawn == 0 && t.tree_frames().length() == 0 && t.idle_said() is None, "hidden cursor draws 0 frames over 500ms, got: " + hidden_drawn.to_string())
+
+  // 2) Arrival flight (~1083 ms = 65 ticks): active frames drawn, presented instances move, ZERO relayout/remake/measure.
+  cmd.set(comma_app::CuaCursorCommand::{ gen: 1, action: comma_app::CuaCursorAction::Arrive(rw, false) })
+  t.tree_frames_from_now()
+  let mut arrive_drawn = 0
+  let mut snap_early : Array[Float] = []
+  let mut snap_mid : Array[Float] = []
+  let mut snap_end : Array[Float] = []
+  for _i in 0..<65 {
+    if t.frame_as_host() {
+      arrive_drawn = arrive_drawn + 1
+      if arrive_drawn == 3 { snap_early = t.presented_instances() }
+      if arrive_drawn == 14 { snap_mid = t.presented_instances() }
+      snap_end = t.presented_instances()
+    }
+  }
+  let arrive_tf = t.tree_frames()
+  debug_assert(arrive_drawn > 10 && arrive_tf.length() == arrive_drawn, "arrival drew active frames: " + arrive_drawn.to_string())
+  debug_assert(snap_early.length() > 0 && snap_mid.length() > 0 && snap_end.length() > 0, "cursor rendered draw instances during flight")
+  debug_assert(snap_early != snap_mid && snap_mid != snap_end, "cursor position/pose genuinely changed across flight frames")
+  for f in arrive_tf {
+    debug_assert(f.laid == 0 && f.made == 0 && f.let_go == 0 && f.measured == 0, "zero relayout/remake/let_go/measure during arrival flight")
+  }
+
+  // 3) Resting for 2000 ms (120 display ticks @ 60 Hz): ZERO actual drawn frames!
+  debug_assert(t.idle_said() is None, "settled resting cursor reports idle")
+  t.tree_frames_from_now()
+  let mut rest_drawn = 0
+  for _i in 0..<120 {
+    if t.frame_as_host() { rest_drawn = rest_drawn + 1 }
+  }
+  debug_assert(rest_drawn == 0 && t.tree_frames().length() == 0 && t.idle_said() is None, "resting cursor must draw 0 frames over 2000ms, got: " + rest_drawn.to_string())
+
+  // 4) Leave (320 ms = 25 ticks to settle): active frames drawn with changing pose & zero relayout, then 0 frames once done.
+  cmd.set(comma_app::CuaCursorCommand::{ gen: 2, action: comma_app::CuaCursorAction::Leave(false) })
+  t.tree_frames_from_now()
+  let mut leave_drawn = 0
+  let mut leave_early : Array[Float] = []
+  let mut leave_late : Array[Float] = []
+  for _i in 0..<25 {
+    if t.frame_as_host() {
+      leave_drawn = leave_drawn + 1
+      if leave_drawn == 2 { leave_early = t.presented_instances() }
+      if leave_drawn == 10 { leave_late = t.presented_instances() }
+    }
+  }
+  let leave_tf = t.tree_frames()
+  debug_assert(leave_drawn > 5 && leave_tf.length() == leave_drawn, "leave drew active frames: " + leave_drawn.to_string())
+  debug_assert(leave_early.length() > 0 && leave_early != leave_late, "leave animates cursor position back toward O")
+  for f in leave_tf {
+    debug_assert(f.laid == 0 && f.made == 0 && f.let_go == 0 && f.measured == 0, "zero relayout during leave flight")
+  }
+  t.tree_frames_from_now()
+  let mut post_leave_drawn = 0
+  for _i in 0..<30 {
+    if t.frame_as_host() { post_leave_drawn = post_leave_drawn + 1 }
+  }
+  debug_assert(post_leave_drawn == 0 && t.tree_frames().length() == 0 && t.idle_said() is None, "post-leave draws 0 frames")
+
+  // 5) Mid-flight interrupt: Arrive -> (150ms) Leave -> (100ms) Arrive -> settle -> 2000ms rest draws 0 frames.
+  cmd.set(comma_app::CuaCursorCommand::{ gen: 3, action: comma_app::CuaCursorAction::Arrive(rw, false) })
+  t.tree_frames_from_now()
+  let mut intr_drawn = 0
+  for _i in 0..<9 { if t.frame_as_host() { intr_drawn = intr_drawn + 1 } }
+  cmd.set(comma_app::CuaCursorCommand::{ gen: 4, action: comma_app::CuaCursorAction::Leave(false) })
+  for _i in 0..<6 { if t.frame_as_host() { intr_drawn = intr_drawn + 1 } }
+  cmd.set(comma_app::CuaCursorCommand::{ gen: 5, action: comma_app::CuaCursorAction::Arrive(rw, false) })
+  for _i in 0..<65 { if t.frame_as_host() { intr_drawn = intr_drawn + 1 } }
+  let intr_tf = t.tree_frames()
+  debug_assert(intr_drawn > 20 && intr_tf.length() == intr_drawn, "interrupt sequence drew smoothly: " + intr_drawn.to_string())
+  for f in intr_tf {
+    debug_assert(f.laid == 0 && f.made == 0 && f.let_go == 0 && f.measured == 0, "zero relayout across mid-flight interrupts")
+  }
+  t.tree_frames_from_now()
+  let mut rest2_drawn = 0
+  for _i in 0..<120 {
+    if t.frame_as_host() { rest2_drawn = rest2_drawn + 1 }
+  }
+  debug_assert(rest2_drawn == 0 && t.tree_frames().length() == 0 && t.idle_said() is None, "resting after interrupt draws 0 frames over 2000ms")
+  t.dispose()
+}
+
+test "R3 P1-2 + P1-3 win_app.c physical model: same-monitor reopen keeps (960,520) tip, 150/200% initial DPI calibration preserves full 959ms flight + ripple & exact physical tip (-1920,1040)" {
+  // 1) Faithful `win_app.c:6513-6528, 6613-6619, 6633-6646` physical HWND simulation for standalone `CuaCursorHost::show`:
+  //    `move_to_cursor` ALWAYS resets physical origin `(px, py)` to `(rcMonitor.left, rcMonitor.top)` even on same monitor!
+  let mut cur_open = false
+  let mut cur_vis = false
+  let mut cur_px = 0.0
+  let mut cur_py = 0.0
+  let mut cur_pw = 0.0
+  let mut cur_ph = 0.0
+  let mut cur_mon_scale = 1.0
+  let mut cur_mon_phys_work = (0.0, 0.0, 1920.0, 1040.0)
+  let mut cur_mon_phys_full = (0.0, 0.0, 1920.0, 1080.0)
+  let mut reported_scale = 0.0
+  let mut moved_vis = 0
+  let mut now = 1000L
+  let logical_rect = fn(r : (Double, Double, Double, Double), k : Double) {
+    (r.0 / k, r.1 / k, r.2 / k, r.3 / k)
+  }
+  let host = CuaCursorHost::new(CuaCursorPorts::{
+    open: fn(_spec : String) {
+      cur_open = true
+      cur_vis = false
+      cur_px = 0.0
+      cur_py = 0.0
+      cur_pw = 1.0
+      cur_ph = 1.0
+      reported_scale = 0.0
+      21
+    },
+    close: fn(_wid : Int) { cur_open = false; cur_vis = false },
+    is_open: fn(wid : Int) { wid == 21 && cur_open },
+    move_to_cursor: fn(_wid : Int) {
+      if cur_vis { moved_vis = moved_vis + 1 }
+      // `win_app.c:6513-6528`: unconditionally moves HWND origin to `(rcMonitor.left, rcMonitor.top)`!
+      cur_px = cur_mon_phys_full.0
+      cur_py = cur_mon_phys_full.1
+      true
+    },
+    full_area: fn(_wid : Int) { logical_rect(cur_mon_phys_full, cur_mon_scale) },
+    work_area: fn(_wid : Int) { logical_rect(cur_mon_phys_work, cur_mon_scale) },
+    set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) {
+      if cur_vis { moved_vis = moved_vis + 1 }
+      // `win_app.c:6613-6619`: multiplies logical `(x, y, w, h)` by `s->scale`.
+      cur_px = (x * cur_mon_scale).round()
+      cur_py = (y * cur_mon_scale).round()
+      cur_pw = (w * cur_mon_scale).round()
+      cur_ph = (h * cur_mon_scale).round()
+    },
+    set_visible: fn(_wid : Int, vis : Bool) { cur_vis = vis },
+    set_exclude_from_capture: fn(_wid : Int, _ex : Bool) { true },
+    window_scale: fn(_wid : Int) { reported_scale },
+    reduced_motion: fn() { false },
+    now_ms: fn() { now },
+  })
+
+  // Cold open on 100% `(0,0,1920,1040)` -> close -> warm reopen on the SAME monitor.
+  let work_100 = (0.0, 0.0, 1920.0, 1040.0)
+  debug_assert(host.show(work_100), "cold open on 100%")
+  reported_scale = 1.0
+  host.on_window_scale(21, 1.0, fn(f) { f() })
+  let rw_100 = cua_cursor_runway(work_100, 1.0)
+  debug_assert(cur_px + rw_100.local_land_x == 960.0 && cur_py + rw_100.local_land_y == 520.0, "cold open physical tip is (960, 520)")
+
+  host.close(false)
+  debug_assert(!cur_vis && host.state == CuaCursorState::Closed, "closed hidden")
+
+  // Reopen on the SAME monitor: `move_to_cursor` resets `(cur_px, cur_py)` to `(0, 0)`.
+  // `reveal_with` MUST invalidate `last_frame` and re-apply `set_frame`, keeping physical tip `(960, 520)` (NOT `(85, 32)`!).
+  now = 2000L
+  debug_assert(host.show(work_100), "same-monitor warm reopen succeeds")
+  let tip_x = cur_px + rw_100.local_land_x
+  let tip_y = cur_py + rw_100.local_land_y
+  debug_assert(tip_x == 960.0 && tip_y == 520.0, "P1-2 same-monitor reopen physical tip MUST be (960, 520), got (" + tip_x.to_string() + ", " + tip_y.to_string() + ")")
+  debug_assert(moved_vis == 0, "never moved while visible")
+
+  // Cross-monitor warm reopen to negative left 200% monitor: physical `(-3840, 0, 3840, 2080)` -> logical `(-1920, 0, 1920, 1040)`.
+  host.close(false)
+  cur_mon_scale = 2.0
+  cur_mon_phys_work = (-3840.0, 0.0, 3840.0, 2080.0)
+  cur_mon_phys_full = (-3840.0, 0.0, 3840.0, 2160.0)
+  now = 3000L
+  let logical_left_200 = logical_rect(cur_mon_phys_work, 2.0)
+  debug_assert(logical_left_200 == (-1920.0, 0.0, 1920.0, 1040.0), "win_monitor_bounds_of divides physical rect by 2.0")
+  debug_assert(host.show(logical_left_200), "warm reopen onto left 200% monitor")
+  // Initial `pixel_scale(2.0)` arrives for the new monitor -> `reanchor_scale` updates physical frame AND preserves 959ms arrival!
+  reported_scale = 2.0
+  let q_left : Array[() -> Unit] = []
+  host.on_window_scale(21, 2.0, fn(f) { q_left.push(f) })
+  debug_assert(q_left.length() == 1, "first scale callback on new 200% monitor schedules reanchor")
+  (q_left[0])()
+  let rw_left_200 = cua_cursor_runway(logical_left_200, 2.0)
+  let phys_tip_x = cur_px + (rw_left_200.local_land_x * 2.0).round()
+  let phys_tip_y = cur_py + (rw_left_200.local_land_y * 2.0).round()
+  debug_assert(phys_tip_x == -1920.0 && phys_tip_y == 1040.0, "left 200% physical tip MUST be (-1920, 1040), got (" + phys_tip_x.to_string() + ", " + phys_tip_y.to_string() + ")")
+  debug_assert(host.state == CuaCursorState::Arriving && host.next_due() == 3959L, "left 200% initial calibration preserves full 959ms arrival")
+  debug_assert(moved_vis == 0, "zero moves while visible on cross-monitor 200% reopen")
+  host.shutdown()
+
+  // 2) Real `cua_cursor_node` + `frame_as_host()` verification at 150% and 200%:
+  //    Starting with `Arrive(rw_1x, false)` then receiving initial `Reanchor(rw_hi)` preserves BOTH flight movement
+  //    (t < 560ms) AND landing ripple (459ms..959ms) with zero relayout and 0 frames during 2000ms rest!
+  for pair in [((0.0, 0.0, 1280.0, 693.3333333333), 1.5), ((-1920.0, 0.0, 1920.0, 1040.0), 2.0)] {
+    let (work, hi_scale) = pair
+    let rw_init = cua_cursor_runway(work, 1.0)
+    let rw_hi = cua_cursor_runway(work, hi_scale)
+    // Pure timeline check: `Reanchor` keeps `TlArriving`, preserves `start_ms`/`end_ms`, moves during flight, and plays ripple!
+    let tl0 = comma_app::cua_cursor_transition(
+      comma_app::cua_cursor_transition(
+        comma_app::CuaCursorTimeline::{
+          kind: comma_app::CuaCursorTimelineKind::TlHidden,
+          runway: rw_init,
+          start_ms: 0.0,
+          end_ms: -1.0,
+          from_x: rw_init.local_land_x,
+          from_y: rw_init.local_land_y,
+          from_tilt: 0.0,
+          from_alpha: 0.0,
+        },
+        comma_app::CuaCursorAction::Arrive(rw_init, false),
+        0.0,
+      ),
+      comma_app::CuaCursorAction::Reanchor(rw_hi),
+      16.0,
+    )
+    debug_assert(tl0.kind == comma_app::CuaCursorTimelineKind::TlArriving && tl0.start_ms == 0.0 && tl0.end_ms == 959.0, "Reanchor preserves TlArriving 0..959ms timeline")
+    let s_early = comma_app::cua_cursor_sample(tl0, 80.0)
+    let s_mid = comma_app::cua_cursor_sample(tl0, 260.0)
+    let s_ripple = comma_app::cua_cursor_sample(tl0, 490.0)
+    let s_rest = comma_app::cua_cursor_sample(tl0, 960.0)
+    debug_assert(s_early.y > s_mid.y && s_mid.y > s_rest.y, "flight moves upward along arc after Reanchor")
+    debug_assert(s_ripple.ripple_alpha > 0.5 && s_ripple.ripple_scale > 0.4, "landing ripple plays after Reanchor")
+    debug_assert(s_rest.x == rw_hi.local_land_x && s_rest.y == rw_hi.local_land_y && s_rest.ripple_alpha == 0.0, "settles at exact hi-DPI snapped landing point")
+
+    // Live `cua_cursor_node` host-clock test: `Arrive(rw_init, false)` -> `Reanchor(rw_hi)` on first frame -> active flight + ripple -> 0 idle frames!
+    let cmd : signals::Signal[comma_app::CuaCursorCommand] = signals::signal(
+      comma_app::CuaCursorCommand::{ gen: 1, action: comma_app::CuaCursorAction::Arrive(rw_init, false) },
+    )
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.over(view::Live::Is(true)).points(view::Live::Is(false))
+      comma_app::cua_cursor_node(root, fn() { cmd.get() })
+    }, w=rw_hi.win_w, h=rw_hi.win_h, scale=hi_scale)
+    t.set_frame_period(16.6666666667)
+    t.frame(ms=0.0)
+    // Simulate first-frame `pixel_scale` callback firing deferred `Reanchor(rw_hi)` right after mount.
+    cmd.set(comma_app::CuaCursorCommand::{ gen: 2, action: comma_app::CuaCursorAction::Reanchor(rw_hi) })
+    t.tree_frames_from_now()
+    let mut drawn = 0
+    let mut inst_flight_a : Array[Float] = []
+    let mut inst_flight_b : Array[Float] = []
+    let mut inst_ripple : Array[Float] = []
+    let mut inst_rest : Array[Float] = []
+    for i in 0..<64 {
+      if t.frame_as_host() {
+        drawn = drawn + 1
+        if i == 4 { inst_flight_a = t.presented_instances() }
+        if i == 15 { inst_flight_b = t.presented_instances() }
+        if i == 34 { inst_ripple = t.presented_instances() }
+        inst_rest = t.presented_instances()
+      }
+    }
+    let tf = t.tree_frames()
+    debug_assert(drawn > 45, "Reanchor preserved full ~959ms animation (~58 frames), got: " + drawn.to_string())
+    debug_assert(inst_flight_a.length() > 0 && inst_flight_a != inst_flight_b, "flight animates across frames after initial DPI Reanchor")
+    debug_assert(inst_ripple.length() > 0 && inst_ripple != inst_rest, "landing ripple renders distinctly from resting state after initial DPI Reanchor")
+    for f in tf {
+      debug_assert(f.laid == 0 && f.made == 0 && f.let_go == 0 && f.measured == 0, "zero relayout during Reanchor flight + ripple")
+    }
+    t.tree_frames_from_now()
+    let mut rest_drawn = 0
+    for _i in 0..<120 {
+      if t.frame_as_host() { rest_drawn = rest_drawn + 1 }
+    }
+    debug_assert(rest_drawn == 0 && t.tree_frames().length() == 0, "0 drawn frames over 2000ms rest after Reanchor")
+    t.dispose()
+  }
+}
+
+test "R4 P1-3 real install_cua_cursor_win cold-open 1.0/1.25/1.5/2.0: after_drawn_frame prevents default 2.0 race, preserves 959ms flight+ripple+0-idle, then runtime DPI switches to 160ms fade" {
+  let cases = [
+    ((0.0, 0.0, 1280.0, 693.3333333333), 1.5, 2.0),
+    ((0.0, 0.0, 1920.0, 1040.0), 1.0, 1.5),
+    ((0.0, 0.0, 1536.0, 832.0), 1.25, 2.0),
+    ((-1920.0, 0.0, 1920.0, 1040.0), 2.0, 1.5),
+  ]
+  for item in cases {
+    let (work, cold_scale, next_scale) = item
+    let tag = "scale=" + cold_scale.to_string()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.over(view::Live::Is(true))
+    }, w=1280.0, h=800.0, scale=1.0, windows_beside=true)
+    t.set_windows_in_process(true)
+    t.set_frame_period(16.6666666667)
+
+    let cursor = install_cua_cursor_win()
+    debug_assert(cursor.show(work), tag + ": cold show opens real aux window")
+    let cur_wid = cursor.wid
+    debug_assert(cur_wid > 0, tag + ": valid aux window id")
+    let due0 = cursor.next_due()
+    debug_assert(due0 > 0L && cursor.state == CuaCursorState::Arriving, tag + ": initial 959ms arrival deadline set")
+
+    let actual_work = cursor.last_work
+    let rw_cold = cua_cursor_runway(actual_work, cold_scale)
+    t.set_window_beside_size(cur_wid, rw_cold.win_w, rw_cold.win_h)
+    t.set_window_beside_scale(cur_wid, cold_scale)
+
+    // Frame 1 (`ms=0`) builds the secondary window tree (where `Ctx.scale_sig` starts at default 2.0) and draws at
+    // `cold_scale`, then `ui::after_drawn_frame` submits `cold_scale` once. Frame 2 (`ms=16.67`) confirms no delayed
+    // `after(0)` race ever downgrades arrival to `Arrive(_, true)`.
+    t.frame(ms=0.0)
+    debug_assert(cursor.observed_scale == cold_scale && cursor.scale_calibrated && cursor.last_scale == cold_scale, tag + ": frame 1 calibrated to real scale without 2.0 race")
+    debug_assert(cursor.next_due() == due0 && cursor.state == CuaCursorState::Arriving, tag + ": frame 1 preserves exact 959ms deadline")
+    t.frame(ms=16.6666666667)
+    debug_assert(cursor.observed_scale == cold_scale && cursor.scale_calibrated && cursor.last_scale == cold_scale, tag + ": frame 2 stays calibrated at real scale")
+    debug_assert(cursor.next_due() == due0 && cursor.state == CuaCursorState::Arriving, tag + ": frame 2 preserves exact 959ms deadline (never downgraded to 160ms)")
+    let downgraded = match cursor.cmd.untracked().action {
+      comma_app::CuaCursorAction::Arrive(_, true) => true
+      _ => false
+    }
+    debug_assert(!downgraded, tag + ": cold open must NEVER emit Arrive(_, true)")
+    if cold_scale == 1.0 {
+      debug_assert(cursor.cmd.untracked().action == comma_app::CuaCursorAction::Arrive(rw_cold, false), tag + ": 1.0x keeps original Arrive(_, false)")
+    } else {
+      debug_assert(cursor.cmd.untracked().action == comma_app::CuaCursorAction::Reanchor(rw_cold), tag + ": HiDPI cold open emits Reanchor(rw_cold)")
+    }
+
+    // Drive real 60 Hz host frames across ~260 ms flight, ~500 ms landing ripple, and >959 ms rest.
+    t.in_window(cur_wid, fn() { t.tree_frames_from_now() })
+    let mut drawn = 0
+    let mut inst_early : Array[Float] = []
+    let mut inst_flight_260 : Array[Float] = []
+    let mut inst_ripple_500 : Array[Float] = []
+    let mut inst_rest : Array[Float] = []
+    for i in 0..<64 {
+      if t.frame_as_host() {
+        drawn = drawn + 1
+        let mut snap : Array[Float] = []
+        t.in_window(cur_wid, fn() { snap = t.presented_instances() })
+        if i == 3 { inst_early = snap }
+        if i == 15 { inst_flight_260 = snap }
+        if i == 29 { inst_ripple_500 = snap }
+        inst_rest = snap
+      }
+    }
+    t.in_window(cur_wid, fn() {
+      let tf = t.tree_frames()
+      for f in tf {
+        debug_assert(f.laid == 0 && f.made == 0 && f.let_go == 0 && f.measured == 0, tag + ": zero relayout during flight + ripple")
+      }
+    })
+    debug_assert(drawn > 45, tag + ": full ~959ms animation drawn (" + drawn.to_string() + " frames)")
+    debug_assert(inst_early.length() > 0 && inst_flight_260.length() > 0 && inst_early != inst_flight_260 && inst_flight_260 != inst_rest, tag + ": ~260ms flight visibly animates along arc")
+    debug_assert(inst_ripple_500.length() > 0 && inst_ripple_500 != inst_rest, tag + ": ~500ms landing ripple renders distinctly from rest")
+
+    // 2000 ms at rest: 0 drawn frames.
+    t.in_window(cur_wid, fn() { t.tree_frames_from_now() })
+    let mut rest_drawn = 0
+    for _i in 0..<120 {
+      if t.frame_as_host() { rest_drawn = rest_drawn + 1 }
+    }
+    debug_assert(rest_drawn == 0, tag + ": 0 drawn frames over 2000ms rest, got " + rest_drawn.to_string())
+
+    // Subsequent runtime DPI change (`cold_scale -> next_scale`): MUST route to `on_display_changed` -> 160 ms fade (`Arrive(_, true)`).
+    let rw_next = cua_cursor_runway(actual_work, next_scale)
+    let before_sw = qc_mono_ms()
+    t.set_window_beside_size(cur_wid, rw_next.win_w, rw_next.win_h)
+    t.set_window_beside_scale(cur_wid, next_scale)
+    let _ = t.frame_as_host()
+    let after_sw = qc_mono_ms()
+    debug_assert(cursor.observed_scale == next_scale && cursor.last_scale == next_scale, tag + ": runtime DPI change updated scale to " + next_scale.to_string())
+    debug_assert(cursor.cmd.untracked().action == comma_app::CuaCursorAction::Arrive(rw_next, true), tag + ": runtime DPI switch emits Arrive(rw_next, true) 160ms fade")
+    let due_rt = cursor.next_due()
+    debug_assert(due_rt >= before_sw + 160L && due_rt <= after_sw + 160L, tag + ": runtime DPI switch sets 160ms settle deadline")
+
+    // Let 160 ms fade finish and return to 0 idle frames.
+    for _i in 0..<16 { let _ = t.frame_as_host() }
+    t.in_window(cur_wid, fn() { t.tree_frames_from_now() })
+    let mut post_rt_idle = 0
+    for _i in 0..<60 {
+      if t.frame_as_host() { post_rt_idle = post_rt_idle + 1 }
+    }
+    debug_assert(post_rt_idle == 0, tag + ": 0 idle frames after runtime DPI 160ms fade settles")
+
+    cursor.shutdown()
+    t.dispose()
+  }
+}

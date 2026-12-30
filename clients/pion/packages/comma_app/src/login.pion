@@ -273,6 +273,7 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel, resend_left : (
               select_cell(if signals::untracked(busy) { c.length() } else { at })
             },
             size_by=fn() { comma_tokens::type_scale_text_xl.size },
+            weight=comma_tokens::weight_regular,
             line=comma_tokens::type_scale_text_xl.line,
             colors_by=fn() { (0L, 0L, 0L) },
           )
@@ -534,6 +535,7 @@ fn web_sign_in_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit 
                 }
               },
               size_by=fn() { comma_tokens::type_small.size },
+              weight=comma_tokens::weight_regular,
               line=comma_tokens::type_small.line,
               colors_by=fn() { let k = comma_ui::colors(); (k.text_primary, k.text_tertiary, k.fg_brand_primary) },
             )
@@ -605,7 +607,6 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
   }
   let open = fn() { m.session_gate.get() == comma_app_state::SessionGate::GateOpen }
   let booting = fn() { m.session_gate.get() == comma_app_state::SessionGate::GateBooting }
-  let local_compute_open = signals::signal(false)
   let _ = root.box(fn(shell : view::View) -> Unit {
     let _ = shell.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { if booting() { comma_ui::window_ground() } else { comma_ui::colors().bg_primary } })).moves_window(view::Live::Is(true))
     // (P1-178: cold-start brand loader while session restoration is in flight; renders zero login copy)
@@ -614,10 +615,10 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
     shell.show(fn() { open() && m.more.abilities.get().contains(comma_app_state::web_sign_in) }, fn(w : view::View) -> Unit { web_sign_in_stage(w, m) })
     // (the stage: `max-width 360px; gap 20px; translateY(3xl)`; Login's section `w-[360px] gap-xl`, the step's viewport
     // `--login-stage-height: 24rem`, `19rem` when kept accounts are listed below)
-    shell.show(fn() { open() && !m.more.abilities.get().contains(comma_app_state::web_sign_in) }, fn(sv : view::View) -> Unit { staged_stage(sv, m, local_compute_open) })
+    shell.show(fn() { open() && !m.more.abilities.get().contains(comma_app_state::web_sign_in) }, fn(sv : view::View) -> Unit { staged_stage(sv, m) })
     shell.show(fn() { !open() && !booting() }, fn(g : view::View) -> Unit { session_gate_stage(g, m) })
   })
-  login_overlays(root, m, layer, claim, public_share, local_compute_open)
+  login_overlays(root, m, layer, claim, public_share)
 }
 
 // (P1-178: Electron mainWindowBoot.ts / CommaLogoAnimation.tsx cold-start brand loader: 36x36 Comma mark in
@@ -756,7 +757,7 @@ fn stage_motion(s : view::View, here : () -> Bool, enters : Bool) -> Unit {
 // (Login.tsx's staged stage: the Comma mark over the address or the code step, the one replacing the other in a
 // cross-fade; under it the kept accounts list (P1-115), the page's message (`.app-login-message`), and the desktop
 // local compute management entry (P2-204))
-fn staged_stage(shell : view::View, m : comma_app_state::AppModel, local_compute_open : signals::Signal[Bool]) -> Unit {
+fn staged_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit {
   // (Resend's countdown and the address's wait: what the core says is left, LoginScreen.tsx `resendSeconds`)
   let resend_due = signals::signal(0.0)
   shell.reacts(fn() { m.resend_wait.get() }, fn(w : (Int, Int)) -> Unit { resend_due.set(shell.cause_at() + w.0.to_double() * 1000.0) })
@@ -802,24 +803,6 @@ fn staged_stage(shell : view::View, m : comma_app_state::AppModel, local_compute
         let refused = fn() { match m.trouble.get() { comma_app_state::LoginTrouble::Refused(_) => true; _ => false } }
         let _ = e.width(view::Live::Is(Some(360.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).says(view::Live::By(fn() { Some(view::said(if refused() { view::Role::Alert } else { view::Role::Status }, label=message())) }))
         let _ = words_node(e, message, comma_tokens::TypeRole::{ size: 12.0, line: 12.0 * 1.45, tracking: 0.0 }, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-      })
-      // (P1-10: LocalComputeLoginEntry.tsx tertiary-gray trigger shown only when host reports local.available)
-      stage.show(fn() { m.local_compute.get().available || (match compute_port() { Some(p) => p.available && !p.hidden.get(); None => false }) }, fn(lc : view::View) -> Unit {
-        let _ = lc.lines_up(view::Live::Is(Some(view::Along::Middle)))
-        let _ = comma_ui::button_node(
-          lc,
-          fn() { msg("compute_local_manage") },
-          fn() {
-            m.act(comma_app_state::AppAction::LocalComputeRefresh)
-            match signals::untracked(compute_port) {
-              Some(p) => (p.refresh)()
-              None => ()
-            }
-            comma_ui::cause(fn() { local_compute_open.set(true) })
-          },
-          hierarchy=comma_ui::Hierarchy::TertiaryGray,
-          size=comma_ui::Size::Medium,
-        )
       })
   })
 }
@@ -900,7 +883,7 @@ fn kept_accounts_section(parent : view::View, m : comma_app_state::AppModel) -> 
   })
 }
 
-fn login_overlays(root : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, claim : () -> Option[String], public_share : () -> Option[String], local_compute_open : signals::Signal[Bool]) -> Unit {
+fn login_overlays(root : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, claim : () -> Option[String], public_share : () -> Option[String]) -> Unit {
   // (an IM claim's preview over the page while signed out, till the person chooses to sign in)
   root.show(fn() { claim() != None }, fn(v : view::View) -> Unit {
     let _ = v.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).moves_window(view::Live::Is(true))
@@ -941,182 +924,5 @@ fn login_overlays(root : view::View, m : comma_app_state::AppModel, layer : comm
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("auth_captcha_cancel") }, fn() { check_open.set(false); m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::NoTrouble)) })
-  })
-  // (LocalComputeLoginEntry.tsx: non-searchable SettingsDialog shell reusing ComputeSettingsView + compute_dialogs)
-  local_compute_login_modal(layer, m, local_compute_open)
-}
-
-fn local_compute_state_node(lc : comma_app_state::LocalComputeState) -> ComputeNodeState {
-  let (status, problem) = match lc.status {
-    "running" => ("ready", "")
-    "stopped" => ("action_required", "stopped")
-    "retired" => ("action_required", "retired")
-    _ => ("not_set", "")
-  }
-  ComputeNodeState::{
-    revision: 0,
-    status,
-    eligible: lc.available,
-    problem,
-    problem_detail: lc.detail,
-    primary_action: if status == "action_required" { "check_status" } else { "" },
-    request_kind: "",
-    deadline_at: 0L,
-    binding_workspace_id: "",
-    binding_registration_id: "",
-    binding_revision: 0,
-    confirmation_id: "",
-    observed_at: 0L,
-    facets: "",
-    disk_required_bytes: 0L,
-  }
-}
-
-fn local_compute_fallback_port(host : view::View, m : comma_app_state::AppModel) -> ComputePort {
-  let lc0 = signals::untracked(fn() { m.local_compute.get() })
-  let node = signals::signal(Some(local_compute_state_node(lc0)))
-  let maintenance : signals::Signal[Option[HostMaintenanceState]] = signals::signal(Some(HostMaintenanceState::{
-    installation: "installed",
-    installed_release_id: "",
-    selected_release_id: "",
-    update_available: false,
-    operation: None,
-    record_unreadable: false,
-    force_recovery_recommended: false,
-    preparation_phase: "",
-  }))
-  let disk : signals::Signal[Option[ComputeDisk]] = signals::signal(None)
-  let node_pending = signals::signal(lc0.busy)
-  let maintenance_pending = signals::signal(false)
-  let maintenance_unread = signals::signal(false)
-  let error = signals::signal("")
-  let hidden = signals::signal(!lc0.available)
-  let loading = signals::signal(false)
-  host.reacts(fn() { m.local_compute.get() }, fn(lc : comma_app_state::LocalComputeState) {
-    node.set(Some(local_compute_state_node(lc)))
-    node_pending.set(lc.busy)
-    hidden.set(!lc.available)
-  }, at_start=false)
-  ComputePort::{
-    node,
-    maintenance,
-    disk,
-    node_pending,
-    maintenance_pending,
-    maintenance_unread,
-    error,
-    hidden,
-    loading,
-    desktop: true,
-    available: true,
-    force_available: false,
-    workspace: msg("compute_this_mac"),
-    workspace_id: "",
-    can_manage: true,
-    read_only: false,
-    run: fn(_a : ComputeAction) { m.act(comma_app_state::AppAction::LocalComputeRefresh) },
-    refresh: fn() { m.act(comma_app_state::AppAction::LocalComputeRefresh) },
-  }
-}
-
-fn local_compute_login_modal(layer : comma_ui::Layer, m : comma_app_state::AppModel, open_sig : signals::Signal[Bool]) -> Unit {
-  let open = fn() { open_sig.get() }
-  let close = fn() {
-    if signals::untracked(open) {
-      comma_ui::cause(fn() { open_sig.set(false) })
-    }
-  }
-  let _ = layer.node().box(fn(host : view::View) -> Unit {
-    let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
-    host.show(open, leave=comma_tokens::ms_dialog_exit, fn(o : view::View) -> Unit {
-      let e = comma_ui::modal_opening(o, open)
-      let _ = o.over(view::Live::Is(true)).modal(view::Live::By(open)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-      let menus = comma_ui::Layer::new()
-      comma_ui::modal_scrim_node(o, e, open, true, close, label=fn() { msg("common_close") })
-      let card_at = o.box(fn(_c : view::View) -> Unit { () })
-      comma_ui::layer_node(o, menus)
-      comma_ui::provide_modal_layer(o, menus.node())
-      compute_dialogs(menus)
-      let card_w = fn() { fit(1180.0, ui::window_size_now().0 - 2.0 * comma_tokens::space_xl) }
-      let card_h = fn() { fit(750.0, ui::window_size_now().1 - 2.0 * comma_tokens::space_xl) }
-      let tabs = fn() { card_w() <= settings_tabs_max_width }
-      let _ = card_at
-      .row(view::Live::By(fn() { !tabs() }))
-      .width(view::Live::By(fn() { Some(card_w()) }))
-      .height(view::Live::By(fn() { Some(card_h()) }))
-      .shrink(view::Live::Is(0.0))
-      .clips(view::Live::Is(false))
-      .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("compute_local_manage")))))
-      comma_ui::modal_surface_look(card_at, e, open, comma_tokens::radius_2xl, fn() { comma_ui::colors().bg_popup_primary }, fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=dialog_from)
-      let _ = card_at.on_key(fn(k : view::Key) -> Bool {
-        if !signals::untracked(open) {
-          false
-        } else if k.code == ui::key_escape {
-          close()
-          true
-        } else {
-          false
-        }
-      })
-      // Non-searchable left rail (or top tab bar when narrow) with the single `local-compute` category.
-      let _ = card_at.box(fn(side : view::View) -> Unit {
-        let _ = side
-        .width(view::Live::By(fn() { if tabs() { None } else { Some(286.0) } }))
-        .height(view::Live::By(fn() { if tabs() { Some(comma_tokens::space_6xl) } else { None } }))
-        .shrink(view::Live::Is(0.0))
-        .padding(view::Live::By(fn() { if tabs() { (comma_tokens::space_lg, 0.0, comma_tokens::space_lg + comma_tokens::space_5xl + comma_tokens::space_sm, 0.0) } else { (comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, 0.0) } }))
-        let _ = side.box(fn(gb : view::View) -> Unit {
-          let _ = gb.gap(view::Live::Is(comma_tokens::space_xxs))
-          gb.show(fn() { !tabs() }, fn(h : view::View) -> Unit {
-            let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-            let _ = words_node(h, fn() { msg("compute_this_mac") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-          })
-          let _ = gb.box(fn(r : view::View) -> Unit {
-            let _ = r
-            .row(view::Live::Is(true))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .gap(view::Live::Is(comma_tokens::space_sm))
-            .height(view::Live::Is(Some(comma_ui::tw(7.0))))
-            .max_width(view::Live::Is(Some(270.0)))
-            .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-            .radius(view::Live::Is(comma_tokens::radius_lg))
-            .ground(view::Live::By(fn() { comma_ui::colors().sidebar_bg_item }))
-            let _ = comma_ui::icon_node(r, ic("DevicesIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().sidebar_icon_primary })
-            let _ = words_node(r, fn() { msg("compute_local_manage") }, comma_ui::with_tracking(comma_tokens::type_small, -0.14 / 13.0), fn() { comma_ui::colors().sidebar_text_highlight })
-          })
-        })
-        side.show(tabs, fn(rule : view::View) -> Unit {
-          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-        })
-      })
-      // Main content: full ComputeSettingsView (`compute_settings_panel`).
-      let _ = card_at.box(fn(content : view::View) -> Unit {
-        let _ = content.fill()
-        settings_tabs_here.provide_by(content, tabs)
-        let content_scroll = view::Scroll::new()
-        let _ = settings_scroll_area_node(content, scroll=content_scroll, fn(s : view::View) {
-          let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle)))
-          let _ = s.box(fn(col : view::View) -> Unit {
-            let _ = col.width(view::Live::Is(Some(640.0))).max_width(view::Live::Is(Some(640.0))).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_3xl))
-            col.switch_by(fn() { compute_port().is_some() }, fn(panel : view::View, has_port : Bool) -> Unit {
-              let port = if has_port {
-                match signals::untracked(compute_port) {
-                  Some(p) => p
-                  None => local_compute_fallback_port(panel, m)
-                }
-              } else {
-                local_compute_fallback_port(panel, m)
-              }
-              compute_settings_panel(panel, port)
-            })
-          })
-        }, label=msg("shell_settings_content"))
-      })
-      // Close button at top-right corner, matching SettingsDialog.
-      let _ = card_at.box(fn(x : view::View) -> Unit {
-        let _ = x.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None)).offset(view::Live::By(fn() { (0.0, if tabs() { comma_ui::tw(2.5) - comma_tokens::space_lg } else { 0.0 }) }))
-        let _ = comma_ui::close_button_node(x, fn() { msg("settings_close") }, close)
-      })
-    })
   })
 }

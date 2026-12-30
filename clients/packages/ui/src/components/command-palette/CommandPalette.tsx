@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 /* oxlint-disable jsx-a11y/no-autofocus -- Search is the command palette's primary keyboard interaction when it opens. */
 import { Command } from "cmdk";
 import {
@@ -93,11 +94,6 @@ export const CommandPaletteHighlight = ({
     {children}
   </mark>
 );
-
-const defaultFooterHints: readonly CommandPaletteFooterHint[] = [
-  { label: "Navigate", keys: ["↑", "↓"] },
-  { label: "Select", keys: ["↵"] },
-];
 
 const overlayClassName =
   "comma-command-palette-overlay comma-dialog-scrim comma-native-surface-overlay fixed inset-0 z-[var(--z-index-modal-overlay)] flex items-center justify-center p-xl outline-none @max-[480px]/comma-window:p-md";
@@ -288,22 +284,32 @@ export function CommandPalette<TValue extends string = string>({
   label,
   activeValue,
   className,
-  closeLabel = "Close search",
+  closeLabel: closeLabelProp,
   container,
   emptyDescription,
-  emptyTitle = "No results found",
-  footerHints = defaultFooterHints,
-  listLabel = "Search results",
+  emptyTitle: emptyTitleProp,
+  footerHints: footerHintsProp,
+  listLabel: listLabelProp,
   loading = false,
-  loadingLabel = "Loading results",
+  loadingLabel: loadingLabelProp,
   loadingProgress,
   onActiveValueChange,
   onPointerIntent,
   onPointerIntentCancel,
-  placeholder = "Search task",
+  placeholder: placeholderProp,
   preview,
   previewLabel,
 }: CommandPaletteProps<TValue>) {
+  const messages = useCommaMessages();
+  const closeLabel = closeLabelProp ?? messages.search_palette_close();
+  const listLabel = listLabelProp ?? messages.search_palette_results();
+  const loadingLabel = loadingLabelProp ?? messages.search_palette_loading_results();
+  const footerHints = footerHintsProp ?? [
+    { label: messages.search_palette_navigate_hint(), keys: ["↑", "↓"] },
+    { label: messages.search_palette_select_hint(), keys: ["↵"] },
+  ];
+  const placeholder = placeholderProp ?? messages.search_task_placeholder();
+  const emptyTitle = emptyTitleProp ?? messages.search_palette_no_results();
   const activeChangeSourceRef =
     useRef<CommandPaletteActiveChangeSource>("programmatic");
   // Keep cmdk's pointer selection immediate; only the expensive preview

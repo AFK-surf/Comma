@@ -58,6 +58,7 @@ struct TaskLoginEntry {
 }
 
 struct FinishedLoginRecord {
+  instance_seq : Int
   session : String
   snap : TaskLoginSnapshot
 }
@@ -254,17 +255,27 @@ fn TaskLoginEntry::cancel(self : TaskLoginEntry, w : World) -> Unit {
   self.kill_once_if_alive(w)
 }
 
+// Registration and publication take entries before finished. A cancelled
+// monitor can outlive both its replacement and the replacement's process.
 fn TaskLoginsManager::record_finished(
   self : TaskLoginsManager,
-  id : String,
-  session : String,
+  entry : TaskLoginEntry,
   snap : TaskLoginSnapshot,
-) -> Unit {
-  self.finished.with_lock(fn(m) {
-    if m.length() >= 64 {
-      m.clear()
+) -> Bool {
+  self.entries.with_lock(fn(entries) {
+    match entries.get(entry.id) {
+      Some(current) if current.instance_seq > entry.instance_seq => false
+      _ => self.finished.with_lock(fn(m) {
+        match m.get(entry.id) {
+          Some(last) if last.instance_seq > entry.instance_seq => false
+          _ => {
+            if m.length() >= 64 { m.clear() }
+            m.set(entry.id, FinishedLoginRecord::{ instance_seq: entry.instance_seq, session: entry.session, snap })
+            true
+          }
+        }
+      })
     }
-    m.set(id, FinishedLoginRecord::{ session, snap })
   })
 }
 
@@ -340,13 +351,21 @@ pub fn TaskLoginsManager::start_session(
   cwd : String,
   paste : Bool = true,
   secret : Bool = false,
+  completed : Option[MachineLoginCompletion] = None,
 ) -> Result[String, String] {
   self.reap_finished_threads(join_all = false)
   let trimmed_id = id.trim()
   if trimmed_id == "" || argv.length() == 0 {
     return Err("login id and argv are required")
   }
-  let env = build_exec_env(w, None)
+  let env = match completed {
+    Some(machine) => machine_env_drop(build_merged_cfg_env(w,machine.cfg), [
+      "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+      "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+      "CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY",
+    ])
+    None => build_exec_env(w, None)
+  }
   let resolved = resolve_coding_program(w, argv[0], env)
   let full_argv : Array[String] = [resolved]
   let mut idx = 1
@@ -545,14 +564,28 @@ pub fn TaskLoginsManager::start_session(
         output: st.output,
       }
     })
-    mgr_mon.record_finished(e_mon.id, e_mon.session, final_snap)
+    let current = mgr_mon.record_finished(e_mon, final_snap)
     mgr_mon.remove_entry_if_same(e_mon)
+    if current && !final_snap.cancelled {
+      match completed { Some(f) => f.finish(w_mon,final_snap) None => () }
+    }
     e_mon.mon_done.store(1)
   }
 
+  let prev = self.entries.with_lock(fn(m) {
+    self.finished.with_lock(fn(done) { let _ = done.remove(trimmed_id) })
+    let old = m.get(trimmed_id)
+    m.set(trimmed_id, entry)
+    old
+  })
+  match prev {
+    Some(old_e) => old_e.cancel(w)
+    None => ()
+  }
   let th = match thread::start(move mon_job) {
     Ok(t) => t
     Err(e) => {
+      self.remove_entry_if_same(entry)
       drain_stop.store(1)
       entry.proc_lock.with_lock(fn(_) {
         if entry.killed.fetch_add(1) == 0 {
@@ -569,16 +602,6 @@ pub fn TaskLoginsManager::start_session(
   }
   self.retired_threads.with_lock(fn(arr) { arr.push((entry.mon_done, th)) })
 
-  self.finished.with_lock(fn(m) { let _ = m.remove(trimmed_id) })
-  let prev = self.entries.with_lock(fn(m) {
-    let old = m.get(trimmed_id)
-    m.set(trimmed_id, entry)
-    old
-  })
-  match prev {
-    Some(old_e) => old_e.cancel(w)
-    None => ()
-  }
   Ok(trimmed_id)
 }
 

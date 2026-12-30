@@ -232,7 +232,7 @@ pub enum Effect {
   // The desktop's listener a browser comes back to after a sign-in (sign_in_loopback.pion): id, port (0: the system
   // picks), path, its pages' source (`subscription` | `byok`), the app's URL scheme (Return to Comma). Answered by
   // `LoopbackOpened`, then a `LoopbackVisit` for each return; `LoopbackClose` closes it.
-  LoopbackListen(Int, Int, String, String, String)
+  LoopbackListen(Int, Int, String, String, String, String)
   // A return's page (listener, visit, `received` | `denied` | `invalid`): received and denied bring the app to the front.
   LoopbackReply(Int, Int, String)
   LoopbackClose(Int)
@@ -457,11 +457,12 @@ pub enum CoreCmd {
   WatchSessionBrowser(String, String, String)
   UnwatchSessionBrowser
   RefreshSessionBrowser
-  OpenBrowserView(String, String, String, String)
+  OpenBrowserView(String, String, String, String, String, String)
   CloseBrowserView
   BrowserViewSelectTab(String)
   BrowserViewReconnect
   BrowserViewCommand(String)
+  BrowserViewDialog(String, Option[String], String, String)
   BrowserViewInput(comma_protocol::BrowserViewInput)
   // A file sent into the current workspace's files (drive_io.pion): its key (the host's, its answer's), its name and
   // its bytes.
@@ -599,6 +600,8 @@ pub enum CoreCmd {
   StartStationTask(String, String, String, String, String, String, String, String, String)
   // The profiles a new Task can run on at a station of a workspace ("" the current), read again (`stations.profiles`).
   ReadStationProfiles(String, String)
+  // Drop cached station profiles for a workspace ("" the current) and mark any in-flight reads to reload.
+  InvalidateStationProfiles(String)
   // A runtime updated on a Task's station (`stations.updateRuntime`, `POST /updates`): the key its answer is kept
   // under, the workspace ("" the current), the computer (its station id or device id), the runtime and the language.
   UpdateRuntime(String, String, String, String, String)

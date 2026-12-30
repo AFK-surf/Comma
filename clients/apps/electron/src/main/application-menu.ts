@@ -53,6 +53,8 @@ export function installApplicationMenu(options: Options) {
   let items: ApplicationMenuItems = [];
   let locale = "en";
   const translations: Record<string, string> = {
+    Drive: "云盘",
+    Routines: "例行任务",
     File: "文件",
     View: "显示",
     Window: "窗口",
@@ -64,7 +66,7 @@ export function installApplicationMenu(options: Options) {
     "Recording Settings…": "录音设置…",
     "Upload Files…": "上传文件…",
     "Upload Folder…": "上传文件夹…",
-    "Add Local Folder to Drive…": "添加本地文件夹到 Drive…",
+    "Add Local Folder to Drive…": "添加本地文件夹到云盘…",
     "Download Selected Files": "下载选中文件",
     "New Browser Tab": "新建浏览器标签页",
     "Close Tab": "关闭标签页",
@@ -74,7 +76,7 @@ export function installApplicationMenu(options: Options) {
     Stations: "工作站",
     Plugins: "插件",
     "Search Tasks…": "搜索任务…",
-    "New Task": "新建 Task",
+    "New Task": "新建任务",
     Back: "后退",
     Forward: "前进",
     "Show Left Sidebar": "显示左侧栏",

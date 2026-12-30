@@ -1,0 +1,496 @@
+// Deterministic unit tests for PR 2a-1B-min engine layer:
+// 1. Local ember launch (`tasks_elsewhere` absent, `surface = 'ember'`, `fast`, `client`,
+//    single-rendered attachments, multi-thread same-`n` metadata isolation) + `db_profile_signals` + `clock_now`.
+// 2. Strict in-tx `task_index` maintenance across `open_local_page`, `local_task_say`, `begin_turn`,
+//    `record_tool`, `finish_turn`, `interrupt_session`, `recover_stale_turns`, and stale-gen `finish_turn`,
+//    verified via an independent read-only SQLite connection.
+
+import "base_codec"
+import "fs"
+import "sql_db"
+
+fn em_open_ro_db(data_dir : String) -> sql_db::Db {
+  match sql_db::Db::create_isolated(path_join(data_dir, "station.db"), wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("open independent station.db failed: " + e.message)
+  }
+}
+
+fn em_count_task_index(d : sql_db::Db, thread_id : Int64) -> Int64 {
+  let mut cnt = 0L
+  let _ = d.each_row_args(
+    "SELECT COUNT(*) FROM task_index WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      cnt = cur.raw_i64(0)
+    },
+  )
+  cnt
+}
+
+fn em_task_index_row(d : sql_db::Db, thread_id : Int64) -> (Int64, String) {
+  let mut rev = -1L
+  let mut body = ""
+  let _ = d.each_row_args(
+    "SELECT rev, json FROM task_index WHERE thread = ? LIMIT 1",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      rev = cur.raw_i64(0)
+      body = cur.str(1)
+    },
+  )
+  (rev, body)
+}
+
+fn em_session_state_and_gen(d : sql_db::Db, skey : String) -> (String, Int64) {
+  let mut st = ""
+  let mut gen = -1L
+  let _ = d.each_row_args(
+    "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ? LIMIT 1",
+    [sql_db::SqlArg::Str(skey)],
+    fn(cur : sql_db::RowCursor) {
+      st = cur.str(0)
+      gen = cur.raw_i64(1)
+    },
+  )
+  (st, gen)
+}
+
+test "PR 2a-1B-min 1: local ember launch_data (fast, client, single-render attachments, multi-thread same-n), db_profile_signals, clock_now" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "ember-min-1-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let now = [1700000500000L]
+  let eng = match TaskEngine::open(w, tmp, fn() { now[0] = now[0] + 10L; now[0] }, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic("TaskEngine::open failed: " + e)
+  }
+  let ro = em_open_ro_db(tmp)
+  assert(eng.clock_now() == 1700000500010L, "clock_now should advance via injected clock")
+
+  // Envelope with explicit `client` attribute.
+  let env = format_message_envelope(
+    "web",
+    "ember",
+    "CHAT/1700000001.000001",
+    "alice@example.com",
+    "1700000001.000001",
+    "hello ember",
+    client=Some("desktop"),
+  )
+  assert(env.contains("client=\"desktop\""), "envelope should include client attribute: " + env)
+  assert(env.contains("hello ember"), "envelope should include body: " + env)
+
+  // Local ember message with attachments aligned to Node `instructions.ts:messageForAgent`.
+  let local_msg = format_local_ember_message(
+    "check this file",
+    Some("[{\"path\":\"/tmp/a.png\",\"name\":\"a.png\",\"size\":1234}]"),
+  )
+  assert(local_msg.contains("check this file"), "local ember message body: " + local_msg)
+  assert(
+    local_msg.contains("Attached files:\n- /tmp/a.png (a.png, 1234 bytes)"),
+    "local ember attachment line mismatch: " + local_msg,
+  )
+
+  // Open a real local ember page (`surface = 'ember'`, no `tasks_elsewhere` row) and verify P2-1 in-tx indexing on open.
+  let skey = "sess-ember-fast-1"
+  let tid1 = match eng.open_local_page(
+    "CHAT",
+    "1700000001.000001",
+    auto_title=Some("Ember Fast Test"),
+    session_key=Some(skey),
+    workspace=tmp,
+  ) {
+    Ok(id) => id
+    Err(e) => panic("open_local_page failed: " + e.message)
+  }
+  assert(em_count_task_index(ro, tid1) == 1L, "open_local_page must populate task_index in-tx")
+  assert(eng.session_fast(skey) is None, "session_fast defaults to None")
+
+  match eng.db().db().run_args("UPDATE sessions SET fast = 1 WHERE key = ?", [sql_db::SqlArg::Str(skey)]) {
+    Ok(_) => ()
+    Err(e) => panic("set fast=1 failed: " + e.message)
+  }
+  assert(eng.session_fast(skey) == Some(true), "session_fast must surface sessions.fast = Some(true)")
+
+  match eng.db().db().run_args("UPDATE sessions SET fast = 0 WHERE key = ?", [sql_db::SqlArg::Str(skey)]) {
+    Ok(_) => ()
+    Err(e) => panic("set fast=0 failed: " + e.message)
+  }
+  assert(eng.session_fast(skey) == Some(false), "session_fast must surface sessions.fast = Some(false)")
+
+  match eng.db().db().run_args("UPDATE sessions SET fast = 1 WHERE key = ?", [sql_db::SqlArg::Str(skey)]) {
+    Ok(_) => ()
+    Err(e) => panic("set fast=1 failed: " + e.message)
+  }
+  assert(eng.session_host(skey) is None, "local ember session_host must be None")
+
+  // Real local_task_say with `client` and `attachments` on thread 1 (n=1).
+  let say1 = match base_codec::json_parse(
+    "{\"task\":\"CHAT/1700000001.000001\",\"key\":\"k-ember-1\",\"text\":\"ping ember 1\",\"client\":\"desktop\",\"attachments\":[{\"path\":\"/tmp/a.png\",\"name\":\"a.png\",\"size\":1234}]}",
+  ) {
+    Ok(v) => v
+    Err(e) => panic("json_parse failed: " + e)
+  }
+  match eng.local_task_say("alice@example.com", say1) {
+    Ok(_) => ()
+    Err(e) => panic("local_task_say 1 failed: " + e.message)
+  }
+
+  // P2-2: Open a second local ember thread joined to the SAME session `skey` and send `n = 1` with different `client` & `attachments`.
+  let _tid2 = match eng.open_local_page(
+    "CHAT",
+    "1700000001.000002",
+    auto_title=Some("Ember Second Thread"),
+    session_key=Some(skey),
+    workspace=tmp,
+  ) {
+    Ok(id) => id
+    Err(e) => panic("open_local_page 2 failed: " + e.message)
+  }
+  let say2 = match base_codec::json_parse(
+    "{\"task\":\"CHAT/1700000001.000002\",\"key\":\"k-ember-2\",\"text\":\"ping ember 2\",\"client\":\"mobile\",\"attachments\":[{\"path\":\"/tmp/b.txt\",\"name\":\"b.txt\",\"size\":42}]}",
+  ) {
+    Ok(v) => v
+    Err(e) => panic("json_parse failed: " + e)
+  }
+  match eng.local_task_say("bob@example.com", say2) {
+    Ok(_) => ()
+    Err(e) => panic("local_task_say 2 failed: " + e.message)
+  }
+
+  let begun = match eng.hub().begin_turn(skey) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("begin_turn returned None")
+    Err(e) => panic("begin_turn failed: " + e)
+  }
+  let launch = match eng.launch_data(begun) {
+    Ok(l) => l
+    Err(e) => panic("launch_data failed: " + e)
+  }
+  assert(launch.peer == "", "local ember launch_data peer must be empty")
+  assert(launch.prompt.contains("client=\"desktop\""), "thread 1 prompt must carry client=desktop: " + launch.prompt)
+  assert(launch.prompt.contains("client=\"mobile\""), "thread 2 prompt must carry client=mobile: " + launch.prompt)
+  assert(
+    launch.prompt.contains("Attached files:\n- /tmp/a.png (a.png, 1234 bytes)"),
+    "thread 1 prompt must render its attachment once: " + launch.prompt,
+  )
+  assert(
+    launch.prompt.contains("Attached files:\n- /tmp/b.txt (b.txt, 42 bytes)"),
+    "thread 2 prompt must render its own attachment without n=1 collision: " + launch.prompt,
+  )
+  assert(
+    !launch.prompt.contains("[Attachment: uploads/"),
+    "local ember prompt must NOT duplicate remote [Attachment: uploads/...] marker: " + launch.prompt,
+  )
+
+  // `db_profile_signals` reads cleanly on a live DB.
+  match db_profile_signals(eng.db().db()) {
+    Ok(_) => ()
+    Err(e) => panic("db_profile_signals failed: " + e.message)
+  }
+
+  let _ = ro.close()
+  let _ = eng.close()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "PR 2a-1B-min 2: strict in-tx task_index transitions, interrupt_session -> idle + resume, recover_stale_turns & stale finish_turn indexing" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "ember-min-2-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let now = [1700000600000L]
+  let eng = match TaskEngine::open(w, tmp, fn() { now[0] = now[0] + 120000L; now[0] }, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic("TaskEngine::open failed: " + e)
+  }
+  let ro = em_open_ro_db(tmp)
+  let skey = "sess-ember-idx-1"
+  let tid = match eng.open_local_page(
+    "CHAT",
+    "1700000002.000001",
+    auto_title=Some("Ember Index Test"),
+    session_key=Some(skey),
+    workspace=tmp,
+  ) {
+    Ok(id) => id
+    Err(e) => panic("open_local_page failed: " + e.message)
+  }
+  let (rev0, json0) = em_task_index_row(ro, tid)
+  assert(rev0 > 0L, "open_local_page must index task_index in-tx, rev0=" + rev0.to_string())
+  assert(json0.contains("\"task\":\"CHAT/1700000002.000001\""), "rev0 json: " + json0)
+
+  // Idle interrupt_session returns Ok(None) with zero side effects.
+  let (st_idle, gen_idle) = em_session_state_and_gen(ro, skey)
+  assert(st_idle == "idle", "initial state must be idle")
+  match eng.hub().interrupt_session(skey) {
+    Ok(None) => ()
+    Ok(Some(g)) => panic("interrupt_session on idle must return None, got " + g.to_string())
+    Err(e) => panic("interrupt_session on idle failed: " + e)
+  }
+  let (st_idle2, gen_idle2) = em_session_state_and_gen(ro, skey)
+  assert(st_idle2 == "idle" && gen_idle2 == gen_idle, "idle interrupt must not mutate state/gen")
+
+  let say_params = match base_codec::json_parse("{\"task\":\"CHAT/1700000002.000001\",\"key\":\"k-ember-2\",\"text\":\"start work\"}") {
+    Ok(v) => v
+    Err(e) => panic("json_parse failed: " + e)
+  }
+  match eng.local_task_say("alice@example.com", say_params) {
+    Ok(_) => ()
+    Err(e) => panic("local_task_say failed: " + e.message)
+  }
+  let (rev1, json1) = em_task_index_row(ro, tid)
+  assert(rev1 > rev0, "task_index.rev must advance after local_task_say: rev1=" + rev1.to_string() + " rev0=" + rev0.to_string())
+  assert(json1.contains("\"status\":\"in_progress\""), "task_index.json should be in_progress after local_task_say: " + json1)
+
+  let begun = match eng.hub().begin_turn(skey) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("begin_turn returned None")
+    Err(e) => panic("begin_turn failed: " + e)
+  }
+  let (rev2, json2) = em_task_index_row(ro, tid)
+  assert(json2.contains("\"status\":\"in_progress\""), "task_index.json must be in_progress during turn: " + json2)
+
+  let post_args = match base_codec::json_parse("{\"text\":\"working on it\",\"kind\":\"all_done\"}") {
+    Ok(v) => v
+    Err(e) => panic("json_parse failed: " + e)
+  }
+  match eng.record_tool(begun, post_args, None, 1L, is_post=true) {
+    Ok(_) => ()
+    Err(e) => panic("record_tool failed: " + e)
+  }
+  let (rev3, json3) = em_task_index_row(ro, tid)
+  assert(rev3 > rev2, "task_index.rev must strictly advance after record_tool: " + json3)
+
+  match eng.hub().finish_turn(skey, begun.req.generation, begun.turn_token, TurnExecOutcome::Completed(None)) {
+    Ok(true) => ()
+    Ok(false) => panic("finish_turn returned false")
+    Err(e) => panic("finish_turn failed: " + e)
+  }
+  let (rev4, json4) = em_task_index_row(ro, tid)
+  assert(rev4 > rev3, "task_index.rev must strictly advance after finish_turn: " + json4)
+  assert(json4.contains("\"status\":\"needs_review\""), "task_index.json must transition from in_progress to needs_review: " + json4)
+
+  // P1-1: Begin a new turn (transitions needs_review -> in_progress), interrupt it -> returns Ok(Some(gen)), transitions to `idle` (NOT `stopped`), bumps gen.
+  let say_old = match base_codec::json_parse("{\"task\":\"CHAT/1700000002.000001\",\"key\":\"k-ember-old\",\"text\":\"old interrupted msg\"}") {
+    Ok(v) => v
+    Err(e) => panic("json_parse failed: " + e)
+  }
+  assert(eng.local_task_say("alice@example.com", say_old) is Ok(_), "say_old failed")
+  let begun_old = match eng.hub().begin_turn(skey) {
+    Ok(Some(b)) => b
+    _ => panic("begin_turn old failed")
+  }
+  let (rev_old_run, json_old_run) = em_task_index_row(ro, tid)
+  assert(rev_old_run > rev4, "begin_turn after needs_review must strictly advance task_index.rev")
+  assert(json_old_run.contains("\"status\":\"in_progress\""), "new turn must transition status back to in_progress: " + json_old_run)
+  let old_gen = begun_old.req.generation
+  match eng.hub().interrupt_session(skey) {
+    Ok(Some(g)) => assert(g == old_gen, "interrupt_session must return interrupted generation")
+    Ok(None) => panic("interrupt_session on running session must return Some")
+    Err(e) => panic("interrupt_session failed: " + e)
+  }
+  let (st_after_int, gen_after_int) = em_session_state_and_gen(ro, skey)
+  assert(st_after_int == "idle", "interrupt_session must transition to idle, not stopped; got " + st_after_int)
+  assert(gen_after_int == old_gen + 1L, "interrupt_session must bump generation")
+
+  // Stale-gen finish_turn still refreshes task_index in-tx with strict rev advance (P2-1 & P2-3).
+  // Re-open an open turn with declared='all_done' while task_index is in_progress, then finish with stale gen.
+  match eng.db().db().run_args(
+    "INSERT INTO turns (id, session_key, kind, started_at, declared) VALUES (?, ?, 'turn', ?, 'all_done')",
+    [sql_db::SqlArg::Str("stale-tok-p2"), sql_db::SqlArg::Str(skey), sql_db::SqlArg::I64(now[0])],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert stale open turn failed: " + e.message)
+  }
+  let (rev_pre_stale, json_pre_stale) = em_task_index_row(ro, tid)
+  assert(json_pre_stale.contains("\"status\":\"in_progress\""), "before stale finish_turn task_index must be in_progress: " + json_pre_stale)
+  match eng.hub().finish_turn(skey, old_gen, "stale-tok-p2", TurnExecOutcome::Cancelled) {
+    Ok(false) => ()
+    Ok(true) => panic("stale finish_turn expected Ok(false), got Ok(true)")
+    Err(e) => panic("stale finish_turn expected Ok(false), got Err(" + e + ")")
+  }
+  let (rev_post_stale, json_post_stale) = em_task_index_row(ro, tid)
+  assert(rev_post_stale > rev_pre_stale, "stale finish_turn must strictly advance task_index.rev")
+  assert(json_post_stale.contains("\"status\":\"needs_review\""), "stale finish_turn must transition status to needs_review: " + json_post_stale)
+
+  // P2-2: Interrupt updates ONLY the latest waiting turn (outcome='aborted', declared=NULL), leaving historical waiting turn untouched.
+  match eng.db().db().run_args(
+    "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, declared) VALUES ('hist-wait', ?, 'turn', ?, ?, 'completed', 'waiting')",
+    [sql_db::SqlArg::Str(skey), sql_db::SqlArg::I64(now[0] + 10L), sql_db::SqlArg::I64(now[0] + 20L)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert hist-wait failed: " + e.message)
+  }
+  match eng.db().db().run_args(
+    "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, declared) VALUES ('curr-wait', ?, 'turn', ?, ?, 'completed', 'waiting')",
+    [sql_db::SqlArg::Str(skey), sql_db::SqlArg::I64(now[0] + 30L), sql_db::SqlArg::I64(now[0] + 40L)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert curr-wait failed: " + e.message)
+  }
+  match eng.hub().interrupt_session(skey) {
+    Ok(Some(_)) => ()
+    other => panic("interrupt_session on latest waiting turn must return Ok(Some(_))")
+  }
+  let mut hist_out = ""
+  let mut hist_dec = ""
+  let _ = ro.each_row_args(
+    "SELECT IFNULL(outcome, ''), IFNULL(declared, '') FROM turns WHERE id = 'hist-wait'",
+    [],
+    fn(c : sql_db::RowCursor) { hist_out = c.str(0); hist_dec = c.str(1) },
+  )
+  assert(hist_out == "completed" && hist_dec == "waiting", "historical waiting turn must remain untouched: out=" + hist_out + " dec=" + hist_dec)
+  let mut curr_out = ""
+  let mut curr_dec = ""
+  let _ = ro.each_row_args(
+    "SELECT IFNULL(outcome, ''), IFNULL(declared, '') FROM turns WHERE id = 'curr-wait'",
+    [],
+    fn(c : sql_db::RowCursor) { curr_out = c.str(0); curr_dec = c.str(1) },
+  )
+  assert(curr_out == "aborted" && curr_dec == "", "latest waiting turn must be aborted and cleared: out=" + curr_out + " dec=" + curr_dec)
+
+  // P2-1: Native idle session attached to a real local ember thread without pion_turn_sessions row -> interrupt_session is strict no-op (no row inserted).
+  let native_skey = "sess-native-no-pts"
+  match eng.db().db().run_args(
+    "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at) VALUES (?, 'ember', 'thread', 'codex', 'default', ?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::Str(native_skey),
+      sql_db::SqlArg::Str(tmp),
+      sql_db::SqlArg::Str("tok:" + native_skey),
+      sql_db::SqlArg::I64(now[0]),
+      sql_db::SqlArg::I64(now[0]),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert native session failed: " + e.message)
+  }
+  match eng.db().db().run_args(
+    "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at) VALUES ('ember', 'CHAT', '1700000002.000099', 'Native Idle', 'alice@example.com', ?)",
+    [sql_db::SqlArg::I64(now[0])],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert native thread failed: " + e.message)
+  }
+  let mut native_tid = -1L
+  let _ = ro.each_row_args(
+    "SELECT id FROM threads WHERE channel = 'CHAT' AND thread_ts = '1700000002.000099' LIMIT 1",
+    [],
+    fn(c : sql_db::RowCursor) { native_tid = c.raw_i64(0) },
+  )
+  assert(native_tid > 0L, "native thread id missing")
+  match eng.db().db().run_args(
+    "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, 'ember', ?)",
+    [sql_db::SqlArg::I64(native_tid), sql_db::SqlArg::Str(native_skey), sql_db::SqlArg::I64(now[0])],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert native thread_sessions failed: " + e.message)
+  }
+  match eng.hub().interrupt_session(native_skey) {
+    Ok(None) => ()
+    _ => panic("interrupt_session on native idle session without pts row must return Ok(None)")
+  }
+  let mut pts_cnt = -1L
+  let _ = ro.each_row_args(
+    "SELECT COUNT(*) FROM pion_turn_sessions WHERE session_key = ?",
+    [sql_db::SqlArg::Str(native_skey)],
+    fn(c : sql_db::RowCursor) { pts_cnt = c.raw_i64(0) },
+  )
+  assert(pts_cnt == 0L, "interrupt_session on native idle session must not insert pion_turn_sessions row")
+
+  // After interrupt, sending a new message starts a new turn with ONLY the new message.
+  let say_new = match base_codec::json_parse("{\"task\":\"CHAT/1700000002.000001\",\"key\":\"k-ember-new\",\"text\":\"fresh msg after interrupt\"}") {
+    Ok(v) => v
+    Err(e) => panic("json_parse failed: " + e)
+  }
+  assert(eng.local_task_say("alice@example.com", say_new) is Ok(_), "say_new failed")
+  let begun_new = match eng.hub().begin_turn(skey) {
+    Ok(Some(b)) => b
+    _ => panic("begin_turn after interrupt must succeed")
+  }
+  assert(begun_new.req.generation == old_gen + 3L, "new turn must have incremented generation")
+  let launch_new = match eng.launch_data(begun_new) {
+    Ok(l) => l
+    Err(e) => panic("launch_data new failed: " + e)
+  }
+  assert(launch_new.prompt.contains("fresh msg after interrupt"), "new turn must receive new message: " + launch_new.prompt)
+  assert(!launch_new.prompt.contains("old interrupted msg"), "new turn must NOT replay interrupted message: " + launch_new.prompt)
+  assert(
+    eng.hub().finish_turn(skey, begun_new.req.generation, begun_new.turn_token, TurnExecOutcome::Completed(None)) == Ok(true),
+    "finish_turn new failed",
+  )
+
+  // P2-1: recover_stale_turns refreshes task_index in-tx (open turn with declared=all_done transitions in_progress -> needs_review on recovery).
+  match eng.db().db().run_args(
+    "UPDATE pion_turn_sessions SET state = 'running', turn_phase = 'running', owner_token = 'dead-proc-tok' WHERE session_key = ?",
+    [sql_db::SqlArg::Str(skey)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("simulate stale running failed: " + e.message)
+  }
+  match eng.db().db().run_args(
+    "UPDATE sessions SET running = 1 WHERE key = ?",
+    [sql_db::SqlArg::Str(skey)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("simulate sessions.running=1 failed: " + e.message)
+  }
+  match eng.db().db().run_args(
+    "INSERT INTO turns (id, session_key, kind, started_at, declared) VALUES ('dead-proc-tok', ?, 'turn', ?, 'all_done')",
+    [sql_db::SqlArg::Str(skey), sql_db::SqlArg::I64(now[0])],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert stale turn failed: " + e.message)
+  }
+  let (rev_pre_rec, json_pre_rec) = em_task_index_row(ro, tid)
+  assert(json_pre_rec.contains("\"status\":\"in_progress\""), "before recovery task_index must be in_progress: " + json_pre_rec)
+  match eng.recover_stale_turns() {
+    Ok(n) => assert(n == 1, "expected 1 recovered stale turn, got " + n.to_string())
+    Err(e) => panic("recover_stale_turns failed: " + e.message)
+  }
+  let (rev_post_rec, json_post_rec) = em_task_index_row(ro, tid)
+  assert(rev_post_rec > rev_pre_rec, "recover_stale_turns must advance task_index.rev in-tx")
+  assert(json_post_rec.contains("\"status\":\"needs_review\""), "recovered turn with declared=all_done must transition to needs_review: " + json_post_rec)
+
+  // P2-1: Permanently stopped session (even with a latest `declared = 'waiting'` turn) -> interrupt_session is strict no-op.
+  assert(eng.hub().stop_session(skey) == Ok(true), "stop_session failed")
+  match eng.db().db().run_args(
+    "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, declared) VALUES ('stopped-wait', ?, 'turn', ?, ?, 'completed', 'waiting')",
+    [sql_db::SqlArg::Str(skey), sql_db::SqlArg::I64(now[0] + 100L), sql_db::SqlArg::I64(now[0] + 110L)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert stopped-wait turn failed: " + e.message)
+  }
+  let (st_perm_before, gen_perm_before) = em_session_state_and_gen(ro, skey)
+  assert(st_perm_before == "stopped", "expected stopped before interrupt, got " + st_perm_before)
+  match eng.hub().interrupt_session(skey) {
+    Ok(None) => ()
+    _ => panic("interrupt_session on permanently stopped session must return Ok(None)")
+  }
+  let (st_perm_stop, gen_perm_stop) = em_session_state_and_gen(ro, skey)
+  assert(
+    st_perm_stop == "stopped" && gen_perm_stop == gen_perm_before,
+    "permanently stopped session must keep state & generation unchanged, got " + st_perm_stop + " gen=" + gen_perm_stop.to_string(),
+  )
+  let mut sw_out = ""
+  let mut sw_dec = ""
+  let _ = ro.each_row_args(
+    "SELECT IFNULL(outcome, ''), IFNULL(declared, '') FROM turns WHERE id = 'stopped-wait'",
+    [],
+    fn(c : sql_db::RowCursor) { sw_out = c.str(0); sw_dec = c.str(1) },
+  )
+  assert(
+    sw_out == "completed" && sw_dec == "waiting",
+    "permanently stopped session latest waiting turn must remain untouched: out=" + sw_out + " dec=" + sw_dec,
+  )
+
+  let _ = ro.close()
+  let _ = eng.close()
+  let _ = fs::remove_all(w, tmp)
+}

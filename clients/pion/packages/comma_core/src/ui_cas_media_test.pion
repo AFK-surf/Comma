@@ -1,0 +1,17 @@
+// Regression test: FileSource::UiCasMedia emits an authenticated GET /v1/comma/cas/ui/... request in comma_core,
+// while GroupFile continues to reject /v1/comma/cas/ui/... paths.
+
+test "UiCasMedia emits real GET /v1/comma/cas/ui/... request while GroupFile rejects it" {
+  let cas_path = "/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc-123"
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+
+  // GroupFile must still reject /v1/comma/cas/ui/... without sending any GET
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(comma_protocol::FileSource::GroupFile("g1", "", cas_path))))
+  debug_assert(!h.has_request("GET", cas_path), "GroupFile must not fetch /v1/comma/cas/ui/...")
+
+  // Dedicated UiCasMedia source must emit the real authenticated GET /v1/comma/cas/ui/... request
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(comma_protocol::FileSource::UiCasMedia(cas_path))))
+  debug_assert(h.has_request("GET", cas_path), "UiCasMedia must emit GET /v1/comma/cas/ui/...")
+}

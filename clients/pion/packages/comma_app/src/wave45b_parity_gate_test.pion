@@ -188,11 +188,11 @@ test "message: a picture that names a file the message attached shows once, in i
   // (each group of pictures says how many it holds: the words' and the attachments' together hold the chart once)
   let groups : Array[String] = []
   for g in t.all(view::Role::Group) {
-    if g.label.ends_with(" images") {
+    if g.label.ends_with(msg("chat_image_group_expand", args=[("count", "")])) {
       groups.push(g.label)
     }
   }
-  debug_assert(groups == ["1 images"], "the chart once, though its files came after the words: \{groups.join(" | ")}")
+  debug_assert(groups == [msg("chat_image_group_expand", args=[("count", "1")])], "the chart once, though its files came after the words: \{groups.join(" | ")}")
   t.dispose()
 }
 

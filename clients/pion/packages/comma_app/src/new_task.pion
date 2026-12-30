@@ -388,7 +388,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
                 // Cloud section
                 let _ = pop.box(fn(hd : view::View) -> Unit {
                   let _ = hd.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, comma_tokens::space_xxs)))
-                  let _ = words_node(hd, fn() { "Cloud" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
+                  let _ = words_node(hd, fn() { msg("compute_location_cloud") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
                 })
                 for r in rows {
                   if r.section == "" {
@@ -424,7 +424,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
                   })
                   let _ = sec.box(fn(hd : view::View) -> Unit {
                     let _ = hd.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, comma_tokens::space_xxs)))
-                    let _ = words_node(hd, fn() { "Local" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
+                    let _ = words_node(hd, fn() { msg("compute_location_local") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
                   })
                   for r in cur {
                     if r.section != "" && !(r.act is PlaceAct::AddDevice) {
@@ -475,7 +475,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
             let nf = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=4, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { create() }, files=take_files, edited=fn(s : String) {
               typed.set(s)
               m.act(comma_app_state::AppAction::NewTaskType(s))
-            }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) }, read_only_by=starting)
+            }, size_by=fn() { comma_tokens::type_small.size }, weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) }, read_only_by=starting)
             register_composer_field(nf, comma_app_state::new_task_thread, field)
             // (the message is where the person starts: NewStationTaskDialog.tsx focuses it as the window opens)
             let _ = nf.ask_focus()
@@ -2107,7 +2107,7 @@ fn place_menu(layer : comma_ui::Layer, anchor : view::View, open : signals::Sign
   }
   let h = layer.holder(anchor)
   comma_ui::escape_closes(h, fn() { open.get() }, fn() { close(true) })
-  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, fn() { close(false) }, "Close " + label) })
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, fn() { close(false) }, comma_ui::close_label(label)) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(anchor.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs)
@@ -2250,12 +2250,18 @@ fn sandbox_problem() -> String {
 }
 
 fn computer_problem(c : comma_app_state::NewTaskComputerRuns, station : String) -> String {
-  if c.station != station || c.failed == "" {
+  if c.station != station {
     ""
-  } else if c.failed == "machine_offline" || c.failed == "unavailable" || c.failed == "timeout" {
-    msg("compute_workload_problem_host_unreachable")
+  } else if c.failed != "" {
+    if c.failed == "machine_offline" || c.failed == "unavailable" || c.failed == "timeout" {
+      msg("compute_workload_problem_host_unreachable")
+    } else {
+      c.failed
+    }
+  } else if !c.loading && c.runs.length() == 0 {
+    msg("station_task_no_models")
   } else {
-    c.failed
+    ""
   }
 }
 
@@ -2360,7 +2366,7 @@ fn repo_picker(layer : comma_ui::Layer, anchor : view::View, open : signals::Sig
   h.reacts(fn() { m.ui.workspace_id.get() }, fn(_ws : String) { close() }, at_start=false)
   h.owns(fn() { if signals::untracked(fn() { open.get() }) { browse_send(comma_app_state::RepoBrowse::Close) } })
   comma_ui::escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Close " + msg("coding_repo")) })
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, comma_ui::close_label(msg("coding_repo"))) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let query = signals::signal("")
     let search = ui::Field::new()

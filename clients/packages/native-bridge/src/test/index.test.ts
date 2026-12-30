@@ -1167,7 +1167,7 @@ describe("native bridge contracts", () => {
           permission: "compute-node.read",
           sessionAdmission: "local_only",
           sessionAdmissionRationale:
-            "Reads Main-owned local compute node lifecycle state without exposing its credential.",
+            "Reads Main-owned managed local sandbox state without exposing any credentials.",
         },
         id: "computeNode.state",
         subscribe: {

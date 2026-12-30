@@ -11,9 +11,13 @@ struct AgentsDoor {
 
 fn AgentsDoor::stop(self : AgentsDoor) -> Unit {
   self.runner.stop.store(1)
+  let to_cancel : Array[TaskBinding] = []
   self.runner.bindings.with_lock(fn(m) {
-    for k in m.keys() { match m.get(k) { Some(b) => b.cancel.store(1); None => () } }
+    for k in m.keys() { match m.get(k) { Some(b) => to_cancel.push(b); None => () } }
   })
+  for b in to_cancel {
+    cancel_task_binding(self.runner.shares, b)
+  }
   self.listener.join()
   self.runner.join_all_prep_threads()
 }
@@ -27,8 +31,10 @@ fn start_agents_door(
   w : World,
   cmd : Channel[TasksRuntimeCmd],
   posts : TaskOutboundBridge,
+  shares : ShareOutboundBridge,
   coding : CodingManager,
   logins : TaskLoginsManager,
+  jobs : TaskJobsManager,
   test_overrides : Mutex[TaskRunnerTestOverrides],
 ) -> Result[AgentsDoor, String] {
   let fd = tcp_listen(w, "127.0.0.1", 0)
@@ -36,7 +42,8 @@ fn start_agents_door(
   let port = tcp_local_port(w, fd)
   if port <= 0 || !tcp_set_nonblock(w, fd, true) { tcp_close(w, fd); return Err("cannot configure agent listener") }
   let pump = match acquire_pump(w) { Ok(p) => p; Err(e) => { tcp_close(w, fd); return Err(e) } }
-  let runner = TaskRunner::{ world: w, pump, posts, coding, logins, test_overrides, bindings: Mutex::new(Map::new()), prep_threads: Mutex::new([]), stop: AtomicInt::new(0), url: "http://127.0.0.1:"+port.to_string()+"/mcp" }
+  jobs.set_notify_url("http://127.0.0.1:"+port.to_string()+"/jobs/notify")
+  let runner = TaskRunner::{ world: w, pump, posts, shares, coding, logins, jobs, test_overrides, bindings: Mutex::new(Map::new()), prep_threads: Mutex::new([]), stop: AtomicInt::new(0), url: "http://127.0.0.1:"+port.to_string()+"/mcp" }
   let ready : Channel[Bool] = Channel::new(1)
   let r = runner
   let job = fn() {
@@ -94,6 +101,7 @@ fn start_agents_door(
 
 fn mcp_request(r : TaskRunner, cmd : Channel[TasksRuntimeCmd], req : ParsedCallbackReq) -> MeetingHttpResp {
   if req.path == "/health" && req.method == "GET" { return meeting_resp_json(200, json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])) }
+  if req.path == "/jobs/notify" { return handle_job_notify_request(r.world, cmd, req) }
   if req.path != "/mcp" { return meeting_resp_empty(404) }
   if req.method != "POST" { return meeting_resp_empty(405) }
   let auth = req.headers.get("authorization").unwrap_or("")
@@ -157,6 +165,9 @@ fn valid_done(s : String) -> Bool {
 fn run_task_tool(r : TaskRunner, cmd : Channel[TasksRuntimeCmd], b : TaskBinding, name : String, args : json::JsonValue) -> Result[String, String] {
   if name == "login" {
     return r.logins.run_tool(r.world, b.launch.session, b.workspace, args)
+  }
+  if name == "job_start" || name == "job_list" || name == "job_log" || name == "job_stop" {
+    return r.jobs.run_tool(r.world, cmd, b.launch.session, b.workspace, name, args, cancel=Some(b.cancel))
   }
   let post = name == "chat_post"
   if !post && name != "chat_state" { return Err("unknown tool") }
@@ -262,6 +273,25 @@ fn tool_schemas() -> json::JsonValue {
   ",\"key\": {\"type\": \"string\", \"enum\": [\"Enter\", \"Tab\", \"Up\", \"Down\", \"Left\", \"Right\", \"Escape\", \"Space\", \"CtrlC\"]}" +
   ",\"paste\": {\"type\": \"boolean\"}" +
   ",\"cancel\": {\"type\": \"boolean\"}" +
+  "}}}" +
+  ",{\"name\":\"job_start\",\"description\":" + json::stringify(json::JsonValue::JStr(JOB_START_DESCRIPTION)) + "," +
+  "\"inputSchema\":{\"type\": \"object\", \"required\": [\"command\"], \"additionalProperties\": false,\"properties\":{" +
+  "\"command\": {\"type\": \"string\", \"description\": \"The shell command (run by sh -c).\"}" +
+  ",\"name\": {\"type\": \"string\", \"description\": \"A short name for it.\"}" +
+  ",\"cwd\": {\"type\": \"string\", \"description\": \"Where it runs; default this session's workspace.\"}" +
+  ",\"port\": {\"type\": \"integer\", \"minimum\": 1024, \"maximum\": 65535, \"description\": \"For a web service: the port it listens on (127.0.0.1 is enough).\"}" +
+  ",\"watch\": {\"type\": \"boolean\", \"description\": \"It keeps watch for a long while (see above). Not with a port.\"}" +
+  "}}}" +
+  ",{\"name\":\"job_list\",\"description\":\"This session's background jobs, newest first: their state (running, exited, stopped, failed), exit code, port and link.\"," +
+  "\"inputSchema\":{\"type\": \"object\", \"additionalProperties\": false,\"properties\":{}}}" +
+  ",{\"name\":\"job_log\",\"description\":\"The last lines of a background job's output.\"," +
+  "\"inputSchema\":{\"type\": \"object\", \"required\": [\"id\"], \"additionalProperties\": false,\"properties\":{" +
+  "\"id\": {\"type\": \"string\"}" +
+  ",\"lines\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 1000, \"description\": \"Default 50.\"}" +
+  "}}}" +
+  ",{\"name\":\"job_stop\",\"description\":\"Stop a background job (a service is then not started again).\"," +
+  "\"inputSchema\":{\"type\": \"object\", \"required\": [\"id\"], \"additionalProperties\": false,\"properties\":{" +
+  "\"id\": {\"type\": \"string\"}" +
   "}}}" +
   "]}"
   json::parse(schema).unwrap_or(json::JsonValue::JNull)

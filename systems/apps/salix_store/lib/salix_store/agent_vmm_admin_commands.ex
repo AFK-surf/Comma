@@ -10,7 +10,7 @@ defmodule SalixStore.AgentVMMAdminCommands do
 
   import Ecto.Query
 
-  alias SalixStore.{AgentVMM, AgentVMMRegistrations, Compute, Repo}
+  alias SalixStore.{AgentVMM, AgentVMMCommandWakeups, AgentVMMRegistrations, Compute, Repo}
 
   @actions ~w(
     retry_agent_vmm_install
@@ -51,7 +51,7 @@ defmodule SalixStore.AgentVMMAdminCommands do
       when is_binary(command_id) and action in @actions do
     with {:ok, _} <- Ecto.UUID.cast(command_id),
          :ok <- validate_command(command) do
-      Repo.transaction(fn ->
+      AgentVMMCommandWakeups.transaction(fn ->
         lock_command!(command_id)
         fingerprint = fingerprint(command)
         target = target_key(action, command.target_id)

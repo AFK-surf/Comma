@@ -36,7 +36,11 @@ export class Profiles {
   #locale: Pending<string> | undefined;
   #avatar: Pending<PendingAvatar> | undefined;
 
-  constructor(ctx: Ctx) {
+  #revision = 0;
+  readonly #onLocaleChange: (fromSave: boolean) => void;
+
+  constructor(ctx: Ctx, onLocaleChange: (fromSave: boolean) => void) {
+    this.#onLocaleChange = onLocaleChange;
     this.#ctx = ctx;
     this.#live = new Live(ctx.runner);
     const { kernel } = ctx;
@@ -90,8 +94,10 @@ export class Profiles {
           if (attrs.name !== undefined) this.#name = { change, value: attrs.name };
           if (attrs.locale !== undefined)
             this.#locale = { change, value: attrs.locale };
-          return this.#save(change, (account) =>
-            ctx.api.request(account, "PATCH", PATH, profileSchema, attrs)
+          return this.#save(
+            change,
+            (account) => ctx.api.request(account, "PATCH", PATH, profileSchema, attrs),
+            attrs.locale !== undefined
           );
         },
       },
@@ -155,6 +161,15 @@ export class Profiles {
     return undefined;
   }
 
+  get updatingLocale(): boolean {
+    return this.#locale !== undefined;
+  }
+
+  get confirmedLocale(): "en" | "zh-CN" | undefined {
+    const locale = this.#ctx.session.current()?.doc<Profile>(DOC)?.value.locale;
+    return locale === "en" || locale === "zh-CN" ? locale : undefined;
+  }
+
   #value(): ProfileValue {
     const kept = this.#ctx.session.current()?.doc<Profile>(DOC);
     if (!kept) return { status: this.#failed ? "error" : "loading", profile: null };
@@ -184,9 +199,12 @@ export class Profiles {
       if (topic.topic === "profile") store.invalidate(topic);
   }
 
-  #keep(account: Account, profile: Profile): void {
+  #keep(account: Account, profile: Profile, fromSave = false): void {
     this.#failed = false;
+    const previous = this.confirmedLocale;
     account.putDoc(DOC, profile, this.#ctx.now());
+    this.#revision++;
+    if (fromSave || previous !== this.confirmedLocale) this.#onLocaleChange(fromSave);
     this.#invalidate();
   }
 
@@ -199,13 +217,18 @@ export class Profiles {
     return Effect.gen({ self: this }, function* () {
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
+      // A GET started before a successful save cannot undo its confirmed language.
+      const revision = this.#revision;
       yield* ctx.scheduler.ask(
         API_LANE,
         `${account.value.dbName}:${DOC}`,
         priority,
         ctx.api.request(account.value, "GET", PATH, profileSchema).pipe(
           Effect.tap((profile) =>
-            Effect.sync(() => this.#keep(account.value, profile as Profile))
+            Effect.sync(() => {
+              if (revision === this.#revision)
+                this.#keep(account.value, profile as Profile);
+            })
           ),
           Effect.tapError(() =>
             Effect.sync(() => {
@@ -221,7 +244,8 @@ export class Profiles {
   /** Sends change `change`, shown from now on: the saved profile replaces it, a refusal takes it back. */
   #save(
     change: number,
-    send: (account: Account) => Effect.Effect<unknown, CoreError>
+    send: (account: Account) => Effect.Effect<unknown, CoreError>,
+    savesLocale = false
   ): Effect.Effect<Profile, CoreError> {
     const ctx = this.#ctx;
     this.#invalidate();
@@ -231,7 +255,9 @@ export class Profiles {
           Effect.flatMap((account) =>
             send(account).pipe(
               Effect.map((saved) => saved as Profile),
-              Effect.tap((saved) => Effect.sync(() => this.#keep(account, saved)))
+              Effect.tap((saved) =>
+                Effect.sync(() => this.#keep(account, saved, savesLocale))
+              )
             )
           )
         )

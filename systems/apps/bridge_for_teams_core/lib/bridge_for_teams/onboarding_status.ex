@@ -942,6 +942,7 @@ defmodule BridgeForTeams.OnboardingStatus do
     info = %{
       status: "not_connected",
       primary_slack: nil,
+      bot_name: nil,
       installed?: false,
       missing_scopes: [],
       scope_status: "unknown"
@@ -973,6 +974,7 @@ defmodule BridgeForTeams.OnboardingStatus do
         info = %{
           status: "not_connected",
           primary_slack: nil,
+          bot_name: nil,
           installed?: false,
           missing_scopes: [],
           scope_status: "unknown"
@@ -1020,6 +1022,7 @@ defmodule BridgeForTeams.OnboardingStatus do
         info = %{
           status: configured_status,
           primary_slack: connect,
+          bot_name: text(connect["app_name"]) || text(connect["bot_username"]),
           installed?: fully_installed?,
           missing_scopes: missing_scopes,
           scope_status: scope_status
@@ -1048,6 +1051,7 @@ defmodule BridgeForTeams.OnboardingStatus do
     info = %{
       status: "unknown",
       primary_slack: nil,
+      bot_name: nil,
       installed?: false,
       missing_scopes: [],
       scope_status: "unknown"

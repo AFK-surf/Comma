@@ -1,0 +1,1251 @@
+// Deterministic unit & integration tests for KR3 Batch 1b:
+// - `GET /sessions/:key/files` (`?name=&thumb=1`)
+// - `GET /sessions/:key/parts` (`?name=&offset=&length=`)
+// - Security boundaries (single-segment leaf, symlink escape, ADS, cross-host 404, archived workspace.tar.zst 404)
+// - MIME mapping, thumbnail lookup & fallback, ranged parts assembly, and streaming threshold dispatch.
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "json"
+import "station_mesh"
+import "station_store"
+
+fn files_test_header(headers : ImmArray[(String, String)], key : String) -> Option[String] {
+  for h in headers {
+    if h.0 == key {
+      return Some(h.1)
+    }
+  }
+  None
+}
+
+fn files_test_expect_error(reply : station_mesh::TransportReply, expected_status : Int) -> String {
+  match reply {
+    station_mesh::TransportReply::Buffered(status, headers, body) => {
+      assert(
+        status == expected_status,
+        "expected HTTP " + expected_status.to_string() + ", got " + status.to_string() + " body=" + body.to_bytes().to_string(),
+      )
+      mesh_http_assert_headers(headers)
+      match json::parse(body.to_bytes().to_string()) {
+        Ok(doc) => json_get_str(doc, "error").unwrap_or("")
+        Err(e) => panic("invalid error JSON: " + e)
+      }
+    }
+    _ => panic("expected Buffered error reply")
+  }
+}
+
+fn files_test_seed_store(
+  w : World,
+  data_dir : String,
+  ws_a : String,
+  ws_b : String,
+) -> Unit {
+  let store = match station_store::Store::open(w, fs::join(data_dir, "station.db"), None, fn() -> Int64 { 1700000500000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+  assert(
+    store.insert_session(station_store::NewSession::{
+      key: "s-files-a", connect: "ember", session_scope: Some("thread"), title: Some("Files A"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-a", profile_pinned: false,
+      model: None, effort: None, fast: None, workspace: ws_a, cwd: None,
+      runtime_session_id: None, token: "tok-a", created_at: 1700000500000L,
+      last_active_at: 1700000500000L, host: Some("salix:inst-a"),
+    }) is Ok(_),
+    "seed s-files-a",
+  )
+  assert(
+    store.insert_session(station_store::NewSession::{
+      key: "s-files-b", connect: "ember", session_scope: Some("thread"), title: Some("Files B"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-b", profile_pinned: false,
+      model: None, effort: None, fast: None, workspace: ws_b, cwd: None,
+      runtime_session_id: None, token: "tok-b", created_at: 1700000500000L,
+      last_active_at: 1700000500000L, host: Some("salix:inst-b"),
+    }) is Ok(_),
+    "seed s-files-b",
+  )
+  store.close(w)
+}
+
+test "station_mesh_files 1: leaf validation, component containment (POSIX & Windows), and MIME mapping" (_w : World) {
+  // Single-segment leaf validation (fail-closed)
+  assert(mesh_is_valid_file_leaf("report.pdf"), "valid leaf report.pdf")
+  assert(mesh_is_valid_file_leaf(".hidden"), "valid hidden leaf")
+  assert(!mesh_is_valid_file_leaf(""), "reject empty leaf")
+  assert(!mesh_is_valid_file_leaf("."), "reject dot leaf")
+  assert(!mesh_is_valid_file_leaf(".."), "reject dotdot leaf")
+  assert(!mesh_is_valid_file_leaf("../leaf.txt"), "reject parent traversal")
+  assert(!mesh_is_valid_file_leaf("a/leaf.txt"), "reject forward slash")
+  assert(!mesh_is_valid_file_leaf("a\\leaf.txt"), "reject backslash")
+  assert(!mesh_is_valid_file_leaf("leaf.txt:stream"), "reject NTFS ADS colon")
+  assert(!mesh_is_valid_file_leaf("C:leaf.txt"), "reject Windows drive colon")
+  assert(!mesh_is_valid_file_leaf("leaf\u{0}.txt"), "reject NUL byte")
+
+  // POSIX containment (never bare starts_with)
+  assert(mesh_path_strictly_within("/ws/uploads/a.txt", "/ws/uploads", false), "POSIX inside")
+  assert(!mesh_path_strictly_within("/ws/uploads", "/ws/uploads", false), "POSIX equal rejected")
+  assert(!mesh_path_strictly_within("/ws/uploads-evil/a.txt", "/ws/uploads", false), "POSIX sibling prefix rejected")
+  assert(!mesh_path_strictly_within("/ws/other/a.txt", "/ws/uploads", false), "POSIX outside rejected")
+  assert(!mesh_path_strictly_within("ws/uploads/a.txt", "/ws/uploads", false), "POSIX relative rejected")
+
+  // Windows containment (drive letters, case-insensitivity, UNC, device paths)
+  assert(mesh_path_strictly_within("C:/ws/uploads/a.txt", "c:/ws/uploads", true), "Windows drive inside")
+  assert(!mesh_path_strictly_within("D:/ws/uploads/a.txt", "C:/ws/uploads", true), "Windows different drive rejected")
+  assert(!mesh_path_strictly_within("C:/ws/uploads-evil/a.txt", "C:/ws/uploads", true), "Windows sibling prefix rejected")
+  assert(!mesh_path_strictly_within("C:/ws/uploads", "C:/ws/uploads", true), "Windows equal rejected")
+  assert(mesh_path_strictly_within("//srv/share/ws/uploads/a.txt", "//SRV/SHARE/ws/uploads", true), "Windows UNC inside")
+  assert(!mesh_path_strictly_within("//srv/other/ws/uploads/a.txt", "//srv/share/ws/uploads", true), "Windows different UNC share rejected")
+  assert(!mesh_path_strictly_within("\\\\.\\C:/ws/uploads/a.txt", "C:/ws/uploads", true), "Windows device path rejected")
+
+  // MIME mapping parity with read/sessions.ts:293-304
+  assert(mesh_file_mime("a.png") == "image/png", "png mime")
+  assert(mesh_file_mime("A.JPG") == "image/jpeg", "JPG mime")
+  assert(mesh_file_mime("a.jpeg") == "image/jpeg", "jpeg mime")
+  assert(mesh_file_mime("a.gif") == "image/gif", "gif mime")
+  assert(mesh_file_mime("a.webp") == "image/webp", "webp mime")
+  assert(mesh_file_mime("a.svg") == "image/svg+xml", "svg mime")
+  assert(mesh_file_mime("a.pdf") == "application/pdf", "pdf mime")
+  assert(mesh_file_mime("a.txt") == "text/plain; charset=utf-8", "txt mime")
+  assert(mesh_file_mime("a.md") == "text/markdown; charset=utf-8", "md mime")
+  assert(mesh_file_mime("a.json") == "application/json", "json mime")
+  assert(mesh_file_mime("a.bin") == "application/octet-stream", "unknown ext mime")
+  assert(mesh_file_mime("README") == "application/octet-stream", "no dot mime")
+  assert(mesh_file_mime(".env") == "application/octet-stream", "leading dot mime")
+}
+
+test "station_mesh_files 2: security boundaries (traversal, ADS, symlink escape, cross-host 404, missing host 403, archived tar.zst 404)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-files-sec-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let ws_a = fs::join(tmp, "ws-a")
+  let uploads_a = fs::join(ws_a, "uploads")
+  let ws_b = fs::join(tmp, "ws-b")
+  let uploads_b = fs::join(ws_b, "uploads")
+  let outside_file = fs::join(tmp, "secret-outside.txt")
+  let archived_room = fs::join(fs::join(fs::join(tmp, "sessions"), "ember"), "s-arch")
+  let archived_ws = fs::join(archived_room, "workspace")
+
+  assert(fs::create_dir_all(w, uploads_a) is Ok(_), "mkdir uploads_a")
+  assert(fs::create_dir_all(w, uploads_b) is Ok(_), "mkdir uploads_b")
+  assert(fs::create_dir_all(w, archived_room) is Ok(_), "mkdir archived_room")
+  assert(fs::write_file(w, fs::join(uploads_a, "leaf.txt"), "hello-leaf".to_bytes()) is Ok(_), "write leaf.txt")
+  assert(fs::write_file(w, fs::join(uploads_b, "b-secret.txt"), "host-b-only".to_bytes()) is Ok(_), "write b-secret.txt")
+  assert(fs::write_file(w, outside_file, "outside-secret".to_bytes()) is Ok(_), "write outside_file")
+  assert(fs::write_file(w, fs::join(archived_room, "workspace.tar.zst"), "fake-zst".to_bytes()) is Ok(_), "write workspace.tar.zst")
+  assert(fs::create_dir_all(w, fs::join(uploads_a, "subdir")) is Ok(_), "mkdir subdir")
+
+  // Symlink inside uploads pointing outside uploads (must return 404).
+  let escape_link = fs::join(uploads_a, "escape.txt")
+  let created_symlink = match fs::symlink_file(w, outside_file, escape_link) {
+    Ok(_) => true
+    Err(e) =>
+    if !fs::is_windows() {
+      panic("POSIX symlink_file fixture failed: " + e.to_string())
+    } else {
+      false
+    }
+  }
+
+  // Session whose `uploads` directory itself is a symlink pointing outside its workspace (must return 404).
+  let ws_sym_up = fs::join(tmp, "ws-sym-uploads")
+  let outside_dir = fs::join(tmp, "outside-dir")
+  assert(fs::create_dir_all(w, ws_sym_up) is Ok(_), "mkdir ws_sym_up")
+  assert(fs::create_dir_all(w, outside_dir) is Ok(_), "mkdir outside_dir")
+  assert(fs::write_file(w, fs::join(outside_dir, "leak.txt"), "dir-escape".to_bytes()) is Ok(_), "write outside leak.txt")
+  let created_dir_symlink = match fs::symlink_dir(w, outside_dir, fs::join(ws_sym_up, "uploads")) {
+    Ok(_) => true
+    Err(e) =>
+    if !fs::is_windows() {
+      panic("POSIX symlink_dir fixture failed: " + e.to_string())
+    } else {
+      false
+    }
+  }
+
+  files_test_seed_store(w, tmp, ws_a, ws_b)
+  // Also seed an archived session whose workspace directory was removed (only workspace.tar.zst remains).
+  let st_arch = match station_store::Store::open(w, fs::join(tmp, "station.db"), None, fn() -> Int64 { 1700000500000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open arch: " + e.message)
+  }
+  assert(
+    st_arch.insert_session(station_store::NewSession::{
+      key: "s-arch", connect: "ember", session_scope: Some("thread"), title: Some("Archived"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-a", profile_pinned: false,
+      model: None, effort: None, fast: None, workspace: archived_ws, cwd: None,
+      runtime_session_id: None, token: "tok-arch", created_at: 1700000500000L,
+      last_active_at: 1700000500000L, host: Some("salix:inst-a"),
+    }) is Ok(_),
+    "seed s-arch",
+  )
+  assert(
+    st_arch.insert_session(station_store::NewSession::{
+      key: "s-sym-up", connect: "ember", session_scope: Some("thread"), title: Some("SymUp"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-a", profile_pinned: false,
+      model: None, effort: None, fast: None, workspace: ws_sym_up, cwd: None,
+      runtime_session_id: None, token: "tok-sym-up", created_at: 1700000500000L,
+      last_active_at: 1700000500000L, host: Some("salix:inst-a"),
+    }) is Ok(_),
+    "seed s-sym-up",
+  )
+  assert(
+    st_arch.insert_session(station_store::NewSession::{
+      key: "s+a", connect: "ember", session_scope: Some("thread"), title: Some("Plus Key"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-a", profile_pinned: false,
+      model: None, effort: None, fast: None, workspace: ws_a, cwd: None,
+      runtime_session_id: None, token: "tok-plus", created_at: 1700000500000L,
+      last_active_at: 1700000500000L, host: Some("salix:inst-a"),
+    }) is Ok(_),
+    "seed s+a",
+  )
+  assert(
+    st_arch.insert_session(station_store::NewSession::{
+      key: "s%2Ba", connect: "ember", session_scope: Some("thread"), title: Some("Pct Key"),
+      created_by: Some("lin@example.com"), runtime: "claude", profile: "p-a", profile_pinned: false,
+      model: None, effort: None, fast: None, workspace: ws_a, cwd: None,
+      runtime_session_id: None, token: "tok-pct", created_at: 1700000500000L,
+      last_active_at: 1700000500000L, host: Some("salix:inst-a"),
+    }) is Ok(_),
+    "seed s%2Ba",
+  )
+  st_arch.close(w)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // Happy path on valid leaf
+  match dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/sessions/s-files-a/files?name=leaf.txt", Some("salix:inst-a"), "ws-a", false),
+  ) {
+    station_mesh::TransportReply::Buffered(st, hdrs, body) => {
+      assert(st == 200, "valid leaf must return 200")
+      assert(body.to_bytes().to_string() == "hello-leaf", "valid leaf body mismatch")
+      assert(files_test_header(hdrs, "content-type") == Some("text/plain; charset=utf-8"), "txt content-type")
+      assert(files_test_header(hdrs, "cache-control") == Some("private, max-age=3600"), "cache-control")
+      assert(files_test_header(hdrs, "comma-station-idempotent") == Some("1"), "comma-station-idempotent")
+      assert(files_test_header(hdrs, "stillfail-idempotent") == Some("1"), "stillfail-idempotent")
+    }
+    _ => panic("expected Buffered 200 for valid leaf")
+  }
+
+  // Bad names & traversal attempts (both raw and percent-encoded) -> 404
+  for bad_q in [
+    "name=../leaf.txt",
+    "name=..%2Fleaf.txt",
+    "name=a/leaf.txt",
+    "name=a%2Fleaf.txt",
+    "name=a%5Cleaf.txt",
+    "name=leaf.txt:stream",
+    "name=leaf.txt%3Astream",
+    "name=leaf.txt%00.txt",
+    "name=.",
+    "name=..",
+    "name=",
+    "name=subdir",
+  ] {
+    let r_file = dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-files-a/files?" + bad_q, Some("salix:inst-a"), "ws-a", false),
+    )
+    let _ = files_test_expect_error(r_file, 404)
+    let r_part = dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-files-a/parts?" + bad_q, Some("salix:inst-a"), "ws-a", false),
+    )
+    let _ = files_test_expect_error(r_part, 404)
+  }
+
+  // Symlink escape -> 404
+  if created_symlink {
+    let r_sym_f = dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-files-a/files?name=escape.txt", Some("salix:inst-a"), "ws-a", false),
+    )
+    let _ = files_test_expect_error(r_sym_f, 404)
+    let r_sym_p = dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-files-a/parts?name=escape.txt", Some("salix:inst-a"), "ws-a", false),
+    )
+    let _ = files_test_expect_error(r_sym_p, 404)
+  }
+
+  // `uploads` directory itself symlinked outside workspace -> 404
+  if created_dir_symlink {
+    let r_dir_sym = dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-sym-up/files?name=leak.txt", Some("salix:inst-a"), "ws-a", false),
+    )
+    let _ = files_test_expect_error(r_dir_sym, 404)
+  }
+
+  // Cross-host isolation -> 404 "unknown session s-files-b"
+  let cross_err = files_test_expect_error(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-files-b/files?name=b-secret.txt", Some("salix:inst-a"), "ws-a", false),
+    ),
+    404,
+  )
+  assert(cross_err == "unknown session s-files-b", "cross-host error message mismatch: " + cross_err)
+
+  // Missing r.host -> 403
+  let _ = files_test_expect_error(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-files-a/files?name=leaf.txt", None, "ws-a", false),
+    ),
+    403,
+  )
+
+  // Session key with literal `+`, single `%2B` -> `+`, and `%252B` -> literal `%2B` (single decode only).
+  for key_path in [
+    "/sessions/s+a/files?name=leaf.txt",
+    "/sessions/s%2Ba/files?name=leaf.txt",
+    "/sessions/s%252Ba/files?name=leaf.txt",
+  ] {
+    match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", key_path, Some("salix:inst-a"), "ws-a", false)) {
+      station_mesh::TransportReply::Buffered(200, _, body) =>
+      assert(body.to_bytes().to_string() == "hello-leaf", "key decode mismatch for " + key_path)
+      _ => panic("expected 200 for " + key_path)
+    }
+  }
+
+  // Archived workspace.tar.zst vs ordinary missing file: distinct internal classification, both controlled 404.
+  match open_mesh_session_upload(w, ctx, "salix:inst-a", "s-arch", "leaf.txt") {
+    Err(MeshFileLookupErr::ArchivedWorkspace(_)) => ()
+    _ => panic("archived workspace.tar.zst must classify as ArchivedWorkspace")
+  }
+  match open_mesh_session_upload(w, ctx, "salix:inst-a", "s-files-a", "does-not-exist.txt") {
+    Err(MeshFileLookupErr::NotFound(_)) => ()
+    _ => panic("ordinary missing file must classify as NotFound")
+  }
+  let _ = files_test_expect_error(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-arch/files?name=leaf.txt", Some("salix:inst-a"), "ws-a", false),
+    ),
+    404,
+  )
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup sec tmp")
+}
+
+test "station_mesh_files 3: ?thumb=1 threshold (>24 KiB), .jpg before .png, fallback, and symlink guard" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-files-thumb-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let ws_a = fs::join(tmp, "ws-a")
+  let uploads_a = fs::join(ws_a, "uploads")
+  let thumbs_dir = fs::join(tmp, "thumbs")
+  let ws_b = fs::join(tmp, "ws-b")
+  assert(fs::create_dir_all(w, uploads_a) is Ok(_), "mkdir uploads_a")
+  assert(fs::create_dir_all(w, thumbs_dir) is Ok(_), "mkdir thumbs_dir")
+  assert(fs::create_dir_all(w, ws_b) is Ok(_), "mkdir ws_b")
+
+  let small_png = Bytes::new(24576)
+  for i in 0..<24576 { small_png[i] = (65).to_byte() }
+  let big_png = Bytes::new(24577)
+  for i in 0..<24577 { big_png[i] = (66).to_byte() }
+  let big_webp = Bytes::new(30000)
+  for i in 0..<30000 { big_webp[i] = (67).to_byte() }
+  let big_gif = Bytes::new(30000)
+  for i in 0..<30000 { big_gif[i] = (68).to_byte() }
+
+  let p_small = fs::join(uploads_a, "small.png")
+  let p_big_png = fs::join(uploads_a, "big.png")
+  let p_big_webp = fs::join(uploads_a, "big.webp")
+  let p_big_gif = fs::join(uploads_a, "anim.gif")
+  assert(fs::write_file(w, p_small, small_png) is Ok(_), "write small.png")
+  assert(fs::write_file(w, p_big_png, big_png) is Ok(_), "write big.png")
+  assert(fs::write_file(w, p_big_webp, big_webp) is Ok(_), "write big.webp")
+  assert(fs::write_file(w, p_big_gif, big_gif) is Ok(_), "write anim.gif")
+
+  // Independent fixed SHA-256 vectors (computed externally) for POSIX and Windows backslash/forward-slash cache keys.
+  assert(
+    mesh_thumb_candidate_ids_for_os(false, "/ws/uploads/photo.png") == ["4d56f44b5021b112d22f2084de0aaf7d"],
+    "POSIX thumb SHA-256 vector mismatch",
+  )
+  assert(
+    mesh_thumb_candidate_ids_for_os(true, "C:/ws/uploads/photo.png") == [
+      "3c70e8e7c39b755a2cb2ad50d4c708aa",
+      "975012aba292d6004814de536a5db9c2",
+    ],
+    "Windows thumb SHA-256 backslash-first + forward-slash fallback vector mismatch",
+  )
+  // `thumbs.ts:24` `endsWith` parity for dotfile names like `.png`.
+  assert(mesh_thumb_wanted(".png"), "thumbs.ts wanted parity for .png")
+  assert(!mesh_thumb_wanted("anim.gif"), "gif not thumb-wanted")
+
+  // Compute canonical IDs matching thumbs.ts:idOf
+  let id_small = mesh_thumb_candidate_ids_for_os(fs::is_windows(), mesh_canonicalize(w, p_small).unwrap_or(""))[0]
+  let id_big_png = mesh_thumb_candidate_ids_for_os(fs::is_windows(), mesh_canonicalize(w, p_big_png).unwrap_or(""))[0]
+  let id_big_webp = mesh_thumb_candidate_ids_for_os(fs::is_windows(), mesh_canonicalize(w, p_big_webp).unwrap_or(""))[0]
+  let id_big_gif = mesh_thumb_candidate_ids_for_os(fs::is_windows(), mesh_canonicalize(w, p_big_gif).unwrap_or(""))[0]
+  assert(id_big_png.length() == 32, "thumb id must be 32 hex chars (16 bytes)")
+
+  // Place thumbs: both .jpg and .png for small & big.png; only .png for big.webp; .jpg for anim.gif
+  assert(fs::write_file(w, fs::join(thumbs_dir, id_small + ".jpg"), "thumb-small-jpg".to_bytes()) is Ok(_), "write small thumb")
+  assert(fs::write_file(w, fs::join(thumbs_dir, id_big_png + ".jpg"), "thumb-big-jpg".to_bytes()) is Ok(_), "write big jpg thumb")
+  assert(fs::write_file(w, fs::join(thumbs_dir, id_big_png + ".png"), "thumb-big-png".to_bytes()) is Ok(_), "write big png thumb")
+  assert(fs::write_file(w, fs::join(thumbs_dir, id_big_webp + ".png"), "thumb-webp-png".to_bytes()) is Ok(_), "write webp png thumb")
+  assert(fs::write_file(w, fs::join(thumbs_dir, id_big_gif + ".jpg"), "thumb-gif-jpg".to_bytes()) is Ok(_), "write gif thumb")
+
+  files_test_seed_store(w, tmp, ws_a, ws_b)
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // 1. Exactly 24 KiB -> skips thumb, serves original image/png
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/files?name=small.png&thumb=1", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+      assert(body.to_bytes().length() == 24576, "24 KiB image must not use thumb")
+      assert(files_test_header(hdrs, "content-type") == Some("image/png"), "24 KiB keeps image/png")
+    }
+    _ => panic("small.png expected 200")
+  }
+
+  // 2. > 24 KiB .png with both .jpg and .png thumbs -> prefers .jpg (image/jpeg)
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/files?name=big.png&thumb=1", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+      assert(body.to_bytes().to_string() == "thumb-big-jpg", "big.png must prefer .jpg thumb")
+      assert(files_test_header(hdrs, "content-type") == Some("image/jpeg"), "big.png thumb mime image/jpeg")
+    }
+    _ => panic("big.png expected 200")
+  }
+
+  // 3. > 24 KiB .webp with only .png thumb -> serves .png (image/png)
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/files?name=big.webp&thumb=1", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+      assert(body.to_bytes().to_string() == "thumb-webp-png", "big.webp must hit .png thumb")
+      assert(files_test_header(hdrs, "content-type") == Some("image/png"), "big.webp thumb mime image/png")
+    }
+    _ => panic("big.webp expected 200")
+  }
+
+  // 4. > 24 KiB .gif -> NOT thumb-eligible, serves original image/gif
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/files?name=anim.gif&thumb=1", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+      assert(body.to_bytes().length() == 30000, "gif must skip thumb")
+      assert(files_test_header(hdrs, "content-type") == Some("image/gif"), "gif mime")
+    }
+    _ => panic("anim.gif expected 200")
+  }
+
+  // 5. Missing thumb -> gracefully falls back to original image
+  assert(fs::remove_file(w, fs::join(thumbs_dir, id_big_webp + ".png")) is Ok(_), "remove webp thumb")
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/files?name=big.webp&thumb=1", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+      assert(body.to_bytes().length() == 30000, "missing thumb must fall back to original")
+      assert(files_test_header(hdrs, "content-type") == Some("image/webp"), "fallback restores original mime")
+    }
+    _ => panic("big.webp fallback expected 200")
+  }
+
+  // 6. Symlink inside thumbs/ pointing outside thumbs/ -> rejected, falls back to original image
+  let outside_thumb = fs::join(tmp, "outside-thumb.jpg")
+  assert(fs::write_file(w, outside_thumb, "secret-outside-thumb".to_bytes()) is Ok(_), "write outside thumb")
+  let thumb_sym_ok = match fs::symlink_file(w, outside_thumb, fs::join(thumbs_dir, id_big_webp + ".jpg")) {
+    Ok(_) => true
+    Err(e) =>
+    if !fs::is_windows() {
+      panic("POSIX thumb symlink_file fixture failed: " + e.to_string())
+    } else {
+      false
+    }
+  }
+  if thumb_sym_ok {
+    match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/files?name=big.webp&thumb=1", Some("salix:inst-a"), "ws-a", false)) {
+      station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+        assert(body.to_bytes().length() == 30000, "symlink-escaped thumb must be rejected and fall back to original")
+        assert(files_test_header(hdrs, "content-type") == Some("image/webp"), "symlink-escaped thumb fallback restores original mime")
+      }
+      _ => panic("big.webp symlink thumb fallback expected 200")
+    }
+  }
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup thumb tmp")
+}
+
+test "station_mesh_files 4: GET /sessions/:key/parts parameter validation, EOF boundary, dual total headers, and multi-part reassembly" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-files-parts-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let ws_a = fs::join(tmp, "ws-a")
+  let uploads_a = fs::join(ws_a, "uploads")
+  let ws_b = fs::join(tmp, "ws-b")
+  assert(fs::create_dir_all(w, uploads_a) is Ok(_), "mkdir uploads_a")
+  assert(fs::create_dir_all(w, ws_b) is Ok(_), "mkdir ws_b")
+
+  let total_len = 250000
+  let payload = Bytes::new(total_len)
+  for i in 0..<total_len {
+    payload[i] = ((i * 31 + 17) & 0xFF).to_byte()
+  }
+  let expected_sha = crypto::sha256_hex(payload)
+  assert(fs::write_file(w, fs::join(uploads_a, "blob.bin"), payload) is Ok(_), "write blob.bin")
+  files_test_seed_store(w, tmp, ws_a, ws_b)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // Invalid offset / length -> 400 "invalid offset or length"
+  for bad_q in [
+    "name=blob.bin&offset=-1",
+    "name=blob.bin&offset=+1",
+    "name=blob.bin&offset=1.5",
+    "name=blob.bin&offset=abc",
+    "name=blob.bin&offset=",
+    "name=blob.bin&offset=9007199254740992",
+    "name=blob.bin&length=-1",
+    "name=blob.bin&length=8388609",
+    "name=blob.bin&length=abc",
+    "name=blob.bin&length=",
+  ] {
+    let msg = files_test_expect_error(
+      dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/parts?" + bad_q, Some("salix:inst-a"), "ws-a", false)),
+      400,
+    )
+    assert(msg == "invalid offset or length", "400 message mismatch for " + bad_q + ": " + msg)
+  }
+
+  // offset >= total -> empty body + accurate dual total headers
+  for off_str in ["250000", "999999999", "9007199254740991"] {
+    match dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_http_test_req("GET", "/sessions/s-files-a/parts?name=blob.bin&offset=" + off_str + "&length=4096", Some("salix:inst-a"), "ws-a", false),
+    ) {
+      station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+        assert(body.to_bytes().length() == 0, "offset >= total must return empty body")
+        assert(files_test_header(hdrs, "comma-station-total") == Some("250000"), "comma-station-total mismatch")
+        assert(files_test_header(hdrs, "stillfail-total") == Some("250000"), "stillfail-total mismatch")
+        assert(files_test_header(hdrs, "content-type") == Some("application/octet-stream"), "octet-stream mime")
+        assert(files_test_header(hdrs, "cache-control") == Some("private, max-age=3600"), "cache-control")
+      }
+      _ => panic("offset >= total expected 200")
+    }
+  }
+
+  // Default offset (0) and default length (8 MiB), plus explicit length=0 and exact length=8388608 boundary.
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/parts?name=blob.bin", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+      assert(body.to_bytes().length() == total_len, "default offset/length must return full 250000 bytes")
+      assert(crypto::sha256_hex(body.to_bytes()) == expected_sha, "default parts SHA-256 mismatch")
+      assert(files_test_header(hdrs, "comma-station-total") == Some("250000"), "default comma-station-total")
+      assert(files_test_header(hdrs, "stillfail-total") == Some("250000"), "default stillfail-total")
+    }
+    _ => panic("default parts expected 200")
+  }
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/parts?name=blob.bin&offset=10&length=0", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+      assert(body.to_bytes().length() == 0, "length=0 must return empty body")
+      assert(files_test_header(hdrs, "comma-station-total") == Some("250000"), "length=0 total")
+      assert(files_test_header(hdrs, "stillfail-total") == Some("250000"), "length=0 stillfail-total")
+    }
+    _ => panic("length=0 expected 200")
+  }
+  match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", "/sessions/s-files-a/parts?name=blob.bin&offset=0&length=8388608", Some("salix:inst-a"), "ws-a", false)) {
+    station_mesh::TransportReply::Buffered(200, _, body) =>
+    assert(body.to_bytes().length() == total_len, "exact MAX_PART 8388608 accepted")
+    _ => panic("exact 8 MiB length expected 200")
+  }
+
+  // Multi-part sequential assembly across uneven chunk sizes with exact per-piece length assertion.
+  let assembled = Bytes::new(total_len)
+  let mut off = 0
+  let step = 65537
+  while off < total_len {
+    let expected_piece = if total_len - off < step { total_len - off } else { step }
+    let url = "/sessions/s-files-a/parts?name=blob.bin&offset=" + off.to_string() + "&length=" + step.to_string()
+    match dispatch_station_mesh_http(w, ctx, mesh_http_test_req("GET", url, Some("salix:inst-a"), "ws-a", false)) {
+      station_mesh::TransportReply::Buffered(200, hdrs, body) => {
+        assert(files_test_header(hdrs, "comma-station-total") == Some("250000"), "part total header")
+        assert(files_test_header(hdrs, "stillfail-total") == Some("250000"), "part stillfail-total header")
+        let b = body.to_bytes()
+        assert(b.length() == expected_piece, "part piece length mismatch: got " + b.length().to_string())
+        b.blit_to(assembled, 0, off, b.length())
+        off = off + b.length()
+      }
+      _ => panic("part fetch expected 200")
+    }
+  }
+  assert(off == total_len, "assembled total length mismatch")
+  assert(crypto::sha256_hex(assembled) == expected_sha, "reassembled SHA-256 mismatch")
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup parts tmp")
+}
+
+fn files_test_header_arr(headers : Array[(String, String)], key : String) -> Option[String] {
+  for h in headers {
+    if h.0 == key {
+      return Some(h.1)
+    }
+  }
+  None
+}
+
+fn files_test_setup_loopback_auth(
+  seed_base : Int,
+) -> (StationKey, Bytes, String, base_codec::Json) {
+  let skey = bridge_test_key(seed_base)
+  let sign_seed = bridge_test_seed(seed_base + 1)
+  let cli_seed = bridge_test_seed(seed_base + 2)
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli key: " + e)
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k-files")) {
+    Ok(k) => k
+    Err(e) => panic("grant_key_from_seed: " + e)
+  }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some("k-files"),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str("ws_files")),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str("lin@example.com")),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str("owner")),
+      ("sid", base_codec::json_str("sid_files")),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(tok) => tok
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws_files")),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str("k-files")),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+  (skey, cli_seed, cred, facts)
+}
+
+fn files_test_make_pattern_tagged(total_len : Int, tag : Int) -> Bytes {
+  let out = Bytes::new(total_len)
+  // Fill 4 KiB deterministic block then stamp stream tag + full 32-bit page index into each page.
+  let blk = Bytes::new(4096)
+  for i in 0..<4096 {
+    blk[i] = ((i * 73 + 19 + tag * 11) & 0xFF).to_byte()
+  }
+  let mut off = 0
+  let mut page = 0
+  while off < total_len {
+    let n = if total_len - off < 4096 { total_len - off } else { 4096 }
+    blk.blit_to(out, 0, off, n)
+    if n >= 5 {
+      out[off] = (tag & 0xFF).to_byte()
+      out[off + 1] = ((page >> 24) & 0xFF).to_byte()
+      out[off + 2] = ((page >> 16) & 0xFF).to_byte()
+      out[off + 3] = ((page >> 8) & 0xFF).to_byte()
+      out[off + 4] = (page & 0xFF).to_byte()
+    }
+    off = off + n
+    page = page + 1
+  }
+  out
+}
+
+fn files_test_make_pattern(total_len : Int) -> Bytes {
+  files_test_make_pattern_tagged(total_len, 1)
+}
+
+test "station_mesh_files 5: exact 8 MiB vs 8 MiB+1 dispatch boundary, 9 MiB real UDP loopback SHA-256, 0 backpressure resets, and zero-timeout guard" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-files-9m-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let ws_a = fs::join(tmp, "ws-a")
+  let uploads_a = fs::join(ws_a, "uploads")
+  let ws_b = fs::join(tmp, "ws-b")
+  assert(fs::create_dir_all(w, uploads_a) is Ok(_), "mkdir uploads_a")
+  assert(fs::create_dir_all(w, ws_b) is Ok(_), "mkdir ws_b")
+
+  let exact_8m = 8 * 1024 * 1024
+  let over_8m = exact_8m + 1
+  let nine_mib = 9 * 1024 * 1024
+  assert(fs::write_file(w, fs::join(uploads_a, "exact8m.bin"), files_test_make_pattern(exact_8m)) is Ok(_), "write exact8m.bin")
+  assert(fs::write_file(w, fs::join(uploads_a, "over8m.bin"), files_test_make_pattern(over_8m)) is Ok(_), "write over8m.bin")
+  let payload = files_test_make_pattern(nine_mib)
+  let expected_sha = crypto::sha256_hex(payload)
+  assert(fs::write_file(w, fs::join(uploads_a, "big9m.bin"), payload) is Ok(_), "write big9m.bin")
+  files_test_seed_store(w, tmp, ws_a, ws_b)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // Exact 8 MiB -> Immediate(Buffered); 8 MiB + 1 -> StreamFile.
+  match dispatch_station_mesh_http_inner(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/sessions/s-files-a/files?name=exact8m.bin", Some("salix:inst-a"), "ws-a", false),
+  ) {
+    MeshHttpDispatch::Immediate(station_mesh::TransportReply::Buffered(200, _, body)) =>
+    assert(body.to_bytes().length() == exact_8m, "exact 8 MiB must stay Buffered")
+    _ => panic("exact 8 MiB must return Immediate(Buffered(200))")
+  }
+  match dispatch_station_mesh_http_inner(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/sessions/s-files-a/files?name=over8m.bin", Some("salix:inst-a"), "ws-a", false),
+  ) {
+    MeshHttpDispatch::StreamFile(job) => {
+      assert(job.expected_size == over_8m.to_int64(), "8 MiB + 1 expected_size mismatch")
+      assert(fs::close(w, job.file) is Ok(_), "close over8m handle")
+    }
+    _ => panic("8 MiB + 1 must return StreamFile")
+  }
+
+  let (skey, cli_seed, cred, facts) = files_test_setup_loopback_auth(161)
+  let bridge = salix_mesh_bridge_new_with_context(
+    skey.endpoint_id,
+    false,
+    BRIDGE_IDLE_STOP_MS,
+    ctx,
+  )
+  assert(bridge.mesh_told(w, skey, 911L, facts, Some("salix:inst-a"), true) == Ok(true), "bridge start")
+
+  // Verify timeout_ms <= 0L fails immediately rather than blocking unboundedly.
+  let zero_timeout_res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/overview", Bytes::new(0), timeout_ms=0L)
+    None => Err("no active transport")
+  }
+  assert(zero_timeout_res is Err(_), "timeout_ms=0L must fail boundedly without blocking")
+
+  let res = match bridge.active_transport_for_test() {
+    Some(tr) => tr.loopback_request(cli_seed, cred, "GET", "/sessions/s-files-a/files?name=big9m.bin", Bytes::new(0), timeout_ms=20000L)
+    None => Err("no active transport")
+  }
+  let bp_resets = match bridge.snapshot() {
+    Some(snap) => snap.backpressure_resets
+    None => -1
+  }
+
+  bridge.close()
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup 9m tmp immediately after close")
+
+  match res {
+    Ok((st, hdrs, body)) => {
+      assert(st == 200, "9 MiB stream must return 200, got " + st.to_string())
+      assert(files_test_header_arr(hdrs, "content-type") == Some("application/octet-stream"), "9 MiB mime")
+      assert(files_test_header_arr(hdrs, "cache-control") == Some("private, max-age=3600"), "9 MiB cache-control")
+      assert(body.length() == nine_mib, "9 MiB length mismatch: got " + body.length().to_string())
+      assert(crypto::sha256_hex(body) == expected_sha, "9 MiB SHA-256 mismatch")
+    }
+    Err(e) => panic("9 MiB loopback failed: " + e)
+  }
+  assert(bp_resets == 0, "expected 0 backpressure resets on 9 MiB stream, got " + bp_resets.to_string())
+}
+
+test "station_mesh_files 6: blocked 9 MiB stream allows concurrent GET /overview; client STOP_SENDING closes handle BEFORE transport.stop() and keeps connection healthy" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-files-slow-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let ws_a = fs::join(tmp, "ws-a")
+  let uploads_a = fs::join(ws_a, "uploads")
+  let ws_b = fs::join(tmp, "ws-b")
+  assert(fs::create_dir_all(w, uploads_a) is Ok(_), "mkdir uploads_a")
+  assert(fs::create_dir_all(w, ws_b) is Ok(_), "mkdir ws_b")
+
+  let nine_mib = 9 * 1024 * 1024
+  assert(fs::write_file(w, fs::join(uploads_a, "slow9m.bin"), files_test_make_pattern(nine_mib)) is Ok(_), "write slow9m.bin")
+  files_test_seed_store(w, tmp, ws_a, ws_b)
+
+  let (skey, cli_seed, cred, facts) = files_test_setup_loopback_auth(171)
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts) {
+      Some(f) => f
+      None => panic("parse facts")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport: " + e.message)
+    }
+    let on_first : Channel[Unit] = Channel::new(1)
+    let gate_second : Channel[Unit] = Channel::new(1)
+    let on_closed : Channel[Bool] = Channel::new(1)
+    let hooks = MeshFileStreamHooks::{
+      on_first_chunk_sent: Some(on_first),
+      before_second_read: Some(gate_second),
+      on_handle_closed: Some(on_closed),
+      queue_full_retries: None,
+      force_queue_full_once: None,
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_hooks(w, tr, ctx, Some(hooks))
+    })
+
+    let cli = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect: " + e)
+    }
+
+    // 1. Start 9 MiB stream, read 200 header, and confirm producer has entered streaming & paused at gate_second.
+    let file_sid = match tr.loopback_open_request(cli, "GET", "/sessions/s-files-a/files?name=slow9m.bin", Bytes::new(0), timeout_ms=5000L) {
+      Ok(sid) => sid
+      Err(e) => panic("open slow9m stream: " + e)
+    }
+    let (f_st, _, _, f_ended) = match tr.loopback_read_header(file_sid, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read slow9m header: " + e)
+    }
+    assert(f_st == 200 && !f_ended, "slow9m must open as live 200 stream")
+    assert(on_first.recv_timeout(5000L) == Ok(Some(())), "producer must send first chunk and pause at barrier")
+
+    // 2. While producer is actively blocked on slow9m, fire concurrent GET /overview on the SAME connection.
+    let ov_sid = match tr.loopback_open_request(cli, "GET", "/overview", Bytes::new(0), timeout_ms=5000L) {
+      Ok(sid) => sid
+      Err(e) => panic("open concurrent /overview: " + e)
+    }
+    let (ov_st, _, ov_rest, ov_ended) = match tr.loopback_read_header(ov_sid, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read concurrent /overview header: " + e)
+    }
+    let ov_body = match tr.loopback_read_all(ov_sid, ov_rest, ov_ended, timeout_ms=5000L) {
+      Ok(b) => b
+      Err(e) => panic("read concurrent /overview body: " + e)
+    }
+    assert(ov_st == 200, "concurrent GET /overview must return 200 while 9 MiB stream is stalled")
+    assert(json::parse(ov_body.to_string()) is Ok(_), "concurrent GET /overview must return valid JSON")
+
+    // 3. Send STOP_SENDING, wait until transport observes `send_stopped_events`, THEN release the pure barrier
+    //    so the producer exits through the real production `mesh_stream_cancelled` path and returns real `fs::close` Ok.
+    let stopped_before = match tr.snapshot() {
+      Some(snap) => snap.send_stopped_events
+      None => -1
+    }
+    assert(stopped_before >= 0, "snapshot before STOP_SENDING failed")
+    assert(tr.loopback_stop_stream(file_sid, timeout_ms=5000L) is Ok(_), "loopback_stop_stream")
+    let poll_wait : Channel[Unit] = Channel::new(1)
+    let mut saw_stopped_event = false
+    for _ in 0..<250 {
+      match tr.snapshot() {
+        Some(snap) if snap.send_stopped_events > stopped_before => {
+          saw_stopped_event = true
+          break
+        }
+        _ => ()
+      }
+      let _ = poll_wait.recv_timeout(10L)
+    }
+    assert(saw_stopped_event, "transport must observe STOP_SENDING (send_stopped_events) before releasing barrier")
+    let _ = gate_second.try_send(())
+    assert(
+      on_closed.recv_timeout(5000L) == Ok(Some(true)),
+      "producer must exit via production cancel check and fs::close must return Ok(()) BEFORE transport.stop()",
+    )
+
+    // 4. Same connection remains healthy for subsequent GET /overview after STOP_SENDING.
+    let ov2_sid = match tr.loopback_open_request(cli, "GET", "/overview", Bytes::new(0), timeout_ms=5000L) {
+      Ok(sid) => sid
+      Err(e) => panic("open post-cancel /overview: " + e)
+    }
+    let (ov2_st, _, ov2_rest, ov2_ended) = match tr.loopback_read_header(ov2_sid, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read post-cancel /overview header: " + e)
+    }
+    let ov2_body = match tr.loopback_read_all(ov2_sid, ov2_rest, ov2_ended, timeout_ms=5000L) {
+      Ok(b) => b
+      Err(e) => panic("read post-cancel /overview body: " + e)
+    }
+    assert(ov2_st == 200 && json::parse(ov2_body.to_string()) is Ok(_), "connection must stay healthy after STOP_SENDING")
+
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "temp dir must be immediately removable after client cancel")
+}
+
+test "station_mesh_files 7: race-free mid-stream truncation reset, I/O read Err reset, and transport.stop() handle release" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-files-trunc-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let trunc_path = fs::join(tmp, "trunc-live.bin")
+  let init_bytes = Bytes::new(300000)
+  for i in 0..<300000 { init_bytes[i] = ((i * 13 + 7) & 0xFF).to_byte() }
+  assert(fs::write_file(w, trunc_path, init_bytes) is Ok(_), "write trunc-live.bin")
+
+  let wo_path = fs::join(tmp, "write-only.bin")
+  assert(fs::write_file(w, wo_path, "dummy".to_bytes()) is Ok(_), "write write-only.bin")
+
+  let ws_a = fs::join(tmp, "ws-a")
+  let uploads_a = fs::join(ws_a, "uploads")
+  let ws_b = fs::join(tmp, "ws-b")
+  assert(fs::create_dir_all(w, uploads_a) is Ok(_), "mkdir uploads_a")
+  assert(fs::create_dir_all(w, ws_b) is Ok(_), "mkdir ws_b")
+  assert(fs::write_file(w, fs::join(uploads_a, "stop9m.bin"), files_test_make_pattern(9 * 1024 * 1024)) is Ok(_), "write stop9m.bin")
+  files_test_seed_store(w, tmp, ws_a, ws_b)
+
+  let expected_reset = "stream reset by peer: error " + station_mesh::MESH_STREAM_CANCELLED.to_string()
+
+  // Part A: Race-free mid-stream truncation on the SAME open handle -> reset_stream (never fake EOF).
+  let (skey1, cli_seed1, cred1, facts1) = files_test_setup_loopback_auth(181)
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts1) {
+      Some(f) => f
+      None => panic("parse facts1")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey1.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport1: " + e.message)
+    }
+    let on_first : Channel[Unit] = Channel::new(1)
+    let gate_second : Channel[Unit] = Channel::new(1)
+    let on_closed : Channel[Bool] = Channel::new(1)
+    let req_ch = tr.requests()
+    let tp = trunc_path
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            let cancel_ch : Channel[Bool] = Channel::new(2)
+            let hdrs = mesh_file_headers("application/octet-stream", None)
+            if tr.complete_request(req.stream_id, station_mesh::TransportReply::Streaming(200, hdrs, Some(cancel_ch))) {
+              let f = match fs::open(w, tp, fs::OpenOptions::{ ..fs::open_options(), read: true, nonblock: true }) {
+                Ok(v) => v
+                Err(e) => panic("open trunc-live.bin: " + e.to_string())
+              }
+              let hooks = MeshFileStreamHooks::{
+                on_first_chunk_sent: Some(on_first),
+                before_second_read: Some(gate_second),
+                on_handle_closed: Some(on_closed),
+                queue_full_retries: None,
+                force_queue_full_once: None,
+              }
+              pump_mesh_file_stream_with_hooks(w, tr, req.stream_id, f, 300000L, cancel_ch, Some(hooks))
+            }
+          }
+        }
+      }
+    })
+
+    let cli = match tr.loopback_connect(cli_seed1, cred1, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect trunc: " + e)
+    }
+    let sid = match tr.loopback_open_request(cli, "GET", "/sessions/s-files-a/files?name=trunc-live.bin", Bytes::new(0), timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("open trunc: " + e)
+    }
+    // 1. Confirm client receives 200 header AND first body chunk before truncating.
+    let (st, _, rest0, ended0) = match tr.loopback_read_header(sid, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read trunc header: " + e)
+    }
+    assert(st == 200 && !ended0, "trunc stream must return 200 header")
+    assert(on_first.recv_timeout(5000L) == Ok(Some(())), "producer must send first chunk before truncation")
+    let mut got_first = rest0.length()
+    while got_first == 0 {
+      match tr.loopback_read_chunk(sid, timeout_ms=5000L) {
+        Ok(ch) => {
+          assert(!ch.ended, "must not hit EOF before truncation")
+          got_first = got_first + ch.bytes.length()
+        }
+        Err(e) => panic("unexpected error reading first chunk: " + e)
+      }
+    }
+    // 2. Truncate the file on disk while producer is paused at gate_second, then release gate.
+    match fs::open(w, trunc_path, fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, nonblock: true }) {
+      Ok(tf) => {
+        let ok_len = fs::set_len(w, tf, 65536L) is Ok(_)
+        let _ = fs::close(w, tf)
+        assert(ok_len, "fs::set_len truncate failed")
+      }
+      Err(e) => panic("open for truncate failed: " + e.to_string())
+    }
+    let _ = gate_second.try_send(())
+    // 3. Client must observe exact reset error (never clean EOF) under one shared deadline.
+    match tr.loopback_read_all(sid, Bytes::new(0), false, timeout_ms=5000L) {
+      Ok(_) => panic("truncated stream must NOT finish with clean EOF")
+      Err(e) => assert(e == expected_reset, "truncated stream must reset with exact error, got: " + e)
+    }
+    assert(on_closed.recv_timeout(5000L) == Ok(Some(true)), "truncated producer must close file handle with Ok(())")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  // Part B: Direct I/O read Err branch (write-only handle) -> reset_stream (never fake EOF) + handle close.
+  let (skey_io, cli_seed_io, cred_io, facts_io) = files_test_setup_loopback_auth(186)
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts_io) {
+      Some(f) => f
+      None => panic("parse facts_io")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey_io.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport_io: " + e.message)
+    }
+    let on_closed : Channel[Bool] = Channel::new(1)
+    let start_read : Channel[Unit] = Channel::new(1)
+    let req_ch = tr.requests()
+    let wp = wo_path
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            let cancel_ch : Channel[Bool] = Channel::new(2)
+            let hdrs = mesh_file_headers("application/octet-stream", None)
+            if tr.complete_request(req.stream_id, station_mesh::TransportReply::Streaming(200, hdrs, Some(cancel_ch))) {
+              // Wait until client confirms 200 header before triggering read Err.
+              assert(start_read.recv_timeout(5000L) == Ok(Some(())), "client must confirm 200 header before I/O Err")
+              let f = match fs::open(w, wp, fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, nonblock: true }) {
+                Ok(v) => v
+                Err(e) => panic("open write-only handle: " + e.to_string())
+              }
+              let hooks = MeshFileStreamHooks::{
+                on_first_chunk_sent: None,
+                before_second_read: None,
+                on_handle_closed: Some(on_closed),
+                queue_full_retries: None,
+                force_queue_full_once: None,
+              }
+              pump_mesh_file_stream_with_hooks(w, tr, req.stream_id, f, 262144L, cancel_ch, Some(hooks))
+            }
+          }
+        }
+      }
+    })
+
+    let cli = match tr.loopback_connect(cli_seed_io, cred_io, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect ioerr: " + e)
+    }
+    let sid = match tr.loopback_open_request(cli, "GET", "/sessions/s-files-a/files?name=write-only.bin", Bytes::new(0), timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("open ioerr: " + e)
+    }
+    let (st, _, rest0, ended0) = match tr.loopback_read_header(sid, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read ioerr header: " + e)
+    }
+    assert(st == 200 && !ended0, "ioerr stream must return 200 header")
+    let _ = start_read.try_send(())
+    match tr.loopback_read_all(sid, rest0, ended0, timeout_ms=5000L) {
+      Ok(_) => panic("I/O read Err stream must NOT finish with clean EOF")
+      Err(e) => assert(e == expected_reset, "I/O read Err must reset with exact error, got: " + e)
+    }
+    assert(on_closed.recv_timeout(5000L) == Ok(Some(true)), "I/O read Err producer must close file handle with Ok(())")
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  // Part C: transport.stop() while a 9 MiB file is actively streaming -> release pure barrier so production
+  // shutdown check exits cleanly and fs::close returns Ok(()).
+  let (skey2, cli_seed2, cred2, facts2) = files_test_setup_loopback_auth(191)
+  let ctx2 = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts2) {
+      Some(f) => f
+      None => panic("parse facts2")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey2.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+    }
+    let tr2 = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport2: " + e.message)
+    }
+    let on_first : Channel[Unit] = Channel::new(1)
+    let gate_second : Channel[Unit] = Channel::new(1)
+    let on_closed : Channel[Bool] = Channel::new(1)
+    let hooks = MeshFileStreamHooks::{
+      on_first_chunk_sent: Some(on_first),
+      before_second_read: Some(gate_second),
+      on_handle_closed: Some(on_closed),
+      queue_full_retries: None,
+      force_queue_full_once: None,
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_hooks(w, tr2, ctx2, Some(hooks))
+    })
+    let cli2 = match tr2.loopback_connect(cli_seed2, cred2, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect stop: " + e)
+    }
+    let sid2 = match tr2.loopback_open_request(cli2, "GET", "/sessions/s-files-a/files?name=stop9m.bin", Bytes::new(0), timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("open stop9m: " + e)
+    }
+    let (st2, _, _, ended2) = match tr2.loopback_read_header(sid2, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("read stop9m header: " + e)
+    }
+    assert(st2 == 200 && !ended2, "stop9m must open as live 200 stream")
+    assert(on_first.recv_timeout(5000L) == Ok(Some(())), "stop9m producer must send first chunk")
+    tr2.stop()
+    assert(tr2.is_stopped(), "tr2 must be stopped before releasing pure barrier")
+    let _ = gate_second.try_send(())
+    assert(
+      on_closed.recv_timeout(5000L) == Ok(Some(true)),
+      "transport.stop() must exit via production shutdown path and fs::close must return Ok(())",
+    )
+  })
+  assert(fs::remove_all(w, tmp) is Ok(_), "temp dir must be immediately removable after transport.stop() mid-stream")
+}
+
+test "station_mesh_files 8: deterministic queue-full retry and concurrent stream isolation with distinct tagged payloads" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-files-qcap-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let q_path_a = fs::join(tmp, "qcap-stream-a.bin")
+  let q_path_b = fs::join(tmp, "qcap-stream-b.bin")
+  let total_len = 2 * 1024 * 1024 + 37
+  let payload_a = files_test_make_pattern_tagged(total_len, 0xA1)
+  let payload_b = files_test_make_pattern_tagged(total_len, 0xB2)
+  let expected_sha_a = crypto::sha256_hex(payload_a)
+  let expected_sha_b = crypto::sha256_hex(payload_b)
+  assert(expected_sha_a != expected_sha_b, "stream A and B must have distinct payloads")
+  assert(fs::write_file(w, q_path_a, payload_a) is Ok(_), "write qcap-stream-a.bin")
+  assert(fs::write_file(w, q_path_b, payload_b) is Ok(_), "write qcap-stream-b.bin")
+
+  let (skey, cli_seed, cred, facts) = files_test_setup_loopback_auth(201)
+  let retry_cnt = AtomicInt::new(0)
+  let mut got_a = Bytes::new(0)
+  let mut got_b = Bytes::new(0)
+  let mut bp_resets = -1
+
+  scope(w, fn(s : Scope) -> Unit {
+    let parsed = match station_mesh::parse_device_mesh_facts(facts) {
+      Some(f) => f
+      None => panic("parse facts qcap")
+    }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed), host: Some("salix:inst-a") }],
+      data_queue_cap: 1,
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport qcap: " + e.message)
+    }
+    let req_ch = tr.requests()
+    let pa = q_path_a
+    let pb = q_path_b
+    let rc_ref = retry_cnt
+    spawn(s, fn() -> Unit {
+      while true {
+        match req_ch.recv() {
+          None => break
+          Some(req) => {
+            let cancel_ch : Channel[Bool] = Channel::new(2)
+            let hdrs = mesh_file_headers("application/octet-stream", None)
+            if tr.complete_request(req.stream_id, station_mesh::TransportReply::Streaming(200, hdrs, Some(cancel_ch))) {
+              let sid = req.stream_id
+              let target_p = if req.search.contains("qcap-stream-b.bin") { pb } else { pa }
+              let f = match fs::open(w, target_p, fs::OpenOptions::{ ..fs::open_options(), read: true, nonblock: true }) {
+                Ok(v) => v
+                Err(e) => panic("open qcap stream: " + e.to_string())
+              }
+              let hooks = MeshFileStreamHooks::{
+                on_first_chunk_sent: None,
+                before_second_read: None,
+                on_handle_closed: None,
+                queue_full_retries: Some(rc_ref),
+                force_queue_full_once: Some(AtomicInt::new(1)),
+              }
+              spawn(s, fn() -> Unit {
+                pump_mesh_file_stream_with_hooks(w, tr, sid, f, total_len.to_int64(), cancel_ch, Some(hooks))
+              })
+            }
+          }
+        }
+      }
+    })
+
+    let cli = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic("loopback_connect qcap: " + e)
+    }
+    // Open two concurrent streams with distinct tagged payloads under data_queue_cap = 1.
+    let sid_a = match tr.loopback_open_request(cli, "GET", "/sessions/s-files-a/files?name=qcap-stream-a.bin", Bytes::new(0), timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("open qcap A: " + e)
+    }
+    let sid_b = match tr.loopback_open_request(cli, "GET", "/sessions/s-files-a/files?name=qcap-stream-b.bin", Bytes::new(0), timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic("open qcap B: " + e)
+    }
+    let (st_a, _, rest_a, end_a) = match tr.loopback_read_header(sid_a, timeout_ms=10000L) {
+      Ok(v) => v
+      Err(e) => panic("header qcap A: " + e)
+    }
+    let (st_b, _, rest_b, end_b) = match tr.loopback_read_header(sid_b, timeout_ms=10000L) {
+      Ok(v) => v
+      Err(e) => panic("header qcap B: " + e)
+    }
+    assert(st_a == 200 && st_b == 200, "both qcap streams must return 200")
+    got_a = match tr.loopback_read_all(sid_a, rest_a, end_a, timeout_ms=20000L) {
+      Ok(b) => b
+      Err(e) => panic("read qcap A failed: " + e)
+    }
+    got_b = match tr.loopback_read_all(sid_b, rest_b, end_b, timeout_ms=20000L) {
+      Ok(b) => b
+      Err(e) => panic("read qcap B failed: " + e)
+    }
+    bp_resets = match tr.snapshot() {
+      Some(snap) => snap.backpressure_resets
+      None => -1
+    }
+    tr.loopback_close(cli, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup qcap tmp")
+  assert(retry_cnt.load() >= 2, "expected deterministic queue-full retry on both concurrent streams")
+  assert(bp_resets == 0, "expected 0 backpressure resets under data_queue_cap=1, got " + bp_resets.to_string())
+  assert(got_a.length() == total_len && crypto::sha256_hex(got_a) == expected_sha_a, "qcap stream A byte/SHA-256 mismatch")
+  assert(got_b.length() == total_len && crypto::sha256_hex(got_b) == expected_sha_b, "qcap stream B byte/SHA-256 mismatch")
+}

@@ -55,12 +55,22 @@ pub struct BrowserViewFrame {
   pub height : Double
 }
 
+// `eventSchema.dialog` (optional JS alert/confirm/prompt/beforeunload dialog).
+#derive(Eq)
+pub struct BrowserViewDialog {
+  pub id : String
+  pub kind : String
+  pub message : String
+  pub default_prompt : String
+}
+
 // `eventSchema` (browser-views.ts:41).
 #derive(Eq)
 pub struct BrowserViewEvent {
   pub browser : SessionBrowserBinding
   pub can_control : Bool
   pub frame : Option[BrowserViewFrame]
+  pub dialog : Option[BrowserViewDialog]
 }
 
 // `resultSchema` (browser-views.ts:29).
@@ -68,6 +78,7 @@ pub struct BrowserViewEvent {
 pub struct BrowserViewCommandResult {
   pub browser : SessionBrowserBinding
   pub tabs : Option[Array[BrowserViewTab]]
+  pub active_tab_id : Option[String]
 }
 
 // `BrowserViewInput` (contract.ts:3265, browser-views.ts:58).
@@ -127,7 +138,196 @@ pub fn decode_browser_command_result(v : json::Json, path : String) -> Result[Br
     }
     None => None
   }
-  Ok(BrowserViewCommandResult::{ browser, tabs })
+  let active_tab_id = nullish_str(v, "active_tab_id", path)?
+  Ok(BrowserViewCommandResult::{ browser, tabs, active_tab_id })
+}
+
+let ab_b64_lut : Array[Int] = [
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, 62, -1, 63,
+  52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -1, -1, -1,
+  -1,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14,
+  15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, 63,
+  -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+  41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
+]
+
+pub fn decode_agent_browser_b64(s : String) -> Bytes {
+  let n = s.length()
+  if n == 0 {
+    return Bytes::new(0)
+  }
+  let pad = if n >= 2 && s.code_unit_at(n - 1) == 0x3D && s.code_unit_at(n - 2) == 0x3D {
+    2
+  } else if s.code_unit_at(n - 1) == 0x3D {
+    1
+  } else {
+    0
+  }
+  let cap = (n * 3) / 4 - pad
+  if cap <= 0 {
+    return Bytes::new(0)
+  }
+  let res = Bytes::new(cap)
+  let mut buf = 0
+  let mut bits = 0
+  let mut pos = 0
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    if c == 0x3D {
+      break
+    }
+    if c >= 128 {
+      continue
+    }
+    let v = ab_b64_lut[c]
+    if v < 0 {
+      continue
+    }
+    buf = (buf << 6) | v
+    bits = bits + 6
+    if bits >= 8 {
+      bits = bits - 8
+      if pos < cap {
+        res[pos] = ((buf >> bits) & 0xFF).to_byte()
+        pos = pos + 1
+      }
+    }
+  }
+  if pos == cap {
+    return res
+  }
+  let trimmed = Bytes::new(pos)
+  for i in 0..<pos {
+    trimmed[i] = res[i]
+  }
+  trimmed
+}
+
+///|
+/// Validates that `bytes` is a structurally complete JPEG image: SOI (FF D8), at least one SOF marker
+/// (C0..CF excluding C4/C8/CC) with positive width & height, SOS (FF DA), and EOI (FF D9).
+pub fn is_valid_jpeg_bytes(bytes : Bytes) -> Bool {
+  let n = bytes.length()
+  if n < 4 || bytes[0].to_int() != 0xFF || bytes[1].to_int() != 0xD8 {
+    return false
+  }
+  let mut pos = 2
+  let mut has_sof = false
+  let mut has_sos = false
+  let mut has_eoi = false
+  while pos < n {
+    if bytes[pos].to_int() != 0xFF {
+      return false
+    }
+    while pos < n && bytes[pos].to_int() == 0xFF {
+      pos = pos + 1
+    }
+    if pos >= n {
+      return false
+    }
+    let m = bytes[pos].to_int()
+    pos = pos + 1
+    if m == 0xD9 {
+      has_eoi = true
+      break
+    }
+    if m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8) {
+      continue
+    }
+    if pos + 2 > n {
+      return false
+    }
+    let seg_len = (bytes[pos].to_int() << 8) | bytes[pos + 1].to_int()
+    if seg_len < 2 || pos + seg_len > n {
+      return false
+    }
+    if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+      if seg_len < 7 {
+        return false
+      }
+      let h = (bytes[pos + 3].to_int() << 8) | bytes[pos + 4].to_int()
+      let w = (bytes[pos + 5].to_int() << 8) | bytes[pos + 6].to_int()
+      if w <= 0 || h <= 0 {
+        return false
+      }
+      has_sof = true
+      pos = pos + seg_len
+    } else if m == 0xDA {
+      has_sos = true
+      pos = pos + seg_len
+      // Scan entropy-coded data until EOI (FF D9) or a non-stuffed/non-RST marker.
+      while pos < n {
+        if bytes[pos].to_int() != 0xFF {
+          pos = pos + 1
+          continue
+        }
+        let mut next_pos = pos + 1
+        while next_pos < n && bytes[next_pos].to_int() == 0xFF {
+          next_pos = next_pos + 1
+        }
+        if next_pos >= n {
+          return false
+        }
+        let nm = bytes[next_pos].to_int()
+        if nm == 0x00 || (nm >= 0xD0 && nm <= 0xD7) {
+          pos = next_pos + 1
+          continue
+        }
+        if nm == 0xD9 {
+          has_eoi = true
+          pos = next_pos + 1
+          break
+        }
+        // Another marker (e.g. progressive scan DHT/SOS): resume outer marker loop at this marker.
+        pos = next_pos - 1
+        break
+      }
+      if has_eoi {
+        break
+      }
+    } else {
+      pos = pos + seg_len
+    }
+  }
+  has_sof && has_sos && has_eoi
+}
+
+pub fn decode_browser_dialog_opt(v : json::Json, path : String) -> Result[Option[BrowserViewDialog], DecodeError] {
+  match v.get("dialog") {
+    None => Ok(None)
+    Some(d) =>
+      if d is json::Json::Null {
+        Ok(None)
+      } else {
+        let dp = path + ".dialog"
+        let _ = obj_of(d, dp)?
+        let id = match d.get("id") {
+          Some(json::Json::Str(s)) => s
+          Some(json::Json::Int(n)) => n.to_string()
+          Some(json::Json::Float(f)) => f.to_int64().to_string()
+          _ => ""
+        }
+        let kind = match nullish_str(d, "type", dp)? {
+          Some(t) if t != "" => t
+          _ => nullish_str(d, "kind", dp)?.unwrap_or("alert")
+        }
+        let message = nullish_str(d, "message", dp)?.unwrap_or("")
+        let default_prompt = match nullish_str(d, "default_prompt", dp)? {
+          Some(p) => p
+          None => nullish_str(d, "defaultPrompt", dp)?.unwrap_or("")
+        }
+        Ok(Some(BrowserViewDialog::{ id, kind, message, default_prompt }))
+      }
+  }
+}
+
+pub fn decode_browser_input_result(v : json::Json, path : String) -> Result[(Bool, Option[BrowserViewDialog]), DecodeError] {
+  let _ = obj_of(v, path)?
+  let accepted = opt_bool(v, "accepted", path)?.unwrap_or(true)
+  let dialog = decode_browser_dialog_opt(v, path)?
+  Ok((accepted, dialog))
 }
 
 pub fn decode_browser_event(v : json::Json, path : String) -> Result[BrowserViewEvent, DecodeError] {
@@ -155,10 +355,15 @@ pub fn decode_browser_event(v : json::Json, path : String) -> Result[BrowserView
         let _ = obj_of(meta, fp + ".metadata")?
         let width = req_num(meta, "deviceWidth", fp + ".metadata")?
         let height = req_num(meta, "deviceHeight", fp + ".metadata")?
-        Some(BrowserViewFrame::{ data, tab_id, width, height })
+        if data.length() == 0 || tab_id.length() == 0 {
+          None
+        } else {
+          Some(BrowserViewFrame::{ data, tab_id, width, height })
+        }
       }
   }
-  Ok(BrowserViewEvent::{ browser, can_control, frame })
+  let dialog = decode_browser_dialog_opt(v, path)?
+  Ok(BrowserViewEvent::{ browser, can_control, frame, dialog })
 }
 
 pub fn encode_browser_command(viewer_id : String, operation : String, args : json::Json) -> json::Json {

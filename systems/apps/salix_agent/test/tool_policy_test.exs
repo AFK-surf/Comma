@@ -448,6 +448,45 @@ defmodule SalixAgent.ToolPolicyTest do
     refute String.contains?(external_prompt, "end_turn")
   end
 
+  test "ToolDisclosure propagates intelligent_ui_enabled and aligns ui.create schema with Router Home Spaces prompt" do
+    base_ctx =
+      %{
+        agent_id: "policy-iui-gate",
+        home_spaces_enabled: true
+      }
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    disc_off =
+      ToolDisclosure.materialize(
+        "router",
+        :internal,
+        Map.put(base_ctx, :intelligent_ui_enabled, false)
+      )
+
+    disc_on =
+      ToolDisclosure.materialize(
+        "router",
+        :internal,
+        Map.put(base_ctx, :intelligent_ui_enabled, true)
+      )
+
+    assert disc_off["intelligent_ui_enabled"] == false
+    assert disc_on["intelligent_ui_enabled"] == true
+
+    ui_off = Enum.find(disc_off["tools"], &(&1["name"] == "ui.create"))
+    ui_on = Enum.find(disc_on["tools"], &(&1["name"] == "ui.create"))
+    props_off = ToolDisclosure.entry_schema(ui_off)["properties"]
+    props_on = ToolDisclosure.entry_schema(ui_on)["properties"]
+
+    refute Map.has_key?(props_off, "code")
+    assert Map.has_key?(props_off, "view")
+    assert Map.has_key?(props_on, "code")
+
+    off_prompt = ToolPolicy.compose_session_prompt("router", %{}, nil, :internal, disc_off, nil)
+    on_prompt = ToolPolicy.compose_session_prompt("router", %{}, nil, :internal, disc_on, nil)
+    assert off_prompt != on_prompt
+  end
+
   defp callable_names(role) do
     ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "policy-agent"})
     disclosure = ToolDisclosure.materialize(role, :internal, ctx)

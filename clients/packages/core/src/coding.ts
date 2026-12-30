@@ -48,6 +48,7 @@ import type {
   CodingSession,
 } from "./contract.ts";
 import type { Account } from "./account.ts";
+import type { CommaLocale } from "@comma/i18n";
 import type { Ctx } from "./ctx.ts";
 import { refusedWithWhy } from "./refusal.ts";
 
@@ -294,7 +295,7 @@ export const askSandboxScreen = (ctx: Ctx, workspaceId: string, taskId: string) 
 /** How often an open view of a sandbox's screen asks again: three asks within what the station lets stand. */
 export const SANDBOX_SCREEN_EVERY_MS = 60_000;
 
-export function registerCoding(ctx: Ctx): void {
+export function registerCoding(ctx: Ctx, locale: () => CommaLocale): void {
   const request = <S extends z.ZodType>(
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
@@ -613,7 +614,7 @@ export function registerCoding(ctx: Ctx): void {
         ).pipe(
           Effect.map((made) => ({ taskId: made.task_id, groupId: made.group_id })),
           // A refusal says why in the server's words, as a Task made anywhere else does.
-          Effect.mapError((failure) => refusedWithWhy(failure))
+          Effect.mapError((failure) => refusedWithWhy(failure, locale()))
         );
       },
     },

@@ -33,7 +33,9 @@ pub const MIN_PROTOCOL_VERSION: u64 = 5;
 pub const OBSERVATION_FEATURE: &str = "remote-observation-v1";
 pub const MAX_INVENTORY: usize = 64;
 pub const ERROR_DOMAIN: &str = "agent-vmm";
-const CLAIM_IDLE: Duration = Duration::from_millis(200);
+// At most one idle catch-up claim per connected registration every 15 seconds.
+const CLAIM_IDLE: Duration = Duration::from_secs(15);
+const CLAIM_RETRY_MIN: Duration = Duration::from_millis(200);
 const CLAIM_RETRY_MAX: Duration = Duration::from_secs(5);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -413,8 +415,15 @@ impl Connection<'_> {
         inbox: &mut mpsc::Receiver<ConnectRequest>,
     ) -> Status {
         let ended = || Status::new(Code::Unavailable, "host control stream ended");
-        let mut retry = CLAIM_IDLE;
+        // Subscribe before the initial claim so a commit racing an empty reply
+        // can wake us. The immediate claim also catches up after reconnect.
+        let mut wake = self
+            .gateway
+            .control
+            .subscribe_commands(self.registration_id);
+        let mut retry = CLAIM_RETRY_MIN;
         loop {
+            wake.borrow_and_update();
             let body = json!({
                 "registration_id": self.registration_id,
                 "connection_epoch": self.epoch.to_string(),
@@ -425,8 +434,9 @@ impl Connection<'_> {
             };
             let command = match claimed {
                 Ok(None) => {
-                    retry = CLAIM_IDLE;
+                    retry = CLAIM_RETRY_MIN;
                     tokio::select! {
+                        Ok(()) = wake.changed() => continue,
                         _ = sleep(CLAIM_IDLE) => continue,
                         _ = self.gone() => return ended(),
                     }
@@ -459,7 +469,7 @@ impl Connection<'_> {
                     return Status::new(Code::Unavailable, "control claim failed");
                 }
             };
-            retry = CLAIM_IDLE;
+            retry = CLAIM_RETRY_MIN;
 
             let (transcript, failure) = self.dispatch(command.clone(), tx, inbox).await;
             // The session is usable before Salix learns of it: Salix may call it

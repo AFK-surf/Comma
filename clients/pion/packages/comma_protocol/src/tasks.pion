@@ -920,15 +920,171 @@ pub fn unwrap_provider_api_error(raw : String) -> (String, String) {
   (error, code)
 }
 
+fn is_ascii_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn is_http_status_first_digit(c : Int) -> Bool {
+  c >= 49 && c <= 53
+}
+
+fn extract_http_status(s : String) -> Option[String] {
+  let low = ascii_lower(s)
+  let needle = "http"
+  let mut start = 0
+  while start <= low.length() - needle.length() {
+    let idx = low.slice(start, low.length()).index_of(needle)
+    if idx < 0 {
+      return None
+    }
+    let at = start + idx
+    let left_ok = at == 0 || !is_word_char(low.code_unit_at(at - 1))
+    if left_ok {
+      let mut p = at + 4
+      let mut had_space = false
+      while p < s.length() && (s.code_unit_at(p) == 32 || s.code_unit_at(p) == 9) {
+        had_space = true
+        p = p + 1
+      }
+      if had_space && p + 3 <= s.length() && is_http_status_first_digit(s.code_unit_at(p)) && is_ascii_digit(s.code_unit_at(p + 1)) && is_ascii_digit(s.code_unit_at(p + 2)) {
+        if p + 3 == s.length() || !is_word_char(s.code_unit_at(p + 3)) {
+          return Some(s.slice(p, p + 3))
+        }
+      }
+    }
+    start = at + 1
+  }
+  None
+}
+
+fn format_worker_cause(http_status : Int64, cause : String) -> String {
+  if http_status >= 100L && http_status <= 599L {
+    return "HTTP " + http_status.to_string()
+  }
+  let trimmed = cause.trim(" \t\r\n").to_string()
+  if trimmed == "" {
+    return ""
+  }
+  match extract_http_status(trimmed) {
+    Some(code) => "HTTP " + code
+    None => ""
+  }
+}
+
+fn worker_billing_failure(reason : String) -> Option[(String, String)] {
+  match reason {
+    "model_unavailable" => Some(("failed", "worker_model_unavailable"))
+    "quota_exhausted" => Some(("rate_limit", "worker_quota_exhausted"))
+    "provider_quota_exhausted" => Some(("rate_limit", "worker_provider_quota_exhausted"))
+    "subscription_authentication_required" => Some(("auth", "worker_subscription_auth"))
+    "insufficient_credits" => Some(("failed", "worker_insufficient_credits"))
+    "account_inactive" => Some(("auth", "worker_account_inactive"))
+    "missing_account" => Some(("auth", "worker_missing_account"))
+    _ => None
+  }
+}
+
+fn parse_worker_task_failure(detail : Option[json::Json], stripped : String) -> TurnFailure {
+  match detail {
+    Some(d) if d is json::Json::Object(_) => {
+      let reason = str_in(d, "reason").trim(" \t\r\n").to_string()
+      let http_status = match d.get("http_status") {
+        Some(json::Json::Int(n)) if n >= 100L && n <= 599L => n
+        _ => 0L
+      }
+      let cause = str_in(d, "cause")
+      if reason == "rate_limit" {
+        return TurnFailure::{ reason: "rate_limit", error: format_worker_cause(http_status, cause), code: "worker_rate_limit" }
+      }
+      if reason == "timeout_producing" {
+        return TurnFailure::{ reason: "failed", error: "", code: "worker_timeout_producing" }
+      }
+      if reason == "timeout" {
+        return TurnFailure::{ reason: "failed", error: "", code: "worker_timeout" }
+      }
+      if reason == "model_failed" {
+        return TurnFailure::{ reason: "failed", error: format_worker_cause(http_status, cause), code: "worker_model_failed" }
+      }
+      if reason == "guard_parked" {
+        return TurnFailure::{ reason: "no_result", error: "", code: "worker_guard_parked" }
+      }
+      match worker_billing_failure(reason) {
+        Some((r, c)) => return TurnFailure::{ reason: r, error: "", code: c }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+  let text = stripped.trim(" \t\r\n").to_string()
+  let billing_prefix = "I stopped without a result: this Task cannot run ("
+  if text.starts_with(billing_prefix) {
+    let rest = text.slice(billing_prefix.length(), text.length())
+    let mut end = 0
+    while end < rest.length() && is_word_char(rest.code_unit_at(end)) {
+      end = end + 1
+    }
+    let key = ascii_lower(rest.slice(0, end))
+    return match worker_billing_failure(key) {
+      Some((r, c)) => TurnFailure::{ reason: r, error: "", code: c }
+      None => TurnFailure::{ reason: "failed", error: "", code: "worker_model_failed" }
+    }
+  }
+  let guard_prefix = "I stopped without a result: the runtime ended this execution because my responses stopped making progress"
+  if text.starts_with(guard_prefix) {
+    return TurnFailure::{ reason: "no_result", error: "", code: "worker_guard_parked" }
+  }
+  let model_prefix = "I stopped without a result: the model service could not continue this request"
+  if text.starts_with(model_prefix) {
+    let mut rest = text.slice(model_prefix.length(), text.length())
+    let idle_idx = rest.index_of(". Nothing more will happen")
+    if idle_idx >= 0 {
+      rest = rest.slice(0, idle_idx)
+    } else if rest.ends_with(".") {
+      rest = rest.slice(0, rest.length() - 1)
+    }
+    rest = rest.trim(" \t\r\n").to_string()
+    let mut raw_cause = ""
+    if rest.starts_with("(") && rest.ends_with(")") && rest.length() >= 2 {
+      raw_cause = rest.slice(1, rest.length() - 1).trim(" \t\r\n").to_string()
+    } else if rest.starts_with("(") {
+      let close = rest.index_of(").")
+      if close > 0 {
+        raw_cause = rest.slice(1, close).trim(" \t\r\n").to_string()
+      }
+    }
+    let lower_cause = ascii_lower(raw_cause)
+    if lower_cause.contains("the model was still producing output") {
+      return TurnFailure::{ reason: "failed", error: "", code: "worker_timeout_producing" }
+    }
+    if lower_cause.contains("the model did not answer in time") {
+      return TurnFailure::{ reason: "failed", error: "", code: "worker_timeout" }
+    }
+    match extract_http_status(raw_cause) {
+      Some(status) =>
+        if status == "429" {
+          return TurnFailure::{ reason: "rate_limit", error: "HTTP 429", code: "worker_rate_limit" }
+        } else {
+          return TurnFailure::{ reason: "failed", error: "HTTP " + status, code: "worker_model_failed" }
+        }
+      None => return TurnFailure::{ reason: "failed", error: "", code: "worker_model_failed" }
+    }
+  }
+  TurnFailure::{ reason: "failed", error: "", code: "worker_model_failed" }
+}
+
 ///|
-/// Parses a Salix message into a structured `TurnFailure` when it represents a station turn failure:
-/// either tagged (`metadata.message_type == "task_turn_failed"`) or a legacy untagged `station_task`
-/// warning notice (`turnFailure.ts` `parseSalixTurnFailure`).
-pub fn parse_salix_turn_failure(m : SalixMessage) -> Option[TurnFailure] {
-  let mt = message_type(m)
-  let stripped = strip_comma_protocol_markers(m.visible_text())
+/// Parses raw message fields (`actor_type`, `raw_text`, `metadata`) into a structured `TurnFailure`.
+pub fn parse_salix_turn_failure_raw(actor_type : String, raw_text : String, metadata : Option[json::Json]) -> Option[TurnFailure] {
+  let mt = match metadata {
+    Some(md) => {
+      let t = str_in(md, "message_type")
+      if t != "" { Some(t) } else { None }
+    }
+    None => None
+  }
+  let stripped = strip_comma_protocol_markers(raw_text)
   if mt == Some(TASK_TURN_FAILED) {
-    let obj = match m.raw.get("metadata") {
+    let obj = match metadata {
       Some(md) =>
         match md.get(TASK_TURN_FAILED) {
           Some(v) if v is json::Json::Object(_) => Some(v)
@@ -961,11 +1117,14 @@ pub fn parse_salix_turn_failure(m : SalixMessage) -> Option[TurnFailure] {
     let code = if meta_code != "" { meta_code } else { unwrapped_code }
     return Some(TurnFailure::{ reason, error, code })
   }
-  if mt is Some(_) || m.actor_type != "agent" {
+  if mt is Some(_) || actor_type != "agent" {
     return None
   }
-  match m.raw.get("metadata") {
+  match metadata {
     Some(md) => {
+      if md.get("worker_task_failure") is Some(json::Json::Bool(true)) {
+        return Some(parse_worker_task_failure(md.get("worker_task_failure_detail"), stripped))
+      }
       if str_in(md, "kind") != "station_task" {
         return None
       }
@@ -986,6 +1145,15 @@ pub fn parse_salix_turn_failure(m : SalixMessage) -> Option[TurnFailure] {
   }
   let (error, code) = unwrap_provider_api_error(matched.1)
   Some(TurnFailure::{ reason: matched.0, error, code })
+}
+
+///|
+/// Parses a Salix message into a structured `TurnFailure` when it represents a station turn failure:
+/// either tagged (`metadata.message_type == "task_turn_failed"`), a Worker task failure report
+/// (`metadata.worker_task_failure == true`), or a legacy untagged `station_task` warning notice
+/// (`turnFailure.ts` `parseSalixTurnFailure`).
+pub fn parse_salix_turn_failure(m : SalixMessage) -> Option[TurnFailure] {
+  parse_salix_turn_failure_raw(m.actor_type, m.visible_text(), m.raw.get("metadata"))
 }
 
 ///|

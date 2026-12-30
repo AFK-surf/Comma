@@ -449,6 +449,7 @@ fn AppModel::rt_inbox_unroute(self : AppModel) -> Unit {
     self.forward_stack.push(r)
   }
   self.rt_inbox_close()
+  self.workspace_tabs_drop_router_threads()
 }
 
 // (the Inbox's thread closed: the list alone, `navigate({ replace: true, to: "/inbox" })`)

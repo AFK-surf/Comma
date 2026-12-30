@@ -920,7 +920,7 @@ private func phoneSwarmStatus(_ status: String?) -> String {
     case "failed": String(localized: "cft_swarm_failed")
     case "cancelled": String(localized: "cft_swarm_cancelled")
     case "dispatch_uncertain": String(localized: "cft_swarm_uncertain")
-    default: String(localized: "task_requests_status_pending")
+    default: String(localized: "Pending")
     }
 }
 

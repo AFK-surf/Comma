@@ -129,7 +129,7 @@ fn passage_window(page : view::View, layer : comma_ui::Layer, e : DocEditing, t 
         let f = ui::field(holder, field, label=hint, placeholder=hint, min_lines=1, max_lines=6, enter_sends=true,
           submitted=fn(_s : String) { add() },
           edited=fn(s : String) { if !field.composing() && utf16::len(s) > 4000 { field.set(comma_app_state::dynamic_ui_clip(s, 4000)) } },
-          size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line,
+          size_by=fn() { comma_tokens::type_small.size }, weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line,
           colors_by=fn() { let colors = comma_ui::colors(); (colors.text_primary, colors.text_quaternary, colors.fg_brand_primary) })
         let _ = f.on_key_first(fn(k : view::Key) -> Bool {
           if field.composing() || !field.focused() { return false }

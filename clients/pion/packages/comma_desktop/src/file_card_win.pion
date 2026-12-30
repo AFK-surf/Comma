@@ -1,0 +1,1451 @@
+// Windows in-process explicit file floating card (`FileCardOwner::Explicit`, design doc §1a):
+// - Pure geometry & pixel alignment (`file_card_corner_frame`): cursor screen work area, bottom-right inset 16,
+//   window expanded by 24 for drop shadow, hit rect restricted to card body, returns `None` (`no_room`) when tight;
+// - Pure middle truncation (`file_card_middle_truncate`): word-break aware, UTF-8/CJK safe, preserves extension;
+// - Pure cubic-Bézier motion (`file_card_cubic_bezier`): 220ms enter, 150ms user exit, 160ms timeout exit,
+//   frame-0 mouse release on exit, 0ms replace on new card;
+// - Non-activating borderless clear status-level Invar panel (`FileCardWinHost`) with injectable `FileCardWinPorts`,
+//   45s hover-pausing auto-dismiss (min 3s after hover leave), copy action, and 4px-slop drag-out (`start_file_drag`,
+//   retained >= 8s per G2).
+
+import "base64"
+import "comma_app"
+import "comma_app_state"
+import "comma_host"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Window `what` identity (`comma_host::window_kind("file-card", ...)`).
+pub let FILE_CARD_WIN_WHAT : String = "file-card:explicit"
+
+///|
+/// Card geometry constants aligned with macOS `CardStyle.swift` (`CardMetrics`) and design doc §1a ①.
+pub let FILE_CARD_HEIGHT : Double = 44.0
+pub let FILE_CARD_MIN_W : Double = 200.0
+pub let FILE_CARD_MAX_W : Double = 288.0
+pub let FILE_CARD_INSET : Double = comma_tokens::space_xs // 4.0: concentric with radius_xl (12) and thumbnail radius_md (8)
+pub let FILE_CARD_RADIUS : Double = comma_tokens::radius_xl // 12.0 = thumbnail 8 + inset 4
+pub let FILE_CARD_THUMB_SIZE : Double = 36.0 // CardMetrics.thumbnail
+pub let FILE_CARD_THUMB_RADIUS : Double = comma_tokens::radius_md // 8.0 (CardMetrics.thumbnailRadius)
+pub let FILE_CARD_PAPER_W : Double = 28.0 // CardMetrics.paperSize.width (design doc §1a & CardStyle.swift:16)
+pub let FILE_CARD_PAPER_H : Double = 36.0 // CardMetrics.paperSize.height
+pub let FILE_CARD_VISUAL_GAP : Double = 10.0 // CardMetrics.visualGap
+pub let FILE_CARD_TEXT_GAP : Double = 10.0 // CardMetrics.textGap
+pub let FILE_CARD_BTN_H : Double = comma_tokens::space_3xl // 24.0 (CardMetrics.buttonHeight)
+pub let FILE_CARD_BTN_PAD_X : Double = 9.0 // CardMetrics.buttonPadding
+pub let FILE_CARD_DISMISS_SIZE : Double = 18.0 // CardMetrics.dismissSize
+pub let FILE_CARD_DISMISS_SLOP : Double = comma_tokens::space_xs // 4.0 (CardMetrics.targetSlop -> 26x26 hit area)
+pub let FILE_CARD_DISMISS_HIT : Double = 26.0 // FILE_CARD_DISMISS_SIZE + FILE_CARD_DISMISS_SLOP * 2
+pub let FILE_CARD_DISMISS_GAP : Double = comma_tokens::space_sm // 6.0 (CardMetrics.dismissGap)
+pub let FILE_CARD_CORNER_INSET : Double = comma_tokens::space_xl // 16.0 (CardPlacement.cornerInset)
+pub let FILE_CARD_SHADOW_PAD : Double = comma_tokens::space_3xl // 24.0 (shadow room around card)
+pub let FILE_CARD_DRAG_SLOP : Double = comma_tokens::space_xs // 4.0 px drag threshold
+
+///|
+/// Motion and timeout constants aligned with macOS `CardMotion.swift` and design doc §1a ②-③.
+pub let FILE_CARD_ENTER_MS : Int64 = 220L
+pub let FILE_CARD_EXIT_USER_MS : Int64 = 150L
+pub let FILE_CARD_EXIT_TIMEOUT_MS : Int64 = 160L
+pub let FILE_CARD_DEFAULT_AUTO_DISMISS_MS : Int64 = 45_000L
+pub let FILE_CARD_HOVER_LEAVE_MIN_MS : Int64 = 3_000L
+pub let FILE_CARD_DRAG_KEEP_MIN_MS : Int64 = 8_000L
+
+// CardMotion.swift cubic Bézier control points
+pub let FILE_CARD_ENTER_CURVE : (Double, Double, Double, Double) = (0.23, 1.0, 0.32, 1.0)
+pub let FILE_CARD_EXIT_USER_CURVE : (Double, Double, Double, Double) = (0.2, 0.6, 0.35, 1.0)
+pub let FILE_CARD_EXIT_TIMEOUT_CURVE : (Double, Double, Double, Double) = (0.25, 0.1, 0.25, 1.0)
+
+///|
+/// Computed window and card frame in top-left logical coordinates of the cursor's display.
+#derive(Eq)
+pub struct FileCardFrame {
+  pub card_x : Double
+  pub card_y : Double
+  pub card_w : Double
+  pub card_h : Double
+  pub win_x : Double
+  pub win_y : Double
+  pub win_w : Double
+  pub win_h : Double
+  pub hit_x : Double
+  pub hit_y : Double
+  pub hit_w : Double
+  pub hit_h : Double
+}
+
+fn fc_floor_px(v : Double, scale : Double) -> Double {
+  (v * scale).floor() / scale
+}
+
+///|
+/// Pure corner placement in the cursor screen's work area (`work = (x, y, w, h)`):
+/// anchors bottom-right with `16` pt inset on every taskbar side (bottom/top/left/right), aligns origin to physical
+/// pixels (`floor(v * s) / s`), expands window by `24` pt on all four sides for drop shadow, and restricts the hit
+/// rectangle to the card body. Returns `None` when `work` has no room (`work_w < card_w + 32` or `work_h < 76`).
+pub fn file_card_corner_frame(
+  work : (Double, Double, Double, Double),
+  scale : Double,
+  card_w : Double,
+) -> Option[FileCardFrame] {
+  let (wx, wy, ww, wh) = work
+  if !wx.is_finite() || !wy.is_finite() || !ww.is_finite() || !wh.is_finite() || !card_w.is_finite() {
+    return None
+  }
+  if ww <= 0.0 || wh <= 0.0 || card_w <= 0.0 {
+    return None
+  }
+  let min_w = card_w + FILE_CARD_CORNER_INSET * 2.0
+  let min_h = FILE_CARD_HEIGHT + FILE_CARD_CORNER_INSET * 2.0
+  if ww < min_w || wh < min_h {
+    return None
+  }
+  let s = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 }
+  let card_x = fc_floor_px(wx + ww - FILE_CARD_CORNER_INSET - card_w, s)
+  let card_y = fc_floor_px(wy + wh - FILE_CARD_CORNER_INSET - FILE_CARD_HEIGHT, s)
+  let pad = FILE_CARD_SHADOW_PAD
+  let win_x = fc_floor_px(card_x - pad, s)
+  let win_y = fc_floor_px(card_y - pad, s)
+  let hit_x = card_x - win_x
+  let hit_y = card_y - win_y
+  let win_w = hit_x + card_w + pad
+  let win_h = hit_y + FILE_CARD_HEIGHT + pad
+  Some(FileCardFrame::{
+    card_x,
+    card_y,
+    card_w,
+    card_h: FILE_CARD_HEIGHT,
+    win_x,
+    win_y,
+    win_w,
+    win_h,
+    hit_x,
+    hit_y,
+    hit_w: card_w,
+    hit_h: FILE_CARD_HEIGHT,
+  })
+}
+
+///|
+/// JSON spec passed to `ui::window_open_here` for the Windows explicit file floating card.
+/// Solid surface (no `cornerRadius`), never calls `window_focus_no_activate`.
+pub fn file_card_win_spec(f : FileCardFrame) -> String {
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + FILE_CARD_WIN_WHAT + "\",\"role\":\"file_card\",\"panel\":true,\"clear\":true,\"noActivate\":true,\"activateOnPress\":false,\"level\":\"status\",\"visible\":false,\"ignoresMouseEvents\":true,\"minW\":1,\"minH\":1,\"x\":" + n(f.win_x) + ",\"y\":" + n(f.win_y) + ",\"w\":" + n(f.win_w) + ",\"h\":" + n(f.win_h) + "}"
+}
+
+///|
+/// Whether `ui::window_shows(wid)` still refers to our file-card window (guards against recycled window IDs).
+pub fn file_card_win_shown_as(shows : Option[String]) -> Bool {
+  match shows {
+    Some(spec) => comma_host::spec_what(spec) == FILE_CARD_WIN_WHAT
+    None => false
+  }
+}
+
+///|
+/// Evaluates a cubic Bézier timing curve at `time` in `[0, 1]` via Newton-Raphson (1:1 `CardMotion.swift`).
+pub fn file_card_cubic_bezier(time : Double, curve : (Double, Double, Double, Double)) -> Double {
+  let t = if time <= 0.0 { return 0.0 } else if time >= 1.0 { return 1.0 } else { time }
+  let (x1, y1, x2, y2) = curve
+  let bez = fn(s : Double, p1 : Double, p2 : Double) -> Double {
+    let u = 1.0 - s
+    3.0 * u * u * s * p1 + 3.0 * u * s * s * p2 + s * s * s
+  }
+  let slope = fn(s : Double, p1 : Double, p2 : Double) -> Double {
+    let u = 1.0 - s
+    3.0 * u * u * p1 + 6.0 * u * s * (p2 - p1) + 3.0 * s * s * (1.0 - p2)
+  }
+  let mut s = t
+  for _ in 0..<8 {
+    let err = bez(s, x1, x2) - t
+    let d = slope(s, x1, x2)
+    if err.abs() < 0.0000001 || d == 0.0 {
+      break
+    }
+    let next = s - err / d
+    s = if next < 0.0 { 0.0 } else if next > 1.0 { 1.0 } else { next }
+  }
+  bez(s, y1, y2)
+}
+
+// --- UTF-8 scalar middle truncation (`MiddleTruncation.swift`) --------------------------------------------------
+
+fn fc_utf8_chars(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    let len = if b < 0x80 {
+      1
+    } else if (b & 0xE0) == 0xC0 {
+      2
+    } else if (b & 0xF0) == 0xE0 {
+      3
+    } else if (b & 0xF8) == 0xF0 {
+      4
+    } else {
+      1
+    }
+    let end = if i + len <= n { i + len } else { n }
+    out.push(s.slice(i, end).to_string())
+    i = end
+  }
+  out
+}
+
+fn fc_is_break(ch : String) -> Bool {
+  ch == " " || ch == "-" || ch == "_" || ch == "." || ch == "\u{00A0}"
+}
+
+fn fc_join_range(chars : Array[String], from : Int, to : Int) -> String {
+  let sb = StringBuilder::new()
+  let lo = if from < 0 { 0 } else { from }
+  let hi = if to > chars.length() { chars.length() } else { to }
+  for i in lo..<hi {
+    sb.write_string(chars[i])
+  }
+  sb.to_string()
+}
+
+fn fc_trim_trailing_breaks(chars : Array[String], head : Int) -> Array[String] {
+  let mut end = if head > chars.length() { chars.length() } else { head }
+  while end > 0 && fc_is_break(chars[end - 1]) {
+    end -= 1
+  }
+  let out : Array[String] = []
+  for i in 0..<end {
+    out.push(chars[i])
+  }
+  out
+}
+
+fn fc_trim_leading_breaks(chars : Array[String], tail : Int) -> Array[String] {
+  let n = chars.length()
+  let mut start = if tail >= n { 0 } else { n - tail }
+  while start < n && fc_is_break(chars[start]) {
+    start += 1
+  }
+  let out : Array[String] = []
+  for i in start..<n {
+    out.push(chars[i])
+  }
+  out
+}
+
+fn fc_last_segment_len(chars : Array[String]) -> Int {
+  let mut count = 0
+  let mut i = chars.length() - 1
+  while i >= 0 && !fc_is_break(chars[i]) {
+    count += 1
+    i -= 1
+  }
+  count
+}
+
+fn fc_first_segment_len(chars : Array[String]) -> Int {
+  let mut count = 0
+  let n = chars.length()
+  while count < n && !fc_is_break(chars[count]) {
+    count += 1
+  }
+  count
+}
+
+///|
+/// Middle-truncates `name` to fit within `width` using `measure`, preserving the file extension (`<= 9` scalars),
+/// preferring word breaks (` `, `-`, `_`, `.`), and avoiding lone ASCII/CJK letters beside `"…"` when another cut fits.
+/// Uses binary search + monotonic two-pointer narrowing (O(log N + K) measure calls instead of O(N²)).
+pub fn file_card_middle_truncate(name : String, width : Double, measure : (String) -> Double) -> String {
+  if width <= 0.0 || measure(name) <= width {
+    return if width <= 0.0 && name != "" { "…" } else { name }
+  }
+  let chars = fc_utf8_chars(name)
+  let total = chars.length()
+  let mut dot = -1
+  for i in 0..<total {
+    if chars[i] == "." {
+      dot = i
+    }
+  }
+  let stem_end = if dot > 0 && total - dot <= 9 { dot } else { total }
+  let stem : Array[String] = []
+  for i in 0..<stem_end {
+    stem.push(chars[i])
+  }
+  let ext = fc_join_range(chars, stem_end, total)
+  let stem_n = stem.length()
+  let shown = fn(head : Int, tail : Int) -> String {
+    let left = fc_trim_trailing_breaks(stem, head)
+    let right = fc_trim_leading_breaks(stem, tail)
+    fc_join_range(left, 0, left.length()) + "…" + fc_join_range(right, 0, right.length()) + ext
+  }
+  // Both `heads` and `tails` MUST be strictly ascending; `measure(shown(h, t))` is monotonically non-decreasing
+  // in both `h` and `t`, so the largest fitting `t` is monotonically non-increasing as `h` increases.
+  let pick_best = fn(heads : Array[Int], tails : Array[Int]) -> Option[(Int, Int)] {
+    let hn = heads.length()
+    let tn = tails.length()
+    if hn == 0 || tn == 0 {
+      return None
+    }
+    let find_tail = fn(h : Int, hi_idx : Int) -> Int {
+      let mut lo = 0
+      let mut hi = hi_idx
+      let mut ans = -1
+      while lo <= hi {
+        let mid = (lo + hi) / 2
+        let t = tails[mid]
+        if h + t < stem_n && measure(shown(h, t)) <= width {
+          ans = mid
+          lo = mid + 1
+        } else {
+          hi = mid - 1
+        }
+      }
+      ans
+    }
+    let mut best : Option[(Int, Int)] = None
+    let mut hi_idx = tn - 1
+    for h in heads {
+      while hi_idx >= 0 && h + tails[hi_idx] >= stem_n {
+        hi_idx -= 1
+      }
+      if hi_idx < 0 {
+        break
+      }
+      let idx = if measure(shown(h, tails[hi_idx])) <= width {
+        hi_idx
+      } else {
+        find_tail(h, hi_idx - 1)
+      }
+      if idx < 0 {
+        break
+      }
+      hi_idx = idx
+      let t = tails[idx]
+      let take = match best {
+        None => true
+        Some((bh, bt)) => {
+          let kept = h + t
+          let cur = bh + bt
+          kept > cur || (kept == cur && t > bt)
+        }
+      }
+      if take {
+        best = Some((h, t))
+      }
+    }
+    best
+  }
+  // Build word-break `heads` ascending and `tails` ascending.
+  let heads : Array[Int] = []
+  for i in 0..<stem_n {
+    if fc_is_break(stem[i]) {
+      let h = i + 1
+      if h > 0 && h < stem_n {
+        heads.push(h)
+      }
+    }
+  }
+  let tails : Array[Int] = []
+  let mut ri = stem_n - 1
+  while ri >= 0 {
+    if fc_is_break(stem[ri]) {
+      let t = stem_n - ri - 1
+      if t > 0 && t < stem_n {
+        tails.push(t)
+      }
+    }
+    ri -= 1
+  }
+  if pick_best(heads, tails) is Some((h, t)) {
+    return shown(h, t)
+  }
+  // Letter fallback: pre-filter lone-letter sides in O(N), then run O(log N + K) binary search.
+  let letters : Array[Int] = []
+  let letters_h_no_lone : Array[Int] = []
+  let letters_t_no_lone : Array[Int] = []
+  for i in 1..<stem_n {
+    letters.push(i)
+    if fc_last_segment_len(fc_trim_trailing_breaks(stem, i)) != 1 {
+      letters_h_no_lone.push(i)
+    }
+    if fc_first_segment_len(fc_trim_leading_breaks(stem, i)) != 1 {
+      letters_t_no_lone.push(i)
+    }
+  }
+  if pick_best(letters_h_no_lone, letters_t_no_lone) is Some((h, t)) {
+    return shown(h, t)
+  }
+  if pick_best(letters, letters) is Some((h, t)) {
+    return shown(h, t)
+  }
+  "…" + ext
+}
+
+///|
+/// Cached middle truncation keyed by `(name, width_tenths)` with bounded capacity (64 entries).
+pub fn file_card_middle_truncate_cached(
+  cache : Map[String, String],
+  name : String,
+  width : Double,
+  measure : (String) -> Double,
+) -> String {
+  let w_tenths = (width * 10.0).round().to_int()
+  let key = name + "\u{0000}" + w_tenths.to_string()
+  match cache.get(key) {
+    Some(hit) => hit
+    None => {
+      let res = file_card_middle_truncate(name, width, measure)
+      if cache.length() >= 64 {
+        cache.clear()
+      }
+      cache.set(key, res)
+      res
+    }
+  }
+}
+
+///|
+/// Fallback text width estimator when font shaping is unavailable (unit tests without native font host).
+pub fn file_card_estimate_text_width(s : String, size : Double) -> Double {
+  let chars = fc_utf8_chars(s)
+  let mut w = 0.0
+  for ch in chars {
+    if ch.length() > 1 {
+      w += size
+    } else if ch == " " || ch == "i" || ch == "l" || ch == "." || ch == "-" {
+      w += size * 0.34
+    } else {
+      w += size * 0.58
+    }
+  }
+  w.ceil()
+}
+
+///|
+/// Measures text width via Invar's font shaper, falling back to `file_card_estimate_text_width` if zero on non-empty input.
+pub fn file_card_measure_text(s : String, size : Double, weight : Int) -> Double {
+  if s == "" {
+    return 0.0
+  }
+  let m = ui::measure_text_width(s, size, weight=weight)
+  if m > 0.0 { m.ceil() } else { file_card_estimate_text_width(s, size) }
+}
+
+///|
+/// Computes card width in `[200, 288]` and the middle-truncated filename for `card` (1:1 `CardStyle.swift`).
+pub fn file_card_layout_metrics(
+  file_name : String,
+  reason : String,
+  primary_action_label : String,
+  has_thumbnail : Bool,
+  measure~ : (String, Double, Int) -> Double = file_card_measure_text,
+  cache~ : Option[Map[String, String]] = None,
+) -> (Double, String) {
+  let visual_w = if has_thumbnail { FILE_CARD_THUMB_SIZE } else { FILE_CARD_PAPER_W }
+  let btn_w = measure(primary_action_label, comma_tokens::type_mini.size, comma_tokens::weight_medium).ceil() + FILE_CARD_BTN_PAD_X * 2.0
+  // Left inset 4 + visual + visualGap 10 + textGap 10 + button + dismissGap 6 + dismiss 18 + right inset 8
+  let right_visual_inset = FILE_CARD_INSET + FILE_CARD_DISMISS_SLOP
+  let fixed = FILE_CARD_INSET + visual_w + FILE_CARD_VISUAL_GAP + FILE_CARD_TEXT_GAP + btn_w + FILE_CARD_DISMISS_GAP + FILE_CARD_DISMISS_SIZE + right_visual_inset
+  let title_w = measure(file_name, comma_tokens::type_small.size, comma_tokens::weight_medium).ceil()
+  let sub_w = measure(reason, comma_tokens::type_micro.size, comma_tokens::weight_regular).ceil()
+  let text_w = if title_w > sub_w { title_w } else { sub_w }
+  let natural = (fixed + text_w).ceil()
+  if natural <= FILE_CARD_MAX_W {
+    let w = if natural < FILE_CARD_MIN_W { FILE_CARD_MIN_W } else { natural }
+    return (w, file_name)
+  }
+  let room = FILE_CARD_MAX_W - fixed
+  let max_room = if room > 0.0 { room } else { 0.0 }
+  let m_title = fn(s : String) { measure(s, comma_tokens::type_small.size, comma_tokens::weight_medium) }
+  let shown = match cache {
+    Some(c) => file_card_middle_truncate_cached(c, file_name, max_room, m_title)
+    None => file_card_middle_truncate(file_name, max_room, m_title)
+  }
+  let shown_w = measure(shown, comma_tokens::type_small.size, comma_tokens::weight_medium).ceil()
+  let fitted_text = if shown_w > sub_w { shown_w } else { sub_w }
+  let fitted = (fixed + fitted_text).ceil()
+  let clamped = if fitted < FILE_CARD_MIN_W { FILE_CARD_MIN_W } else if fitted > FILE_CARD_MAX_W { FILE_CARD_MAX_W } else { fitted }
+  (clamped, shown)
+}
+
+///|
+/// Fits `file_name` inside an already locked `locked_card_w` (1:1 `CardStyle.swift` `CardMetrics.fittedName`).
+/// Used when an asynchronous image thumbnail arrives (28pt paper -> 36pt thumbnail, +8pt visual) or `UpdateMode`
+/// changes the primary button label so the filename re-truncates cleanly without squeezing gaps or jumping window width.
+pub fn file_card_fit_name_for_width(
+  file_name : String,
+  primary_action_label : String,
+  has_thumbnail : Bool,
+  locked_card_w : Double,
+  measure~ : (String, Double, Int) -> Double = file_card_measure_text,
+  cache~ : Option[Map[String, String]] = None,
+) -> String {
+  let visual_w = if has_thumbnail { FILE_CARD_THUMB_SIZE } else { FILE_CARD_PAPER_W }
+  let btn_w = measure(primary_action_label, comma_tokens::type_mini.size, comma_tokens::weight_medium).ceil() + FILE_CARD_BTN_PAD_X * 2.0
+  let right_visual_inset = FILE_CARD_INSET + FILE_CARD_DISMISS_SLOP
+  let fixed = FILE_CARD_INSET + visual_w + FILE_CARD_VISUAL_GAP + FILE_CARD_TEXT_GAP + btn_w + FILE_CARD_DISMISS_GAP + FILE_CARD_DISMISS_SIZE + right_visual_inset
+  let room = locked_card_w - fixed
+  let max_room = if room > 0.0 { room } else { 0.0 }
+  let m_title = fn(s : String) { measure(s, comma_tokens::type_small.size, comma_tokens::weight_medium) }
+  match cache {
+    Some(c) => file_card_middle_truncate_cached(c, file_name, max_room, m_title)
+    None => file_card_middle_truncate(file_name, max_room, m_title)
+  }
+}
+
+// --- Host Ports & State Machine ---------------------------------------------------------------------------------
+
+///|
+/// Injectable panel/OS operations for `FileCardWinHost` (live Invar host via `file_card_win_ports()`, or fakes in tests).
+pub struct FileCardWinPorts {
+  pub open : (String) -> Int
+  pub set_frame : (Int, Double, Double, Double, Double) -> Unit
+  pub set_visible : (Int, Bool) -> Unit
+  pub close : (Int) -> Unit
+  pub is_open : (Int) -> Bool
+  pub set_hit_rects : (Int, Array[(Double, Double, Double, Double)]) -> Unit
+  pub ignores_mouse : (Int, Bool) -> Unit
+  pub work : (Int) -> (Double, Double, Double, Double)
+  pub work_at_cursor : () -> (Double, Double, Double, Double)
+  pub move_to_cursor : (Int) -> Bool
+  pub scale_of : (Int) -> Double
+  pub now_ms : () -> Int64
+  pub wake_at : (Int64) -> Unit
+  pub start_file_drag : (Array[String]) -> Bool
+  pub when_closed : ((Int) -> Unit) -> Unit
+  pub add_image : (String, Bytes) -> Unit
+  pub forget_image : (String) -> Unit
+  pub measure : (String, Double, Int) -> Double
+}
+
+///|
+/// Live Invar floating panel ports for Windows explicit file cards.
+pub fn file_card_win_ports(
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  wake_at~ : (Int64) -> Unit = fn(_at : Int64) { () },
+) -> FileCardWinPorts {
+  FileCardWinPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    set_visible: fn(wid : Int, vis : Bool) { hostapi::window_set_visible(wid, vis) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
+    is_open: fn(wid : Int) { file_card_win_shown_as(ui::window_shows(wid)) },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { ui::window_set_hit_rects(wid, rects) },
+    ignores_mouse: fn(wid : Int, on : Bool) { comma_host::aux_window_mouse(wid, on) },
+    work: fn(wid : Int) { ui::screen_work_area(wid) },
+    work_at_cursor: fn() { ui::screen_work_area_at_cursor() },
+    move_to_cursor: fn(wid : Int) { ui::window_move_to_cursor_screen(wid) },
+    // 0.0 delegates to mounted `root_view.pixel_scale()` after `move_to_cursor`, falling back to 1.0 before mount.
+    scale_of: fn(_wid : Int) { 0.0 },
+    now_ms,
+    wake_at,
+    start_file_drag: fn(paths : Array[String]) { hostapi::start_file_drag(paths) },
+    when_closed: fn(f : (Int) -> Unit) { ui::when_window_closed(f) },
+    add_image: fn(key : String, bytes : Bytes) { ui::add_image(key, bytes) },
+    forget_image: fn(key : String) { ui::forget_image(key) },
+    measure: file_card_measure_text,
+  }
+}
+
+///|
+/// Lifecycle phase of the Windows explicit file card.
+#derive(Eq)
+pub enum FileCardWinPhase {
+  Hidden
+  Entering
+  Visible
+  Dragging
+  Exiting
+}
+
+///|
+/// Immutable reactive snapshot consumed by the card view tree.
+#derive(Eq)
+pub struct FileCardWinViewState {
+  pub visible : Bool
+  pub phase : FileCardWinPhase
+  pub card_id : String
+  pub file_name : String
+  pub shown_name : String
+  pub file_extension : String
+  pub file_kind : String
+  pub file_path : String
+  pub reason : String
+  pub primary_action_label : String
+  pub dismiss_label : String
+  pub appearance : String
+  pub thumbnail_key : String
+  pub card_w : Double
+  pub pad_left : Double
+  pub pad_top : Double
+  pub alpha : Double
+  pub dragging : Bool
+}
+
+let file_card_win_empty_state : FileCardWinViewState = FileCardWinViewState::{
+  visible: false,
+  phase: FileCardWinPhase::Hidden,
+  card_id: "",
+  file_name: "",
+  shown_name: "",
+  file_extension: "",
+  file_kind: "file",
+  file_path: "",
+  reason: "",
+  primary_action_label: "",
+  dismiss_label: "Dismiss",
+  appearance: "system",
+  thumbnail_key: "",
+  card_w: FILE_CARD_MIN_W,
+  pad_left: FILE_CARD_SHADOW_PAD,
+  pad_top: FILE_CARD_SHADOW_PAD,
+  alpha: 0.0,
+  dragging: false,
+}
+
+///|
+/// In-process Windows backend for `FileCardPresenter` (`FileCardOwner::Explicit`).
+/// Drives a single non-activating Invar panel via `MainToFileCardHost` and emits `FileCardHostMessage`.
+pub struct FileCardWinHost {
+  ports : FileCardWinPorts
+  pub mut wid : Int
+  pub mut phase : FileCardWinPhase
+  pub mut active_card : Option[FileCardShow]
+  pub mut frame : Option[FileCardFrame]
+  mut anim_start_ms : Int64
+  mut anim_duration_ms : Int64
+  mut anim_curve : (Double, Double, Double, Double)
+  mut anim_from_alpha : Double
+  mut anim_to_alpha : Double
+  mut exit_reason : String
+  mut exit_emit_closed : Bool
+  pub mut hovered : Bool
+  pub mut deadline_ms : Int64
+  pub mut paused_remaining_ms : Int64
+  mut last_alpha : Double
+  mut thumb_seq : Int
+  mut thumb_key : String
+  mut cached_shown_name : String
+  trunc_cache : Map[String, String]
+  mut root_view : Option[view::View]
+  mut disposed : Bool
+  mut on_message : Option[(FileCardHostMessage) -> Unit]
+  pub state_sig : signals::Signal[FileCardWinViewState]
+}
+
+///|
+pub fn FileCardWinHost::new(ports~ : FileCardWinPorts = file_card_win_ports()) -> FileCardWinHost {
+  let state_sig = signals::signal(file_card_win_empty_state)
+  state_sig.set_broadcast(true)
+  FileCardWinHost::{
+    ports,
+    wid: 0,
+    phase: FileCardWinPhase::Hidden,
+    active_card: None,
+    frame: None,
+    anim_start_ms: 0L,
+    anim_duration_ms: 0L,
+    anim_curve: FILE_CARD_ENTER_CURVE,
+    anim_from_alpha: 0.0,
+    anim_to_alpha: 0.0,
+    exit_reason: "",
+    exit_emit_closed: false,
+    hovered: false,
+    deadline_ms: -1L,
+    paused_remaining_ms: 0L,
+    last_alpha: 0.0,
+    thumb_seq: 0,
+    thumb_key: "",
+    cached_shown_name: "",
+    trunc_cache: Map::new(),
+    root_view: None,
+    disposed: false,
+    on_message: None,
+    state_sig,
+  }
+}
+
+///|
+/// Active wire `card_id` currently owned by this host (None when hidden).
+pub fn FileCardWinHost::active_wire_card_id(self : FileCardWinHost) -> Option[String] {
+  if self.phase == FileCardWinPhase::Hidden {
+    return None
+  }
+  match self.active_card {
+    Some(c) => Some(c.card_id)
+    None => None
+  }
+}
+
+///|
+/// Syncs Windows Live Control / Quick CUA / Skydive active overlay state into `FileCardPresenter`'s `"computer_use"`
+/// explicit surface without enabling the macOS-only `ProactivityHost` sensor pipeline.
+/// Matches `quick_cua.pion:708-710` (`skydive_on || cua_on`).
+pub fn file_card_sync_computer_use_surface(
+  presenter : FileCardPresenter,
+  skydive_on : Bool,
+  cua_phase : comma_app_state::QuickCuaPhase,
+  prev_active : signals::Ref[Bool],
+) -> Unit {
+  let cua_on = cua_phase != comma_app_state::QuickCuaPhase::CuaIdle
+  let active = skydive_on || cua_on
+  if active != prev_active.v {
+    prev_active.v = active
+    presenter.set_explicit_surface("computer_use", active)
+  }
+}
+
+///|
+/// Attaches the host message callback (`FileCardPresenter::route_event`).
+pub fn FileCardWinHost::set_on_message(self : FileCardWinHost, cb : (FileCardHostMessage) -> Unit) -> Unit {
+  self.on_message = Some(cb)
+}
+
+///|
+/// Registers the `"file-card"` window tree builder and system close observer.
+pub fn FileCardWinHost::install(self : FileCardWinHost) -> Unit {
+  comma_host::window_kind("file-card", fn(root : view::View, _wid : Int, _what : String) {
+    self.window_tree(root)
+  })
+  (self.ports.when_closed)(fn(wid : Int) { self.host_closed(wid) })
+}
+
+fn FileCardWinHost::emit(self : FileCardWinHost, msg : FileCardHostMessage) -> Unit {
+  match self.on_message {
+    Some(cb) => cb(msg)
+    None => ()
+  }
+}
+
+fn FileCardWinHost::forget_thumb(self : FileCardWinHost) -> Unit {
+  if self.thumb_key != "" {
+    (self.ports.forget_image)(self.thumb_key)
+    self.thumb_key = ""
+  }
+}
+
+fn fc_decode_thumb_b64(png_b64 : Option[String], is_image : Bool) -> Option[Bytes] {
+  if !is_image {
+    return None
+  }
+  match png_b64 {
+    Some(b64) if b64 != "" =>
+      match base64::decode(b64) {
+        Ok(bytes) if bytes.length() > 0 => Some(bytes)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+fn FileCardWinHost::install_thumb_bytes(self : FileCardWinHost, bytes_opt : Option[Bytes]) -> Unit {
+  self.forget_thumb()
+  match bytes_opt {
+    Some(bytes) if bytes.length() > 0 => {
+      self.thumb_seq += 1
+      let key = "mem:file-card-win-" + self.thumb_seq.to_string()
+      (self.ports.add_image)(key, bytes)
+      self.thumb_key = key
+    }
+    _ => ()
+  }
+}
+
+// Invar 2432c2e7 exposes per-window backing scale through `View::pixel_scale()` once mounted (no standalone
+// `window_scale(wid)` hostapi getter yet), so unmounted first-frame placement falls back to 1.0 after `move_to_cursor`
+// and subsequent frames/shows use the target window's live `pixel_scale()` (including 125/150/200% DPI).
+fn FileCardWinHost::effective_scale(self : FileCardWinHost, wid : Int) -> Double {
+  let ps = (self.ports.scale_of)(wid)
+  if ps > 0.0 {
+    return ps
+  }
+  match self.root_view {
+    Some(rv) => {
+      let s = rv.pixel_scale()
+      if s > 0.0 { s } else { 1.0 }
+    }
+    None => 1.0
+  }
+}
+
+fn FileCardWinHost::compute_alpha(self : FileCardWinHost, now_ms : Int64) -> Double {
+  match self.phase {
+    FileCardWinPhase::Hidden => 0.0
+    FileCardWinPhase::Visible | FileCardWinPhase::Dragging => 1.0
+    FileCardWinPhase::Entering | FileCardWinPhase::Exiting => {
+      if self.anim_duration_ms <= 0L {
+        return self.anim_to_alpha
+      }
+      let elapsed = now_ms - self.anim_start_ms
+      let t = if elapsed <= 0L { 0.0 } else if elapsed >= self.anim_duration_ms { 1.0 } else { elapsed.to_double() / self.anim_duration_ms.to_double() }
+      let p = file_card_cubic_bezier(t, self.anim_curve)
+      let a = self.anim_from_alpha + (self.anim_to_alpha - self.anim_from_alpha) * p
+      if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+    }
+  }
+}
+
+fn FileCardWinHost::push_view_state(self : FileCardWinHost, now_ms : Int64) -> Unit {
+  let a = self.compute_alpha(now_ms)
+  self.last_alpha = a
+  let next = match (self.active_card, self.frame) {
+    (Some(card), Some(f)) if self.phase != FileCardWinPhase::Hidden => {
+      let shown_name = if self.cached_shown_name != "" { self.cached_shown_name } else { card.file_name }
+      FileCardWinViewState::{
+        visible: true,
+        phase: self.phase,
+        card_id: card.card_id,
+        file_name: card.file_name,
+        shown_name,
+        file_extension: card.file_extension,
+        file_kind: card.file_kind,
+        file_path: card.file_path,
+        reason: card.reason,
+        primary_action_label: card.primary_action_label,
+        dismiss_label: card.dismiss_label.unwrap_or("Dismiss"),
+        appearance: card.appearance,
+        thumbnail_key: self.thumb_key,
+        card_w: f.card_w,
+        pad_left: f.hit_x,
+        pad_top: f.hit_y,
+        alpha: a,
+        dragging: self.phase == FileCardWinPhase::Dragging,
+      }
+    }
+    _ => file_card_win_empty_state
+  }
+  if signals::untracked(fn() { self.state_sig.get() }) != next {
+    self.state_sig.set(next)
+  }
+}
+
+fn FileCardWinHost::hide_immediately(self : FileCardWinHost, now_ms : Int64) -> Unit {
+  if self.wid > 0 && (self.ports.is_open)(self.wid) {
+    (self.ports.ignores_mouse)(self.wid, true)
+    (self.ports.set_hit_rects)(self.wid, [])
+    (self.ports.set_visible)(self.wid, false)
+  }
+  self.phase = FileCardWinPhase::Hidden
+  self.active_card = None
+  self.cached_shown_name = ""
+  self.hovered = false
+  self.deadline_ms = -1L
+  self.paused_remaining_ms = 0L
+  self.forget_thumb()
+  self.push_view_state(now_ms)
+}
+
+fn FileCardWinHost::begin_exit(self : FileCardWinHost, now_ms : Int64, duration_ms : Int64, curve : (Double, Double, Double, Double), reason : String, emit_closed : Bool) -> Unit {
+  if self.phase == FileCardWinPhase::Hidden {
+    return
+  }
+  // Frame 0 of exit: immediately release mouse input and clear hit rects so underlying apps receive clicks.
+  if self.wid > 0 && (self.ports.is_open)(self.wid) {
+    (self.ports.ignores_mouse)(self.wid, true)
+    (self.ports.set_hit_rects)(self.wid, [])
+  }
+  let cur_alpha = self.compute_alpha(now_ms)
+  self.phase = FileCardWinPhase::Exiting
+  self.anim_start_ms = now_ms
+  self.anim_duration_ms = duration_ms
+  self.anim_curve = curve
+  self.anim_from_alpha = cur_alpha
+  self.anim_to_alpha = 0.0
+  self.exit_reason = reason
+  self.exit_emit_closed = emit_closed
+  self.deadline_ms = -1L
+  self.push_view_state(now_ms)
+  (self.ports.wake_at)(now_ms + duration_ms)
+}
+
+///|
+/// Handles a `MainToFileCardHost` command on the Windows in-process backend.
+pub fn FileCardWinHost::handle(self : FileCardWinHost, cmd : MainToFileCardHost) -> Unit {
+  if self.disposed {
+    return
+  }
+  let now = (self.ports.now_ms)()
+  match cmd {
+    MainToFileCardHost::Show(card) => {
+      // Refuse replacement while a drag is active (design doc §1a ③).
+      if self.phase == FileCardWinPhase::Dragging {
+        return
+      }
+      // Decode thumbnail and pre-check room BEFORE mutating any existing card or thumbnail (P1-1 atomic show/replace).
+      let decoded_thumb = fc_decode_thumb_b64(card.thumbnail_png_base64, card.file_kind == "image")
+      let has_thumb = decoded_thumb.is_some()
+      let (card_w, shown_name) = file_card_layout_metrics(card.file_name, card.reason, card.primary_action_label, has_thumb, measure=self.ports.measure, cache=Some(self.trunc_cache))
+      let cursor_work = (self.ports.work_at_cursor)()
+      let initial_frame = match file_card_corner_frame(cursor_work, 1.0, card_w) {
+        Some(f) => f
+        None => {
+          // Existing card (if any) remains completely untouched and owned by FileCardPresenter.
+          self.emit(FileCardHostMessage::Skipped(card.card_id, "no_room"))
+          return
+        }
+      }
+      // Replacing an existing card hides it at 0ms and clears old hit rects while hidden before switching monitors.
+      let mut just_opened = false
+      if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
+        self.wid = (self.ports.open)(file_card_win_spec(initial_frame))
+        just_opened = true
+      }
+      if self.wid <= 0 {
+        self.hide_immediately(now)
+        self.emit(FileCardHostMessage::Skipped(card.card_id, "window_open_failed"))
+        return
+      }
+      if !just_opened && self.phase != FileCardWinPhase::Hidden {
+        (self.ports.ignores_mouse)(self.wid, true)
+        (self.ports.set_hit_rects)(self.wid, [])
+        (self.ports.set_visible)(self.wid, false)
+      }
+      // P1-2 (mixed-DPI multi-monitor parity with `quick_chat.pion:981-995`): move the hidden window to the cursor's
+      // monitor FIRST so Windows updates its HMONITOR/DPI, then read target work area & scale and apply `set_frame`.
+      let _ = (self.ports.move_to_cursor)(self.wid)
+      let moved_work = (self.ports.work)(self.wid)
+      let eff_work = if moved_work.2 > 0.0 && moved_work.3 > 0.0 { moved_work } else { cursor_work }
+      let scale = self.effective_scale(self.wid)
+      let placed = match file_card_corner_frame(eff_work, scale, card_w) {
+        Some(f) => f
+        None => {
+          // Cursor moved onto a too-small screen mid-transition: ensure clean hidden state with zero orphaned card.
+          self.hide_immediately(now)
+          self.emit(FileCardHostMessage::Skipped(card.card_id, "no_room"))
+          return
+        }
+      }
+      // Always apply `set_frame` after `move_to_cursor` (including first open) so mixed-DPI negative-origin monitors
+      // position using the target monitor's actual DPI rather than the primary window's DPI.
+      (self.ports.set_frame)(self.wid, placed.win_x, placed.win_y, placed.win_w, placed.win_h)
+      self.install_thumb_bytes(decoded_thumb)
+      self.active_card = Some(card)
+      self.cached_shown_name = shown_name
+      self.frame = Some(placed)
+      self.hovered = false
+      self.phase = FileCardWinPhase::Entering
+      self.anim_start_ms = now
+      self.anim_duration_ms = FILE_CARD_ENTER_MS
+      self.anim_curve = FILE_CARD_ENTER_CURVE
+      self.anim_from_alpha = 0.0
+      self.anim_to_alpha = 1.0
+      let auto_ms = match card.auto_dismiss_ms {
+        Some(ms) if ms > 0 => ms.to_int64()
+        _ => FILE_CARD_DEFAULT_AUTO_DISMISS_MS
+      }
+      self.deadline_ms = now + auto_ms
+      self.paused_remaining_ms = auto_ms
+      self.push_view_state(now)
+      // Position and hit rects are finalized before becoming visible; never call window_focus_no_activate.
+      (self.ports.set_hit_rects)(self.wid, [(placed.hit_x, placed.hit_y, placed.hit_w, placed.hit_h)])
+      (self.ports.set_visible)(self.wid, true)
+      (self.ports.ignores_mouse)(self.wid, false)
+      (self.ports.wake_at)(now + FILE_CARD_ENTER_MS)
+      self.emit(FileCardHostMessage::Shown(card.card_id))
+    }
+    MainToFileCardHost::Hide(card_id, immediate) => {
+      let cur = match self.active_card {
+        Some(c) if c.card_id == card_id => c
+        _ => return
+      }
+      if immediate {
+        self.hide_immediately(now)
+      } else if self.phase != FileCardWinPhase::Exiting && self.phase != FileCardWinPhase::Hidden {
+        let _ = cur
+        self.begin_exit(now, FILE_CARD_EXIT_USER_MS, FILE_CARD_EXIT_USER_CURVE, "hidden", false)
+      }
+    }
+    MainToFileCardHost::UpdateThumbnail(card_id, png_b64) => {
+      let cur = match self.active_card {
+        Some(c) if c.card_id == card_id => c
+        _ => return
+      }
+      let updated = FileCardShow::{ ..cur, thumbnail_png_base64: Some(png_b64) }
+      self.active_card = Some(updated)
+      let decoded = fc_decode_thumb_b64(Some(png_b64), cur.file_kind == "image")
+      self.install_thumb_bytes(decoded)
+      let has_thumb = self.thumb_key != ""
+      let locked_w = match self.frame { Some(f) => f.card_w; None => FILE_CARD_MAX_W }
+      self.cached_shown_name = file_card_fit_name_for_width(updated.file_name, updated.primary_action_label, has_thumb, locked_w, measure=self.ports.measure, cache=Some(self.trunc_cache))
+      self.push_view_state(now)
+    }
+    MainToFileCardHost::UpdateMode(card_id, label, notice) => {
+      let cur = match self.active_card {
+        Some(c) if c.card_id == card_id => c
+        _ => return
+      }
+      let updated = FileCardShow::{ ..cur, primary_action_label: label, reason: if notice != "" { notice } else { cur.reason } }
+      self.active_card = Some(updated)
+      let has_thumb = updated.file_kind == "image" && self.thumb_key != ""
+      let locked_w = match self.frame { Some(f) => f.card_w; None => FILE_CARD_MAX_W }
+      self.cached_shown_name = file_card_fit_name_for_width(updated.file_name, updated.primary_action_label, has_thumb, locked_w, measure=self.ports.measure, cache=Some(self.trunc_cache))
+      self.push_view_state(now)
+    }
+    MainToFileCardHost::Quit => {
+      self.hide_immediately(now)
+      if self.wid > 0 {
+        let id = self.wid
+        self.wid = 0
+        (self.ports.close)(id)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Advances enter/exit transitions and auto-dismiss countdown on each frame (`on_before_frame` / `drain`).
+pub fn FileCardWinHost::tick(self : FileCardWinHost) -> Unit {
+  if self.disposed || self.phase == FileCardWinPhase::Hidden {
+    return
+  }
+  let now = (self.ports.now_ms)()
+  match self.phase {
+    FileCardWinPhase::Entering => {
+      if now >= self.anim_start_ms + self.anim_duration_ms {
+        self.phase = FileCardWinPhase::Visible
+        self.push_view_state(now)
+        if !self.hovered && self.deadline_ms > 0L {
+          (self.ports.wake_at)(self.deadline_ms)
+        }
+      } else {
+        self.push_view_state(now)
+        (self.ports.wake_at)(now + 16L)
+      }
+    }
+    FileCardWinPhase::Visible => {
+      if !self.hovered && self.deadline_ms > 0L && now >= self.deadline_ms {
+        self.begin_exit(now, FILE_CARD_EXIT_TIMEOUT_MS, FILE_CARD_EXIT_TIMEOUT_CURVE, "timeout", true)
+      }
+    }
+    FileCardWinPhase::Exiting => {
+      if now >= self.anim_start_ms + self.anim_duration_ms {
+        let cid = match self.active_card { Some(c) => c.card_id; None => "" }
+        let reason = self.exit_reason
+        let emit_closed = self.exit_emit_closed
+        self.hide_immediately(now)
+        if emit_closed && cid != "" {
+          self.emit(FileCardHostMessage::Closed(cid, reason))
+        }
+      } else {
+        self.push_view_state(now)
+        (self.ports.wake_at)(now + 16L)
+      }
+    }
+    FileCardWinPhase::Dragging | FileCardWinPhase::Hidden => ()
+  }
+}
+
+///|
+/// Pointer hover state over the card: pauses the 45s countdown while hovered; leaves at least 3s upon exit.
+pub fn FileCardWinHost::set_hovered(self : FileCardWinHost, on : Bool) -> Unit {
+  if self.phase != FileCardWinPhase::Entering && self.phase != FileCardWinPhase::Visible {
+    return
+  }
+  if self.hovered == on {
+    return
+  }
+  let now = (self.ports.now_ms)()
+  self.hovered = on
+  if on {
+    let rem = if self.deadline_ms > now { self.deadline_ms - now } else { 0L }
+    self.paused_remaining_ms = rem
+    self.deadline_ms = -1L
+  } else {
+    let rem = if self.paused_remaining_ms > FILE_CARD_HOVER_LEAVE_MIN_MS { self.paused_remaining_ms } else { FILE_CARD_HOVER_LEAVE_MIN_MS }
+    self.deadline_ms = now + rem
+    (self.ports.wake_at)(self.deadline_ms)
+  }
+}
+
+///|
+/// User pressed the primary action button (`Copy`).
+/// Emits `Action(Copy)` only and waits for `CallDeliveryPresenter` to send `Hide` once the worker confirms
+/// `CopyResult(true)`, so a failed copy keeps the card visible for retry or drag-out.
+pub fn FileCardWinHost::on_copy_pressed(self : FileCardWinHost) -> Unit {
+  if self.phase != FileCardWinPhase::Entering && self.phase != FileCardWinPhase::Visible {
+    return
+  }
+  let card = match self.active_card { Some(c) => c; None => return }
+  self.emit(FileCardHostMessage::Action(card.card_id, FileCardAction::Copy))
+}
+
+///|
+/// User pressed the `×` dismiss button.
+pub fn FileCardWinHost::on_dismiss_pressed(self : FileCardWinHost) -> Unit {
+  if self.phase != FileCardWinPhase::Entering && self.phase != FileCardWinPhase::Visible {
+    return
+  }
+  let card = match self.active_card { Some(c) => c; None => return }
+  let now = (self.ports.now_ms)()
+  self.emit(FileCardHostMessage::Action(card.card_id, FileCardAction::Dismiss))
+  if self.active_card is Some(cur) && cur.card_id == card.card_id && self.phase != FileCardWinPhase::Exiting && self.phase != FileCardWinPhase::Hidden {
+    self.begin_exit(now, FILE_CARD_EXIT_USER_MS, FILE_CARD_EXIT_USER_CURVE, "dismissed", false)
+  }
+}
+
+///|
+/// User dragged past 4px slop on the file visual/text area: invokes blocking `hostapi::start_file_drag([path])`.
+/// Per design doc §4 G2, Windows `DoDragDrop` cannot distinguish drop vs cancel, so on return we always treat it as
+/// `DragCancelled` and retain the card for at least 8s so the file is never lost.
+pub fn FileCardWinHost::on_drag_started(self : FileCardWinHost) -> Unit {
+  if self.phase != FileCardWinPhase::Entering && self.phase != FileCardWinPhase::Visible {
+    return
+  }
+  let card = match self.active_card { Some(c) => c; None => return }
+  let now_start = (self.ports.now_ms)()
+  self.phase = FileCardWinPhase::Dragging
+  self.push_view_state(now_start)
+  self.emit(FileCardHostMessage::Action(card.card_id, FileCardAction::DragStarted))
+  let _ = (self.ports.start_file_drag)([card.file_path])
+  // After blocking drag returns, if still the same card and not disposed/hidden: keep visible >= 8s.
+  if self.disposed || self.phase != FileCardWinPhase::Dragging {
+    return
+  }
+  let now_end = (self.ports.now_ms)()
+  self.phase = FileCardWinPhase::Visible
+  let keep_until = now_end + FILE_CARD_DRAG_KEEP_MIN_MS
+  if self.hovered {
+    if self.paused_remaining_ms < FILE_CARD_DRAG_KEEP_MIN_MS {
+      self.paused_remaining_ms = FILE_CARD_DRAG_KEEP_MIN_MS
+    }
+  } else {
+    if self.deadline_ms < keep_until {
+      self.deadline_ms = keep_until
+    }
+    (self.ports.wake_at)(self.deadline_ms)
+  }
+  self.push_view_state(now_end)
+  self.emit(FileCardHostMessage::Action(card.card_id, FileCardAction::DragCancelled))
+}
+
+///|
+/// Handles system window closure (`ui::when_window_closed`): forgets the recycled window ID cleanly.
+pub fn FileCardWinHost::host_closed(self : FileCardWinHost, wid : Int) -> Unit {
+  if wid <= 0 || wid != self.wid {
+    return
+  }
+  let cid = match self.active_card { Some(c) => c.card_id; None => "" }
+  self.wid = 0
+  self.root_view = None
+  self.phase = FileCardWinPhase::Hidden
+  self.active_card = None
+  self.cached_shown_name = ""
+  self.hovered = false
+  self.deadline_ms = -1L
+  self.forget_thumb()
+  self.push_view_state((self.ports.now_ms)())
+  if cid != "" {
+    self.emit(FileCardHostMessage::Closed(cid, "closed"))
+  }
+}
+
+///|
+/// Tears down the Windows explicit file card host on app shutdown.
+pub fn FileCardWinHost::dispose(self : FileCardWinHost) -> Unit {
+  if self.disposed {
+    return
+  }
+  self.disposed = true
+  self.root_view = None
+  self.hide_immediately((self.ports.now_ms)())
+  if self.wid > 0 {
+    let id = self.wid
+    self.wid = 0
+    (self.ports.close)(id)
+  }
+}
+
+// --- Pure Pion/Invar Card Rendering -----------------------------------------------------------------------------
+
+fn fc_resolve_colors(appearance : String) -> (comma_tokens::Colors, Bool) {
+  let dark = if appearance == "dark" {
+    true
+  } else if appearance == "light" {
+    false
+  } else {
+    comma_ui::is_dark()
+  }
+  (comma_ui::colors_as(dark), dark)
+}
+
+fn fc_phys_1px(v : view::View) -> Double {
+  let s = v.pixel_scale()
+  if s > 0.0 { 1.0 / s } else { 1.0 }
+}
+
+///|
+/// Builds the Windows explicit file floating card UI inside `parent` driven by reactive `read`.
+/// Shared between `FileCardWinHost::window_tree` and unit/UI-craft tests.
+pub fn file_card_win_card_node(
+  parent : view::View,
+  read : () -> FileCardWinViewState,
+  on_hover : (Bool) -> Unit,
+  on_copy : () -> Unit,
+  on_dismiss : () -> Unit,
+  on_drag : () -> Unit,
+) -> view::View {
+  let dragged_once : signals::Ref[Bool] = signals::ref_new(false)
+  let hover_seen : signals::Ref[Bool] = signals::ref_new(false)
+  parent.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .row(view::Live::Is(true))
+    .width(view::Live::By(fn() { Some(read().card_w) }))
+    .height(view::Live::Is(Some(FILE_CARD_HEIGHT)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    // Symmetric 4pt inset on all four sides: thumbnail (36x36, r=8) is concentric with outer radius 12;
+    // dismiss 26x26 hit box sits 4pt from right edge (its 18x18 visual circle sits 8pt from right edge).
+    .padding(view::Live::Is((FILE_CARD_INSET, FILE_CARD_INSET, FILE_CARD_INSET, FILE_CARD_INSET)))
+    .points(view::Live::Is(true))
+    .group_alpha(view::Live::By(fn() { read().alpha }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=read().file_name)) }))
+    comma_ui::face(
+      card,
+      fn() { FILE_CARD_RADIUS },
+      fn() {
+        let (c, dark) = fc_resolve_colors(read().appearance)
+        if dark { c.bg_popup_secondary } else { c.bg_popup_primary }
+      },
+      edge=fn() {
+        let (c, dark) = fc_resolve_colors(read().appearance)
+        (fc_phys_1px(card), if dark { c.border_menu_primary } else { c.border_primary })
+      },
+      shadow=fn() {
+        let (_, dark) = fc_resolve_colors(read().appearance)
+        if dark { comma_tokens::shadow_dark_md() } else { comma_tokens::shadow_md() }
+      },
+    )
+    // Hover detection pauses 45s auto-dismiss while pointer is over the card OR any interactive child (Copy, ×, drag_area).
+    card.reacts(fn() { card.pointed_in() }, fn(on : Bool) {
+      if on != hover_seen.v {
+        hover_seen.v = on
+        on_hover(on)
+      }
+    }, at_start=false)
+    let _ = card.owns(fn() {
+      if hover_seen.v {
+        hover_seen.v = false
+        on_hover(false)
+      }
+    })
+    // Draggable file region (visual + filename/subtitle): 4px slop triggers blocking OS file drag.
+    // Invar fires `DragIs::Down` on initial threshold crossing and `DragIs::Moved` on subsequent moves; handle both
+    // so a single-step crossing never drops the drag.
+    let _ = card.box(fn(drag_area : view::View) -> Unit {
+      let _ = drag_area
+      .row(view::Live::Is(true))
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .height(view::Live::Is(Some(FILE_CARD_THUMB_SIZE)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(FILE_CARD_VISUAL_GAP))
+      .padding(view::Live::Is((0.0, 0.0, FILE_CARD_TEXT_GAP, 0.0)))
+      .gesture(
+        FILE_CARD_DRAG_SLOP,
+        press=fn(_d : view::Drag) { dragged_once.v = false },
+        drag=fn(d : view::Drag) {
+          match d.kind {
+            view::DragIs::Down | view::DragIs::Moved =>
+              if !dragged_once.v {
+                dragged_once.v = true
+                on_drag()
+              }
+            view::DragIs::Up | view::DragIs::Off => dragged_once.v = false
+          }
+        },
+      )
+      // Visual slot: 36x36 rounded thumbnail (r=8) when image thumbnail is ready, else 28x36 paper file icon.
+      drag_area.switch_by(fn() {
+        let s = read()
+        (s.file_kind == "image" && s.thumbnail_key != "", s.thumbnail_key, s.file_name)
+      }, fn(slot : view::View, key_info : (Bool, String, String)) -> Unit {
+        let (is_thumb, thumb_key, fname) = key_info
+        if is_thumb {
+          let _ = slot
+          .width(view::Live::Is(Some(FILE_CARD_THUMB_SIZE)))
+          .height(view::Live::Is(Some(FILE_CARD_THUMB_SIZE)))
+          .shrink(view::Live::Is(0.0))
+          .radius(view::Live::Is(FILE_CARD_THUMB_RADIUS))
+          .clips(view::Live::Is(true))
+          .says(view::Live::Is(Some(view::said(view::Role::Image, label=fname))))
+          let _ = slot.box(fn(iv : view::View) -> Unit {
+            let _ = iv
+            .over(view::Live::Is(true))
+            .image(view::Live::Is(Some((thumb_key, "", 0))))
+            .image_covers(view::Live::Is(true))
+            .image_fades(view::Live::Is(false))
+          })
+          let _ = slot.box(fn(eb : view::View) -> Unit {
+            let _ = eb
+            .over(view::Live::Is(true))
+            .points(view::Live::Is(false))
+            .radius(view::Live::Is(FILE_CARD_THUMB_RADIUS))
+            .edge(view::Live::By(fn() {
+              let (c, dark) = fc_resolve_colors(read().appearance)
+              (fc_phys_1px(eb), comma_ui::alpha(c.text_primary, if dark { 0.14 } else { 0.10 }))
+            }))
+          })
+        } else {
+          let _ = slot
+          .width(view::Live::Is(Some(FILE_CARD_PAPER_W)))
+          .height(view::Live::Is(Some(FILE_CARD_PAPER_H)))
+          .shrink(view::Live::Is(0.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_app::file_type_icon_node(slot, fname, size=FILE_CARD_PAPER_W)
+        }
+      })
+      // Filename (13pt medium, middle-truncated with extension preserved) + reason (11pt regular).
+      let _ = drag_area.box(fn(text_col : view::View) -> Unit {
+        let _ = text_col
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .gap(view::Live::Is(1.0))
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
+        let title_look = { ..comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1), line: 16.0 }
+        let sub_look = { ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_regular, max_lines=1), line: 14.0 }
+        let _ = text_col.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .width(view::Live::Is(None))
+          .max_width(view::Live::Is(None))
+          .words(view::Live::By(fn() { read().shown_name }), look=title_look)
+          .ink(view::Live::By(fn() {
+            let s = read()
+            let (c, _) = fc_resolve_colors(s.appearance)
+            if s.dragging { comma_ui::alpha(c.text_primary, 0.35) } else { c.text_primary }
+          }))
+        })
+        let _ = text_col.box(fn(sub : view::View) -> Unit {
+          let _ = sub
+          .words(view::Live::By(fn() { read().reason }), look=sub_look)
+          .allow_ellipsis(view::Live::Is(true))
+          .ink(view::Live::By(fn() {
+            let (c, _) = fc_resolve_colors(read().appearance)
+            c.text_tertiary
+          }))
+        })
+      })
+    })
+    // Primary action capsule button (height 24, padding_x 9, 12pt medium, press_scale 0.98).
+    let btn_look = { ..comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1), line: 14.0 }
+    let _ = comma_ui::plain_button_node(
+      card,
+      fn() { read().primary_action_label },
+      fn() { comma_ui::cause(on_copy) },
+      fn(b : view::View) -> Unit {
+        let _ = b
+        .height(view::Live::Is(Some(FILE_CARD_BTN_H)))
+        .shrink(view::Live::Is(0.0))
+        .padding(view::Live::Is((FILE_CARD_BTN_PAD_X, 0.0, FILE_CARD_BTN_PAD_X, 0.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() {
+          let (c, dark) = fc_resolve_colors(read().appearance)
+          let a = if b.pressed() {
+            if dark { 0.25 } else { 0.21 }
+          } else if b.pointed() {
+            if dark { 0.19 } else { 0.15 }
+          } else {
+            if dark { 0.12 } else { 0.10 }
+          }
+          comma_ui::alpha(c.text_primary, a)
+        }))
+        comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+        let _ = b.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl
+          .words(view::Live::By(fn() { read().primary_action_label }), look=btn_look)
+          .ink(view::Live::By(fn() {
+            let (c, _) = fc_resolve_colors(read().appearance)
+            c.text_primary
+          }))
+        })
+      },
+      cursor=fn() { Some(view::Cursor::Hand) },
+      hover_ground=false,
+      rings=false,
+    )
+    // Spacer of 2pt between Copy capsule and the 26x26 dismiss hit target (= 6pt visual gap to the 18x18 circle).
+    let _ = card.box(fn(gap : view::View) -> Unit {
+      let _ = gap.width(view::Live::Is(Some(FILE_CARD_DISMISS_GAP - FILE_CARD_DISMISS_SLOP))).shrink(view::Live::Is(0.0))
+    })
+    // Dismiss × button: 26x26 hit box (18 + 4*2 slop), 18x18 visual circle inside, press_scale 0.98.
+    let _ = comma_ui::plain_button_node(
+      card,
+      fn() { read().dismiss_label },
+      fn() { comma_ui::cause(on_dismiss) },
+      fn(b : view::View) -> Unit {
+        let _ = b
+        .width(view::Live::Is(Some(FILE_CARD_DISMISS_HIT)))
+        .height(view::Live::Is(Some(FILE_CARD_DISMISS_HIT)))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+        let _ = b.box(fn(disc : view::View) -> Unit {
+          let _ = disc
+          .width(view::Live::Is(Some(FILE_CARD_DISMISS_SIZE)))
+          .height(view::Live::Is(Some(FILE_CARD_DISMISS_SIZE)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .ground(view::Live::By(fn() {
+            if b.pointed() || b.pressed() {
+              let (c, dark) = fc_resolve_colors(read().appearance)
+              comma_ui::alpha(c.text_primary, if dark { 0.12 } else { 0.08 })
+            } else {
+              0L
+            }
+          }))
+          let _ = comma_ui::icon_node(
+            disc,
+            comma_icons::outlined_cross_small,
+            11.0,
+            fn() {
+              let (c, _) = fc_resolve_colors(read().appearance)
+              if b.pointed() || b.pressed() { c.text_primary } else { c.fg_tertiary }
+            },
+          )
+        })
+      },
+      cursor=fn() { Some(view::Cursor::Hand) },
+      hover_ground=false,
+      rings=false,
+    )
+  })
+}
+
+///|
+/// Mounts the floating card window tree inside the borderless clear Invar panel (`window_kind("file-card")`).
+pub fn FileCardWinHost::window_tree(self : FileCardWinHost, root : view::View) -> Unit {
+  self.root_view = Some(root)
+  let _ = root.owns(fn() { self.root_view = None })
+  let _ = root.fill().ground(view::Live::Is(0L))
+  root.show(fn() { self.state_sig.get().visible }, at_once=true, fn(host_box : view::View) -> Unit {
+    let _ = host_box
+    .fill()
+    .padding(view::Live::By(fn() {
+      let s = self.state_sig.get()
+      (s.pad_left, s.pad_top, 0.0, 0.0)
+    }))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    let _ = file_card_win_card_node(
+      host_box,
+      fn() { self.state_sig.get() },
+      fn(on : Bool) { self.set_hovered(on) },
+      fn() { self.on_copy_pressed() },
+      fn() { self.on_dismiss_pressed() },
+      fn() { self.on_drag_started() },
+    )
+  })
+}

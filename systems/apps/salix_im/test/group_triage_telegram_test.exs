@@ -1002,4 +1002,41 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert :none = SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], @chat <> "/77")
     assert answer(group, t88, "still here") == [{@chat, "88"}]
   end
+
+  test "trusted_internal_chat_ids marks a Telegram group internal for triage and PrivacyCftRouter",
+       %{group: group, connect: connect, router: router_agent_id} do
+    batch = %{id: "tgb_1", chat_id: @chat, router_agent_id: router_agent_id}
+    assert GroupTriage.Telegram.external_chat?(batch, connect, [])
+
+    trusted_connect = Map.put(connect, "trusted_internal_chat_ids", [@chat])
+    refute GroupTriage.Telegram.external_chat?(batch, trusted_connect, [])
+
+    metadata = %{
+      "provider" => "telegram",
+      "connect_id" => connect["connect_id"],
+      "chat_id" => @chat,
+      "chat_type" => "supergroup",
+      "message_id" => "901",
+      "from_user_id" => "43"
+    }
+
+    group_record = %{"group_id" => group, "project_kind" => "standard"}
+
+    # Without trusted_internal_chat_ids, PrivacyCftRouter intercepts the external group.
+    refute SalixIM.PrivacyCftRouter.take(group_record, metadata, "im_provider:tg:901",
+             trusted_source_text: "hello"
+           ) == :none
+
+    {:ok, _} =
+      SalixStore.CasRecord.update(
+        SalixStore.Keys.ctl_im_connect(group, connect["connect_id"]),
+        &Map.put(&1, "trusted_internal_chat_ids", [@chat])
+      )
+
+    # With trusted_internal_chat_ids, PrivacyCftRouter lets the group pass straight to the Router.
+    assert :none =
+             SalixIM.PrivacyCftRouter.take(group_record, metadata, "im_provider:tg:902",
+               trusted_source_text: "trusted group hello"
+             )
+  end
 end

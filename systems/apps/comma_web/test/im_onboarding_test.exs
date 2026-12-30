@@ -81,6 +81,9 @@ defmodule CommaWeb.IMOnboardingTest do
     assert String.starts_with?(signal_text, "Signal is connected to Comma.")
     assert signal_text =~ "Lin's MacBook Pro"
     assert signal_text =~ "billing-api"
+    assert "Signal 已连接到 Comma。" <> _ = IMOnboarding.signal_welcome(user, workspace, "zh-CN")
+    assert "Signal 已连接到 Comma。" <> _ = IMOnboarding.default_signal_welcome("zh")
+    assert "Signal is connected" <> _ = IMOnboarding.default_signal_welcome()
     assert signal_text =~ "/#/plugins"
   end
 

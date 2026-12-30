@@ -20,7 +20,7 @@ defmodule SalixAgent.Tools.AppStoreConnect.Schemas do
   def defs do
     [
       {"asc.public_market",
-       "Query public App Store data without credentials: lookup an app by bundle_id or app_id, search storefront listings by term, fetch autocomplete suggestions, check iPhone & iPad Top 200 category_rankings, or check batch Top 200 keyword_ranks (up to 20 keywords).",
+       "Check public App Store rankings and supported languages without credentials. Use lookup by bundle_id or app_id, search by term, or suggest for autocomplete. Get iPhone and iPad Top 200 category_rankings (overall or by category) or Top 200 keyword_ranks (up to 20 keywords).",
        schema(
          %{
            "action" => %{
@@ -32,7 +32,12 @@ defmodule SalixAgent.Tools.AppStoreConnect.Schemas do
            "app_id" => str(1, 64),
            "country" => str(2, 2),
            "chart" => %{"type" => "string", "enum" => ["topfree", "toppaid", "topgrossing"]},
-           "genre_id" => str(1, 32),
+           "genre_id" =>
+             Map.put(
+               str(1, 32),
+               "description",
+               "For category_rankings, use a numeric category ID or 'all' for the overall chart. Omit for the app's primary category."
+             ),
            "keywords" => %{"type" => "array", "items" => str(1, 100), "maxItems" => 20},
            "limit" => int_range(1, 200)
          },

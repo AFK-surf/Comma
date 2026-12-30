@@ -3,6 +3,7 @@
 // `FloatingAgentBrowser.tsx`, `DockedAgentBrowser.tsx`, and `browserMessages.ts` (#6949, #6944).
 
 import "comma_app_state"
+import "comma_protocol"
 import "comma_tokens"
 import "comma_ui"
 import "hostapi"
@@ -107,40 +108,8 @@ fn status_dot_color(status : comma_app_state::AgentBrowserStatus, controlling : 
   }
 }
 
-fn ab_b64_val(c : Int) -> Int {
-  if c >= 0x41 && c <= 0x5A { c - 0x41 }
-  else if c >= 0x61 && c <= 0x7A { c - 0x61 + 26 }
-  else if c >= 0x30 && c <= 0x39 { c - 0x30 + 52 }
-  else if c == 0x2B || c == 0x2D { 62 }
-  else if c == 0x2F || c == 0x5F { 63 }
-  else { -1 }
-}
-
-fn ab_b64_decode(s : String) -> Bytes {
-  let out : Array[Byte] = []
-  let mut buf = 0
-  let mut bits = 0
-  for i in 0..<s.length() {
-    let c = s.code_unit_at(i)
-    if c == 0x3D {
-      break
-    }
-    let v = ab_b64_val(c)
-    if v < 0 {
-      continue
-    }
-    buf = (buf << 6) | v
-    bits = bits + 6
-    if bits >= 8 {
-      bits = bits - 8
-      out.push(((buf >> bits) & 0xFF).to_byte())
-    }
-  }
-  let res = Bytes::new(out.length())
-  for i, b in out {
-    res[i] = b
-  }
-  res
+pub fn ab_b64_decode(s : String) -> Bytes {
+  comma_protocol::decode_agent_browser_b64(s)
 }
 
 fn ab_clamp(v : Double, lo : Double, hi : Double) -> Double {
@@ -164,20 +133,34 @@ fn ab_modifiers(mods : Int) -> Int {
   (if (mods & ui::mod_shift_key) != 0 { 8 } else { 0 })
 }
 
+fn ab_can_interact(st : comma_app_state::AgentBrowserState, frame_ready : Bool) -> Bool {
+  frame_ready && st.status != comma_app_state::AgentBrowserStatus::Disconnected && st.controlling && !st.pending && !st.dialog_pending && st.has_frame && st.frame_tab != "" && st.frame_tab == st.tab && st.dialog is None
+}
+
 // What the reader does on the remote screen, as `BrowserScreen.tsx` and `browserInput.ts` send it. The model lets it on
-// only while they control the browser.
+// only while they control the browser and the rendered frame is truly decoded and matches the active tab with no dialog.
 struct AbInput {
   model : comma_app_state::AppModel
+  frame_ready : () -> Bool
   // (the modifiers last sent as held)
   mods : signals::Ref[Int]
   // (the buttons held, `event.buttons`: 1 the primary, 2 the secondary, 4 the middle)
   buttons : signals::Ref[Int]
+  // (last remote coordinates, for releasing held buttons on blur/tab switch)
+  last_at : signals::Ref[(Double, Double)]
   // (when a move was last sent)
   moved_at : signals::Ref[Double]
 }
 
-fn AbInput::new(model : comma_app_state::AppModel) -> AbInput {
-  AbInput::{ model, mods: signals::ref_new(0), buttons: signals::ref_new(0), moved_at: signals::ref_new(-1.0e12) }
+fn AbInput::new(model : comma_app_state::AppModel, frame_ready : () -> Bool) -> AbInput {
+  AbInput::{ model, frame_ready, mods: signals::ref_new(0), buttons: signals::ref_new(0), last_at: signals::ref_new((0.0, 0.0)), moved_at: signals::ref_new(-1.0e12) }
+}
+
+fn AbInput::can_send(self : AbInput) -> Bool {
+  ab_can_interact(
+    signals::untracked(fn() { self.model.agent_browser.get() }),
+    signals::untracked(self.frame_ready),
+  )
 }
 
 fn AbInput::ask(self : AbInput, act : comma_app_state::AgentBrowserAct) -> Unit {
@@ -192,6 +175,9 @@ fn AbInput::key(self : AbInput, down : Bool, key : String, code : String, mods :
 // The modifiers held are `now`: each that came or went a key of its own (the host says only which are held, never which
 // side's: the left one's `code`).
 fn AbInput::hold(self : AbInput, now : Int) -> Unit {
+  if !self.can_send() {
+    return
+  }
   for k in [(2, "Control"), (8, "Shift"), (1, "Alt"), (4, "Meta")] {
     let (bit, name) = k
     if ((self.mods.v ^ now) & bit) != 0 {
@@ -205,16 +191,13 @@ fn AbInput::hold(self : AbInput, now : Int) -> Unit {
 // `key_modifiers` first, `hold`). A key of one character with none of Ctrl, Alt and Meta held is its text too
 // (`keyDownInput`): the space, which Invar says as a key.
 fn AbInput::typed(self : AbInput, k : ui::KeyIn) -> Unit {
+  if !self.can_send() {
+    return
+  }
   match k {
     ui::KeyIn::Text(s) =>
       if s != "" {
         self.ask(comma_app_state::AgentBrowserAct::SendText(s))
-        // (a key that typed is let go of too (`keyUpInput`); its letting go is not told of a typing key, so at once)
-        let shift = self.mods.v & 8
-        let (_, key_code) = comma_app_state::agent_browser_key(s, "", shift != 0)
-        if key_code != 0 {
-          self.key(false, s, "", shift)
-        }
       }
     ui::KeyIn::Key(down, key, code, mods) =>
       if down && key.length() == 1 && (mods & 7) == 0 {
@@ -225,11 +208,28 @@ fn AbInput::typed(self : AbInput, k : ui::KeyIn) -> Unit {
   }
 }
 
-// The keyboard left the screen (`modifierReleases`): no modifier stays held on the tab.
+// The keyboard/pointer left the screen: release only actually-held mouse buttons and modifiers.
 fn AbInput::left(self : AbInput) -> Unit {
-  self.mods.v = 0
-  for name in ["Shift", "Control", "Alt", "Meta"] {
-    self.ask(comma_app_state::AgentBrowserAct::Key("up", name, name, 0, 0))
+  let held_buttons = self.buttons.v
+  if held_buttons != 0 {
+    self.buttons.v = 0
+    let at = self.last_at.v
+    for btn in [(1, "left"), (2, "right"), (4, "middle")] {
+      let (bit, name) = btn
+      if (held_buttons & bit) != 0 {
+        self.ask(comma_app_state::AgentBrowserAct::Mouse("up", at.0, at.1, name, 0, 1, 0))
+      }
+    }
+  }
+  let held_mods = self.mods.v
+  if held_mods != 0 {
+    self.mods.v = 0
+    for k in [(8, "Shift"), (2, "Control"), (1, "Alt"), (4, "Meta")] {
+      let (bit, name) = k
+      if (held_mods & bit) != 0 {
+        self.ask(comma_app_state::AgentBrowserAct::Key("up", name, name, 0, 0))
+      }
+    }
   }
 }
 
@@ -238,10 +238,14 @@ fn AbInput::mouse(self : AbInput, kind : String, at : (Double, Double), button :
   self.ask(comma_app_state::AgentBrowserAct::Mouse(kind, at.0, at.1, name, self.buttons.v, if clicks > 3 { 3 } else if clicks < 1 { 1 } else { clicks }, ab_modifiers(ui::mods_held())))
 }
 
-// A move, one each 100 ms at most, those between left out; `changed` the button that went down or up as it was told.
+// A move, one each 33 ms at most (~30 Hz, coalesced in comma_core); `changed` is the button that went down or up.
 fn AbInput::moved(self : AbInput, at : (Double, Double), changed~ : Int = 0) -> Unit {
+  if !self.can_send() {
+    return
+  }
+  self.last_at.v = at
   let now = hostapi::now()
-  if now - self.moved_at.v < 100.0 {
+  if now - self.moved_at.v < 33.0 {
     return
   }
   self.moved_at.v = now
@@ -252,6 +256,10 @@ fn AbInput::moved(self : AbInput, at : (Double, Double), changed~ : Int = 0) -> 
 // `button` went down or up: a pointer's first down is the press and its last up the release; one more meanwhile is a
 // move (`pointerdown`, `pointerup`).
 fn AbInput::button(self : AbInput, down : Bool, at : (Double, Double), button : Int, clicks : Int) -> Unit {
+  if !self.can_send() {
+    return
+  }
+  self.last_at.v = at
   let was = self.buttons.v
   let now = if down { was | button } else { was & (7 - button) }
   self.buttons.v = now
@@ -297,6 +305,7 @@ pub fn agent_browser_panel_in(
   drag_cancel~ : () -> Unit = fn() { () },
   dragging_window~ : () -> Bool = fn() { false },
   allow_pop_out~ : Bool = true,
+  can_hide~ : Bool = false,
 ) -> Unit {
   let floating = place == comma_app_state::AgentBrowserPlace::Floating
   let inline_ = place == comma_app_state::AgentBrowserPlace::Inline
@@ -309,9 +318,17 @@ pub fn agent_browser_panel_in(
   let confirm_close : signals::Signal[Bool] = signals::signal(false)
   let confirm_clear : signals::Signal[Bool] = signals::signal(false)
 
+  ab_frame_serial.v = ab_frame_serial.v + 1
+  let frame_img_key : signals::Signal[String] = signals::signal("mem:agent-browser/frame-" + ab_frame_serial.v.to_string())
+  let frame_uploaded : signals::Signal[Bool] = signals::signal(false)
+  let frame_ready = fn() -> Bool { frame_uploaded.get() && ui::image_any_ready(frame_img_key.get()) }
+  let input = AbInput::new(m, frame_ready)
+
   let _ = parent.box(fn(sec : view::View) -> Unit {
     let ab_pending = sec.memo_by(fn() { m.agent_browser.get().pending }, fn(a, b) { a == b })
+    let ab_dialog_pending = sec.memo_by(fn() { let st = m.agent_browser.get(); st.pending || st.dialog_pending }, fn(a, b) { a == b })
     let ab_controlling = sec.memo_by(fn() { m.agent_browser.get().controlling }, fn(a, b) { a == b })
+    let ab_can_input = sec.memo_by(fn() { ab_can_interact(m.agent_browser.get(), frame_ready()) }, fn(a, b) { a == b })
     let ab_status = sec.memo_by(fn() { m.agent_browser.get().status }, fn(a, b) { a == b })
     let ab_can_control = sec.memo_by(fn() { let st = m.agent_browser.get(); st.tab != "" && !st.pending }, fn(a, b) { a == b })
     let ab_ratio = sec.memo_by(fn() { let st = m.agent_browser.get(); if st.frame_width > 0.0 && st.frame_height > 0.0 { st.frame_width / st.frame_height } else { 16.0 / 9.0 } }, fn(a, b) { a == b })
@@ -338,6 +355,24 @@ pub fn agent_browser_panel_in(
     } else {
       let _ = sec.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
     }
+
+    // Restore any unaccepted/unsent text into the bottom paste bar ONCE per seq and only for the matching (binding, tab).
+    sec.reacts(
+      fn() {
+        let st = m.agent_browser.get()
+        let bkey = match st.binding { Some(b) => b.key(); None => "" }
+        (st.restored_text_seq, st.restored_text, st.restored_binding, st.restored_tab, bkey, st.tab)
+      },
+      fn(info : (Int, String, String, String, String, String)) -> Unit {
+        let (seq, txt, rbind, rtab, bkey, tab) = info
+        if seq > m.agent_browser_restored_consumed.v && txt != "" && (rbind == "" || rbind == bkey) && (rtab == "" || rtab == tab) {
+          m.agent_browser_restored_consumed.v = seq
+          let cur_txt = text_field.text()
+          text_field.set(if cur_txt == "" { txt } else { txt + cur_txt })
+          m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::AckRestoredText(seq)))
+        }
+      },
+    )
 
     // Keep address bar in sync with active tab URL when not actively edited by the user.
     sec.reacts(
@@ -408,6 +443,7 @@ pub fn agent_browser_panel_in(
           }
           out
         }, fn() { m.agent_browser.get().tab }, fn(id : String) {
+          input.left()
           m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SelectTab(id)))
         }, label=fn() { msg("chat_browser_tab_picker") }, rows=comma_ui::SelectRows::RowsXs, open=tab_menu_open).max_width(view::Live::Is(Some(comma_ui::tw(40.0))))
       })
@@ -525,6 +561,9 @@ pub fn agent_browser_panel_in(
               }
             },
             fn() {
+              if signals::untracked(ab_controlling) {
+                input.left()
+              }
               m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ToggleControl))
             },
             hierarchy=if waiting { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray },
@@ -595,7 +634,7 @@ pub fn agent_browser_panel_in(
           rows
         }, label=msg("chat_browser_more"), side=view::Side::Bottom, along=view::Along::End)
 
-        if floating {
+        if floating || (inline_ && can_hide) {
           let hide_btn = comma_ui::icon_button_node(
             acts,
             ic("CrossLargeIcon"),
@@ -612,10 +651,88 @@ pub fn agent_browser_panel_in(
       })
     })
 
+    // --- Compact JS dialog bar (alert / confirm / prompt / beforeunload) shown when controlling ---
+    sec.switch_by(
+      fn() {
+        let st = m.agent_browser.get()
+        if st.controlling { st.dialog } else { None }
+      },
+      fn(slot : view::View, dlg_opt : Option[comma_app_state::AgentBrowserDialog]) -> Unit {
+        let dlg = match dlg_opt {
+          Some(d) => d
+          None => return
+        }
+        let prompt_field = ui::Field::new()
+        if dlg.kind == "prompt" && dlg.default_prompt != "" {
+          prompt_field.set(dlg.default_prompt)
+        }
+        let accept_now = fn() {
+          let txt = if dlg.kind == "prompt" { Some(prompt_field.text()) } else { None }
+          let tab_now = signals::untracked(fn() { m.agent_browser.get().tab })
+          m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Dialog("accept", txt, tab_now, dlg.id)))
+        }
+        let _ = slot.box(fn(row : view::View) -> Unit {
+          let _ = row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_sm))
+          .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+          .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+          .says(view::Live::Is(Some(view::said(view::Role::Alert, label=dlg.message))))
+          let _ = comma_ui::icon_node(row, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_warning_primary })
+          let _ = row.box(fn(txt : view::View) -> Unit {
+            let _ = txt
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .words(view::Live::Is(dlg.message), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, wrap=true))
+            .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+          })
+          if dlg.kind == "prompt" {
+            let _ = row.box(fn(inp : view::View) -> Unit {
+              let _ = inp.width(view::Live::Is(Some(comma_ui::tw(40.0)))).shrink(view::Live::Is(0.0))
+              let _ = comma_ui::input_node(
+                inp,
+                prompt_field,
+                placeholder=dlg.default_prompt,
+                label=dlg.message,
+                size=comma_ui::ControlSize::ControlSm,
+                max_length=4096,
+                submitted=fn(_s : String) { accept_now() },
+              )
+            })
+          }
+          if dlg.kind != "alert" {
+            let _ = comma_ui::button_node(
+              row,
+              fn() { msg("chat_browser_clear_cancel") },
+              fn() {
+                let tab_now = signals::untracked(fn() { m.agent_browser.get().tab })
+                m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Dialog("dismiss", None, tab_now, dlg.id)))
+              },
+              hierarchy=comma_ui::Hierarchy::SecondaryGray,
+              size=comma_ui::Size::Small,
+              disabled=ab_dialog_pending,
+            )
+          }
+          let _ = comma_ui::button_node(
+            row,
+            fn() { msg("people_accept") },
+            accept_now,
+            hierarchy=comma_ui::Hierarchy::Primary,
+            size=comma_ui::Size::Small,
+            disabled=ab_dialog_pending,
+          )
+          let _ = row.box(fn(rule : view::View) -> Unit {
+            let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::By(fn() { Some(comma_ui::default_border_width(rule)) })).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+          })
+        })
+      },
+    )
+
     // --- Screen viewport area (`bg-secondary`, aspect ratio follows remote frame) ---
     // Uses Invar's native `ui::key_catcher_node` (`ui::KeyIn`) so Insert, F1-F12, Ctrl+C/A/X, CapsLock, IME,
     // and full Unicode (Latin/Greek/Cyrillic/Polish/CJK) forward verbatim without hand-rolled key/case tables.
-    let input = AbInput::new(m)
     let _ = ui::key_catcher_node(
       sec,
       msg("chat_browser_screen"),
@@ -637,6 +754,7 @@ pub fn agent_browser_panel_in(
       })
       let screen_dragging_window : signals::Ref[Bool] = signals::ref_new(false)
       screen.owns(fn() {
+        input.left()
         if screen_dragging_window.v {
           screen_dragging_window.v = false
           drag_cancel()
@@ -655,7 +773,7 @@ pub fn agent_browser_panel_in(
       .shrink(view::Live::Is(0.0))
       .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
       .cursor(view::Live::By(fn() {
-        if ab_controlling() {
+        if ab_can_input() {
           Some(view::Cursor::Hand)
         } else if floating && drag_move is Some(_) {
           Some(if dragging_window() { view::Cursor::Grabbing } else { view::Cursor::Grab })
@@ -682,7 +800,7 @@ pub fn agent_browser_panel_in(
         let at = place(d.wx, d.wy)
         match d.kind {
           view::DragIs::Down => {
-            if signals::untracked(ab_controlling) {
+            if signals::untracked(ab_can_input) {
               ui::key_catcher_focus_set(screen, true)
             }
             input.button(true, at, 1, d.clicks)
@@ -699,7 +817,7 @@ pub fn agent_browser_panel_in(
         let bit = if b.button == 2 { 2 } else { 4 }
         match b.went {
           view::ButtonWent::ButtonDown => {
-            if signals::untracked(ab_controlling) {
+            if signals::untracked(ab_can_input) {
               ui::key_catcher_focus_set(screen, true)
             }
             input.button(true, at, bit, 1)
@@ -719,59 +837,89 @@ pub fn agent_browser_panel_in(
       })
       // (a wheel over a screen the reader does not control scrolls what holds it, as ever)
       .on_wheel_moves(fn(w : view::Wheel) -> Bool {
+        if !signals::untracked(ab_can_input) {
+          return false
+        }
         let (rx, ry) = place(w.wx, w.wy)
         input.ask(comma_app_state::AgentBrowserAct::Wheel(rx, ry, ab_clamp(w.dx, -4000.0, 4000.0), ab_clamp(w.dy, -4000.0, 4000.0), ab_modifiers(w.mods)))
-        signals::untracked(ab_controlling)
+        true
       })
 
       // Live decoded JPEG frame drawn inside the viewport (`useBrowserStream.ts`).
-      // Reuse one stable `mem:` key per panel and update its bytes in place via `ui::add_image` so Invar keeps the
-      // previous decoded texture as a stand-in (`image_cache_renew`) while the next JPEG decodes asynchronously,
-      // preventing 1-frame blank flashes between screencast frames.
-      ab_frame_serial.v = ab_frame_serial.v + 1
-      let frame_img_key = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
+      // Reuse one stable `mem:` key per (binding, tab) and update its bytes in place via `ui::add_image` so Invar
+      // keeps the previous decoded texture as a stand-in (`image_cache_renew`) while the next JPEG decodes
+      // asynchronously (zero flicker), while immediately forgetting and rotating the key on binding/tab switch so a
+      // stale tab's texture can never bleed into another tab.
+      let frame_key_binding : signals::Ref[String] = signals::ref_new("")
+      let frame_key_tab : signals::Ref[String] = signals::ref_new("")
       let frame_loaded : signals::Ref[Bool] = signals::ref_new(false)
-      let frame_shown : signals::Signal[Bool] = signals::signal(false)
       screen.owns(fn() {
         if frame_loaded.v {
-          ui::forget_image(frame_img_key)
+          ui::forget_image(signals::untracked(fn() { frame_img_key.get() }))
           frame_loaded.v = false
         }
       })
       screen.reacts(
         fn() {
-          if !ab_has_frame() {
-            return (0, "")
+          let st = m.agent_browser.get()
+          let bkey = match st.binding { Some(b) => b.key(); None => "" }
+          if !st.has_frame {
+            return (bkey, st.tab, 0, "", Bytes::new(0))
           }
           let fr = m.agent_browser_frame.get()
-          (fr.seq, fr.data)
+          (bkey, st.tab, fr.seq, fr.data, fr.bytes)
         },
-        fn(pair : (Int, String)) -> Unit {
-          let (_, data) = pair
-          if data == "" {
+        fn(info : (String, String, Int, String, Bytes)) -> Unit {
+          let (bkey, tab, _, data, predecoded) = info
+          let target_changed = (frame_key_binding.v != "" || frame_key_tab.v != "") &&
+            (bkey != frame_key_binding.v || tab != frame_key_tab.v)
+          if target_changed {
+            input.left()
+            text_field.set("")
             if frame_loaded.v {
-              ui::forget_image(frame_img_key)
+              ui::forget_image(signals::untracked(fn() { frame_img_key.get() }))
               frame_loaded.v = false
             }
-            frame_shown.set(false)
+            ab_frame_serial.v = ab_frame_serial.v + 1
+            frame_img_key.set("mem:agent-browser/frame-" + ab_frame_serial.v.to_string())
+          }
+          frame_key_binding.v = bkey
+          frame_key_tab.v = tab
+          if predecoded.length() > 0 {
+            ui::add_image(signals::untracked(fn() { frame_img_key.get() }), predecoded)
+            frame_loaded.v = true
+            frame_uploaded.set(true)
+            return
+          }
+          if data == "" {
+            if frame_loaded.v {
+              ui::forget_image(signals::untracked(fn() { frame_img_key.get() }))
+              frame_loaded.v = false
+            }
+            frame_uploaded.set(false)
             return
           }
           let bytes = ab_b64_decode(data)
-          if bytes.length() == 0 {
+          if !comma_protocol::is_valid_jpeg_bytes(bytes) {
+            if frame_loaded.v {
+              ui::forget_image(signals::untracked(fn() { frame_img_key.get() }))
+              frame_loaded.v = false
+            }
+            frame_uploaded.set(false)
             return
           }
-          ui::add_image(frame_img_key, bytes)
+          ui::add_image(signals::untracked(fn() { frame_img_key.get() }), bytes)
           frame_loaded.v = true
-          frame_shown.set(true)
+          frame_uploaded.set(true)
         },
       )
       screen.show(
-        fn() { frame_shown.get() },
+        fn() { frame_uploaded.get() },
         fn(frame_slot : view::View) -> Unit {
           let _ = frame_slot
           .over(view::Live::Is(true))
           .points(view::Live::Is(false))
-          .image(view::Live::Is(Some((frame_img_key, "", 0))))
+          .image(view::Live::By(fn() { Some((frame_img_key.get(), "", 0)) }))
           .image_contains(view::Live::Is(true))
           .image_fades(view::Live::Is(false))
         },
@@ -788,7 +936,8 @@ pub fn agent_browser_panel_in(
         },
       )
 
-      // Overlay state: screenError (Disconnected + error) | !has_frame (loading) | blank (settled + has_frame + no URL)
+      // Overlay state: screenError (Disconnected + error) | !frame_ready (blank if settled with no URL, else loading).
+      // Never cover a real decoded live frame (`frame_ready()`) with an opaque blank-page placeholder.
       screen.switch_by(
         fn() {
           let st = m.agent_browser.get()
@@ -797,15 +946,15 @@ pub fn agent_browser_panel_in(
               Some(err) => (1, Some(err), st.controlling)
               None => (0, None, st.controlling)
             }
-          } else if !st.has_frame {
-            (2, None, st.controlling)
-          } else {
+          } else if !frame_ready() {
             let settled = st.status != comma_app_state::AgentBrowserStatus::Loading && st.status != comma_app_state::AgentBrowserStatus::Connecting
             if settled && ab_tab_url(st) == "" {
               (3, None, st.controlling)
             } else {
-              (0, None, st.controlling)
+              (2, None, st.controlling)
             }
+          } else {
+            (0, None, st.controlling)
           }
         },
         fn(ov : view::View, kind : (Int, Option[comma_app_state::AgentBrowserError], Bool)) -> Unit {
@@ -893,10 +1042,9 @@ pub fn agent_browser_panel_in(
         },
       )
       },
-      on=view::Live::By(ab_controlling),
+      on=view::Live::By(ab_can_input),
       paste=fn(text : String) -> Unit {
-        let st = signals::untracked(fn() { m.agent_browser.get() })
-        if st.controlling && text != "" {
+        if signals::untracked(ab_can_input) && text != "" {
           m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SendText(text)))
         }
       },
@@ -957,6 +1105,9 @@ pub fn agent_browser_panel_in(
         let _ = comma_ui::icon_node(lead, ic("WindowCursorIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
       })
       let send_now = fn() {
+        if !signals::untracked(ab_can_input) {
+          return
+        }
         let v = text_field.text()
         if v != "" {
           m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SendText(v)))
@@ -971,6 +1122,7 @@ pub fn agent_browser_panel_in(
           placeholder=msg("chat_browser_text"),
           label=msg("chat_browser_text"),
           size=comma_ui::ControlSize::ControlSm,
+          read_only=fn() { !ab_can_input() },
           max_length=4096,
           submitted=fn(_s : String) { send_now() },
         )
@@ -981,7 +1133,7 @@ pub fn agent_browser_panel_in(
         fn() { msg("chat_browser_send_text") },
         send_now,
         size=comma_ui::Size::Medium,
-        disabled=fn() { text_field.text() == "" },
+        disabled=fn() { !ab_can_input() || text_field.text() == "" },
       )
       comma_ui::tooltip_node(layer, send_btn, fn() { msg("chat_browser_send_text") }, side=view::Side::Top)
 
@@ -1060,6 +1212,104 @@ pub fn agent_browser_panel_in(
         )
       },
     )
+  })
+}
+
+///|
+/// Sidebar docked Agent Browser host: only mounts the live `agent_browser_panel_node` when this sidebar tab's
+/// binding is the currently active docked browser; never renders another browser's live frames or controls inside
+/// an inactive tab.
+pub fn docked_agent_browser_tab_node(
+  parent : view::View,
+  f : Frame,
+  tab : comma_app_state::AgentBrowserSideTab,
+) -> Unit {
+  let m = f.model
+  let active = fn() -> Bool {
+    let st = m.agent_browser.get()
+    st.place == comma_app_state::AgentBrowserPlace::Docked && (match st.binding {
+      Some(b) => b.key() == tab.id
+      None => false
+    })
+  }
+  parent.switch_by(active, fn(slot : view::View, is_active : Bool) -> Unit {
+    let _ = slot.fill()
+    if is_active {
+      agent_browser_panel_node(slot, f, comma_app_state::AgentBrowserPlace::Docked)
+    } else {
+      let _ = slot
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let _ = comma_ui::icon_node(slot, ic("GlobeIcon"), comma_ui::tw(6.0), fn() { comma_ui::colors().fg_quaternary })
+      let _ = words_node(slot, fn() { msg("chat_browser_panel") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+      let _ = comma_ui::button_node(
+        slot,
+        fn() { msg("agent_request_browser_focus") },
+        fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ActivateDocked(tab.id))) },
+        hierarchy=comma_ui::Hierarchy::SecondaryGray,
+        size=comma_ui::Size::Small,
+      )
+    }
+  })
+}
+
+///|
+/// Whether the inline fallback dock in `thread_scroller`'s `thread_tail_key` should be mounted for `conv_id`.
+pub fn inline_agent_browser_dock_shown(
+  m : comma_app_state::AppModel,
+  conv_id : () -> String,
+) -> Bool {
+  let st = m.agent_browser.get()
+  if st.place != comma_app_state::AgentBrowserPlace::Inline {
+    return false
+  }
+  let cid = conv_id()
+  if cid == "" {
+    return false
+  }
+  match st.binding {
+    Some(b) =>
+      b.conversation_id == cid && (match st.active_inline {
+        Some(ai) => ai.key() != b.key()
+        None => true
+      })
+    None => false
+  }
+}
+
+///|
+/// Inline fallback dock mounted in `thread_scroller`'s `thread_tail_key` (inside `column(row, ...)` at chat column width)
+/// for browsers opened from the header trigger or `handoff_pending` without a mounted `AskBrowserControl` card.
+pub fn inline_agent_browser_dock_node(
+  parent : view::View,
+  layer : comma_ui::Layer,
+  m : comma_app_state::AppModel,
+  conv_id : () -> String,
+) -> Unit {
+  let shown = fn() -> Bool { inline_agent_browser_dock_shown(m, conv_id) }
+  parent.show(shown, fn(slot : view::View) -> Unit {
+    let _ = slot
+    .fills_across(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_2xl)))
+    let _ = slot.box(fn(card : view::View) -> Unit {
+      let _ = card
+      .fills_across(view::Live::Is(true))
+      .max_width(view::Live::Is(Some(comma_tokens::width_lg)), within=true)
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(comma_tokens::radius_2xl))
+      .clips(view::Live::Is(true))
+      comma_ui::face(
+        card,
+        fn() { comma_tokens::radius_2xl },
+        fn() { comma_ui::colors().bg_primary },
+        edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) },
+      )
+      agent_browser_panel_in(card, layer, m, comma_app_state::AgentBrowserPlace::Inline, can_hide=true)
+    })
   })
 }
 

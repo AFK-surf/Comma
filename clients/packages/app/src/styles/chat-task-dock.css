@@ -126,19 +126,6 @@
   block-size: var(--spacing-xl);
 }
 
-/* An item's kind or status, quiet text after its title. */
-.comma-chat-dock-kicker {
-  flex: none;
-  color: var(--color-text-quaternary);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-  white-space: nowrap;
-}
-
-.comma-chat-dock-kicker[data-tone="error"] {
-  color: var(--color-text-error-primary);
-}
-
 .comma-chat-dock-focus-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -471,12 +458,6 @@
 .comma-chat-dock-focus-dismiss[data-focus-visible] {
   outline: none;
   box-shadow: var(--shadow-focus-gray);
-}
-
-@container (max-width: 320px) {
-  .comma-chat-dock-focus:has(.comma-chat-dock-focus-dismiss) .comma-chat-dock-kicker {
-    display: none;
-  }
 }
 
 @container (max-width: 260px) {

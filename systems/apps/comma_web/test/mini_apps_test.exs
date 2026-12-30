@@ -1140,7 +1140,7 @@ defmodule CommaWeb.MiniAppsTest do
 
     # Agent tools use the same provider request and retain their text result.
     assert SalixAgent.Tools.web_search(%{"query" => "Comma"}, %{}) =~
-             "### Result 1\nhttps://example.test/1\n"
+             "### Result 1\nhttps://example.test/1\nPublished: 2026-02-20T17:00:00Z\n"
 
     assert_received {:search, %{"query" => "Comma"}, ["test-exa-key"]}
 
@@ -2166,6 +2166,7 @@ defmodule CommaWeb.MiniAppsTest do
                    n <- 1..7,
                    do: %{
                      "title" => "Result #{n}",
+                     "publishedDate" => "2026-02-20T17:00:00Z",
                      "url" => "https://example.test/#{n}",
                      "text" => String.duplicate("x", 1500),
                      "provider_metadata" => "private"

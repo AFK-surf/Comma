@@ -73,6 +73,10 @@ export interface InlineAgentBrowserContext {
   activeRequestId?: string | undefined;
   /** Live newly arrived request ids that should play an ontological entrance animation. */
   animateEntranceIds?: ReadonlySet<string> | undefined;
+  /** Whether the inline card is collapsed by the user via header/details toggle. */
+  collapsed?: boolean | undefined;
+  /** Expands a collapsed inline card back into chat. */
+  onExpandInline?: (() => void) | undefined;
   onRefresh: () => void;
   onPlace: (place: AgentBrowserPlace) => void;
 }
@@ -627,7 +631,9 @@ function BrowserControlRequestCard({
     matchesInline && inlineBrowser
       ? agentBrowserId(inlineBrowser.workspaceId, inlineBrowser.binding)
       : undefined;
-  const showInline = Boolean(matchesInline && inlineBrowser?.place === "closed");
+  const showInline = Boolean(
+    matchesInline && inlineBrowser?.place === "closed" && !inlineBrowser.collapsed
+  );
   const shouldAnimateEntrance = Boolean(
     inlineBrowser?.animateEntranceIds?.has(request.id)
   );
@@ -778,7 +784,11 @@ function BrowserControlRequestCard({
             iconLeading={<GlobeIcon />}
             isDisabled={!onOpenBrowser}
             onPress={() => {
-              if (matchesInline && inlineBrowser && inlineBrowser.place !== "closed") {
+              if (
+                matchesInline &&
+                inlineBrowser &&
+                (inlineBrowser.place !== "closed" || inlineBrowser.collapsed)
+              ) {
                 if (inlineKey && inlineBrowser.place === "floating") {
                   const floatingEl = document.querySelector<HTMLElement>(
                     "[data-agent-browser-floating]"
@@ -791,6 +801,7 @@ function BrowserControlRequestCard({
                   }
                 }
                 inlineBrowser.onPlace("closed");
+                inlineBrowser.onExpandInline?.();
                 return;
               }
               onOpenBrowser?.({

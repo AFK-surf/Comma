@@ -10,6 +10,7 @@ import { Cause, Clock, Duration, Effect } from "effect";
 import { killGroup, runBounded, spawnGroup } from "./child.ts";
 import { runComputerUseCodeAct } from "./code-act.ts";
 import { COMPUTER_USE_HELLO_MESSAGE, COMPUTER_USE_SOCKET_DIRECTORY_NAME } from "./computer-use-paths.ts";
+import { pointToAskAvailable } from "./computer-use-point-to-ask.ts";
 import { makeWindowsComputerUse, screenshotNotKept } from "./computer-use-windows.ts";
 import { Mutex } from "./locks.ts";
 import { platform } from "../platform/index.ts";
@@ -186,8 +187,8 @@ export function makeComputerUse(
   const sessionKeyFor = (sessionId?: string) => (sessionId ?? "").trim() || connectorSessionId;
 
   const available = () => {
-    if (windowsOverride) return true;
     if (!cfg.computerUseHelperApp) return false;
+    if (windowsOverride) return true;
     if (platform.hasWindowsComputerUse) {
       try {
         return statSync(cfg.computerUseHelperApp).isFile();
@@ -507,7 +508,7 @@ export function makeComputerUse(
       }),
     );
 
-  // Windows reaches Cua Driver instead of the macOS helper's daemon (computer-use-windows.ts).
+  // Windows uses Cua Driver and the desktop's Point to Ask pipe.
   const windows =
     windowsOverride ??
     (platform.hasWindowsComputerUse
@@ -677,10 +678,10 @@ export function makeComputerUse(
       };
       if (windows) {
         if (normalized === "mode_help") return { ok: true, mode: "background", help: computerUseBackgroundHelp("windows") };
-        if (!available()) return failure(`computer_use helper was not found at ${cfg.computerUseHelperApp}`);
         const args = params.args && typeof params.args === "object" && !Array.isArray(params.args) ? (params.args as Record<string, unknown>) : {};
         const unsupported = windowsUnsupported(normalized, args);
         if (unsupported) return failure(unsupported);
+        if (normalized !== "point_to_ask" && !available()) return failure(`computer_use helper was not found at ${cfg.computerUseHelperApp}`);
         let autoStarted = false;
         if (normalized === "get_app_state" && !windows.owns(sessionKey) && !desktopControl?.held()) {
           if (ownedSessions.delete(sessionKey)) desktopControl?.endAgent(sessionKey);
@@ -693,7 +694,7 @@ export function makeComputerUse(
           if (desktopControl?.held()) return userTookControl();
           autoStarted = true;
         }
-        const result = yield* windows.call(normalized, args, sessionKey);
+        const result = yield* windows.call(normalized, args, sessionKey, cfg.computerUseRuntimePath);
         if (isHoldProtected && desktopControl?.held()) return userTookControl();
         if (result.ok) {
           if (normalized === "start") {
@@ -853,7 +854,8 @@ export function makeComputerUse(
     return images.with(sweep(dir)).pipe(Effect.asVoid, Effect.ignore);
   });
 
-  return { available, call, shutdown, helperCommand, storeImage, readImage, imageDirectory, sweepAtStart, ensureDaemon, authToken: token };
+  const toolAvailable = () => available() || (windows !== null && pointToAskAvailable(cfg.computerUseRuntimePath));
+  return { available: toolAvailable, call, shutdown, helperCommand, storeImage, readImage, imageDirectory, sweepAtStart, ensureDaemon, authToken: token };
 }
 
 export type ComputerUse = ReturnType<typeof makeComputerUse>;
@@ -1017,7 +1019,7 @@ const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right"]);
 const POINT_TO_ASK_OPS = new Set(["open", "hover", "select", "select_region", "submit", "state", "cancel"]);
 const MAX_SCROLL_PAGES = 20;
 
-function pointToAskPayload(args: Record<string, unknown>): Record<string, unknown> {
+export function pointToAskPayload(args: Record<string, unknown>): Record<string, unknown> {
   const op = normalizeComputerUseAction(requiredText(args, "op")).toLowerCase();
   if (!POINT_TO_ASK_OPS.has(op)) {
     throw new Error("'op' must be one of: open, hover, select, select_region, submit, state, cancel");
@@ -1106,7 +1108,7 @@ export function windowsUnsupported(action: string, args: Record<string, unknown>
   const check = (op: string, step: Record<string, unknown>, where: string): string | null => {
     if (HOVER_ALIASES.has(op)) return `${where}hover is not supported on Windows`;
     if (op === "press_global_key") return `${where}press_global_key is not supported on Windows`;
-    if (op === "point_to_ask") return `${where}point_to_ask is not supported on Windows`;
+    if (op === "point_to_ask" && where) return `${where}unsupported op "point_to_ask"`;
     if (op in CLICK_ALIAS_DEFAULTS) {
       if (op !== "click") return `${where}${op} is not supported on Windows; use click (a single left click)`;
       const extras: Record<string, unknown> = {};
@@ -1459,7 +1461,7 @@ ${
     ? `- press_global_key: args.key, a chord with a modifier (e.g. "option+command+space"). It needs no snapshot_id and goes to the whole system as from the keyboard, so another app's global shortcut fires; with no such shortcut, the user's front app gets the keys. Quit, lock and log-out chords are refused.
 - point_to_ask: args.op ("open"|"hover"|"select"|"select_region"|"submit"|"state"|"cancel"), optional snapshot_id + element_index or x/y (plus w/h for select_region), text for submit. Drives Comma's real Point to Ask overlay on the physical screen (virtual_desktop: false) without guessing global shortcuts: open -> hover (blue AX highlight) -> select -> submit.
 `
-    : ""
+    : "- point_to_ask: call separately with args.op (open, hover, select, select_region, submit, state, cancel). Without snapshot_id, use logical screen coordinates (DIP) as in state.bounds. With snapshot_id, use element_index or screenshot pixels (x/y). Include w/h in the same units for select_region and text for submit.\n"
 }- scroll: ${mac ? "args.element_index or args.x and args.y" : "args.element_index"}, args.direction ("up"|"down"|"left"|"right"), args.pages? (1..${MAX_SCROLL_PAGES})
 - perform_secondary_action: args.element_index, args.action (an action name listed on that element)
 - drag: args.from_x, args.from_y, args.to_x, args.to_y

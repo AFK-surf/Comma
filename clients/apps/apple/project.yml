@@ -56,7 +56,15 @@ targets:
     platform: iOS
     sources:
       - path: iOS
-        excludes: ["*.plist", "*.entitlements", "Core/Comma-Bridging-Header.h"]
+        excludes:
+          [
+            "InfoPlist.xcstrings",
+            "*.plist",
+            "*.entitlements",
+            "Core/Comma-Bridging-Header.h",
+          ]
+      - path: iOS/InfoPlist.xcstrings
+        buildPhase: resources
       # The Watch's own conversation state and rendering stay with the Watch, which cannot run the client core; the
       # phone reads the core instead (iOS/State, iOS/Chat).
       - path: Shared
@@ -163,7 +171,9 @@ targets:
     platform: iOS
     sources:
       - path: ShareExtension
-        excludes: ["*.plist", "*.entitlements", "*.js"]
+        excludes: ["InfoPlist.xcstrings", "*.plist", "*.entitlements", "*.js"]
+      - path: ShareExtension/InfoPlist.xcstrings
+        buildPhase: resources
       # Safari runs it on the page before the sheet opens (NSExtensionJavaScriptPreprocessingFile).
       - path: ShareExtension/SharePageExtractor.js
         buildPhase: resources
@@ -249,7 +259,9 @@ targets:
     sources:
       - path: iOS/Call/CallAudio.swift
       - path: Watch
-        excludes: ["*.plist"]
+        excludes: ["InfoPlist.xcstrings", "*.plist"]
+      - path: Watch/InfoPlist.xcstrings
+        buildPhase: resources
       - path: Shared
         excludes:
           [

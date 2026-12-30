@@ -446,6 +446,7 @@ fn editable_draft(parent : view::View, value : String, label : String, edited : 
           edited~,
           submitted=fn(_s : String) { () },
           size_by=fn() { role.size },
+          weight=comma_tokens::weight_regular,
           line=role.line,
           colors_by=fn() {
             let c = comma_ui::colors()
@@ -1678,7 +1679,7 @@ fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, c
   let copy = if which == 1 { msg("recommendations_generating") } else if which == 2 { msg("recommendations_discovering_sources") } else if which == 3 { msg("recommendations_ready") } else { msg("recommendations_empty") }
   let _ = words_node(e, fn() { copy }, comma_ui::with_line(comma_tokens::type_scale_text_sm, comma_tokens::type_scale_text_sm.size * 1.55), fn() { comma_ui::colors().text_secondary }, wrap=true).words_centered(view::Live::Is(true)).max_width(view::Live::Is(Some(340.0)))
   if which == 4 {
-    let _ = comma_ui::button_node(e, fn() { msg("recommendations_connect_apps") }, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))) }, size=comma_ui::Size::Medium, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+    let _ = comma_ui::button_node(e, fn() { msg("recommendations_connect_apps") }, fn() { click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::Plugins)) }, size=comma_ui::Size::Medium, hierarchy=comma_ui::Hierarchy::SecondaryGray)
   }
 }
 

@@ -39,7 +39,7 @@ export function UserSessionsPanel({ model }: { model: UserSessionsModel }) {
           {messages.admin_sessions_active_note()}
         </p>
         {state.status === "loading" ? (
-          <AdminState title="Loading Sessions…" />
+          <AdminState title={messages.admin_sessions_loading()} />
         ) : state.status === "error" ? (
           <AdminState
             message={state.message}

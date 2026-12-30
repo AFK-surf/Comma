@@ -2,6 +2,9 @@ defmodule BillingCommerce.ManualGrantsTest do
   use SystemsClock.Case, async: false
 
   alias BillingCommerce.{ManualGrants, PackageCatalog}
+  alias BillingCore.{Credits, Repo}
+  alias BillingCore.Entitlements.Policy
+  alias Ecto.Adapters.SQL
 
   setup do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo)
@@ -206,24 +209,100 @@ defmodule BillingCommerce.ManualGrantsTest do
     assert grant_count("example-ba-wsp_existing") == 0
   end
 
-  test "manual adjustment source issues the same bounded grant shape" do
+  test "manual adjustments keep the paid package multiplier without external API access" do
+    key = %{package_code: "comma_support", version: "commercial-test"}
+
+    assert {:ok, _} =
+             PackageCatalog.create_package_version(
+               Map.merge(key, %{
+                 surface: "comma",
+                 kind: "subscription",
+                 billing_period: "month",
+                 grant_credits: 500,
+                 grant_period: "current_period",
+                 currency: "usd",
+                 amount_minor: 990,
+                 effective_at: ~U[2026-06-01 00:00:00Z],
+                 usage_policy: %{
+                   "usage_credits" => %{
+                     "mode" => "metered",
+                     "external_api" => true,
+                     "credit_multipliers" => %{"llm:*" => "0.8"}
+                   }
+                 }
+               })
+             )
+
     attrs =
       manual_attrs(%{
         billing_account_id: "example-ba-wsp_adjustment",
         workspace_id: "wsp_adjustment",
-        package_code: "comma_support",
-        package_version: "2026-06",
+        package_code: key.package_code,
+        package_version: key.version,
         idempotency_key: "manual:wsp_adjustment:adjustment",
         source_type: "manual_adjustment",
         source_id: "adjustment_1",
         source_event_id: "operator_adjustment_1"
       })
 
-    assert {:ok, %{grant: grant, manual_grant: source}} =
+    assert {:ok, %{grant: manual, manual_grant: source}} =
              ManualGrants.issue_comma_support_grant(attrs)
 
-    assert grant.remaining_credits == 500
+    assert manual.remaining_credits == 500
     assert source.source_type == "manual_adjustment"
+
+    assert {:ok, package_version} = PackageCatalog.get_package_version(key)
+    paid_policy = PackageCatalog.effective_usage_policy(package_version)
+
+    assert {:ok, paid} =
+             Credits.issue_grant(%{
+               billing_account_id: attrs.billing_account_id,
+               credits: 500,
+               valid_from: attrs.valid_from,
+               expires_at: attrs.expires_at,
+               source_type: "stripe_invoice",
+               source_id: "invoice-1",
+               source_event_id: "paid-1",
+               idempotency_key: "paid:wsp_adjustment",
+               package_code: key.package_code,
+               package_version: key.version,
+               package_snapshot: PackageCatalog.package_snapshot(package_version),
+               policy_snapshot: paid_policy
+             })
+
+    assert %{rows: [[manual_policy], [stored_paid_policy]]} =
+             SQL.query!(
+               Repo,
+               "SELECT policy_snapshot FROM credit_grants WHERE id IN ($1, $2) ORDER BY source_type",
+               [manual.id, paid.id]
+             )
+
+    assert decode_json(manual_policy)["usage_credits"]["external_api"] == false
+    assert decode_json(stored_paid_policy)["usage_credits"]["external_api"] == true
+
+    for policy <- [manual_policy, stored_paid_policy] do
+      assert Policy.credit_multiplier(decode_json(policy), "llm", "test") == Decimal.new("0.8")
+    end
+
+    eligible_grants = fn ->
+      SQL.query!(
+        Repo,
+        """
+        SELECT id FROM credit_grants
+        WHERE id IN ($1, $2) AND #{Credits.pays_for_sql("'llm'", "external_api")}
+        """,
+        [manual.id, paid.id]
+      ).rows
+    end
+
+    assert eligible_grants.() == [[paid.id]]
+
+    SQL.query!(Repo, "UPDATE credit_grants SET policy_snapshot = $2 WHERE id = $1", [
+      manual.id,
+      decode_json(stored_paid_policy)
+    ])
+
+    assert eligible_grants.() == [[paid.id]]
   end
 
   test "Comma Admin recovery validates the immutable owner command tuple" do

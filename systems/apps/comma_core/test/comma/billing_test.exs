@@ -2,7 +2,7 @@ defmodule Comma.BillingTest do
   use SystemsClock.Case, async: false
   use SystemsClock.Test, scope: ["Elixir.BillingCore"]
 
-  alias BillingCore.{Accounts, Credits, Repo}
+  alias BillingCore.{Accounts, Credits, FeeControl, MediaJobs, Repo}
   alias BillingCore.Entitlements.Policy
   alias Comma.Billing
   alias Ecto.Adapters.SQL
@@ -38,6 +38,8 @@ defmodule Comma.BillingTest do
 
     assert %{
              current_credits: 10,
+             held_credits: 0,
+             available_credits: 10,
              non_llm_credits: 30,
              non_llm_credits_expires_at: non_llm_expiry,
              active_subscription: nil,
@@ -51,6 +53,43 @@ defmodule Comma.BillingTest do
     assert DateTime.compare(non_llm_expiry, tomorrow) == :eq
     assert DateTime.compare(spent_expiry, tomorrow) == :eq
     assert Billing.active_subscription(account, now) == {:error, :not_found}
+  end
+
+  test "personal summary shows credits held for an active media job" do
+    account = account!()
+    now = ~U[2026-12-28 00:00:00Z]
+    grant_id = grant!(account, now, nil, Policy.default(), 100)
+
+    assert {:ok, %{status: "reserved", reserved_credits: 80}} =
+             MediaJobs.acquire(%{
+               repo: Repo,
+               billing_account_id: account,
+               idempotency_key: "billing-summary-media",
+               resource_kind: "media",
+               provider: "test",
+               sku: "video",
+               list_credits: 80,
+               now: now,
+               deadline_at: DateTime.add(now, 60, :second)
+             })
+
+    assert %{
+             current_credits: 100,
+             held_credits: 80,
+             available_credits: 20,
+             active_grants: [%{id: ^grant_id, remaining_credits: 100}]
+           } =
+             Billing.personal_summary(account, fn _ -> flunk("unexpected plan lookup") end, now)
+
+    assert {:ok, %{allowed?: true, balance_snapshot: 20}} =
+             FeeControl.authorize(%{
+               repo: Repo,
+               billing_account_id: account,
+               resource_kind: :llm,
+               action: :start,
+               checked_at: now,
+               estimated_credits: 20
+             })
   end
 
   defp account! do
@@ -68,14 +107,14 @@ defmodule Comma.BillingTest do
     id
   end
 
-  defp grant!(account, valid_from, expires_at, policy \\ Policy.default()) do
+  defp grant!(account, valid_from, expires_at, policy \\ Policy.default(), credits \\ 10) do
     key = SystemsRuntime.Proc.uuid()
 
     {:ok, %{id: id}} =
       Credits.issue_grant(%{
         repo: Repo,
         billing_account_id: account,
-        credits: 10,
+        credits: credits,
         valid_from: valid_from,
         expires_at: expires_at,
         source_type: "manual_adjustment",

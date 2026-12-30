@@ -3673,7 +3673,10 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           // (the language is the account's: this device switches once the account has it, AppSettingsRoute.tsx
           // `saveLocale`)
           match lang {
-            Some(l) => self.update_settings(Settings::{ ..self.settings, locale: if l == "zh-CN" { LocalePref::Zh } else { LocalePref::En } })
+            Some(l) => {
+              self.home_rows.locale_dirty = true
+              self.update_settings(Settings::{ ..self.settings, locale: if l == "zh-CN" { LocalePref::Zh } else { LocalePref::En } })
+            }
             None => ()
           }
           self.extra_settled(key, None)

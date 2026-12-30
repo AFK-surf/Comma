@@ -96,9 +96,12 @@ defmodule BridgeForTeamsWeb.ProjectIMConnectController do
           conn,
           400,
           "missing_inbound_agent",
-          "Pass inbound_agent_id (the Router), inbound_tasks ({\"model\": <model choice or null>}), auto_join_public_channels (true or false) or member_scope (organization or external).",
+          "Pass inbound_agent_id (the Router), inbound_tasks ({\"model\": <model choice or null>}), auto_join_public_channels (true or false), member_scope (organization or external), trusted_internal_chat_ids or trusted_external_user_ids.",
           %{}
         )
+
+      {:error, {:bad_request, message}} ->
+        send_error(conn, 400, "invalid_request", message, %{})
 
       {:error, :invalid_member_scope} ->
         send_error(
@@ -202,42 +205,109 @@ defmodule BridgeForTeamsWeb.ProjectIMConnectController do
 
   # An update changes the inbound binding, whether the app joins new public
   # channels by itself (`auto_join_public_channels`), whose people the
-  # workspace's people are (`member_scope`), or any of them.
+  # workspace's people are (`member_scope`), audience exemptions
+  # (`trusted_internal_chat_ids`, `trusted_external_user_ids`), or any of them.
+  # Validate every present field before performing any updates so invalid input
+  # fails fast without running earlier writes.
   defp update_slack_connect(conn, org, project, connect_id, params) do
     auto_join = params["auto_join_public_channels"]
     scope = params["member_scope"]
+    exemptions = Map.take(params, ["trusted_internal_chat_ids", "trusted_external_user_ids"])
 
-    changes =
-      [
-        case require_inbound(params) do
-          {:ok, inbound} ->
-            fn -> update_slack_inbound(conn, org, project, connect_id, inbound) end
+    with :ok <- validate_slack_inbound_param(params),
+         :ok <- validate_slack_auto_join_param(params),
+         :ok <- validate_slack_member_scope_param(scope),
+         :ok <- validate_slack_exemptions_param(exemptions) do
+      changes =
+        [
+          case require_inbound(params) do
+            {:ok, inbound} ->
+              fn -> update_slack_inbound(conn, org, project, connect_id, inbound) end
 
-          _absent ->
-            nil
-        end,
-        if(is_boolean(auto_join),
-          do: fn -> update_slack_auto_join(conn, org, project, connect_id, auto_join) end
-        ),
-        if(not is_nil(scope),
-          do: fn -> update_member_scope(conn, org, project, connect_id, scope) end
-        )
-      ]
-      |> Enum.reject(&is_nil/1)
+            _absent ->
+              nil
+          end,
+          if(is_boolean(auto_join),
+            do: fn -> update_slack_auto_join(conn, org, project, connect_id, auto_join) end
+          ),
+          if(not is_nil(scope),
+            do: fn -> update_member_scope(conn, org, project, connect_id, scope) end
+          ),
+          if(exemptions != %{},
+            do: fn ->
+              update_slack_audience_exemptions(conn, org, project, connect_id, exemptions)
+            end
+          )
+        ]
+        |> Enum.reject(&is_nil/1)
 
-    case changes do
-      [] ->
-        require_inbound(params)
+      case changes do
+        [] ->
+          require_inbound(params)
 
-      changes ->
-        Enum.reduce_while(changes, nil, fn change, _last ->
-          case change.() do
-            {:ok, _connect} = ok -> {:cont, ok}
-            error -> {:halt, error}
-          end
-        end)
+        changes ->
+          Enum.reduce_while(changes, nil, fn change, _last ->
+            case change.() do
+              {:ok, _connect} = ok -> {:cont, ok}
+              error -> {:halt, error}
+            end
+          end)
+      end
     end
   end
+
+  defp validate_slack_inbound_param(params) do
+    with :ok <- validate_slack_inbound_tasks_param(params),
+         :ok <- validate_slack_inbound_agent_id_param(params) do
+      :ok
+    end
+  end
+
+  defp validate_slack_inbound_tasks_param(%{"inbound_tasks" => tasks}) when not is_map(tasks),
+    do: {:error, {:bad_request, "inbound_tasks must be a JSON object"}}
+
+  defp validate_slack_inbound_tasks_param(_params), do: :ok
+
+  defp validate_slack_inbound_agent_id_param(%{"inbound_agent_id" => value}) do
+    if is_binary(value) and String.trim(value) != "",
+      do: :ok,
+      else: {:error, :missing_inbound_agent}
+  end
+
+  defp validate_slack_inbound_agent_id_param(_params), do: :ok
+
+  defp validate_slack_auto_join_param(%{"auto_join_public_channels" => value})
+       when not is_boolean(value),
+       do: {:error, {:bad_request, "auto_join_public_channels must be true or false"}}
+
+  defp validate_slack_auto_join_param(_params), do: :ok
+
+  defp validate_slack_member_scope_param(nil), do: :ok
+
+  defp validate_slack_member_scope_param(scope) when scope in ["organization", "external"],
+    do: :ok
+
+  defp validate_slack_member_scope_param(_scope), do: {:error, :invalid_member_scope}
+
+  defp validate_slack_exemptions_param(exemptions) when exemptions == %{}, do: :ok
+
+  defp validate_slack_exemptions_param(exemptions) do
+    case ProjectIMConnects.validate_audience_exemptions("slack", exemptions) do
+      {:ok, _validated} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp update_slack_audience_exemptions(conn, org, project, connect_id, exemptions),
+    do:
+      ProjectIMConnects.update_project_connect_audience_exemptions(
+        org.id,
+        project.id,
+        "slack",
+        connect_id,
+        exemptions,
+        request_audit_opts(conn)
+      )
 
   defp update_member_scope(conn, org, project, connect_id, scope)
        when scope in ["organization", "external"],

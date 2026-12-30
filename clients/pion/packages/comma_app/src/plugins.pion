@@ -172,7 +172,7 @@ fn list_item(parent : view::View, m : comma_app_state::AppModel, p : comma_app_s
       rest.push(b.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
         let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-        let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+        let _ = words_node(w, fn() { plugin_summary(p) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
       }))
     }, hover_ground=false)
     // (what waits on the browser is not added yet: Add opens its page again. An installed plugin's row has no badge:
@@ -511,16 +511,38 @@ fn back_row(parent : view::View, press : () -> Unit, label~ : String = msg("plug
 }
 
 // (a plugin found by a search: its name, summary or description, PluginCatalog `matchesPlugin`, Plugins.tsx:1378)
+
+fn plugin_summary(p : comma_app_state::Plugin) -> String {
+  if p.id == "stillfail" { msg("plugins_stillfail_summary") } else { p.summary }
+}
+
+fn plugin_description(p : comma_app_state::Plugin) -> String {
+  if p.id == "stillfail" { msg("plugins_stillfail_description") } else { p.description }
+}
 fn plugin_found(p : comma_app_state::Plugin, q : String) -> Bool {
-  q == "" || comma_app_state::title_matches(q, [p.name, p.summary, p.description])
+  q == "" || comma_app_state::title_matches(q, [p.name, plugin_summary(p), plugin_description(p), p.summary, p.description])
 }
 
 ///|
-/// A category's title as the catalog says it: one the server names none of (or `Integrations`) is Integrations in the
-/// reader's words (PluginsRoute.tsx:416, plugins.ts:286).
+fn plugin_category_key(category : String) -> String {
+  match category.trim(" ").to_string() {
+    "" => "Integrations"
+    "中国服务" => "China Services"
+    "plugins_mac" => "Mac"
+    c => c
+  }
+}
+
 pub fn plugin_category_title(category : String) -> String {
-  let c = category.trim(" ").to_string()
-  if c == "" || c == "Integrations" { msg("plugins_category_integrations") } else { msg(c) }
+  match plugin_category_key(category) {
+    "Integrations" => msg("plugins_category_integrations")
+    "China Services" => msg("plugins_category_china_services")
+    "Design" => msg("plugins_category_design")
+    "Compute" => msg("plugins_category_compute")
+    "Developer" => msg("plugins_category_developer")
+    "Mac" => msg("plugins_mac")
+    c => c
+  }
 }
 
 // (PluginInstalledList: back, "Installed" `text-xl font-medium`, its own search, every installed plugin as a list row)
@@ -699,8 +721,7 @@ fn listed_categories(m : comma_app_state::AppModel, opened : signals::Signal[Arr
     _ => ()
   }
   for p in comma_app_state::parted_plugins(m.plugins.get(), m.plugins_feed.get()).1 {
-    let c = p.category.trim(" ").to_string()
-    let key = if c == "" { "Integrations" } else { c }
+    let key = plugin_category_key(p.category)
     let mut placed = false
     for g in groups {
       if g.0 == key {
@@ -1575,7 +1596,7 @@ pub fn window_install_dialogs(f : Frame) -> Unit {
   let m = f.model
   let sheet = signals::computed(fn(_) {
     match m.more.onboarding.get() {
-      Some(o) => o.desktop && onboarding_windowed.get()
+      Some(o) => o.desktop && o.phase != comma_app_state::OnboardingPhase::Exit && onboarding_windowed.get()
       None => false
     }
   })
@@ -1765,9 +1786,13 @@ fn connect_line_dialog(host : view::View, m : comma_app_state::AppModel, feed : 
         // look (`min-h-10 px-3.5 rounded-md bg-primary shadow-xs ring-1 ring-primary`), one line)
         let _ = r.box(fn(f : view::View) -> Unit {
           let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_ui::tw(1.5)))
-          let _ = words_node(f, fn() { shown().label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+          let field_label = fn() {
+            let l = shown().label
+            if l == "" || l == "Line for Monoid" { msg("plugins_show_command_label") } else { l }
+          }
+          let _ = words_node(f, field_label, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
           let _ = f.box(fn(w : view::View) -> Unit {
-            let _ = w.min_height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_ui::tw(3.5), 0.0, comma_ui::tw(3.5), 0.0))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::By(fn() { Some(view::said(view::Role::TextField, label=shown().label)) }))
+            let _ = w.min_height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_ui::tw(3.5), 0.0, comma_ui::tw(3.5), 0.0))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::By(fn() { Some(view::said(view::Role::TextField, label=field_label())) }))
             comma_ui::face(w, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
             let _ = words_node(w, fn() { shown().value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
           })
@@ -2001,7 +2026,7 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
           let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
           // (PluginDetailHeader: its name alone, `truncate text-sm font-medium text-primary`)
           let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-          let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          let _ = words_node(w, fn() { plugin_summary(p) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
         })
         // (installed: Uninstall (none when locked) and Try in Chat (primary), `gap-md`; else Add to Comma (primary))
         let _ = h.box(fn(acts : view::View) -> Unit {
@@ -2028,9 +2053,9 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
       // (its description, where it has one beyond its summary; a credential typed by the person said after it:
       // PluginsRoute.tsx:317. `px-md text-sm text-secondary`)
       let description = if p.credential != "" {
-        p.description + " " + msg("plugins_credentials_description", args=[("name", p.name), ("credential", p.credential)])
-      } else if p.description != p.summary {
-        p.description
+        plugin_description(p) + " " + msg("plugins_credentials_description", args=[("name", p.name), ("credential", p.credential)])
+      } else if plugin_description(p) != plugin_summary(p) {
+        plugin_description(p)
       } else {
         ""
       }
@@ -2247,7 +2272,7 @@ fn mcp_form_dialog(
     labeled(name, name_label(), "")
     if editing {
       // (`<Dropdown label className="w-full" disabled={pending}>`: its name over it, a field's height)
-      let _ = comma_ui::select_node(fields, layer, fn() { [comma_ui::select_item("streamable-http", "Streamable HTTP"), comma_ui::select_item("sse", "SSE")] }, fn() { transport.get() }, fn(id : String) { transport.set(id) }, label=fn() { msg("team_settings_mcp_transport") }, label_shown=true, disabled=pending)
+      let _ = comma_ui::select_node(fields, layer, fn() { [comma_ui::select_item("streamable-http", msg("plugins_streamable_http")), comma_ui::select_item("sse", "SSE")] }, fn() { transport.get() }, fn(id : String) { transport.set(id) }, label=fn() { msg("team_settings_mcp_transport") }, label_shown=true, disabled=pending)
     }
     member_error_line(fields, fn() { let code = refused(); if code == "" { "" } else { failure(code) } })
   }, actions=fn(a : view::View) {

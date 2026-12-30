@@ -1148,6 +1148,18 @@ defmodule SalixIM.ConversationActor do
 
   defp handle_command(
          {:restart_task_loop, request, command, router_id, source, human_at},
+         from,
+         state
+       ) do
+    handle_command(
+      {:restart_task_loop, request, command, router_id, source, human_at, []},
+      from,
+      state
+    )
+  end
+
+  defp handle_command(
+         {:restart_task_loop, request, command, router_id, source, human_at, opts},
          _from,
          state
        ) do
@@ -1159,16 +1171,45 @@ defmodule SalixIM.ConversationActor do
              Map.values(state.memberships),
              &(TaskSessionSlots.primary_worker?(&1) and &1["state"] == "active")
            ),
+         {:ok, current_record} <- ConversationStore.load_raw(state.store_pid),
+         :ok <- SalixIM.TaskLoop.restart_allowed(current_record, router_id, human_at),
+         attrs = %{
+           "actor_type" => "agent",
+           "agent_id" => router_id,
+           "content" => command,
+           "idempotency_key" => "task-loop-restart:" <> source,
+           "delivery_filter" => %{"participant_ids" => [worker["participant_id"]]},
+           :task_loop_request => request
+         },
+         {:ok, prepared_attrs} <- ConversationMessage.prepare(attrs),
+         :ok <- validate_message_participant(router, state.conversation_id, prepared_attrs),
+         {:ok, loop_view} <-
+           maybe_request_restarted_loop_in_actor(
+             opts,
+             state,
+             worker["agent_id"],
+             request,
+             human_at
+           ),
          {:ok, previous, reopened} <-
            ConversationStore.update_with_previous(state.store_pid, fn record ->
              with :ok <- SalixIM.TaskLoop.restart_allowed(record, router_id, human_at) do
-               if record["status"] == "active",
-                 do: record,
-                 else:
-                   record
+               record_with_refs = sync_restart_loop_widget_ref(record, request, loop_view)
+               refs_changed? = record_with_refs["source_refs"] != record["source_refs"]
+
+               cond do
+                 record["status"] != "active" ->
+                   record_with_refs
                    |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => "active"})
                    |> Map.put("status", "active")
                    |> Map.put("updated_at", next_updated_at(record))
+
+                 refs_changed? ->
+                   Map.put(record_with_refs, "updated_at", next_updated_at(record))
+
+                 true ->
+                   record
+               end
              end
            end) do
       state =
@@ -1180,15 +1221,6 @@ defmodule SalixIM.ConversationActor do
         else
           state
         end
-
-      attrs = %{
-        "actor_type" => "agent",
-        "agent_id" => router_id,
-        "content" => command,
-        "idempotency_key" => "task-loop-restart:" <> source,
-        "delivery_filter" => %{"participant_ids" => [worker["participant_id"]]},
-        :task_loop_request => request
-      }
 
       reply =
         ConversationStore.with_request(state.store_pid, fn ->
@@ -8493,6 +8525,12 @@ defmodule SalixIM.ConversationActor do
         "source_message_id" => source_id
       })
       |> then(fn map ->
+        case payload[:loop_incarnation] || loop["incarnation"] do
+          inc when is_integer(inc) -> Map.put_new(map, "loop_incarnation", inc)
+          _ -> map
+        end
+      end)
+      |> then(fn map ->
         if state.preset_reflection? == true do
           map |> Map.put("min_tier", "high") |> Map.put("preset_reflection", true)
         else
@@ -8500,8 +8538,93 @@ defmodule SalixIM.ConversationActor do
         end
       end)
 
-    payload |> Map.delete(:session_id) |> Map.put(:trusted_origin, origin)
+    payload
+    |> Map.delete(:session_id)
+    |> Map.delete(:loop_incarnation)
+    |> Map.put(:trusted_origin, origin)
   end
+
+  defp maybe_request_restarted_loop_in_actor(opts, state, worker_agent_id, request, human_at) do
+    case Keyword.get(opts, :request_loop_scope) do
+      %{} = scope ->
+        with {:ok, view} <- SalixIM.TaskLoop.get(state.group_id, state.conversation_id),
+             :ok <- validate_restarted_loop_view(view, human_at) do
+          case SalixIM.TaskLoop.request_loop(
+                 scope,
+                 worker_agent_id,
+                 state.conversation_id,
+                 Map.put(request, "strict_pending_match", true)
+               ) do
+            {:ok, new_view} -> {:ok, new_view}
+            {:error, reason} -> {:error, {:task_loop, reason}}
+          end
+        end
+
+      _ ->
+        {:ok, nil}
+    end
+  end
+
+  defp validate_restarted_loop_view(%{"trigger" => %{}, "status" => "pending"}, _human_at),
+    do: :ok
+
+  defp validate_restarted_loop_view(
+         %{"trigger" => %{}, "status" => "ended", "ended_at" => ended_at},
+         human_at
+       )
+       when human_at > ended_at,
+       do: :ok
+
+  defp validate_restarted_loop_view(%{"trigger" => %{}, "status" => "ended"}, _human_at),
+    do: {:error, {:forbidden, "A later user message must request the new Loop"}}
+
+  defp validate_restarted_loop_view(%{"trigger" => %{}}, _human_at),
+    do: {:error, {:conflict, "End the current Loop before setting a new Loop"}}
+
+  defp validate_restarted_loop_view(_none, _human_at),
+    do: {:error, {:bad_request, "This Task has no Loop to restart"}}
+
+  defp sync_restart_loop_widget_ref(record, _request, %{} = loop_view) when is_map(record) do
+    refs =
+      record["source_refs"]
+      |> then(fn r -> if is_map(r), do: r, else: %{} end)
+      |> Map.delete("home_widget_write_mode")
+
+    next_refs =
+      case loop_view["owned_by_widget_id"] do
+        id when is_binary(id) and id != "" ->
+          Map.put(refs, "home_widget_id", id)
+
+        _ ->
+          Map.delete(refs, "home_widget_id")
+      end
+
+    Map.put(record, "source_refs", next_refs)
+  end
+
+  defp sync_restart_loop_widget_ref(record, request, nil)
+       when is_map(record) and is_map(request) do
+    refs =
+      record["source_refs"]
+      |> then(fn r -> if is_map(r), do: r, else: %{} end)
+      |> Map.delete("home_widget_write_mode")
+
+    next_refs =
+      cond do
+        request["detach_widget"] == true ->
+          Map.delete(refs, "home_widget_id")
+
+        is_binary(request["target_widget_id"]) and String.trim(request["target_widget_id"]) != "" ->
+          Map.put(refs, "home_widget_id", String.trim(request["target_widget_id"]))
+
+        true ->
+          refs
+      end
+
+    Map.put(record, "source_refs", next_refs)
+  end
+
+  defp sync_restart_loop_widget_ref(record, _request, _loop_view), do: record
 
   # The Loop wakes its Worker in the Session the Loop names. A Worker that
   # took the Task up in a new Session (a switch of its model or place,

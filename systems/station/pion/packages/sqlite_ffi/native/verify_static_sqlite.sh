@@ -22,6 +22,8 @@ set -euo pipefail
 
 PIONC="${PIONC:-pionc2}"
 CHECK_WIN_PE=0
+SERIAL=0
+JOBS=""
 PROBE_BIN=""
 AUDIT_PE=""
 
@@ -43,8 +45,20 @@ while [ $# -gt 0 ]; do
       AUDIT_PE="$2"
       shift 2
       ;;
+    --serial)
+      SERIAL=1
+      shift
+      ;;
+    --jobs)
+      if [ $# -lt 2 ] || ! [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "FAIL: --jobs requires a positive integer" >&2
+        exit 2
+      fi
+      JOBS="$2"
+      shift 2
+      ;;
     *)
-      echo "usage: $0 [--pionc <path>] [--probe-bin <path>] [--check-win-pe] [--audit-pe <path>]" >&2
+      echo "usage: $0 [--pionc <path>] [--probe-bin <path>] [--check-win-pe] [--audit-pe <path>] [--serial] [--jobs <n>]" >&2
       exit 2
       ;;
   esac
@@ -57,6 +71,29 @@ to_native_path() {
     MINGW*|MSYS*|CYGWIN*) cygpath -m "$1" ;;
     *) printf '%s\n' "$1" ;;
   esac
+}
+
+from_native_path() {
+  case "$OS" in
+    MINGW*|MSYS*|CYGWIN*) cygpath -u "$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+resolve_python() {
+  if [ -n "${PYTHON_BIN:-}" ] && "$PYTHON_BIN" -c 'import json, sys' >/dev/null 2>&1; then
+    printf '%s\n' "$PYTHON_BIN"
+    return 0
+  fi
+  local cand
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import json, sys' >/dev/null 2>&1; then
+      command -v "$cand"
+      return 0
+    fi
+  done
+  echo "FAIL: no working python interpreter found to parse pionc test --json output" >&2
+  exit 1
 }
 
 resolve_pe_dumper() {
@@ -191,9 +228,9 @@ case "$OS" in
   MINGW*|MSYS*|CYGWIN*) BIN_EXT=".exe" ;;
 esac
 
-SQLITE_FFI_BIN="$TMPB/sqlite_ffi_test${BIN_EXT}"
-SQL_DB_BIN="$TMPB/sql_db_test${BIN_EXT}"
-STATION_STORE_BIN="$TMPB/station_store_test${BIN_EXT}"
+SQLITE_FFI_BIN=""
+SQL_DB_BIN=""
+STATION_STORE_BIN=""
 if [ -n "$PROBE_BIN" ]; then
   STORE_PROBE_BIN="$PROBE_BIN"
 else
@@ -201,15 +238,90 @@ else
 fi
 
 echo "[3/4] Building and auditing host ($OS) Pion artifacts via $PIONC..."
+PYTHON_EXE="$(resolve_python)"
 (
   cd "$PION_WS"
-  "$PIONC" test --locked -p sqlite_ffi --no-run -o "$(to_native_path "$SQLITE_FFI_BIN")"
-  "$PIONC" test --locked -p sql_db --no-run -o "$(to_native_path "$SQL_DB_BIN")"
-  "$PIONC" test --locked -p station_store --no-run -o "$(to_native_path "$STATION_STORE_BIN")"
+  PION_TEST_ARGS=(test --locked -p sqlite_ffi -p sql_db -p station_store --no-run --json)
+  if [ "$SERIAL" -eq 1 ]; then
+    PION_TEST_ARGS+=(--jobs 1)
+  elif [ -n "$JOBS" ]; then
+    PION_TEST_ARGS+=(--jobs "$JOBS")
+  fi
+  if ! "$PIONC" "${PION_TEST_ARGS[@]}" > "$TMPB/build_sqlite_tests.json" 2> "$TMPB/build_sqlite_tests.err"; then
+    cat "$TMPB/build_sqlite_tests.err" >&2 || true
+    cat "$TMPB/build_sqlite_tests.json" >&2 || true
+    echo "FAIL: multi-package test binary build failed" >&2
+    exit 1
+  fi
+  if [ -s "$TMPB/build_sqlite_tests.err" ]; then
+    cat "$TMPB/build_sqlite_tests.err"
+  fi
   if [ -z "$PROBE_BIN" ]; then
     "$PIONC" build --locked store_s2b_probe -o "$(to_native_path "$STORE_PROBE_BIN")"
   fi
 )
+
+"$PYTHON_EXE" - "$(to_native_path "$TMPB/build_sqlite_tests.json")" > "$TMPB/build_sqlite_bins.tsv" <<'PY'
+import json, sys
+
+expected = ("sqlite_ffi", "sql_db", "station_store")
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if data.get("ok") is not True or data.get("no_run") is not True:
+    raise SystemExit(f"FAIL: unexpected pionc test JSON status: ok={data.get('ok')!r} no_run={data.get('no_run')!r}")
+entries = data.get("binaries")
+if not isinstance(entries, list):
+    raise SystemExit("FAIL: pionc test JSON missing binaries list")
+found = {}
+for item in entries:
+    if not isinstance(item, dict):
+        raise SystemExit(f"FAIL: malformed binary entry: {item!r}")
+    pkg = item.get("package")
+    binary = item.get("binary")
+    if pkg in expected:
+        if pkg in found:
+            raise SystemExit(f"FAIL: duplicate binary entry for package {pkg}")
+        if not isinstance(binary, str) or not binary.strip():
+            raise SystemExit(f"FAIL: empty binary path for package {pkg}")
+        found[pkg] = binary
+missing = [pkg for pkg in expected if pkg not in found]
+if missing:
+    raise SystemExit(f"FAIL: missing test binaries for package(s): {', '.join(missing)}")
+total_tests = 0
+for pkg in expected:
+    count = 0
+    for item in entries:
+        if item.get("package") == pkg and isinstance(item.get("tests"), list):
+            count = len(item["tests"])
+            break
+    total_tests += count
+    print(f"{pkg}\t{found[pkg]}")
+print(f"test build: ok. {len(expected)} binary(ies), {total_tests} test(s) (not run)", file=sys.stderr)
+PY
+
+while IFS=$'\t' read -r pkg raw_bin; do
+  raw_bin="${raw_bin%$'\r'}"
+  if [ -z "$raw_bin" ]; then
+    echo "FAIL: empty binary path parsed for $pkg" >&2
+    exit 1
+  fi
+  norm_bin="$(from_native_path "$raw_bin")"
+  if [ ! -f "$norm_bin" ]; then
+    echo "FAIL: built test binary missing for $pkg: $norm_bin" >&2
+    exit 1
+  fi
+  case "$pkg" in
+    sqlite_ffi) SQLITE_FFI_BIN="$norm_bin" ;;
+    sql_db) SQL_DB_BIN="$norm_bin" ;;
+    station_store) STATION_STORE_BIN="$norm_bin" ;;
+    *) echo "FAIL: unexpected package parsed: $pkg" >&2; exit 1 ;;
+  esac
+done < "$TMPB/build_sqlite_bins.tsv"
+
+if [ -z "$SQLITE_FFI_BIN" ] || [ -z "$SQL_DB_BIN" ] || [ -z "$STATION_STORE_BIN" ]; then
+  echo "FAIL: failed to resolve all three test binaries from pionc JSON output" >&2
+  exit 1
+fi
 
 check_host_bin() {
   local bin="$1"

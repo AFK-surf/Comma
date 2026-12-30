@@ -338,6 +338,9 @@ pub fn execute_device_access(
       }
     }
     let next_scope = scope_for_access(next)
+    if next_scope == SCOPE_LOCAL_FILE_READ {
+      state.bump_revoke_epoch()
+    }
     let widened = if next_scope == "" && snap.started_scoped { true } else { snap.dynamically_widened }
     let updated = ScopeSnapshot::{
       ..snap,

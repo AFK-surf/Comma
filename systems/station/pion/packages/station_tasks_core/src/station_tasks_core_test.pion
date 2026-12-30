@@ -1421,3 +1421,128 @@ test "R2 upgrading queued manual say via exact auto_run retry activates only tha
   let _ = e.close()
   let _ = fs::remove_all(w, dir)
 }
+
+test "legacy slot bound to unsupported runtime rejects reuse but allows replace and preserves supported reuse" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+
+  // 1. Fresh task.invite without resolve_profile rejects unsupported runtime instead of falling into compatibility_profile.
+  match e.dispatch("salix", "task.invite", parse_j("{\"task\":\"T-unsup-fresh\",\"start\":{\"runtime\":\"grok\"}}")) {
+    Err(err) =>
+    check(
+      err.code == "invalid_params" && err.message == "unsupported runtime",
+      "fresh unsupported runtime error mismatch: " + err.code + "/" + err.message,
+    )
+    Ok(_) => panic("fresh task.invite with grok must fail")
+  }
+
+  // 2. Seed a legacy committed slot bound to `grok` (as left behind by an older Node station DB).
+  let init_res = must_ok_json(
+    e.dispatch("salix", "task.invite", parse_j("{\"task\":\"T-legacy-grok\",\"start\":{\"runtime\":\"codex\"}}")),
+    "seed initial slot",
+  )
+  let legacy_session = match jget_str(init_res, "session") {
+    Some(s) => s
+    None => panic("missing session key")
+  }
+  check(
+    e.db.db().run_args(
+      "UPDATE sessions SET runtime = 'grok', profile = 'machine-grok' WHERE key = ?",
+      [sql_db::SqlArg::Str(legacy_session)],
+    ) is Ok(_),
+    "rewrite legacy session runtime to grok",
+  )
+  check(
+    e.db.db().run_args(
+      "UPDATE task_session_slots SET claim_committed = 1 WHERE session = ?",
+      [sql_db::SqlArg::Str(legacy_session)],
+    ) is Ok(_),
+    "mark legacy grok slot committed",
+  )
+
+  // Reuse with omitted start.runtime -> rejected with unsupported runtime.
+  match e.dispatch("salix", "task.invite", parse_j("{\"task\":\"T-legacy-grok\",\"start\":{}}")) {
+    Err(err) =>
+    check(
+      err.code == "invalid_params" && err.message == "unsupported runtime",
+      "omitted runtime on legacy grok slot mismatch: " + err.code + "/" + err.message,
+    )
+    Ok(_) => panic("reusing legacy grok slot with empty start must fail")
+  }
+
+  // Reuse with explicit start.runtime="grok" -> rejected with unsupported runtime.
+  match e.dispatch("salix", "task.invite", parse_j("{\"task\":\"T-legacy-grok\",\"start\":{\"runtime\":\"grok\"}}")) {
+    Err(err) =>
+    check(
+      err.code == "invalid_params" && err.message == "unsupported runtime",
+      "explicit grok on legacy grok slot mismatch: " + err.code + "/" + err.message,
+    )
+    Ok(_) => panic("reusing legacy grok slot with grok must fail")
+  }
+
+  // Reuse with conflicting supported runtime (replace=false) -> preserves slot_config_conflict hint.
+  match e.dispatch("salix", "task.invite", parse_j("{\"task\":\"T-legacy-grok\",\"start\":{\"runtime\":\"claude\"}}")) {
+    Err(err) =>
+    check(
+      err.code == "slot_config_conflict",
+      "conflicting runtime on legacy grok slot must keep slot_config_conflict: " + err.code,
+    )
+    Ok(_) => panic("conflicting runtime without replace must fail")
+  }
+
+  // Replacing legacy grok slot with replace=true + supported runtime succeeds with a new session.
+  let replaced = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.invite",
+      parse_j("{\"task\":\"T-legacy-grok\",\"replace\":true,\"start\":{\"runtime\":\"claude\"}}"),
+    ),
+    "replace legacy grok slot with claude",
+  )
+  let new_session = match jget_str(replaced, "session") {
+    Some(s) => s
+    None => panic("missing replacement session key")
+  }
+  check(new_session != legacy_session, "replace=true must allocate a new session")
+
+  // 3. Supported slot reuse and idempotent invite_id replay remain intact.
+  let claude_init = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.invite",
+      parse_j("{\"task\":\"T-legacy-claude\",\"invite_id\":\"inv-claude-1\",\"start\":{\"runtime\":\"claude\"}}"),
+    ),
+    "invite supported claude slot",
+  )
+  let claude_sid = match jget_str(claude_init, "session") {
+    Some(s) => s
+    None => panic("missing claude session key")
+  }
+  let replay_same = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.invite",
+      parse_j("{\"task\":\"T-legacy-claude\",\"invite_id\":\"inv-claude-1\",\"start\":{\"runtime\":\"claude\"}}"),
+    ),
+    "idempotent invite_id replay on supported slot",
+  )
+  check(jget_str(replay_same, "session") == Some(claude_sid), "idempotent replay returns same session")
+  check(
+    e.db.db().run_args(
+      "UPDATE task_session_slots SET claim_committed = 1 WHERE session = ?",
+      [sql_db::SqlArg::Str(claude_sid)],
+    ) is Ok(_),
+    "mark claude slot committed",
+  )
+  let reuse_supported = must_ok_json(
+    e.dispatch("salix", "task.invite", parse_j("{\"task\":\"T-legacy-claude\",\"start\":{}}")),
+    "reuse committed claude slot with empty start",
+  )
+  check(jget_str(reuse_supported, "session") == Some(claude_sid), "supported slot reuse returns same session")
+
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}

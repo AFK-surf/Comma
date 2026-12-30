@@ -1,0 +1,1511 @@
+// Deterministic unit & bidirectional `comma/mesh/1` loopback tests for `station_mesh`.
+// Zero real clocks, zero sleep, zero OS randomness.
+
+import "base_codec"
+import "comma_mesh"
+
+fn test_hold(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("station_mesh test failed: " + msg)
+  }
+}
+
+fn seed_of(b : Int) -> Bytes {
+  let out = Bytes::new(32)
+  for i in 0..<32 {
+    out[i] = ((b + i) & 0xFF).to_byte()
+  }
+  out
+}
+
+fn make_cred(
+  seed : Bytes,
+  kid : Option[String],
+  typ : String,
+  iss : String,
+  ws : String,
+  device : String,
+  sub : String,
+  role : String,
+  sid : String,
+  iat : Int64,
+  exp : Int64,
+) -> String {
+  let claims = base_codec::json_obj([
+    ("iss", base_codec::json_str(iss)),
+    ("ws", base_codec::json_str(ws)),
+    ("device", base_codec::json_str(device)),
+    ("sub", base_codec::json_str(sub)),
+    ("email", base_codec::json_str("lin@example.com")),
+    ("name", base_codec::json_str("Lin")),
+    ("role", base_codec::json_str(role)),
+    ("sid", base_codec::json_str(sid)),
+    ("iat", base_codec::json_int64(iat)),
+    ("exp", base_codec::json_int64(exp)),
+  ])
+  match sign_member_credential(seed, kid, typ, claims) {
+    Ok(tok) => tok
+    Err(e) => panic(e)
+  }
+}
+
+fn key_of(seed : Bytes, kid : Option[String]) -> GrantKey {
+  match grant_key_from_seed(seed, kid) {
+    Ok(k) => k
+    Err(e) => panic(e)
+  }
+}
+
+fn encode_ok(frame : base_codec::Json) -> Bytes {
+  match mesh_encode_frame(frame) {
+    Ok(b) => b
+    Err(e) => panic(e.message)
+  }
+}
+
+test "credential: Ed25519 verify, workspace_was, peer binding, exp, revocations, read_only, issued tracker" {
+  let seed1 = seed_of(11)
+  let seed2 = seed_of(22)
+  let k1 = key_of(seed1, Some("k1"))
+  let k2 = key_of(seed2, Some("k2"))
+  let now_sec = 1700000100L
+  let peer = "abcdef0123456789"
+
+  // Valid Comma credential under renamed workspace (`workspace_was`).
+  let cred = make_cred(seed1, Some("k1"), "comma-member+jwt", "comma", "ws_old", peer, "u_owner", "member", "sid_1", 1700000050L, 1700000500L)
+  let admitted = match verify_member(cred, [k1, k2], workspace_ids("ws_now", ["ws_old"]), peer, [], comma_accepted(), now_sec) {
+    Ok(a) => a
+    Err(e) => panic("expected valid credential, got: " + e)
+  }
+  test_hold(admitted.viewer.sub == "u_owner" && admitted.viewer.workspace == "ws_old" && admitted.viewer.device == peer, "admitted viewer fields")
+  test_hold(!read_only(admitted.viewer), "member is not read-only")
+  test_hold(workspace_key("ws_now", ["ws_old"]) == "ws_old", "workspace_key preserves oldest id")
+
+  // Wrong key signature fails.
+  let bad_sig = make_cred(seed2, Some("k1"), "comma-member+jwt", "comma", "ws_now", peer, "u_owner", "member", "sid_1", 1700000050L, 1700000500L)
+  test_hold(verify_member(bad_sig, [k1], ["ws_now"], peer, [], comma_accepted(), now_sec) == Err("credential signature invalid"), "wrong signature rejected")
+
+  // Unknown kid fails.
+  let bad_kid = make_cred(seed1, Some("k_missing"), "comma-member+jwt", "comma", "ws_now", peer, "u_owner", "member", "sid_1", 1700000050L, 1700000500L)
+  test_hold(verify_member(bad_kid, [k1], ["ws_now"], peer, [], comma_accepted(), now_sec) == Err("unknown credential key"), "unknown kid rejected")
+
+  // Wrong issuer / typ fails.
+  let wrong_typ = make_cred(seed1, Some("k1"), "stillfail-member+jwt", "comma", "ws_now", peer, "u_owner", "member", "sid_1", 1700000050L, 1700000500L)
+  test_hold(verify_member(wrong_typ, [k1], ["ws_now"], peer, [], comma_accepted(), now_sec) == Err("not a member's credential"), "wrong typ rejected")
+  let wrong_iss = make_cred(seed1, Some("k1"), "comma-member+jwt", "stillfail-cloud", "ws_now", peer, "u_owner", "member", "sid_1", 1700000050L, 1700000500L)
+  test_hold(verify_member(wrong_iss, [k1], ["ws_now"], peer, [], comma_accepted(), now_sec) == Err("credential not issued by the control plane"), "wrong issuer rejected")
+
+  // Wrong workspace / wrong peer / expired fail.
+  test_hold(verify_member(cred, [k1], ["ws_other"], peer, [], comma_accepted(), now_sec) == Err("credential is for another workspace"), "wrong workspace rejected")
+  test_hold(verify_member(cred, [k1], ["ws_old"], "other_peer", [], comma_accepted(), now_sec) == Err("credential is for another device"), "wrong peer rejected")
+  test_hold(verify_member(cred, [k1], ["ws_old"], peer, [], comma_accepted(), 1700000500L) == Err("credential expired"), "exp == now rejected")
+
+  // Revocations by `sub` and `sid` (`iat <= at` revoked; `iat > at` allowed).
+  let rev_sub = Revocation::{ kind: "sub", id: "u_owner", at: 1700000050L }
+  test_hold(verify_member(cred, [k1], ["ws_old"], peer, [rev_sub], comma_accepted(), now_sec) == Err("credential revoked"), "sub revocation at iat")
+  let rev_sid_old = Revocation::{ kind: "sid", id: "sid_1", at: 1700000049L }
+  test_hold(verify_member(cred, [k1], ["ws_old"], peer, [rev_sid_old], comma_accepted(), now_sec) is Ok(_), "older revocation does not revoke newer cred")
+  let rev_sid_now = Revocation::{ kind: "sid", id: "sid_1", at: 1700000060L }
+  test_hold(verify_member(cred, [k1], ["ws_old"], peer, [rev_sid_now], comma_accepted(), now_sec) == Err("credential revoked"), "sid revocation")
+
+  // Read-only viewer role detection.
+  let ro_cred = make_cred(seed1, Some("k1"), "stillfail-member+jwt", "stillfail-cloud", "ws_now", peer, "u_view", "viewer", "sid_2", 1700000050L, 1700000500L)
+  let ro_adm = match verify_member(ro_cred, [k1], ["ws_now"], peer, [], stillfail_accepted(), now_sec) {
+    Ok(a) => a
+    Err(e) => panic("stillfail viewer cred should verify: " + e)
+  }
+  test_hold(read_only(ro_adm.viewer), "viewer role is read_only")
+
+  // CredentialIssuedTracker keeps highest iat per (ws, sub, lower(email)).
+  let tracker = CredentialIssuedTracker::new()
+  test_hold(tracker.issued_at(admitted.viewer) == 0L, "initially 0")
+  tracker.note(admitted)
+  test_hold(tracker.issued_at(admitted.viewer) == 1700000050L, "tracks iat")
+  let older = Admitted::{ viewer: admitted.viewer, exp: admitted.exp, iat: 1700000010L, sid: "old" }
+  tracker.note(older)
+  test_hold(tracker.issued_at(admitted.viewer) == 1700000050L, "does not regress on older iat")
+}
+
+test "device_mesh: multi-run admissions, grace window (60s), replacement eviction, sandbox looks stale (180s), explicit logout" {
+  let seed1 = seed_of(31)
+  let seed2 = seed_of(32)
+  let k1 = key_of(seed1, Some("k1"))
+  let k2 = key_of(seed2, Some("k2"))
+  let peer = "device_peer_1"
+  let t0 = 1700000100000L
+
+  let adm = DeviceMeshAdmissions::default()
+  let mut listener_fires = 0
+  let lid = adm.listen(fn() -> Unit { listener_fires = listener_fires + 1 })
+  test_hold(!adm.active(), "inactive initially")
+  test_hold(adm.admit("x.y.z", peer, t0) == Err("this computer is in no workspace"), "refuses when no runs")
+
+  let facts1 = DeviceMeshFacts::{
+    workspace: "ws_1",
+    workspace_was: ["ws_1_old"],
+    grant_keys: [k1],
+    revocations: [],
+    owner: "u_alice",
+    relay_urls: ["https://r1.example", "https://r2.example"],
+    route_policy: Some("relay-first"),
+  }
+  let facts2 = DeviceMeshFacts::{
+    workspace: "ws_2",
+    workspace_was: [],
+    grant_keys: [k2],
+    revocations: [],
+    owner: "u_alice",
+    relay_urls: ["https://r2.example", "https://r3.example"],
+    route_policy: Some("relay-first"),
+  }
+  adm.set(1L, Some(facts1), Some("salix:run1"), t0)
+  adm.set(2L, Some(facts2), Some("salix:run2"), t0)
+  test_hold(adm.active() && listener_fires == 2, "two runs active")
+  test_hold(adm.host_of("ws_1_old") == Some("salix:run1"), "host_of matches workspace_was")
+  test_hold(adm.relays() == ["https://r1.example", "https://r2.example", "https://r3.example"], "deduped relays")
+  test_hold(adm.route_policy() == Some("relay-first"), "relay-first when all runs agree")
+
+  // Owner admitted; non-owner and read-only refused.
+  let c_owner = make_cred(seed1, Some("k1"), "comma-member+jwt", "comma", "ws_1_old", peer, "u_alice", "member", "s1", 1700000050L, 1700000500L)
+  let c_other = make_cred(seed1, Some("k1"), "comma-member+jwt", "comma", "ws_1", peer, "u_bob", "member", "s2", 1700000050L, 1700000500L)
+  let c_ro = make_cred(seed1, Some("k1"), "comma-member+jwt", "comma", "ws_1", peer, "u_alice", "viewer", "s3", 1700000050L, 1700000500L)
+  let member = match adm.admit(c_owner, peer, t0) {
+    Ok(m) => m
+    Err(e) => panic("owner should be admitted: " + e)
+  }
+  test_hold(adm.admit(c_other, peer, t0) == Err("only this computer's owner may reach it"), "non-owner refused")
+  test_hold(adm.admit(c_ro, peer, t0) == Err("a read-only member may not reach this computer"), "read-only refused")
+  test_hold(adm.may_view(member, t0) && adm.may_control(member, t0), "owner may view and control")
+
+  // Drop run 1: starts 60s grace. New admissions refused immediately; existing connection still holds during grace.
+  adm.dropped(1L, GRACE_MS, t0)
+  test_hold(adm.is_dropped(1L), "run 1 marked dropped")
+  test_hold(adm.next_deadline_ms() == Some(t0 + GRACE_MS), "grace deadline armed at +60s")
+  test_hold(adm.admit(c_owner, peer, t0 + 1000L) == Err("credential is for another workspace"), "dropped run refuses new connections")
+  test_hold(adm.holds(member, t0 + GRACE_MS - 1L), "existing connection holds during grace")
+
+  // Advancing past grace expires run 1 and drops existing connection.
+  test_hold(!adm.step(t0 + GRACE_MS - 1L), "not expired 1ms before grace")
+  test_hold(adm.step(t0 + GRACE_MS), "expired at grace deadline")
+  test_hold(!adm.holds(member, t0 + GRACE_MS), "existing connection no longer holds after grace")
+
+  // Replacement run for same workspace immediately evicts dropped run and enforces new revocations.
+  adm.set(10L, Some(facts1), Some("salix:run10"), t0 + 70000L)
+  let m10 = match adm.admit(c_owner, peer, t0 + 70000L) {
+    Ok(m) => m
+    Err(e) => panic("re-admit failed: " + e)
+  }
+  adm.dropped(10L, GRACE_MS, t0 + 71000L)
+  let facts1_revoked = DeviceMeshFacts::{
+    workspace: "ws_1",
+    workspace_was: ["ws_1_old"],
+    grant_keys: [k1],
+    revocations: [Revocation::{ kind: "sub", id: "u_alice", at: 1700000060L }],
+    owner: "u_alice",
+    relay_urls: ["https://r1.example"],
+    route_policy: None,
+  }
+  adm.set(11L, Some(facts1_revoked), Some("salix:run11"), t0 + 72000L)
+  test_hold(!adm.holds(m10, t0 + 72000L), "replacement run immediately evicts dropped run and revokes")
+  test_hold(adm.route_policy() is None, "mixed route_policy yields None")
+
+  // Explicit logout (`set(run, None)`) drops immediately without grace.
+  adm.set(2L, None, None, t0 + 73000L)
+  test_hold(adm.host_of("ws_2") is None, "run 2 removed immediately")
+  adm.unlisten(lid)
+
+  // Sandbox `looks` mode: `STALE_MS = 180_000`, `may_view` true, `may_control` false.
+  let sandbox = DeviceMeshAdmissions::new(true, STALE_MS)
+  sandbox.set(1L, Some(facts1), None, t0)
+  let sm = match sandbox.admit(c_owner, peer, t0) {
+    Ok(m) => m
+    Err(e) => panic("sandbox admit failed: " + e)
+  }
+  test_hold(sandbox.may_view(sm, t0) && !sandbox.may_control(sm, t0), "sandbox allows view but not control")
+  test_hold(sandbox.next_deadline_ms() == Some(t0 + STALE_MS), "sandbox stale deadline at +180s")
+  test_hold(!sandbox.step(t0 + STALE_MS - 1L), "still valid 1ms before stale")
+  test_hold(sandbox.step(t0 + STALE_MS), "sandbox facts expire at STALE_MS")
+  test_hold(!sandbox.active() && !sandbox.holds(sm, t0 + STALE_MS), "sandbox inactive after stale")
+}
+
+test "routes: served_to_owner strict allowlist and header sanitization" {
+  // Allowed owner routes
+  test_hold(served_to_owner("GET", "/overview"), "GET /overview")
+  test_hold(served_to_owner("get", "/events?since=1"), "GET /events?since=1")
+  test_hold(served_to_owner("GET", "/sessions/s1/timeline"), "GET /sessions/:id/timeline")
+  test_hold(served_to_owner("GET", "/sessions/s1/widget-state"), "GET /sessions/:id/widget-state")
+  test_hold(served_to_owner("GET", "/threads/t1/entries"), "GET /threads/:id/entries")
+  test_hold(served_to_owner("GET", "/jobs/j1/log"), "GET /jobs/:id/log")
+  test_hold(served_to_owner("POST", "/sessions"), "POST /sessions")
+  test_hold(served_to_owner("POST", "/uploads/parts"), "POST /uploads/parts")
+  test_hold(served_to_owner("POST", "/sessions/s1/stop"), "POST /sessions/:id/stop")
+  test_hold(served_to_owner("POST", "/threads/t1/messages"), "POST /threads/:id/messages")
+  test_hold(served_to_owner("POST", "/jobs/j1/stop"), "POST /jobs/:id/stop")
+  test_hold(served_to_owner("PUT", "/threads/t1/closed-card"), "PUT /threads/:id/closed-card")
+  test_hold(served_to_owner("DELETE", "/sessions/s1"), "DELETE /sessions/:id")
+  test_hold(served_to_owner("DELETE", "/sessions/s1/archive"), "DELETE /sessions/:id/archive")
+  test_hold(served_to_owner("DELETE", "/threads/t1/archive"), "DELETE /threads/:id/archive")
+
+  // Admin & disallowed routes strictly denied
+  test_hold(!served_to_owner("GET", "/connects"), "admin /connects denied")
+  test_hold(!served_to_owner("POST", "/accounts"), "admin /accounts denied")
+  test_hold(!served_to_owner("POST", "/update"), "admin /update denied")
+  test_hold(!served_to_owner("GET", "/previews/p1"), "admin /previews denied")
+  test_hold(!served_to_owner("DELETE", "/threads/t1"), "DELETE /threads/:id denied")
+  test_hold(!served_to_owner("GET", "/sessions/../secrets"), "path traversal denied")
+  test_hold(!served_to_owner("PATCH", "/overview"), "unsupported method denied")
+
+  // Header sanitization strips hop-by-hop and internal station headers (case-insensitive)
+  let cleaned = sanitize_request_headers([
+    ("Accept", "text/event-stream"),
+    ("Connection", "keep-alive"),
+    ("Host", "evil.example"),
+    ("Content-Length", "999"),
+    ("X-Comma-Station-Viewer", "spoofed"),
+    ("x-ember-role", "admin"),
+    ("Accept-Language", "zh-CN"),
+  ])
+  test_hold(cleaned == [("Accept", "text/event-stream"), ("Accept-Language", "zh-CN")], "sanitized headers match")
+}
+
+test "server: full bidirectional comma/mesh/1 handshake, ping, routing, 64MiB cap, renewal, SSE cancel cleanup, and revocation kickout" {
+  let seed = seed_of(41)
+  let k = key_of(seed, Some("k1"))
+  let peer = "client_endpoint_hex_01"
+  let t0 = 1700000100000L
+
+  let admissions = DeviceMeshAdmissions::default()
+  let base_facts = DeviceMeshFacts::{
+    workspace: "ws_live",
+    workspace_was: [],
+    grant_keys: [k],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: ["https://relay.example"],
+    route_policy: None,
+  }
+  admissions.set(1L, Some(base_facts), Some("salix:inst1"), t0)
+
+  let mut sse_cleaned_up = 0
+  let mut last_host : Option[String] = None
+  let mut last_body = ""
+  let mut last_headers : Array[(String, String)] = []
+
+  let policy = ServerPolicy::{
+    ..device_server_policy(admissions, fn() -> Bool { true }, fn(req : HandledRequest) -> ServerReply {
+      last_host = req.host
+      last_body = req.body.to_bytes().to_string()
+      last_headers = req.headers
+      if req.clean_path == "/events" {
+        return ServerReply::Streaming(200, [("content-type", "text/event-stream")], fn() -> Unit {
+          sse_cleaned_up = sse_cleaned_up + 1
+        })
+      }
+      ServerReply::Buffered(200, [("content-type", "application/json")], ("{\"ok\":true,\"path\":\"" + req.clean_path + "\"}").to_bytes())
+    }),
+    max_body_bytes: 32,
+  }
+
+  let srv = MeshServerConn::new(peer, policy)
+
+  // 1. Control stream (stream 0): client sends Hello, server replies Welcome.
+  let c1 = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_live", peer, "u_owner", "member", "s1", 1700000050L, 1700000200L)
+  srv.accept_stream(0L)
+  let hello_bytes = encode_ok(mesh_control_json(MeshControl::Hello(c1)))
+  // Split across two chunks to test incremental framing.
+  srv.stream_data(0L, hello_bytes.slice(0, 7), false, t0)
+  test_hold(srv.take_actions().length() == 0, "waits for full hello frame")
+  srv.stream_data(0L, hello_bytes.slice(7, hello_bytes.length()), false, t0)
+  let hello_acts = srv.take_actions()
+  test_hold(hello_acts.length() == 1, "one welcome frame sent")
+  match hello_acts[0] {
+    ServerAction::SendBytes(sid, bytes) => {
+      test_hold(sid == 0L, "welcome on control stream 0")
+      let cr = MeshFrameReader::new()
+      cr.feed(bytes)
+      match cr.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_control_frame(j) == Ok(MeshControl::Welcome), "decoded Welcome")
+        _ => panic("expected Welcome frame")
+      }
+    }
+    _ => panic("expected SendBytes")
+  }
+
+  // 2. Request stream (stream 4): `/.mesh/ping` -> immediate 204.
+  srv.accept_stream(4L)
+  srv.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: MESH_PING_PATH, headers: [] })), true, t0)
+  let ping_acts = srv.take_actions()
+  test_hold(ping_acts.length() == 3, "stop recv + 204 response + finish")
+  match ping_acts[1] {
+    ServerAction::SendBytes(sid, bytes) => {
+      test_hold(sid == 4L, "ping response on stream 4")
+      let rr = MeshFrameReader::new()
+      rr.feed(bytes)
+      match rr.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_reply_frame(j) == Ok(MeshReply::Response(204, [])), "ping is 204")
+        _ => panic("expected 204 response")
+      }
+    }
+    _ => panic("expected SendBytes for ping")
+  }
+
+  // 3. Request stream (stream 8): allowed owner POST `/threads/t1/messages` with sanitized headers + body.
+  srv.accept_stream(8L)
+  let post_frame = encode_ok(mesh_request_json(MeshRequest::{
+    method: "POST",
+    path: "/threads/t1/messages?foo=1",
+    headers: [("content-type", "application/json"), ("x-comma-station-user", "fake"), ("host", "spoof")],
+  }))
+  srv.stream_data(8L, post_frame.concat("{\"text\":\"hi\"}".to_bytes()), true, t0)
+  let post_acts = srv.take_actions()
+  test_hold(post_acts.length() == 3, "response frame + body + finish")
+  test_hold(last_host == Some("salix:inst1"), "host propagated from admissions")
+  test_hold(last_body == "{\"text\":\"hi\"}", "body passed to handler")
+  test_hold(last_headers == [("content-type", "application/json")], "internal/hop headers stripped")
+
+  // 4. Admin route `/connects` -> early 403 Forbidden + StopRecv without reading body.
+  srv.accept_stream(12L)
+  srv.stream_data(12L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/connects", headers: [] })), false, t0)
+  let admin_acts = srv.take_actions()
+  test_hold(admin_acts[0] == ServerAction::StopRecv(12L, MESH_STREAM_CANCELLED), "early 403 stops recv before body")
+  match admin_acts[1] {
+    ServerAction::SendBytes(_, bytes) => {
+      let rr = MeshFrameReader::new()
+      rr.feed(bytes)
+      match rr.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_reply_frame(j) == Ok(MeshReply::Response(403, [("content-type", "application/json")])), "admin route blocked with 403")
+        _ => panic("expected 403 frame")
+      }
+    }
+    _ => panic("expected 403 SendBytes")
+  }
+
+  // 5. Request body exceeding `max_body_bytes` -> 413 Payload Too Large.
+  srv.accept_stream(16L)
+  let big_frame = encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads", headers: [] }))
+  srv.stream_data(16L, big_frame.concat("0123456789012345678901234567890123456789".to_bytes()), true, t0)
+  let big_acts = srv.take_actions()
+  test_hold(big_acts[0] == ServerAction::StopRecv(16L, MESH_STREAM_CANCELLED), "stops recv on oversized body")
+  match big_acts[1] {
+    ServerAction::SendBytes(_, bytes) => {
+      let rr = MeshFrameReader::new()
+      rr.feed(bytes)
+      match rr.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_reply_frame(j) == Ok(MeshReply::Response(413, [("content-type", "application/json")])), "oversized body gets 413")
+        _ => panic("expected 413 frame")
+      }
+    }
+    _ => panic("expected 413 SendBytes")
+  }
+
+  // 6. Streaming SSE `/events` -> push chunk -> client reset triggers cleanup hook (zero leak).
+  srv.accept_stream(20L)
+  srv.stream_data(20L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/events", headers: [] })), true, t0)
+  let sse_head = srv.take_actions()
+  test_hold(sse_head.length() == 1 && srv.open_stream_count() == 1, "SSE response opened and counted")
+  test_hold(srv.push_stream_chunk(20L, "data: hello\n\n".to_bytes()), "push SSE chunk succeeds")
+  let sse_chunk = srv.take_actions()
+  test_hold(sse_chunk == [ServerAction::SendBytes(20L, "data: hello\n\n".to_bytes())], "SSE chunk emitted")
+  srv.stream_reset(20L)
+  test_hold(sse_cleaned_up == 1 && srv.open_stream_count() == 0, "SSE cleanup hook fired on stream reset")
+  test_hold(!srv.push_stream_chunk(20L, "data: late\n\n".to_bytes()), "no writes after cleanup")
+
+  // 7. Credential renewal on control stream (stream 0).
+  let c2 = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_live", peer, "u_owner", "member", "s2", 1700000150L, 1700000500L)
+  srv.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Credential(c2))), false, t0 + 50000L)
+  let renew_acts = srv.take_actions()
+  match renew_acts[0] {
+    ServerAction::SendBytes(0L, bytes) => {
+      let cr = MeshFrameReader::new()
+      cr.feed(bytes)
+      match cr.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_control_frame(j) == Ok(MeshControl::Renewed), "decoded Renewed")
+        _ => panic("expected Renewed frame")
+      }
+    }
+    _ => panic("expected Renewed SendBytes")
+  }
+
+  // 8. Open another SSE stream, then revoke owner -> `check_admission` kicks connection and cleans up SSE!
+  srv.accept_stream(24L)
+  srv.stream_data(24L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/events", headers: [] })), true, t0 + 60000L)
+  let _ = srv.take_actions()
+  test_hold(srv.open_stream_count() == 1, "second SSE open")
+  admissions.set(1L, Some(DeviceMeshFacts::{ ..base_facts, revocations: [Revocation::{ kind: "sid", id: "s2", at: 1700000160L }] }), Some("salix:inst1"), t0 + 61000L)
+  test_hold(!srv.check_admission(t0 + 61000L), "check_admission detects revocation")
+  test_hold(srv.is_closed() && srv.open_stream_count() == 0 && sse_cleaned_up == 2, "revocation closes conn and cleans up active SSE")
+  let kick_acts = srv.take_actions()
+  test_hold(kick_acts == [ServerAction::CloseConn(MESH_CLOSE_REVOKED, "credential_revoked")], "close code 3 credential_revoked")
+}
+
+test "salix_relay: incoming/outgoing routing, broadcast fallback, LRU eviction, and detach route purge" {
+  let hub = SalixRelayHub::with_limits("ep_self", 2)
+
+  // Nothing attached -> outgoing drops cleanly.
+  test_hold(hub.outgoing("peer_a", "pkt".to_bytes()).length() == 0, "drops when no connections attached")
+
+  hub.attach(10L)
+  hub.attach(20L)
+  test_hold(hub.attached_count() == 2, "two Salix connections attached")
+
+  // Unknown peer broadcasts to all attached connections.
+  let bcast = hub.outgoing("peer_a", "hello".to_bytes())
+  test_hold(bcast.length() == 2 && bcast[0].via_id == 10L && bcast[1].via_id == 20L, "broadcasts unknown peer")
+
+  // Incoming from peer_a on via 20 learns route -> subsequent outgoing goes only to via 20.
+  let in_pkt = hub.incoming("peer_a", "syn".to_bytes(), 20L)
+  test_hold(in_pkt == SalixRelayPacket::{ peer: "peer_a", data: "syn".to_bytes() }, "salixIn packet returned")
+  let directed = hub.outgoing("peer_a", "ack".to_bytes())
+  test_hold(directed == [SalixWsOutbound::{ via_id: 20L, to: "peer_a", data: "ack".to_bytes() }], "routed to last-heard via")
+
+  // LRU eviction when max_routes (2) exceeded: peer_a refreshed, peer_b added, peer_c evicts oldest (peer_b? no: order is peer_a, peer_b -> peer_c evicts peer_a).
+  let _ = hub.incoming("peer_b", "1".to_bytes(), 10L)
+  let _ = hub.incoming("peer_c", "2".to_bytes(), 10L)
+  test_hold(hub.route_count() == 2, "bounded to max_routes=2")
+  test_hold(hub.route_for("peer_a") is None && hub.route_for("peer_b") == Some(10L) && hub.route_for("peer_c") == Some(10L), "oldest route evicted")
+
+  // Batch pump_outgoing dispatches multiple packets.
+  let pumped = hub.pump_outgoing([
+    SalixRelayPacket::{ peer: "peer_b", data: "p1".to_bytes() },
+    SalixRelayPacket::{ peer: "peer_c", data: "p2".to_bytes() },
+  ])
+  test_hold(pumped.length() == 2 && pumped[0].via_id == 10L && pumped[1].via_id == 10L, "batch pump routed")
+
+  // detach purges routes pointing to via 10.
+  hub.detach(10L)
+  test_hold(hub.attached_count() == 1 && hub.route_count() == 0, "detach purges routes for via 10")
+}
+
+test "gone: QuietWatcher detects quiet open stream and SupersededTracker tracks reconnects" {
+  let qw = QuietWatcher::new(10L, QUIET_MS, QUIET_LOOK_MS)
+  // Not busy -> never probes.
+  for _ in 0..<10 {
+    test_hold(!qw.tick(10L, false), "idle connection not probed")
+  }
+  // Busy with advancing rx_packets -> never probes.
+  test_hold(!qw.tick(11L, true), "rx advanced resets quiet")
+  // Busy with static rx_packets -> probes after 6 ticks (30s / 5s).
+  for _ in 0..<5 {
+    test_hold(!qw.tick(11L, true), "not yet 30s quiet")
+  }
+  test_hold(qw.tick(11L, true), "probes at 30s quiet")
+  test_hold(!qw.tick(11L, true), "does not double-probe while asking")
+  qw.probe_done(12L)
+  test_hold(!qw.tick(12L, true), "counter reset after probe_done")
+
+  let sup = SupersededTracker::new()
+  test_hold(sup.arrived("dev_1", 100L) == [], "first conn has no older peers")
+  test_hold(sup.arrived("dev_1", 101L) == [100L], "second conn probes first")
+  test_hold(sup.count_for("dev_1") == 2, "two open conns")
+  sup.closed("dev_1", 100L)
+  test_hold(sup.count_for("dev_1") == 1, "closed conn forgotten")
+  sup.closed("dev_1", 101L)
+  test_hold(sup.count_for("dev_1") == 0, "device entry cleaned when empty")
+}
+
+test "server: refused hello, expired request, protocol error, sandbox looks 403, and station_removed 410" {
+  let seed = seed_of(61)
+  let bad_seed = seed_of(62)
+  let k = key_of(seed, Some("k1"))
+  let peer = "client_peer_edge"
+  let t0 = 1700000100000L
+
+  let admissions = DeviceMeshAdmissions::new(true, STALE_MS)
+  let facts = DeviceMeshFacts::{
+    workspace: "ws_sb",
+    workspace_was: [],
+    grant_keys: [k],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  admissions.set(1L, Some(facts), None, t0)
+
+  // 1. Refused hello (bad signature) sends Refused + FinishStream, and refuses subsequent requests.
+  let srv_bad = MeshServerConn::new(peer, device_server_policy(admissions, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Buffered(200, [], Bytes::new(0))
+  }))
+  srv_bad.accept_stream(0L)
+  let bad_cred = make_cred(bad_seed, Some("k1"), "comma-member+jwt", "comma", "ws_sb", peer, "u_owner", "member", "s1", 1700000050L, 1700000500L)
+  srv_bad.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(bad_cred))), false, t0)
+  let bad_acts = srv_bad.take_actions()
+  test_hold(bad_acts.length() == 3 && bad_acts[1] == ServerAction::FinishStream(0L) && bad_acts[2] == ServerAction::StopRecv(0L, MESH_STREAM_CANCELLED), "refused hello finishes and stops recv on control stream")
+  match bad_acts[0] {
+    ServerAction::SendBytes(0L, bytes) => {
+      let r = MeshFrameReader::new()
+      r.feed(bytes)
+      match r.next_frame() {
+        Ok(MeshRead::Frame(j)) => {
+          match mesh_control_frame(j) {
+            Ok(MeshControl::Refused(code, _)) => test_hold(code == "unauthorized", "refused code unauthorized")
+            _ => panic("expected Refused")
+          }
+        }
+        _ => panic("expected Refused frame")
+      }
+    }
+    _ => panic("expected Refused SendBytes")
+  }
+  srv_bad.accept_stream(4L)
+  srv_bad.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  let unauth_acts = srv_bad.take_actions()
+  match unauth_acts[1] {
+    ServerAction::SendBytes(4L, bytes) => {
+      let r = MeshFrameReader::new()
+      r.feed(bytes)
+      match r.next_frame() {
+        Ok(MeshRead::Frame(j)) => {
+          match mesh_reply_frame(j) {
+            Ok(MeshReply::Failed(e)) => test_hold(e.code == "unauthorized", "request after refused hello gets unauthorized")
+            _ => panic("expected Failed reply")
+          }
+        }
+        _ => panic("expected error frame")
+      }
+    }
+    _ => panic("expected SendBytes")
+  }
+
+  // 2. Non-hello first control frame closes connection with MESH_CLOSE_PROTOCOL (2).
+  let srv_proto = MeshServerConn::new(peer, device_server_policy(admissions, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Buffered(200, [], Bytes::new(0))
+  }))
+  srv_proto.accept_stream(0L)
+  srv_proto.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Credential(bad_cred))), false, t0)
+  test_hold(srv_proto.is_closed(), "protocol violation closes connection")
+  test_hold(srv_proto.take_actions() == [ServerAction::CloseConn(MESH_CLOSE_PROTOCOL, "protocol")], "close code 2 protocol")
+
+  // 3. Sandbox `looks=true` blocks `/overview` with 403 (early), and expired credential returns `credential_expired`.
+  let srv_sb = MeshServerConn::new(peer, device_server_policy(admissions, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Buffered(200, [], Bytes::new(0))
+  }))
+  srv_sb.accept_stream(0L)
+  let ok_cred = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_sb", peer, "u_owner", "member", "s1", 1700000050L, 1700000200L)
+  srv_sb.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_sb.take_actions()
+  srv_sb.accept_stream(4L)
+  srv_sb.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  let sb_acts = srv_sb.take_actions()
+  test_hold(sb_acts[0] == ServerAction::StopRecv(4L, MESH_STREAM_CANCELLED), "sandbox early 403 stops recv")
+  match sb_acts[1] {
+    ServerAction::SendBytes(4L, bytes) => {
+      let r = MeshFrameReader::new()
+      r.feed(bytes)
+      match r.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_reply_frame(j) == Ok(MeshReply::Response(403, [("content-type", "application/json")])), "sandbox looks returns 403 for /overview")
+        _ => panic("expected 403")
+      }
+    }
+    _ => panic("expected SendBytes")
+  }
+  srv_sb.accept_stream(8L)
+  srv_sb.stream_data(8L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, 1700000200000L)
+  let exp_acts = srv_sb.take_actions()
+  match exp_acts[1] {
+    ServerAction::SendBytes(8L, bytes) => {
+      let r = MeshFrameReader::new()
+      r.feed(bytes)
+      match r.next_frame() {
+        Ok(MeshRead::Frame(j)) => {
+          match mesh_reply_frame(j) {
+            Ok(MeshReply::Failed(e)) => test_hold(e.code == "credential_expired", "expired cred returns credential_expired")
+            _ => panic("expected Failed")
+          }
+        }
+        _ => panic("expected error frame")
+      }
+    }
+    _ => panic("expected SendBytes")
+  }
+
+  // 4. Station mode (`device_mode = false`) returns 410 when `station_removed` is true.
+  let mut removed = false
+  let st_policy = ServerPolicy::{
+    device_mode: false,
+    looks: false,
+    station_up: fn() -> Bool { true },
+    station_removed: fn() -> Bool { removed },
+    verify: fn(cred : String, p : String, now_ms : Int64) -> Result[ServerAdmission, MeshError] {
+      match verify_member(cred, [k], ["ws_sb"], p, [], comma_accepted(), now_ms / 1000L) {
+        Ok(a) => Ok(ServerAdmission::{ admitted: a, expires_at_ms: a.exp * 1000L })
+        Err(e) => Err(MeshError::new("unauthorized", e))
+      }
+    },
+    holds: fn(_, _) -> Bool { true },
+    host_of: fn(_) -> Option[String] { None },
+    is_pre_allowlist_path: fn(_, _) -> Bool { false },
+    before_allowlist: fn(_) -> Option[ServerReply] { None },
+    handle: fn(_) -> ServerReply { ServerReply::Buffered(200, [], "ok".to_bytes()) },
+    max_body_bytes: MESH_MAX_BODY_BYTES,
+    inbound_budget: None,
+  }
+  let srv_st = MeshServerConn::new(peer, st_policy)
+  srv_st.accept_stream(0L)
+  srv_st.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_st.take_actions()
+  removed = true
+  srv_st.accept_stream(4L)
+  srv_st.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/connects", headers: [] })), true, t0)
+  let rem_acts = srv_st.take_actions()
+  match rem_acts[0] {
+    ServerAction::SendBytes(4L, bytes) => {
+      let r = MeshFrameReader::new()
+      r.feed(bytes)
+      match r.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_reply_frame(j) == Ok(MeshReply::Response(410, [("content-type", "application/json")])), "station_removed returns 410")
+        _ => panic("expected 410")
+      }
+    }
+    _ => panic("expected SendBytes")
+  }
+}
+
+test "R2 P1-1 & P2-10: admit/holds enforce grace and looks expiry without step(), rename eviction, and exp overflow guard" {
+  let seed = seed_of(71)
+  let k = key_of(seed, Some("k1"))
+  let peer = "peer_p1_1"
+  let t0 = 1700000100000L
+
+  // 1. Grace period expires in holds() WITHOUT calling step().
+  let adm = DeviceMeshAdmissions::default()
+  let f1 = DeviceMeshFacts::{
+    workspace: "ws_v1",
+    workspace_was: ["ws_v0"],
+    grant_keys: [k],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  adm.set(1L, Some(f1), None, t0)
+  let cred = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_v1", peer, "u_owner", "member", "s1", 1700000050L, 1700000900L)
+  let m = match adm.admit(cred, peer, t0) {
+    Ok(a) => a
+    Err(e) => panic("admit failed: " + e)
+  }
+  adm.dropped(1L, GRACE_MS, t0)
+  test_hold(adm.holds(m, t0 + GRACE_MS - 1L), "holds 1ms before grace without step")
+  test_hold(!adm.holds(m, t0 + GRACE_MS), "holds returns false at 60s grace without calling step()")
+  test_hold(!adm.active(), "expired dropped run cleaned up lazily")
+
+  // 2. Sandbox looks expires in admit() WITHOUT calling step().
+  let sb = DeviceMeshAdmissions::new(true, STALE_MS)
+  sb.set(2L, Some(f1), None, t0)
+  test_hold(sb.admit(cred, peer, t0 + STALE_MS - 1L) is Ok(_), "sandbox admits 1ms before stale")
+  test_hold(sb.admit(cred, peer, t0 + STALE_MS) == Err("this computer is in no workspace"), "sandbox refuses at 180s without calling step()")
+
+  // 3. Replacement run after workspace rename evicts old dropped run via workspace_ids overlap.
+  let adm2 = DeviceMeshAdmissions::default()
+  adm2.set(10L, Some(f1), None, t0)
+  let m2 = match adm2.admit(cred, peer, t0) {
+    Ok(a) => a
+    Err(e) => panic("admit2 failed: " + e)
+  }
+  adm2.dropped(10L, GRACE_MS, t0 + 1000L)
+  let f_renamed_revoked = DeviceMeshFacts::{
+    workspace: "ws_v2",
+    workspace_was: ["ws_v0", "ws_v1"],
+    grant_keys: [k],
+    revocations: [Revocation::{ kind: "sub", id: "u_owner", at: 1700000060L }],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  adm2.set(11L, Some(f_renamed_revoked), None, t0 + 2000L)
+  test_hold(!adm2.holds(m2, t0 + 2000L), "renamed replacement run evicts dropped run and enforces revocation")
+
+  // 4. P2-10: exp overflow guard in verify_member and exp_to_ms.
+  let huge_cred = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_v1", peer, "u_owner", "member", "s1", 1700000050L, MAX_EXP_SEC + 1L)
+  test_hold(verify_member(huge_cred, [k], ["ws_v1"], peer, [], comma_accepted(), 1700000100L) == Err("malformed credential"), "huge exp rejected")
+  test_hold(exp_to_ms(MAX_EXP_SEC + 999999L) == MAX_EXP_SEC * 1000L, "exp_to_ms saturates cleanly without overflow")
+}
+
+test "R2 P1-2, P1-3, P2-1, P2-2: control_closed after refusal, before_allowlist in looks sandbox, header >64KiB reset" {
+  let seed = seed_of(72)
+  let bad_seed = seed_of(73)
+  let k = key_of(seed, Some("k1"))
+  let peer = "peer_p1_2"
+  let t0 = 1700000100000L
+
+  let sb_adm = DeviceMeshAdmissions::new(true, STALE_MS)
+  let facts = DeviceMeshFacts::{
+    workspace: "ws_s",
+    workspace_was: [],
+    grant_keys: [k],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }
+  sb_adm.set(1L, Some(facts), None, t0)
+
+  let ok_cred = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_s", peer, "u_owner", "member", "s1", 1700000050L, 1700000500L)
+  let bad_cred = make_cred(bad_seed, Some("k1"), "comma-member+jwt", "comma", "ws_s", peer, "u_owner", "member", "s1", 1700000050L, 1700000500L)
+
+  // P1-2a: After Hello is refused, sending a valid Credential on control stream emits ZERO actions.
+  let srv1 = MeshServerConn::new(peer, device_server_policy(sb_adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Buffered(200, [], Bytes::new(0))
+  }))
+  srv1.accept_stream(0L)
+  srv1.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(bad_cred))), false, t0)
+  let h_acts = srv1.take_actions()
+  test_hold(h_acts.length() == 3 && h_acts[1] == ServerAction::FinishStream(0L) && h_acts[2] == ServerAction::StopRecv(0L, MESH_STREAM_CANCELLED), "refused hello finishes and stops recv")
+  srv1.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Credential(ok_cred))), false, t0 + 100L)
+  test_hold(srv1.take_actions().length() == 0, "no frames processed or sent after control stream refused")
+
+  // P1-3 & P2-2: Sandbox `looks=true` with `before_allowlist` serves `/screens/1` as Streaming, blocks `/overview` with 403,
+  // and refused renewal resets active streaming response + invokes cleanup hook + closes control stream.
+  let mut screen_cleaned = 0
+  let sb_policy = ServerPolicy::{
+    ..device_server_policy(sb_adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+      ServerReply::Buffered(200, [], "normal".to_bytes())
+    }),
+    is_pre_allowlist_path: fn(_m : String, p : String) -> Bool { p.starts_with("/screens/") },
+    before_allowlist: fn(req : HandledRequest) -> Option[ServerReply] {
+      if req.clean_path.starts_with("/screens/") {
+        return Some(ServerReply::Streaming(200, [("content-type", "application/octet-stream")], fn() -> Unit {
+          screen_cleaned = screen_cleaned + 1
+        }))
+      }
+      None
+    },
+  }
+  let srv2 = MeshServerConn::new(peer, sb_policy)
+  srv2.accept_stream(0L)
+  srv2.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv2.take_actions()
+
+  // `/screens/1` allowed via before_allowlist in looks sandbox!
+  srv2.accept_stream(4L)
+  srv2.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/screens/1", headers: [] })), true, t0)
+  let sc_acts = srv2.take_actions()
+  test_hold(sc_acts.length() == 1 && srv2.open_stream_count() == 1, "sandbox screen stream opened via before_allowlist")
+
+  // `/overview` still 403 in looks sandbox!
+  srv2.accept_stream(8L)
+  srv2.stream_data(8L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  let ov_acts = srv2.take_actions()
+  test_hold(ov_acts[0] == ServerAction::StopRecv(8L, MESH_STREAM_CANCELLED), "sandbox /overview early 403")
+  match ov_acts[1] {
+    ServerAction::SendBytes(8L, bytes) => {
+      let r = MeshFrameReader::new()
+      r.feed(bytes)
+      match r.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_reply_frame(j) == Ok(MeshReply::Response(403, [("content-type", "application/json")])), "sandbox /overview is 403")
+        _ => panic("expected 403")
+      }
+    }
+    _ => panic("expected SendBytes")
+  }
+
+  // Refused Credential renewal resets active stream 4, cleans up SSE/screen hook, and ignores subsequent control frames.
+  srv2.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Credential(bad_cred))), false, t0 + 500L)
+  let ren_acts = srv2.take_actions()
+  test_hold(ren_acts.length() == 4, "Refused + FinishStream + StopRecv + ResetStream(4)")
+  test_hold(ren_acts[1] == ServerAction::FinishStream(0L) && ren_acts[2] == ServerAction::StopRecv(0L, MESH_STREAM_CANCELLED), "control stream finished on refused renewal")
+  test_hold(ren_acts[3] == ServerAction::ResetStream(4L, MESH_STREAM_CANCELLED), "active streaming request reset on refused renewal")
+  test_hold(screen_cleaned == 1 && srv2.open_stream_count() == 0, "screen cleanup ran on refused renewal")
+  srv2.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Credential(ok_cred))), false, t0 + 600L)
+  test_hold(srv2.take_actions().length() == 0, "subsequent control frame ignored after refused renewal")
+
+  // P2-1: Response header > 64 KiB fails encoding -> ResetStream(PROTOCOL) + StopRecv(PROTOCOL), no body/FIN.
+  let huge_sb = StringBuilder::new()
+  for _ in 0..<70000 {
+    huge_sb.write_byte(97 as Byte)
+  }
+  let huge_val = huge_sb.to_string()
+  let normal_adm = DeviceMeshAdmissions::default()
+  normal_adm.set(1L, Some(facts), None, t0)
+  let srv3 = MeshServerConn::new(peer, device_server_policy(normal_adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Buffered(200, [("x-huge", huge_val)], "body".to_bytes())
+  }))
+  srv3.accept_stream(0L)
+  srv3.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv3.take_actions()
+  srv3.accept_stream(4L)
+  srv3.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(srv3.take_actions() == [ServerAction::ResetStream(4L, MESH_STREAM_PROTOCOL), ServerAction::StopRecv(4L, MESH_STREAM_PROTOCOL)], "oversized response headers reset stream without body/FIN")
+}
+
+test "R2 P1-4 & P2-9: multi-chunk ReadingBody, malformed frames, control stream reset/second hello, finish_stream, connection_closed, and full pump_outgoing" {
+  let seed = seed_of(74)
+  let k = key_of(seed, Some("k1"))
+  let peer = "peer_p1_4"
+  let t0 = 1700000100000L
+
+  let adm = DeviceMeshAdmissions::default()
+  adm.set(1L, Some(DeviceMeshFacts::{
+    workspace: "ws_mc",
+    workspace_was: [],
+    grant_keys: [k],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }), None, t0)
+  let ok_cred = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_mc", peer, "u_owner", "member", "s1", 1700000050L, 1700000500L)
+
+  let mut got_body = ""
+  let mut sse_cleanups = 0
+  let policy = ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(req : HandledRequest) -> ServerReply {
+      if req.clean_path == "/events" {
+        return ServerReply::Streaming(200, [("content-type", "text/event-stream")], fn() -> Unit {
+          sse_cleanups = sse_cleanups + 1
+        })
+      }
+      got_body = req.body.to_bytes().to_string()
+      ServerReply::Buffered(200, [], "ok".to_bytes())
+    }),
+    max_body_bytes: 10,
+  }
+  let srv = MeshServerConn::new(peer, policy)
+  srv.accept_stream(0L)
+  srv.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv.take_actions()
+
+  // 1. Multi-chunk ReadingBody (3 chunks, total 9 <= 10) concatenates cleanly.
+  srv.accept_stream(4L)
+  srv.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads", headers: [] })), false, t0)
+  srv.stream_data(4L, "abc".to_bytes(), false, t0)
+  srv.stream_data(4L, "def".to_bytes(), false, t0)
+  test_hold(srv.take_actions().length() == 0, "waits for fin on multi-chunk body")
+  srv.stream_data(4L, "ghi".to_bytes(), true, t0)
+  let mc_acts = srv.take_actions()
+  test_hold(mc_acts.length() == 3 && got_body == "abcdefghi", "multi-chunk body concatenated")
+
+  // 2. Multi-chunk ReadingBody overflowing max_body_bytes (10) on second chunk -> 413 + StopRecv.
+  srv.accept_stream(8L)
+  srv.stream_data(8L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads", headers: [] })), false, t0)
+  srv.stream_data(8L, "123456".to_bytes(), false, t0)
+  test_hold(srv.take_actions().length() == 0, "under limit after chunk 1")
+  srv.stream_data(8L, "78901".to_bytes(), false, t0)
+  let ov_acts = srv.take_actions()
+  test_hold(ov_acts[0] == ServerAction::StopRecv(8L, MESH_STREAM_CANCELLED), "stops recv on chunk 2 overflow")
+  match ov_acts[1] {
+    ServerAction::SendBytes(8L, bytes) => {
+      let r = MeshFrameReader::new()
+      r.feed(bytes)
+      match r.next_frame() {
+        Ok(MeshRead::Frame(j)) => test_hold(mesh_reply_frame(j) == Ok(MeshReply::Response(413, [("content-type", "application/json")])), "multi-chunk overflow gets 413")
+        _ => panic("expected 413")
+      }
+    }
+    _ => panic("expected SendBytes")
+  }
+
+  // 3. Malformed request frames: truncated EOF, >64 KiB frame, non-JSON, missing `type`, >128 headers.
+  // 3a. Truncated frame EOF -> ResetStream(PROTOCOL) + StopRecv(PROTOCOL)
+  srv.accept_stream(12L)
+  let trunc = Bytes::new(6)
+  trunc[3] = 20.to_byte()
+  srv.stream_data(12L, trunc, true, t0)
+  test_hold(srv.take_actions() == [ServerAction::ResetStream(12L, MESH_STREAM_PROTOCOL), ServerAction::StopRecv(12L, MESH_STREAM_PROTOCOL)], "truncated frame resets stream")
+
+  // 3b. > 64 KiB frame length header -> ResetStream(PROTOCOL) + StopRecv(PROTOCOL)
+  srv.accept_stream(16L)
+  let big_len = Bytes::new(4)
+  big_len[1] = 1.to_byte()
+  big_len[3] = 1.to_byte()
+  srv.stream_data(16L, big_len, false, t0)
+  test_hold(srv.take_actions() == [ServerAction::ResetStream(16L, MESH_STREAM_PROTOCOL), ServerAction::StopRecv(16L, MESH_STREAM_PROTOCOL)], "oversized frame resets stream")
+
+  // 3c. Non-JSON frame
+  srv.accept_stream(20L)
+  let bad_json = Bytes::new(7)
+  bad_json[3] = 3.to_byte()
+  bad_json[4] = 123.to_byte()
+  bad_json[5] = 33.to_byte()
+  bad_json[6] = 125.to_byte()
+  srv.stream_data(20L, bad_json, true, t0)
+  test_hold(srv.take_actions() == [ServerAction::ResetStream(20L, MESH_STREAM_PROTOCOL), ServerAction::StopRecv(20L, MESH_STREAM_PROTOCOL)], "non-JSON frame resets stream")
+
+  // 3d. Missing `type`
+  srv.accept_stream(24L)
+  srv.stream_data(24L, encode_ok(base_codec::json_obj([("foo", base_codec::json_str("bar"))])), true, t0)
+  test_hold(srv.take_actions() == [ServerAction::ResetStream(24L, MESH_STREAM_PROTOCOL), ServerAction::StopRecv(24L, MESH_STREAM_PROTOCOL)], "missing type resets stream")
+
+  // 3e. > 128 headers
+  let too_many : Array[(String, String)] = []
+  for i in 0..<129 {
+    too_many.push(("x-h-" + i.to_string(), "1"))
+  }
+  srv.accept_stream(28L)
+  srv.stream_data(28L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: too_many })), true, t0)
+  test_hold(srv.take_actions() == [ServerAction::ResetStream(28L, MESH_STREAM_PROTOCOL), ServerAction::StopRecv(28L, MESH_STREAM_PROTOCOL)], ">128 headers resets stream")
+
+  // 4. `finish_stream()` cleanly finishes SSE and runs cleanup; `connection_closed()` cleans remaining SSE.
+  srv.accept_stream(32L)
+  srv.stream_data(32L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/events", headers: [] })), true, t0)
+  let _ = srv.take_actions()
+  test_hold(srv.finish_stream(32L), "finish_stream returns true")
+  test_hold(srv.take_actions() == [ServerAction::FinishStream(32L)] && sse_cleanups == 1 && srv.open_stream_count() == 0, "finish_stream emits FIN and cleans up")
+
+  srv.accept_stream(36L)
+  srv.stream_data(36L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/events", headers: [] })), true, t0)
+  let _ = srv.take_actions()
+  srv.connection_closed()
+  test_hold(srv.is_closed() && sse_cleanups == 2 && srv.open_stream_count() == 0, "connection_closed cleans all SSE streams")
+
+  // 5. Control stream edge cases: `version != 1`, second `hello`, and `stream_reset(control_stream)`.
+  let srv_v2 = MeshServerConn::new(peer, policy)
+  srv_v2.accept_stream(0L)
+  srv_v2.stream_data(0L, encode_ok(base_codec::json_obj([
+    ("type", base_codec::json_str("hello")),
+    ("version", base_codec::json_int(2)),
+    ("credential", base_codec::json_str(ok_cred)),
+  ])), false, t0)
+  test_hold(srv_v2.is_closed() && srv_v2.take_actions() == [ServerAction::CloseConn(MESH_CLOSE_PROTOCOL, "protocol")], "version != 1 closes conn")
+
+  let srv_dup = MeshServerConn::new(peer, policy)
+  srv_dup.accept_stream(0L)
+  srv_dup.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_dup.take_actions()
+  srv_dup.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  test_hold(srv_dup.is_closed() && srv_dup.take_actions() == [ServerAction::CloseConn(MESH_CLOSE_PROTOCOL, "protocol")], "second hello closes conn")
+
+  let srv_rst = MeshServerConn::new(peer, policy)
+  srv_rst.accept_stream(0L)
+  srv_rst.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_rst.take_actions()
+  srv_rst.stream_reset(0L)
+  test_hold(srv_rst.is_closed() && srv_rst.take_actions() == [ServerAction::CloseConn(MESH_CLOSE_PROTOCOL, "protocol")], "control stream reset closes conn")
+
+  // 6. P2-9: `pump_outgoing` delivers all packets (> SALIX_RELAY_BATCH) without silent truncation.
+  let hub = SalixRelayHub::new("ep_self")
+  hub.attach(1L)
+  let pkts : Array[SalixRelayPacket] = []
+  for i in 0..<80 {
+    pkts.push(SalixRelayPacket::{ peer: "p_" + i.to_string(), data: "x".to_bytes() })
+  }
+  test_hold(hub.pump_outgoing(pkts).length() == 80, "pump_outgoing does not truncate past SALIX_RELAY_BATCH")
+}
+
+test "B-2C-1 #9646 P2 regressions: control_closed stream_reset, re-entrant callback close, renewal refusal on in-flight request streams" {
+  let seed = seed_of(77)
+  let bad_seed = seed_of(78)
+  let k = key_of(seed, Some("k1"))
+  let peer = "peer_9646_p2"
+  let t0 = 1700000100000L
+
+  let adm = DeviceMeshAdmissions::default()
+  adm.set(1L, Some(DeviceMeshFacts::{
+    workspace: "ws_p2",
+    workspace_was: [],
+    grant_keys: [k],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }), None, t0)
+  let ok_cred = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_p2", peer, "u_owner", "member", "s1", 1700000050L, 1700000500L)
+  let bad_cred = make_cred(bad_seed, Some("k1"), "comma-member+jwt", "comma", "ws_p2", peer, "u_owner", "member", "s1", 1700000050L, 1700000500L)
+
+  // P2-a: After control stream is refused (`control_closed == true`), a subsequent `stream_reset(0)`
+  // must return cleanly without emitting `CloseConn(MESH_CLOSE_PROTOCOL, "protocol")`.
+  let srv_a = MeshServerConn::new(peer, device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Buffered(200, [], Bytes::new(0))
+  }))
+  srv_a.accept_stream(0L)
+  srv_a.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(bad_cred))), false, t0)
+  let _ = srv_a.take_actions()
+  srv_a.stream_reset(0L)
+  test_hold(!srv_a.is_closed(), "stream_reset on already-closed control stream must not close conn")
+  test_hold(srv_a.take_actions().length() == 0, "stream_reset on already-closed control stream emits zero actions")
+
+  // P2-b: Re-entrant `connection_closed()` inside `verify`, `holds`, `before_allowlist`, and `handle`
+  // callbacks must prevent any subsequent response/welcome/error actions from being emitted.
+  let srv_verify_slot : Array[MeshServerConn] = []
+  let srv_v = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+      ServerReply::Buffered(200, [], Bytes::new(0))
+    }),
+    verify: fn(cred : String, p : String, ts : Int64) -> Result[ServerAdmission, MeshError] {
+      srv_verify_slot[0].connection_closed()
+      match adm.admit(cred, p, ts) {
+        Ok(a) => Ok(ServerAdmission::{ admitted: a, expires_at_ms: exp_to_ms(a.exp) })
+        Err(e) => Err(MeshError::new("unauthorized", e))
+      }
+    },
+  })
+  srv_verify_slot.push(srv_v)
+  srv_v.accept_stream(0L)
+  srv_v.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  test_hold(srv_v.is_closed() && srv_v.take_actions().length() == 0, "re-entrant close inside verify emits no Welcome")
+
+  let srv_handle_slot : Array[MeshServerConn] = []
+  let srv_h = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+      srv_handle_slot[0].connection_closed()
+      ServerReply::Buffered(200, [], "should-not-send".to_bytes())
+    }),
+  })
+  srv_handle_slot.push(srv_h)
+  srv_h.accept_stream(0L)
+  srv_h.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_h.take_actions()
+  srv_h.accept_stream(4L)
+  srv_h.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(srv_h.is_closed() && srv_h.take_actions().length() == 0, "re-entrant close inside handle emits no Response")
+
+  let srv_holds_slot : Array[MeshServerConn] = []
+  let srv_ho = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+      ServerReply::Buffered(200, [], "ok".to_bytes())
+    }),
+    holds: fn(a : Admitted, ts : Int64) -> Bool {
+      srv_holds_slot[0].connection_closed()
+      adm.holds(a, ts)
+    },
+  })
+  srv_holds_slot.push(srv_ho)
+  srv_ho.accept_stream(0L)
+  srv_ho.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_ho.take_actions()
+  srv_ho.accept_stream(4L)
+  srv_ho.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(srv_ho.is_closed() && srv_ho.take_actions().length() == 0, "re-entrant close inside holds emits no actions")
+
+  let srv_pre_slot : Array[MeshServerConn] = []
+  let srv_pre = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+      ServerReply::Buffered(200, [], "ok".to_bytes())
+    }),
+    is_pre_allowlist_path: fn(_, p : String) -> Bool { p == "/pre" },
+    before_allowlist: fn(_) -> Option[ServerReply] {
+      srv_pre_slot[0].connection_closed()
+      Some(ServerReply::Buffered(200, [], "pre".to_bytes()))
+    },
+  })
+  srv_pre_slot.push(srv_pre)
+  srv_pre.accept_stream(0L)
+  srv_pre.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_pre.take_actions()
+  srv_pre.accept_stream(4L)
+  srv_pre.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/pre", headers: [] })), true, t0)
+  test_hold(srv_pre.is_closed() && srv_pre.take_actions().length() == 0, "re-entrant close inside before_allowlist emits no actions")
+
+  // P2-c: Renewal refusal while non-streaming request streams are still in `ReadingFrame` or `ReadingBody`
+  // must emit `StopRecv` + `unauthorized` error frame + `FinishStream` instead of silently dropping them.
+  let srv_c = MeshServerConn::new(peer, device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Buffered(200, [], "ok".to_bytes())
+  }))
+  srv_c.accept_stream(0L)
+  srv_c.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_c.take_actions()
+  // Stream 4 is in ReadingFrame (accepted, no header yet).
+  srv_c.accept_stream(4L)
+  // Stream 8 is in ReadingBody (request frame received, waiting for body FIN).
+  srv_c.accept_stream(8L)
+  srv_c.stream_data(8L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads", headers: [] })), false, t0)
+  let _ = srv_c.take_actions()
+
+  // Now refuse renewal on control stream 0.
+  srv_c.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Credential(bad_cred))), false, t0 + 100L)
+  let acts = srv_c.take_actions()
+  let mut stop_4 = false
+  let mut unauth_4 = false
+  let mut fin_4 = false
+  let mut stop_8 = false
+  let mut unauth_8 = false
+  let mut fin_8 = false
+  for a in acts {
+    match a {
+      ServerAction::StopRecv(4L, c) if c == MESH_STREAM_CANCELLED => stop_4 = true
+      ServerAction::FinishStream(4L) => fin_4 = true
+      ServerAction::SendBytes(4L, bytes) => {
+        let r = MeshFrameReader::new()
+        r.feed(bytes)
+        match r.next_frame() {
+          Ok(MeshRead::Frame(j)) =>
+          if mesh_reply_frame(j) == Ok(MeshReply::Failed(MeshError::new("unauthorized", "The credential was refused."))) {
+            unauth_4 = true
+          }
+          _ => ()
+        }
+      }
+      ServerAction::StopRecv(8L, c) if c == MESH_STREAM_CANCELLED => stop_8 = true
+      ServerAction::FinishStream(8L) => fin_8 = true
+      ServerAction::SendBytes(8L, bytes) => {
+        let r = MeshFrameReader::new()
+        r.feed(bytes)
+        match r.next_frame() {
+          Ok(MeshRead::Frame(j)) =>
+          if mesh_reply_frame(j) == Ok(MeshReply::Failed(MeshError::new("unauthorized", "The credential was refused."))) {
+            unauth_8 = true
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  test_hold(stop_4 && unauth_4 && fin_4, "ReadingFrame stream 4 receives StopRecv + unauthorized + FIN on renewal refusal")
+  test_hold(stop_8 && unauth_8 && fin_8, "ReadingBody stream 8 receives StopRecv + unauthorized + FIN on renewal refusal")
+
+  // R3 P2-4: re-entrant close returning ServerReply::Streaming must fire its cleanup hook immediately,
+  // and late/duplicate complete_request after renewal refusal must fire Streaming cleanup without emitting.
+  let mut reentrant_pre_cleaned = 0
+  let srv_pre2_slot : Array[MeshServerConn] = []
+  let srv_pre2 = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply { ServerReply::Buffered(200, [], Bytes::new(0)) }),
+    is_pre_allowlist_path: fn(_m, p) -> Bool { p == "/pre-sse" },
+    before_allowlist: fn(_req) -> Option[ServerReply] {
+      srv_pre2_slot[0].connection_closed()
+      Some(ServerReply::Streaming(200, [], fn() -> Unit { reentrant_pre_cleaned = reentrant_pre_cleaned + 1 }))
+    },
+  })
+  srv_pre2_slot.push(srv_pre2)
+  srv_pre2.accept_stream(0L)
+  srv_pre2.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_pre2.take_actions()
+  srv_pre2.accept_stream(4L)
+  srv_pre2.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/pre-sse", headers: [] })), true, t0)
+  test_hold(reentrant_pre_cleaned == 1, "re-entrant close inside before_allowlist returning Streaming runs cleanup")
+
+  let mut reentrant_h_cleaned = 0
+  let srv_h2_slot : Array[MeshServerConn] = []
+  let srv_h2 = MeshServerConn::new(peer, device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+    srv_h2_slot[0].connection_closed()
+    ServerReply::Streaming(200, [], fn() -> Unit { reentrant_h_cleaned = reentrant_h_cleaned + 1 })
+  }))
+  srv_h2_slot.push(srv_h2)
+  srv_h2.accept_stream(0L)
+  srv_h2.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_h2.take_actions()
+  srv_h2.accept_stream(4L)
+  srv_h2.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(reentrant_h_cleaned == 1, "re-entrant close inside handle returning Streaming runs cleanup")
+
+  // Pending stream refused during renewal -> late & duplicate complete_request return false and run cleanup.
+  let srv_pend = MeshServerConn::new(peer, device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply {
+    ServerReply::Pending
+  }))
+  srv_pend.accept_stream(0L)
+  srv_pend.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_pend.take_actions()
+  srv_pend.accept_stream(4L)
+  srv_pend.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  let _ = srv_pend.take_actions()
+  srv_pend.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Credential(bad_cred))), false, t0 + 100L)
+  let _ = srv_pend.take_actions()
+  let mut late_cleaned = 0
+  let ok1 = srv_pend.complete_request(4L, ServerReply::Streaming(200, [], fn() -> Unit { late_cleaned = late_cleaned + 1 }))
+  let ok2 = srv_pend.complete_request(4L, ServerReply::Streaming(200, [], fn() -> Unit { late_cleaned = late_cleaned + 1 }))
+  test_hold(!ok1 && !ok2 && late_cleaned == 2 && srv_pend.take_actions().length() == 0, "late and duplicate complete_request after renewal refusal clean up Streaming without emitting")
+
+  // Re-entrant stream_reset(stream_id) without closing connection inside holds/before_allowlist/handle:
+  // must NOT install Streaming on a deleted stream and must run Streaming cleanup immediately.
+  let mut reset_pre_cleaned = 0
+  let srv_rpre_slot : Array[MeshServerConn] = []
+  let srv_rpre = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply { ServerReply::Buffered(200, [], Bytes::new(0)) }),
+    is_pre_allowlist_path: fn(_m, p) -> Bool { p == "/pre-rst" },
+    before_allowlist: fn(req) -> Option[ServerReply] {
+      srv_rpre_slot[0].stream_reset(req.stream_id)
+      Some(ServerReply::Streaming(200, [], fn() -> Unit { reset_pre_cleaned = reset_pre_cleaned + 1 }))
+    },
+  })
+  srv_rpre_slot.push(srv_rpre)
+  srv_rpre.accept_stream(0L)
+  srv_rpre.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_rpre.take_actions()
+  srv_rpre.accept_stream(4L)
+  srv_rpre.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/pre-rst", headers: [] })), true, t0)
+  test_hold(!srv_rpre.is_closed() && reset_pre_cleaned == 1 && srv_rpre.open_stream_count() == 0 && srv_rpre.take_actions().length() == 0, "re-entrant stream_reset in before_allowlist cleans up Streaming without installing or emitting")
+
+  let mut reset_h_cleaned = 0
+  let srv_rh_slot : Array[MeshServerConn] = []
+  let srv_rh = MeshServerConn::new(peer, device_server_policy(adm, fn() -> Bool { true }, fn(req) -> ServerReply {
+    srv_rh_slot[0].stream_reset(req.stream_id)
+    ServerReply::Streaming(200, [], fn() -> Unit { reset_h_cleaned = reset_h_cleaned + 1 })
+  }))
+  srv_rh_slot.push(srv_rh)
+  srv_rh.accept_stream(0L)
+  srv_rh.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_rh.take_actions()
+  srv_rh.accept_stream(4L)
+  srv_rh.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(!srv_rh.is_closed() && reset_h_cleaned == 1 && srv_rh.open_stream_count() == 0 && srv_rh.take_actions().length() == 0, "re-entrant stream_reset in handle cleans up Streaming without installing or emitting")
+
+  let srv_rho_slot : Array[MeshServerConn] = []
+  let srv_rho = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply { ServerReply::Buffered(200, [], "ok".to_bytes()) }),
+    holds: fn(a, ts) -> Bool {
+      srv_rho_slot[0].stream_reset(4L)
+      adm.holds(a, ts)
+    },
+  })
+  srv_rho_slot.push(srv_rho)
+  srv_rho.accept_stream(0L)
+  srv_rho.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_rho.take_actions()
+  srv_rho.accept_stream(4L)
+  srv_rho.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(!srv_rho.is_closed() && srv_rho.open_stream_count() == 0 && srv_rho.take_actions().length() == 0, "re-entrant stream_reset in holds aborts dispatch without emitting")
+
+  // Re-entrant stream_reset inside is_pre_allowlist_path, station_removed, and host_of must also abort cleanly.
+  let mut host_of_before_called = false
+  let srv_adj_slot : Array[MeshServerConn] = []
+  let srv_adj = MeshServerConn::new(peer, ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(_) -> ServerReply { ServerReply::Buffered(200, [], "ok".to_bytes()) }),
+    is_pre_allowlist_path: fn(_, p) -> Bool {
+      if p == "/rst-pre" {
+        srv_adj_slot[0].stream_reset(4L)
+      }
+      false
+    },
+    station_removed: fn() -> Bool {
+      if srv_adj_slot.length() > 0 && srv_adj_slot[0].requests.get(8L) is Some(_) {
+        srv_adj_slot[0].stream_reset(8L)
+      }
+      false
+    },
+    host_of: fn(_) -> Option[String] {
+      srv_adj_slot[0].stream_reset(12L)
+      None
+    },
+    before_allowlist: fn(_) -> Option[ServerReply] {
+      host_of_before_called = true
+      None
+    },
+  })
+  srv_adj_slot.push(srv_adj)
+  srv_adj.accept_stream(0L)
+  srv_adj.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(ok_cred))), false, t0)
+  let _ = srv_adj.take_actions()
+  srv_adj.accept_stream(4L)
+  srv_adj.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/rst-pre", headers: [] })), true, t0)
+  test_hold(!srv_adj.is_closed() && srv_adj.take_actions().length() == 0, "re-entrant stream_reset in is_pre_allowlist_path emits no StopRecv/403")
+  srv_adj.accept_stream(8L)
+  srv_adj.stream_data(8L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(!srv_adj.is_closed() && srv_adj.take_actions().length() == 0, "re-entrant stream_reset in station_removed emits no actions")
+  srv_adj.accept_stream(12L)
+  srv_adj.stream_data(12L, encode_ok(mesh_request_json(MeshRequest::{ method: "GET", path: "/overview", headers: [] })), true, t0)
+  test_hold(!srv_adj.is_closed() && !host_of_before_called && srv_adj.take_actions().length() == 0, "re-entrant stream_reset in host_of aborts before before_allowlist")
+}
+
+test "B-2C-1 Layer 1 smoke: cross-workspace comma_mesh dependency compiles and links" {
+  let caller = comma_mesh::MeshCaller::new()
+  test_hold(caller.waiting() == 0, "fresh comma_mesh::MeshCaller starts with 0 waiting ops")
+}
+
+fn decode_response_actions(acts : Array[ServerAction], target_sid : Int64) -> (Int, Array[(String, String)], String) {
+  let reader = MeshFrameReader::new()
+  for act in acts {
+    match act {
+      ServerAction::SendBytes(sid, bytes) if sid == target_sid => reader.feed(bytes)
+      ServerAction::FinishStream(sid) if sid == target_sid => reader.end()
+      _ => ()
+    }
+  }
+  match reader.next_frame() {
+    Ok(MeshRead::Frame(j)) => match mesh_reply_frame(j) {
+      Ok(MeshReply::Response(st, hdrs)) => (st, hdrs, reader.take_rest().to_string())
+      _ => panic("expected MeshReply::Response")
+    }
+    _ => panic("expected response frame on stream")
+  }
+}
+
+test "Batch 2b-1: InboundByteBudget cross-connection cap, 413/503 headers, and strict release on all exits" {
+  test_hold(MESH_MAX_BODY_BYTES == 67108864, "MESH_MAX_BODY_BYTES stays 64 MiB")
+  test_hold(MESH_MAX_INBOUND_BYTES == 201326592L, "MESH_MAX_INBOUND_BYTES defaults to 192 MiB")
+
+  let seed = seed_of(91)
+  let gk = key_of(seed, Some("k1"))
+  let peer_a = "peer_budget_a"
+  let peer_b = "peer_budget_b"
+  let peer_c = "peer_budget_c"
+  let t0 = 1700000100000L
+  let adm = DeviceMeshAdmissions::new(false, STALE_MS)
+  adm.set(1L, Some(DeviceMeshFacts::{
+    workspace: "ws_budget",
+    workspace_was: [],
+    grant_keys: [gk],
+    revocations: [],
+    owner: "u_owner",
+    relay_urls: [],
+    route_policy: None,
+  }), Some("salix:budget"), t0)
+
+  let budget = InboundByteBudget::new(24L)
+  let mut got_exact_body = ""
+  let mk_conn = fn(peer : String, pending : Bool) -> MeshServerConn {
+    let policy = ServerPolicy::{
+      ..device_server_policy(adm, fn() -> Bool { true }, fn(req : HandledRequest) -> ServerReply {
+        got_exact_body = req.body.to_bytes().to_string()
+        if pending {
+          ServerReply::Pending
+        } else {
+          ServerReply::Buffered(200, [("content-type", "application/json")], "{\"ok\":true}".to_bytes())
+        }
+      }),
+      max_body_bytes: 12,
+      inbound_budget: Some(budget),
+    }
+    let srv = MeshServerConn::new(peer, policy)
+    let cred = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_budget", peer, "u_owner", "member", "s1", 1700000050L, 1700000200L)
+    srv.accept_stream(0L)
+    srv.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(cred))), false, t0)
+    let _ = srv.take_actions()
+    srv
+  }
+
+  // 1. Exact `max_body_bytes` (12) passes and releases budget on sync completion.
+  let srv_sync = mk_conn(peer_a, false)
+  srv_sync.accept_stream(4L)
+  let req12 = encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=a.bin", headers: [] }))
+  srv_sync.stream_data(4L, req12.concat("123456789012".to_bytes()), true, t0)
+  let a12 = srv_sync.take_actions()
+  let (st12, _, _) = decode_response_actions(a12, 4L)
+  test_hold(st12 == 200 && got_exact_body == "123456789012", "exact max_body_bytes passes")
+  test_hold(budget.used() == 0L, "budget strictly 0 after sync 200")
+
+  // 2. Over `max_body_bytes` (13 > 12) across 2 chunks -> StopRecv + 413 without idempotent headers, budget strictly 0.
+  srv_sync.accept_stream(8L)
+  let req13 = encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=big.bin", headers: [] }))
+  srv_sync.stream_data(8L, req13.concat("12345678".to_bytes()), false, t0)
+  test_hold(budget.used() == 8L, "budget tracks in-progress ReadingBody chunks")
+  srv_sync.stream_data(8L, "90123".to_bytes(), true, t0)
+  let a13 = srv_sync.take_actions()
+  let (st13, hdrs13, body13) = decode_response_actions(a13, 8L)
+  test_hold(st13 == 413 && body13 == "{\"error\":\"request body too large\"}", "over max_body_bytes returns 413")
+  let mut has_idem_413 = false
+  let mut saw_stop_413 = false
+  for h in hdrs13 {
+    if h.0 == "comma-station-idempotent" || h.0 == "stillfail-idempotent" {
+      has_idem_413 = true
+    }
+  }
+  for act in a13 {
+    if act == ServerAction::StopRecv(8L, MESH_STREAM_CANCELLED) {
+      saw_stop_413 = true
+    }
+  }
+  test_hold(!has_idem_413 && saw_stop_413, "413 emits StopRecv and carries no idempotent headers")
+  test_hold(budget.used() == 0L, "budget strictly 0 after 413 rejection")
+
+  // 3. Cross-connection shared budget (24B): Conn A (10B Pending, peak 20B) + Conn B (8B ReadingBody) = 18B/24B.
+  //    Conn C sends 7B -> 18+7 > 24 -> StopRecv + 503 {"error":"server busy"} without idempotent headers.
+  let srv_a = mk_conn(peer_a, true)
+  let srv_b = mk_conn(peer_b, true)
+  let srv_c = mk_conn(peer_c, true)
+  srv_a.accept_stream(4L)
+  srv_a.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=a", headers: [] })).concat("aaaaaaaaaa".to_bytes()), true, t0)
+  let _ = srv_a.take_actions()
+  test_hold(budget.used() == 10L, "Pending request keeps 10B reserved until complete_request")
+
+  srv_b.accept_stream(4L)
+  srv_b.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=b", headers: [] })).concat("bbbbbbbb".to_bytes()), false, t0)
+  let _ = srv_b.take_actions()
+  test_hold(budget.used() == 18L, "cross-connection budget sums Pending + ReadingBody")
+
+  srv_c.accept_stream(4L)
+  srv_c.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=c", headers: [] })).concat("ccccccc".to_bytes()), true, t0)
+  let ac = srv_c.take_actions()
+  let (stc, hdrsc, bodyc) = decode_response_actions(ac, 4L)
+  test_hold(stc == 503 && bodyc == "{\"error\":\"server busy\"}", "budget exhaustion returns 503 server busy")
+  let mut has_idem_503 = false
+  let mut saw_stop_503 = false
+  for h in hdrsc {
+    if h.0 == "comma-station-idempotent" || h.0 == "stillfail-idempotent" {
+      has_idem_503 = true
+    }
+  }
+  for act in ac {
+    if act == ServerAction::StopRecv(4L, MESH_STREAM_CANCELLED) {
+      saw_stop_503 = true
+    }
+  }
+  test_hold(!has_idem_503 && saw_stop_503, "503 emits StopRecv and carries no idempotent headers")
+  test_hold(budget.used() == 18L, "rejected 503 leaves other connections' budget intact")
+
+  // 4. Complete Conn A -> releases 10B; stream_reset Conn B -> releases 8B; budget strictly 0.
+  test_hold(srv_a.complete_request(4L, ServerReply::Buffered(200, [], "done".to_bytes())), "complete Conn A")
+  let _ = srv_a.take_actions()
+  test_hold(budget.used() == 8L, "complete_request released Conn A's 10B")
+  srv_b.stream_reset(4L)
+  test_hold(budget.used() == 0L, "stream_reset released Conn B's 8B")
+
+  // 5. Connection close during unclaimed Pending holds real body bytes, then releases strictly to 0.
+  srv_c.accept_stream(8L)
+  srv_c.stream_data(8L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=c2", headers: [] })).concat("123456".to_bytes()), true, t0)
+  test_hold(budget.used() == 6L, "Conn C Pending holds 6B")
+  srv_c.connection_closed()
+  test_hold(budget.used() == 0L, "connection_closed strictly releases unclaimed Pending bytes to 0")
+
+  // 6. Duplicate accept_stream on an active stream_id explicitly rejects (closes conn) and releases budget.
+  let srv_d = mk_conn("peer_d", true)
+  srv_d.accept_stream(4L)
+  srv_d.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=d1", headers: [] })).concat("12345".to_bytes()), false, t0)
+  test_hold(budget.used() == 5L, "Conn D ReadingBody holds 5B before duplicate accept")
+  srv_d.accept_stream(4L)
+  let ad = srv_d.take_actions()
+  test_hold(srv_d.is_closed(), "duplicate accept_stream closes connection")
+  let mut saw_dup_close = false
+  for act in ad {
+    match act {
+      ServerAction::CloseConn(code, _) if code == MESH_CLOSE_PROTOCOL => saw_dup_close = true
+      _ => ()
+    }
+  }
+  test_hold(saw_dup_close && budget.used() == 0L, "duplicate accept_stream emits protocol close and releases budget to 0")
+
+  // 7. Single-chunk & multi-chunk `to_imm()` temporary buffer accounting (P1-1):
+  // Under 24B budget: 10B (two 5B chunks) peaks at 20B <= 24B -> passes and settles to 10B;
+  // second 8B multi-chunk accumulates to 18B, concat+to_imm needs +8B (26B > 24B) -> 503 and settles to 10B;
+  // single-chunk 8B also needs +8B for to_imm (26B > 24B) -> 503 and settles to 10B.
+  let srv_e = mk_conn("peer_e", true)
+  srv_e.accept_stream(4L)
+  srv_e.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=e1", headers: [] })).concat("12345".to_bytes()), false, t0)
+  srv_e.stream_data(4L, "67890".to_bytes(), true, t0)
+  let _ = srv_e.take_actions()
+  test_hold(budget.used() == 10L, "10B multi-chunk passes under 24B budget and settles to 10B")
+
+  srv_e.accept_stream(8L)
+  srv_e.stream_data(8L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=e2", headers: [] })).concat("1234".to_bytes()), false, t0)
+  test_hold(budget.used() == 14L, "stream 8 accumulated 4B -> 14B")
+  srv_e.stream_data(8L, "5678".to_bytes(), true, t0)
+  let ae2 = srv_e.take_actions()
+  let (st_e2, _, body_e2) = decode_response_actions(ae2, 8L)
+  test_hold(st_e2 == 503 && body_e2 == "{\"error\":\"server busy\"}", "multi-chunk concat exceeding budget returns 503")
+  test_hold(budget.used() == 10L, "failed multi-chunk concat releases all stream 8 bytes cleanly")
+
+  srv_e.accept_stream(12L)
+  srv_e.stream_data(12L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=e3", headers: [] })).concat("12345678".to_bytes()), true, t0)
+  let ae3 = srv_e.take_actions()
+  let (st_e3, _, body_e3) = decode_response_actions(ae3, 12L)
+  test_hold(st_e3 == 503 && body_e3 == "{\"error\":\"server busy\"}", "single-chunk to_imm exceeding budget returns 503")
+  test_hold(budget.used() == 10L, "failed single-chunk to_imm releases all stream 12 bytes cleanly")
+
+  srv_e.connection_closed()
+  test_hold(budget.used() == 0L, "Conn E close releases remaining 10B to 0")
+
+  // 8. Real 64 MiB multi-chunk request passes under default 192 MiB MESH_MAX_INBOUND_BYTES (peak 128 MiB <= 192 MiB).
+  let prod_budget = InboundByteBudget::new(MESH_MAX_INBOUND_BYTES)
+  let prod_pol = ServerPolicy::{
+    ..device_server_policy(adm, fn() -> Bool { true }, fn(req : HandledRequest) -> ServerReply {
+      test_hold(req.body.length() == MESH_MAX_BODY_BYTES, "64 MiB multi-chunk body exact length")
+      ServerReply::Buffered(200, [], "ok".to_bytes())
+    }),
+    max_body_bytes: MESH_MAX_BODY_BYTES,
+    inbound_budget: Some(prod_budget),
+  }
+  let srv_big = MeshServerConn::new("peer_big", prod_pol)
+  let cred_big = make_cred(seed, Some("k1"), "comma-member+jwt", "comma", "ws_budget", "peer_big", "u_owner", "member", "s1", 1700000050L, 1700000200L)
+  srv_big.accept_stream(0L)
+  srv_big.stream_data(0L, encode_ok(mesh_control_json(MeshControl::Hello(cred_big))), false, t0)
+  let _ = srv_big.take_actions()
+  srv_big.accept_stream(4L)
+  let chunk16m = Bytes::new(16777216)
+  srv_big.stream_data(4L, encode_ok(mesh_request_json(MeshRequest::{ method: "POST", path: "/uploads?name=big64m", headers: [] })), false, t0)
+  srv_big.stream_data(4L, chunk16m, false, t0)
+  srv_big.stream_data(4L, chunk16m, false, t0)
+  srv_big.stream_data(4L, chunk16m, false, t0)
+  srv_big.stream_data(4L, chunk16m, true, t0)
+  let abig = srv_big.take_actions()
+  let (st_big, _, body_big) = decode_response_actions(abig, 4L)
+  test_hold(st_big == 200 && body_big == "ok" && prod_budget.used() == 0L, "64 MiB multi-chunk passes under 192 MiB budget and releases to 0")
+}

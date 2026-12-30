@@ -100,6 +100,7 @@ pub struct StationsState {
   saves : Map[Int, StationFileRead]
   asked : Map[Int, StationCall]
   profiles : Map[String, StationProfilesView]
+  profiles_reload : Map[String, Bool]
   // A runtime's update asked from a Task's failed turn (runtime_update.pion), by the key it was asked under.
   runtime_updates : Map[String, RuntimeUpdateView]
   // A station chat's message sent from here: its message id there → the client request id it was sent under, so the
@@ -161,7 +162,7 @@ pub struct StationsState {
 }
 
 pub fn new_stations_state() -> StationsState {
-  StationsState::{ key: "", endpoint: "", opening: -1, opening_timer: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], uploads: Map::new(), upload_queue: [], saves: Map::new(), asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0, computer_holds: Map::new(), computer_hold_targets: Map::new(), computer_mesh_held: Map::new(), computer_hold_retried: Map::new(), computer_release_timers: Map::new(), computer_linked: Map::new(), computer_hold_pending: Map::new(), computer_reconnect_timers: Map::new(), computer_reconnect_tries: Map::new() }
+  StationsState::{ key: "", endpoint: "", opening: -1, opening_timer: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], uploads: Map::new(), upload_queue: [], saves: Map::new(), asked: Map::new(), profiles: Map::new(), profiles_reload: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0, computer_holds: Map::new(), computer_hold_targets: Map::new(), computer_mesh_held: Map::new(), computer_hold_retried: Map::new(), computer_release_timers: Map::new(), computer_linked: Map::new(), computer_hold_pending: Map::new(), computer_reconnect_timers: Map::new(), computer_reconnect_tries: Map::new() }
 }
 
 pub enum StationsReq {
@@ -243,6 +244,7 @@ fn Core::stations_forget(self : Core) -> Unit {
   st.open.clear()
   st.queue.clear()
   st.profiles.clear()
+  st.profiles_reload.clear()
   st.sent_as.clear()
   st.outboxes.clear()
   st.firsts.clear()
@@ -300,12 +302,44 @@ pub fn Core::station_profiles(self : Core, ws : String, station : String) -> Opt
   }
 }
 
+fn Core::invalidate_station_profiles(self : Core, ws : String) -> Unit {
+  if ws == "" {
+    return
+  }
+  let suffix = "@" + ws
+  let drop : Array[String] = []
+  let mut changed = false
+  for k in self.stations.profiles.keys() {
+    if k.ends_with(suffix) {
+      match self.stations.profiles.get(k) {
+        Some(v) if v.loading => {
+          self.stations.profiles_reload.set(k, true)
+          changed = true
+        }
+        Some(_) => {
+          drop.push(k)
+          changed = true
+        }
+        None => ()
+      }
+    }
+  }
+  for k in drop {
+    self.stations.profiles.remove(k)
+    self.stations.profiles_reload.remove(k)
+  }
+  if changed {
+    self.stations.ver = self.stations.ver + 1
+  }
+}
+
 fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Unit {
   let k = profiles_key(ws, station)
   match self.stations.profiles.get(k) {
     Some(v) => if v.loading { return }
     None => ()
   }
+  self.stations.profiles_reload.remove(k)
   let kept = match self.station_profiles(ws, station) {
     Some(v) => v.profiles
     None => []
@@ -755,6 +789,17 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
     StationPurpose::TaskChange(at, change) => self.station_task_answered(at, change, r)
     StationPurpose::Profiles(ws, station) => {
       let k = profiles_key(ws, station)
+      let reload = self.stations.profiles_reload.get(k).unwrap_or(false)
+      if reload {
+        self.stations.profiles_reload.remove(k)
+        let kept = match self.stations.profiles.get(k) {
+          Some(v) => v.profiles
+          None => []
+        }
+        self.stations.profiles.set(k, StationProfilesView::{ loading: false, failed: "", profiles: kept })
+        self.read_station_profiles(ws, station)
+        return
+      }
       let kept = match self.stations.profiles.get(k) {
         Some(v) => v.profiles
         None => []

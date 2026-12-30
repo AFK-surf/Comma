@@ -964,4 +964,577 @@ defmodule SalixStore.AgentVMMHostClientTest do
 
   defp restore(key, nil), do: SystemsRuntime.delete_env(:salix_store, key)
   defp restore(key, value), do: SystemsRuntime.put_env(:salix_store, key, value)
+
+  defmodule FakeStationVMMClient do
+    def call_leased(registration_id, env_id, owner_node, method, params, opts) do
+      if test_pid = SystemsRuntime.get_env(:salix_store, :agent_vmm_host_client_test_pid) do
+        SystemsRuntime.Proc.send(
+          test_pid,
+          {:station_vmm_call_leased, registration_id, env_id, owner_node, method, params, opts}
+        )
+      end
+
+      case SystemsRuntime.get_env(:salix_store, :fake_station_vmm_reply) do
+        nil -> {:ok, %{"outcome" => "succeeded", "via" => "station_vmm", "method" => method}}
+        reply -> reply
+      end
+    end
+
+    def open_stream_leased(registration_id, env_id, owner_node, kind, params, relay, opts) do
+      if test_pid = SystemsRuntime.get_env(:salix_store, :agent_vmm_host_client_test_pid) do
+        SystemsRuntime.Proc.send(
+          test_pid,
+          {:station_vmm_open_stream_leased, registration_id, env_id, owner_node, kind, params,
+           relay, opts}
+        )
+      end
+
+      {:ok,
+       %{
+         stream_id: "s-cutover-1",
+         owner: self(),
+         result: %{"ok" => true},
+         send_credit: 262_144,
+         recv_credit: 262_144
+       }}
+    end
+  end
+
+  test "routes through StationVMM when enabled and capability-advertised, preserves 1 query/dispatch, and falls back cleanly" do
+    %{workload: workload, allocation: allocation} = ready_host_workload!("meeting_runtime")
+    reg = Repo.get!(AgentVMM.Registration, "registration")
+
+    sample_boot = %{
+      "sandbox" => %{
+        "scope_id" => reg.group_id,
+        "sandbox_id" => "sandbox-1",
+        "generation_id" => "gen-1"
+      },
+      "instance_id" => "inst-1",
+      "boot_token_hash" => List.duplicate(7, 32)
+    }
+
+    prev_client = SystemsRuntime.get_env(:salix_store, :station_vmm_client)
+    prev_enabled = SystemsRuntime.get_env(:salix_store, :station_vmm_routing_enabled)
+    prev_reply = SystemsRuntime.get_env(:salix_store, :fake_station_vmm_reply)
+
+    on_exit(fn ->
+      restore(:station_vmm_client, prev_client)
+      restore(:station_vmm_routing_enabled, prev_enabled)
+      restore(:fake_station_vmm_reply, prev_reply)
+    end)
+
+    SystemsRuntime.put_env(:salix_store, :station_vmm_client, FakeStationVMMClient)
+    SystemsRuntime.delete_env(:salix_store, :station_vmm_routing_enabled)
+
+    # 1. Acquire a valid PG station_vmm lease with tenant & group match + advertised capabilities.
+    {:ok, lease} =
+      SalixStore.StationVMMLease.acquire_lease("registration", %{
+        station_id: String.duplicate("ab", 32),
+        env_id: "env-cutover-1",
+        owner_node: to_string(node()),
+        tenant_id: reg.tenant_id,
+        group_id: reg.group_id,
+        capabilities: %{
+          "methods" => ["vmm.exec", "vmm.workspace", "vmm.stream_open", "vmm.container.start"]
+        }
+      })
+
+    # Without a bound boot identity, legacy exec & open_stream do NOT misroute to StationVMM.
+    assert {:ok, %{"outcome" => "succeeded", "exit_code" => 0}} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    settle_receive({:host_request, "gateway-a", _, "compute.exec", %{"command" => ["/bin/true"]}})
+
+    assert {:error, :station_vmm_stream_unavailable} =
+             AgentVMMHostClient.open_stream(workload.id, "exec", %{"command" => ["sh"]}, self())
+
+    # Port 8183 must never bypass boot/request requirements for exec/logs streams.
+    assert {:error, :station_vmm_stream_unavailable} =
+             AgentVMMHostClient.open_stream(
+               workload.id,
+               "exec",
+               %{"port" => 8183, "command" => ["sh"]},
+               self()
+             )
+
+    # container_start with only definition (no start and no boot) falls back to legacy worker.
+    assert {:ok, %{"outcome" => "succeeded"}} =
+             AgentVMMHostClient.call(
+               :container_start,
+               %{"definition" => %{"image" => "alpine"}},
+               workload.id
+             )
+
+    settle_receive({:host_request, "gateway-a", _, "compute.container.start", _})
+
+    # container_start with definition + boot_json (string, not boot object) also falls back to legacy worker.
+    assert {:ok, %{"outcome" => "succeeded"}} =
+             AgentVMMHostClient.call(
+               :container_start,
+               %{
+                 "definition" => %{"image" => "alpine"},
+                 "boot_json" => Jason.encode!(sample_boot)
+               },
+               workload.id
+             )
+
+    settle_receive({:host_request, "gateway-a", _, "compute.container.start", _})
+
+    # container_start with definition + valid boot object routes to StationVMM.
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.container.start"}} =
+             AgentVMMHostClient.call(
+               :container_start,
+               %{"definition" => %{"image" => "alpine"}, "boot" => sample_boot},
+               workload.id
+             )
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-cutover-1", _, "vmm.container.start",
+       %{"definition" => %{"image" => "alpine"}, "boot" => ^sample_boot}, _}
+    )
+
+    # Bind the dom0 boot identity on allocation.provider_observation.
+    Repo.update_all(
+      from(a in Compute.Allocation, where: a.id == ^allocation.id),
+      set: [provider_observation: Map.put(allocation.provider_observation, "boot", sample_boot)]
+    )
+
+    # Routing defaults to true: with env unset and bound boot, active station_vmm lease routes through StationVMM.
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.exec"}} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-cutover-1", _, "vmm.exec",
+       %{
+         "command" => ["/bin/true"],
+         "boot" => ^sample_boot,
+         "registration_id" => "registration",
+         "connection_epoch" => "1"
+       }, _}
+    )
+
+    # Explicit false kill-switch falls back to legacy worker.
+    SystemsRuntime.put_env(:salix_store, :station_vmm_routing_enabled, false)
+
+    assert {:ok, %{"outcome" => "succeeded", "exit_code" => 0}} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    settle_receive({:host_request, "gateway-a", _, "compute.exec", %{"command" => ["/bin/true"]}})
+
+    # 2. Re-enable default routing: exec, mapped workspace ops, and open_stream use call_leased/open_stream_leased
+    # with strictly 1 SQL query per dispatch, and overwrite caller-supplied fence params.
+    SystemsRuntime.delete_env(:salix_store, :station_vmm_routing_enabled)
+
+    caller = self()
+    handler = "vmm-cutover-single-query"
+
+    :telemetry.attach(
+      handler,
+      [:salix_store, :repo, :query],
+      fn _event, _measurements, _metadata, _ ->
+        if self() == caller, do: send(caller, :vmm_cutover_query)
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.exec"}} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/echo", "hi"]}, workload.id)
+
+    assert_received :vmm_cutover_query
+    refute_received :vmm_cutover_query
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-cutover-1", _, "vmm.exec",
+       %{"command" => ["/bin/echo", "hi"], "registration_id" => "registration"}, _}
+    )
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.workspace"}} =
+             AgentVMMHostClient.call(:workspace_list, %{"path" => "."}, workload.id)
+
+    assert_received :vmm_cutover_query
+    refute_received :vmm_cutover_query
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-cutover-1", _, "vmm.workspace",
+       %{"op" => "list", "path" => "."}, _}
+    )
+
+    # Unmapped operations (e.g. process.list) stay on legacy worker with the legacy gateway's epoch (not station_vmm epoch).
+    assert {:ok, _} = AgentVMMHostClient.list_processes(%{}, workload.id)
+    assert_received :vmm_cutover_query
+    refute_received :vmm_cutover_query
+    settle_receive({:host_request, "gateway-a", %{connection_epoch: "4"}, "process.list", %{}})
+
+    assert {:ok, %{stream_id: "s-cutover-1"}} =
+             AgentVMMHostClient.open_stream(
+               workload.id,
+               "exec",
+               %{
+                 "command" => ["sh"],
+                 "request" => %{"StreamExec" => %{"argv" => ["sh"]}},
+                 "registration_id" => "spoofed"
+               },
+               self()
+             )
+
+    assert_received :vmm_cutover_query
+    refute_received :vmm_cutover_query
+
+    settle_receive(
+      {:station_vmm_open_stream_leased, "registration", "env-cutover-1", _, "exec",
+       %{
+         "command" => ["sh"],
+         "boot" => ^sample_boot,
+         "request" => %{"StreamExec" => %{"argv" => ["sh"]}},
+         "registration_id" => "registration",
+         "connection_epoch" => "1"
+       }, _, _}
+    )
+
+    # 3. Pre-send unavailability (:vmm_owner_node_unavailable / :vmm_env_not_registered) falls back transparently.
+    for pre_send_err <- [:vmm_owner_node_unavailable, :vmm_env_not_registered] do
+      SystemsRuntime.put_env(:salix_store, :fake_station_vmm_reply, {:error, pre_send_err})
+
+      assert {:ok, %{"outcome" => "succeeded", "exit_code" => 0}} =
+               AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+      settle_receive(
+        {:host_request, "gateway-a", _, "compute.exec", %{"command" => ["/bin/true"]}}
+      )
+    end
+
+    # Post-send transport/erpc/host errors are normalized to {:error, :gateway_unavailable} without retrying.
+    for post_send_err <- [:disconnected, :vmm_erpc_failed, "raw host error"] do
+      SystemsRuntime.put_env(:salix_store, :fake_station_vmm_reply, {:error, post_send_err})
+
+      assert {:error, :gateway_unavailable} =
+               AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+      settle_refute_receive({:host_request, _, _, _, _})
+    end
+
+    SystemsRuntime.delete_env(:salix_store, :fake_station_vmm_reply)
+
+    # 4. Releasing PG lease falls back transparently to legacy worker and closes open_stream.
+    assert :ok == SalixStore.StationVMMLease.release_lease("registration", lease.epoch)
+
+    assert {:ok, %{"outcome" => "succeeded", "exit_code" => 0}} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    settle_receive({:host_request, "gateway-a", _, "compute.exec", %{"command" => ["/bin/true"]}})
+
+    assert {:error, :station_vmm_stream_unavailable} =
+             AgentVMMHostClient.open_stream(workload.id, "exec", %{}, self())
+  end
+
+  test "schedules and routes full container, image, volume, and process RPCs via StationVMM without agent_vmm_sessions" do
+    %{workload: workload, allocation: allocation} = ready_host_workload!("shell")
+    reg = Repo.get!(AgentVMM.Registration, "registration")
+
+    sample_boot = %{
+      "sandbox" => %{
+        "scope_id" => reg.group_id,
+        "sandbox_id" => "sandbox-pure",
+        "generation_id" => "gen-1"
+      },
+      "instance_id" => "inst-pure",
+      "boot_token_hash" => List.duplicate(9, 32)
+    }
+
+    prev_client = SystemsRuntime.get_env(:salix_store, :station_vmm_client)
+    prev_enabled = SystemsRuntime.get_env(:salix_store, :station_vmm_routing_enabled)
+    prev_reply = SystemsRuntime.get_env(:salix_store, :fake_station_vmm_reply)
+
+    on_exit(fn ->
+      restore(:station_vmm_client, prev_client)
+      restore(:station_vmm_routing_enabled, prev_enabled)
+      restore(:fake_station_vmm_reply, prev_reply)
+    end)
+
+    SystemsRuntime.put_env(:salix_store, :station_vmm_client, FakeStationVMMClient)
+    SystemsRuntime.delete_env(:salix_store, :station_vmm_routing_enabled)
+    SystemsRuntime.delete_env(:salix_store, :fake_station_vmm_reply)
+
+    # Remove all legacy agent_vmm_sessions rows and clear legacy gateway fields on Registration.
+    Repo.delete_all(AgentVMM.Session)
+
+    Repo.update_all(
+      from(r in AgentVMM.Registration, where: r.id == "registration"),
+      set: [current_gateway_instance_id: nil, current_connection_epoch: nil]
+    )
+
+    Repo.update_all(
+      from(a in Compute.Allocation, where: a.id == ^allocation.id),
+      set: [provider_observation: Map.put(allocation.provider_observation, "boot", sample_boot)]
+    )
+
+    # Without a StationVMMLease or legacy session, projection is not schedulable.
+    assert {:ok, %{session: nil}} =
+             AgentVMM.current_session_projection_for_workload(workload.id)
+
+    all_methods = [
+      "vmm.exec",
+      "vmm.container.create",
+      "vmm.container.start",
+      "vmm.container.list",
+      "vmm.container.stop",
+      "vmm.container.delete",
+      "vmm.image.list",
+      "vmm.image.import",
+      "vmm.volume.create",
+      "vmm.volume.list",
+      "vmm.volume.delete",
+      "vmm.process.start",
+      "vmm.process.write",
+      "vmm.process.tail",
+      "vmm.process.stop",
+      "vmm.workspace",
+      "vmm.build_vm",
+      "vmm.stream_open",
+      "vmm.stream_close"
+    ]
+
+    {:ok, _lease} =
+      SalixStore.StationVMMLease.acquire_lease("registration", %{
+        station_id: String.duplicate("ab", 32),
+        env_id: "env-pure-station-vmm",
+        owner_node: to_string(node()),
+        tenant_id: reg.tenant_id,
+        group_id: reg.group_id,
+        capabilities: %{"methods" => all_methods}
+      })
+
+    assert {:ok, %{session: %AgentVMM.Session{gateway_instance_id: nil}}} =
+             AgentVMM.current_session_projection_for_workload(workload.id)
+
+    # Incomplete dom0 shapes (bare id without start/volume, build_run without scope) never misroute to StationVMM.
+    assert {:error, :gateway_unavailable} =
+             AgentVMMHostClient.call(:container_start, %{"id" => "item-1"}, workload.id)
+
+    assert {:error, :gateway_unavailable} =
+             AgentVMMHostClient.call(:volume_create, %{"id" => "item-1"}, workload.id)
+
+    assert {:error, :gateway_unavailable} =
+             AgentVMMHostClient.build_workload(%{"dockerfile" => "FROM alpine"}, workload.id)
+
+    settle_refute_receive({:station_vmm_call_leased, _, _, _, _, _, _})
+
+    # Contract-aligned payloads route cleanly to StationVMM with bound boot / scope_id attached.
+    for {op, payload, expected_method} <- [
+          {:container_create, %{"start" => %{"image" => "alpine"}}, "vmm.container.create"},
+          {:container_start, %{"start" => %{"image" => "alpine"}}, "vmm.container.start"},
+          {:container_list, %{}, "vmm.container.list"},
+          {:container_stop, %{"id" => "item-1"}, "vmm.container.stop"},
+          {:container_delete, %{"id" => "item-1"}, "vmm.container.delete"},
+          {:image_list, %{}, "vmm.image.list"},
+          {:volume_create, %{"volume" => %{"scope_id" => reg.group_id, "volume_id" => "vol-1"}},
+           "vmm.volume.create"},
+          {:volume_list, %{}, "vmm.volume.list"},
+          {:volume_delete, %{"volume_id" => "vol-1"}, "vmm.volume.delete"}
+        ] do
+      assert {:ok, %{"via" => "station_vmm", "method" => ^expected_method}} =
+               AgentVMMHostClient.call(op, payload, workload.id)
+
+      settle_receive(
+        {:station_vmm_call_leased, "registration", "env-pure-station-vmm", _, ^expected_method,
+         %{"registration_id" => "registration", "connection_epoch" => "1"}, _}
+      )
+    end
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.process.start"}} =
+             AgentVMMHostClient.start_process(
+               %{"command" => ["/bin/cat"], "request_id" => "proc-req-1"},
+               workload.id
+             )
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-pure-station-vmm", _, "vmm.process.start",
+       %{"command" => ["/bin/cat"], "request_id" => "proc-req-1", "boot" => ^sample_boot}, _}
+    )
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.process.write"}} =
+             AgentVMMHostClient.write_process(
+               %{"process_id" => "proc-1", "data_base64" => Base.encode64("hi")},
+               workload.id
+             )
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-pure-station-vmm", _, "vmm.process.write",
+       %{"process_id" => "proc-1", "boot" => ^sample_boot}, _}
+    )
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.process.tail"}} =
+             AgentVMMHostClient.tail_process(
+               %{"process_id" => "proc-1", "wait_ms" => 500},
+               workload.id
+             )
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-pure-station-vmm", _, "vmm.process.tail",
+       %{"process_id" => "proc-1", "wait_ms" => 500, "boot" => ^sample_boot}, _}
+    )
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.process.stop"}} =
+             AgentVMMHostClient.stop_process(
+               %{"process_id" => "proc-1", "signal" => "term"},
+               workload.id
+             )
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-pure-station-vmm", _, "vmm.process.stop",
+       %{"process_id" => "proc-1", "signal" => "term", "boot" => ^sample_boot}, _}
+    )
+  end
+
+  test "pure station_vmm projection bounds expires_at to lease TTL and enforces runtime host_epoch fencing across reconnects" do
+    %{workload: workload, allocation: allocation} = ready_host_workload!("meeting_runtime")
+    reg = Repo.get!(AgentVMM.Registration, "registration")
+    prev_client = SystemsRuntime.get_env(:salix_store, :station_vmm_client)
+    prev_enabled = SystemsRuntime.get_env(:salix_store, :station_vmm_routing_enabled)
+
+    on_exit(fn ->
+      restore(:station_vmm_client, prev_client)
+      restore(:station_vmm_routing_enabled, prev_enabled)
+    end)
+
+    SystemsRuntime.put_env(:salix_store, :station_vmm_client, FakeStationVMMClient)
+    SystemsRuntime.delete_env(:salix_store, :station_vmm_routing_enabled)
+
+    Repo.delete_all(AgentVMM.Session)
+
+    Repo.update_all(
+      from(r in AgentVMM.Registration, where: r.id == "registration"),
+      set: [current_gateway_instance_id: nil, current_connection_epoch: nil]
+    )
+
+    {:ok, lease1} =
+      SalixStore.StationVMMLease.acquire_lease(
+        "registration",
+        %{
+          station_id: String.duplicate("ab", 32),
+          env_id: "env-fence-1",
+          owner_node: to_string(node()),
+          tenant_id: reg.tenant_id,
+          group_id: reg.group_id,
+          capabilities: %{"methods" => ["vmm.exec"]}
+        },
+        lease_ttl_ms: 30_000
+      )
+
+    # Synthesized session expires_at is bounded by min(station_vmm_lease_expires_at, authorization_expires_at).
+    assert {:ok, %{session: %AgentVMM.Session{expires_at: projected_exp, connection_epoch: "1"}}} =
+             AgentVMM.current_session_projection_for_workload(workload.id)
+
+    assert DateTime.compare(projected_exp, lease1.lease_expires_at) == :eq
+
+    # Mismatched runtime_verified_host_epoch ("epoch-1" != "1") is rejected for non-shell workloads.
+    assert {:error, :not_found} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    # Once runtime verifies host epoch "1", dispatch succeeds with station_vmm epoch "1".
+    sample_boot = %{
+      "sandbox" => %{
+        "scope_id" => reg.group_id,
+        "sandbox_id" => "sandbox-fence",
+        "generation_id" => "gen-1"
+      },
+      "instance_id" => "inst-fence",
+      "boot_token_hash" => List.duplicate(11, 32)
+    }
+
+    obs1 =
+      allocation.provider_observation
+      |> Map.put("runtime_verified_host_epoch", "1")
+      |> Map.put("boot", sample_boot)
+
+    Repo.update_all(
+      from(a in Compute.Allocation, where: a.id == ^allocation.id),
+      set: [provider_observation: obs1]
+    )
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.exec"}} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-fence-1", _, "vmm.exec",
+       %{"connection_epoch" => "1", "boot" => ^sample_boot}, _}
+    )
+
+    # Reconnect bumps epoch to 2 -> stale verified epoch "1" is fenced until updated to "2".
+    {:ok, %{epoch: 2}} =
+      SalixStore.StationVMMLease.acquire_lease("registration", %{
+        station_id: String.duplicate("ab", 32),
+        env_id: "env-fence-2",
+        owner_node: to_string(node()),
+        tenant_id: reg.tenant_id,
+        group_id: reg.group_id,
+        capabilities: %{"methods" => ["vmm.exec"]}
+      })
+
+    assert {:error, :not_found} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    obs2 = Map.put(obs1, "runtime_verified_host_epoch", "2")
+
+    Repo.update_all(
+      from(a in Compute.Allocation, where: a.id == ^allocation.id),
+      set: [provider_observation: obs2]
+    )
+
+    assert {:ok, %{"via" => "station_vmm", "method" => "vmm.exec"}} =
+             AgentVMMHostClient.exec_workload(%{"command" => ["/bin/true"]}, workload.id)
+
+    settle_receive(
+      {:station_vmm_call_leased, "registration", "env-fence-2", _, "vmm.exec",
+       %{"connection_epoch" => "2", "boot" => ^sample_boot}, _}
+    )
+  end
+
+  test "dual-channel disconnect ordering keeps connected true while either transport is live and clears when both end" do
+    %{workload: _workload} = ready_host_workload!("shell")
+    reg = Repo.get!(AgentVMM.Registration, "registration")
+    now = SystemsClock.utc_now()
+
+    # Order A: Station disconnects while active legacy gateway session exists -> stays online.
+    {:ok, lease1} =
+      SalixStore.StationVMMLease.acquire_lease(
+        "registration",
+        %{
+          station_id: String.duplicate("ab", 32),
+          env_id: "env-dc-1",
+          owner_node: to_string(node()),
+          tenant_id: reg.tenant_id,
+          group_id: reg.group_id
+        },
+        now: now,
+        lease_ttl_ms: 10_000
+      )
+
+    assert :ok == SalixStore.StationVMMLease.release_lease("registration", lease1.epoch, now: now)
+    assert Repo.get!(AgentVMM.Registration, "registration").connected == true
+
+    # Order B: Legacy gateway disconnects FIRST while Station lease is active -> stays online,
+    # then Station disconnects SECOND -> goes offline.
+    {:ok, lease2} =
+      SalixStore.StationVMMLease.acquire_lease(
+        "registration",
+        %{
+          station_id: String.duplicate("ab", 32),
+          env_id: "env-dc-2",
+          owner_node: to_string(node()),
+          tenant_id: reg.tenant_id,
+          group_id: reg.group_id
+        },
+        lease_ttl_ms: 60_000
+      )
+
+    assert {:ok, _} = AgentVMM.mark_connection_lost("registration", "gateway-a", "4")
+    assert Repo.get!(AgentVMM.Registration, "registration").connected == true
+
+    assert :ok == SalixStore.StationVMMLease.release_lease("registration", lease2.epoch)
+    assert Repo.get!(AgentVMM.Registration, "registration").connected == false
+  end
 end

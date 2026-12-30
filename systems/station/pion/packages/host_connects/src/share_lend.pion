@@ -1,0 +1,1033 @@
+// Outbound `share.lend` and `share.status` client for borrowed subscription profiles.
+// Aligned with:
+// - `AFK-surf/monoid` `pion/station-host/host_sessions/src/borrow.pion` (`LENT_KEPT_MS = 60_000`,
+//   off-thread RPC with main-loop consumption at `open()`, generation invalidation on revocation)
+// - Cue Node `systems/station/src/share/index.ts`, `connector.ts`, `agents/claude.ts`, `agents/codex.ts`
+// - Salix `systems/apps/salix_web/lib/salix_web/station_profiles.ex` (`share.lend`, `share.status`)
+//
+// Fail-closed invariants:
+// 1. Any borrowed subscription launch MUST obtain a fresh short-lived credential via `share.lend`.
+//    Refusal, revocation, quota exhaustion, host disconnect, timeout, or malformed response returns
+//    an error immediately and NEVER falls back to local/private credentials.
+// 2. Async prep threads ONLY perform the `share.lend` RPC (never holding `profile_open_locks`).
+//    Final config/gen/revocation/expiry validation, Codex `auth.json` writing, and process `open()`
+//    execute atomically on `pump_agents` under the per-profile `profile_open_locks` gate.
+// 3. Both Codex `auth.json` writing and `station.profiles` drop cleanup go exclusively through
+//    `borrowed_codex_auth_path(data_dir, profile_doc)` so ownership is strictly symmetric.
+
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "station_sys"
+import "thread"
+
+/// Default Salix outbound share request timeout (`connector.ts`: `SALIX_REQUEST_TIMEOUT = 30s`).
+pub let SHARE_REQUEST_TIMEOUT_US : Int64 = 30000000L
+
+/// Minimum remaining lifetime for a lent Claude OAuth token before renewal is required
+/// (aligned with Cue Node `src/agents/claude.ts:365-366` + `machine-logins.ts:17`: 5 minutes).
+pub let SHARE_CLAUDE_EXPIRY_MARGIN_MS : Int64 = 300000L
+
+/// Maximum age of a prepared lent credential before `open()` must re-lend instead of consuming it
+/// (aligned with `AFK-surf/monoid` `borrow.pion:12` `LENT_KEPT_MS = 60_000`).
+pub let SHARE_LENT_KEPT_MS : Int64 = 60000L
+
+/// Sentinel refresh token written to borrowed Codex `auth.json` so Codex never attempts local refresh
+/// (`share/index.ts:897`).
+pub let CODEX_LENT_REFRESH_TOKEN : String = "lent-by-another-station"
+
+pub struct LentClaudeToken {
+  pub token : String
+  pub expires_at : Int64
+}
+
+pub struct LentCodexAuth {
+  pub access_token : String
+  pub id_token : Option[String]
+  pub account_id : Option[String]
+  pub expires_at : Int64
+  pub revision : Option[String]
+}
+
+pub struct LentCodexOutcome {
+  pub expires_at : Int64
+  pub revision : Option[String]
+}
+
+/// Returns true iff a lent Claude token is missing/invalid (`expires_at <= 0`) or within
+/// the 5-minute renewal window (`expires_at < now_ms + SHARE_CLAUDE_EXPIRY_MARGIN_MS`),
+/// aligned 1:1 with Cue Node `src/share/index.ts:869` and `src/agents/claude.ts:251,365-366`.
+pub fn share_claude_token_is_expiring(expires_at : Int64, now_ms : Int64) -> Bool {
+  expires_at <= 0L || expires_at < now_ms + SHARE_CLAUDE_EXPIRY_MARGIN_MS
+}
+
+/// Returns true iff a prepared borrowed lease has aged past `SHARE_LENT_KEPT_MS` (60s)
+/// between `share.lend` completion and `open()` consumption (`monoid` `borrow.pion:118`).
+pub fn share_lent_is_stale(lent_at_ms : Int64, now_ms : Int64) -> Bool {
+  lent_at_ms <= 0L || now_ms - lent_at_ms > SHARE_LENT_KEPT_MS
+}
+
+pub struct ShareStatusResult {
+  pub check_json : Option[String]
+  pub quota_json : Option[String]
+}
+
+pub struct BorrowedSubscriptionRef {
+  pub profile_id : String
+  pub share_id : String
+  pub host : String
+  pub runtime : String
+}
+
+struct ShareRoute {
+  lease : Int
+  outbound : Mutex[Array[OutboundFrame]]
+  waker : Mutex[Option[WsWaker]]
+  gen : Int64
+  pending : Mutex[Map[String, Channel[Result[String, String]]]]
+}
+
+/// Process-wide per-`<data_dir>` outbound share bridge keyed by profile host (`"salix"` or `"salix:<id>"`).
+pub struct ShareOutboundBridge {
+  routes : Mutex[Map[String, ShareRoute]]
+  serial : AtomicInt
+  profile_gen : Mutex[Map[String, Int]]
+  profile_open_locks : Mutex[Map[String, Mutex[Unit]]]
+  updating_count : Mutex[Map[String, Int]]
+  pending_borrowed : Mutex[Map[String, Map[String, AtomicInt]]]
+  lent_revision : Mutex[Map[String, String]]
+  codex_refused_rev : Mutex[Map[String, String]]
+  unreachable : Mutex[Map[String, Int64]]
+  timeout_ms : AtomicInt
+  status_threads : Mutex[Array[TrackedCallbackHandler]]
+  status_stop : AtomicInt
+}
+
+pub fn share_bridge() -> ShareOutboundBridge {
+  ShareOutboundBridge::{
+    routes: Mutex::new(Map::new()),
+    serial: AtomicInt::new(1),
+    profile_gen: Mutex::new(Map::new()),
+    profile_open_locks: Mutex::new(Map::new()),
+    updating_count: Mutex::new(Map::new()),
+    pending_borrowed: Mutex::new(Map::new()),
+    lent_revision: Mutex::new(Map::new()),
+    codex_refused_rev: Mutex::new(Map::new()),
+    unreachable: Mutex::new(Map::new()),
+    timeout_ms: AtomicInt::new(30000),
+    status_threads: Mutex::new([]),
+    status_stop: AtomicInt::new(0),
+  }
+}
+
+/// Returns the current monotonic generation for `profile_id` (leaf lock, never held across RPC/I/O).
+pub fn ShareOutboundBridge::profile_generation(self : ShareOutboundBridge, profile_id : String) -> Int {
+  if profile_id == "" {
+    return 0
+  }
+  self.profile_gen.with_lock(fn(m) { m.get(profile_id).unwrap_or(0) })
+}
+
+/// Returns the per-`profile_id` atomic open/revocation mutex.
+/// Lock hierarchy: `config_lock` -> `profile_open_mutex(pid)` -> leaf maps (`profile_gen`, `pending_borrowed`, etc.).
+/// NEVER acquired across network RPCs (`share.lend` runs off-thread without holding this lock).
+pub fn ShareOutboundBridge::profile_open_mutex(self : ShareOutboundBridge, profile_id : String) -> Mutex[Unit] {
+  self.profile_open_locks.with_lock(fn(m) {
+    match m.get(profile_id) {
+      Some(lk) => lk
+      None => {
+        let lk : Mutex[Unit] = Mutex::new(())
+        m.set(profile_id, lk)
+        lk
+      }
+    }
+  })
+}
+
+/// Registers a prepared/in-flight borrowed launch binding so `station.profiles` revocation can
+/// immediately mark it revoked before `open()` consumes it.
+pub fn ShareOutboundBridge::register_pending_borrowed(
+  self : ShareOutboundBridge,
+  profile_id : String,
+  token : String,
+  revoked_flag : AtomicInt,
+) -> Unit {
+  if profile_id == "" || token == "" {
+    return
+  }
+  self.pending_borrowed.with_lock(fn(by_profile) {
+    match by_profile.get(profile_id) {
+      Some(entries) => entries.set(token, revoked_flag)
+      None => {
+        let entries : Map[String, AtomicInt] = Map::new()
+        entries.set(token, revoked_flag)
+        by_profile.set(profile_id, entries)
+      }
+    }
+  })
+}
+
+/// Unregisters a pending borrowed launch binding once `open()` has consumed or rejected it.
+pub fn ShareOutboundBridge::unregister_pending_borrowed(
+  self : ShareOutboundBridge,
+  profile_id : String,
+  token : String,
+) -> Unit {
+  if profile_id == "" || token == "" {
+    return
+  }
+  self.pending_borrowed.with_lock(fn(by_profile) {
+    match by_profile.get(profile_id) {
+      Some(entries) => {
+        let _ = entries.remove(token)
+        if entries.length() == 0 {
+          let _ = by_profile.remove(profile_id)
+        }
+      }
+      None => ()
+    }
+  })
+}
+
+fn ShareOutboundBridge::invalidate_pending_borrowed(self : ShareOutboundBridge, profile_id : String) -> Unit {
+  if profile_id == "" {
+    return
+  }
+  self.pending_borrowed.with_lock(fn(by_profile) {
+    match by_profile.get(profile_id) {
+      Some(entries) => {
+        for tok in entries.keys() {
+          match entries.get(tok) {
+            Some(flag) => flag.store(1)
+            None => ()
+          }
+        }
+        let _ = by_profile.remove(profile_id)
+      }
+      None => ()
+    }
+  })
+}
+
+/// Increments the monotonic generation for `profile_id`, clears cached revision/refusal state,
+/// and marks all pending (not-yet-opened) borrowed bindings for `profile_id` as revoked.
+pub fn ShareOutboundBridge::bump_profile_generation(self : ShareOutboundBridge, profile_id : String) -> Int {
+  if profile_id == "" {
+    return 0
+  }
+  let next_gen = self.profile_gen.with_lock(fn(m) {
+    let cur = m.get(profile_id).unwrap_or(0)
+    let nxt = cur + 1
+    m.set(profile_id, nxt)
+    nxt
+  })
+  self.invalidate_pending_borrowed(profile_id)
+  self.lent_revision.with_lock(fn(m) {
+    let _ = m.remove(profile_id)
+  })
+  self.codex_refused_rev.with_lock(fn(m) {
+    let _ = m.remove(profile_id)
+  })
+  next_gen
+}
+
+/// True iff `station.profiles` is currently updating/revoking `profile_id` and committing `config.json`.
+/// Launches observing `true` MUST fail closed (`CannotStart("profile update in progress")`).
+pub fn ShareOutboundBridge::is_profile_updating(self : ShareOutboundBridge, profile_id : String) -> Bool {
+  if profile_id == "" {
+    return false
+  }
+  self.updating_count.with_lock(fn(m) { m.get(profile_id).unwrap_or(0) > 0 })
+}
+
+/// Begins a `station.profiles` update/revocation for `profile_id` under its `profile_open_mutex`:
+/// - Increments `updating_count[profile_id]` so no new launch can start or open against stale
+///   `config.json` while `config.json` / `share/state.json` are being written;
+/// - Bumps `profile_gen` and marks all prepared-but-unopened bindings revoked;
+/// - Optionally removes the managed borrowed Codex `auth.json` (ignoring `NotFound`, rolling back
+///   `updating_count` and failing loudly on real I/O errors).
+pub fn ShareOutboundBridge::begin_profile_update(
+  self : ShareOutboundBridge,
+  w : World,
+  profile_id : String,
+  drop_auth_path : Option[String],
+) -> Result[Unit, String] {
+  if profile_id == "" {
+    return Ok(())
+  }
+  let lk = self.profile_open_mutex(profile_id)
+  lk.with_lock(fn(_) {
+    self.updating_count.with_lock(fn(m) {
+      let cur = m.get(profile_id).unwrap_or(0)
+      m.set(profile_id, cur + 1)
+    })
+    let _ = self.bump_profile_generation(profile_id)
+    match drop_auth_path {
+      Some(auth_path) =>
+      match fs::remove_file(w, auth_path) {
+        Ok(()) => Ok(())
+        Err(e) if e.kind == ioerr::ErrorKind::NotFound => Ok(())
+        Err(e) => {
+          self.updating_count.with_lock(fn(m) {
+            let cur = m.get(profile_id).unwrap_or(0)
+            if cur <= 1 {
+              let _ = m.remove(profile_id)
+            } else {
+              m.set(profile_id, cur - 1)
+            }
+          })
+          Err("remove lent auth.json for " + profile_id + ": " + e.to_string())
+        }
+      }
+      None => Ok(())
+    }
+  })
+}
+
+/// Ends a `station.profiles` update for `profile_id` under its `profile_open_mutex` after
+/// `config.json` commit (or failure rollback) without bumping `profile_gen` a second time.
+pub fn ShareOutboundBridge::end_profile_update(self : ShareOutboundBridge, profile_id : String) -> Unit {
+  if profile_id == "" {
+    return
+  }
+  let lk = self.profile_open_mutex(profile_id)
+  lk.with_lock(fn(_) {
+    self.updating_count.with_lock(fn(m) {
+      let cur = m.get(profile_id).unwrap_or(0)
+      if cur <= 1 {
+        let _ = m.remove(profile_id)
+      } else {
+        m.set(profile_id, cur - 1)
+      }
+    })
+  })
+}
+
+/// Atomically revokes `profile_id` under its `profile_open_mutex` (used by standalone callers/tests).
+pub fn ShareOutboundBridge::revoke_profile_and_clean(
+  self : ShareOutboundBridge,
+  w : World,
+  profile_id : String,
+  drop_auth_path : Option[String],
+) -> Result[Unit, String] {
+  self.begin_profile_update(w, profile_id, drop_auth_path)?;
+  self.end_profile_update(profile_id)
+  Ok(())
+}
+
+/// Tracks a background `share.status` thread handle and reaps any already-finished handles.
+pub fn ShareOutboundBridge::track_status_thread(
+  self : ShareOutboundBridge,
+  done : AtomicInt,
+  th : thread::Thread,
+) -> Unit {
+  let finished : Array[thread::Thread] = []
+  self.status_threads.with_lock(fn(list) {
+    let mut i = list.length()
+    while i > 0 {
+      i = i - 1
+      if list[i].done.load() != 0 {
+        finished.push(list[i].handle)
+        list[i] = list[list.length() - 1]
+        let _ = list.pop()
+      }
+    }
+    list.push(TrackedCallbackHandler::{ done, handle: th })
+  })
+  for h in finished {
+    h.join()
+  }
+}
+
+/// Signals background `share.status` sync threads to stop and joins all tracked handles.
+pub fn ShareOutboundBridge::stop_status_threads(self : ShareOutboundBridge) -> Unit {
+  self.status_stop.store(1)
+  let all : Array[thread::Thread] = []
+  self.status_threads.with_lock(fn(list) {
+    while list.length() > 0 {
+      match list.pop() {
+        Some(h) => all.push(h.handle)
+        None => ()
+      }
+    }
+  })
+  for th in all {
+    th.join()
+  }
+  self.status_stop.store(0)
+}
+
+/// Override request timeout in milliseconds (for deterministic unit/E2E timeout tests).
+pub fn ShareOutboundBridge::set_timeout_ms_for_test(self : ShareOutboundBridge, ms : Int) -> Unit {
+  if ms > 0 {
+    self.timeout_ms.store(ms)
+  }
+}
+
+fn ShareRoute::fail_pending(self : ShareRoute) -> Unit {
+  self.pending.with_lock(fn(pending) {
+    for id in pending.keys() {
+      match pending.get(id) {
+        Some(ch) => ch.close()
+        None => ()
+      }
+    }
+    pending.clear()
+  })
+}
+
+fn ShareRoute::forget(self : ShareRoute, id : String) -> Unit {
+  self.pending.with_lock(fn(m) {
+    let _ = m.remove(id)
+  })
+}
+
+/// Attach a live Salix WebSocket connection for `host` (`"salix"` or `"salix:<id>"`).
+/// Any stale pending requests from an earlier connection generation are failed immediately.
+pub fn ShareOutboundBridge::activate(
+  self : ShareOutboundBridge,
+  host : String,
+  outbound : Mutex[Array[OutboundFrame]],
+  waker : Mutex[Option[WsWaker]],
+  gen : Int64,
+) -> Int {
+  let lease = self.serial.fetch_add(1)
+  self.routes.with_lock(fn(routes) {
+    match routes.get(host) {
+      Some(old) => old.fail_pending()
+      None => ()
+    }
+    routes.set(
+      host,
+      ShareRoute::{
+        lease: lease,
+        outbound: outbound,
+        waker: waker,
+        gen: gen,
+        pending: Mutex::new(Map::new()),
+      },
+    )
+  })
+  lease
+}
+
+/// Detach a connection lease for `host`, failing any in-flight `share.*` requests immediately.
+pub fn ShareOutboundBridge::disconnect(self : ShareOutboundBridge, host : String, lease : Int) -> Bool {
+  if host == "" || lease == 0 {
+    return false
+  }
+  self.routes.with_lock(fn(routes) {
+    match routes.get(host) {
+      Some(r) if r.lease == lease => {
+        r.fail_pending()
+        let _ = routes.remove(host)
+        true
+      }
+      _ => false
+    }
+  })
+}
+
+/// Deliver an inbound `response` or `error` frame whose `id` starts with `"share_"`.
+pub fn ShareOutboundBridge::complete(
+  self : ShareOutboundBridge,
+  host : String,
+  lease : Int,
+  msg : host_runtime::ConnectorMessage,
+) -> Unit {
+  let id = msg_get_str(msg, "id")
+  if id == "" || host == "" || lease == 0 {
+    return
+  }
+  self.routes.with_lock(fn(routes) {
+    match routes.get(host) {
+      Some(r) if r.lease == lease => {
+        match r.pending.with_lock(fn(m) { m.get(id) }) {
+          Some(ch) => {
+            r.forget(id)
+            if msg_get_str(msg, "type") == "error" {
+              let err_msg = msg_get_str(msg, "error")
+              let _ = ch.send(Err(if err_msg == "" { "Salix refused" } else { err_msg }))
+              return
+            }
+            match msg_get_field(msg, "result") {
+              Some(v) => {
+                let _ = ch.send(Ok(host_runtime::stringify_ecma_json(v)))
+              }
+              None => {
+                let _ = ch.send(Err("missing result"))
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  })
+}
+
+pub fn ShareOutboundBridge::is_host_connected(self : ShareOutboundBridge, host : String) -> Bool {
+  self.routes.with_lock(fn(routes) { routes.get(host) is Some(_) })
+}
+
+pub fn ShareOutboundBridge::is_host_unreachable(self : ShareOutboundBridge, host : String) -> Bool {
+  self.unreachable.with_lock(fn(m) { m.get(host) is Some(_) })
+}
+
+/// Clears `unreachable` for `host` and returns `true` iff `host` was previously unreachable.
+pub fn ShareOutboundBridge::mark_host_reachable(self : ShareOutboundBridge, host : String) -> Bool {
+  self.unreachable.with_lock(fn(m) {
+    let was = m.get(host) is Some(_)
+    let _ = m.remove(host)
+    was
+  })
+}
+
+fn ShareOutboundBridge::mark_host_unreachable(self : ShareOutboundBridge, host : String, now_ms : Int64) -> Unit {
+  self.unreachable.with_lock(fn(m) { m.set(host, now_ms) })
+}
+
+/// Clears cached Codex lent revision and refused revision for `profile_id` and bumps its generation
+/// under `profile_open_mutex` (`share/index.ts:535, 553`).
+pub fn ShareOutboundBridge::clear_profile_state(self : ShareOutboundBridge, profile_id : String) -> Unit {
+  if profile_id == "" {
+    return
+  }
+  let lk = self.profile_open_mutex(profile_id)
+  lk.with_lock(fn(_) {
+    let _ = self.bump_profile_generation(profile_id)
+  })
+}
+
+/// Records that the provider refused (401/Auth) the specific `used_revision` lent to a Codex process.
+/// Ignores stale 401s when `lent_revision` for `profile_id` has already moved to a newer revision.
+pub fn ShareOutboundBridge::mark_codex_refused_revision(
+  self : ShareOutboundBridge,
+  profile_id : String,
+  used_revision : Option[String],
+) -> Unit {
+  if profile_id == "" {
+    return
+  }
+  let rev = match used_revision {
+    Some(r) if r != "" => r
+    _ => return
+  }
+  let current = self.lent_revision.with_lock(fn(m) { m.get(profile_id) })
+  match current {
+    Some(cur) if cur != rev => return
+    _ => ()
+  }
+  self.codex_refused_rev.with_lock(fn(m) { m.set(profile_id, rev) })
+}
+
+pub fn ShareOutboundBridge::is_codex_refused(self : ShareOutboundBridge, profile_id : String) -> Bool {
+  self.codex_refused_rev.with_lock(fn(m) { m.get(profile_id) is Some(_) })
+}
+
+pub fn ShareOutboundBridge::refused_codex_revision(self : ShareOutboundBridge, profile_id : String) -> Option[String] {
+  self.codex_refused_rev.with_lock(fn(m) { m.get(profile_id) })
+}
+
+pub fn ShareOutboundBridge::last_lent_revision(self : ShareOutboundBridge, profile_id : String) -> Option[String] {
+  self.lent_revision.with_lock(fn(m) { m.get(profile_id) })
+}
+
+// ---------------------------------------------------------------------------
+// Single file-ownership gate for borrowed Codex `auth.json` (write & cleanup)
+// ---------------------------------------------------------------------------
+
+/// Single source of truth for the managed borrowed Codex `auth.json` path.
+/// Both writing (`write_lent_codex_auth`) and revocation cleanup (`execute_station_profiles_with_outcome`)
+/// MUST use this function so write and delete ownership are strictly symmetric:
+/// - Profile must be a borrowed subscription (`is_borrowed_subscription_doc(p)`).
+/// - Profile runtime must be `"codex"`.
+/// - Profile `home` must be a managed borrowed home (`"homes/" + share_id` or `"homes/" + profile_id`),
+///   with valid non-traversal IDs. Custom or external homes return `None` (never written or deleted).
+pub fn borrowed_codex_auth_path(data_dir : String, p : json::JsonValue) -> Option[String] {
+  if data_dir == "" || !is_borrowed_subscription_doc(p) {
+    return None
+  }
+  if json_get_str(p, "runtime").unwrap_or("") != "codex" {
+    return None
+  }
+  let sid = profile_entry_share_id(p)
+  let pid = profile_id_doc(p)
+  if !is_valid_share_id(sid) || pid == "" || pid == ".." || pid.contains("/") || pid.contains("\\") {
+    return None
+  }
+  let raw_home = json_get_str(p, "home").unwrap_or("")
+  if raw_home != "homes/" + sid && raw_home != "homes/" + pid {
+    return None
+  }
+  Some(fs::join(fs::join(data_dir, raw_home), "auth.json"))
+}
+
+// ---------------------------------------------------------------------------
+// Wire request builders & response parsers (1:1 with `connector.ts` & `station_profiles.ex`)
+// ---------------------------------------------------------------------------
+
+/// Build an outbound `share.lend` request frame aligned with `connector.ts:1375` and `share/index.ts:866, 883-885`.
+pub fn build_share_lend_request(
+  req_id : String,
+  share_id : String,
+  rejected : Option[String] = None,
+) -> host_runtime::ConnectorMessage {
+  let param_fields : Array[json::JsonField] = [
+    json::field("method", json::JsonValue::JStr("share.lend")),
+    json::field("id", json::JsonValue::JStr(share_id)),
+  ]
+  match rejected {
+    Some(rev) if rev != "" => param_fields.push(json::field("rejected", json::JsonValue::JStr(rev)))
+    _ => ()
+  }
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req_id)),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr("share.lend")),
+      json::field("params", json::JsonValue::JObj(param_fields)),
+    ],
+    Option::None,
+  )
+}
+
+/// Build an outbound `share.status` request frame aligned with `connector.ts:1375` and `share/index.ts:912`.
+pub fn build_share_status_request(
+  req_id : String,
+  share_id : String,
+) -> host_runtime::ConnectorMessage {
+  let params = json::JsonValue::JObj([
+    json::field("method", json::JsonValue::JStr("share.status")),
+    json::field("id", json::JsonValue::JStr(share_id)),
+  ])
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req_id)),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr("share.status")),
+      json::field("params", params),
+    ],
+    Option::None,
+  )
+}
+
+fn json_extract_i64(doc : json::JsonValue, key : String) -> Int64 {
+  match json_get_field(doc, key) {
+    Some(json::JsonValue::JInt(n)) => n
+    Some(json::JsonValue::JFloat(d)) => d.to_int64()
+    _ => 0L
+  }
+}
+
+/// Parse `share.lend` result for a Claude subscription (`share/index.ts:868-869`, `station_profiles.ex:291-296`).
+pub fn parse_lent_claude_result(raw_json : String) -> Result[LentClaudeToken, String] {
+  let doc = match json::parse(raw_json) {
+    Ok(v) => v
+    Err(_) => return Err("the host lent an invalid response")
+  }
+  let token = match json_get_field(doc, "token") {
+    Some(json::JsonValue::JStr(s)) if s != "" => s
+    _ => return Err("the host lent no token")
+  }
+  let expires_at = json_extract_i64(doc, "expiresAt")
+  Ok(LentClaudeToken::{ token: token, expires_at: expires_at })
+}
+
+/// Parse `share.lend` result for a Codex subscription (`share/index.ts:892-903`, `station_profiles.ex:299-318`).
+pub fn parse_lent_codex_result(raw_json : String) -> Result[LentCodexAuth, String] {
+  let doc = match json::parse(raw_json) {
+    Ok(v) => v
+    Err(_) => return Err("the host lent an invalid response")
+  }
+  let tokens = match json_get_field(doc, "tokens") {
+    Some(json::JsonValue::JObj(entries)) => json::JsonValue::JObj(entries)
+    _ => return Err("the host lent no codex tokens")
+  }
+  let access_token = match json_get_field(tokens, "access_token") {
+    Some(json::JsonValue::JStr(s)) if s != "" => s
+    _ => return Err("the host lent no codex tokens")
+  }
+  let id_token = match json_get_field(tokens, "id_token") {
+    Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+    _ => None
+  }
+  let account_id = match json_get_field(tokens, "account_id") {
+    Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+    _ => None
+  }
+  let revision = match json_get_field(doc, "revision") {
+    Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+    _ => None
+  }
+  let expires_at = json_extract_i64(doc, "expiresAt")
+  Ok(
+    LentCodexAuth::{
+      access_token: access_token,
+      id_token: id_token,
+      account_id: account_id,
+      expires_at: expires_at,
+      revision: revision,
+    },
+  )
+}
+
+/// Parse `share.status` result (`share/index.ts:914`, `station_profiles.ex:247`).
+pub fn parse_share_status_result(raw_json : String) -> Result[ShareStatusResult, String] {
+  let doc = match json::parse(raw_json) {
+    Ok(v) => v
+    Err(_) => return Err("invalid share.status response")
+  }
+  match doc {
+    json::JsonValue::JObj(_) => ()
+    _ => return Err("invalid share.status response")
+  }
+  let check_json = match json_get_field(doc, "check") {
+    Some(json::JsonValue::JNull) | None => None
+    Some(v) => Some(host_runtime::stringify_ecma_json(v))
+  }
+  let quota_json = match json_get_field(doc, "quota") {
+    Some(json::JsonValue::JNull) | None => None
+    Some(v) => Some(host_runtime::stringify_ecma_json(v))
+  }
+  Ok(ShareStatusResult::{ check_json: check_json, quota_json: quota_json })
+}
+
+fn share_pad2(n : Int64) -> String {
+  if n < 10L { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn share_pad3(n : Int64) -> String {
+  if n < 10L { "00" + n.to_string() } else if n < 100L { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn share_pad4(n : Int64) -> String {
+  let s = n.to_string()
+  if s.length() >= 4 { s } else if s.length() == 3 { "0" + s } else if s.length() == 2 { "00" + s } else { "000" + s }
+}
+
+/// Format Unix milliseconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`, matching `new Date(ms).toISOString()`).
+pub fn share_format_iso_utc_ms(ms : Int64) -> String {
+  let safe = if ms < 0L { 0L } else { ms }
+  let secs = safe / 1000L
+  let rem_ms = safe % 1000L
+  let days = secs / 86400L
+  let sod = secs % 86400L
+  let hour = sod / 3600L
+  let minute = (sod % 3600L) / 60L
+  let second = sod % 60L
+  // Howard Hinnant's civil_from_days algorithm.
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let day = doy - (153L * mp + 2L) / 5L + 1L
+  let month = mp + (if mp < 10L { 3L } else { -9L })
+  let year = y + (if month <= 2L { 1L } else { 0L })
+  share_pad4(year) +
+  "-" +
+  share_pad2(month) +
+  "-" +
+  share_pad2(day) +
+  "T" +
+  share_pad2(hour) +
+  ":" +
+  share_pad2(minute) +
+  ":" +
+  share_pad2(second) +
+  "." +
+  share_pad3(rem_ms) +
+  "Z"
+}
+
+/// Format borrowed Codex `auth.json` aligned with `share/index.ts:894-899`.
+/// Always forces `refresh_token` to `"lent-by-another-station"` so Codex never attempts local refresh.
+pub fn format_codex_lent_auth_json(auth : LentCodexAuth, now_ms : Int64) -> String {
+  let tok_fields : Array[json::JsonField] = []
+  match auth.id_token {
+    Some(v) => tok_fields.push(json::field("id_token", json::JsonValue::JStr(v)))
+    None => tok_fields.push(json::field("id_token", json::JsonValue::JNull))
+  }
+  tok_fields.push(json::field("access_token", json::JsonValue::JStr(auth.access_token)))
+  match auth.account_id {
+    Some(v) => tok_fields.push(json::field("account_id", json::JsonValue::JStr(v)))
+    None => tok_fields.push(json::field("account_id", json::JsonValue::JNull))
+  }
+  tok_fields.push(json::field("refresh_token", json::JsonValue::JStr(CODEX_LENT_REFRESH_TOKEN)))
+
+  let doc = json::JsonValue::JObj([
+    json::field("auth_mode", json::JsonValue::JStr("chatgpt")),
+    json::field("OPENAI_API_KEY", json::JsonValue::JNull),
+    json::field("tokens", json::JsonValue::JObj(tok_fields)),
+    json::field("last_refresh", json::JsonValue::JStr(share_format_iso_utc_ms(now_ms))),
+  ])
+  host_runtime::stringify_ecma_json(doc) + "\n"
+}
+
+/// True iff `p` is a borrowed subscription profile (`share/index.ts:852` `borrowedSubscription`).
+pub fn is_borrowed_subscription_doc(p : json::JsonValue) -> Bool {
+  profile_entry_is_borrowed(p) && profile_access_kind(p) == "subscription"
+}
+
+/// Extract and validate `{profile_id, share_id, host, runtime}` for a borrowed subscription profile.
+/// Fails closed if `share.id` or `share.host` is missing or malformed.
+pub fn extract_borrowed_subscription_ref(p : json::JsonValue) -> Result[BorrowedSubscriptionRef, String] {
+  if !is_borrowed_subscription_doc(p) {
+    return Err("profile is not a borrowed subscription")
+  }
+  let profile_id = profile_id_doc(p)
+  let share_id = profile_entry_share_id(p)
+  let host = profile_borrowed_host_doc(p)
+  let runtime = json_get_str(p, "runtime").unwrap_or("")
+  if !is_valid_share_id(share_id) {
+    return Err("borrowed subscription profile has invalid share id")
+  }
+  if host == "" {
+    return Err("this profile is not borrowed from another station")
+  }
+  Ok(
+    BorrowedSubscriptionRef::{
+      profile_id: profile_id,
+      share_id: share_id,
+      host: host,
+      runtime: runtime,
+    },
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Outbound RPC execution (off-thread, never holds `profile_open_locks`)
+// ---------------------------------------------------------------------------
+
+fn ShareOutboundBridge::ask(
+  self : ShareOutboundBridge,
+  w : World,
+  host : String,
+  method : String,
+  build_msg : (String) -> host_runtime::ConnectorMessage,
+  stop : AtomicInt,
+  profile_id : String = "",
+  expected_gen : Int = -1,
+) -> Result[String, String] {
+  if stop.load() != 0 {
+    return Err("turn stopped")
+  }
+  if host == "" {
+    return Err("this profile is not borrowed from another station")
+  }
+  if profile_id != "" && expected_gen >= 0 && self.profile_generation(profile_id) != expected_gen {
+    return Err("profile " + profile_id + " was revoked")
+  }
+  let req_id = "share_" + self.serial.fetch_add(1).to_string()
+  let frame = host_runtime::encode_message_json(build_msg(req_id))
+  let ch : Channel[Result[String, String]] = Channel::new(1)
+
+  let sent = self.routes.with_lock(fn(routes) {
+    match routes.get(host) {
+      Some(r) => {
+        r.pending.with_lock(fn(m) { m.set(req_id, ch) })
+        enqueue_text_frame(r.outbound, r.waker, r.gen, frame)
+        true
+      }
+      None => false
+    }
+  })
+  if !sent {
+    self.mark_host_unreachable(host, clock_now_ms(w))
+    return Err(host + " is not connected")
+  }
+
+  let timeout_us = self.timeout_ms.load().to_int64() * 1000L
+  let deadline = clock_monotonic_us() + (if timeout_us > 0L { timeout_us } else { SHARE_REQUEST_TIMEOUT_US })
+  while stop.load() == 0 && clock_monotonic_us() < deadline {
+    if profile_id != "" && expected_gen >= 0 && self.profile_generation(profile_id) != expected_gen {
+      self.routes.with_lock(fn(routes) {
+        match routes.get(host) {
+          Some(r) => r.forget(req_id)
+          None => ()
+        }
+      })
+      return Err("profile " + profile_id + " was revoked")
+    }
+    match ch.recv_timeout(50L) {
+      Ok(Some(Ok(res_json))) => {
+        if profile_id != "" && expected_gen >= 0 && self.profile_generation(profile_id) != expected_gen {
+          return Err("profile " + profile_id + " was revoked")
+        }
+        let _ = self.mark_host_reachable(host)
+        return Ok(res_json)
+      }
+      Ok(Some(Err(err_msg))) => {
+        self.mark_host_unreachable(host, clock_now_ms(w))
+        return Err(err_msg)
+      }
+      Ok(None) => {
+        self.mark_host_unreachable(host, clock_now_ms(w))
+        return Err(host + " disconnected")
+      }
+      Err(_) => ()
+    }
+  }
+  self.routes.with_lock(fn(routes) {
+    match routes.get(host) {
+      Some(r) => r.forget(req_id)
+      None => ()
+    }
+  })
+  if stop.load() != 0 {
+    return Err("turn stopped")
+  }
+  if profile_id != "" && expected_gen >= 0 && self.profile_generation(profile_id) != expected_gen {
+    return Err("profile " + profile_id + " was revoked")
+  }
+  self.mark_host_unreachable(host, clock_now_ms(w))
+  Err(method + " timed out")
+}
+
+fn ShareOutboundBridge::lend_claude_once(
+  self : ShareOutboundBridge,
+  w : World,
+  host : String,
+  share_id : String,
+  stop : AtomicInt,
+  profile_id : String,
+  expected_gen : Int,
+) -> Result[LentClaudeToken, String] {
+  match self.ask(w, host, "share.lend", fn(id) { build_share_lend_request(id, share_id, None) }, stop, profile_id = profile_id, expected_gen = expected_gen) {
+    Ok(raw) =>
+    match parse_lent_claude_result(raw) {
+      Ok(tok) => Ok(tok)
+      Err(e) => {
+        self.mark_host_unreachable(host, clock_now_ms(w))
+        Err("the station this subscription is signed in on did not lend it: " + e)
+      }
+    }
+    Err(e) => Err("the station this subscription is signed in on did not lend it: " + e)
+  }
+}
+
+/// Borrow a short-lived Claude OAuth access token from `host` via `share.lend` (`share/index.ts:863-875`).
+/// Enforces the 5-minute expiry margin (`src/agents/claude.ts:251,365-366`): if the lent token has
+/// `expires_at <= 0` or `expires_at < now_ms + 300_000`, retries `share.lend` once and fails closed if still expiring.
+pub fn ShareOutboundBridge::lend_claude(
+  self : ShareOutboundBridge,
+  w : World,
+  host : String,
+  share_id : String,
+  stop : AtomicInt,
+  profile_id : String = "",
+  expected_gen : Int = -1,
+) -> Result[LentClaudeToken, String] {
+  let first = self.lend_claude_once(w, host, share_id, stop, profile_id, expected_gen)?
+  if !share_claude_token_is_expiring(first.expires_at, clock_now_ms(w)) {
+    return Ok(first)
+  }
+  let refreshed = self.lend_claude_once(w, host, share_id, stop, profile_id, expected_gen)?
+  if share_claude_token_is_expiring(refreshed.expires_at, clock_now_ms(w)) {
+    return Err("the station this subscription is signed in on did not lend it: lent token expires too soon")
+  }
+  Ok(refreshed)
+}
+
+/// Performs ONLY the outbound `share.lend` RPC for a borrowed Codex subscription (never holds
+/// `profile_open_locks`, never writes disk). Returns `(LentCodexAuth, sent_rejected_revision)`.
+/// The caller MUST consume the result on `pump_agents` under `profile_open_mutex(profile_id)` via
+/// `write_lent_codex_auth` right before `AgentSessionHandle::open()`.
+pub fn ShareOutboundBridge::lend_codex_rpc(
+  self : ShareOutboundBridge,
+  w : World,
+  host : String,
+  share_id : String,
+  profile_id : String,
+  stop : AtomicInt,
+  expected_gen : Int = -1,
+) -> Result[(LentCodexAuth, Option[String]), String] {
+  let gen = if expected_gen >= 0 { expected_gen } else { self.profile_generation(profile_id) }
+  if stop.load() != 0 {
+    return Err("the station this subscription is signed in on did not lend it: turn stopped")
+  }
+  if self.profile_generation(profile_id) != gen {
+    return Err("profile " + profile_id + " was revoked")
+  }
+  let rej_opt = self.refused_codex_revision(profile_id)
+  let raw = match self.ask(w, host, "share.lend", fn(id) { build_share_lend_request(id, share_id, rej_opt) }, stop, profile_id = profile_id, expected_gen = gen) {
+    Ok(r) => r
+    Err(e) => return Err("the station this subscription is signed in on did not lend it: " + e)
+  }
+  if stop.load() != 0 {
+    return Err("the station this subscription is signed in on did not lend it: turn stopped")
+  }
+  if self.profile_generation(profile_id) != gen {
+    return Err("profile " + profile_id + " was revoked")
+  }
+  let auth = match parse_lent_codex_result(raw) {
+    Ok(a) => a
+    Err(e) => {
+      self.mark_host_unreachable(host, clock_now_ms(w))
+      return Err("the station this subscription is signed in on did not lend it: " + e)
+    }
+  }
+  Ok((auth, rej_opt))
+}
+
+/// Atomically writes a borrowed Codex `auth.json` (`0600`) using the single `borrowed_codex_auth_path`
+/// ownership gate and updates `lent_revision` / clears matching `codex_refused_rev`.
+/// Caller MUST hold `profile_open_mutex(profile_id)` (on `pump_agents` right before `open()`).
+pub fn ShareOutboundBridge::write_lent_codex_auth(
+  self : ShareOutboundBridge,
+  w : World,
+  data_dir : String,
+  profile_doc : json::JsonValue,
+  auth : LentCodexAuth,
+  sent_rejected : Option[String],
+) -> Result[Unit, String] {
+  let auth_path = match borrowed_codex_auth_path(data_dir, profile_doc) {
+    Some(p) => p
+    None => return Err("the station this subscription is signed in on did not lend it: borrowed codex profile does not use a managed home")
+  }
+  let raw_home = json_get_str(profile_doc, "home").unwrap_or("")
+  let profile_home = fs::join(data_dir, raw_home)
+  if !station_sys::mkdir_p(profile_home) {
+    return Err("the station this subscription is signed in on did not lend it: cannot create profile home")
+  }
+  let content = format_codex_lent_auth_json(auth, clock_now_ms(w))
+  if !station_sys::write_file_atomic(auth_path, content.to_bytes(), sync=false) {
+    return Err("the station this subscription is signed in on did not lend it: cannot write auth.json")
+  }
+  let _ = fs::set_permissions(w, auth_path, 384)
+  let profile_id = profile_id_doc(profile_doc)
+  self.lent_revision.with_lock(fn(m) {
+    match auth.revision {
+      Some(rev) => m.set(profile_id, rev)
+      None => {
+        let _ = m.remove(profile_id)
+      }
+    }
+  })
+  self.codex_refused_rev.with_lock(fn(m) {
+    match (m.get(profile_id), sent_rejected) {
+      (Some(cur_refused), Some(sent_rej)) if cur_refused == sent_rej => {
+        let _ = m.remove(profile_id)
+      }
+      _ => ()
+    }
+  })
+  Ok(())
+}
+
+/// Query a borrowed profile's health check & quota allowance from `host` via `share.status` (`share/index.ts:908-919`).
+pub fn ShareOutboundBridge::fetch_status(
+  self : ShareOutboundBridge,
+  w : World,
+  host : String,
+  share_id : String,
+  stop : AtomicInt,
+) -> Result[ShareStatusResult, String] {
+  let raw = self.ask(w, host, "share.status", fn(id) { build_share_status_request(id, share_id) }, stop)?
+  parse_share_status_result(raw)
+}

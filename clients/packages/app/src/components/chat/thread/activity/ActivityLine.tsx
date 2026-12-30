@@ -15,7 +15,7 @@ import {
 } from "react";
 import type { ChatActivity, ChatParticipantStatus } from "@comma/core/chat";
 import { useRouterDisplayName } from "../../../router-identity/RouterIdentityProvider";
-import { routerDisplayName } from "../../../router-identity/routerDisplayName";
+import { workerDisplayName } from "../../../router-identity/routerDisplayName";
 import { useIsTeamWorkspace, useWorkspaces } from "../../../activeWorkspace";
 import { withRouterNameSpacing } from "../../../router-identity/routerNameSpacing";
 import type { ActivityFocus, ActivityFocusTask } from "./activityFocus";
@@ -123,7 +123,7 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
             name:
               taskParticipant.actorRole === "router"
                 ? routerName
-                : routerDisplayName(taskParticipant.name, "Agent"),
+                : workerDisplayName(taskParticipant.name, messages.chat_actor_worker()),
             actorId: taskParticipant.actorId,
             actorRole: taskParticipant.actorRole,
             ...(executionSummary ? { executionSummary } : {}),
@@ -341,7 +341,10 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   // A Task's Worker stopped on its model: switching this run's model is the
   // way out, in place of a same-named one that opens settings.
   const notice =
-    stoppedNotice && switchAction && stopped.actorRole === "worker"
+    stoppedNotice &&
+    switchAction &&
+    stopped.actorRole === "worker" &&
+    stopped.issue !== "insufficient_credits"
       ? {
           ...stoppedNotice,
           actions: [

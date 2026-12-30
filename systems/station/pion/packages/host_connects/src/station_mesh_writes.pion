@@ -1,0 +1,1763 @@
+// Pure-Pion device-mesh write handlers executed serially on `StationTasksRuntime`'s single
+// `TaskEngine` actor (KR3 PR 2a-1C, wired into `tasks_hub.pion`):
+// - `POST /sessions` (`routes/hub.ts` + `sessions/lifecycle.ts:newSession`)
+// - `POST /threads/:id/messages` (`routes/hub.ts` + `sessions/lifecycle.ts:say`)
+// - Zero second `TaskDb`, zero fake `stop_ch`; `-stop` uses `SessionHub::interrupt_session_in_tx`
+//   inside the SQLite transaction and cancels captured `(skey, old_gen)` after COMMIT.
+
+import "base_codec"
+import "fs"
+import "host_runtime"
+import "json"
+import "rand"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+import "station_sys"
+import "station_tasks_core"
+
+let MESH_MAX_BODY_BYTES : Int = 1_000_000
+let MESH_INTERNAL_CHANNEL : String = "EMBER"
+
+struct MeshWriteMeta {
+  sink : MeshWriteSink
+  idem_book : MeshIdemBook
+  uploads : UploadPartsBook
+  composite_key : Option[String]
+}
+
+enum MeshActionTarget {
+  ArchiveThread(Int64, Bool)
+  ArchiveSession(String, Bool)
+  SessionSettings(String)
+  SessionStop(String)
+  RunThread(Int64)
+}
+
+enum MeshHttpWriteKind {
+  CreateSession
+  PostThreadMessage(Int64)
+  PutThreadMark(Int64, MeshThreadMarkKind, Bool)
+  Action(MeshActionTarget)
+}
+
+enum HttpMeshWriteOp {
+  CreateSession(station_mesh::TransportRequest, String, MeshWriteMeta)
+  PostThreadMessage(station_mesh::TransportRequest, String, Int64, MeshWriteMeta)
+  PutThreadMark(station_mesh::TransportRequest, String, Int64, MeshThreadMarkKind, Bool, MeshWriteMeta)
+  Action(MeshActionTarget, station_mesh::TransportRequest, String, MeshWriteMeta)
+  VerifyReplay(String, MeshReplayTarget, MeshBufferedReply, MeshWriteSink)
+}
+
+/// Side-effect signals emitted after a committed HTTP mesh write inside `StationTasksRuntime`.
+struct HttpMeshWriteSideEffects {
+  wake : Bool
+}
+
+pub struct MeshBeforeOpBarrier {
+  pub armed : AtomicInt
+  pub entered : Channel[Unit]
+  pub release : Channel[Unit]
+  pub advance_clock_ms : AtomicInt
+}
+
+fn fail_closed_http_mesh_write(op : HttpMeshWriteOp, msg : String) -> Unit {
+  let reply = mesh_transport_to_buffered(mesh_http_error_reply(503, msg))
+  match op {
+    HttpMeshWriteOp::VerifyReplay(_, _, _, sink) => {
+      mesh_write_sink_send(sink, reply)
+    }
+    HttpMeshWriteOp::CreateSession(req, _, meta)
+    | HttpMeshWriteOp::PostThreadMessage(req, _, _, meta)
+    | HttpMeshWriteOp::PutThreadMark(req, _, _, _, _, meta)
+    | HttpMeshWriteOp::Action(_, req, _, meta) => {
+      req.release_budget()
+      mesh_write_sink_send(meta.sink, reply)
+      match meta.composite_key {
+        Some(ck) => {
+          for waiter in mesh_idem_fail_all(meta.idem_book, ck) {
+            mesh_write_sink_send(waiter.sink, reply)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn mesh_parse_json_object_body(body : ImmBytes) -> Result[json::JsonValue, (Int, String)] {
+  if body.length() > MESH_MAX_BODY_BYTES {
+    return Err((413, "request too large"))
+  }
+  if body.length() == 0 {
+    return Ok(json::JsonValue::JObj([]))
+  }
+  let raw = body.to_bytes().to_string()
+  match json::parse(raw) {
+    Ok(json::JsonValue::JObj(fields)) => Ok(json::JsonValue::JObj(fields))
+    Ok(_) => Ok(json::JsonValue::JObj([]))
+    Err(_) => Err((400, "invalid JSON"))
+  }
+}
+
+fn mesh_json_input_text(obj : json::JsonValue, key : String) -> String {
+  match json_get_field(obj, key) {
+    None | Some(json::JsonValue::JNull) => ""
+    Some(json::JsonValue::JStr(s)) => s
+    Some(v) => host_runtime::stringify_ecma_json(v)
+  }
+}
+
+fn mesh_json_opt_nonempty_str(obj : json::JsonValue, key : String) -> Option[String] {
+  match json_get_field(obj, key) {
+    Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+    _ => None
+  }
+}
+
+fn mesh_is_digits_only(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let ch = s.code_unit_at(i)
+    if ch < 48 || ch > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn mesh_is_valid_ts(s : String) -> Bool {
+  let mut dot = -1
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 46 {
+      if dot >= 0 {
+        return false
+      }
+      dot = i
+    }
+  }
+  if dot <= 0 || dot + 1 >= s.length() {
+    return false
+  }
+  mesh_is_digits_only(s.slice(0, dot)) && mesh_is_digits_only(s.slice(dot + 1, s.length()))
+}
+
+fn mesh_strip_control_chars(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i) & 0xFF
+    if b >= 32 && b != 127 {
+      sb.write_byte(b.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+/// Sanitize up to 20 quotes matching `routes/hub.ts:quotesOf`.
+fn mesh_parse_quotes(given : Option[json::JsonValue]) -> Array[station_store::Quote] {
+  let out : Array[station_store::Quote] = []
+  let arr = match given {
+    Some(json::JsonValue::JArr(xs)) => xs
+    _ => return out
+  }
+  let limit = if arr.length() < 20 { arr.length() } else { 20 }
+  for idx in 0..<limit {
+    let o = match arr[idx] {
+      json::JsonValue::JObj(fs) => json::JsonValue::JObj(fs)
+      _ => json::JsonValue::JObj([])
+    }
+    let author_raw = match json_get_field(o, "author") {
+      None | Some(json::JsonValue::JNull) => "消息"
+      Some(json::JsonValue::JStr(s)) => s
+      Some(v) => host_runtime::stringify_ecma_json(v)
+    }
+    let author = mesh_take_chars(author_raw, 100)
+    let text_raw = mesh_json_input_text(o, "text")
+    let qtext = mesh_take_chars(text_raw, 4000)
+    if qtext.trim().length() == 0 {
+      continue
+    }
+    let comment = mesh_take_chars(mesh_json_input_text(o, "comment"), 4000)
+    let ts_opt = match json_get_str(o, "ts") {
+      Some(ts) if mesh_is_valid_ts(ts) => Some(ts)
+      _ => None
+    }
+    let role_opt = match json_get_str(o, "role") {
+      Some(role) if role == "agent" || role == "person" || role == "page" || role == "image" => Some(role)
+      _ => None
+    }
+    let file_opt = match json_get_str(o, "file") {
+      Some(f) if f != "" => Some(mesh_take_chars(f, 200))
+      _ => None
+    }
+    out.push(station_store::Quote::{
+      author,
+      text: qtext,
+      comment,
+      ts: ts_opt,
+      role: role_opt,
+      file: file_opt,
+    })
+  }
+  out
+}
+
+fn mesh_is_alnum_ascii(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let ch = s.code_unit_at(i)
+    let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+/// `-stop`, alone or after `<@ID>` mentions (aligned with `sessions/args.ts:isStopCommand`).
+fn mesh_is_stop_command(text : String) -> Bool {
+  let mut rest = text.trim()
+  while rest.starts_with("<@") {
+    let after = rest.slice(2, rest.length())
+    let mut end = -1
+    for i in 0..<after.length() {
+      if after.code_unit_at(i) == 62 {
+        end = i
+        break
+      }
+    }
+    if end <= 0 {
+      return false
+    }
+    let id = after.slice(0, end)
+    if !mesh_is_alnum_ascii(id) {
+      return false
+    }
+    rest = after.slice(end + 1, after.length()).trim()
+  }
+  ascii_lower(rest) == "-stop"
+}
+
+fn mesh_reject_duplicate_profile_ids(doc : json::JsonValue) -> Result[Unit, String] {
+  let seen : Map[String, Bool] = Map::new()
+  for p in task_profiles(doc) {
+    let id = profile_id_doc(p)
+    if id == "" {
+      continue
+    }
+    if seen.get(id) is Some(_) {
+      return Err("duplicate profile id in station config")
+    }
+    seen.set(id, true)
+  }
+  Ok(())
+}
+
+/// Filter `config.json` profiles eligible for `(host, resolved_ws, runtime)` with strict borrowed-host guard.
+fn mesh_eligible_profiles_for_host(
+  doc : json::JsonValue,
+  host : String,
+  resolved_ws : String,
+  runtime : String,
+) -> Array[json::JsonValue] {
+  let profiles = task_profiles(doc)
+  let raw = eligible_task_profiles(doc, profiles, false, true, host, resolved_ws, runtime)
+  let out : Array[json::JsonValue] = []
+  for p in raw {
+    if profile_is_borrowed_doc(p) && profile_borrowed_host_doc(p) != host {
+      continue
+    }
+    if runtime == "agy" && profile_is_borrowed_doc(p) {
+      continue
+    }
+    out.push(p)
+  }
+  out
+}
+
+/// Select an authorized profile for `POST /sessions` (returns `(profile_id, pinned, resolved_model)`).
+/// Never falls back to `"default"` when no eligible profile exists for `(host, runtime)`.
+fn mesh_select_session_profile(
+  w : World,
+  data_dir : String,
+  config_lock : Mutex[Unit],
+  d : sql_db::Db,
+  now_ms : Int64,
+  host : String,
+  runtime : String,
+  requested_profile : Option[String],
+  requested_model : Option[String],
+  requested_effort : Option[String],
+) -> Result[(String, Bool, Option[String]), (Int, String)] {
+  let config_path = fs::join(data_dir, "config.json")
+  let doc = match config_lock.with_lock(fn(_) -> Result[json::JsonValue, String] {
+    let parsed = match read_config_doc(w, config_path) {
+      Ok(v) => v
+      Err(e) => return Err("failed to read station config: " + e)
+    }
+    mesh_reject_duplicate_profile_ids(parsed)?
+    Ok(parsed)
+  }) {
+    Ok(v) => v
+    Err(msg) => return Err((500, msg))
+  }
+  let resolved_ws = resolve_mesh_overview_workspace(w, data_dir, host)
+  let eligible = mesh_eligible_profiles_for_host(doc, host, resolved_ws, runtime)
+  if eligible.length() == 0 {
+    return Err((400, "no eligible profile for runtime " + runtime))
+  }
+  let signals = match station_tasks_core::db_profile_signals(d) {
+    Ok(s) => s
+    Err(e) => return Err((500, e.message))
+  }
+  let req_model_s = requested_model.unwrap_or("")
+  let (chosen_p, chosen_id, pinned) = match requested_profile {
+    Some(pid) => {
+      let mut matched : Option[json::JsonValue] = None
+      for p in eligible {
+        if profile_id_doc(p) == pid {
+          matched = Some(p)
+          break
+        }
+      }
+      match matched {
+        None => return Err((400, "profile is not available for this workspace"))
+        Some(p) => {
+          if req_model_s != "" && task_model_spelling(p, req_model_s) == "" {
+            return Err((400, "profile does not have model " + req_model_s + " enabled"))
+          }
+          (p, pid, true)
+        }
+      }
+    }
+    None => {
+      let mut best_p : Option[json::JsonValue] = None
+      let mut best_id = ""
+      let mut best_rank = (0L, 0L)
+      for cand in eligible {
+        if req_model_s != "" && task_model_spelling(cand, req_model_s) == "" {
+          continue
+        }
+        let cid = profile_id_doc(cand)
+        if cid == "" {
+          continue
+        }
+        let crank = task_rank(cand, signals, now_ms)
+        if best_id == "" || crank.0 < best_rank.0 || (crank.0 == best_rank.0 && crank.1 < best_rank.1) {
+          best_p = Some(cand)
+          best_id = cid
+          best_rank = crank
+        }
+      }
+      match best_p {
+        Some(p) => (p, best_id, false)
+        None => {
+          if req_model_s != "" {
+            return Err((400, "no profile has model " + req_model_s + " enabled"))
+          }
+          return Err((400, "no eligible profile for runtime " + runtime))
+        }
+      }
+    }
+  }
+  match requested_effort {
+    Some(eff) => {
+      let pin_filter = if pinned { chosen_id } else { "" }
+      let allowed = task_model_efforts(eligible, runtime, req_model_s, pin_filter, signals)
+      if !arr_contains_str(allowed, eff) {
+        return Err((400, "effort must be one of " + allowed.join(", ")))
+      }
+    }
+    None => ()
+  }
+  let resolved_model : Option[String] = match requested_model {
+    Some(m) => Some(m)
+    None => match json_get_str(chosen_p, "model") {
+      Some(m) if m != "" => Some(m)
+      _ => None
+    }
+  }
+  Ok((chosen_id, pinned, resolved_model))
+}
+
+/// Acquire an exclusive `sessions/ember/c-<10 hex>` directory (and `workspace/` inside it)
+/// using non-recursive `fs::create_dir` so two calls never collide on an existing directory.
+fn acquire_exclusive_ember_session_dir(
+  w : World,
+  data_dir : String,
+) -> Result[(String, String, String), String] {
+  let parent = fs::join(fs::join(data_dir, "sessions"), MESH_INTERNAL_CONNECT)
+  if !station_sys::mkdir_p(parent) {
+    return Err("failed to create sessions/ember directory")
+  }
+  if !station_sys::mkdir_p(fs::join(data_dir, "repos")) {
+    return Err("failed to create repos directory")
+  }
+  let mut attempt = 0
+  while attempt < 16 {
+    let hex = match rand::random_hex(w, 5) {
+      Ok(h) => h
+      Err(e) => return Err("random_hex failed: " + e.to_string())
+    }
+    let id = "c-" + hex
+    let sess_dir = fs::join(parent, id)
+    match fs::create_dir(w, sess_dir) {
+      Ok(true) => {
+        let ws_dir = fs::join(sess_dir, "workspace")
+        match fs::create_dir(w, ws_dir) {
+          Ok(true) => return Ok((MESH_INTERNAL_CONNECT + ":" + id, sess_dir, ws_dir))
+          Ok(false) => {
+            let _ = fs::remove_dir(w, sess_dir)
+            return Err("session workspace already exists")
+          }
+          Err(e) => {
+            let _ = fs::remove_dir(w, sess_dir)
+            return Err("failed to create session workspace: " + e.message)
+          }
+        }
+      }
+      Ok(false) => {
+        attempt = attempt + 1
+        continue
+      }
+      Err(e) => return Err("failed to create session directory: " + e.message)
+    }
+  }
+  Err("could not allocate unique session directory after 16 attempts")
+}
+
+fn format_ts_from_secs_micros(secs : Int64, micros : Int64) -> String {
+  let m = micros.to_string()
+  let mut pad = ""
+  let mut need = 6 - m.length()
+  while need > 0 {
+    pad = pad + "0"
+    need = need - 1
+  }
+  secs.to_string() + "." + pad + m
+}
+
+fn next_unique_thread_ts_in_tx(d : sql_db::Db, now_ms : Int64) -> Result[String, String] {
+  let mut secs = now_ms / 1000L
+  let mut micros = (now_ms % 1000L) * 1000L
+  if micros < 0L {
+    micros = 0L
+  }
+  let mut step = 0
+  while step < 10_000 {
+    let cand = format_ts_from_secs_micros(secs, micros)
+    let mut exists = false
+    match d.each_row_args(
+      "SELECT 1 FROM threads WHERE surface = ? AND channel = ? AND thread_ts = ? LIMIT 1",
+      [
+        sql_db::SqlArg::Str(station_store::COMMA_STATION_SURFACE),
+        sql_db::SqlArg::Str(MESH_INTERNAL_CHANNEL),
+        sql_db::SqlArg::Str(cand),
+      ],
+      fn(_) { exists = true },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if !exists {
+      return Ok(cand)
+    }
+    micros = micros + 1L
+    if micros >= 1_000_000L {
+      secs = secs + 1L
+      micros = 0L
+    }
+    step = step + 1
+  }
+  Err("failed to allocate unique thread_ts")
+}
+
+fn next_unique_entry_ts_in_tx(d : sql_db::Db, thread_id : Int64, now_ms : Int64) -> Result[String, String] {
+  let mut secs = now_ms / 1000L
+  let mut micros = (now_ms % 1000L) * 1000L
+  if micros < 0L {
+    micros = 0L
+  }
+  let mut step = 0
+  while step < 10_000 {
+    let cand = format_ts_from_secs_micros(secs, micros)
+    let mut exists = false
+    match d.each_row_args(
+      "SELECT 1 FROM entries WHERE thread = ? AND ts = ? LIMIT 1",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(cand)],
+      fn(_) { exists = true },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if !exists {
+      return Ok(cand)
+    }
+    micros = micros + 1L
+    if micros >= 1_000_000L {
+      secs = secs + 1L
+      micros = 0L
+    }
+    step = step + 1
+  }
+  Err("failed to allocate unique entry ts")
+}
+
+fn handle_create_session_in_actor(
+  w : World,
+  data_dir : String,
+  config_lock : Mutex[Unit],
+  uploads : UploadPartsBook,
+  db : sql_db::Db,
+  archive_dir : String,
+  now : Int64,
+  req : station_mesh::TransportRequest,
+  host : String,
+) -> (Int, station_mesh::TransportReply, Option[MeshReplayTarget]) {
+  let input = match mesh_parse_json_object_body(req.body) {
+    Ok(v) => v
+    Err((st, msg)) => return (st, mesh_http_error_reply(st, msg), None)
+  }
+  let is_en = mesh_req_is_en(req)
+  let scope_key = upload_scope_key(req.admitted.viewer, host)
+  let raw_attachments = mesh_extract_raw_attachments(input)
+  let planned_attachments = match prevalidate_session_staged_attachments(w, data_dir, uploads, scope_key, raw_attachments, is_en) {
+    Ok(p) => p
+    Err((st, msg)) => return (st, mesh_http_error_reply(st, msg), None)
+  }
+  let runtime = mesh_json_input_text(input, "runtime")
+  if !station_tasks_core::is_supported_task_runtime(runtime) {
+    return (400, mesh_http_error_reply(400, "unsupported runtime"), None)
+  }
+  let fast_opt : Option[Bool] = match json_get_field(input, "fast") {
+    None | Some(json::JsonValue::JNull) => None
+    Some(json::JsonValue::JBool(b)) => Some(b)
+    _ => return (400, mesh_http_error_reply(400, "fast must be a boolean"), None)
+  }
+  if fast_opt is Some(_) && runtime != "codex" {
+    return (400, mesh_http_error_reply(400, "fast is only supported for codex"), None)
+  }
+  let requested_profile = mesh_json_opt_nonempty_str(input, "profile")
+  let requested_model = mesh_json_opt_nonempty_str(input, "model")
+  let requested_effort = mesh_json_opt_nonempty_str(input, "effort")
+  match requested_model {
+    Some(m) if mesh_utf16_len(m) > 4096 => return (400, mesh_http_error_reply(400, "model too long"), None)
+    _ => ()
+  }
+  match requested_effort {
+    Some(ef) if mesh_utf16_len(ef) > 4096 => return (400, mesh_http_error_reply(400, "effort too long"), None)
+    _ => ()
+  }
+  let title_opt : Option[String] = match json_get_str(input, "title") {
+    Some(s) => {
+      let trimmed = s.trim()
+      if trimmed == "" { None } else { Some(mesh_take_chars(trimmed, 120)) }
+    }
+    None => None
+  }
+
+  let (profile_id, profile_pinned, model_opt) = match mesh_select_session_profile(
+    w, data_dir, config_lock, db, now, host, runtime, requested_profile, requested_model, requested_effort,
+  ) {
+    Ok(triple) => triple
+    Err((st, msg)) => return (st, mesh_http_error_reply(st, msg), None)
+  }
+  let (key, acquired_sess_dir, ws_dir) = match acquire_exclusive_ember_session_dir(w, data_dir) {
+    Ok(triple) => triple
+    Err(msg) => return (500, mesh_http_error_reply(500, msg), None)
+  }
+  let token = match rand::random_hex(w, 16) {
+    Ok(h) => h
+    Err(e) => {
+      let _ = fs::remove_dir(w, ws_dir)
+      let _ = fs::remove_dir(w, acquired_sess_dir)
+      return (500, mesh_http_error_reply(500, "random_hex failed: " + e.to_string()), None)
+    }
+  }
+  let read_ctx = StationMeshHttpContext::{ data_dir, config_lock }
+  let read_cfg = load_mesh_read_config(w, read_ctx)
+  let viewer = req.admitted.viewer
+  let committed_attachments = match commit_session_staged_attachments(w, data_dir, uploads, scope_key, ws_dir, planned_attachments, is_en) {
+    Ok(c) => c
+    Err((st, msg)) => {
+      let _ = fs::remove_dir(w, ws_dir)
+      let _ = fs::remove_dir(w, acquired_sess_dir)
+      return (st, mesh_http_error_reply(st, msg), None)
+    }
+  }
+
+  let tx_res : Result[(base_codec::Json, Int64), String] = db.tx_err(fn(d : sql_db::Db) -> Result[(base_codec::Json, Int64), String] {
+    let model_arg = match model_opt {
+      Some(m) => sql_db::SqlArg::Str(m)
+      None => sql_db::SqlArg::Null
+    }
+    let effort_arg = match requested_effort {
+      Some(e) => sql_db::SqlArg::Str(e)
+      None => sql_db::SqlArg::Null
+    }
+    let fast_arg = match fast_opt {
+      Some(b) => sql_db::SqlArg::I64(if b { 1L } else { 0L })
+      None => sql_db::SqlArg::Null
+    }
+    let title_arg = match title_opt {
+      Some(t) => sql_db::SqlArg::Str(t)
+      None => sql_db::SqlArg::Null
+    }
+    let created_by_arg = if viewer.email != "" {
+      sql_db::SqlArg::Str(viewer.email)
+    } else {
+      sql_db::SqlArg::Null
+    }
+    match d.run_args(
+      "INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, fast, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes, host) VALUES (?, ?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::Str(key),
+        sql_db::SqlArg::Str(MESH_INTERNAL_CONNECT),
+        title_arg,
+        created_by_arg,
+        sql_db::SqlArg::Str(runtime),
+        sql_db::SqlArg::Str(profile_id),
+        sql_db::SqlArg::I64(if profile_pinned { 1L } else { 0L }),
+        model_arg,
+        effort_arg,
+        fast_arg,
+        sql_db::SqlArg::Str(ws_dir),
+        sql_db::SqlArg::Str(token),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(station_store::LATEST_MIGRATION_NOTE),
+        sql_db::SqlArg::Str(host),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let thread_ts = next_unique_thread_ts_in_tx(d, now)?
+    match d.run_args(
+      "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::Str(station_store::COMMA_STATION_SURFACE),
+        sql_db::SqlArg::Str(MESH_INTERNAL_CHANNEL),
+        sql_db::SqlArg::Str(thread_ts),
+        title_arg,
+        created_by_arg,
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::Str(key),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let mut thread_id = 0L
+    match d.each_row_args(
+      "SELECT last_insert_rowid()",
+      [],
+      fn(cur : sql_db::RowCursor) { thread_id = cur.raw_i64(0) },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if thread_id <= 0L {
+      return Err("failed to read created thread id")
+    }
+    match d.run_args(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::Str(key),
+        sql_db::SqlArg::Str(MESH_INTERNAL_CONNECT),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let task_addr = MESH_INTERNAL_CHANNEL + "/" + thread_ts
+    match d.run_args(
+      "INSERT INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, state_since_ms, generation, updated_at) VALUES (?, '', ?, 'lead', 1, 'idle', 'idle', ?, 1, ?)",
+      [
+        sql_db::SqlArg::Str(key),
+        sql_db::SqlArg::Str(task_addr),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match station_store::db_index_task_in_tx(w, d, archive_dir, thread_id) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let borrowed = station_store::Store::from_borrowed_db(d, archive_dir, fn() { now })
+    let thread_row = match borrowed.get_thread(thread_id) {
+      Ok(Some(t)) => t
+      Ok(None) => return Err("created thread not found")
+      Err(e) => return Err(e.message)
+    }
+    // P1-C: pass unified `host` argument added by #9746.
+    let thread_json = match mesh_thread_view_json(borrowed, w, thread_row, viewer, read_cfg, host, is_en) {
+      Ok(v) => v
+      Err(e) => return Err(e.message)
+    }
+    Ok((base_codec::json_obj([
+      ("key", base_codec::json_str(key)),
+      ("thread", thread_json),
+    ]), thread_id))
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+
+  match tx_res {
+    Ok((payload, created_thread_id)) => (
+      200,
+      mesh_base_json_reply(200, payload),
+      Some(MeshReplayTarget::Session(key, created_thread_id)),
+    )
+    Err(msg) => {
+      rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+      let _ = fs::remove_dir(w, fs::join(ws_dir, "uploads"))
+      let _ = fs::remove_dir(w, ws_dir)
+      let _ = fs::remove_dir(w, acquired_sess_dir)
+      (500, mesh_http_error_reply(500, msg), None)
+    }
+  }
+}
+
+/// P1-C: Compute the exact AUTO unarchive visibility set for a person message posted to `thread_id`,
+/// matching Node `store.ts:#bringBack` -> `#setArchived(..., AUTO)` -> `#fileAway` AND `#9746` unified
+/// `thread_host_of == Some(host)` ownership:
+/// - `archived_members`: member sessions of `thread_id` that are currently archived (`archived_at IS NOT NULL`)
+/// - `restore_targets`: archived threads owned by `host` that become visible:
+///   (1) `thread_id` itself,
+///   (2) any thread whose `home` is in `archived_members` (unhidden by `#setArchived`), or
+///   (3) any thread with `hidden_at IS NULL` that has a member in `archived_members` (`sessionThreads` + `!outOfLists`).
+/// - Threads whose `home` is a non-archived session, or threads hidden independently (`hidden_at IS NOT NULL`
+///   with `home` not in `archived_members`), are NOT unhidden or restored; cross-host threads are NEVER included.
+struct AutoUnarchivePlan {
+  archived_members : Array[String]
+  archived_threads : Array[(Int64, Int64)]
+  hidden_home_threads : Array[Int64]
+}
+
+fn mesh_sql_in_placeholders(n : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<n {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string("?")
+  }
+  sb.to_string()
+}
+
+fn collect_auto_unarchive_set(
+  d : sql_db::Db,
+  borrowed : station_store::Store,
+  thread_id : Int64,
+  host : String,
+) -> Result[AutoUnarchivePlan, String] {
+  let archived_members : Array[String] = []
+  let archived_member_set : Map[String, Bool] = Map::new()
+  match d.each_row_args(
+    "SELECT s.key FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.archived_at IS NOT NULL",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      let sk = cur.str(0)
+      if archived_member_set.get(sk) is None {
+        archived_member_set.set(sk, true)
+        archived_members.push(sk)
+      }
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  let raw_cands : Array[(Int64, Int64)] = []
+  let cand_seen : Map[Int64, Bool] = Map::new()
+  let add_cand = fn(tid : Int64, arch_at : Int64) {
+    if cand_seen.get(tid) is None {
+      cand_seen.set(tid, true)
+      raw_cands.push((tid, arch_at))
+    }
+  }
+  let raw_hidden_homes : Array[Int64] = []
+  let hidden_seen : Map[Int64, Bool] = Map::new()
+  let add_hidden_home = fn(tid : Int64) {
+    if hidden_seen.get(tid) is None {
+      hidden_seen.set(tid, true)
+      raw_hidden_homes.push(tid)
+    }
+  }
+  // (1) Target thread itself if archived.
+  match d.each_row_args(
+    "SELECT id, archived_at FROM threads WHERE id = ? AND archived_at IS NOT NULL",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      match cur.opt_i64(1) {
+        Some(at) => add_cand(cur.raw_i64(0), at)
+        None => ()
+      }
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  // (2) & (3) Batched `IN (...)` lookups across all archived members (zero per-member full-table scans).
+  if archived_members.length() > 0 {
+    let ph = mesh_sql_in_placeholders(archived_members.length())
+    let member_args : Array[sql_db::SqlArg] = []
+    for sk in archived_members {
+      member_args.push(sql_db::SqlArg::Str(sk))
+    }
+    match d.each_row_args(
+      "SELECT DISTINCT t.id, t.archived_at FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session IN (" + ph + ") AND t.archived_at IS NOT NULL AND t.hidden_at IS NULL",
+      member_args,
+      fn(cur : sql_db::RowCursor) {
+        match cur.opt_i64(1) {
+          Some(at) => add_cand(cur.raw_i64(0), at)
+          None => ()
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.each_row_args(
+      "SELECT t.id, t.archived_at, t.hidden_at FROM threads t WHERE t.home IN (" + ph + ") AND (t.archived_at IS NOT NULL OR t.hidden_at IS NOT NULL)",
+      member_args,
+      fn(cur : sql_db::RowCursor) {
+        let tid = cur.raw_i64(0)
+        match cur.opt_i64(1) {
+          Some(at) => add_cand(tid, at)
+          None => ()
+        }
+        if cur.opt_i64(2) is Some(_) {
+          add_hidden_home(tid)
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+  }
+  let host_ok_cache : Map[Int64, Bool] = Map::new()
+  let check_host = fn(tid : Int64) -> Result[Bool, String] {
+    match host_ok_cache.get(tid) {
+      Some(v) => Ok(v)
+      None => match borrowed.thread_host_of(tid) {
+        Ok(Some(h)) => {
+          let ok = h == host
+          host_ok_cache.set(tid, ok)
+          Ok(ok)
+        }
+        Ok(None) => {
+          host_ok_cache.set(tid, false)
+          Ok(false)
+        }
+        Err(e) => Err(e.message)
+      }
+    }
+  }
+  let archived_threads : Array[(Int64, Int64)] = []
+  for item in raw_cands {
+    if check_host(item.0)? {
+      archived_threads.push(item)
+    }
+  }
+  let hidden_home_threads : Array[Int64] = []
+  for htid in raw_hidden_homes {
+    if check_host(htid)? {
+      hidden_home_threads.push(htid)
+    }
+  }
+  Ok(AutoUnarchivePlan::{ archived_members, archived_threads, hidden_home_threads })
+}
+
+struct ValidatedThreadTarget {
+  raw_member_keys : Array[String]
+  member_keys : Array[String]
+}
+
+/// Validate target thread ownership, surface, remote execution, stopped status, and P0 unique
+/// thread binding BEFORE empty-message checks or archive preloads.
+fn mesh_validate_thread_target(
+  d : sql_db::Db,
+  borrowed : station_store::Store,
+  thread_id : Int64,
+  host : String,
+) -> Result[ValidatedThreadTarget, (Int, String)] {
+  let t = match borrowed.get_thread(thread_id) {
+    Ok(Some(row)) => row
+    Ok(None) => return Err((404, "unknown thread"))
+    Err(e) => return Err((500, e.message))
+  }
+  match borrowed.thread_host_of(thread_id) {
+    Ok(Some(h)) if h == host => ()
+    Ok(_) => return Err((404, "unknown thread"))
+    Err(e) => return Err((500, e.message))
+  }
+  let members = match borrowed.thread_sessions(thread_id) {
+    Ok(ms) => ms
+    Err(e) => return Err((500, e.message))
+  }
+  let raw_member_keys : Array[String] = []
+  for m in members {
+    raw_member_keys.push(m.session)
+  }
+  if t.surface != station_store::COMMA_STATION_SURFACE {
+    return Err((400, "messages can only be posted to Comma chats"))
+  }
+  // P1-B: Reject remotely-dispatched threads (`task_runs` via `runs_elsewhere` OR `EXISTS(tasks_elsewhere)`).
+  match borrowed.runs_elsewhere(thread_id) {
+    Ok(Some(_)) => return Err((409, "thread runs on another station"))
+    Ok(None) => ()
+    Err(e) => return Err((500, e.message))
+  }
+  let mut thread_in_tasks_elsewhere = false
+  match d.each_row_args(
+    "SELECT 1 FROM tasks_elsewhere WHERE thread = ? LIMIT 1",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(_) { thread_in_tasks_elsewhere = true },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err((500, e.message))
+  }
+  if thread_in_tasks_elsewhere {
+    return Err((409, "thread runs on another station"))
+  }
+  if members.length() == 0 {
+    return Err((409, "thread has no sessions"))
+  }
+  let target_task = t.channel + "/" + t.thread_ts
+  let member_keys : Array[String] = []
+  for m in members {
+    let srow = match borrowed.get_session(m.session) {
+      Ok(Some(s)) => s
+      Ok(None) => return Err((409, "member session missing"))
+      Err(e) => return Err((500, e.message))
+    }
+    match borrowed.session_host_of(m.session) {
+      Ok(Some(sh)) if sh == host => ()
+      Ok(_) => return Err((404, "unknown thread"))
+      Err(e) => return Err((500, e.message))
+    }
+    let mut pts_peer = ""
+    let mut pts_state = ""
+    let mut pts_task = ""
+    match d.each_row_args(
+      "SELECT IFNULL(peer, ''), IFNULL(state, ''), IFNULL(task, '') FROM pion_turn_sessions WHERE session_key = ? LIMIT 1",
+      [sql_db::SqlArg::Str(m.session)],
+      fn(cur : sql_db::RowCursor) {
+        pts_peer = cur.str(0)
+        pts_state = cur.str(1)
+        pts_task = cur.str(2)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err((500, e.message))
+    }
+    if pts_peer != "" {
+      return Err((409, "thread contains a remote task session"))
+    }
+    if pts_state == "stopped" {
+      return Err((409, "thread contains a stopped session"))
+    }
+    // P0: Verify every member session can uniquely deliver to `target_task`.
+    // Reject if bound to another thread, has ANY undelivered row on another thread
+    // (including archived threads, via `deliveries_pending`), OR is an unbound legacy
+    // session spanning multiple threads.
+    if pts_task != "" && pts_task != target_task {
+      return Err((409, "session is bound to another thread"))
+    }
+    let mut pending_other = false
+    match d.each_row_args(
+      "SELECT 1 FROM deliveries WHERE session = ? AND delivered_at IS NULL AND thread != ? LIMIT 1",
+      [sql_db::SqlArg::Str(m.session), sql_db::SqlArg::I64(thread_id)],
+      fn(_) { pending_other = true },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err((500, e.message))
+    }
+    if pending_other {
+      return Err((409, "session has pending deliveries on another thread"))
+    }
+    if pts_task == "" {
+      let mut thread_count = 0L
+      match d.each_row_args(
+        "SELECT COUNT(DISTINCT thread) FROM thread_sessions WHERE session = ?",
+        [sql_db::SqlArg::Str(m.session)],
+        fn(cur : sql_db::RowCursor) { thread_count = cur.raw_i64(0) },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err((500, e.message))
+      }
+      if thread_count > 1L {
+        return Err((409, "shared session has no unique thread binding"))
+      }
+      let mut delivered_other = false
+      match d.each_row_args(
+        "SELECT 1 FROM deliveries WHERE session = ? AND thread != ? LIMIT 1",
+        [sql_db::SqlArg::Str(m.session), sql_db::SqlArg::I64(thread_id)],
+        fn(_) { delivered_other = true },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err((500, e.message))
+      }
+      if delivered_other {
+        return Err((409, "session is bound to another thread"))
+      }
+    }
+    // P1-B: Also reject if member session participates in any `tasks_elsewhere` thread.
+    let mut member_elsewhere = false
+    match d.each_row_args(
+      "SELECT 1 FROM thread_sessions ts JOIN tasks_elsewhere te ON te.thread = ts.thread WHERE ts.session = ? LIMIT 1",
+      [sql_db::SqlArg::Str(m.session)],
+      fn(_) { member_elsewhere = true },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err((500, e.message))
+    }
+    if member_elsewhere {
+      return Err((409, "thread contains a remote task session"))
+    }
+    member_keys.push(srow.key)
+  }
+  Ok(ValidatedThreadTarget::{ raw_member_keys, member_keys })
+}
+
+fn handle_post_thread_message_in_engine(
+  w : World,
+  data_dir : String,
+  uploads : UploadPartsBook,
+  engine : station_tasks_core::TaskEngine,
+  archive_dir : String,
+  now : Int64,
+  req : station_mesh::TransportRequest,
+  host : String,
+  thread_id : Int64,
+) -> (Int, station_mesh::TransportReply, Bool, Option[MeshReplayTarget], ImmArray[(String, Int64)]) {
+  let db = engine.db().db()
+  let empty_cancelled : ImmArray[(String, Int64)] = [].to_imm()
+  let input = match mesh_parse_json_object_body(req.body) {
+    Ok(v) => v
+    Err((st, msg)) => return (st, mesh_http_error_reply(st, msg), false, None, empty_cancelled)
+  }
+  let is_en = mesh_req_is_en(req)
+  let raw_attachments = mesh_extract_raw_attachments(input)
+  let said = mesh_json_input_text(input, "text").trim()
+  if mesh_utf16_len(said) > 100_000 {
+    return (400, mesh_http_error_reply(400, "message text too long"), false, None, empty_cancelled)
+  }
+  match json_get_field(input, "quotes") {
+    Some(json::JsonValue::JArr(qs)) => {
+      for q in qs {
+        match json_get_str(q, "ts") {
+          Some(ts_s) if mesh_utf16_len(ts_s) > 256 => {
+            return (400, mesh_http_error_reply(400, "quote ts too long"), false, None, empty_cancelled)
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let quotes = mesh_parse_quotes(json_get_field(input, "quotes"))
+  let client_opt : Option[String] = match json_get_str(input, "client") {
+    Some(s) => {
+      let cleaned = mesh_take_chars(mesh_strip_control_chars(s.trim()), 80)
+      if cleaned == "" { None } else { Some(cleaned) }
+    }
+    None => None
+  }
+
+  let is_stop = mesh_is_stop_command(said)
+  let viewer = req.admitted.viewer
+
+  // P2: Lightweight target ownership (404), surface (400), remote/binding (409) checks BEFORE
+  // empty-message 400 and archive preloads (aligned with Node `routes/hub.ts:495-501`).
+  let pre_borrowed0 = station_store::Store::from_borrowed_db(db, archive_dir, fn() { now })
+  let pre_target = match mesh_validate_thread_target(db, pre_borrowed0, thread_id, host) {
+    Ok(vt) => vt
+    Err((st, msg)) => {
+      let err_target = if st >= 400 && st < 500 && st != 404 {
+        match pre_borrowed0.thread_sessions(thread_id) {
+          Ok(ms) => {
+            let ks : Array[String] = []
+            for m in ms { ks.push(m.session) }
+            Some(MeshReplayTarget::Thread(thread_id, ks.to_imm()))
+          }
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+      return (st, mesh_http_error_reply(st, msg), false, err_target, empty_cancelled)
+    }
+  }
+  if said == "" && raw_attachments.length() == 0 && quotes.length() == 0 {
+    return (
+      400,
+      mesh_http_error_reply(400, "empty message"),
+      false,
+      Some(MeshReplayTarget::Thread(thread_id, pre_target.raw_member_keys.to_imm())),
+      empty_cancelled,
+    )
+  }
+  let session_workspaces : Array[String] = []
+  for skey in pre_target.raw_member_keys {
+    match pre_borrowed0.get_session(skey) {
+      Ok(Some(row)) if row.workspace != "" => session_workspaces.push(row.workspace)
+      _ => ()
+    }
+  }
+  let scope_key = upload_scope_key(viewer, host)
+  let committed_attachments = match prepare_and_commit_message_attachments(
+    w,
+    data_dir,
+    uploads,
+    scope_key,
+    session_workspaces,
+    raw_attachments,
+    is_en,
+  ) {
+    Ok(c) => c
+    Err((st, msg)) => {
+      let err_target = if st >= 400 && st < 500 {
+        Some(MeshReplayTarget::Thread(thread_id, pre_target.raw_member_keys.to_imm()))
+      } else {
+        None
+      }
+      return (st, mesh_http_error_reply(st, msg), false, err_target, empty_cancelled)
+    }
+  }
+
+  let mut retry_attempt = 0
+  while retry_attempt < 2 {
+    retry_attempt = retry_attempt + 1
+    let pre_borrowed = station_store::Store::from_borrowed_db(db, archive_dir, fn() { now })
+    let pre_archives : Map[Int64, (Int64, Array[station_store::EntryRow])] = Map::new()
+    let pre_host_ok = match pre_borrowed.thread_host_of(thread_id) {
+      Ok(Some(h)) if h == host => true
+      _ => false
+    }
+    if pre_host_ok {
+      let pre_plan = match collect_auto_unarchive_set(db, pre_borrowed, thread_id, host) {
+        Ok(p) => p
+        Err(msg) => {
+          rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+          return (500, mesh_http_error_reply(500, msg), false, None, empty_cancelled)
+        }
+      }
+      for item in pre_plan.archived_threads {
+        let (atid, arch_at) = item
+        if archive_dir == "" {
+          rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+          return (500, mesh_http_error_reply(500, "archived thread archive directory missing"), false, None, empty_cancelled)
+        }
+        let apath = station_store::thread_file(archive_dir, atid)
+        match fs::try_stat(w, apath) {
+          Ok(Some(_)) => match station_store::read_archive(w, apath) {
+            Ok(rows) => pre_archives.set(atid, (arch_at, rows))
+            Err(e) => {
+              rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+              return (500, mesh_http_error_reply(500, "failed to read archived thread: " + e.message), false, None, empty_cancelled)
+            }
+          }
+          Ok(None) => {
+            rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+            return (500, mesh_http_error_reply(500, "archived thread file missing"), false, None, empty_cancelled)
+          }
+          Err(e) => {
+            rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+            return (500, mesh_http_error_reply(500, "failed to stat archived thread: " + e.message), false, None, empty_cancelled)
+          }
+        }
+      }
+    }
+
+    let restored_archive_ids : Array[Int64] = []
+    let tx_cancelled_sessions : Array[(String, Int64)] = []
+    let mut tx_replay_target : Option[MeshReplayTarget] = None
+
+    let tx_res : Result[Int64, (Int, String)] = db.tx_err(fn(d : sql_db::Db) -> Result[Int64, (Int, String)] {
+      restored_archive_ids.clear()
+      tx_cancelled_sessions.clear()
+      let borrowed = station_store::Store::from_borrowed_db(d, archive_dir, fn() { now })
+      let vt = mesh_validate_thread_target(d, borrowed, thread_id, host)?
+      tx_replay_target = Some(MeshReplayTarget::Thread(thread_id, vt.raw_member_keys.to_imm()))
+      let member_keys = vt.member_keys
+
+      // Pending card check BEFORE archive restore (reusing authoritative `station_store::db_pending_card`).
+      let mut answered_card : Option[Int64] = None
+      match station_store::db_pending_card(d, thread_id) {
+        Ok(Some((asked_msg, card_v))) => {
+          let asked_ts = asked_msg.ts
+          if asked_ts != "" {
+            let mut quoted = false
+            match json_get_field(input, "quotes") {
+              Some(json::JsonValue::JArr(qs)) => {
+                for q in qs {
+                  if json_get_str(q, "ts") == Some(asked_ts) {
+                    quoted = true
+                    break
+                  }
+                }
+              }
+              _ => ()
+            }
+            let mut selected_close = false
+            if quoted {
+              match json::parse(base_codec::json_stringify(card_v)) {
+                Ok(card_doc) => match json_get_field(card_doc, "options") {
+                  Some(json::JsonValue::JArr(opts)) => {
+                    for o in opts {
+                      if json_get_str(o, "label") == Some(said) && json_get_str(o, "action") == Some("close") {
+                        selected_close = true
+                        break
+                      }
+                    }
+                  }
+                  _ => ()
+                }
+                Err(_) => ()
+              }
+            }
+            if committed_attachments.attachments.length() == 0 && selected_close {
+              return Err((409, "update client to use this card option"))
+            }
+            if quoted {
+              answered_card = Some(asked_msg.n)
+            }
+          }
+        }
+        Ok(None) => ()
+        Err(e) => return Err((500, e.message))
+      }
+
+      // P1-C: Verify exact AUTO unarchive visibility set matches preloaded archives; never decompress inside tx.
+      let plan = match collect_auto_unarchive_set(d, borrowed, thread_id, host) {
+        Ok(p) => p
+        Err(msg) => return Err((500, msg))
+      }
+      let cur_archived = plan.archived_threads
+      if cur_archived.length() != pre_archives.length() {
+        return Err((-1, "archive_state_changed"))
+      }
+      for item in cur_archived {
+        let (atid, cur_at) = item
+        let rows = match pre_archives.get(atid) {
+          Some((pre_at, rs)) if pre_at == cur_at => rs
+          _ => return Err((-1, "archive_state_changed"))
+        }
+        let seen_n : Map[Int64, Bool] = Map::new()
+        for r in rows {
+          if r.thread != atid {
+            return Err((500, "archived entry thread mismatch"))
+          }
+          if seen_n.get(r.n) is Some(_) {
+            return Err((500, "duplicate entry sequence in archive"))
+          }
+          seen_n.set(r.n, true)
+          let mut exists = false
+          match d.each_row_args(
+            "SELECT 1 FROM entries WHERE thread = ? AND n = ? LIMIT 1",
+            [sql_db::SqlArg::I64(atid), sql_db::SqlArg::I64(r.n)],
+            fn(_) { exists = true },
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err((500, e.message))
+          }
+          if exists {
+            return Err((500, "archived entry conflicts with existing entry"))
+          }
+        }
+        for r in rows {
+          match station_store::db_insert_entry_in_tx(d, r) {
+            Ok(()) => ()
+            Err(e) => return Err((500, e.message))
+          }
+        }
+        // Clear `archived_at` on restored thread; `hidden_at`/`hidden_by` cleared below only for
+        // `thread_id` and threads whose `home` was an archived member (never overwrite `shown_at`).
+        match d.run_args(
+          "UPDATE threads SET archived_at = NULL WHERE id = ?",
+          [sql_db::SqlArg::I64(atid)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        restored_archive_ids.push(atid)
+      }
+
+      let entry_ts = match next_unique_entry_ts_in_tx(d, thread_id, now) {
+        Ok(v) => v
+        Err(e) => return Err((500, e))
+      }
+      let mut max_n = 0L
+      match d.each_row_args(
+        "SELECT COALESCE(MAX(n), 0) FROM entries WHERE thread = ?",
+        [sql_db::SqlArg::I64(thread_id)],
+        fn(cur : sql_db::RowCursor) { max_n = cur.raw_i64(0) },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err((500, e.message))
+      }
+      let next_n = max_n + 1L
+      let author = if viewer.email != "" { viewer.email } else { "person" }
+      let entry_row = station_store::EntryRow::{
+        agent_identity: None,
+        thread: thread_id,
+        n: next_n,
+        kind: "message",
+        target: None,
+        ts: Some(entry_ts),
+        author_kind: "person",
+        author,
+        text: Some(said),
+        attachments: committed_attachments.attachments,
+        quotes,
+        declared: None,
+        client: client_opt,
+        profile: None,
+        options: None,
+        card: None,
+        at: now,
+        milestones: None,
+        deliver_to_slots: None,
+        visible_to_slots: None,
+      }
+      match station_store::db_insert_entry_in_tx(d, entry_row) {
+        Ok(()) => ()
+        Err(e) => return Err((500, e.message))
+      }
+      // Clear marked flag on new message and bring back target thread + archived member sessions (AUTO: never overwrite `shown_at`).
+      match d.run_args(
+        "UPDATE task_index SET marked = NULL WHERE thread = ? AND marked IS NOT NULL",
+        [sql_db::SqlArg::I64(thread_id)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err((500, e.message))
+      }
+      match d.run_args(
+        "UPDATE threads SET hidden_at = NULL, hidden_by = NULL WHERE id = ? AND hidden_at IS NOT NULL",
+        [sql_db::SqlArg::I64(thread_id)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err((500, e.message))
+      }
+      // P1-C / P2-5: Reuse batched `hidden_home_threads` from `collect_auto_unarchive_set`.
+      for htid in plan.hidden_home_threads {
+        match d.run_args(
+          "UPDATE threads SET hidden_at = NULL, hidden_by = NULL WHERE id = ?",
+          [sql_db::SqlArg::I64(htid)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err((500, e.message))
+        }
+      }
+      for skey in member_keys {
+        match d.run_args(
+          "UPDATE sessions SET archived_at = NULL, archived_by = NULL, last_active_at = ? WHERE key = ?",
+          [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(skey)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        if is_stop {
+          match d.run_args(
+            "INSERT OR IGNORE INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, ?, ?)",
+            [
+              sql_db::SqlArg::I64(thread_id),
+              sql_db::SqlArg::I64(next_n),
+              sql_db::SqlArg::Str(skey),
+              sql_db::SqlArg::I64(now),
+            ],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err((500, e.message))
+          }
+        } else {
+          match d.run_args(
+            "INSERT OR IGNORE INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, ?, NULL)",
+            [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(next_n), sql_db::SqlArg::Str(skey)],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err((500, e.message))
+          }
+          match d.run_args(
+            "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, 1) ON CONFLICT(session_key, thread, n) DO UPDATE SET in_flight_gen = NULL, auto_run = 1",
+            [sql_db::SqlArg::Str(skey), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(next_n)],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err((500, e.message))
+          }
+        }
+      }
+      match answered_card {
+        Some(an) => match station_store::db_set_read_in_tx(d, viewer.email, thread_id, an, now) {
+          Ok(()) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        None => ()
+      }
+      for atid in restored_archive_ids {
+        if atid != thread_id {
+          match station_store::db_index_task_in_tx(w, d, archive_dir, atid) {
+            Ok(_) => ()
+            Err(e) => return Err((500, e.message))
+          }
+        }
+      }
+      match station_store::db_index_task_in_tx(w, d, archive_dir, thread_id) {
+        Ok(_) => ()
+        Err(e) => return Err((500, e.message))
+      }
+      // Atomic `-stop` via `SessionHub::interrupt_session_in_tx(d, skey)` inside the same SQLite
+      // transaction: transitions running turns to idle, bumps generation, preserves queued
+      // `in_flight_gen IS NULL` messages, and collects `(skey, old_gen)` for post-COMMIT cancel.
+      if is_stop {
+        for skey in member_keys {
+          match engine.hub().interrupt_session_in_tx(d, skey) {
+            Ok(Some(old_gen)) => tx_cancelled_sessions.push((skey, old_gen))
+            Ok(None) => ()
+            Err(e) => return Err((500, e))
+          }
+        }
+      }
+      Ok(next_n)
+    }, fn(e : sql_db::SqlError) -> (Int, String) { (500, e.message) })
+
+    match tx_res {
+      Ok(n) => {
+        if archive_dir != "" {
+          for atid in restored_archive_ids {
+            let _ = fs::remove_file(w, station_store::thread_file(archive_dir, atid))
+          }
+        }
+        let payload = base_codec::json_obj([("n", base_codec::json_int64(n))])
+        let cancelled = tx_cancelled_sessions.to_imm()
+        let wake = !is_stop || cancelled.length() > 0
+        return (200, mesh_base_json_reply(200, payload), wake, tx_replay_target, cancelled)
+      }
+      Err((-1, _)) if retry_attempt < 2 => {
+        continue
+      }
+      Err((st, msg)) => {
+        rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+        let out_st = if st <= 0 { 500 } else { st }
+        let err_target = if out_st >= 400 && out_st < 500 { tx_replay_target } else { None }
+        return (out_st, mesh_http_error_reply(out_st, msg), false, err_target, empty_cancelled)
+      }
+    }
+  }
+  rollback_committed_mesh_attachments(w, data_dir, uploads, committed_attachments)
+  (500, mesh_http_error_reply(500, "archive state changed concurrently"), false, None, empty_cancelled)
+}
+
+fn handle_verify_replay_in_actor(
+  db : sql_db::Db,
+  archive_dir : String,
+  now : Int64,
+  host : String,
+  target : MeshReplayTarget,
+  cached : MeshBufferedReply,
+  sink : MeshWriteSink,
+) -> Unit {
+  let check_res : Result[Bool, String] = db.tx_err(fn(d : sql_db::Db) -> Result[Bool, String] {
+    let borrowed = station_store::Store::from_borrowed_db(d, archive_dir, fn() { now })
+    match target {
+      MeshReplayTarget::Session(skey, tid) => {
+        let s_ok = match borrowed.session_host_of(skey) {
+          Ok(Some(sh)) => sh == host
+          Ok(None) => false
+          Err(e) => return Err(e.message)
+        }
+        if !s_ok {
+          return Ok(false)
+        }
+        if tid <= 0L {
+          return Ok(true)
+        }
+        let t_ok = match borrowed.thread_host_of(tid) {
+          Ok(Some(th)) => th == host
+          Ok(None) => false
+          Err(e) => return Err(e.message)
+        }
+        if !t_ok {
+          return Ok(false)
+        }
+        let mut home_ok = false
+        match d.each_row_args(
+          "SELECT home FROM threads WHERE id = ? LIMIT 1",
+          [sql_db::SqlArg::I64(tid)],
+          fn(cur : sql_db::RowCursor) {
+            home_ok = cur.opt_str(0) == Some(skey)
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+        if !home_ok {
+          return Ok(false)
+        }
+        let members = match borrowed.thread_sessions(tid) {
+          Ok(ms) => ms
+          Err(e) => return Err(e.message)
+        }
+        let mut has_skey = false
+        for m in members {
+          if m.session == skey {
+            has_skey = true
+          }
+          match borrowed.session_host_of(m.session) {
+            Ok(Some(sh)) if sh == host => ()
+            Ok(_) => return Ok(false)
+            Err(e) => return Err(e.message)
+          }
+        }
+        Ok(has_skey)
+      }
+      MeshReplayTarget::Thread(tid, orig_members) => {
+        let t_ok = match borrowed.thread_host_of(tid) {
+          Ok(Some(th)) => th == host
+          Ok(None) => false
+          Err(e) => return Err(e.message)
+        }
+        if !t_ok {
+          return Ok(false)
+        }
+        let members = match borrowed.thread_sessions(tid) {
+          Ok(ms) => ms
+          Err(e) => return Err(e.message)
+        }
+        let cur_set : Map[String, Bool] = Map::new()
+        for m in members {
+          cur_set.set(m.session, true)
+          match borrowed.session_host_of(m.session) {
+            Ok(Some(sh)) if sh == host => ()
+            Ok(_) => return Ok(false)
+            Err(e) => return Err(e.message)
+          }
+        }
+        for orig in orig_members {
+          if cur_set.get(orig) is None {
+            return Ok(false)
+          }
+        }
+        Ok(true)
+      }
+      MeshReplayTarget::ThreadMark(tid, visible_members) => {
+        let t_ok = match borrowed.thread_host_of(tid) {
+          Ok(Some(th)) => th == host
+          Ok(None) => false
+          Err(e) => return Err(e.message)
+        }
+        if !t_ok {
+          return Ok(false)
+        }
+        if visible_members.length() == 0 {
+          return Ok(true)
+        }
+        let members = match borrowed.thread_sessions(tid) {
+          Ok(ms) => ms
+          Err(e) => return Err(e.message)
+        }
+        let cur_set : Map[String, Bool] = Map::new()
+        for m in members {
+          cur_set.set(m.session, true)
+        }
+        for orig in visible_members {
+          if cur_set.get(orig) is None {
+            return Ok(false)
+          }
+          match borrowed.session_host_of(orig) {
+            Ok(Some(sh)) if sh == host => ()
+            Ok(_) => return Ok(false)
+            Err(e) => return Err(e.message)
+          }
+        }
+        Ok(true)
+      }
+      MeshReplayTarget::ThreadHostMembers(tid, orig_host_members) => {
+        let t_ok = match borrowed.thread_host_of(tid) {
+          Ok(Some(th)) => th == host
+          Ok(None) => false
+          Err(e) => return Err(e.message)
+        }
+        if !t_ok {
+          return Ok(false)
+        }
+        let members = match borrowed.thread_sessions(tid) {
+          Ok(ms) => ms
+          Err(e) => return Err(e.message)
+        }
+        let cur_host_set : Map[String, Bool] = Map::new()
+        for m in members {
+          match borrowed.session_host_of(m.session) {
+            Ok(Some(sh)) if sh == host => cur_host_set.set(m.session, true)
+            Ok(_) => ()
+            Err(e) => return Err(e.message)
+          }
+        }
+        for orig in orig_host_members {
+          if cur_host_set.get(orig) is None {
+            return Ok(false)
+          }
+        }
+        Ok(true)
+      }
+      MeshReplayTarget::SessionWithThreads(skey, contrib_tids) => {
+        let s_ok = match borrowed.session_host_of(skey) {
+          Ok(Some(sh)) => sh == host
+          Ok(None) => false
+          Err(e) => return Err(e.message)
+        }
+        if !s_ok {
+          return Ok(false)
+        }
+        for tid in contrib_tids {
+          match borrowed.thread_host_of(tid) {
+            Ok(Some(th)) if th == host => ()
+            Ok(_) => return Ok(false)
+            Err(e) => return Err(e.message)
+          }
+        }
+        Ok(true)
+      }
+    }
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+  match check_res {
+    Ok(true) => mesh_write_sink_send(sink, cached)
+    Ok(false) => mesh_write_sink_send(sink, mesh_transport_to_buffered(mesh_http_error_reply(404, "unknown thread")))
+    Err(msg) => mesh_write_sink_send(sink, mesh_transport_to_buffered(mesh_http_error_reply(500, msg)))
+  }
+}
+
+fn handle_http_mesh_write_in_engine(
+  w : World,
+  data_dir : String,
+  config_lock : Mutex[Unit],
+  engine : station_tasks_core::TaskEngine,
+  now_fn : () -> Int64,
+  advance_before_finish : () -> Unit,
+  op : HttpMeshWriteOp,
+  on_post_commit : (ImmArray[(String, Int64)], ImmArray[Option[String]]) -> Unit,
+  requeue : (HttpMeshWriteOp) -> Bool,
+) -> HttpMeshWriteSideEffects {
+  let db = engine.db().db()
+  let archive_dir = fs::join(data_dir, "archive")
+  let start_ms = now_fn()
+  match op {
+    HttpMeshWriteOp::VerifyReplay(host, target, cached, sink) => {
+      handle_verify_replay_in_actor(db, archive_dir, start_ms, host, target, cached, sink)
+      return HttpMeshWriteSideEffects::{ wake: false }
+    }
+    _ => ()
+  }
+  let (st, reply, wake, replay_target, cancelled_sessions, host, meta, write_kind) = match op {
+    HttpMeshWriteOp::CreateSession(req, h, m) => {
+      let (s, r, tgt) = handle_create_session_in_actor(w, data_dir, config_lock, m.uploads, db, archive_dir, start_ms, req, h)
+      req.release_budget()
+      (s, r, false, tgt, [].to_imm(), h, m, MeshHttpWriteKind::CreateSession)
+    }
+    HttpMeshWriteOp::PostThreadMessage(req, h, tid, m) => {
+      let (s, r, wk, tgt, cancelled) = handle_post_thread_message_in_engine(
+        w,
+        data_dir,
+        m.uploads,
+        engine,
+        archive_dir,
+        start_ms,
+        req,
+        h,
+        tid,
+      )
+      req.release_budget()
+      (s, r, wk, tgt, cancelled, h, m, MeshHttpWriteKind::PostThreadMessage(tid))
+    }
+    HttpMeshWriteOp::Action(act, req, h, m) => {
+      let (s, r, wk, tgt, cancelled) = handle_mesh_action_in_engine(
+        w,
+        data_dir,
+        config_lock,
+        engine,
+        archive_dir,
+        start_ms,
+        act,
+        req,
+        h,
+      )
+      req.release_budget()
+      (s, r, wk, tgt, cancelled, h, m, MeshHttpWriteKind::Action(act))
+    }
+    HttpMeshWriteOp::PutThreadMark(req, h, tid, kind, body_too_large, m) => {
+      let (s, r, tgt) = handle_put_thread_mark_in_actor(
+        w,
+        data_dir,
+        config_lock,
+        db,
+        archive_dir,
+        start_ms,
+        req,
+        h,
+        tid,
+        kind,
+        body_too_large,
+      )
+      req.release_budget()
+      (s, r, false, tgt, [].to_imm(), h, m, MeshHttpWriteKind::PutThreadMark(tid, kind, body_too_large))
+    }
+    HttpMeshWriteOp::VerifyReplay(_, _, _, _) =>
+    return HttpMeshWriteSideEffects::{ wake: false }
+  }
+  let buf_reply = mesh_transport_to_buffered(reply)
+  // P1-4: Measure TTL from completion time (`finish_ms`, strictly after `start_ms` + op work)
+  // and commit idempotency cache BEFORE delivering reply.
+  advance_before_finish()
+  let finish_ms = now_fn()
+  let mut waiters_to_notify : ImmArray[MeshIdemWaiter] = [].to_imm()
+  let mut retry_to_enqueue : Option[MeshIdemWaiter] = None
+  match meta.composite_key {
+    Some(ck) => {
+      let (ws, nr) = mesh_idem_finish(meta.idem_book, finish_ms, ck, st, buf_reply, replay_target)
+      waiters_to_notify = ws
+      retry_to_enqueue = nr
+    }
+    None => ()
+  }
+  let changed_hosts : ImmArray[Option[String]] = if st >= 200 && st < 300 {
+    [Some(host)].to_imm()
+  } else {
+    [].to_imm()
+  }
+  on_post_commit(cancelled_sessions, changed_hosts)
+  mesh_write_sink_send(meta.sink, buf_reply)
+  for waiter in waiters_to_notify {
+    mesh_write_sink_send(waiter.sink, buf_reply)
+  }
+  match (meta.composite_key, retry_to_enqueue) {
+    (Some(ck), Some(next_w)) => {
+      let next_meta = MeshWriteMeta::{
+        sink: next_w.sink,
+        idem_book: meta.idem_book,
+        uploads: meta.uploads,
+        composite_key: Some(ck),
+      }
+      let next_op = match write_kind {
+        MeshHttpWriteKind::CreateSession => HttpMeshWriteOp::CreateSession(next_w.req, next_w.host, next_meta)
+        MeshHttpWriteKind::PostThreadMessage(tid) => HttpMeshWriteOp::PostThreadMessage(next_w.req, next_w.host, tid, next_meta)
+        MeshHttpWriteKind::PutThreadMark(tid, kind, _) =>
+        HttpMeshWriteOp::PutThreadMark(next_w.req, next_w.host, tid, kind, next_w.req.body.length() > MESH_MAX_BODY_BYTES, next_meta)
+        MeshHttpWriteKind::Action(act) => HttpMeshWriteOp::Action(act, next_w.req, next_w.host, next_meta)
+      }
+      if !requeue(next_op) {
+        fail_closed_http_mesh_write(next_op, "station busy")
+      }
+    }
+    _ => ()
+  }
+  HttpMeshWriteSideEffects::{ wake }
+}

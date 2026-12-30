@@ -5,6 +5,7 @@
 // with a workspace that may not use it.
 
 import "comma_app_state"
+import "comma_i18n"
 import "ui"
 import "view"
 
@@ -115,4 +116,28 @@ test "drive rail: a sheet for one of this computer's spaces goes when the worksp
   debug_assert(!shows(t, msg("drive_delete_space_title", args=[("name", "Documents")])), "the sheet gone")
   debug_assert(!fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRemoveSpace("s-docs"))), "nothing removed")
   t.dispose()
+}
+
+test "drive filter outside button uses the current language" {
+  let (_m, _fx, t) = sm_drive()
+  for pair in [(comma_i18n::Locale::En, "Close"), (comma_i18n::Locale::ZhCn, "关闭")] {
+    let (loc, label) = pair
+    set_locale(loc)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Navigation, label=msg("nav_primary")) is Some(_), "main navigation")
+    debug_assert(t.query(view::Role::Group, label=msg("drive_spaces")) is Some(_) && t.query(view::Role::ScrollArea, label=msg("drive_spaces")) is Some(_), "space list")
+    debug_assert(t.query(view::Role::Image, label=msg("drive_space_not_synced")) is Some(_), "space sync state")
+    debug_assert(t.query(view::Role::Group, label=msg("drive_breadcrumb_label")) is Some(_), "toolbar location")
+    for word in [msg("drive_toolbar_transfer"), msg("drive_toolbar_add_files")] {
+      debug_assert(shows(t, word) && t.query(view::Role::Button, label=word) is Some(_), "toolbar text and label: \{word}")
+    }
+    let before = t.all(view::Role::Button, label~).length()
+    t.click(view::Role::Button, label=msg("drive_filters"))
+    t.run_for(400.0)
+    debug_assert(t.all(view::Role::Button, label~).length() == before + 1, "the filter adds a localized outside button")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+  }
+  t.dispose()
+  set_locale(comma_i18n::Locale::En)
 }

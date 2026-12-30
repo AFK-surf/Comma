@@ -367,7 +367,7 @@ pub fn ask_sent_with_widget_reply(
   title : String,
   kind : String,
   subtitle : String,
-  size~ : WidgetSize = WidgetSize::Regular,
+  size~ : WidgetSize = WidgetSize::Small,
 ) -> String {
   if widget_id == "" || sent.contains("target_widget_id: " + widget_id) {
     return sent
@@ -394,6 +394,8 @@ pub fn ask_sent_with_widget_reply(
   }
   if size == WidgetSize::Large {
     header.write_string("\n> widget_size: large")
+  } else if size == WidgetSize::Medium {
+    header.write_string("\n> widget_size: medium")
   }
   let h = header.to_string()
   if trimmed == "" { h } else { h + "\n\n" + trimmed }
@@ -409,7 +411,7 @@ pub fn parse_home_widget_reply(text : String) -> Option[(String, String, String,
   let mut title = ""
   let mut kind = ""
   let mut subtitle = ""
-  let mut size = WidgetSize::Regular
+  let mut size = WidgetSize::Small
   for raw_line in text.split("\n") {
     let line = raw_line.to_string().trim(" \t\r").to_string()
     if line.starts_with("target_widget_id:") {
@@ -423,8 +425,11 @@ pub fn parse_home_widget_reply(text : String) -> Option[(String, String, String,
     } else if line.starts_with("widget_subtitle:") {
       subtitle = line.slice(16, line.length()).trim(" \t").to_string()
     } else if line.starts_with("widget_size:") {
-      if line.slice(12, line.length()).trim(" \t").to_string() == "large" {
+      let sz = line.slice(12, line.length()).trim(" \t").to_string()
+      if sz == "large" {
         size = WidgetSize::Large
+      } else if sz == "medium" {
+        size = WidgetSize::Medium
       }
     }
   }

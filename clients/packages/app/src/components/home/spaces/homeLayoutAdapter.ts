@@ -88,8 +88,14 @@ export function readSpaceTheme(text: string | null) {
 export const homeLayoutKey = (workspaceId: string, userId: string) =>
   `comma.home.layout:${workspaceId}:${userId}`;
 
+const emptyRefreshingIds: ReadonlySet<string> = new Set();
+
 export function useHomeLayout(adapter: HomeLayoutAdapter): HomeLayoutState {
   return useSyncExternalStore(adapter.subscribe, adapter.state, adapter.state);
 }
 export const useHomeLayoutLoaded = (adapter: HomeLayoutAdapter) =>
   useSyncExternalStore(adapter.subscribe, adapter.loaded, adapter.loaded);
+export function useHomeRefreshingIds(adapter: HomeLayoutAdapter): ReadonlySet<string> {
+  const getSnapshot = () => adapter.refreshingIds?.() ?? emptyRefreshingIds;
+  return useSyncExternalStore(adapter.subscribe, getSnapshot, getSnapshot);
+}

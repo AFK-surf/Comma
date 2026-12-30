@@ -215,9 +215,11 @@ defmodule Comma.HomeOnboarding.Weather do
   @doc "Builds a `DynamicUIView`-valid `1×1` compact weather widget spec."
   @spec build_widget_spec(map(), keyword()) :: map()
   def build_widget_spec(geo, opts \\ []) when is_map(geo) and is_list(opts) do
+    zh = Comma.Locale.zh?(opts[:locale] || geo[:locale] || geo["locale"])
+
     case fetch(geo, opts) do
-      {:ok, data} -> build_live_spec(data)
-      {:fallback, data} -> build_fallback_spec(data)
+      {:ok, data} -> build_live_spec(data, zh)
+      {:fallback, data} -> build_fallback_spec(data, zh)
     end
   end
 
@@ -287,13 +289,21 @@ defmodule Comma.HomeOnboarding.Weather do
     end
   end
 
-  defp build_live_spec(data) do
+  defp build_live_spec(data, zh) do
     city = data.city
     temp = data.temperature
     high = data.high
     low = data.low
     glyph = data.glyph
-    label = data.label
+
+    label =
+      if zh,
+        do:
+          %{"sun" => "晴", "partly-cloudy" => "多云", "cloud" => "阴", "rain" => "雨", "snow" => "雪"}[
+            glyph
+          ] || data.label,
+        else: data.label
+
     tomorrow_high = data.tomorrow_high
     tomorrow_low = data.tomorrow_low
 
@@ -302,7 +312,11 @@ defmodule Comma.HomeOnboarding.Weather do
         %{
           "type" => "metric",
           "value" => "#{temp}°",
-          "caption" => "#{label} · H #{high}° L #{low}°"
+          "caption" =>
+            if(zh,
+              do: "#{label} · 最高 #{high}° 最低 #{low}°",
+              else: "#{label} · H #{high}° L #{low}°"
+            )
         }
       ] ++
         if is_integer(tomorrow_high) and is_integer(tomorrow_low) do
@@ -311,7 +325,12 @@ defmodule Comma.HomeOnboarding.Weather do
               "type" => "row",
               "justify" => "between",
               "children" => [
-                %{"type" => "text", "role" => "caption", "text" => "Tomorrow", "muted" => true},
+                %{
+                  "type" => "text",
+                  "role" => "caption",
+                  "text" => if(zh, do: "明天", else: "Tomorrow"),
+                  "muted" => true
+                },
                 %{
                   "type" => "text",
                   "role" => "caption",
@@ -345,11 +364,15 @@ defmodule Comma.HomeOnboarding.Weather do
       "seed_key" => "default:weather",
       "kind" => "custom_ui",
       "size" => "regular",
-      "title" => "#{city} Weather",
+      "title" => if(zh, do: "#{city}天气", else: "#{city} Weather"),
       "icon" => glyph,
       "ui_payload" => %{
         "version" => 5,
-        "summary" => "#{city} #{temp}° #{label} (H #{high}° / L #{low}°)",
+        "summary" =>
+          if(zh,
+            do: "#{city} #{temp}° #{label}（最高 #{high}° / 最低 #{low}°）",
+            else: "#{city} #{temp}° #{label} (H #{high}° / L #{low}°)"
+          ),
         "view" => view,
         "state" => state
       },
@@ -357,7 +380,7 @@ defmodule Comma.HomeOnboarding.Weather do
     }
   end
 
-  defp build_fallback_spec(data) do
+  defp build_fallback_spec(data, zh) do
     city = data.city
 
     view = %{
@@ -369,7 +392,8 @@ defmodule Comma.HomeOnboarding.Weather do
         %{
           "type" => "metric",
           "value" => "--°",
-          "caption" => "Location unavailable — open ⋯ to refresh"
+          "caption" =>
+            if(zh, do: "暂无法获取位置 — 打开 ⋯ 刷新", else: "Location unavailable — open ⋯ to refresh")
         }
       ]
     }
@@ -384,11 +408,11 @@ defmodule Comma.HomeOnboarding.Weather do
       "seed_key" => "default:weather",
       "kind" => "custom_ui",
       "size" => "regular",
-      "title" => "#{city} Weather",
+      "title" => if(zh, do: "#{city}天气", else: "#{city} Weather"),
       "icon" => "partly-cloudy",
       "ui_payload" => %{
         "version" => 5,
-        "summary" => "#{city} weather (tap to refresh)",
+        "summary" => if(zh, do: "#{city}天气（点击刷新）", else: "#{city} weather (tap to refresh)"),
         "view" => view,
         "state" => state
       },

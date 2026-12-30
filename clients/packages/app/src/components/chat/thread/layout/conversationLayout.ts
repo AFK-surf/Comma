@@ -2,6 +2,7 @@ import type { ChatAssistantDraft, ChatMessage } from "@comma/core/chat";
 import {
   asksRouter,
   conversationMessageTurnKey as messageTurnKey,
+  TASK_TURN_FAILED,
   visibleReplyIdentityKey,
 } from "@comma/core/chat";
 import {
@@ -204,7 +205,12 @@ function canonicalResponseEntry(
   key?: string | undefined
 ): Extract<ConversationEntry, { kind: "assistant-response" }> | undefined {
   // A Task together's line that someone left is no one's reply: it is drawn as a message row.
-  if (message.role !== "assistant" || message.memberChange) {
+  // A Task turn failure card (including worker_task_failure with actor_type "agent") is also drawn as a message row.
+  if (
+    message.role !== "assistant" ||
+    message.memberChange ||
+    (message.messageType === TASK_TURN_FAILED && message.turnFailed !== undefined)
+  ) {
     return undefined;
   }
 

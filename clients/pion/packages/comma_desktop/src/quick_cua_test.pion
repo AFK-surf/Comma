@@ -4,6 +4,7 @@
 import "comma_protocol"
 import "comma_bridge"
 import "comma_app_state"
+import "json"
 
 test "quick cua apps: an unreadable folder or .app link fails the whole read; missing ones are nothing" (w : World) {
   // (macOS's applications, and errors told apart by errno: Windows' codes are others. What needs neither runs there)
@@ -367,7 +368,7 @@ test "QCC: windows_qcc_driver_ready validates pipe, filters cua companions, unlo
   debug_assert(resolve_station_config_path("C:\\data\\station", "D:\\abs\\cfg.json", "ignored.json") == "D:\\abs\\cfg.json", "absolute Windows drive path kept as-is")
   debug_assert(resolve_station_config_path("/data/station", "/etc/comma.json", "") == "/etc/comma.json", "absolute POSIX path kept as-is")
 
-  // station_engine_is_pion mirrors engine.rs (env > config.json > default node).
+  // station_engine_is_pion mirrors engine.rs (env > config.json > channel default).
   let cfg_pion = fn(_p : String) -> Option[String] { Some("{\"engine\": \"pion\"}") }
   let cfg_node = fn(_p : String) -> Option[String] { Some("{\"engine\": \"node\"}") }
   let cfg_bad = fn(_p : String) -> Option[String] { Some("not-json") }
@@ -380,4 +381,993 @@ test "QCC: windows_qcc_driver_ready validates pipe, filters cua companions, unlo
   debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_node), "config.json engine=node stays false")
   debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_bad), "malformed config.json stays false")
   debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_none), "missing config.json defaults to node")
+
+  let cfg_empty = fn(_p : String) -> Option[String] { Some("{}") }
+  let cfg_number = fn(_p : String) -> Option[String] { Some("{\"engine\":123}") }
+  debug_assert(station_engine_is_pion("", "", cfg_node, default_pion=true), "no config path uses the channel default")
+  debug_assert(station_engine_is_pion("", "/data/config.json", cfg_none, default_pion=true), "missing config defaults to Pion on Windows staging")
+  debug_assert(station_engine_is_pion("", "/data/config.json", cfg_empty, default_pion=true), "missing engine uses the channel default")
+  debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_node, default_pion=true), "config can switch staging to Node")
+  debug_assert(!station_engine_is_pion("node", "/data/config.json", cfg_pion, default_pion=true), "env can switch staging to Node")
+  debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_bad, default_pion=true), "invalid JSON does not select Pion")
+  debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_number, default_pion=true), "non-string engine does not select Pion")
+}
+
+test "QCC overlay switch: capability gate, stop-before-pref order, stale click interception, and OS controls" {
+  // Capability gate truth table across Windows, macOS, and Linux.
+  debug_assert(quick_cua_can_switch_live_control(DesktopOs::Windows, true, true), "Windows allowed when model and cua both ready")
+  debug_assert(!quick_cua_can_switch_live_control(DesktopOs::Windows, true, false), "Windows blocked when cua.is_live_control() is false")
+  debug_assert(!quick_cua_can_switch_live_control(DesktopOs::Windows, false, true), "Windows blocked when model lacks live_control_host")
+  debug_assert(!quick_cua_can_switch_live_control(DesktopOs::Windows, false, false), "Windows blocked when both unavailable")
+  debug_assert(quick_cua_can_switch_live_control(DesktopOs::MacOS, true, true), "macOS allowed with live_control")
+  debug_assert(quick_cua_can_switch_live_control(DesktopOs::MacOS, false, false), "macOS allowed without live_control (zero regression)")
+  debug_assert(!quick_cua_can_switch_live_control(DesktopOs::Linux, true, true), "Linux always blocked")
+  debug_assert(!quick_cua_can_switch_live_control(DesktopOs::Linux, false, false), "Linux always blocked when off")
+
+  // Pure handler verifies exact stop-before-set_pref ordering and stale/disallowed interception.
+  let win_actions = skydive_signed_out(DesktopOs::Windows, live_control_host=true).actions
+  let events : Array[String] = []
+  let ok_win = quick_cua_handle_overlay_action(
+    true, win_actions, "switch_live_control", DesktopOs::Windows, true, true,
+    fn() { events.push("stop") },
+    fn() { events.push("debug") },
+    fn() { events.push("set_pref:live_control") },
+  )
+  debug_assert(ok_win && events == ["stop", "set_pref:live_control"], "Windows valid switch stops old session before writing pref")
+
+  events.clear()
+  let blocked_cua = quick_cua_handle_overlay_action(
+    true, win_actions, "switch_live_control", DesktopOs::Windows, true, false,
+    fn() { events.push("stop") },
+    fn() { events.push("debug") },
+    fn() { events.push("set_pref:live_control") },
+  )
+  debug_assert(!blocked_cua && events.length() == 0, "Windows stale click with !cua.is_live_control() intercepted without side effects")
+
+  let blocked_wid = quick_cua_handle_overlay_action(
+    false, win_actions, "switch_live_control", DesktopOs::Windows, true, true,
+    fn() { events.push("stop") },
+    fn() { events.push("debug") },
+    fn() { events.push("set_pref:live_control") },
+  )
+  debug_assert(!blocked_wid && events.length() == 0, "stale window id intercepted")
+
+  let blocked_linux = quick_cua_handle_overlay_action(
+    true, win_actions, "switch_live_control", DesktopOs::Linux, true, true,
+    fn() { events.push("stop") },
+    fn() { events.push("debug") },
+    fn() { events.push("set_pref:live_control") },
+  )
+  debug_assert(!blocked_linux && events.length() == 0, "Linux switch click intercepted")
+
+  let ok_mac = quick_cua_handle_overlay_action(
+    true, skydive_signed_out(DesktopOs::MacOS).actions, "switch_live_control", DesktopOs::MacOS, false, false,
+    fn() { events.push("stop") },
+    fn() { events.push("debug") },
+    fn() { events.push("set_pref:live_control") },
+  )
+  debug_assert(ok_mac && events == ["stop", "set_pref:live_control"], "macOS switch stops then writes pref even without live_control_ready")
+}
+
+test "QCC overlay switch end-to-end: QuickCuaHost + SkydiveHost on Windows, async auth, stale click, and fallback" {
+  let make_host = fn(platform : comma_app_state::Platform, can_lc : Bool, cua_lc : Bool) -> (QuickCuaHost, SkydiveHost, comma_bridge::Bridge) {
+    let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=platform)
+    if can_lc {
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::live_control_host]))))
+    }
+    let cua = comma_bridge::QuickCua::new(b, comma_bridge::QuickCuaPorts::{
+      active_app: fn() { None },
+      now: fn() { 0L },
+      device_of: fn(_) { None },
+      window: fn(_, _) { true },
+      listen: fn(_) { () },
+      finish_words: fn() { () },
+      stop_listening: fn() { () },
+      open_task: fn(_, _) { () },
+      find_app: fn(_, _) { false },
+      open_app: fn(_, _, _) { false },
+    })
+    cua.set_live_control(cua_lc)
+    let sw : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(_, _) { () })
+    let sh = SkydiveHost::new(true, b, sw, live_control_ready=fn() { cua.is_live_control() })
+    sh.auth_loaded = true
+    sh.auth = comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }
+    let h = QuickCuaHost::{
+      cancel_point: fn() { () },
+      cua,
+      skydive: Some(sh),
+      bridge: b,
+      ports: QuickChatOverlayPorts::{
+        ..quick_chat_overlay_ports(),
+        close: fn(_) { () },
+        ignores_mouse: fn(_, _) { () },
+      },
+      wid: 42,
+      frame_h: 0.0,
+      wanted_h: 0.0,
+      wanted: "",
+      stop_chord: "",
+      chord: "",
+      shortcut_status: "unset",
+      enabled: false,
+      sid: quick_cua_sid_base,
+      heard_n: 0,
+      close_at: -1L,
+      dictation: None,
+      wake: WakeClock::new(),
+      wake_asked: -1L,
+      apps_said: fn() { () },
+      last_work: (0.0, 0.0, 0.0, 0.0),
+      last_full: (0.0, 0.0, 0.0, 0.0),
+      cursor_aligned: false,
+      win_cursor: None,
+    }
+    (h, sh, b)
+  }
+
+  // 1. Windows with live_control_host + cua.is_live_control(): click stops Skydive and writes "live_control".
+  let (h1, sh1, b1) = make_host(comma_app_state::Platform::Windows, true, true)
+  sh1.start(false)
+  debug_assert(sh1.active && sh1.overlay.get().actions.length() == 2, "Windows signed-out overlay shows switch")
+  debug_assert(h1.overlay_action(42, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "Windows switch succeeds")
+  debug_assert(!sh1.active && sh1.overlay.get().actions.length() == 0, "Skydive session stopped")
+  debug_assert(signals::untracked(fn() { b1.model.quick_cua_engine() }) == "live_control", "engine pref updated to live_control")
+  debug_assert(!quick_cua_use_skydive(DesktopOs::Windows, signals::untracked(fn() { b1.model.quick_cua_engine() }), h1.cua.is_live_control()), "live_control takes effect while ready")
+  // Fallback when live_control later becomes unavailable on Windows.
+  h1.cua.set_live_control(false)
+  debug_assert(quick_cua_use_skydive(DesktopOs::Windows, signals::untracked(fn() { b1.model.quick_cua_engine() }), h1.cua.is_live_control()), "unavailable live_control falls back to Skydive")
+
+  // 2. Windows stale click when cua.is_live_control() flipped to false before click executes.
+  let (h2, sh2, b2) = make_host(comma_app_state::Platform::Windows, true, true)
+  sh2.start(false)
+  h2.cua.set_live_control(false)
+  debug_assert(!h2.overlay_action(42, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "stale click blocked when cua.is_live_control() is false")
+  debug_assert(sh2.active, "blocked stale click leaves session untouched")
+  debug_assert(signals::untracked(fn() { b2.model.quick_cua_engine() }) == "skydive", "pref remains skydive")
+  sh2.stop()
+
+  // 3. Windows stale click after async auth_state -> signed_in arrives.
+  let (h3, sh3, b3) = make_host(comma_app_state::Platform::Windows, true, true)
+  sh3.start(false)
+  sh3.events.push(skydive_client::SkydiveEv::Line("{\"type\":\"auth_state\",\"status\":\"signed_in\",\"email\":\"lin@example.com\"}"))
+  sh3.drain()
+  debug_assert(!h3.overlay_action(42, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "stale click blocked after async sign-in")
+  debug_assert(signals::untracked(fn() { b3.model.quick_cua_engine() }) == "skydive", "pref stays skydive after async sign-in")
+
+  // 4. Windows without live_control_host: button not shown and click rejected.
+  let (h4, sh4, b4) = make_host(comma_app_state::Platform::Windows, false, false)
+  sh4.start(false)
+  debug_assert(sh4.overlay.get().actions.length() == 1, "Windows without live_control_host hides switch")
+  debug_assert(!h4.overlay_action(42, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "switch rejected without live_control_host")
+  debug_assert(signals::untracked(fn() { b4.model.quick_cua_engine() }) == "skydive", "pref stays skydive")
+  sh4.stop()
+
+  // 5. macOS control case (even with live_control=false) and Linux control case (even with both true).
+  let (h_mac, sh_mac, b_mac) = make_host(comma_app_state::Platform::MacOS, false, false)
+  sh_mac.start(false)
+  debug_assert(h_mac.overlay_action(42, "switch_live_control", os=DesktopOs::MacOS, to_front=fn() { () }), "macOS switch succeeds")
+  debug_assert(!sh_mac.active && signals::untracked(fn() { b_mac.model.quick_cua_engine() }) == "live_control", "macOS stopped and switched")
+
+  let (h_lin, sh_lin, b_lin) = make_host(comma_app_state::Platform::Linux, true, true)
+  sh_lin.start(false)
+  debug_assert(sh_lin.overlay.get().actions.length() == 1, "Linux never shows switch")
+  debug_assert(!h_lin.overlay_action(42, "switch_live_control", os=DesktopOs::Linux, to_front=fn() { () }), "Linux switch rejected")
+  debug_assert(signals::untracked(fn() { b_lin.model.quick_cua_engine() }) == "skydive", "Linux pref unchanged")
+  sh_lin.stop()
+}
+
+test "QCC overlay switch real-entrypoint guards: wrong wid, signed-in race, model ability false, and macOS parity" {
+  let make_pair = fn(platform : comma_app_state::Platform, can_lc : Bool, cua_lc : Bool) -> (QuickCuaHost, SkydiveHost, comma_bridge::Bridge) {
+    let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=platform)
+    if can_lc {
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::live_control_host]))))
+    }
+    let cua = comma_bridge::QuickCua::new(b, comma_bridge::QuickCuaPorts::{
+      active_app: fn() { None },
+      now: fn() { 0L },
+      device_of: fn(_) { None },
+      window: fn(_, _) { true },
+      listen: fn(_) { () },
+      finish_words: fn() { () },
+      stop_listening: fn() { () },
+      open_task: fn(_, _) { () },
+      find_app: fn(_, _) { false },
+      open_app: fn(_, _, _) { false },
+    })
+    cua.set_live_control(cua_lc)
+    let sw : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(_, _) { () })
+    let sh = SkydiveHost::new(true, b, sw, live_control_ready=fn() { cua.is_live_control() })
+    sh.auth_loaded = true
+    sh.auth = comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }
+    let h = QuickCuaHost::{
+      cancel_point: fn() { () },
+      cua,
+      skydive: Some(sh),
+      bridge: b,
+      ports: QuickChatOverlayPorts::{
+        ..quick_chat_overlay_ports(),
+        close: fn(_) { () },
+        ignores_mouse: fn(_, _) { () },
+      },
+      wid: 42,
+      frame_h: 0.0,
+      wanted_h: 0.0,
+      wanted: "",
+      stop_chord: "",
+      chord: "",
+      shortcut_status: "unset",
+      enabled: false,
+      sid: quick_cua_sid_base,
+      heard_n: 0,
+      close_at: -1L,
+      dictation: None,
+      wake: WakeClock::new(),
+      wake_asked: -1L,
+      apps_said: fn() { () },
+      last_work: (0.0, 0.0, 0.0, 0.0),
+      last_full: (0.0, 0.0, 0.0, 0.0),
+      cursor_aligned: false,
+      win_cursor: None,
+    }
+    (h, sh, b)
+  }
+
+  // P2-2a: wrong window id (999 and 0) and closed host (wid == 0) rejected via real overlay_action entrypoint.
+  let (hw, shw, bw) = make_pair(comma_app_state::Platform::Windows, true, true)
+  shw.start(false)
+  debug_assert(!hw.overlay_action(999, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "mismatched wid 999 rejected")
+  debug_assert(!hw.overlay_action(0, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "wid 0 rejected while open")
+  debug_assert(shw.active && signals::untracked(fn() { bw.model.quick_cua_engine() }) == "skydive", "wrong wid leaves session and pref untouched")
+  hw.wid = 0
+  debug_assert(!hw.overlay_action(0, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "wid 0 rejected when host window is closed")
+  debug_assert(shw.active && signals::untracked(fn() { bw.model.quick_cua_engine() }) == "skydive", "closed host wid leaves session and pref untouched")
+  shw.stop()
+
+  // P2-2b: direct hit on Windows skydive_signed_in guard while overlay still carries switch_live_control action.
+  let (hs, shs, bs) = make_pair(comma_app_state::Platform::Windows, true, true)
+  shs.start(false)
+  debug_assert(shs.overlay.get().actions.length() == 2, "overlay carries switch_live_control before race")
+  shs.auth = comma_app_state::SkydiveAuthState::{ status: "signed_in", email: "lin@example.com", error: "" }
+  debug_assert(!hs.overlay_action(42, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "Windows rejects switch_live_control when sh.auth is signed_in even if overlay still has action")
+  debug_assert(shs.active && signals::untracked(fn() { bs.model.quick_cua_engine() }) == "skydive", "signed_in race guard leaves session and pref untouched")
+  shs.stop()
+
+  // P2-2c: bridge.model.can(live_control_host) == false while cua.is_live_control() == true rejects switch on Windows.
+  let (hm, shm, bm) = make_pair(comma_app_state::Platform::Windows, false, true)
+  shm.start(false)
+  debug_assert(shm.overlay.get().actions.length() == 1, "Windows hides switch when model lacks live_control_host even if cua_lc is true")
+  // Even if overlay somehow still had switch_live_control, overlay_action rejects it.
+  shm.overlay.set(skydive_signed_out(DesktopOs::Windows, live_control_host=true, live_control_ready=true))
+  debug_assert(!hm.overlay_action(42, "switch_live_control", os=DesktopOs::Windows, to_front=fn() { () }), "Windows rejects switch when model lacks live_control_host while cua_lc is true")
+  debug_assert(shm.active && signals::untracked(fn() { bm.model.quick_cua_engine() }) == "skydive", "model-ability-false guard leaves session and pref untouched")
+  shm.stop()
+
+  // P2-1: Windows with live_control_host == true and cua.is_live_control() == false hides button via single source of truth.
+  let (hn, shn, _bn) = make_pair(comma_app_state::Platform::Windows, true, false)
+  shn.start(false)
+  debug_assert(shn.overlay.get().actions.length() == 1 && shn.overlay.get().actions[0].id == "open_debug_settings", "Windows hides switch button when cua.is_live_control() is false")
+  shn.stop()
+
+  // P1-1: macOS same async auth_state -> signed_in sequence keeps original behavior (no auto-clear, switch still accepted).
+  let (hmac, shmac, bmac) = make_pair(comma_app_state::Platform::MacOS, false, false)
+  shmac.start(false)
+  shmac.events.push(skydive_client::SkydiveEv::Line("{\"type\":\"auth_state\",\"status\":\"signed_in\",\"email\":\"lin@example.com\"}"))
+  shmac.drain()
+  debug_assert(shmac.active && shmac.overlay.get().actions.length() == 2, "macOS keeps signed-out overlay active on auth_state")
+  debug_assert(hmac.overlay_action(42, "switch_live_control", os=DesktopOs::MacOS, to_front=fn() { () }), "macOS switch_live_control behavior unchanged")
+  debug_assert(!shmac.active && signals::untracked(fn() { bmac.model.quick_cua_engine() }) == "live_control", "macOS stopped and switched to live_control")
+}
+
+test "Windows Quick CUA capsule + cursor routing: show aligns & reuses sampled work, close(fly), close(no-fly), shutdown, and OS isolation" {
+  let mut now = 1000L
+  let log : Array[String] = []
+  let mut cursor_open = false
+  let mut cursor_vis = false
+  let sampled_work = (-1920.0, 0.0, 1920.0, 1040.0)
+  let cursor_host = CuaCursorHost::new(CuaCursorPorts::{
+    open: fn(spec : String) { log.push("cursor:open:" + comma_host::kind_of(comma_host::spec_what(spec))); cursor_open = true; 701 },
+    close: fn(wid : Int) { log.push("cursor:close:" + wid.to_string()); cursor_open = false; cursor_vis = false },
+    is_open: fn(wid : Int) { wid == 701 && cursor_open },
+    move_to_cursor: fn(_wid : Int) { log.push("cursor:move"); true },
+    full_area: fn(_wid : Int) { sampled_work },
+    work_area: fn(_wid : Int) { sampled_work },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { log.push("cursor:frame") },
+    set_visible: fn(_wid : Int, vis : Bool) { cursor_vis = vis; log.push("cursor:vis:" + vis.to_string()) },
+    set_exclude_from_capture: fn(_wid : Int, ex : Bool) { log.push("cursor:exclude:" + ex.to_string()); true },
+    window_scale: fn(_wid : Int) { 1.5 },
+    reduced_motion: fn() { false },
+    now_ms: fn() { now },
+  })
+  let work_samples = [0]
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::Windows)
+  let cua = comma_bridge::QuickCua::new(b, comma_bridge::QuickCuaPorts::{
+    active_app: fn() { None },
+    now: fn() { now },
+    device_of: fn(_) { None },
+    window: fn(_, _) { true },
+    listen: fn(_) { () },
+    finish_words: fn() { () },
+    stop_listening: fn() { () },
+    open_task: fn(_, _) { () },
+    find_app: fn(_, _) { false },
+    open_app: fn(_, _, _) { false },
+  })
+  let mut cap_open = false
+  let h = QuickCuaHost::{
+    cancel_point: fn() { () },
+    cua,
+    skydive: None,
+    bridge: b,
+    ports: QuickChatOverlayPorts::{
+      ..quick_chat_overlay_ports(),
+      work_at_cursor: fn() { work_samples[0] = work_samples[0] + 1; sampled_work },
+      full: fn(_wid : Int) { sampled_work },
+      work: fn(_wid : Int) { sampled_work },
+      move_to_cursor: fn(_wid : Int) { true },
+      open: fn(_spec : String) { log.push("cap:open"); cap_open = true; 501 },
+      is_open: fn(wid : Int) { wid == 501 && cap_open },
+      close: fn(_wid : Int) { log.push("cap:close"); cap_open = false },
+      set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+      ignores_mouse: fn(_wid : Int, _ig : Bool) { () },
+    },
+    wid: 0,
+    frame_h: 0.0,
+    wanted_h: 0.0,
+    wanted: "",
+    stop_chord: "",
+    chord: "",
+    shortcut_status: "unset",
+    enabled: false,
+    sid: quick_cua_sid_base,
+    heard_n: 0,
+    close_at: -1L,
+    dictation: None,
+    wake: WakeClock::new(),
+    wake_asked: -1L,
+    apps_said: fn() { () },
+    last_work: (0.0, 0.0, 0.0, 0.0),
+    last_full: (0.0, 0.0, 0.0, 0.0),
+    cursor_aligned: false,
+    win_cursor: Some(cursor_host),
+  }
+
+  let mac_calls : Array[String] = []
+  let mac_show = fn() { mac_calls.push("show") }
+  let mac_close = fn(fly : Bool) { mac_calls.push("close:" + fly.to_string()) }
+  let mac_shutdown = fn() { mac_calls.push("shutdown") }
+
+  // 1. Windows show: capsule samples work_at_cursor ONCE, cursor reuses exact h.last_work.
+  let shown = quick_cua_route_window(
+    DesktopOs::Windows, true, false,
+    fn() { h.open_window(with_cursor=true) },
+    fn() { log.push("cap:closing") },
+    fn() { h.last_work },
+    fn() { h.cursor_aligned },
+    h.win_cursor,
+    mac_show,
+    mac_close,
+  )
+  debug_assert(shown && work_samples[0] == 1, "capsule sampled work_at_cursor exactly once")
+  debug_assert(h.last_work == sampled_work && cursor_host.last_work == sampled_work, "cursor reused capsule work without resampling")
+  debug_assert(cursor_host.state == CuaCursorState::Arriving && cursor_vis, "Windows cursor entered Arriving and became visible")
+  debug_assert(mac_calls.length() == 0, "Windows path never calls macOS cursor hooks")
+
+  // 2. Windows close(fly=true): enters Leaving and hides after 320 ms.
+  now = 2500L
+  cursor_host.tick(now)
+  debug_assert(cursor_host.state == CuaCursorState::Resting, "cursor reached Resting")
+  let closed_fly = quick_cua_route_window(
+    DesktopOs::Windows, false, true,
+    fn() { h.open_window(with_cursor=true) },
+    fn() { log.push("cap:closing") },
+    fn() { h.last_work },
+    fn() { h.cursor_aligned },
+    h.win_cursor,
+    mac_show,
+    mac_close,
+  )
+  debug_assert(closed_fly && cursor_host.state == CuaCursorState::Leaving && cursor_vis, "close(fly=true) starts 320ms return flight")
+  debug_assert(cursor_host.next_due() == 2820L, "return flight schedules exact 320ms deadline")
+  cursor_host.tick(2820L)
+  debug_assert(cursor_host.state == CuaCursorState::Closed && !cursor_vis, "cursor hides at 320ms")
+
+  // 3. Windows show again, then close(fly=false): hides immediately at 0 ms.
+  now = 3000L
+  debug_assert(quick_cua_route_window(
+    DesktopOs::Windows, true, false,
+    fn() { h.open_window(with_cursor=true) },
+    fn() { log.push("cap:closing") },
+    fn() { h.last_work },
+    fn() { h.cursor_aligned },
+    h.win_cursor,
+    mac_show,
+    mac_close,
+  ), "re-open succeeds")
+  debug_assert(cursor_host.state == CuaCursorState::Arriving && cursor_vis, "cursor visible again")
+  debug_assert(quick_cua_route_window(
+    DesktopOs::Windows, false, false,
+    fn() { h.open_window(with_cursor=true) },
+    fn() { log.push("cap:closing") },
+    fn() { h.last_work },
+    fn() { h.cursor_aligned },
+    h.win_cursor,
+    mac_show,
+    mac_close,
+  ), "close(fly=false) succeeds")
+  debug_assert(cursor_host.state == CuaCursorState::Closed && !cursor_vis, "close(fly=false) hides immediately at 0ms")
+
+  // 4. Windows shutdown closes the cursor window.
+  quick_cua_shutdown_cursor(DesktopOs::Windows, h.win_cursor, mac_shutdown)
+  debug_assert(!cursor_open && cursor_host.wid == 0, "Windows shutdown closes cursor window")
+  debug_assert(mac_calls.length() == 0, "Windows shutdown never touches macOS cursor")
+
+  // 5. macOS routes exclusively to macOS cursor hooks; Linux invokes neither.
+  debug_assert(quick_cua_route_window(DesktopOs::MacOS, true, false, fn() { true }, fn() { () }, fn() { sampled_work }, fn() { true }, None, mac_show, mac_close), "macOS show")
+  debug_assert(quick_cua_route_window(DesktopOs::MacOS, false, true, fn() { true }, fn() { () }, fn() { sampled_work }, fn() { true }, None, mac_show, mac_close), "macOS close fly")
+  quick_cua_shutdown_cursor(DesktopOs::MacOS, None, mac_shutdown)
+  debug_assert(mac_calls == ["show", "close:true", "shutdown"], "macOS keeps exact native cursor lifecycle")
+
+  let linux_before = log.length()
+  let mac_before = mac_calls.length()
+  debug_assert(quick_cua_route_window(DesktopOs::Linux, true, false, fn() { true }, fn() { () }, fn() { sampled_work }, fn() { true }, None, mac_show, mac_close), "Linux show")
+  debug_assert(quick_cua_route_window(DesktopOs::Linux, false, true, fn() { true }, fn() { () }, fn() { sampled_work }, fn() { true }, None, mac_show, mac_close), "Linux close")
+  quick_cua_shutdown_cursor(DesktopOs::Linux, None, mac_shutdown)
+  debug_assert(log.length() == linux_before && mac_calls.length() == mac_before, "Linux shows no floating cursor")
+}
+
+test "Windows Quick CUA end-to-end real comma_host routing: summon -> follow -> close mounts strictly 1 capsule and delivers Arrive to cursor on first frame + mixed-DPI alignment" {
+  // 1) Real comma_host registration + real ui::window_open_here routing from summon -> follow -> close.
+  let capsule_mounts = [0]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true))
+  }, w=1280.0, h=800.0, scale=1.0, windows_beside=true)
+  t.set_windows_in_process(true)
+
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::Windows)
+  let cursor_host = install_cua_cursor_win()
+  let cua = comma_bridge::QuickCua::new(b, comma_bridge::QuickCuaPorts::{
+    active_app: fn() { None },
+    now: fn() { qc_mono_ms() },
+    device_of: fn(_) { None },
+    window: fn(_, _) { true },
+    listen: fn(_) { () },
+    finish_words: fn() { () },
+    stop_listening: fn() { () },
+    open_task: fn(_, _) { () },
+    find_app: fn(_, _) { false },
+    open_app: fn(_, _, _) { false },
+  })
+  comma_host::window_kind("quick-cua", fn(root : view::View, _wid : Int, _what : String) {
+    capsule_mounts[0] = capsule_mounts[0] + 1
+    let _ = root.over(view::Live::Is(true))
+    comma_app::quick_cua_node(root, fn() { cua.overlay.get() }, comma_app_state::quick_cua_ui_noop())
+  })
+  let h = QuickCuaHost::{
+    cancel_point: fn() { () },
+    cua,
+    skydive: None,
+    bridge: b,
+    ports: quick_chat_overlay_ports(),
+    wid: 0,
+    frame_h: 0.0,
+    wanted_h: 0.0,
+    wanted: "",
+    stop_chord: "",
+    chord: "",
+    shortcut_status: "unset",
+    enabled: false,
+    sid: quick_cua_sid_base,
+    heard_n: 0,
+    close_at: -1L,
+    dictation: None,
+    wake: WakeClock::new(),
+    wake_asked: -1L,
+    apps_said: fn() { () },
+    last_work: (0.0, 0.0, 0.0, 0.0),
+    last_full: (0.0, 0.0, 0.0, 0.0),
+    cursor_aligned: false,
+    win_cursor: Some(cursor_host),
+  }
+
+  // Summon on Windows: opens capsule (`quick-cua:main`) and cursor (`quick-cua-cursor:main`) via real `ui::window_open_here`.
+  let opened = quick_cua_route_window(
+    DesktopOs::Windows, true, false,
+    fn() { h.open_window(with_cursor=true) },
+    fn() { h.close_window() },
+    fn() { h.last_work },
+    fn() { h.cursor_aligned },
+    h.win_cursor,
+    fn() { () },
+    fn(_ : Bool) { () },
+  )
+  debug_assert(opened && h.wid > 0 && cursor_host.wid > 0 && h.wid != cursor_host.wid, "distinct real capsule and cursor aux windows opened")
+  let rw = cua_cursor_runway(h.last_work, 1.0)
+  t.set_window_beside_size(cursor_host.wid, rw.win_w, rw.win_h)
+  t.set_window_beside_scale(cursor_host.wid, 1.0)
+
+  // Mount frame (`ms=0`): strictly 1 capsule mount, cursor mounted on `"quick-cua-cursor"` and latches already-emitted `Arrive`
+  // (`elapsed=0` has `arrow_alpha=0`), then next frame (`ms=48`) renders visible quads in flight!
+  t.frame(ms=0.0)
+  debug_assert(capsule_mounts[0] == 1, "strictly 1 capsule mounted; cursor window never collided with quick-cua kind")
+  debug_assert(cursor_host.observed_scale == 1.0, "cursor aux window mounted and reported pixel_scale on mount frame")
+  t.frame(ms=48.0)
+  let mut cursor_inst0 : Array[Float] = []
+  t.in_window(cursor_host.wid, fn() { cursor_inst0 = t.presented_instances() })
+  debug_assert(cursor_inst0.length() > 0, "cursor aux window received Arrive and rendered on flight frame")
+
+  // Drive `follow` across frames and verify animation + clean close.
+  h.follow(true)
+  t.frame(ms=180.0)
+  let mut cursor_inst1 : Array[Float] = []
+  t.in_window(cursor_host.wid, fn() { cursor_inst1 = t.presented_instances() })
+  debug_assert(cursor_inst1.length() > 0 && cursor_inst1 != cursor_inst0, "cursor animates across frames during follow")
+  debug_assert(capsule_mounts[0] == 1, "capsule count stays strictly 1 across follow")
+
+  let _ = quick_cua_route_window(
+    DesktopOs::Windows, false, false,
+    fn() { h.open_window(with_cursor=true) },
+    fn() { h.close_window() },
+    fn() { h.last_work },
+    fn() { h.cursor_aligned },
+    h.win_cursor,
+    fn() { () },
+    fn(_ : Bool) { () },
+  )
+  t.frame(ms=210.0)
+  debug_assert(cursor_host.state == CuaCursorState::Closed && !cursor_host.visible, "cursor closed cleanly")
+  cursor_host.shutdown()
+  if h.wid != 0 {
+    comma_host::close_aux_window(h.wid)
+    h.wid = 0
+  }
+  t.frame(ms=226.0)
+  t.dispose()
+
+  // 2) Mixed-DPI two-window monitor alignment: main 100% (0,0,1920,1040) -> left 200% secondary (-3840,0,3840,2080).
+  let main_work = (0.0, 0.0, 1920.0, 1040.0)
+  let left_work = (-3840.0, 0.0, 3840.0, 2080.0)
+  let mut cap_on_left = false
+  let mut cur_on_left = false
+  let mut cur_open2 = false
+  let mut cur_vis2 = false
+  let mut cur_moved_vis = 0
+  let mut cap_reframed : Option[(Double, Double, Double, Double)] = None
+  let mut cur_framed : Option[(Double, Double, Double, Double)] = None
+  let cursor2 = CuaCursorHost::new(CuaCursorPorts::{
+    open: fn(_spec : String) { cur_open2 = true; cur_vis2 = false; 801 },
+    close: fn(_wid : Int) { cur_open2 = false; cur_vis2 = false },
+    is_open: fn(wid : Int) { wid == 801 && cur_open2 },
+    move_to_cursor: fn(_wid : Int) {
+      if cur_vis2 { cur_moved_vis = cur_moved_vis + 1 }
+      cur_on_left = true
+      true
+    },
+    full_area: fn(_wid : Int) { if cur_on_left { left_work } else { main_work } },
+    work_area: fn(_wid : Int) { if cur_on_left { left_work } else { main_work } },
+    set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) {
+      if cur_vis2 { cur_moved_vis = cur_moved_vis + 1 }
+      cur_framed = Some((x, y, w, h))
+    },
+    set_visible: fn(_wid : Int, vis : Bool) { cur_vis2 = vis },
+    set_exclude_from_capture: fn(_wid : Int, ex : Bool) { ex },
+    window_scale: fn(_wid : Int) { if cur_on_left { 2.0 } else { 1.0 } },
+    reduced_motion: fn() { false },
+    now_ms: fn() { 1000L },
+  })
+  let b2 = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::Windows)
+  let cua2 = comma_bridge::QuickCua::new(b2, comma_bridge::QuickCuaPorts::{
+    active_app: fn() { None },
+    now: fn() { 1000L },
+    device_of: fn(_) { None },
+    window: fn(_, _) { true },
+    listen: fn(_) { () },
+    finish_words: fn() { () },
+    stop_listening: fn() { () },
+    open_task: fn(_, _) { () },
+    find_app: fn(_, _) { false },
+    open_app: fn(_, _, _) { false },
+  })
+  let mut cap_open2 = false
+  let h2 = QuickCuaHost::{
+    cancel_point: fn() { () },
+    cua: cua2,
+    skydive: None,
+    bridge: b2,
+    ports: QuickChatOverlayPorts::{
+      ..quick_chat_overlay_ports(),
+      work_at_cursor: fn() { main_work },
+      full: fn(_wid : Int) { if cap_on_left { left_work } else { main_work } },
+      work: fn(_wid : Int) { if cap_on_left { left_work } else { main_work } },
+      move_to_cursor: fn(_wid : Int) { cap_on_left = true; true },
+      open: fn(_spec : String) { cap_open2 = true; 601 },
+      is_open: fn(wid : Int) { wid == 601 && cap_open2 },
+      close: fn(_wid : Int) { cap_open2 = false },
+      set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) { cap_reframed = Some((x, y, w, h)) },
+      ignores_mouse: fn(_wid : Int, _ig : Bool) { () },
+    },
+    wid: 0,
+    frame_h: 0.0,
+    wanted_h: 0.0,
+    wanted: "",
+    stop_chord: "",
+    chord: "",
+    shortcut_status: "unset",
+    enabled: false,
+    sid: quick_cua_sid_base,
+    heard_n: 0,
+    close_at: -1L,
+    dictation: None,
+    wake: WakeClock::new(),
+    wake_asked: -1L,
+    apps_said: fn() { () },
+    last_work: (0.0, 0.0, 0.0, 0.0),
+    last_full: (0.0, 0.0, 0.0, 0.0),
+    cursor_aligned: false,
+    win_cursor: Some(cursor2),
+  }
+  debug_assert(quick_cua_route_window(
+    DesktopOs::Windows, true, false,
+    fn() { h2.open_window(with_cursor=true) },
+    fn() { () },
+    fn() { h2.last_work },
+    fn() { h2.cursor_aligned },
+    h2.win_cursor,
+    fn() { () },
+    fn(_ : Bool) { () },
+  ), "mixed-DPI alignment summon succeeds")
+  let want_rw = cua_cursor_runway(left_work, 2.0)
+  let want_frame = (want_rw.win_x, want_rw.win_y, want_rw.win_w, want_rw.win_h)
+  debug_assert(h2.last_work == left_work && cursor2.last_work == left_work && cursor2.last_scale == 2.0, "both windows converged onto left 200% secondary monitor")
+  debug_assert(cap_reframed is Some(_) && cur_framed == Some(want_frame), "both capsule and cursor framed for (-3840,0,3840,2080) @ 200%")
+  debug_assert(cur_moved_vis == 0, "cursor never moved while visible during alignment")
+}
+
+struct R3WinMonitor {
+  mut phys_full : (Double, Double, Double, Double)
+  mut phys_work : (Double, Double, Double, Double)
+  scale : Double
+}
+
+struct R3WinHwnd {
+  mut open : Bool
+  mut visible : Bool
+  mut mon_idx : Int
+  mut px : Double
+  mut py : Double
+  mut pw : Double
+  mut ph : Double
+  mut scale : Double
+  mut open_count : Int
+  mut move_count : Int
+  mut frame_count : Int
+  mut moved_while_visible : Int
+}
+
+fn r3_logical(r : (Double, Double, Double, Double), k : Double) -> (Double, Double, Double, Double) {
+  (r.0 / k, r.1 / k, r.2 / k, r.3 / k)
+}
+
+fn r3_spec_frame(spec : String) -> (Double, Double, Double, Double) {
+  match json::parse(spec) {
+    Ok(v) =>
+      (
+        v.get_f64("x").unwrap_or(0.0),
+        v.get_f64("y").unwrap_or(0.0),
+        v.get_f64("w").unwrap_or(0.0),
+        v.get_f64("h").unwrap_or(0.0),
+      )
+    Err(_) => (0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+test "R3 physical win_app.c end-to-end: real summon/stop/dismiss/follow across single-100%, Skydive isolation, same-monitor reopen, oscillation failure, post-align pointer cross, follow split, and mixed-DPI 200%" {
+  // Faithful `win_app.c:6513-6528, 6613-6619, 6633-6646` physical Windows simulator:
+  // - Monitor 0: primary 100% physical `(0, 0, 1920, 1080)`, work `(0, 0, 1920, 1040)`
+  // - Monitor 1: left 200% physical `(-3840, 0, 3840, 2160)`, work `(-3840, 0, 3840, 2080)` (logical `(-1920, 0, 1920, 1040)`)
+  // - Monitor 2: right 150% physical `(1920, 0, 2560, 1440)`, work `(1920, 0, 2560, 1380)` (logical `(1280, 0, 1706.6667, 920)`)
+  let make_sim = fn(live_control : Bool, skydive_pref : Bool) {
+    let monitors : Array[R3WinMonitor] = [
+      R3WinMonitor::{ phys_full: (0.0, 0.0, 1920.0, 1080.0), phys_work: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0 },
+      R3WinMonitor::{ phys_full: (-3840.0, 0.0, 3840.0, 2160.0), phys_work: (-3840.0, 0.0, 3840.0, 2080.0), scale: 2.0 },
+      R3WinMonitor::{ phys_full: (1920.0, 0.0, 2560.0, 1440.0), phys_work: (1920.0, 0.0, 2560.0, 1380.0), scale: 1.5 },
+    ]
+    let cap = R3WinHwnd::{ open: false, visible: false, mon_idx: 0, px: 0.0, py: 0.0, pw: 0.0, ph: 0.0, scale: 1.0, open_count: 0, move_count: 0, frame_count: 0, moved_while_visible: 0 }
+    let cur = R3WinHwnd::{ open: false, visible: false, mon_idx: 0, px: 0.0, py: 0.0, pw: 0.0, ph: 0.0, scale: 1.0, open_count: 0, move_count: 0, frame_count: 0, moved_while_visible: 0 }
+    let pointer_mon = [0]
+    let oscillate_between = [-1, -1]
+    let osc_step = [0]
+    let jump_after_align = [-1]
+    let cur_reported_scale = [0.0]
+    let sim_now = [1000L]
+
+    let next_pointer_mon = fn() -> Int {
+      if oscillate_between[0] >= 0 && oscillate_between[1] >= 0 {
+        let idx = if osc_step[0] % 2 == 0 { oscillate_between[0] } else { oscillate_between[1] }
+        osc_step[0] = osc_step[0] + 1
+        pointer_mon[0] = idx
+        idx
+      } else {
+        pointer_mon[0]
+      }
+    }
+    let apply_move = fn(hw : R3WinHwnd) -> Bool {
+      let m_idx = next_pointer_mon()
+      let m = monitors[m_idx]
+      if hw.visible { hw.moved_while_visible = hw.moved_while_visible + 1 }
+      // EXACT `win_app.c:6513-6528`: unconditionally moves HWND origin to `(rcMonitor.left, rcMonitor.top)` EVEN ON SAME MONITOR!
+      hw.mon_idx = m_idx
+      hw.px = m.phys_full.0
+      hw.py = m.phys_full.1
+      hw.scale = m.scale
+      hw.move_count = hw.move_count + 1
+      true
+    }
+    let apply_frame = fn(hw : R3WinHwnd, x : Double, y : Double, w : Double, h : Double) {
+      if hw.visible { hw.moved_while_visible = hw.moved_while_visible + 1 }
+      // EXACT `win_app.c:6613-6619`: multiplies logical `(x, y, w, h)` by `s->scale`.
+      let k = hw.scale
+      hw.px = (x * k).round()
+      hw.py = (y * k).round()
+      hw.pw = (w * k).round()
+      hw.ph = (h * k).round()
+      hw.frame_count = hw.frame_count + 1
+    }
+
+    let cursor_host = CuaCursorHost::new(CuaCursorPorts::{
+      open: fn(spec : String) {
+        let m_idx = pointer_mon[0]
+        let m = monitors[m_idx]
+        let (x, y, w, h) = r3_spec_frame(spec)
+        cur.open = true
+        cur.visible = !spec.contains("\"visible\":false")
+        cur.mon_idx = m_idx
+        cur.scale = m.scale
+        cur.px = (x * m.scale).round()
+        cur.py = (y * m.scale).round()
+        cur.pw = (w * m.scale).round()
+        cur.ph = (h * m.scale).round()
+        cur.open_count = cur.open_count + 1
+        cur_reported_scale[0] = 0.0
+        901
+      },
+      close: fn(_wid : Int) { cur.open = false; cur.visible = false },
+      is_open: fn(wid : Int) { wid == 901 && cur.open },
+      move_to_cursor: fn(_wid : Int) { apply_move(cur) },
+      full_area: fn(_wid : Int) { r3_logical(monitors[cur.mon_idx].phys_full, monitors[cur.mon_idx].scale) },
+      work_area: fn(_wid : Int) { r3_logical(monitors[cur.mon_idx].phys_work, monitors[cur.mon_idx].scale) },
+      set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) { apply_frame(cur, x, y, w, h) },
+      set_visible: fn(_wid : Int, vis : Bool) { cur.visible = vis },
+      set_exclude_from_capture: fn(_wid : Int, _ex : Bool) { true },
+      window_scale: fn(_wid : Int) { cur_reported_scale[0] },
+      reduced_motion: fn() { false },
+      now_ms: fn() { sim_now[0] },
+    })
+
+    let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "standard")], platform=comma_app_state::Platform::Windows)
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "true"))))
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(
+      comma_app_state::quick_cua_engine_pref,
+      if skydive_pref { "skydive" } else { "live_control" },
+    ))))
+    if live_control {
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::live_control_host]))))
+    }
+
+    let cell : signals::Ref[Option[QuickCuaHost]] = signals::ref_new(None)
+    let cua = comma_bridge::QuickCua::new(b, comma_bridge::QuickCuaPorts::{
+      active_app: fn() { None },
+      now: fn() { sim_now[0] },
+      device_of: fn(_) { None },
+      window: fn(on : Bool, fly : Bool) {
+        match cell.v {
+          Some(host) => host.route_bridge_window(DesktopOs::Windows, on, fly, fn() { () }, fn(_ : Bool) { () })
+          None => false
+        }
+      },
+      listen: fn(_) { () },
+      finish_words: fn() { () },
+      stop_listening: fn() { () },
+      open_task: fn(_, _) { () },
+      find_app: fn(_, _) { false },
+      open_app: fn(_, _, _) { false },
+    })
+    cua.set_live_control(live_control)
+    cua.set_enabled(live_control && !skydive_pref)
+    cua.tick()
+    let sw : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(_, _) { () })
+    let sh = SkydiveHost::new(true, b, sw, live_control_ready=fn() { cua.is_live_control() })
+    let h = QuickCuaHost::{
+      cancel_point: fn() { () },
+      cua,
+      skydive: Some(sh),
+      bridge: b,
+      ports: QuickChatOverlayPorts::{
+        ..quick_chat_overlay_ports(),
+        work_at_cursor: fn() {
+          let m = monitors[pointer_mon[0]]
+          r3_logical(m.phys_work, m.scale)
+        },
+        full: fn(_wid : Int) { r3_logical(monitors[cap.mon_idx].phys_full, monitors[cap.mon_idx].scale) },
+        work: fn(_wid : Int) { r3_logical(monitors[cap.mon_idx].phys_work, monitors[cap.mon_idx].scale) },
+        move_to_cursor: fn(_wid : Int) { apply_move(cap) },
+        open: fn(spec : String) {
+          let m_idx = pointer_mon[0]
+          let m = monitors[m_idx]
+          let (x, y, w, h) = r3_spec_frame(spec)
+          cap.open = true
+          cap.visible = true
+          cap.mon_idx = m_idx
+          cap.scale = m.scale
+          cap.px = (x * m.scale).round()
+          cap.py = (y * m.scale).round()
+          cap.pw = (w * m.scale).round()
+          cap.ph = (h * m.scale).round()
+          cap.open_count = cap.open_count + 1
+          801
+        },
+        is_open: fn(wid : Int) { wid == 801 && cap.open },
+        close: fn(_wid : Int) { cap.open = false; cap.visible = false },
+        set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) {
+          apply_frame(cap, x, y, w, h)
+          if jump_after_align[0] >= 0 {
+            pointer_mon[0] = jump_after_align[0]
+            jump_after_align[0] = -1
+          }
+        },
+        ignores_mouse: fn(_wid : Int, _ig : Bool) { () },
+      },
+      wid: 0,
+      frame_h: 0.0,
+      wanted_h: 0.0,
+      wanted: "",
+      stop_chord: "",
+      chord: "",
+      shortcut_status: "unset",
+      enabled: true,
+      sid: quick_cua_sid_base,
+      heard_n: 0,
+      close_at: -1L,
+      dictation: None,
+      wake: WakeClock::new(),
+      wake_asked: -1L,
+      apps_said: fn() { () },
+      last_work: (0.0, 0.0, 0.0, 0.0),
+      last_full: (0.0, 0.0, 0.0, 0.0),
+      cursor_aligned: false,
+      win_cursor: Some(cursor_host),
+    }
+    cell.v = Some(h)
+    (h, sh, cursor_host, monitors, cap, cur, pointer_mon, oscillate_between, osc_step, jump_after_align, cur_reported_scale, sim_now)
+  }
+
+  // Scenario 1 (P1-1a): Single-monitor 100% `(0,0,1920,1040)` cold open via REAL `h.summon(os=DesktopOs::Windows)`.
+  // `move_to_cursor` resets both HWNDs to `(0, 0)`, then our fix unconditionally re-frames capsule to `(720, 954)` and cursor tip to `(960, 520)`.
+  let (h1, _sh1, cur1, _mons1, cap1, chw1, _pm1, _osc1, _os1, _jmp1, scale1, now1) = make_sim(true, false)
+  debug_assert(h1.summon(os=DesktopOs::Windows), "S1 cold summon succeeds")
+  scale1[0] = 1.0
+  cur1.on_window_scale(901, 1.0, fn(f) { f() })
+  let rw1 = cua_cursor_runway((0.0, 0.0, 1920.0, 1040.0), 1.0)
+  debug_assert(cap1.px == 720.0 && cap1.py == 954.0, "S1 P1-1: capsule physical origin MUST be (720, 954), NOT (0, 0), got (" + cap1.px.to_string() + ", " + cap1.py.to_string() + ")")
+  debug_assert(chw1.visible && chw1.px + rw1.local_land_x == 960.0 && chw1.py + rw1.local_land_y == 520.0, "S1: cursor physical landing tip MUST be (960, 520)")
+  debug_assert(chw1.moved_while_visible == 0, "S1: cursor never moved while visible")
+
+  // Scenario 3 (P1-2a): Close via REAL `h.stop_active()` (Escape -> 320ms return flight) then warm reopen on SAME 100% monitor!
+  now1[0] = 2500L
+  cur1.tick(now1[0])
+  debug_assert(cur1.state == CuaCursorState::Resting, "S3: cursor resting before Escape")
+  h1.stop_active()
+  debug_assert(cur1.state == CuaCursorState::Leaving && chw1.visible, "S3: Escape starts 320ms leave flight")
+  // Advance past both 320ms cursor leave and capsule closing grace via REAL `follow`.
+  now1[0] = qc_mono_ms() + 1000L
+  h1.follow(true, os=DesktopOs::Windows, now_ms=now1[0])
+  debug_assert(!cap1.open && h1.wid == 0 && !chw1.visible && cur1.state == CuaCursorState::Closed, "S3: capsule closed and cursor hidden")
+
+  // Warm reopen on SAME 100% monitor: reused cursor HWND is moved to `(0, 0)` by `win_app.c` op 10; MUST re-frame to `(960, 520)`, NOT `(85, 32)`!
+  now1[0] = now1[0] + 500L
+  debug_assert(h1.summon(os=DesktopOs::Windows), "S3 warm reopen succeeds")
+  debug_assert(cap1.px == 720.0 && cap1.py == 954.0, "S3 P1-1: warm reopen capsule physical origin MUST be (720, 954)")
+  let s3_tip_x = chw1.px + rw1.local_land_x
+  let s3_tip_y = chw1.py + rw1.local_land_y
+  debug_assert(chw1.visible && s3_tip_x == 960.0 && s3_tip_y == 520.0, "S3 P1-2: same-monitor reopen physical tip MUST be (960, 520), NOT (85, 32), got (" + s3_tip_x.to_string() + ", " + s3_tip_y.to_string() + ")")
+  debug_assert(chw1.moved_while_visible == 0, "S3: cursor never moved while visible on warm reopen")
+  h1.dismiss_active()
+  debug_assert(!chw1.visible && cur1.state == CuaCursorState::Closed, "S3: dismiss hides cursor immediately")
+  cur1.shutdown()
+
+  // Scenario 2 (P1-1b): Skydive summon on Windows MUST NOT open cursor window and MUST NOT call `move_to_cursor` on capsule!
+  let (h2, sh2, cur2, _mons2, cap2, chw2, _pm2, _osc2, _os2, _jmp2, _sc2, _now2) = make_sim(true, true)
+  debug_assert(h2.summon(os=DesktopOs::Windows), "S2 Skydive summon succeeds")
+  debug_assert(sh2.active, "S2 Skydive started")
+  debug_assert(chw2.open_count == 0 && cur2.wid == 0 && !chw2.visible, "S2 P1-1: Skydive MUST NEVER open cursor window")
+  debug_assert(cap2.move_count == 0 && cap2.px == 720.0 && cap2.py == 954.0, "S2 P1-1: Skydive MUST NEVER move capsule; physical origin stays (720, 954)")
+  h2.stop_active()
+  debug_assert(!sh2.active && chw2.open_count == 0, "S2 Skydive stop leaves cursor untouched")
+
+  // Scenario 4 (P1-2b): Persistent pointer oscillation across 6 moves -> alignment fails -> capsule restored (NOT monitor origin) and cursor strictly hidden!
+  let (h4, _sh4, cur4, _mons4, cap4, chw4, _pm4, osc4, _os4, _jmp4, _sc4, _now4) = make_sim(true, false)
+  osc4[0] = 0
+  osc4[1] = 1
+  debug_assert(h4.summon(os=DesktopOs::Windows), "S4 summon opens capsule even when alignment fails")
+  debug_assert(!h4.cursor_aligned, "S4: cursor_aligned is false when pointer oscillates")
+  debug_assert(!chw4.visible && cur4.state == CuaCursorState::Closed, "S4 P1-2: cursor strictly hidden on alignment failure")
+  let cap4_mon = _mons4[cap4.mon_idx]
+  let cap4_exp = quick_cua_frame(r3_logical(cap4_mon.phys_work, cap4_mon.scale), h4.frame_h)
+  let cap4_exp_px = (cap4_exp.0 * cap4_mon.scale).round()
+  let cap4_exp_py = (cap4_exp.1 * cap4_mon.scale).round()
+  debug_assert(cap4.px == cap4_exp_px && cap4.py == cap4_exp_py, "S4 P1-2: capsule restored to exact bottom-center (" + cap4_exp_px.to_string() + ", " + cap4_exp_py.to_string() + "), NOT monitor origin (" + cap4.px.to_string() + ", " + cap4.py.to_string() + ")")
+  cur4.shutdown()
+
+  // Scenario 5 (P1-2c): Pointer jumps to another monitor RIGHT AFTER alignment converges -> `show_aligned` does NOT re-move cursor (zero cross-monitor split),
+  // AND `follow` detects later monitor split (hides cursor) and same-monitor work-area resize (re-frames BOTH capsule and cursor)!
+  let (h5, _sh5, cur5, mons5, cap5, chw5, pm5, _osc5, _os5, jmp5, sc5, now5) = make_sim(true, false)
+  pm5[0] = 0
+  jmp5[0] = 1
+  debug_assert(h5.summon(os=DesktopOs::Windows), "S5 summon succeeds")
+  debug_assert(pm5[0] == 1, "S5: pointer jumped to monitor 1 right after alignment")
+  debug_assert(cap5.mon_idx == 0 && chw5.mon_idx == 0 && chw5.visible, "S5 P1-2: show_aligned did NOT re-move cursor; both stayed on monitor 0")
+  sc5[0] = 1.0
+  cur5.on_window_scale(901, 1.0, fn(f) { f() })
+  // Same-monitor work-area change (taskbar grew by 40px): `follow` re-frames BOTH capsule and cursor!
+  mons5[0].phys_work = (0.0, 0.0, 1920.0, 1000.0)
+  now5[0] = 1200L
+  h5.follow(true, os=DesktopOs::Windows, now_ms=now5[0])
+  let rw5_resized = cua_cursor_runway((0.0, 0.0, 1920.0, 1000.0), 1.0)
+  debug_assert(
+    cap5.py == 914.0 && chw5.py + rw5_resized.local_land_y == 500.0,
+    "S5: cap5.py=" + cap5.py.to_string() + " tip_y=" + (chw5.py + rw5_resized.local_land_y).to_string() +
+    " wid=" + h5.wid.to_string() + " close_at=" + h5.close_at.to_string() + " cur_vis=" + chw5.visible.to_string() +
+    " cur_active=" + cur5.is_active().to_string() + " last_work_h=" + h5.last_work.3.to_string(),
+  )
+  debug_assert(chw5.moved_while_visible == 0, "S5: cursor hid before re-frame on work change")
+  // Now simulate monitor split (cursor drifted to monitor 1 while capsule is on monitor 0): `follow` hides cursor immediately!
+  chw5.mon_idx = 1
+  now5[0] = 1300L
+  h5.follow(true, os=DesktopOs::Windows, now_ms=now5[0])
+  debug_assert(!chw5.visible && cur5.state == CuaCursorState::Closed, "S5 P1-2: follow detects monitor split and hides cursor immediately")
+  cur5.shutdown()
+
+  // Scenario 6 (P1-3): Mixed-DPI primary 100% -> left 200% secondary `(-3840, 0, 3840, 2080)` AND right 150% `(1920, 0, 2560, 1380)`:
+  // Cold summon with unknown initial scale `0.0` -> first `on_window_scale` triggers `Reanchor` preserving 959ms arrival + exact physical landing tip!
+  let (h6, _sh6, cur6, _mons6, cap6, chw6, pm6, _osc6, _os6, _jmp6, sc6, now6) = make_sim(true, false)
+  pm6[0] = 1
+  debug_assert(h6.summon(os=DesktopOs::Windows), "S6 left-200% summon succeeds")
+  let q6 : Array[() -> Unit] = []
+  sc6[0] = 2.0
+  cur6.on_window_scale(901, 2.0, fn(f) { q6.push(f) })
+  debug_assert(q6.length() == 1, "S6: first scale callback (0 -> 2.0) scheduled")
+  (q6[0])()
+  let logical_left = (-1920.0, 0.0, 1920.0, 1040.0)
+  let rw6 = cua_cursor_runway(logical_left, 2.0)
+  let s6_tip_x = chw6.px + (rw6.local_land_x * 2.0).round()
+  let s6_tip_y = chw6.py + (rw6.local_land_y * 2.0).round()
+  debug_assert(cap6.px == -2400.0 && cap6.py == 1908.0, "S6: left 200% capsule physical origin is (-2400, 1908), got (" + cap6.px.to_string() + ", " + cap6.py.to_string() + ")")
+  debug_assert(s6_tip_x == -1920.0 && s6_tip_y == 1040.0, "S6 P1-3: left 200% physical landing tip MUST be (-1920, 1040), got (" + s6_tip_x.to_string() + ", " + s6_tip_y.to_string() + ")")
+  debug_assert(cur6.state == CuaCursorState::Arriving && cur6.next_due() == now6[0] + 959L, "S6 P1-3: left 200% initial DPI calibration preserved full 959ms flight + ripple")
+  match cur6.cmd.untracked().action {
+    comma_app::CuaCursorAction::Reanchor(rw) => debug_assert(rw == rw6, "S6 P1-3: emitted Reanchor(rw6)")
+    _ => debug_assert(false, "S6 P1-3: expected Reanchor, not Arrive(_, true)")
+  }
+  debug_assert(chw6.moved_while_visible == 0, "S6: zero moves while visible at 200%")
+
+  // Also check 150% right monitor `(1920, 0, 2560, 1380)` warm reopen!
+  h6.dismiss_active()
+  now6[0] = qc_mono_ms() + 1000L
+  h6.follow(true, os=DesktopOs::Windows, now_ms=now6[0])
+  pm6[0] = 2
+  now6[0] = now6[0] + 200L
+  debug_assert(h6.summon(os=DesktopOs::Windows), "S6 right-150% warm reopen succeeds")
+  let q6b : Array[() -> Unit] = []
+  sc6[0] = 1.5
+  cur6.on_window_scale(901, 1.5, fn(f) { q6b.push(f) })
+  debug_assert(q6b.length() == 1, "S6: first scale callback on 150% monitor scheduled")
+  (q6b[0])()
+  let logical_right = r3_logical((1920.0, 0.0, 2560.0, 1380.0), 1.5)
+  let rw6b = cua_cursor_runway(logical_right, 1.5)
+  let s6b_tip_x = chw6.px + (rw6b.local_land_x * 1.5).round()
+  let s6b_tip_y = chw6.py + (rw6b.local_land_y * 1.5).round()
+  // Physical center of `(1920, 0, 2560, 1380)` is `(3200, 690)`.
+  debug_assert(s6b_tip_x == 3200.0 && s6b_tip_y == 690.0, "S6 P1-3: right 150% physical tip MUST be (3200, 690), got (" + s6b_tip_x.to_string() + ", " + s6b_tip_y.to_string() + ")")
+  debug_assert(cur6.state == CuaCursorState::Arriving && cur6.next_due() == now6[0] + 959L, "S6 P1-3: right 150% preserved full 959ms flight + ripple")
+  debug_assert(chw6.moved_while_visible == 0, "S6: zero moves while visible at 150%")
+  cur6.shutdown()
 }

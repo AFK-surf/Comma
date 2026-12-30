@@ -1,7 +1,8 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import { fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { useState, type ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   RIGHT_SIDEBAR_DEFAULT_WIDTH,
   RIGHT_SIDEBAR_MAX_WIDTH,
@@ -477,3 +478,28 @@ const TabMenuHarness = ({
     />
   );
 };
+
+it.each(["en", "zh-CN"] as const)(
+  "labels the tab list, close button and resize handle in %s",
+  (locale) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const zh = locale === "zh-CN";
+    render(<ClosableTabsHarness />);
+    expect(
+      screen.getByRole("tablist", {
+        name: zh ? "Chat sidebar内容" : "Chat sidebar content",
+      })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: zh ? "关闭 First" : "Close First" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("separator", {
+        name: zh ? "调整chat sidebar宽度" : "Resize chat sidebar",
+      })
+    ).toBeInTheDocument();
+  }
+);

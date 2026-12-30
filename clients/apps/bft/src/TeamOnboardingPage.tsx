@@ -9,12 +9,19 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { BftApiError, BftUnauthenticatedError, type BftRunChecks } from "./api";
+import {
+  BftApiError,
+  BftUnauthenticatedError,
+  type BftRunChecks,
+  type BftSwarmStillfail,
+} from "./api";
 import { FlashNotice } from "./flash";
 import { documentLocale, messagesFor, type Messages } from "./messages";
 import { projectHref } from "./navSpec";
 import { useApi, useResource } from "./resource";
 import { navigate, useSearch } from "./router";
+import { cardState } from "./SwarmStillfailPage";
+import { useMonoidConnect } from "./useMonoidConnect";
 import {
   allSlackCredentialsValid,
   buildSlackCredentialsDraft,
@@ -45,11 +52,83 @@ type ManifestState = {
   status: "loading" | "ready" | "fallback";
   url: string | null;
 };
+type StillfailStatusState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; data: BftSwarmStillfail }
+  | { status: "error" };
 type TeamOnboardingMessages = Messages["teamOnboarding"];
+
+const S4_DRAFT_STORAGE_PREFIX = "bft.teamOnboarding.s4.";
+
+function s4DraftStorageKey(org: string, connectKey: string): string | null {
+  if (!org || !connectKey) return null;
+  return `${S4_DRAFT_STORAGE_PREFIX}${org}:${connectKey}`;
+}
+
+function readS4Draft(
+  org: string,
+  connectKey: string
+): { picks: Record<string, ChannelMode>; query: string } {
+  const key = s4DraftStorageKey(org, connectKey);
+  if (!key) return { picks: {}, query: "" };
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return { picks: {}, query: "" };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { picks: {}, query: "" };
+    const obj = parsed as { picks?: unknown; query?: unknown };
+    const picks: Record<string, ChannelMode> = {};
+    if (obj.picks && typeof obj.picks === "object") {
+      for (const [k, v] of Object.entries(obj.picks as Record<string, unknown>)) {
+        if (v === "on" || v === "at") {
+          picks[k] = v;
+        }
+      }
+    }
+    const query = typeof obj.query === "string" ? obj.query : "";
+    return { picks, query };
+  } catch {
+    return { picks: {}, query: "" };
+  }
+}
+
+function writeS4Draft(
+  org: string,
+  connectKey: string,
+  picks: Record<string, ChannelMode>,
+  query: string
+): void {
+  const key = s4DraftStorageKey(org, connectKey);
+  if (!key) return;
+  try {
+    if (Object.keys(picks).length === 0 && query === "") {
+      window.sessionStorage.removeItem(key);
+    } else {
+      window.sessionStorage.setItem(key, JSON.stringify({ picks, query }));
+    }
+  } catch {
+    // Ignore storage quota or private-browsing errors.
+  }
+}
+
+function stationDisplayNames(station: BftSwarmStillfail["stations"][number] | null): {
+  workspace: string | null;
+  station: string | null;
+} {
+  if (!station) return { workspace: null, station: null };
+  const workspace = station.workspace?.name?.trim() || null;
+  const st = station.workspace?.station?.trim() || station.name?.trim() || null;
+  return { workspace, station: st };
+}
 
 const MAX_JOIN_BATCH = 10;
 const MAX_DONE_ROWS = 5;
 const SLACK_APPS_URL = "https://api.slack.com/apps";
+// Bounded backoff for a freshly created Salix Group still starting up
+// (default_swarm_ready: status="unknown", remote_ready=false). At most 4
+// automatic retries before falling back to manual status-unknown.
+const GROUP_NOT_READY_RETRY_DELAYS_MS = [1000, 1500, 2000, 3000] as const;
 
 function resolveInitialTheme(search: string): ThemeMode {
   const param = new URLSearchParams(search).get("theme");
@@ -789,6 +868,7 @@ function TeamOnboardingWorkspace({
   const checkSeqRef = useRef(0);
   const channelsSeqRef = useRef(0);
   const joinSeqRef = useRef(0);
+  const stillfailSeqRef = useRef(0);
   const tokenInputRef = useRef<HTMLInputElement | null>(null);
   const pendingInstallReturnKeyRef = useRef<string | null>(null);
   const onboardingReportTriggeredKeyRef = useRef<string | null>(null);
@@ -985,6 +1065,51 @@ function TeamOnboardingWorkspace({
         (data.slack.status === "unknown" || data.next_action === "retry_status_check")))
   );
 
+  // Freshly created orgs can briefly return :group_not_ready (status="unknown",
+  // remote_ready=false) for 1-2s while Salix boots the new Group. Retry up to 4
+  // times with bounded backoff while keeping the quiet loading stage.
+  const [groupNotReadyRetryCount, setGroupNotReadyRetryCount] = useState(0);
+
+  useEffect(() => {
+    setGroupNotReadyRetryCount(0);
+  }, [org]);
+
+  const isGroupInitializing = Boolean(
+    !loadError &&
+    data &&
+    data.milestones.default_swarm_ready.status === "unknown" &&
+    data.milestones.default_swarm_ready.remote_ready === false
+  );
+
+  const autoRetryingGroupReady =
+    isGroupInitializing &&
+    groupNotReadyRetryCount < GROUP_NOT_READY_RETRY_DELAYS_MS.length;
+
+  useEffect(() => {
+    if (!isGroupInitializing) {
+      if (groupNotReadyRetryCount > 0) setGroupNotReadyRetryCount(0);
+      return;
+    }
+    const delayMs = GROUP_NOT_READY_RETRY_DELAYS_MS[groupNotReadyRetryCount];
+    if (delayMs === undefined) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void fetchOnboarding(controller.signal)
+        .catch(() => undefined)
+        .finally(() => {
+          if (!cancelled && mountedRef.current) {
+            setGroupNotReadyRetryCount((prev) => prev + 1);
+          }
+        });
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isGroupInitializing, groupNotReadyRetryCount, fetchOnboarding]);
+
   // Explicit idempotent default Swarm provisioning
   const ensuredOnceRef = useRef(false);
   const [ensuringSwarm, setEnsuringSwarm] = useState(false);
@@ -1077,7 +1202,28 @@ function TeamOnboardingWorkspace({
   const [joinedInSession, setJoinedInSession] = useState(false);
   const [sessionJoinedNames, setSessionJoinedNames] = useState<string[]>([]);
   const [addingMoreChannels, setAddingMoreChannels] = useState(false);
-  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [stillfailState, setStillfailState] = useState<StillfailStatusState>({
+    status: "idle",
+  });
+  const [stillfailKnownAdmin, setStillfailKnownAdmin] = useState(false);
+
+  // In-place Monoid connection UI state (S4 / S5)
+  const [monoidCmdOpen, setMonoidCmdOpen] = useState(false);
+  const [monoidLine, setMonoidLine] = useState<string | null>(null);
+  const [monoidLineBusy, setMonoidLineBusy] = useState(false);
+  const [monoidLineError, setMonoidLineError] = useState<string | null>(null);
+  const [monoidCopied, setMonoidCopied] = useState(false);
+  const [monoidConfirmChange, setMonoidConfirmChange] = useState(false);
+  const [monoidDisconnecting, setMonoidDisconnecting] = useState(false);
+  const [monoidActionError, setMonoidActionError] = useState<string | null>(null);
+  const monoidLineSeqRef = useRef(0);
+  const monoidPrevKeyRef = useRef<string | null>(null);
+  const monoidHadFocusRef = useRef(false);
+  const monoidCmdInputRef = useRef<HTMLInputElement | null>(null);
+  const monoidKeepBtnRef = useRef<HTMLButtonElement | null>(null);
+  const monoidRunRef = useRef<HTMLDivElement | null>(null);
+  const s4DraftHydratedKeyRef = useRef<string>("");
+  const skipDraftWriteRef = useRef(false);
 
   // Real 429 countdown timer
   useEffect(() => {
@@ -1139,8 +1285,11 @@ function TeamOnboardingWorkspace({
       setChannelsTruncated(false);
       setChannelsLoading(false);
       setChannelsError(null);
-      setQuery("");
-      setPicks({});
+      const restored = readS4Draft(org, nextKey);
+      s4DraftHydratedKeyRef.current = nextKey;
+      skipDraftWriteRef.current = Boolean(nextKey);
+      setQuery(restored.query);
+      setPicks(restored.picks);
       setOpenMenuChannelId(null);
       setJoining(false);
       setJoinError(null);
@@ -1148,15 +1297,35 @@ function TeamOnboardingWorkspace({
       setJoinedInSession(false);
       setSessionJoinedNames([]);
       setAddingMoreChannels(false);
-      setToolsExpanded(false);
     },
-    [clearCredentialDraft]
+    [clearCredentialDraft, org]
   );
 
   useEffect(() => {
     if (prevConnectKeyRef.current === connectKey) return;
     resetConnectState(connectKey);
   }, [connectKey, resetConnectState]);
+
+  // Hydrate S4 picks/query when connectKey first becomes available and persist changes.
+  useEffect(() => {
+    if (!connectKey) return;
+    if (s4DraftHydratedKeyRef.current !== connectKey) {
+      s4DraftHydratedKeyRef.current = connectKey;
+      skipDraftWriteRef.current = true;
+      const restored = readS4Draft(org, connectKey);
+      setQuery(restored.query);
+      setPicks(restored.picks);
+    }
+  }, [org, connectKey]);
+
+  useEffect(() => {
+    if (!connectKey || s4DraftHydratedKeyRef.current !== connectKey) return;
+    if (skipDraftWriteRef.current) {
+      skipDraftWriteRef.current = false;
+      return;
+    }
+    writeS4Draft(org, connectKey, picks, query);
+  }, [org, connectKey, picks, query]);
 
   const runBotChecks = useCallback(
     async (projId: string, connId: string, latestData?: BftTeamOnboarding | null) => {
@@ -1383,6 +1552,237 @@ function TeamOnboardingWorkspace({
     void loadChannels(projectId, connectId, controller.signal);
     return () => controller.abort();
   }, [isConnectedHealthy, adminForbidden, projectId, connectId, loadChannels]);
+
+  const loadStillfail = useCallback(
+    async (projId: string, opts: { silent?: boolean; signal?: AbortSignal } = {}) => {
+      const seq = ++stillfailSeqRef.current;
+      if (!opts.silent) {
+        setStillfailState((prev) =>
+          prev.status === "ready" ? prev : { status: "loading" }
+        );
+      }
+      try {
+        const result = await api.swarmStillfail(org, projId, opts.signal);
+        if (
+          !mountedRef.current ||
+          opts.signal?.aborted ||
+          seq !== stillfailSeqRef.current
+        ) {
+          return;
+        }
+        setStillfailKnownAdmin(result.project.role === "admin");
+        setStillfailState({ status: "ready", data: result });
+      } catch {
+        if (
+          !mountedRef.current ||
+          opts.signal?.aborted ||
+          seq !== stillfailSeqRef.current
+        ) {
+          return;
+        }
+        setStillfailState({ status: "error" });
+      }
+    },
+    [api, org]
+  );
+
+  useEffect(() => {
+    stillfailSeqRef.current += 1;
+    monoidLineSeqRef.current += 1;
+    monoidPrevKeyRef.current = null;
+    setStillfailState({ status: "idle" });
+    setStillfailKnownAdmin(false);
+    setMonoidCmdOpen(false);
+    setMonoidLine(null);
+    setMonoidLineBusy(false);
+    setMonoidLineError(null);
+    setMonoidActionError(null);
+    setMonoidConfirmChange(false);
+    setMonoidDisconnecting(false);
+  }, [org, projectId]);
+
+  const refreshStillfailSilent = useCallback(() => {
+    if (!projectId) return;
+    return loadStillfail(projectId, { silent: true });
+  }, [loadStillfail, projectId]);
+
+  const monoidStillfailData =
+    stillfailState.status === "ready" ? stillfailState.data : null;
+  const monoidCanAct = monoidStillfailData?.project.role === "admin";
+  const monoidConnect = useMonoidConnect({
+    org,
+    projectId,
+    teamName: data?.project?.name ?? org,
+    stillfailData: monoidStillfailData,
+    canAct: monoidCanAct,
+    onRefresh: refreshStillfailSilent,
+  });
+
+  const requestMonoidLine = useCallback(
+    async (replaceStationId?: string | null) => {
+      if (!projectId || monoidLineBusy) return;
+      const seq = ++monoidLineSeqRef.current;
+      setMonoidLineBusy(true);
+      setMonoidLineError(null);
+      setMonoidActionError(null);
+      try {
+        if (replaceStationId) {
+          await api.removeStillfailStation(org, projectId, replaceStationId, {
+            pendingOnly: true,
+          });
+        }
+        const made = await api.stillfailLine(org, projectId);
+        if (!mountedRef.current || seq !== monoidLineSeqRef.current) {
+          if (made.device_id) {
+            void api
+              .removeStillfailStation(org, projectId, made.device_id, {
+                pendingOnly: true,
+              })
+              .catch(() => undefined);
+          }
+          return;
+        }
+        monoidConnect.markCommandFlowStarted(made.device_id);
+        setMonoidLine(made.line);
+        setMonoidLineBusy(false);
+        void loadStillfail(projectId, { silent: true });
+      } catch (error) {
+        if (!mountedRef.current || seq !== monoidLineSeqRef.current) return;
+        setMonoidLineBusy(false);
+        setMonoidLineError(
+          error instanceof BftApiError ? error.message : t.monoidUnreadable
+        );
+      }
+    },
+    [
+      api,
+      loadStillfail,
+      monoidConnect,
+      monoidLineBusy,
+      org,
+      projectId,
+      t.monoidUnreadable,
+    ]
+  );
+
+  // Bounded 5s * 120 visible-tab poll while waiting on manual command flow.
+  const monoidOnlyStation =
+    monoidStillfailData?.stations.length === 1
+      ? (monoidStillfailData.stations[0] ?? null)
+      : null;
+  const monoidServerState = monoidStillfailData
+    ? cardState(monoidOnlyStation, monoidStillfailData.takeover)
+    : null;
+  const waitingForManualCommand = Boolean(
+    monoidCanAct &&
+    projectId &&
+    (monoidCmdOpen || monoidLine !== null) &&
+    (monoidServerState === "none" || monoidServerState === "waiting")
+  );
+  useEffect(() => {
+    if (!waitingForManualCommand || !projectId) return undefined;
+    let remaining = 120;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      remaining -= 1;
+      void loadStillfail(projectId, { silent: true });
+      if (remaining <= 0) window.clearInterval(timer);
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [waitingForManualCommand, projectId, loadStillfail]);
+
+  // Close manual command drawer once connected/router.
+  useEffect(() => {
+    if (
+      monoidServerState === "router" ||
+      monoidServerState === "online" ||
+      monoidServerState === "offline" ||
+      monoidServerState === "update"
+    ) {
+      setMonoidCmdOpen(false);
+      setMonoidLine(null);
+      setMonoidLineError(null);
+    }
+  }, [monoidServerState]);
+
+  // Focus & select manual command input when opened with a line, keeping the
+  // leading `comma wss://...` visible.
+  useEffect(() => {
+    if (!monoidCmdOpen || !monoidLine) return;
+    const input = monoidCmdInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+      input.scrollLeft = 0;
+    }
+  }, [monoidCmdOpen, monoidLine]);
+
+  // Announce dynamic Monoid status changes (skipping initial mount) and hand
+  // focus to the status container if the previously focused action vanished.
+  const monoidTransitionKey = [
+    stillfailState.status,
+    monoidStillfailData?.stations.length ?? 0,
+    monoidStillfailData?.takeover === null ? "null-to" : "ok-to",
+    monoidServerState ?? "none",
+    monoidConnect.phase,
+    monoidConnect.takingOver ? "1" : "0",
+    monoidConnect.takeoverError ?? "",
+    monoidConfirmChange ? "confirm" : "",
+    monoidActionError ?? "",
+  ].join("|");
+
+  useEffect(() => {
+    if (stillfailState.status === "idle" || stillfailState.status === "loading") {
+      return;
+    }
+    const prev = monoidPrevKeyRef.current;
+    monoidPrevKeyRef.current = monoidTransitionKey;
+    if (prev === null || prev === monoidTransitionKey) return;
+    if (
+      monoidHadFocusRef.current &&
+      (!document.activeElement || document.activeElement === document.body)
+    ) {
+      monoidRunRef.current?.focus();
+    }
+  }, [stillfailState.status, monoidTransitionKey]);
+
+  // C4c confirmation: Esc = Keep, default focus on Keep.
+  useEffect(() => {
+    if (!monoidConfirmChange) return undefined;
+    monoidKeepBtnRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMonoidConfirmChange(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [monoidConfirmChange]);
+
+  // Reset copied label after 1.5s.
+  useEffect(() => {
+    if (!monoidCopied) return undefined;
+    const timer = window.setTimeout(() => setMonoidCopied(false), 1_500);
+    return () => window.clearTimeout(timer);
+  }, [monoidCopied]);
+
+  useEffect(() => {
+    if (!isConnectedHealthy || adminForbidden || !projectId) {
+      return;
+    }
+    const controller = new AbortController();
+    void loadStillfail(projectId, { silent: false, signal: controller.signal });
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void loadStillfail(projectId, { silent: true });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      controller.abort();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [isConnectedHealthy, adminForbidden, projectId, loadStillfail]);
 
   const gates = useMemo(
     () =>
@@ -1771,6 +2171,10 @@ function TeamOnboardingWorkspace({
         }
         setJoining(false);
         if (okResults.length > 0) {
+          if (failedItems.length === 0 && !batchError) {
+            setQuery("");
+            writeS4Draft(org, activeKey, {}, "");
+          }
           const okNames = okResults.map((r) => resolveChannelName(r));
           setSessionJoinedNames((prev) => {
             const seen = new Set(prev);
@@ -1853,6 +2257,19 @@ function TeamOnboardingWorkspace({
     );
   }
 
+  if (autoRetryingGroupReady) {
+    return (
+      <Stage
+        {...frame}
+        busy
+        lead={t.loadingLead}
+        solo
+        stage="loading"
+        title={t.loadingTitle}
+      />
+    );
+  }
+
   // Global status unknown (checked BEFORE !data.project & ensure-swarm & S1)
   if (isStatusUnknown) {
     return (
@@ -1910,6 +2327,602 @@ function TeamOnboardingWorkspace({
 
   const openSlackHref = buildOpenSlackHref(data.milestones.slack_app_configured.app_id);
   const appId = data.milestones.slack_app_configured.app_id?.trim() ?? "";
+  const resolvedBotName =
+    data.slack.bot_name?.trim() || (createdInSession ? effectiveBotName : null);
+
+  const renderMonoidStatusLine = (stage: "s4" | "s5"): ReactNode => {
+    if (!data.project) return null;
+    if (stillfailState.status === "idle" || stillfailState.status === "loading") {
+      return (
+        <div
+          aria-busy="true"
+          className="to-run"
+          style={{ minHeight: "var(--to-l-body)" }}
+        />
+      );
+    }
+
+    const activeProjectId = data.project.id;
+    const baseHref = projectHref(org, activeProjectId, "/stillfail");
+    const href = stage === "s4" ? `${baseHref}?from=onboarding` : baseHref;
+    const onLinkClick =
+      stage === "s4"
+        ? (event: MouseEvent<HTMLAnchorElement>) => {
+            if (
+              event.defaultPrevented ||
+              event.button !== 0 ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.shiftKey ||
+              event.altKey
+            ) {
+              return;
+            }
+            event.preventDefault();
+            navigate(href);
+          }
+        : handleS5DashboardLinkClick(href);
+
+    const handleToggleCommand = () => {
+      setMonoidConfirmChange(false);
+      setMonoidActionError(null);
+      if (monoidCmdOpen) {
+        monoidLineSeqRef.current += 1;
+        setMonoidLineBusy(false);
+        setMonoidCmdOpen(false);
+        return;
+      }
+      setMonoidCmdOpen(true);
+      const currentOnly =
+        stillfailState.status === "ready" && stillfailState.data.stations.length === 1
+          ? (stillfailState.data.stations[0] ?? null)
+          : null;
+      const currentState =
+        stillfailState.status === "ready"
+          ? cardState(currentOnly, stillfailState.data.takeover)
+          : "none";
+      if (!monoidLine && currentState === "none") {
+        void requestMonoidLine(null);
+      }
+    };
+
+    const handleCopyLine = () => {
+      if (!monoidLine) return;
+      const selectLeading = () => {
+        const input = monoidCmdInputRef.current;
+        if (input) {
+          input.focus();
+          input.select();
+          input.scrollLeft = 0;
+        }
+      };
+      if (!navigator.clipboard?.writeText) {
+        selectLeading();
+        return;
+      }
+      void navigator.clipboard.writeText(monoidLine).then(
+        () => {
+          if (!mountedRef.current) return;
+          setMonoidCopied(true);
+        },
+        () => {
+          if (!mountedRef.current) return;
+          selectLeading();
+        }
+      );
+    };
+
+    const handleCancelWaitingStation = (stationId: string) => {
+      monoidLineSeqRef.current += 1;
+      setMonoidDisconnecting(true);
+      setMonoidActionError(null);
+      setMonoidLine(null);
+      setMonoidLineBusy(false);
+      setMonoidLineError(null);
+      setMonoidCmdOpen(false);
+      monoidConnect.cancelFlow({ skipDelete: true });
+      void api
+        .removeStillfailStation(org, activeProjectId, stationId, { pendingOnly: true })
+        .catch((error: unknown) => {
+          if (!mountedRef.current) return;
+          if (
+            error instanceof BftApiError &&
+            error.status === 409 &&
+            error.code === "already_connected"
+          ) {
+            return;
+          }
+          setMonoidActionError(errorText(error, t.monoidUnreadable));
+        })
+        .finally(() => {
+          if (!mountedRef.current) return;
+          setMonoidDisconnecting(false);
+          void loadStillfail(activeProjectId, { silent: true });
+        });
+    };
+
+    const handleConfirmDisconnect = (stationId: string) => {
+      setMonoidDisconnecting(true);
+      setMonoidActionError(null);
+      void api
+        .removeStillfailStation(org, activeProjectId, stationId)
+        .then(
+          () => {
+            if (!mountedRef.current) return;
+            setMonoidConfirmChange(false);
+            setMonoidLine(null);
+            setMonoidCmdOpen(false);
+          },
+          (error: unknown) => {
+            if (!mountedRef.current) return;
+            setMonoidConfirmChange(false);
+            setMonoidActionError(errorText(error, t.monoidUnreadable));
+          }
+        )
+        .finally(() => {
+          if (!mountedRef.current) return;
+          setMonoidDisconnecting(false);
+          void loadStillfail(activeProjectId, { silent: true });
+        });
+    };
+
+    const handleCloseCommandDrawer = () => {
+      monoidLineSeqRef.current += 1;
+      setMonoidLineBusy(false);
+      setMonoidLineError(null);
+      setMonoidCmdOpen(false);
+    };
+
+    const renderCommandDrawer = (
+      waitingStation: BftSwarmStillfail["stations"][number] | null
+    ) => {
+      if (!monoidCmdOpen) return null;
+      return (
+        <div className="to-run-cmd">
+          {monoidLine ? (
+            <>
+              <p className="to-note">{t.monoidLineHint}</p>
+              <div className="to-run-cmd-row">
+                <div className="to-well">
+                  <input
+                    aria-label={t.monoidUseCommand}
+                    onClick={(event) => {
+                      event.currentTarget.select();
+                      event.currentTarget.scrollLeft = 0;
+                    }}
+                    readOnly
+                    ref={monoidCmdInputRef}
+                    type="text"
+                    value={monoidLine}
+                  />
+                </div>
+                <button
+                  className="to-btn to-se to-sm"
+                  onClick={handleCopyLine}
+                  type="button"
+                >
+                  {monoidCopied ? t.monoidCopied : t.monoidCopy}
+                </button>
+              </div>
+            </>
+          ) : monoidLineBusy ? (
+            <p className="to-note">{t.monoidLineWaiting}</p>
+          ) : monoidLineError ? (
+            <p className="to-note">
+              {monoidLineError}{" "}
+              <button
+                className="to-link"
+                onClick={() => void requestMonoidLine(waitingStation?.id ?? null)}
+                type="button"
+              >
+                {t.monoidRetry}
+              </button>
+            </p>
+          ) : waitingStation ? (
+            <p className="to-note">
+              {t.monoidLineLost}{" "}
+              <button
+                className="to-link"
+                disabled={monoidLineBusy}
+                onClick={() => void requestMonoidLine(waitingStation.id)}
+                type="button"
+              >
+                {t.monoidLineNew}
+              </button>
+            </p>
+          ) : null}
+          <div className="to-run-cmd-foot">
+            <span className="to-run-cmd-wait">
+              <Spinner />
+              <span>{t.monoidLineWaiting}</span>
+            </span>
+            {waitingStation ? (
+              <button
+                className="to-link to-link-muted"
+                disabled={monoidDisconnecting}
+                onClick={() => handleCancelWaitingStation(waitingStation.id)}
+                type="button"
+              >
+                {t.monoidCancel}
+              </button>
+            ) : (
+              <button
+                className="to-link to-link-muted"
+                onClick={handleCloseCommandDrawer}
+                type="button"
+              >
+                {t.monoidCancel}
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    };
+
+    const wrapLive = (content: ReactNode, _liveText: string) => (
+      <div
+        aria-atomic="true"
+        aria-live="polite"
+        onBlurCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            monoidHadFocusRef.current = false;
+          }
+        }}
+        onFocusCapture={() => {
+          monoidHadFocusRef.current = true;
+        }}
+      >
+        {content}
+        {monoidActionError ? (
+          <p className="to-note" role="alert">
+            {monoidActionError}
+          </p>
+        ) : null}
+      </div>
+    );
+
+    // C10: unreadable status (inline retry, no page jump)
+    if (stillfailState.status === "error") {
+      return wrapLive(
+        <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+          <BrandLogo kind="monoid" />
+          <span>
+            {t.monoidUnreadable}
+            {stillfailKnownAdmin ? (
+              <button
+                className="to-link"
+                onClick={() => void loadStillfail(activeProjectId)}
+                type="button"
+              >
+                {t.monoidRetry}
+              </button>
+            ) : null}
+          </span>
+        </div>,
+        t.monoidUnreadable
+      );
+    }
+
+    const sfPage = stillfailState.data;
+    const canAct = sfPage.project.role === "admin";
+    const stations = sfPage.stations;
+
+    // C11: legacy multiple stations (only state that navigates to /stillfail)
+    if (stations.length > 1) {
+      return wrapLive(
+        <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+          <BrandLogo kind="monoid" />
+          <span>
+            {t.monoidMultiple}
+            {canAct ? (
+              <a className="to-link" href={href} onClick={onLinkClick}>
+                {t.monoidManage}
+              </a>
+            ) : null}
+          </span>
+        </div>,
+        t.monoidMultiple
+      );
+    }
+
+    const takeover = sfPage.takeover;
+    const only = stations.length === 1 ? (stations[0] ?? null) : null;
+
+    if (takeover === null) {
+      return wrapLive(
+        <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+          <BrandLogo kind="monoid" />
+          <span>
+            {t.monoidUnreadable}
+            {canAct ? (
+              <button
+                className="to-link"
+                onClick={() => void loadStillfail(activeProjectId)}
+                type="button"
+              >
+                {t.monoidRetry}
+              </button>
+            ) : null}
+          </span>
+        </div>,
+        t.monoidUnreadable
+      );
+    }
+
+    const rawState = cardState(only, takeover);
+    const state = rawState === "update" && only?.shared === true ? "online" : rawState;
+    const takingOver = Boolean(
+      takeover?.enabled && only && takeover.device_id === only.id
+    );
+    const names = stationDisplayNames(only);
+
+    // C1: none
+    if (state === "none") {
+      if (!canAct) return null;
+      const leadText = stage === "s4" ? t.monoidNoneS4 : t.monoidNoneS5;
+      return wrapLive(
+        <>
+          <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+            <BrandLogo kind="monoid" />
+            <span>
+              {leadText}
+              <button
+                aria-expanded={monoidCmdOpen}
+                className="to-link"
+                onClick={handleToggleCommand}
+                type="button"
+              >
+                {t.monoidConnect}
+              </button>
+            </span>
+          </div>
+          {renderCommandDrawer(null)}
+        </>,
+        leadText
+      );
+    }
+
+    // C4 / C4c: router
+    if (state === "router") {
+      if (canAct && monoidConfirmChange && only) {
+        const askText = t.monoidChangeAsk(names.workspace ?? names.station ?? "Monoid");
+        return wrapLive(
+          <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+            <BrandLogo kind="monoid" />
+            <span>
+              {askText}
+              <button
+                className="to-link"
+                disabled={monoidDisconnecting}
+                onClick={() => handleConfirmDisconnect(only.id)}
+                type="button"
+              >
+                {t.monoidDisconnect}
+              </button>
+              <button
+                className="to-link to-link-muted"
+                disabled={monoidDisconnecting}
+                onClick={() => setMonoidConfirmChange(false)}
+                ref={monoidKeepBtnRef}
+                type="button"
+              >
+                {t.monoidKeep}
+              </button>
+            </span>
+          </div>,
+          askText
+        );
+      }
+
+      const routerText = canAct
+        ? names.workspace
+          ? t.monoidRouterOn(names.workspace, names.station)
+          : t.monoidRouter
+        : names.workspace
+          ? t.monoidRouterMember(names.workspace)
+          : t.monoidRouter;
+
+      return wrapLive(
+        <div
+          className="to-run"
+          data-just-connected={monoidConnect.justBecameRouter ? "true" : undefined}
+          data-s="ok"
+          ref={monoidRunRef}
+          tabIndex={-1}
+        >
+          <Icon name="check" />
+          <span>
+            {routerText}
+            {canAct ? (
+              <button
+                className="to-link to-link-muted"
+                onClick={() => setMonoidConfirmChange(true)}
+                type="button"
+              >
+                {t.monoidChange}
+              </button>
+            ) : null}
+          </span>
+        </div>,
+        routerText
+      );
+    }
+
+    // C8: waiting (registered, never connected)
+    if (state === "waiting") {
+      return wrapLive(
+        <>
+          <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+            <BrandLogo kind="monoid" />
+            <span>
+              {t.monoidWaiting}
+              {canAct && only ? (
+                <>
+                  <button
+                    aria-expanded={monoidCmdOpen}
+                    className="to-link"
+                    disabled={monoidDisconnecting}
+                    onClick={() => {
+                      setMonoidActionError(null);
+                      setMonoidCmdOpen((prev) => !prev);
+                    }}
+                    type="button"
+                  >
+                    {monoidLine ? t.monoidConnect : t.monoidLineNew}
+                  </button>
+                  <button
+                    className="to-link to-link-muted"
+                    disabled={monoidDisconnecting}
+                    onClick={() => handleCancelWaitingStation(only.id)}
+                    type="button"
+                  >
+                    {t.monoidCancel}
+                  </button>
+                </>
+              ) : null}
+            </span>
+          </div>
+          {canAct ? renderCommandDrawer(only) : null}
+        </>,
+        t.monoidWaiting
+      );
+    }
+
+    // C5: online (connected, takeover off or failed)
+    if (state === "online") {
+      if (!canAct) {
+        const text = `${t.monoidOnline} ${t.monoidAdminCan}`;
+        return wrapLive(
+          <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+            <BrandLogo kind="monoid" />
+            <span>{text}</span>
+          </div>,
+          text
+        );
+      }
+      if (only?.shared === true) {
+        return wrapLive(
+          <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+            <BrandLogo kind="monoid" />
+            <span>{t.monoidOnline}</span>
+          </div>,
+          t.monoidOnline
+        );
+      }
+      if (monoidConnect.takeoverError && only) {
+        const errText = t.monoidTakeoverFailed(monoidConnect.takeoverError);
+        return wrapLive(
+          <div className="to-run" data-s="bad" ref={monoidRunRef} tabIndex={-1}>
+            <Icon name="alert" />
+            <span>
+              {errText}
+              <button
+                className="to-link"
+                disabled={monoidConnect.takingOver}
+                onClick={() => void monoidConnect.turnOnTakeover(only.id)}
+                type="button"
+              >
+                {t.monoidRetry}
+              </button>
+            </span>
+          </div>,
+          errText
+        );
+      }
+      return wrapLive(
+        <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+          {monoidConnect.takingOver ? <Spinner /> : <BrandLogo kind="monoid" />}
+          <span>
+            {t.monoidOnline}
+            {only ? (
+              <button
+                className="to-link"
+                disabled={monoidConnect.takingOver}
+                onClick={() => void monoidConnect.turnOnTakeover(only.id)}
+                type="button"
+              >
+                {t.monoidOnlineAction}
+              </button>
+            ) : null}
+          </span>
+        </div>,
+        t.monoidOnline
+      );
+    }
+
+    // C6 / C7: offline or update (with inline C4c confirm when Change clicked)
+    if (canAct && monoidConfirmChange && only) {
+      const askText = t.monoidChangeAsk(names.workspace ?? names.station ?? "Monoid");
+      return wrapLive(
+        <div className="to-run" ref={monoidRunRef} tabIndex={-1}>
+          <BrandLogo kind="monoid" />
+          <span>
+            {askText}
+            <button
+              className="to-link"
+              disabled={monoidDisconnecting}
+              onClick={() => handleConfirmDisconnect(only.id)}
+              type="button"
+            >
+              {t.monoidDisconnect}
+            </button>
+            <button
+              className="to-link to-link-muted"
+              disabled={monoidDisconnecting}
+              onClick={() => setMonoidConfirmChange(false)}
+              ref={monoidKeepBtnRef}
+              type="button"
+            >
+              {t.monoidKeep}
+            </button>
+          </span>
+        </div>,
+        askText
+      );
+    }
+
+    const stationLabel = names.station ?? names.workspace ?? "Monoid";
+    const baseLabel =
+      state === "offline"
+        ? takingOver
+          ? t.monoidOffline(stationLabel)
+          : t.monoidOfflineIdle(stationLabel)
+        : t.monoidUpdate(stationLabel);
+    const displayLabel = canAct ? baseLabel : `${baseLabel} ${t.monoidAdminCan}`;
+
+    return wrapLive(
+      <div
+        className="to-run"
+        data-s={takingOver ? "bad" : undefined}
+        ref={monoidRunRef}
+        tabIndex={-1}
+      >
+        {takingOver ? <Icon name="alert" /> : <BrandLogo kind="monoid" />}
+        <span>
+          {displayLabel}
+          {canAct ? (
+            <>
+              <button
+                className="to-link"
+                onClick={() => void loadStillfail(activeProjectId)}
+                type="button"
+              >
+                {t.monoidCheck}
+              </button>
+              <button
+                className="to-link to-link-muted"
+                onClick={() => setMonoidConfirmChange(true)}
+                type="button"
+              >
+                {t.monoidChange}
+              </button>
+            </>
+          ) : null}
+        </span>
+      </div>,
+      displayLabel
+    );
+  };
 
   // True 403 on Slack management endpoints -> clean read-only status
   if (adminForbidden) {
@@ -2092,17 +3105,13 @@ function TeamOnboardingWorkspace({
       const hiddenCount = Math.max(0, joinedTotal - shownRows.length);
 
       const tools = data.milestones.tool_or_monoid_connected;
-      const monoidOnline = tools.monoid_connected === true;
-      const monoidBoundOffline = !monoidOnline && tools.monoid_bound === true;
       const oauthReady = tools.oauth_connected === true;
-      const connectedToolsCount =
-        (oauthReady ? 1 : 0) + (monoidOnline || monoidBoundOffline ? 1 : 0);
       const githubToolsHref = projectHref(org, data.project.id, "/plugins");
-      const monoidToolsHref = projectHref(org, data.project.id, "/stillfail");
 
       return (
         <Stage
           {...frame}
+          alt={renderMonoidStatusLine("s5")}
           closed
           lead={t.doneLead}
           progress={1}
@@ -2200,72 +3209,30 @@ function TeamOnboardingWorkspace({
           </section>
 
           <section className="to-panel">
-            <div className="to-group to-tools">
-              <button
-                aria-expanded={toolsExpanded}
-                className="to-row to-row-btn to-fold-btn"
-                onClick={() => setToolsExpanded((prev) => !prev)}
-                type="button"
-              >
-                <span>{t.toolsTitle}</span>
-                <span className="to-value">
-                  {connectedToolsCount > 0
-                    ? t.toolsConnectedCount(connectedToolsCount)
-                    : t.toolsOptionalTag}
+            <ul className="to-group to-tools">
+              <li className="to-row">
+                <BrandLogo kind="github" />
+                <span className="to-name">
+                  <b>GitHub</b>
+                  <small>{t.toolGithubDesc}</small>
                 </span>
-                <Icon name="chevron" small />
-              </button>
-              {toolsExpanded ? (
-                <ul>
-                  <li className="to-row">
-                    <BrandLogo kind="github" />
-                    <span className="to-name">
-                      <b>GitHub</b>
-                      <small>{t.toolGithubDesc}</small>
-                    </span>
-                    {oauthReady ? (
-                      <span className="to-ok">
-                        <Icon name="check" />
-                        {t.toolConnected}
-                      </span>
-                    ) : (
-                      <a
-                        aria-label={t.toolConnectAria("GitHub")}
-                        className="to-btn to-se to-sm"
-                        href={githubToolsHref}
-                        onClick={handleS5DashboardLinkClick(githubToolsHref)}
-                      >
-                        {t.toolConnect}
-                      </a>
-                    )}
-                  </li>
-                  <li className="to-row">
-                    <BrandLogo kind="monoid" />
-                    <span className="to-name">
-                      <b>{t.toolMonoidName}</b>
-                      <small>{t.toolMonoidDesc}</small>
-                    </span>
-                    {monoidOnline ? (
-                      <span className="to-ok">
-                        <Icon name="check" />
-                        {t.toolMonoidOnline}
-                      </span>
-                    ) : monoidBoundOffline ? (
-                      <span className="to-value">{t.toolMonoidBoundOffline}</span>
-                    ) : (
-                      <a
-                        aria-label={t.toolConnectAria(t.toolMonoidName)}
-                        className="to-btn to-se to-sm"
-                        href={monoidToolsHref}
-                        onClick={handleS5DashboardLinkClick(monoidToolsHref)}
-                      >
-                        {t.toolConnect}
-                      </a>
-                    )}
-                  </li>
-                </ul>
-              ) : null}
-            </div>
+                {oauthReady ? (
+                  <span className="to-ok">
+                    <Icon name="check" />
+                    {t.toolConnected}
+                  </span>
+                ) : (
+                  <a
+                    aria-label={t.toolConnectAria("GitHub")}
+                    className="to-btn to-se to-sm"
+                    href={githubToolsHref}
+                    onClick={handleS5DashboardLinkClick(githubToolsHref)}
+                  >
+                    {t.toolConnect}
+                  </a>
+                )}
+              </li>
+            </ul>
           </section>
         </Stage>
       );
@@ -2331,7 +3298,8 @@ function TeamOnboardingWorkspace({
     return (
       <Stage
         {...frame}
-        lead={t.channelsLead}
+        alt={renderMonoidStatusLine("s4")}
+        lead={resolvedBotName ? t.channelsLead(resolvedBotName) : t.channelsLeadUnnamed}
         progress={1}
         railEnd={railEnd}
         stage="s4"
@@ -2499,11 +3467,14 @@ function TeamOnboardingWorkspace({
 
             {channelsTruncated ? (
               <p className="to-note to-list-note">
-                {t.channelsTruncated} <code>{t.inviteBotCommand}</code>
+                {t.channelsTruncated} <code>{t.inviteBotCommand(resolvedBotName)}</code>
+                {!resolvedBotName ? t.inviteBotFallbackSuffix : null}
               </p>
             ) : null}
             <p className="to-note to-list-note">
-              {t.privateChannelNotePrefix} <code>{t.inviteBotCommand}</code>
+              {t.privateChannelNotePrefix}{" "}
+              <code>{t.inviteBotCommand(resolvedBotName)}</code>
+              {!resolvedBotName ? t.inviteBotFallbackSuffix : null}
             </p>
 
             {joinError ? <Message>{joinError}</Message> : null}
@@ -2562,7 +3533,13 @@ function TeamOnboardingWorkspace({
             {t.refill}
           </button>
         }
-        lead={createdInSession ? t.step3NewLead : t.step3ResumeLead}
+        lead={
+          createdInSession
+            ? resolvedBotName
+              ? t.step3NewLead(resolvedBotName)
+              : t.step3NewLeadUnnamed
+            : t.step3ResumeLead
+        }
         progress={0.75}
         stage="s3"
         title={t.step3Title}

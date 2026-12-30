@@ -150,6 +150,59 @@ describe("Task activity summary", () => {
     );
     expect(alert).not.toHaveTextContent("Router is thinking");
   });
+
+  it("normalizes default Task agent name to Worker while preserving custom Worker names", () => {
+    const view = render(
+      statusView(
+        [
+          {
+            ...worker,
+            name: "Task agent",
+            issue: "runtime_failed",
+            state: "error",
+            status: "error: runtime failed",
+          },
+        ],
+        "zh-CN"
+      )
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Worker · ");
+    expect(alert).not.toHaveTextContent("Task agent");
+
+    view.rerender(
+      statusView(
+        [
+          {
+            ...worker,
+            name: "Default workspace Task agent",
+            issue: "runtime_failed",
+            state: "error",
+            status: "error: runtime failed",
+          },
+        ],
+        "zh-CN"
+      )
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Worker · ");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Task agent");
+
+    view.rerender(
+      statusView(
+        [
+          {
+            ...worker,
+            name: "Codex Worker",
+            issue: "runtime_failed",
+            state: "error",
+            status: "error: runtime failed",
+          },
+        ],
+        "zh-CN"
+      )
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Codex Worker · ");
+  });
 });
 
 describe("a started Task whose Worker has not reported", () => {

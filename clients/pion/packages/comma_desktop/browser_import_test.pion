@@ -1627,3 +1627,183 @@ test "browser import shots: render 2x light and dark offscreen PNGs with real pr
   comma_ui::set_dark(was_dark)
   comma_app::set_browser_import(None)
 }
+
+test "browser import Windows icon candidates, dedup, UTF-8 paths & per-source multi-profile caching" (w : World) {
+  // 1. All 6 Chromium browsers map to their expected Windows App Paths executable names and candidate paths.
+  debug_assert(win_browser_exe_name("chrome") == "chrome.exe", "chrome exe")
+  debug_assert(win_browser_exe_name("arc") == "Arc.exe", "arc exe")
+  debug_assert(win_browser_exe_name("brave") == "brave.exe", "brave exe")
+  debug_assert(win_browser_exe_name("edge") == "msedge.exe", "edge exe")
+  debug_assert(win_browser_exe_name("dia") == "Dia.exe", "dia exe")
+  debug_assert(win_browser_exe_name("comet") == "comet.exe", "comet exe")
+  debug_assert(win_browser_exe_name("unknown") == "", "unknown browser returns empty exe")
+
+  let pf = "C:\\Program Files\\"
+  let pf86 = "C:/Program Files (x86)/"
+  let local_cn = "C:/Users/张伟/AppData/Local/"
+
+  // Chrome: App Paths override takes priority and deduplicates case-insensitively against ProgramFiles.
+  let chrome_cands = win_browser_icon_candidates(
+    "chrome",
+    pf,
+    pf86,
+    local_cn,
+    "c:/program files/google/chrome/application/chrome.exe",
+  )
+  debug_assert(chrome_cands.length() == 3, "chrome deduplicates App Paths == ProgramFiles: " + chrome_cands.length().to_string())
+  debug_assert(chrome_cands[0] == "c:\\program files\\google\\chrome\\application\\chrome.exe", "App Paths first and slash-normalized")
+  debug_assert(chrome_cands[1] == "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "ProgramFiles(x86) second")
+  debug_assert(chrome_cands[2] == "C:\\Users\\张伟\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe", "non-ASCII LOCALAPPDATA preserved intact")
+
+  // Arc: includes official UWP/MSIX shell:AppsFolder !Arc AUMID (never !App) before fallback filesystem paths.
+  let arc_cands = win_browser_icon_candidates("arc", pf, pf86, local_cn, "")
+  debug_assert(arc_cands.length() == 4, "arc has shell:AppsFolder + 3 exe fallbacks")
+  debug_assert(arc_cands[0] == "shell:AppsFolder\\TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc MSIX !Arc AUMID first")
+  for c in arc_cands {
+    debug_assert(c != "shell:AppsFolder\\TheBrowserCompany.Arc_ttt1ap7aakyb4!App", "Arc must not emit stale !App AUMID")
+  }
+  debug_assert(arc_cands[1] == "C:\\Users\\张伟\\AppData\\Local\\Arc\\Application\\Arc.exe", "Arc local fallback preserves UTF-8")
+
+  // Dia: includes official MSIX shell:AppsFolder !Dia AUMID before fallback filesystem paths,
+  // and still resolves when installed purely as MSIX (no App Paths / empty standard dirs).
+  let dia_cands = win_browser_icon_candidates("dia", pf, pf86, local_cn, "")
+  debug_assert(dia_cands.length() == 4, "dia has shell:AppsFolder + 3 exe fallbacks")
+  debug_assert(dia_cands[0] == "shell:AppsFolder\\TheBrowserCompany.Dia_ttt1ap7aakyb4!Dia", "Dia MSIX !Dia AUMID first")
+  debug_assert(dia_cands[1] == "C:\\Users\\张伟\\AppData\\Local\\Dia\\Application\\Dia.exe", "Dia local fallback preserves UTF-8")
+  let dia_msix_only = win_browser_icon_candidates("dia", "", "", "", "")
+  debug_assert(
+    dia_msix_only.length() == 1 && dia_msix_only[0] == "shell:AppsFolder\\TheBrowserCompany.Dia_ttt1ap7aakyb4!Dia",
+    "Dia MSIX-only install resolves without App Paths registry entry",
+  )
+
+  // Edge prioritizes ProgramFiles(x86) before ProgramFiles and LOCALAPPDATA.
+  let edge_cands = win_browser_icon_candidates("edge", pf, pf86, local_cn, "")
+  debug_assert(edge_cands.length() == 3, "edge has 3 standard candidates")
+  debug_assert(edge_cands[0] == "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", "Edge x86 first")
+
+  // Brave, Comet produce valid non-empty candidate lists, and empty env dirs are skipped cleanly.
+  debug_assert(win_browser_icon_candidates("brave", pf, pf86, local_cn, "").length() == 3, "brave 3 candidates")
+  debug_assert(win_browser_icon_candidates("comet", pf, pf86, local_cn, "").length() == 6, "comet 6 candidates")
+  debug_assert(win_browser_icon_candidates("chrome", "", "", "", "").length() == 0, "empty dirs yield no candidates")
+  debug_assert(
+    win_browser_icon_candidates("arc", "", "", "", "").length() == 1 &&
+      win_browser_icon_candidates("arc", "", "", "", "")[0] == "shell:AppsFolder\\TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc",
+    "arc keeps shell:AppsFolder !Arc even with empty dirs",
+  )
+  debug_assert(win_browser_icon_candidates("unknown", pf, pf86, local_cn, "").length() == 0, "unknown yields empty")
+
+  // 2. Windows multi-profile discovery calls read_app_icon ONCE per source (both hit and miss),
+  //    passes spec.source on Windows and spec.mac_bundle on macOS, and shares cached icon bytes.
+  let root = bi_make_temp_root("win-icon-cache")
+  let temp_iso = join_path(root, "tmp")
+  bi_mkdir_all(temp_iso)
+
+  let chrome_win_root = join_path(root, "Google/Chrome/User Data")
+  bi_write_text(
+    join_path(chrome_win_root, "Local State"),
+    "{\"profile\":{\"info_cache\":{" +
+      "\"Default\":{\"name\":\"Personal\",\"active_time\":100}," +
+      "\"Profile 1\":{\"name\":\"Work\",\"active_time\":200}," +
+      "\"Profile 2\":{\"name\":\"Side\",\"active_time\":300}" +
+    "}}}",
+  )
+  bi_init_db(w, join_path(chrome_win_root, "Default/Network/Cookies"), version=24)
+  bi_init_db(w, join_path(chrome_win_root, "Profile 1/Network/Cookies"), version=24)
+  bi_init_db(w, join_path(chrome_win_root, "Profile 2/Network/Cookies"), version=24)
+
+  let edge_win_root = join_path(root, "Microsoft/Edge/User Data")
+  bi_write_text(
+    join_path(edge_win_root, "Local State"),
+    "{\"profile\":{\"info_cache\":{" +
+      "\"Default\":{\"name\":\"Edge Main\",\"active_time\":50}," +
+      "\"Profile 1\":{\"name\":\"Edge Alt\",\"active_time\":60}" +
+    "}}}",
+  )
+  bi_init_db(w, join_path(edge_win_root, "Default/Network/Cookies"), version=24)
+  bi_init_db(w, join_path(edge_win_root, "Profile 1/Network/Cookies"), version=24)
+
+  let fake_png = Bytes::new(8)
+  fake_png[0] = 0x89.to_byte(); fake_png[1] = 0x50.to_byte(); fake_png[2] = 0x4E.to_byte(); fake_png[3] = 0x47.to_byte()
+  fake_png[4] = 0x0D.to_byte(); fake_png[5] = 0x0A.to_byte(); fake_png[6] = 0x1A.to_byte(); fake_png[7] = 0x0A.to_byte()
+
+  let win_icon_calls : Array[String] = []
+  let base_win_env = bi_make_env(w, DesktopOs::Windows, root, temp_iso)
+  let win_env = BrowserImportEnv::{
+    ..base_win_env,
+    read_app_icon: fn(key : String) {
+      win_icon_calls.push(key)
+      if key == "chrome" { fake_png } else { Bytes::new(0) }
+    },
+  }
+  let win_profiles = list_browser_import_profiles(win_env)
+  debug_assert(win_profiles.length() == 5, "3 Chrome + 2 Edge Windows profiles found: " + win_profiles.length().to_string())
+  debug_assert(win_icon_calls.length() == 2, "read_app_icon invoked strictly once per source (cached on hit and miss): " + win_icon_calls.length().to_string())
+  debug_assert(win_icon_calls[0] == "chrome" && win_icon_calls[1] == "edge", "Windows passes spec.source to read_app_icon")
+  for p in win_profiles {
+    if p.source == "chrome" {
+      debug_assert(p.icon_png.length() == 8 && p.icon_png[0] == 0x89.to_byte(), "all Chrome profiles share cached PNG icon")
+    } else {
+      debug_assert(p.source == "edge" && p.icon_png.length() == 0, "Edge profiles fall back cleanly to empty icon_png")
+    }
+  }
+
+  // Verify macOS still passes spec.mac_bundle (1:1 compatibility with existing callers/tests).
+  let mac_chrome_root = join_path(root, "Google/Chrome")
+  bi_write_text(
+    join_path(mac_chrome_root, "Local State"),
+    "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Mac\",\"active_time\":100}}}}",
+  )
+  bi_init_db(w, join_path(mac_chrome_root, "Default/Cookies"), version=24)
+  let mac_icon_calls : Array[String] = []
+  let base_mac_env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso)
+  let mac_env = BrowserImportEnv::{
+    ..base_mac_env,
+    read_app_icon: fn(key : String) {
+      mac_icon_calls.push(key)
+      fake_png
+    },
+  }
+  let mac_profiles = list_browser_import_profiles(mac_env)
+  debug_assert(mac_profiles.length() == 1 && mac_icon_calls.length() == 1 && mac_icon_calls[0] == "Google Chrome.app", "macOS passes spec.mac_bundle")
+
+  // Verify Linux ALSO keeps passing spec.mac_bundle (only Windows switches to spec.source).
+  let linux_chrome_root = join_path(root, "google-chrome")
+  bi_write_text(
+    join_path(linux_chrome_root, "Local State"),
+    "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Linux\",\"active_time\":100}}}}",
+  )
+  bi_init_db(w, join_path(linux_chrome_root, "Default/Cookies"), version=24)
+  let linux_icon_calls : Array[String] = []
+  let base_linux_env = bi_make_env(w, DesktopOs::Linux, root, temp_iso)
+  let linux_env = BrowserImportEnv::{
+    ..base_linux_env,
+    read_app_icon: fn(key : String) {
+      linux_icon_calls.push(key)
+      fake_png
+    },
+  }
+  let linux_profiles = list_browser_import_profiles(linux_env)
+  debug_assert(
+    linux_profiles.length() == 1 && linux_icon_calls.length() == 1 && linux_icon_calls[0] == "Google Chrome.app",
+    "Linux preserves spec.mac_bundle callback key",
+  )
+
+  // Verify real_browser_import_env(w, DesktopOs::Windows) icon reader fails closed safely on non-Windows hosts
+  // and handles both source keys and mac_bundle aliases cleanly.
+  let real_win = real_browser_import_env(w, DesktopOs::Windows)
+  debug_assert((real_win.read_app_icon)("").length() == 0, "empty key returns empty icon")
+  debug_assert((real_win.read_app_icon)("unknown").length() == 0, "unknown key returns empty icon")
+  if desktop_os() != DesktopOs::Windows {
+    debug_assert((real_win.read_app_icon)("chrome").length() == 0, "non-Windows stub returns empty icon")
+    debug_assert((real_win.read_app_icon)("Google Chrome.app").length() == 0, "mac_bundle alias safe on non-Windows")
+    debug_assert(native_win_app_path_reg("chrome.exe") == "", "non-Windows App Paths stub returns empty")
+  }
+
+  bi_cleanup_db_files(join_path(chrome_win_root, "Default/Network/Cookies"))
+  bi_cleanup_db_files(join_path(chrome_win_root, "Profile 1/Network/Cookies"))
+  bi_cleanup_db_files(join_path(chrome_win_root, "Profile 2/Network/Cookies"))
+  bi_cleanup_db_files(join_path(edge_win_root, "Default/Network/Cookies"))
+  bi_cleanup_db_files(join_path(edge_win_root, "Profile 1/Network/Cookies"))
+  bi_cleanup_db_files(join_path(mac_chrome_root, "Default/Cookies"))
+  bi_cleanup_db_files(join_path(linux_chrome_root, "Default/Cookies"))
+}

@@ -1,0 +1,889 @@
+// Shared in-transaction `task_index` generator and non-reentrant transaction helpers.
+// 1:1 port of `systems/station/src/store/store.ts:2060-2304`:
+// - `meta.task_index_epoch` (16 random bytes hex, created once and preserved)
+// - `meta.task_index_rev` (monotonic decimal text)
+// - Fixed JSON field order:
+//   `task, thread, title, status, created_by, created_at, last_activity_at, runtime, model, labels, rev`
+// - Strict status derivation order:
+//   `archived_at` -> `marked` -> any latest turn with `ended_at IS NULL` (`in_progress`)
+//   -> `pending_card` or latest turn ending in `all_done`/`need_help`/`need_human` (`needs_review`)
+//   -> `in_progress`
+// - `last_activity_at` debounced by `TASK_ACTIVITY_EVERY_MS` (10,000 ms)
+// - Only bumps `rev` when serialized JSON or `host` changes, preserving `marked` and `labels`.
+
+import "base_codec"
+import "rand"
+import "sql_db"
+
+pub let TASK_TITLE_MAX : Int = 120
+pub let TASK_ACTIVITY_EVERY_MS : Int64 = 10000L
+pub let TASK_LABELS_MAX : Int = 20
+
+/// Insert one entry row + `entry_ts_index` inside an already-open transaction.
+pub fn db_insert_entry_in_tx(d : sql_db::Db, e : EntryRow) -> Result[Unit, StoreError] {
+  insert_entry_in(d, e)
+}
+
+/// Advance a viewer's read watermark inside an already-open transaction.
+pub fn db_set_read_in_tx(
+  d : sql_db::Db,
+  viewer : String,
+  thread : Int64,
+  n : Int64,
+  now_ms : Int64,
+) -> Result[Unit, StoreError] {
+  match d.run_args(
+    "INSERT INTO reads (viewer, thread, n, at) VALUES (?, ?, ?, ?) ON CONFLICT (viewer, thread) DO UPDATE SET n = MAX(n, excluded.n), at = excluded.at",
+    [
+      sql_db::SqlArg::Str(viewer),
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::I64(n),
+      sql_db::SqlArg::I64(now_ms),
+    ],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn db_meta_get(d : sql_db::Db, key : String) -> Result[Option[String], StoreError] {
+  let mut out_val : Option[String] = None
+  match d.each_row_args(
+    "SELECT value FROM meta WHERE key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      out_val = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => Ok(out_val)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn db_meta_set(d : sql_db::Db, key : String, value : String) -> Result[Unit, StoreError] {
+  match d.run_args(
+    "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    [sql_db::SqlArg::Str(key), sql_db::SqlArg::Str(value)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// Ensure `meta.task_index_epoch` exists (16 random bytes hex), creating it once if absent.
+/// Preserves any existing value (including non-NULL empty string) and uses ON CONFLICT DO NOTHING
+/// + re-select so concurrent callers never overwrite each other.
+pub fn db_ensure_task_index_epoch(w : World, d : sql_db::Db) -> Result[String, StoreError] {
+  match db_meta_get(d, "task_index_epoch")? {
+    Some(existing) => Ok(existing)
+    None => {
+      let epoch = match rand::random_hex(w, 16) {
+        Ok(h) => h
+        Err(e) => return Err(store_err("rand_error", "task_index_epoch: " + e.to_string()))
+      }
+      match d.run_args(
+        "INSERT INTO meta (key, value) VALUES ('task_index_epoch', ?) ON CONFLICT (key) DO NOTHING",
+        [sql_db::SqlArg::Str(epoch)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match db_meta_get(d, "task_index_epoch")? {
+        Some(stored) => Ok(stored)
+        None => Ok(epoch)
+      }
+    }
+  }
+}
+
+fn parse_nonneg_decimal_i64(s : String) -> Int64 {
+  if s.length() == 0 {
+    return 0L
+  }
+  let mut acc = 0L
+  for i in 0..<s.length() {
+    let ch = s.code_unit_at(i)
+    if ch < 48 || ch > 57 {
+      return 0L
+    }
+    acc = acc * 10L + (ch - 48).to_int64()
+  }
+  acc
+}
+
+/// Current global `meta.task_index_rev` (0 before any).
+pub fn db_task_index_rev(d : sql_db::Db) -> Result[Int64, StoreError] {
+  match db_meta_get(d, "task_index_rev")? {
+    Some(raw) => Ok(parse_nonneg_decimal_i64(raw.trim()))
+    None => Ok(0L)
+  }
+}
+
+fn db_next_task_index_rev(d : sql_db::Db) -> Result[Int64, StoreError] {
+  let rev = db_task_index_rev(d)? + 1L
+  db_meta_set(d, "task_index_rev", rev.to_string())?
+  Ok(rev)
+}
+
+fn task_index_js_ws_len(bytes : Bytes, i : Int) -> Int {
+  let n = bytes.length()
+  if i >= n {
+    return 0
+  }
+  let b0 = bytes[i].to_int()
+  // ASCII \t(9) \n(10) \v(11) \f(12) \r(13) space(32)
+  if b0 == 32 || b0 == 9 || b0 == 10 || b0 == 13 || b0 == 11 || b0 == 12 {
+    return 1
+  }
+  // U+00A0 NBSP: C2 A0
+  if b0 == 0xC2 && i + 1 < n && bytes[i + 1].to_int() == 0xA0 {
+    return 2
+  }
+  if i + 2 < n {
+    let b1 = bytes[i + 1].to_int()
+    let b2 = bytes[i + 2].to_int()
+    // U+1680 OGHAM SPACE MARK: E1 9A 80
+    if b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 {
+      return 3
+    }
+    // U+2000..U+200A (E2 80 80..8A), U+2028/2029 (E2 80 A8..A9), U+202F (E2 80 AF)
+    if b0 == 0xE2 && b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
+      return 3
+    }
+    // U+205F MEDIUM MATHEMATICAL SPACE: E2 81 9F
+    if b0 == 0xE2 && b1 == 0x81 && b2 == 0x9F {
+      return 3
+    }
+    // U+3000 IDEOGRAPHIC SPACE: E3 80 80
+    if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 {
+      return 3
+    }
+    // U+FEFF BOM / ZWNBSP: EF BB BF
+    if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+      return 3
+    }
+  }
+  0
+}
+
+fn task_index_collapse_ws(line : String) -> String {
+  let bytes = line.to_bytes()
+  let n = bytes.length()
+  let sb = StringBuilder::new()
+  let mut in_word = false
+  let mut need_space = false
+  let mut i = 0
+  while i < n {
+    let ws_len = task_index_js_ws_len(bytes, i)
+    if ws_len > 0 {
+      if in_word {
+        in_word = false
+        need_space = true
+      }
+      i = i + ws_len
+    } else {
+      if need_space {
+        sb.write_byte((32).to_byte())
+        need_space = false
+      }
+      sb.write_byte(bytes[i])
+      in_word = true
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn task_index_trim_end(s : String) -> String {
+  let bytes = s.to_bytes()
+  let mut end = bytes.length()
+  while end > 0 {
+    if task_index_js_ws_len(bytes, end - 1) == 1 {
+      end = end - 1
+    } else if end >= 2 && task_index_js_ws_len(bytes, end - 2) == 2 {
+      end = end - 2
+    } else if end >= 3 && task_index_js_ws_len(bytes, end - 3) == 3 {
+      end = end - 3
+    } else {
+      break
+    }
+  }
+  bytes.slice(0, end).to_string()
+}
+
+fn task_index_trim_js(s : String) -> String {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let mut start = 0
+  while start < n {
+    let ws_len = task_index_js_ws_len(bytes, start)
+    if ws_len > 0 {
+      start = start + ws_len
+    } else {
+      break
+    }
+  }
+  if start >= n {
+    return ""
+  }
+  task_index_trim_end(bytes.slice(start, n).to_string())
+}
+
+fn task_index_ended_for_review(declared : Option[String]) -> Bool {
+  match declared {
+    Some(raw) => {
+      let e = ending_of(raw)
+      e == "all_done" || e == "need_help" || e == "need_human"
+    }
+    None => false
+  }
+}
+
+fn task_index_labels_of(raw : Option[String]) -> Array[String] {
+  let out : Array[String] = []
+  match parsed_json(raw) {
+    Some(base_codec::Json::Arr(items)) => {
+      for item in items {
+        match item {
+          base_codec::Json::Str(s) => out.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn task_index_opt_str_json(v : Option[String]) -> base_codec::Json {
+  match v {
+    Some(s) => base_codec::json_str(s)
+    None => base_codec::json_null()
+  }
+}
+
+fn task_index_serialize(
+  task : String,
+  thread_id : Int64,
+  title : Option[String],
+  status : String,
+  created_by : Option[String],
+  created_at : Int64,
+  last_activity_at : Int64,
+  runtime : Option[String],
+  model : Option[String],
+  labels : Array[String],
+  rev : Int64,
+) -> String {
+  let label_vals : Array[base_codec::Json] = []
+  for l in labels {
+    label_vals.push(base_codec::json_str(l))
+  }
+  let obj = base_codec::json_obj([
+    ("task", base_codec::json_str(task)),
+    ("thread", base_codec::json_int64(thread_id)),
+    ("title", task_index_opt_str_json(title)),
+    ("status", base_codec::json_str(status)),
+    ("created_by", task_index_opt_str_json(created_by)),
+    ("created_at", base_codec::json_int64(created_at)),
+    ("last_activity_at", base_codec::json_int64(last_activity_at)),
+    ("runtime", task_index_opt_str_json(runtime)),
+    ("model", task_index_opt_str_json(model)),
+    ("labels", base_codec::json_arr(label_vals)),
+    ("rev", base_codec::json_int64(rev)),
+  ])
+  base_codec::json_stringify(obj)
+}
+
+fn db_index_task_title(
+  w : World,
+  d : sql_db::Db,
+  archive_dir : String,
+  thread_id : Int64,
+  title_col : Option[String],
+  auto_title_col : Option[String],
+  archived : Bool,
+  was : Option[base_codec::Json],
+) -> Option[String] {
+  let mut title : Option[String] = None
+  match title_col {
+    Some(s) => {
+      let trimmed = task_index_trim_js(s)
+      if trimmed.length() > 0 {
+        title = Some(trimmed)
+      }
+    }
+    None => ()
+  }
+  if title is None {
+    match auto_title_col {
+      Some(s) => {
+        let trimmed = task_index_trim_js(s)
+        if trimmed.length() > 0 {
+          title = Some(trimmed)
+        }
+      }
+      None => ()
+    }
+  }
+  if title is None {
+    if archived {
+      match was {
+        Some(w_obj) => return json_opt_str(w_obj, "title")
+        None => ()
+      }
+    }
+    let first_text = match db_first_person_text(w, d, archive_dir, thread_id) {
+      Ok(ft) => ft
+      Err(_) => None
+    }
+    match first_text {
+      Some(raw) => {
+        for raw_line in raw.split("\n") {
+          let line = task_index_collapse_ws(raw_line)
+          if line.length() > 0 {
+            title = Some(line)
+            break
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  match title {
+    Some(t) => Some(task_index_trim_end(take_utf8_chars(t, TASK_TITLE_MAX)))
+    None => None
+  }
+}
+
+fn db_index_task_activity(
+  w : World,
+  d : sql_db::Db,
+  archive_dir : String,
+  thread_id : Int64,
+  created_at : Int64,
+  archived_at : Option[Int64],
+  archived : Bool,
+  was : Option[base_codec::Json],
+) -> Int64 {
+  let was_act : Option[Int64] = match was {
+    Some(w_obj) => json_opt_i64(w_obj, "last_activity_at")
+    None => None
+  }
+  if archived {
+    match was_act {
+      Some(prev_act) => return prev_act
+      None => ()
+    }
+  }
+  let mut last_at : Option[Int64] = None
+  if archived {
+    match read_archive(w, thread_file(archive_dir, thread_id)) {
+      Ok(entries) => {
+        for e in entries {
+          if e.kind == "message" {
+            last_at = Some(e.at)
+          }
+        }
+      }
+      Err(_) => last_at = archived_at
+    }
+  } else {
+    let _ = d.each_row_args(
+      "SELECT at FROM entries WHERE thread = ? AND kind = 'message' ORDER BY n DESC LIMIT 1",
+      [sql_db::SqlArg::I64(thread_id)],
+      fn(cur : sql_db::RowCursor) {
+        last_at = cur.opt_i64(0)
+      },
+    )
+  }
+  let latest = last_at.unwrap_or(created_at)
+  match was_act {
+    Some(prev_act) if latest - prev_act < TASK_ACTIVITY_EVERY_MS => prev_act
+    _ => latest
+  }
+}
+
+fn db_index_derive_status(
+  d : sql_db::Db,
+  archive_dir : String,
+  thread_id : Int64,
+  archived : Bool,
+  marked : Option[String],
+  sessions : Array[String],
+  elsewhere : Option[String],
+) -> Result[String, StoreError] {
+  if archived {
+    return Ok("archived")
+  }
+  match marked {
+    Some(m) if m == "done" || m == "cancelled" => return Ok(m)
+    _ => ()
+  }
+  match elsewhere {
+    Some(station) => {
+      let mut last_author_kind = ""
+      let mut last_author = ""
+      let mut last_declared : Option[String] = None
+      match d.each_row_args(
+        "SELECT author_kind, author, declared FROM entries WHERE thread = ? AND kind = 'message' ORDER BY n DESC LIMIT 1",
+        [sql_db::SqlArg::I64(thread_id)],
+        fn(cur : sql_db::RowCursor) {
+          last_author_kind = cur.str(0)
+          last_author = cur.str(1)
+          last_declared = cur.opt_str(2)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let theirs = last_author_kind == "agent" && last_author.starts_with(station + "/")
+      let declared_for_review = match last_declared {
+        Some(raw) => raw == "all_done" || raw == "need_help" || raw == "need_human"
+        None => false
+      }
+      if theirs && declared_for_review {
+        return Ok("needs_review")
+      }
+      return Ok("in_progress")
+    }
+    None => ()
+  }
+  // Local task: check latest turn of every member session.
+  let mut has_latest_turn = false
+  let mut latest_started_at = 0L
+  let mut latest_declared : Option[String] = None
+  for skey in sessions {
+    let mut found_turn = false
+    let mut started_at = 0L
+    let mut ended_at : Option[Int64] = None
+    let mut declared : Option[String] = None
+    match d.each_row_args(
+      "SELECT started_at, ended_at, declared FROM turns WHERE session_key = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+      [sql_db::SqlArg::Str(skey)],
+      fn(cur : sql_db::RowCursor) {
+        found_turn = true
+        started_at = cur.raw_i64(0)
+        ended_at = cur.opt_i64(1)
+        declared = cur.opt_str(2)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    if found_turn {
+      if ended_at is None {
+        return Ok("in_progress")
+      }
+      if !has_latest_turn || started_at > latest_started_at {
+        has_latest_turn = true
+        latest_started_at = started_at
+        latest_declared = declared
+      }
+    }
+  }
+  if db_pending_card(d, thread_id)? is Some(_) {
+    return Ok("needs_review")
+  }
+  if has_latest_turn && task_index_ended_for_review(latest_declared) {
+    Ok("needs_review")
+  } else {
+    Ok("in_progress")
+  }
+}
+
+/// Recompute and upsert one `ember` thread's `task_index` row inside an already-open transaction.
+/// No-op for non-`ember` or missing threads. Preserves `marked` and `labels`.
+pub fn db_index_task_in_tx(
+  w : World,
+  d : sql_db::Db,
+  archive_dir : String,
+  thread_id : Int64,
+) -> Result[Unit, StoreError] {
+  let _ = db_ensure_task_index_epoch(w, d)?
+  let mut found = false
+  let mut surface = ""
+  let mut channel = ""
+  let mut thread_ts = ""
+  let mut title_col : Option[String] = None
+  let mut auto_title_col : Option[String] = None
+  let mut created_by_col : Option[String] = None
+  let mut created_at = 0L
+  let mut archived_at : Option[Int64] = None
+  let mut home_col : Option[String] = None
+  match d.each_row_args(
+    "SELECT surface, channel, thread_ts, title, auto_title, created_by, created_at, archived_at, home FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      surface = cur.str(0)
+      channel = cur.str(1)
+      thread_ts = cur.str(2)
+      title_col = cur.opt_str(3)
+      auto_title_col = cur.opt_str(4)
+      created_by_col = cur.opt_str(5)
+      created_at = cur.raw_i64(6)
+      archived_at = cur.opt_i64(7)
+      home_col = cur.opt_str(8)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !found || surface != COMMA_STATION_SURFACE {
+    return Ok(())
+  }
+
+  let mut prev_exists = false
+  let mut prev_rev = 0L
+  let mut prev_json = ""
+  let mut prev_removed = false
+  let mut prev_marked : Option[String] = None
+  let mut prev_labels_raw : Option[String] = None
+  let mut prev_host : Option[String] = None
+  match d.each_row_args(
+    "SELECT rev, json, removed, marked, labels, host FROM task_index WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      prev_exists = true
+      prev_rev = cur.raw_i64(0)
+      prev_json = cur.str(1)
+      prev_removed = cur.raw_i64(2) != 0L
+      prev_marked = cur.opt_str(3)
+      prev_labels_raw = cur.opt_str(4)
+      prev_host = cur.opt_str(5)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let was = if prev_exists && !prev_removed { parsed_json(Some(prev_json)) } else { None }
+  let archived = archived_at is Some(_)
+
+  let sessions : Array[String] = []
+  match d.each_row_args(
+    "SELECT session FROM thread_sessions WHERE thread = ? ORDER BY joined_at, rowid",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      sessions.push(cur.str(0))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let primary_key : Option[String] = match home_col {
+    Some(h) => Some(h)
+    None => if sessions.length() > 0 { Some(sessions[0]) } else { None }
+  }
+  let mut sess_created_by : Option[String] = None
+  let mut sess_runtime : Option[String] = None
+  let mut sess_model : Option[String] = None
+  let mut sess_host : Option[String] = None
+  match primary_key {
+    Some(k) =>
+    match d.each_row_args(
+      "SELECT created_by, runtime, model, host FROM sessions WHERE key = ?",
+      [sql_db::SqlArg::Str(k)],
+      fn(cur : sql_db::RowCursor) {
+        sess_created_by = cur.opt_str(0)
+        sess_runtime = cur.opt_str(1)
+        sess_model = cur.opt_str(2)
+        sess_host = cur.opt_str(3)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    None => ()
+  }
+
+  let mut elsewhere : Option[String] = None
+  match d.each_row_args(
+    "SELECT station FROM task_runs WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      elsewhere = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let mut runtime = sess_runtime
+  let mut model = sess_model
+  match elsewhere {
+    Some(st_name) => {
+      let mut start_raw : Option[String] = None
+      match d.each_row_args(
+        "SELECT start FROM task_sessions WHERE thread = ? AND station = ? ORDER BY joined_at DESC LIMIT 1",
+        [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(st_name)],
+        fn(cur : sql_db::RowCursor) {
+          start_raw = cur.opt_str(0)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match parsed_json(start_raw) {
+        Some(start_doc) => {
+          runtime = json_opt_str(start_doc, "runtime")
+          model = json_opt_str(start_doc, "model")
+        }
+        None => {
+          runtime = None
+          model = None
+        }
+      }
+    }
+    None => ()
+  }
+
+  let task_addr = channel + "/" + thread_ts
+  let title = db_index_task_title(w, d, archive_dir, thread_id, title_col, auto_title_col, archived, was)
+  let status = db_index_derive_status(d, archive_dir, thread_id, archived, prev_marked, sessions, elsewhere)?
+  let created_by = match created_by_col {
+    Some(cb) => Some(cb)
+    None => sess_created_by
+  }
+  let last_activity_at = db_index_task_activity(w, d, archive_dir, thread_id, created_at, archived_at, archived, was)
+  let labels = task_index_labels_of(prev_labels_raw)
+  let host = sess_host
+
+  if was is Some(_) {
+    let candidate_same = task_index_serialize(
+      task_addr,
+      thread_id,
+      title,
+      status,
+      created_by,
+      created_at,
+      last_activity_at,
+      runtime,
+      model,
+      labels,
+      prev_rev,
+    )
+    if prev_json == candidate_same && prev_host == host {
+      return Ok(())
+    }
+  }
+  let rev = db_next_task_index_rev(d)?
+  let next_json = task_index_serialize(
+    task_addr,
+    thread_id,
+    title,
+    status,
+    created_by,
+    created_at,
+    last_activity_at,
+    runtime,
+    model,
+    labels,
+    rev,
+  )
+  match d.run_args(
+    "INSERT INTO task_index (thread, rev, json, removed, host) VALUES (?, ?, ?, 0, ?) ON CONFLICT (thread) DO UPDATE SET rev = excluded.rev, json = excluded.json, removed = 0, host = excluded.host",
+    [
+      sql_db::SqlArg::I64(thread_id),
+      sql_db::SqlArg::I64(rev),
+      sql_db::SqlArg::Str(next_json),
+      opt_str_arg(host),
+    ],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// Recompute `task_index` rows for every `ember` thread that `session_key` belongs to,
+/// inside an already-open transaction.
+pub fn db_index_tasks_for_session_in_tx(
+  w : World,
+  d : sql_db::Db,
+  archive_dir : String,
+  session_key : String,
+) -> Result[Unit, StoreError] {
+  let tids : Array[Int64] = []
+  match d.each_row_args(
+    "SELECT ts.thread FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ? AND t.surface = ?",
+    [sql_db::SqlArg::Str(session_key), sql_db::SqlArg::Str(COMMA_STATION_SURFACE)],
+    fn(cur : sql_db::RowCursor) {
+      tids.push(cur.raw_i64(0))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  for tid in tids {
+    db_index_task_in_tx(w, d, archive_dir, tid)?
+  }
+  Ok(())
+}
+
+/// A person marks a Task `"done"` or `"cancelled"`, or (`None`) takes the mark away.
+/// Recomputes `task_index` inside an already-open transaction and returns the resulting
+/// status string (or `None` if the thread is missing or not a `COMMA_STATION_SURFACE` task).
+pub fn db_set_task_status_in_tx(
+  w : World,
+  d : sql_db::Db,
+  archive_dir : String,
+  thread_id : Int64,
+  mark : Option[String],
+) -> Result[Option[String], StoreError] {
+  let mut is_comma = false
+  match d.each_row_args(
+    "SELECT surface FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      is_comma = cur.str(0) == COMMA_STATION_SURFACE
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !is_comma {
+    return Ok(None)
+  }
+  db_index_task_in_tx(w, d, archive_dir, thread_id)?
+  match d.run_args(
+    "UPDATE task_index SET marked = ? WHERE thread = ?",
+    [opt_str_arg(mark), sql_db::SqlArg::I64(thread_id)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  db_index_task_in_tx(w, d, archive_dir, thread_id)?
+  let mut raw_json : Option[String] = None
+  match d.each_row_args(
+    "SELECT json FROM task_index WHERE thread = ? AND removed = 0",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      raw_json = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  match parsed_json(raw_json) {
+    Some(doc) => Ok(json_opt_str(doc, "status"))
+    None => Ok(None)
+  }
+}
+
+fn utf16_code_units(s : String) -> Array[Int] {
+  let b = s.to_bytes()
+  let n = b.length()
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    let b0 = b[i].to_int()
+    if b0 < 0x80 {
+      out.push(b0)
+      i = i + 1
+    } else if b0 < 0xE0 && i + 1 < n {
+      let cp = ((b0 & 0x1F) << 6) | (b[i + 1].to_int() & 0x3F)
+      out.push(cp)
+      i = i + 2
+    } else if b0 < 0xF0 && i + 2 < n {
+      let cp = ((b0 & 0x0F) << 12) | ((b[i + 1].to_int() & 0x3F) << 6) | (b[i + 2].to_int() & 0x3F)
+      out.push(cp)
+      i = i + 3
+    } else if i + 3 < n {
+      let cp = ((b0 & 0x07) << 18) |
+      ((b[i + 1].to_int() & 0x3F) << 12) |
+      ((b[i + 2].to_int() & 0x3F) << 6) |
+      (b[i + 3].to_int() & 0x3F)
+      let adj = cp - 0x10000
+      out.push(0xD800 + (adj >> 10))
+      out.push(0xDC00 + (adj & 0x3FF))
+      i = i + 4
+    } else {
+      out.push(b0)
+      i = i + 1
+    }
+  }
+  out
+}
+
+fn compare_utf16(a : String, b : String) -> Int {
+  let ua = utf16_code_units(a)
+  let ub = utf16_code_units(b)
+  let min_len = if ua.length() < ub.length() { ua.length() } else { ub.length() }
+  for i in 0..<min_len {
+    if ua[i] < ub[i] {
+      return -1
+    }
+    if ua[i] > ub[i] {
+      return 1
+    }
+  }
+  if ua.length() < ub.length() {
+    -1
+  } else if ua.length() > ub.length() {
+    1
+  } else {
+    0
+  }
+}
+
+fn sort_strings_utf16(xs : Array[String]) -> Unit {
+  let n = xs.length()
+  for i in 1..<n {
+    let key = xs[i]
+    let mut j = i - 1
+    while j >= 0 && compare_utf16(xs[j], key) > 0 {
+      xs[j + 1] = xs[j]
+      j = j - 1
+    }
+    xs[j + 1] = key
+  }
+}
+
+/// A person sets a Task's labels (deduplicated and sorted by UTF-16 code units, matching JS `Array.prototype.sort`).
+/// Recomputes `task_index` inside an already-open transaction and returns the stored labels
+/// (or `None` if the thread is missing or not a `COMMA_STATION_SURFACE` task).
+pub fn db_set_task_labels_in_tx(
+  w : World,
+  d : sql_db::Db,
+  archive_dir : String,
+  thread_id : Int64,
+  labels : Array[String],
+) -> Result[Option[Array[String]], StoreError] {
+  let mut is_comma = false
+  match d.each_row_args(
+    "SELECT surface FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      is_comma = cur.str(0) == COMMA_STATION_SURFACE
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !is_comma {
+    return Ok(None)
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let kept : Array[String] = []
+  for lbl in labels {
+    if seen.get(lbl) is None {
+      seen.set(lbl, true)
+      kept.push(lbl)
+    }
+  }
+  sort_strings_utf16(kept)
+  let kept_json_items : Array[base_codec::Json] = []
+  for lbl in kept {
+    kept_json_items.push(base_codec::json_str(lbl))
+  }
+  let kept_raw = base_codec::json_stringify(base_codec::json_arr(kept_json_items))
+  db_index_task_in_tx(w, d, archive_dir, thread_id)?
+  match d.run_args(
+    "UPDATE task_index SET labels = ? WHERE thread = ?",
+    [sql_db::SqlArg::Str(kept_raw), sql_db::SqlArg::I64(thread_id)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  db_index_task_in_tx(w, d, archive_dir, thread_id)?
+  Ok(Some(kept))
+}

@@ -61,6 +61,7 @@ interface Flight extends Press {
   grabY: number;
   width: number;
   height: number;
+  fromWidth: number;
   x: number;
   y: number;
   fromSpace: string;
@@ -194,7 +195,8 @@ export class WidgetDrag implements HomeMover {
       grabX: press.startX - box.left,
       grabY: press.startY - box.top,
       width: box.width,
-      height: box.height,
+      height: press.node.offsetHeight || box.height,
+      fromWidth: grid.getWidth(),
       x: press.startX,
       y: press.startY,
       fromSpace: spaceId,
@@ -312,6 +314,7 @@ export class WidgetDrag implements HomeMover {
     flight.origin = undefined;
     flight.before = home ? flight.home : grid.rows;
     flight.rows = home ? flight.home : insertWidget(grid.rows, flight);
+    if (!home) grid.seedHeldHeight(flight.id, flight.height, flight.fromWidth);
     grid.hold(flight.id);
     grid.place(flight.rows);
   }
@@ -320,6 +323,7 @@ export class WidgetDrag implements HomeMover {
   private leave({ before, fromSpace, grid, home, id, spaceId }: Flight) {
     if (spaceId === fromSpace) return grid.place(removeWidget(home, id));
     grid.hold(undefined);
+    grid.clearSeededHeight(id);
     grid.place(before);
   }
 
@@ -352,6 +356,7 @@ export class WidgetDrag implements HomeMover {
     this.letGo();
     this.down(flight);
     if (icon && icon !== spaceId) {
+      grid.clearSeededHeight(id);
       this.host.send(id, icon);
       return;
     }

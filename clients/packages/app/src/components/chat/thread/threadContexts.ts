@@ -72,6 +72,7 @@ export interface ThreadWhiteboardOpenTarget {
   blobUuid?: string | null | undefined;
   durationMs?: number | undefined;
   posterPath?: string | undefined;
+  video?: HTMLVideoElement | null | undefined;
   resolve?: ((signal?: AbortSignal) => Promise<Blob>) | undefined;
 }
 

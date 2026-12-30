@@ -895,7 +895,12 @@ fn MeetingManager::send_outbound_request(
         metadata_scope: None,
         metadata_access: None,
         metadata_version: None,
+        metadata_revoke_epoch: None,
         task_lease: 0,
+        index_token: 0L,
+        index_revoke_epoch: 0L,
+        index_req_id: "",
+        index_deadline_us: 0L,
         metadata_task_models: None,
       },
     )

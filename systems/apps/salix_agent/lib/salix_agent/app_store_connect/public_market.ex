@@ -2,7 +2,7 @@ defmodule SalixAgent.AppStoreConnect.PublicMarket do
   @moduledoc """
   Zero-credential public App Store market intelligence:
   iTunes Lookup/Search, 43-country `X-Apple-Store-Front` search hints,
-  batch app icon lookup, Top 200 RSS category rankings, and keyword rank tracking.
+  batch app icon lookup, Top 200 RSS rankings, and keyword rank tracking.
   """
 
   alias SalixAgent.AppStoreConnect.HTTP
@@ -229,16 +229,24 @@ defmodule SalixAgent.AppStoreConnect.PublicMarket do
       end
 
     chart_limit = HTTP.clamp_int(HTTP.fetch_val(params, [:limit, "limit"]), 200, 1, 200)
-    explicit_genre = HTTP.fetch_str(params, [:genre_id, "genre_id"])
+
+    explicit_genre =
+      String.downcase(HTTP.fetch_str(params, [:genre_id, "genre_id"]) || "", :ascii)
+
     app_id = HTTP.fetch_str(params, [:app_id, "app_id", :id, "id"])
     bundle_id = HTTP.fetch_str(params, [:bundle_id, "bundle_id"])
 
+    lookup_opts = chart_budget(opts)
+
     with {:ok, target_app_id, genre_id, primary_genre} <-
-           resolve_category_target(app_id, bundle_id, explicit_genre, country, opts),
-         {:ok, iphone_chart} <-
-           fetch_rss_chart(country, chart, :iphone, chart_limit, genre_id, target_app_id, opts),
-         {:ok, ipad_chart} <-
-           fetch_rss_chart(country, chart, :ipad, chart_limit, genre_id, target_app_id, opts) do
+           resolve_category_target(app_id, bundle_id, explicit_genre, country, lookup_opts) do
+      fetch = fn device ->
+        fetch_rss_chart(country, chart, device, chart_limit, genre_id, target_app_id, opts)
+      end
+
+      iphone_chart = fetch.(:iphone)
+      ipad_chart = fetch.(:ipad)
+
       {:ok,
        %{
          "action" => "category_rankings",
@@ -257,8 +265,8 @@ defmodule SalixAgent.AppStoreConnect.PublicMarket do
 
   defp resolve_category_target(app_id, bundle_id, explicit_genre, country, opts) do
     cond do
-      is_binary(explicit_genre) and explicit_genre != "" ->
-        if Regex.match?(~r/\A\d{1,12}\z/, explicit_genre) do
+      explicit_genre != "" ->
+        if explicit_genre == "all" or Regex.match?(~r/\A\d{1,12}\z/, explicit_genre) do
           cond do
             is_binary(app_id) and app_id != "" ->
               {:ok, app_id, explicit_genre, nil}
@@ -303,6 +311,12 @@ defmodule SalixAgent.AppStoreConnect.PublicMarket do
     end
   end
 
+  # Reserve time for each of the lookup and two feeds inside the 30-second tool deadline.
+  defp chart_budget(opts) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + 9_000
+    Keyword.update(opts, :deadline_ms, deadline, &min(&1, deadline))
+  end
+
   defp fetch_rss_chart(country, chart, device, limit, genre_id, target_app_id, opts) do
     feed_name =
       case {chart, device} do
@@ -314,7 +328,8 @@ defmodule SalixAgent.AppStoreConnect.PublicMarket do
         {"topgrossing", :ipad} -> "topgrossingipadapplications"
       end
 
-    genre_seg = if is_binary(genre_id) and genre_id != "", do: "/genre=#{genre_id}", else: ""
+    genre_seg =
+      if is_binary(genre_id) and genre_id not in ["", "all"], do: "/genre=#{genre_id}", else: ""
 
     url =
       HTTP.build_url(
@@ -323,54 +338,87 @@ defmodule SalixAgent.AppStoreConnect.PublicMarket do
         []
       )
 
-    case HTTP.http_json(:get, url, HTTP.public_headers(), nil, opts) do
-      {:ok, body} ->
-        entries =
-          body
-          |> get_in(["feed", "entry"])
-          |> List.wrap()
-          |> Enum.with_index(1)
-          |> Enum.map(fn {entry, rank} ->
-            %{
-              "rank" => rank,
-              "app_id" => get_in(entry, ["id", "attributes", "im:id"]),
-              "bundle_id" => get_in(entry, ["id", "attributes", "im:bundleId"]),
-              "name" => get_in(entry, ["im:name", "label"]),
-              "artist" => get_in(entry, ["im:artist", "label"])
-            }
-          end)
+    result =
+      case HTTP.http_json(:get, url, HTTP.public_headers(), nil, chart_budget(opts)) do
+        {:ok, %{"feed" => %{"entry" => entries} = feed}} ->
+          chart_result(List.wrap(entries), target_app_id, limit, label(feed["updated"]))
 
-        match =
-          if is_binary(target_app_id) and target_app_id != "" do
-            Enum.find(entries, &(&1["app_id"] == target_app_id))
-          end
+        {:ok, _} ->
+          unavailable_chart("invalid_feed")
 
-        rank = match && match["rank"]
+        {:error, :not_found} ->
+          unavailable_chart("not_found")
 
-        {:ok,
-         %{
-           "device" => Atom.to_string(device),
-           "rank" => rank,
-           "display_rank" => if(is_integer(rank), do: "##{rank}", else: ">#{limit}"),
-           "in_top_limit" => is_integer(rank),
-           "chart_size" => length(entries),
-           "top_entries" => Enum.take(entries, 10)
-         }}
+        {:error, _} ->
+          unavailable_chart("request_failed")
+      end
 
-      {:error, :not_found} ->
-        {:ok,
-         %{
-           "device" => Atom.to_string(device),
-           "rank" => nil,
-           "display_rank" => ">#{limit}",
-           "in_top_limit" => false,
-           "chart_size" => 0,
-           "top_entries" => []
-         }}
+    Map.put(result, "device", Atom.to_string(device))
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  defp chart_result([], _, _, _), do: unavailable_chart("empty_feed")
+
+  defp chart_result(entries, target, limit, updated) do
+    size = length(entries)
+
+    if size <= limit and Enum.all?(entries, &valid_entry?/1) and
+         Enum.uniq_by(entries, &get_in(&1, ["id", "attributes", "im:id"])) == entries do
+      ranked =
+        Enum.with_index(entries, 1)
+        |> Enum.map(fn {%{"id" => %{"attributes" => attrs}} = entry, rank} ->
+          %{
+            "rank" => rank,
+            "app_id" => attrs["im:id"],
+            "bundle_id" => attrs["im:bundleId"],
+            "name" => label(entry["im:name"]),
+            "artist" => label(entry["im:artist"])
+          }
+        end)
+
+      match = Enum.find(ranked, &(&1["app_id"] == target))
+      rank = match && match["rank"]
+
+      %{
+        "status" => "ok",
+        "feed_updated_at" => updated,
+        "rank" => rank,
+        "display_rank" => if(rank, do: "##{rank}", else: target && ">#{size}"),
+        "in_top_limit" => target && is_integer(rank),
+        "chart_size" => size,
+        "top_entries" => Enum.take(ranked, 10),
+        "neighbors" => neighbors(ranked, rank)
+      }
+    else
+      unavailable_chart("invalid_feed")
     end
+  end
+
+  defp neighbors(ranked, rank) when is_integer(rank) and rank > 10 do
+    Enum.slice(ranked, rank - 3, 2) ++ Enum.slice(ranked, rank, 2)
+  end
+
+  defp neighbors(_, _), do: []
+
+  defp valid_entry?(%{"id" => %{"attributes" => %{"im:id" => id}}}) when is_binary(id),
+    do: Regex.match?(~r/\A[0-9]+\z/, id)
+
+  defp valid_entry?(_), do: false
+
+  defp label(%{"label" => value}) when is_binary(value), do: value
+  defp label(_), do: nil
+
+  defp unavailable_chart(reason) do
+    %{
+      "status" => "unavailable",
+      "reason" => reason,
+      "feed_updated_at" => nil,
+      "rank" => nil,
+      "display_rank" => nil,
+      "in_top_limit" => nil,
+      "chart_size" => nil,
+      "top_entries" => [],
+      "neighbors" => []
+    }
   end
 
   defp keyword_ranks(params, country, opts) do
@@ -483,6 +531,10 @@ defmodule SalixAgent.AppStoreConnect.PublicMarket do
       "primary_genre" => item["primaryGenreName"],
       "primary_genre_id" => item["primaryGenreId"] && to_string(item["primaryGenreId"]),
       "genres" => List.wrap(item["genres"]),
+      "language_codes" =>
+        item["languageCodesISO2A"]
+        |> List.wrap()
+        |> Enum.filter(&(is_binary(&1) and String.trim(&1) != "")),
       "track_view_url" => item["trackViewUrl"],
       "description" => item["description"],
       "release_notes" => item["releaseNotes"]

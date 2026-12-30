@@ -2278,4 +2278,117 @@ defmodule SalixVerifiedKernel.HandoverHostTest do
     assert clear_event["compacted_through"] == 5
     assert [%{role: "summary"}] = Session.query(clear_next, :provider_context)
   end
+
+  test "a provider that rewrites response model does not trigger switch handover or zero observed_prompt_tokens" do
+    request_model = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    response_model = "deepseek-v4p1-flash-1214-ultrafast"
+
+    base =
+      Session.new("agent", "ses1_0000000000000000099")
+      |> Session.export()
+      |> Map.merge(%{
+        status: :idle,
+        next_message_id: 2,
+        last_seq: 1,
+        last_ack_message_id: 0,
+        messages: [
+          %{id: 1, seq: 1, role: "user", content: "hello", trusted_origin: @origin}
+        ]
+      })
+      |> Session.open()
+
+    record_spec = %{
+      "mode" => "final",
+      "content" => "done",
+      "calls" => [],
+      "provider_meta" => nil,
+      "trace_meta" => %{
+        "model" => response_model,
+        "usage" => %{"input_tokens" => 60_000, "output_tokens" => 100}
+      },
+      "replaced_calls" => false,
+      "vphase" => :clean
+    }
+
+    record_facts = %{
+      "role" => "router",
+      "canonical_router" => true,
+      "source_ids" => ["m1"],
+      "model" => request_model,
+      "profile_id" => "prf_fw",
+      "protocol" => "anthropic",
+      "trace" => %{
+        "request_summary_sequence" => 0,
+        "request_compacted_through" => 0,
+        "request_input_through" => 1
+      }
+    }
+
+    %{"record" => %{"assistant" => assistant}} =
+      Session.query(base, :loop_record, {record_spec, record_facts})
+
+    state = Session.apply_batch(base, [assistant])
+
+    check_facts =
+      facts(%{
+        "context_tokens" => 1_048_576,
+        "cold_enabled" => false,
+        "model" => request_model,
+        "profile_id" => "prf_fw",
+        "protocol" => "anthropic"
+      })
+
+    # Same configured request model at 60k tokens must not trigger switch handover.
+    assert Session.query(state, :handover_reason, check_facts) == nil
+
+    # Query.State.observed_prompt_tokens/2 matches the configured request model.
+    exported = Session.export(state)
+
+    assert SalixVerifiedKernel.Session.Query.State.observed_prompt_tokens(exported, request_model) ==
+             60_000
+
+    assert SalixVerifiedKernel.Session.Query.State.observed_prompt_tokens(exported, "other-model") ==
+             0
+
+    # Truly changing the configured request model still triggers model_or_profile_switch.
+    assert Session.query(state, :handover_reason, Map.put(check_facts, "model", "other-model")) ==
+             "model_or_profile_switch"
+
+    # Legacy persisted assistant with stripped short model converges in one handover:
+    # once generation advances and the next call records request_model, no further switch triggers.
+    legacy =
+      session(
+        %{
+          messages:
+            Enum.map(messages(60_000), fn
+              %{role: "assistant", id: 4} = msg ->
+                %{msg | model: response_model, profile_id: "prf_fw", protocol: "anthropic"}
+
+              other ->
+                other
+            end)
+        },
+        60_000
+      )
+
+    assert Session.query(legacy, :handover_reason, check_facts) == "model_or_profile_switch"
+    {_res, _ev, gen1} = handed_over(legacy, :maybe_compact, check_facts)
+    assert Session.query(gen1, :handover_reason, check_facts) == nil
+
+    gen1_trace = %{
+      "request_summary_sequence" => Session.get(gen1, :summary_sequence),
+      "request_compacted_through" => Session.get(gen1, :compacted_through),
+      "request_input_through" => Session.get(gen1, :next_message_id) - 1
+    }
+
+    %{"record" => %{"assistant" => gen1_assistant}} =
+      Session.query(
+        gen1,
+        :loop_record,
+        {record_spec, Map.put(record_facts, "trace", gen1_trace)}
+      )
+
+    gen1_after = Session.apply_batch(gen1, [gen1_assistant])
+    assert Session.query(gen1_after, :handover_reason, check_facts) == nil
+  end
 end

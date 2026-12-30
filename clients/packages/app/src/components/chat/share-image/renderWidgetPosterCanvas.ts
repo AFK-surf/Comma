@@ -51,7 +51,7 @@ import {
 } from "./renderShareCardCanvas";
 import { drawShareQr, type ShareQrMatrix } from "./shareQrCode";
 
-export type WidgetPosterSize = "regular" | "large";
+export type WidgetPosterSize = "small" | "medium" | "large";
 
 export interface WidgetPosterMeetingItem {
   readonly id: string;
@@ -224,9 +224,9 @@ export function resolvePosterPalette(
           well: "rgba(255, 255, 255, 0.06)",
           rule: "rgba(255, 255, 255, 0.09)",
           accent: "#F06A42",
-          plate: "#FFFFFF",
-          plateBorder: "rgba(255, 255, 255, 0.14)",
-          qrInk: "#1A1B1E",
+          plate: "#1E2025",
+          plateBorder: "rgba(255, 255, 255, 0.10)",
+          qrInk: "#F4F5F7",
         }
       : {
           isDark: false,
@@ -262,9 +262,9 @@ export function resolvePosterPalette(
     well: isDark ? "rgba(255, 255, 255, 0.06)" : "rgba(26, 27, 30, 0.04)",
     rule: tokens.line,
     accent: isDark ? "#F06A42" : "#D94E28",
-    plate: "#FFFFFF",
-    plateBorder: isDark ? "rgba(255, 255, 255, 0.14)" : "rgba(26, 27, 30, 0.08)",
-    qrInk: "#1A1B1E",
+    plate: isDark ? tokens.card : "#FFFFFF",
+    plateBorder: isDark ? tokens.line : "rgba(26, 27, 30, 0.08)",
+    qrInk: isDark ? "#F4F5F7" : "#1A1B1E",
   };
 }
 
@@ -939,7 +939,7 @@ function drawDeclarativeNode(
         1,
         Math.min(
           4,
-          typeof node.cols === "number" ? node.cols : env.size === "regular" ? 2 : 3
+          typeof node.cols === "number" ? node.cols : env.size === "small" ? 2 : 3
         )
       );
       const gap = GAP_PX[node.gap ?? "md"] ?? 10;
@@ -1402,7 +1402,7 @@ function drawDeclarativeNode(
       const values = firstSeries?.values ?? node.values ?? [];
       if (values.length === 0) return 0;
       const labels = node.labels ?? [];
-      const chartH = Math.min(env.size === "regular" ? 78 : 104, maxBottom - y - 16);
+      const chartH = Math.min(env.size === "small" ? 78 : 104, maxBottom - y - 16);
       if (chartH < 36) return 0;
       const totalH = chartH + (node.title ? 18 : 0) + 16;
       if (!dryRun) {
@@ -1785,7 +1785,7 @@ function drawMeetingsWidget(
   const emptyText = poster.meetings?.emptyText ?? "No meetings today";
   let curY = y;
 
-  if (poster.size === "regular" && items.length > 0) {
+  if (poster.size === "small" && items.length > 0) {
     const first = items[0]!;
     curY += drawCardHeader(env, poster.title, x, curY, width, {
       dotColor: palette.accent,
@@ -1927,7 +1927,7 @@ function drawCollabsWidget(
     return curY + 24 - y;
   }
 
-  if (poster.size === "regular") {
+  if (poster.size === "small") {
     const allNames = items.flatMap((it) => it.names ?? []);
     const uniqueNames = [...new Set(allNames)];
     curY += 16;
@@ -2035,7 +2035,7 @@ function drawLoopWidget(
     const availLines = Math.max(
       1,
       Math.min(
-        poster.size === "regular" ? 5 : 6,
+        poster.size === "small" ? 5 : 6,
         Math.floor((maxBottom - curY - 26) / lineH)
       )
     );
@@ -2143,7 +2143,7 @@ export function renderWidgetPosterToCanvas(
   const { poster } = options;
   const sans = options.fontFamily?.trim() || SHARE_SANS_STACK;
   const palette = resolvePosterPalette(poster.theme, poster.systemAppearance);
-  const isRegular = poster.size === "regular";
+  const isRegular = poster.size === "small";
 
   const cardWidth = isRegular ? REGULAR_CARD_SIDE : SHARE_CONTENT_WIDTH;
   const innerWidth = cardWidth - CARD_PAD * 2;
@@ -2303,7 +2303,7 @@ export function renderWidgetPosterToCanvas(
     palette.ink
   );
 
-  // Dual store QR raised white plate (always crisp high-contrast white/ink).
+  // Dual store QR plate (dark surface + light dots on dark posters, crisp white/ink on light posters).
   shareRoundedRectPath(
     ctx,
     SHARE_PLATE_X,

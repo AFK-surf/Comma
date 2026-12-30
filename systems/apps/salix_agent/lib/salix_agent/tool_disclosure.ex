@@ -40,14 +40,16 @@ defmodule SalixAgent.ToolDisclosure do
     web.search
   )
 
-  # Core internal Task/Conversation lookup tools shown as one-line summaries in
-  # a Router's initial Tool Disclosure so the Router knows to list or read
-  # Tasks started directly from the Tasks UI without a prior `im.provider_apis_list`
-  # discovery round.
+  # Core internal Task/Conversation and connected Slack reply/post tools shown as
+  # one-line summaries in a Router's initial Tool Disclosure (subject to session
+  # connection and permission filtering; unconnected Slack occupies zero slots).
   @router_summary_im_tools ~w(
+    im_api.internal.task.create
     im_api.internal.task.list
     im_api.internal.search_conversations
     im_api.internal.read_conversation
+    im_api.slack.reply_message
+    im_api.slack.post_channel_message
   )
 
   # High-frequency read-only IM tools shown as one-line summaries for standard
@@ -430,7 +432,8 @@ defmodule SalixAgent.ToolDisclosure do
     disclosure = %{
       "revision" => revision(role, runtime_kind, tools),
       "tools" => stored,
-      "listed_fingerprints" => fingerprints_of(stored)
+      "listed_fingerprints" => fingerprints_of(stored),
+      "intelligent_ui_enabled" => SalixStore.IntelligentUI.enabled?(ctx)
     }
 
     cond do
@@ -1106,20 +1109,22 @@ defmodule SalixAgent.ToolDisclosure do
     im_api.internal.search_conversations
   )
 
-  @home_widget_manual_tools ~w(ui.create ui.update home.widget.pin home.widget.update)
-  @home_widget_intent_re ~r/(?:^|\s)\/?new[\s-]+widget\b|\bhome\s+widget\b|\b(?:refresh|update|edit|reply\s+to)\s+(?:this\s+|the\s+)?(?:home\s+)?widget\b|target_widget_id\s*:\s*hwg_[0-9a-f-]{36}|(?:新建|创建|编辑|刷新|更新|回复)\s*(?:卡片|组件|widget)/iu
+  @home_widget_manual_tools ~w(ui.create home.widget.pin home.widget.update)
+  @home_widget_intent_re ~r/(?:^|\s)\/?new[\s-]+widget\b|\bhome\s+widget\b|\b(?:refresh|update|edit|reply\s+to|remake|redesign|rebuild|recreate|rewrite|redo|restyle|modify|revamp)\s+(?:this\s+|the\s+|my\s+)?(?:home\s+)?widget\b|target_widget_id\s*:\s*hwg_[A-Za-z0-9_-]{16,36}|(?:新建|创建|编辑|刷新|更新|回复|重做|重构|重写|修改|改造|优化|换个样式|重新做|重新生成)\s*(?:这个|该|一下|个)?\s*(?:卡片|组件|widget)/iu
 
   @doc """
   Returns true when the current turn context indicates Home Widget creation or
   editing intent (such as `/New widget`, `New widget for ...`, Refresh/Reply,
-  a `target_widget_id: hwg_<uuid>` marker, or an explicit `widget_id` /
-  `home_widget_id` / `home_widget_intent` marker), allowing `ToolDisclosure` to
-  promote `ui.create`, `ui.update`, `home.widget.pin`, and `home.widget.update`
+  remake/redesign requests, a `target_widget_id: hwg_...` / `widget_action: reply` /
+  `source: "home_widget"` marker via `SalixAgent.Tools.HomeWidgets.home_widget_context?/1`,
+  or an explicit `home_widget_intent` marker), allowing `ToolDisclosure` to
+  promote `ui.create`, `home.widget.pin`, and `home.widget.update`
   directly to `@manual` visibility so the first round needs zero `tool.help` calls.
   """
   def home_widget_intent?(ctx) when is_map(ctx) do
     ctx[:home_widget_intent] == true or
       ctx["home_widget_intent"] == true or
+      SalixAgent.Tools.HomeWidgets.home_widget_context?(ctx) or
       present_widget_intent_text?(
         ctx[:user_message] || ctx["user_message"] || ctx[:input_text] || ctx["input_text"] ||
           ctx[:turn_text] || ctx["turn_text"]
@@ -1136,9 +1141,6 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp home_widget_intent_origin?(origin) when is_map(origin) do
     origin["home_widget_intent"] == true or
-      present_non_empty?(origin["widget_id"]) or
-      present_non_empty?(origin["home_widget_id"]) or
-      present_non_empty?(origin["target_widget_id"]) or
       present_widget_intent_text?(origin["command"] || origin["text"] || origin["message_text"])
   end
 
@@ -1148,9 +1150,6 @@ defmodule SalixAgent.ToolDisclosure do
     do: Regex.match?(@home_widget_intent_re, text)
 
   defp present_widget_intent_text?(_), do: false
-
-  defp present_non_empty?(val) when is_binary(val), do: String.trim(val) != ""
-  defp present_non_empty?(_), do: false
 
   defp default_visibility(_candidate, "worker", :quick_cua), do: @summary
 

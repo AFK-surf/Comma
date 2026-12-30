@@ -362,7 +362,7 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
         // Retry all bar on Failures tab
         frame.show(fn() { tab.get() == 1 }, fn(bar : view::View) -> Unit {
           let _ = bar.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
-          let _ = drive_button(bar, msg("drive_sync_history_retry_all"), false, lead="ReloadIcon", fn() {
+          let _ = drive_button(bar, fn() { msg("drive_sync_history_retry_all") }, false, lead="ReloadIcon", fn() {
             m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalRetrySync))
           }, disabled=fn() { m.ui.drive_local.get().unresolved_failures().length() == 0 })
         })
@@ -540,7 +540,7 @@ fn drive_versions_panel(parent : view::View, m : comma_app_state::AppModel, fl :
             if is_own {
               let _ = words_node(act_slot, fn() { msg("drive_versions_yours") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
             } else if writable {
-              let _ = drive_button(act_slot, msg("drive_versions_keep"), false, fn() {
+              let _ = drive_button(act_slot, fn() { msg("drive_versions_keep") }, false, fn() {
                 m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalKeepVersion(fid, vid)))
               })
             }
@@ -565,7 +565,7 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
     let loc = m.ui.drive_local.get()
     loc.origin_device_id != loc.own_device_id() || loc.version_policy != comma_app_state::DriveVersionPolicy::PolicyNewest
   }
-  let btn = drive_button(box, msg("drive_filters"), false, lead="Filter2Icon", fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, glyph_only=true, on=filtered)
+  let btn = drive_button(box, fn() { msg("drive_filters") }, false, lead="Filter2Icon", fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, glyph_only=true, on=filtered)
   drive_filter_float(f, btn, open, close, along=view::Along::End)
 }
 
@@ -591,7 +591,7 @@ fn drive_filter_float(f : Frame, btn : view::View, open : signals::Signal[Bool],
     }
   }, at_start=false)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, msg("common_close")) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(btn.id(), side=view::Side::Bottom, along~, offset=comma_tokens::space_xs)

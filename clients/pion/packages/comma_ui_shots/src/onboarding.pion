@@ -54,6 +54,8 @@ fn onboarding_pages() -> Array[(String, Double, Double, Int)] {
     ("40-onboarding-feishu-setup", 1512.0, 949.0, 199),
     ("40-onboarding-feishu-member", 1512.0, 949.0, 200),
     ("40-onboarding-sweep-500ms", 1512.0, 949.0, 201),
+    // Wave W1-9: Windows desktop onboarding global shortcut practice step (Alt + ,; no macOS TCC permissions step)
+    ("40-onboarding-win-shortcut", 1440.0, 900.0, 10153),
     // (the grants card's rows before an answer, asked for, not opened and not readable (P-607))
     ("99-p607-grants-checking", 1440.0, 900.0, 10149),
     ("99-p607-grants-asked", 1440.0, 900.0, 10150),
@@ -68,7 +70,7 @@ fn onboarding_own_page(root : view::View, which : Int, w : Double, h : Double) -
     onboarding_sheet_shot(root, which, w, h)
     return true
   }
-  if which >= 195 && which <= 201 {
+  if (which >= 195 && which <= 201) || which == 10153 {
     onboarding_frameless_shot(root, which, w, h)
     return true
   }
@@ -133,19 +135,12 @@ fn e20c_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Uni
     return
   }
   if which == 141 {
-    // 35-login-multi-account: P1-115 + P2-204 login with kept accounts and live local compute entry
+    // 35-login-multi-account: P1-115 + P2-204 login with kept accounts
     let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, w~, h~)
     let _ = m.dispatch(comma_app_state::AppAction::KeptAccountsLoaded([
       ("u-lin", "lin@example.com"),
       ("u-kai", "kai@example.com"),
     ]))
-    let _ = m.dispatch(comma_app_state::AppAction::LocalComputeLoaded(comma_app_state::LocalComputeState::{
-      available: true,
-      status: "running",
-      workloads: 1,
-      detail: "1 local workload active",
-      busy: false,
-    }))
     comma_app::app_root(root, m)
     return
   }
@@ -202,9 +197,17 @@ fn onboarding_sheet_shot(root : view::View, which : Int, w : Double, h : Double)
   })
 }
 
-// Wave E-25C (195-201): frameless full-screen light-field onboarding across Intro, multi-turn Conversation,
-// physical 3D keycap Shortcut, Welcome finale, plus independent-window Feishu QR scan (199-200) and 500ms sweep (201).
+// Wave E-25C (195-201) + Wave W1-9 (10153): frameless full-screen light-field onboarding across Intro, multi-turn
+// Conversation, physical 3D keycap Shortcut (macOS 197, Windows 10153), Welcome finale, plus Feishu QR scan (199-200) and sweep (201).
 fn onboarding_frameless_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  if which == 10153 {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::Windows)
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(false, true)))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+    comma_app::app_root(root, m)
+    return
+  }
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   if which == 199 || which == 200 {

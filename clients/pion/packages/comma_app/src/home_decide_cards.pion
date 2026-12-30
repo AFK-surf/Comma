@@ -364,6 +364,7 @@ fn decide_draft_node(parent : view::View, value : String, label : String, edited
           edited~,
           submitted=fn(_s : String) { () },
           size_by=fn() { role.size },
+          weight=comma_tokens::weight_regular,
           line=role.line,
           colors_by=fn() {
             let c = comma_ui::colors()

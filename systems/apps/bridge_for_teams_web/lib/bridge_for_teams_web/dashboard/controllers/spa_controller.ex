@@ -13,22 +13,46 @@ defmodule BridgeForTeamsWeb.Dashboard.SPAController do
   use BridgeForTeamsWeb.Dashboard, :controller
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Memberships, UserOnboardings}
+  alias BridgeForTeams.{Memberships, OrgCreationInvites, Orgs, UserOnboardings}
   alias BridgeForTeamsWeb.I18n
 
   def index(conn, params) do
-    if UserOnboardings.onboarded?(conn.assigns.current_user.id) do
+    user_id = conn.assigns.current_user.id
+    auth_session = conn.assigns[:current_auth_session]
+
+    if UserOnboardings.onboarded?(user_id) do
       send_index(conn)
     else
-      case params["org"] do
-        org when is_binary(org) and org != "" ->
-          redirect(conn, to: "/onboarding?" <> URI.encode_query(%{"org" => org}))
+      case OrgCreationInvites.redeemed_org_slug_for_user(
+             user_id,
+             params["org"],
+             auth_session: auth_session
+           ) do
+        {:ok, slug} ->
+          redirect(conn, to: "/onboarding/team?" <> URI.encode_query(%{"org" => slug}))
 
-        _ ->
-          redirect(conn, to: ~p"/onboarding")
+        :error ->
+          case fallback_onboarding_org(params["org"], auth_session) do
+            org when is_binary(org) ->
+              redirect(conn, to: "/onboarding?" <> URI.encode_query(%{"org" => org}))
+
+            nil ->
+              redirect(conn, to: ~p"/onboarding")
+          end
       end
     end
   end
+
+  defp fallback_onboarding_org(org, %{sso_org_id: sso_org_id})
+       when is_binary(org) and org != "" and is_binary(sso_org_id) do
+    case Orgs.get_org(sso_org_id) do
+      {:ok, %{slug: ^org}} -> org
+      _ -> nil
+    end
+  end
+
+  defp fallback_onboarding_org(org, _auth_session) when is_binary(org) and org != "", do: org
+  defp fallback_onboarding_org(_org, _auth_session), do: nil
 
   @doc """
   Serves a page without the first-run gate. The onboarding integrations step

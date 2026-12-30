@@ -7,3 +7,212 @@ test "interrupt: cancellation survives socket detachment" {
   debug_assert(interrupt.fired(), "detaching does not reset cancellation")
   debug_assert(!interrupt.attach(-1), "a late socket must be closed by its caller")
 }
+
+test "interrupt: local_ipc_listen_private accept wakes promptly on Interrupt::fire and rejects late attach" (
+  w : World,
+) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-intr" } else { base + "/intr.sock" }
+  let listener = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen_private failed: " + e)
+      return
+    }
+  }
+  let stop = Interrupt::new()
+  debug_assert(listener.interrupt_with(stop), "interrupt_with succeeds on live private listener")
+
+  let accept_done : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let res = match listener.accept(5000) {
+        Err(e) => e
+        Ok(Some(c)) => {
+          c.close_bounded(0)
+          "unexpected_conn"
+        }
+        Ok(None) => "unexpected_timeout"
+      }
+      accept_done.send(res)
+    })
+    // Wait until the worker has deterministically entered native blocking accept (poll / WaitForMultipleObjects).
+    debug_assert(test_local_ipc_listener_wait_accept(listener, 1, 2000), "accept worker entered native wait")
+    stop.fire()
+    let got = match accept_done.recv_timeout(1000L) {
+      Ok(Some(v)) => v
+      _ => "still_blocked"
+    }
+    debug_assert(got == "accept_failed", "interrupted accept must wake promptly and fail, got: " + got)
+  })
+
+  let post_done : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let res = match listener.accept(5000) {
+        Err(e) => e
+        Ok(Some(c)) => {
+          c.close_bounded(0)
+          "unexpected_conn"
+        }
+        Ok(None) => "unexpected_timeout"
+      }
+      post_done.send(res)
+    })
+    let got = match post_done.recv_timeout(500L) {
+      Ok(Some(v)) => v
+      _ => "still_blocked"
+    }
+    debug_assert(got == "accept_failed", "post-fire accept must fail immediately, got: " + got)
+  })
+
+  stop.detach()
+  debug_assert(stop.fired(), "detach preserves fired state")
+  listener.close()
+
+  // Verify a fired Interrupt rejects late attachment on a genuinely live listener (not an already-stopped one).
+  let addr_live = if is_win { base + "-intr-live" } else { base + "/intr-live.sock" }
+  let live_after = match local_ipc_listen_private(addr_live) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "second listen_private failed: " + e)
+      return
+    }
+  }
+  debug_assert(!live_after.interrupt_with(stop), "fired interrupt rejects late attach on live listener")
+  let fresh_stop = Interrupt::new()
+  debug_assert(live_after.interrupt_with(fresh_stop), "rejected fired interrupt leaves live listener healthy")
+  fresh_stop.detach()
+  live_after.close()
+
+  if !is_win {
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(addr_live)
+    test_local_ipc_cleanup(base)
+  }
+}
+
+test "interrupt: stale listener handle and undetached Interrupt cannot affect a reused listener slot" (w : World) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr1 = if is_win { base + "-aba1" } else { base + "/aba1.sock" }
+  let addr2 = if is_win { base + "-aba2" } else { base + "/aba2.sock" }
+  let stale_listener = match local_ipc_listen_private(addr1) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "first listen_private failed: " + e)
+      return
+    }
+  }
+  let stale_slot = test_local_ipc_listener_slot(stale_listener)
+  debug_assert(stale_slot > 0, "stale listener has valid slot")
+  // Attach Interrupt and deliberately do NOT detach before closing so its token points at the freed slot.
+  let stale_stop = Interrupt::new()
+  debug_assert(stale_listener.interrupt_with(stale_stop), "attach stale stop")
+  stale_listener.close()
+
+  // New listener reuses the freed slot with a strictly newer generation.
+  let live_listener = match local_ipc_listen_private(addr2) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "reused-slot listen_private failed: " + e)
+      return
+    }
+  }
+  let live_slot = test_local_ipc_listener_slot(live_listener)
+  debug_assert(live_slot == stale_slot, "new listener must reuse the freed slot index for ABA test")
+
+  // Every stale entrypoint (undetached Interrupt::fire, stop, double-close, accept, interrupt_with, serve_once_async) must be rejected by generation.
+  stale_stop.fire()
+  stale_listener.stop()
+  stale_listener.close()
+  debug_assert(stale_listener.accept(50) is Err("accept_failed"), "stale accept rejected by generation")
+  debug_assert(!stale_listener.interrupt_with(Interrupt::new()), "stale interrupt_with rejected by generation")
+  let stale_req = unsafe { ptr_alloc(64L) }
+  let stale_len = unsafe { ptr_alloc(4L) }
+  let stale_async_ok = unsafe { stale_listener.serve_once_async("stale", stale_req, 64, stale_len) }
+  unsafe { ptr_free(stale_req) }
+  unsafe { ptr_free(stale_len) }
+  debug_assert(!stale_async_ok, "stale serve_once_async rejected by generation")
+
+  // Live listener on the reused slot must remain completely unaffected.
+  let mut got = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match live_listener.accept(2000) {
+        Ok(Some(conn)) => {
+          match conn.read(64, 2000) {
+            Ok(b) => debug_assert(conn.write_bytes(b, 2000) is Ok(_), "echo on reused slot")
+            Err(e) => debug_assert(false, "read on reused slot failed: " + e)
+          }
+          conn.close_bounded(500)
+        }
+        _ => debug_assert(false, "reused slot listener accept failed")
+      }
+    })
+    match local_ipc_connect(addr2, 2000) {
+      Ok(client) => {
+        debug_assert(client.write_bytes("gen-ok\n".to_bytes(), 2000) is Ok(_), "client write on reused slot")
+        match client.read(64, 2000) {
+          Ok(b) => got = b.to_string()
+          Err(e) => debug_assert(false, "client read on reused slot failed: " + e)
+        }
+        client.close()
+      }
+      Err(e) => debug_assert(false, "connect to reused slot failed: " + e)
+    }
+  })
+  debug_assert(got == "gen-ok\n", "live listener on reused slot survives stale token and handle calls")
+  live_listener.close()
+
+  if !is_win {
+    test_local_ipc_cleanup(addr1)
+    test_local_ipc_cleanup(addr2)
+    test_local_ipc_cleanup(base)
+  }
+}
+
+test "interrupt: LocalIpcListener::stop wakes blocked accept promptly" (w : World) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-stop" } else { base + "/stop.sock" }
+  let listener = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen_private failed: " + e)
+      return
+    }
+  }
+
+  let accept_done : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let res = match listener.accept(5000) {
+        Err(e) => e
+        Ok(Some(c)) => {
+          c.close_bounded(0)
+          "unexpected_conn"
+        }
+        Ok(None) => "unexpected_timeout"
+      }
+      accept_done.send(res)
+    })
+    debug_assert(test_local_ipc_listener_wait_accept(listener, 1, 2000), "accept worker entered native wait")
+    listener.stop()
+    let got = match accept_done.recv_timeout(1000L) {
+      Ok(Some(v)) => v
+      _ => "still_blocked"
+    }
+    debug_assert(got == "accept_failed", "stopped accept must wake promptly and fail, got: " + got)
+  })
+  listener.close()
+
+  if !is_win {
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(base)
+  }
+}

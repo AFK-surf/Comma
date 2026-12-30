@@ -1,9 +1,10 @@
+import { messages } from "@comma/i18n";
 import { Button } from "@comma/ui/components/Button";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { AdminRow, AdminSection, NativeField, StatusBadge } from "./adminUi";
 import { useAdminCommand, useAdminState } from "./adminRuntime";
 import type { ModelControlCommand } from "./adminApi";
-import type { ModelsProvidersModel } from "./ModelsProvidersModel";
+import { modelFieldLabel, type ModelsProvidersModel } from "./ModelsProvidersModel";
 import type {
   CatalogModel,
   PackageMultiplier,
@@ -51,7 +52,7 @@ function Field({
 function ActionForm({
   children,
   onSubmit,
-  action = "Review changes",
+  action = messages.admin_models_review_changes(),
 }: {
   children: ReactNode;
   onSubmit: (data: FormData) => void;
@@ -65,7 +66,9 @@ function ActionForm({
       setError("");
     } catch (failure) {
       setError(
-        failure instanceof Error ? failure.message : "Check the entered values."
+        failure instanceof Error
+          ? failure.message
+          : messages.admin_models_check_values()
       );
     }
   }
@@ -80,17 +83,23 @@ function ActionForm({
 
 function jsonObject(text: string, label: string): Record<string, unknown> {
   if (!text) return {};
-  const data: unknown = JSON.parse(text);
+  const invalid = messages.admin_models_invalid_json({ label });
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (cause) {
+    throw new Error(invalid, { cause });
+  }
   if (!data || typeof data !== "object" || Array.isArray(data))
-    throw new Error(`${label} must be a JSON object.`);
+    throw new Error(invalid);
   return data as Record<string, unknown>;
 }
 
 function ProtocolField() {
   return (
-    <NativeField label="Protocol">
+    <NativeField label={messages.admin_models_protocol()}>
       <select name="protocol" defaultValue="">
-        <option value="">Source default</option>
+        <option value="">{messages.admin_models_source_default()}</option>
         <option>anthropic</option>
         <option>chat_completions</option>
         <option>responses</option>
@@ -144,15 +153,21 @@ export function ProviderEditor({
           if (models.length) payload.models = models;
           for (const key of ["model_info", "route_overrides"]) {
             const field = value(data, key);
-            if (field) payload[key] = jsonObject(field, key);
+            if (field)
+              payload[key] = jsonObject(
+                field,
+                key === "model_info"
+                  ? messages.admin_models_metadata()
+                  : messages.admin_models_route_overrides()
+              );
           }
           review(
             { kind: "provider-create", payload },
-            "Create provider",
-            "No profile",
+            messages.admin_models_create(),
+            messages.admin_models_no_profile(),
             [
               payload.name ?? source,
-              "API key supplied",
+              messages.admin_models_key_supplied(),
               payload.base_url,
               payload.protocol,
             ]
@@ -161,23 +176,34 @@ export function ProviderEditor({
           );
         }}
       >
-        <Field name="source" label="Source ID" required />
-        <Field name="api_key" label="API key" type="password" required />
-        <Field name="name" label="Name" />
-        <Field name="priority" label="Priority" type="number" />
+        <Field name="source" label={messages.admin_models_source_id()} required />
+        <Field
+          name="api_key"
+          label={messages.admin_models_key()}
+          type="password"
+          required
+        />
+        <Field name="name" label={messages.admin_models_name()} />
+        <Field name="priority" label={messages.admin_models_priority()} type="number" />
         <details>
-          <summary>Connection and model options</summary>
-          <Field name="base_url" label="Base URL" type="url" />
+          <summary>{messages.admin_models_options()}</summary>
+          <Field name="base_url" label={messages.admin_models_base_url()} type="url" />
           <ProtocolField />
-          <NativeField label="Custom model IDs" hint="One model ID per line.">
+          <NativeField
+            label={messages.admin_models_custom_ids()}
+            hint={messages.admin_models_one_per_line()}
+          >
             <textarea name="models" />
           </NativeField>
-          <NativeField label="Model metadata" hint="JSON object keyed by model ID.">
+          <NativeField
+            label={messages.admin_models_metadata()}
+            hint={messages.admin_models_metadata_hint()}
+          >
             <textarea name="model_info" />
           </NativeField>
           <NativeField
-            label="Route overrides"
-            hint="JSON object keyed by logical model ID. Each entry contains request and protocol."
+            label={messages.admin_models_route_overrides()}
+            hint={messages.admin_models_route_hint()}
           >
             <textarea name="route_overrides" />
           </NativeField>
@@ -213,41 +239,53 @@ export function ProviderEditor({
       <AdminSection title={provider.name ?? provider.id}>
         <AdminRow
           title={provider.id}
-          description={`${provider.source} · Priority ${provider.priority}`}
+          description={`${provider.source} · ${messages.admin_models_priority_value({ priority: provider.priority })}`}
         >
           <StatusBadge status={provider.disabled ? "disabled" : "active"} />
         </AdminRow>
         <AdminRow
-          title="API key hint"
-          description={provider.key_hint ?? "Unavailable"}
+          title={messages.admin_models_key_hint()}
+          description={provider.key_hint ?? messages.admin_models_unavailable()}
         />
         <AdminRow
-          title="Connection"
+          title={messages.admin_models_connection()}
           description={[provider.connection.endpoint, provider.connection.protocol]
             .filter(Boolean)
             .join(" · ")}
         />
-        <AdminRow title={provider.disabled ? "Enable provider" : "Disable provider"}>
+        <AdminRow
+          title={
+            provider.disabled
+              ? messages.admin_models_enable()
+              : messages.admin_models_disable()
+          }
+        >
           <Button
             hierarchy="secondary-gray"
             onPress={() =>
               update(
                 { disabled: !provider.disabled },
-                provider.disabled ? "Enable provider" : "Disable provider",
-                provider.disabled ? "Disabled" : "Enabled",
-                provider.disabled ? "Enabled" : "Disabled"
+                provider.disabled
+                  ? messages.admin_models_enable()
+                  : messages.admin_models_disable(),
+                provider.disabled
+                  ? messages.admin_models_disabled()
+                  : messages.admin_models_enabled(),
+                provider.disabled
+                  ? messages.admin_models_enabled()
+                  : messages.admin_models_disabled()
               )
             }
           >
-            Review
+            {messages.admin_models_review()}
           </Button>
         </AdminRow>
       </AdminSection>
-      <NativeField label="Edit provider">
+      <NativeField label={messages.admin_models_edit_provider()}>
         <select value={group} onChange={(event) => setGroup(event.target.value)}>
-          <option value="identity">Name, priority and API key</option>
-          <option value="models">Model availability</option>
-          <option value="routes">Route overrides</option>
+          <option value="identity">{messages.admin_models_identity()}</option>
+          <option value="models">{messages.admin_models_availability()}</option>
+          <option value="routes">{messages.admin_models_route_overrides()}</option>
         </select>
       </NativeField>
       {group === "identity" && (
@@ -258,21 +296,30 @@ export function ProviderEditor({
             const key = value(data, "api_key");
             update(
               { name, priority, ...(key ? { api_key: key } : {}) },
-              "Update provider",
-              `${provider.name} · Priority ${provider.priority}`,
-              `${name} · Priority ${priority}${key ? " · Replace API key" : ""}`
+              messages.admin_models_update(),
+              `${provider.name} · ${messages.admin_models_priority_value({ priority: provider.priority })}`,
+              `${name} · ${messages.admin_models_priority_value({ priority })}${key ? ` · ${messages.admin_models_replace_key()}` : ""}`
             );
           }}
         >
-          <Field name="name" label="Name" initial={provider.name} required />
+          <Field
+            name="name"
+            label={messages.admin_models_name()}
+            initial={provider.name}
+            required
+          />
           <Field
             name="priority"
-            label="Priority"
+            label={messages.admin_models_priority()}
             initial={provider.priority}
             type="number"
             required
           />
-          <Field name="api_key" label="New API key" type="password" />
+          <Field
+            name="api_key"
+            label={messages.admin_models_new_key()}
+            type="password"
+          />
         </ActionForm>
       )}
       {group === "models" && (
@@ -281,14 +328,15 @@ export function ProviderEditor({
             const disabled_models = data.getAll("disabled").map(String);
             update(
               { disabled_models },
-              "Update model availability",
-              provider.disabled_models.join(", ") || "All models offered",
-              disabled_models.join(", ") || "All models offered"
+              messages.admin_models_update_availability(),
+              provider.disabled_models.join(", ") ||
+                messages.admin_models_all_offered(),
+              disabled_models.join(", ") || messages.admin_models_all_offered()
             );
           }}
         >
           <fieldset className="admin-model-fields">
-            <legend>Disabled models</legend>
+            <legend>{messages.admin_models_disabled_models()}</legend>
             {models.length ? (
               models.map((entry) => (
                 <label key={entry.id}>
@@ -302,7 +350,7 @@ export function ProviderEditor({
                 </label>
               ))
             ) : (
-              <p>No offered models</p>
+              <p>{messages.admin_models_no_offered()}</p>
             )}
           </fieldset>
         </ActionForm>
@@ -312,19 +360,19 @@ export function ProviderEditor({
           onSubmit={(data) => {
             const route_overrides = jsonObject(
               value(data, "route_overrides"),
-              "Route overrides"
+              messages.admin_models_route_overrides()
             );
             update(
               { route_overrides },
-              "Update route overrides",
+              messages.admin_models_update_routes(),
               JSON.stringify(provider.route_overrides ?? {}),
               JSON.stringify(route_overrides)
             );
           }}
         >
           <NativeField
-            label="Route overrides"
-            hint="JSON object keyed by logical model ID. Each entry contains request and protocol."
+            label={messages.admin_models_route_overrides()}
+            hint={messages.admin_models_route_hint()}
           >
             <textarea
               name="route_overrides"
@@ -343,13 +391,13 @@ export function ProviderEditor({
               id: provider.id,
               payload: { version: provider.version },
             },
-            "Delete provider",
-            "Saved provider",
-            "Deleted"
+            messages.admin_models_delete(),
+            messages.admin_models_saved(),
+            messages.admin_models_deleted()
           )
         }
       >
-        Delete provider
+        {messages.admin_models_delete()}
       </Button>
     </>
   );
@@ -371,10 +419,10 @@ const describeMultiplierOverride = (
   override: Readonly<Record<string, string>> | null
 ) =>
   override === null
-    ? "Inherit baseline"
+    ? messages.admin_models_inherit()
     : Object.entries(override)
         .map(([key, amount]) => `${key} ${amount}×`)
-        .join(", ") || "1× for every meter";
+        .join(", ") || messages.admin_models_every_meter();
 
 export function MultiplierEditor({
   model,
@@ -390,13 +438,13 @@ export function MultiplierEditor({
     Object.entries(current ?? {}).map(([key, amount], id) => ({ id, key, amount }))
   );
   const [nextId, setNextId] = useState(entries.length);
-  if (!row.editable) return <p>Read only</p>;
+  if (!row.editable) return <p>{messages.admin_models_read_only()}</p>;
   return (
     <>
       <AdminSection title={row.package_code}>
-        <AdminRow title="Version" description={row.version} />
+        <AdminRow title={messages.admin_models_version()} description={row.version} />
         <AdminRow
-          title="Baseline multipliers"
+          title={messages.admin_models_baseline()}
           description={describeMultiplierOverride(row.baseline_credit_multipliers)}
         />
       </AdminSection>
@@ -411,9 +459,7 @@ export function MultiplierEditor({
               keys.some((key) => key !== "llm:*" && !/^[^\s:*]+:[^\s*]+$/u.test(key)) ||
               new Set(keys).size !== keys.length
             ) {
-              throw new Error(
-                "Enter a unique resource:model key for every multiplier, or choose 1×."
-              );
+              throw new Error(messages.admin_models_unique_key());
             }
             override = Object.fromEntries(
               entries.map(({ key, amount }) => [key.trim(), amount])
@@ -422,7 +468,7 @@ export function MultiplierEditor({
           run(
             model.review(
               { kind: "multiplier", row, override },
-              "Update credit multipliers",
+              messages.admin_models_update_multipliers(),
               row.package_code,
               [
                 {
@@ -436,19 +482,21 @@ export function MultiplierEditor({
           );
         }}
       >
-        <NativeField label="Override mode">
+        <NativeField label={messages.admin_models_mode()}>
           <select value={mode} onChange={(event) => setMode(event.target.value)}>
-            <option value="inherit">Inherit baseline</option>
-            <option value="reset">Set every multiplier to 1×</option>
-            <option value="replace">Replace multiplier map</option>
+            <option value="inherit">{messages.admin_models_inherit()}</option>
+            <option value="reset">{messages.admin_models_reset()}</option>
+            <option value="replace">{messages.admin_models_replace()}</option>
           </select>
         </NativeField>
         {mode === "replace" && (
           <>
             {entries.map((entry, index) => (
               <fieldset className="admin-model-fields" key={entry.id}>
-                <legend>Multiplier {index + 1}</legend>
-                <NativeField label="Meter key">
+                <legend>
+                  {messages.admin_models_factor_number({ number: index + 1 })}
+                </legend>
+                <NativeField label={messages.admin_models_meter()}>
                   <input
                     value={entry.key}
                     placeholder="llm:*"
@@ -464,7 +512,7 @@ export function MultiplierEditor({
                     required
                   />
                 </NativeField>
-                <NativeField label="Multiplier">
+                <NativeField label={messages.admin_models_factor()}>
                   <select
                     value={entry.amount}
                     onChange={(event) =>
@@ -490,7 +538,7 @@ export function MultiplierEditor({
                     setEntries(entries.filter((item) => item.id !== entry.id))
                   }
                 >
-                  Remove multiplier
+                  {messages.admin_models_remove_factor()}
                 </Button>
               </fieldset>
             ))}
@@ -501,7 +549,7 @@ export function MultiplierEditor({
                 setNextId(nextId + 1);
               }}
             >
-              Add multiplier
+              {messages.admin_models_add_factor()}
             </Button>
           </>
         )}
@@ -514,15 +562,19 @@ type Pin = PlatformDefaults["tiers"][string];
 function PinFields({ slot, pin }: { slot: string; pin?: Pin | undefined }) {
   return (
     <fieldset className="admin-model-fields">
-      <legend>{slot}</legend>
+      <legend>{modelFieldLabel(slot)}</legend>
       <Field
-        label="Provider profile ID"
+        label={messages.admin_models_profile_id()}
         name={`${slot}-profile`}
         initial={pin?.profile_id}
       />
-      <Field label="Model ID" name={`${slot}-model`} initial={pin?.model} />
       <Field
-        label="Fallback model ID"
+        label={messages.admin_models_id()}
+        name={`${slot}-model`}
+        initial={pin?.model}
+      />
+      <Field
+        label={messages.admin_models_fallback()}
         name={`${slot}-fallback`}
         initial={pin?.fallback_model}
       />
@@ -535,7 +587,8 @@ function pinValue(data: FormData, slot: string, existingPin?: Pin): Pin {
   const model = value(data, `${slot}-model`);
   const fallback_model = value(data, `${slot}-fallback`);
   if (!profile_id && !model && !fallback_model) return null;
-  if (!profile_id || !model) throw new Error(`Enter a profile and model for ${slot}.`);
+  if (!profile_id || !model)
+    throw new Error(messages.admin_models_pin({ slot: modelFieldLabel(slot) }));
   const pin = { ...existingPin, profile_id, model };
   if (fallback_model) pin.fallback_model = fallback_model;
   else delete pin.fallback_model;
@@ -595,11 +648,11 @@ export function DefaultEditor({
         run(
           model.review(
             { kind: "defaults", payload },
-            "Update platform defaults",
+            messages.admin_models_update_defaults(),
             "platform",
             [
               {
-                label: group,
+                label: modelFieldLabel(group),
                 before: JSON.stringify(before),
                 after: JSON.stringify(payload),
               },
@@ -611,7 +664,11 @@ export function DefaultEditor({
     >
       {group === "llm" && (
         <>
-          <Field name="name" label="Name" initial={defaults.name} />
+          <Field
+            name="name"
+            label={messages.admin_models_name()}
+            initial={defaults.name}
+          />
           {llmSlots.map((slot) => (
             <PinFields key={slot} slot={slot} pin={defaults.tiers[slot]} />
           ))}
@@ -622,7 +679,7 @@ export function DefaultEditor({
       )}
       {group === "media" &&
         mediaSlots.map((slot) => (
-          <NativeField key={slot} label={slot}>
+          <NativeField key={slot} label={modelFieldLabel(slot)}>
             <input
               name={slot}
               defaultValue={defaults.media_defaults[slot] ?? ""}
@@ -642,7 +699,7 @@ export function DefaultEditor({
       {group === "voice" && (
         <Field
           name="voice"
-          label="Voice model ID"
+          label={messages.admin_models_voice_id()}
           initial={defaults.media_defaults.voice}
           required
         />

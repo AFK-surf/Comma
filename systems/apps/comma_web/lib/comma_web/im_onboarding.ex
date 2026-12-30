@@ -66,7 +66,7 @@ defmodule CommaWeb.IMOnboarding do
 
   @doc """
   Builds a conversational Signal welcome message for a newly bound workspace.
-  Starts with `"Signal is connected to Comma."` for clear confirmation.
+  Starts with a localized connection confirmation.
   """
   @spec signal_welcome(map(), map(), String.t() | nil) :: String.t()
   def signal_welcome(user, workspace, lang_code \\ nil)
@@ -78,14 +78,20 @@ defmodule CommaWeb.IMOnboarding do
         format_signal_text(workspace, payload, lang)
 
       _other ->
-        default_signal_welcome()
+        default_signal_welcome(lang)
     end
   end
 
   @doc "Fallback Signal welcome when workspace onboarding tasks cannot be loaded."
   @spec default_signal_welcome() :: String.t()
-  def default_signal_welcome do
-    "Signal is connected to Comma. Tell me what's on your plate — I can help triage your inbox, prep upcoming meetings, or run tasks in the background."
+  def default_signal_welcome, do: default_signal_welcome("en")
+
+  def default_signal_welcome(lang) do
+    if Comma.Locale.zh?(lang) do
+      "Signal 已连接到 Comma。告诉我你在忙什么吧，我可以帮你整理收件箱、准备会议，或在后台处理任务。"
+    else
+      "Signal is connected to Comma. Tell me what's on your plate — I can help triage your inbox, prep upcoming meetings, or run tasks in the background."
+    end
   end
 
   def plugins_url do
@@ -141,13 +147,13 @@ defmodule CommaWeb.IMOnboarding do
     header =
       cond do
         source == "computer" and is_binary(device) and device != "" and lang == "zh" ->
-          "Signal is connected to Comma.\n\n很高兴认识你，我们可以先从你在 #{device} 上最近在忙的几件事开始："
+          "Signal 已连接到 Comma。\n\n很高兴认识你，我们可以先从你在 #{device} 上最近在忙的几件事开始："
 
         source == "computer" and is_binary(device) and device != "" ->
           "Signal is connected to Comma.\n\nNice to meet you — we can start with a few things from #{device}:"
 
         lang == "zh" ->
-          "Signal is connected to Comma.\n\n我是你在「#{workspace_name}」的助手。你可以直接发消息让我帮你处理下面这些事："
+          "Signal 已连接到 Comma。\n\n我是你在「#{workspace_name}」的助手。你可以直接发消息让我帮你处理下面这些事："
 
         true ->
           "Signal is connected to Comma.\n\nI'm your assistant in “#{workspace_name}”. Here are a few things we can start on right away:"

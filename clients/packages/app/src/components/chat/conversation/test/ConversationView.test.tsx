@@ -2170,6 +2170,204 @@ describe("ConversationView", () => {
     }
   });
 
+  it("deduplicates Switch model button precisely between TaskTurnFailedCard and ParticipantStatusSlot", async () => {
+    const taskConv = {
+      group_id: "grp_1",
+      id: "cnv_task_dedup",
+      kind: "agent_task" as const,
+      status: "failed",
+      title: "Task",
+    };
+    const taskRun = {
+      place: { kind: "salix" as const },
+      model: { kind: "catalog" as const, name: "gpt-5" },
+    };
+    const makeState = (
+      turnFailed: { reason: "rate_limit" | "failed"; code: string; error: string },
+      issue: "model_unavailable" | "rate_limited" | "insufficient_credits"
+    ) =>
+      state({
+        conversation: taskConv,
+        taskRun,
+        taskTurnFailed: { messageId: "msg_fail", ...turnFailed },
+        messages: [
+          message("msg_brief", "user", "帮我查一下"),
+          {
+            ...message("msg_fail", "assistant", "raw english"),
+            actorRole: "worker",
+            messageType: "task_turn_failed",
+            turnFailed,
+          },
+        ],
+        participantStatus: {
+          actorRole: "worker",
+          conversationId: taskConv.id,
+          issue,
+          participantId: "ptp_w",
+          state: "error",
+          status: "",
+          updatedAt: 1_780_000_000_200,
+        },
+      });
+
+    const actions = { ...createActions(), setTaskRun: vi.fn() };
+    const view1 = renderConversation(
+      <CommaI18nProvider locale="zh-CN">
+        <ConversationViewWithDraft
+          actions={actions}
+          state={makeState(
+            { reason: "rate_limit", code: "worker_rate_limit", error: "HTTP 429" },
+            "model_unavailable"
+          )}
+          workspaceId="wsp_1"
+        />
+      </CommaI18nProvider>
+    );
+    const card1 = await screen.findByTestId("task-turn-failed");
+    expect(card1).toHaveAttribute("data-standing", "true");
+    expect(await screen.findAllByRole("button", { name: "换模型" })).toHaveLength(1);
+    view1.unmount();
+
+    const view2 = renderConversation(
+      <CommaI18nProvider locale="zh-CN">
+        <ConversationViewWithDraft
+          actions={actions}
+          state={makeState(
+            { reason: "rate_limit", code: "worker_rate_limit", error: "HTTP 429" },
+            "rate_limited"
+          )}
+          workspaceId="wsp_1"
+        />
+      </CommaI18nProvider>
+    );
+    const card2 = await screen.findByTestId("task-turn-failed");
+    expect(card2).toHaveAttribute("data-standing", "true");
+    expect(card2.textContent).toContain("换模型");
+    expect(await screen.findAllByRole("button", { name: "换模型" })).toHaveLength(1);
+    view2.unmount();
+
+    const view3 = renderConversation(
+      <CommaI18nProvider locale="zh-CN">
+        <ConversationViewWithDraft
+          actions={actions}
+          state={makeState(
+            { reason: "failed", code: "worker_insufficient_credits", error: "" },
+            "insufficient_credits"
+          )}
+          workspaceId="wsp_1"
+        />
+      </CommaI18nProvider>
+    );
+    expect(await screen.findByTestId("task-turn-failed")).toBeInTheDocument();
+    expect(screen.queryAllByRole("button", { name: "换模型" })).toHaveLength(0);
+    view3.unmount();
+
+    // Two simultaneous error participants render a summary line without StopNotice,
+    // so TaskTurnFailedCard keeps its Switch model button.
+    const view4 = renderConversation(
+      <CommaI18nProvider locale="zh-CN">
+        <ConversationViewWithDraft
+          actions={actions}
+          state={state({
+            conversation: taskConv,
+            taskRun,
+            taskTurnFailed: {
+              messageId: "msg_fail",
+              reason: "rate_limit",
+              code: "worker_rate_limit",
+              error: "HTTP 429",
+            },
+            messages: [
+              message("msg_brief", "user", "帮我查一下"),
+              {
+                ...message("msg_fail", "assistant", "raw english"),
+                actorRole: "worker",
+                messageType: "task_turn_failed",
+                turnFailed: {
+                  reason: "rate_limit",
+                  code: "worker_rate_limit",
+                  error: "HTTP 429",
+                },
+              },
+            ],
+            participantStatuses: [
+              {
+                actorRole: "worker",
+                conversationId: taskConv.id,
+                issue: "model_unavailable",
+                participantId: "ptp_w",
+                state: "error",
+                status: "",
+                updatedAt: 1_780_000_000_200,
+              },
+              {
+                actorRole: "router",
+                conversationId: taskConv.id,
+                issue: "runtime_failed",
+                participantId: "ptp_r",
+                state: "error",
+                status: "",
+                updatedAt: 1_780_000_000_201,
+              },
+            ],
+          })}
+          workspaceId="wsp_1"
+        />
+      </CommaI18nProvider>
+    );
+    const card4 = await screen.findByTestId("task-turn-failed");
+    expect(card4.textContent).toContain("换模型");
+    expect(await screen.findAllByRole("button", { name: "换模型" })).toHaveLength(1);
+    view4.unmount();
+
+    // Router-only model_unavailable does not offer Switch model on the status notice,
+    // so TaskTurnFailedCard keeps its Switch model button.
+    const view5 = renderConversation(
+      <CommaI18nProvider locale="zh-CN">
+        <ConversationViewWithDraft
+          actions={actions}
+          state={state({
+            conversation: taskConv,
+            taskRun,
+            taskTurnFailed: {
+              messageId: "msg_fail",
+              reason: "rate_limit",
+              code: "worker_rate_limit",
+              error: "HTTP 429",
+            },
+            messages: [
+              message("msg_brief", "user", "帮我查一下"),
+              {
+                ...message("msg_fail", "assistant", "raw english"),
+                actorRole: "worker",
+                messageType: "task_turn_failed",
+                turnFailed: {
+                  reason: "rate_limit",
+                  code: "worker_rate_limit",
+                  error: "HTTP 429",
+                },
+              },
+            ],
+            participantStatus: {
+              actorRole: "router",
+              conversationId: taskConv.id,
+              issue: "model_unavailable",
+              participantId: "ptp_r",
+              state: "error",
+              status: "",
+              updatedAt: 1_780_000_000_200,
+            },
+          })}
+          workspaceId="wsp_1"
+        />
+      </CommaI18nProvider>
+    );
+    const card5 = await screen.findByTestId("task-turn-failed");
+    expect(card5.textContent).toContain("换模型");
+    expect(await screen.findAllByRole("button", { name: "换模型" })).toHaveLength(1);
+    view5.unmount();
+  });
+
   it("words a participant error from its issue code, never the runtime's text", async () => {
     renderConversation(
       <CommaI18nProvider locale="zh-CN">

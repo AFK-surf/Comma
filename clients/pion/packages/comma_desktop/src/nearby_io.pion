@@ -2,19 +2,19 @@
 // helper-process.ts, lan-platform.ts, the file checks of index.ts and chat-intake.ts, airdrop-preview.ts), each on a
 // nearby worker of its own (nearby_host.pion says which):
 //
-// - A helper run to its end (`NearbyCmd::Child`): OpenDropKit's receiver, a scan or a send, and Linux's Avahi
-//   advertisement (`avahi-publish-service`). Its standard output comes back line by line as it prints; lines for its
-//   standard input and a stop are handed over through `ChildLink`. Every stream is a pipe and no shell reads the
-//   arguments.
+// - A helper run to its end (`NearbyCmd::Child`): Linux's Avahi advertisement (`avahi-publish-service`). Its standard
+//   output comes back line by line as it prints; lines for its standard input and a stop are handed over through
+//   `ChildLink`. Every stream is a pipe and no shell reads the arguments.
+// - In-process AirDrop (`AirDropReceive`, `AirDropFind`, `AirDropSendUrl`, `AirDropSendFiles`): runs `comma_airdrop`
+//   over `apple_network` directly on the Receive / Send lanes with zero child processes.
 // - macOS in-process Bonjour advertisement (`NearbyCmd::Advertise` / `StopAdvertise`): registers/unregisters via
 //   `<dns_sd.h>` (`DNSServiceRegister`) on the Advertise lane with no child process.
 // - Comma receivers on the local network browsed (`Browse`: the system's `dns-sd` or `avahi-browse`, helpers_host.pion).
 // - Both in this process where the system has no mDNS tool (`AdvertiseLan`, `BrowseLan`: Windows, and Linux without
 //   Avahi; nearby_lan.pion), until their links' stops.
 // - An invite posted to one (`Post`, lan-platform.ts `post`): each of its addresses tried in turn, the nearest first, until one
-//   takes the connection within three seconds; nothing is sent to an address that has not connected, so the invite
-//   never reaches them twice. The answer is the HTTP status; the link is written to `curl`'s standard input, never its
-//   arguments.
+//   takes the connection within three seconds directly over TCP (never through the system's proxy); nothing is sent to an
+//   address that has not connected, so the invite never reaches them twice. The answer is the HTTP status.
 // - This computer's receiver (`Serve`, lan-platform.ts `listen`): `POST /v1/nearby/invite` on every interface, a free
 //   port; each invite held open until the render thread answers it (`LanLink::answer`) or its sender goes away.
 // - A send's files checked (`Prepare`, sender.ts `send`): each a regular file, at most 1 GiB together; a `/drive/…` one
@@ -22,21 +22,26 @@
 // - Received files checked (`Stat`): each inside the receiver's directory, a file or a folder (a link refused), and
 //   whether a folder holds anything; a preview rendered by Quick Look on a Mac (`Preview`, airdrop-preview.ts).
 
+import "comma_airdrop"
+import "http1"
 import "json"
 import "netwatch"
 import "proc"
+import "tcp"
 
 ///|
 /// A helper's link to the render thread: lines to write to its standard input, and a stop.
 pub struct ChildLink {
   stdin : Mutex[Array[String]]
+  waker : Mutex[Array[tcp::TcpWaker]]
   stop : AtomicInt
 }
 
 ///|
 pub fn ChildLink::new() -> ChildLink {
   let none : Array[String] = []
-  ChildLink::{ stdin: Mutex::new(move none), stop: AtomicInt::new(0) }
+  let no_waker : Array[tcp::TcpWaker] = []
+  ChildLink::{ stdin: Mutex::new(move none), waker: Mutex::new(move no_waker), stop: AtomicInt::new(0) }
 }
 
 ///|
@@ -46,9 +51,33 @@ pub fn ChildLink::write(self : ChildLink, line : String) -> Unit {
 }
 
 ///|
-/// The helper asked to end: its standard input closed, then SIGTERM, then SIGKILL two seconds on.
+/// Registers or clears the cross-thread TCP waker woken immediately by `end()`.
+/// Re-checks `stop` after registration so no cancellation race can lose a wakeup.
+pub fn ChildLink::set_waker(self : ChildLink, w : Option[tcp::TcpWaker]) -> Unit {
+  self.waker.with_lock(fn(xs : Array[tcp::TcpWaker]) -> Unit {
+    xs.clear()
+    if w is Some(wk) {
+      xs.push(wk)
+    }
+  })
+  if self.stop.load() != 0 {
+    if w is Some(wk) {
+      let _ = wk.wake()
+    }
+  }
+}
+
+///|
+/// The helper asked to end: its standard input closed, then SIGTERM, then SIGKILL two seconds on;
+/// an active `TcpPoller` registered via `set_waker` is woken immediately.
 pub fn ChildLink::end(self : ChildLink) -> Unit {
   self.stop.store(1)
+  let wk = self.waker.with_lock(fn(xs : Array[tcp::TcpWaker]) -> Option[tcp::TcpWaker] {
+    if xs.length() > 0 { Some(xs[0]) } else { None }
+  })
+  if wk is Some(w) {
+    let _ = w.wake()
+  }
 }
 
 // (the lines waiting, taken: as one string across the lock, each line on its own)
@@ -122,8 +151,8 @@ pub enum NearbyCmd {
   Child(Int, ImmArray[String], ChildLink, ImmArray[String], Int)
   // (the mDNS tool, this computer's receiver id)
   Browse(String, String)
-  // (the ask's tag, curl, the addresses, the port, the body's JSON, its link: ended, the post is called off)
-  Post(Int, String, ImmArray[String], Int, String, ChildLink)
+  // (the ask's tag, the addresses, the port, the body's JSON, its link: ended, the post is called off)
+  Post(Int, ImmArray[String], Int, String, ChildLink)
   Serve(LanLink)
   // (the transfer's request id, the receiver's directory, the paths saved)
   Stat(String, String, ImmArray[String])
@@ -141,6 +170,14 @@ pub enum NearbyCmd {
   AdvertiseLan(String, Int, String, String, ChildLink)
   // (this computer's receiver id, its link: browsed by this process; ended, no longer)
   BrowseLan(String, ChildLink)
+  // In-process AirDrop receiver: (tag, display_name, recv_dir, id_dir, link)
+  AirDropReceive(Int, String, String, String, AirDropRxLink)
+  // In-process AirDrop scan: (tag, sender_name, link)
+  AirDropFind(Int, String, ChildLink)
+  // In-process AirDrop URL send: (tag, sender_name, peer_id, url, temp_dir, link)
+  AirDropSendUrl(Int, String, String, String, String, ChildLink)
+  // In-process AirDrop file send: (tag, sender_name, peer_id, files, temp_dir, link)
+  AirDropSendFiles(Int, String, String, ImmArray[String], String, ChildLink)
 }
 
 ///|
@@ -150,6 +187,22 @@ pub enum NearbyEv {
   ChildLine(Int, String)
   // (the tag, its exit code (-1 it could not start, -2 killed by a signal), the end of what it printed to stderr)
   ChildEnded(Int, Int, String)
+  // In-process AirDrop receiver events:
+  AirDropListening(Int, Int, String)
+  AirDropApprovalRequested(Int, String, String, ImmArray[comma_airdrop::AskFileItem], Int, ImmArray[String])
+  AirDropRxProgress(Int, String, Double)
+  AirDropTransferSaved(Int, String, ImmArray[String], Bool)
+  AirDropTransferWarning(Int, String, String)
+  AirDropTransferFailed(Int, String, String)
+  AirDropRxError(Int, String)
+  AirDropRxEnded(Int, Bool, String)
+  // In-process AirDrop sender events:
+  AirDropPeer(Int, comma_airdrop::DiscoveredPeer)
+  AirDropScanCompleted(Int, Int, Bool)
+  AirDropTxProgress(Int, String)
+  AirDropTxTransfer(Int, String, String, Int64, Int64, Double)
+  AirDropSendCompleted(Int, String)
+  AirDropTxEnded(Int, Bool, String)
   // (the receivers' JSON so far, a browse still listening)
   Found(String)
   // (whether it could look, the receivers' JSON (helpers_host.pion's) or why not)
@@ -197,7 +250,7 @@ pub fn nearby_step(w : World, cmd : NearbyCmd, emit : (NearbyEv) -> Unit) -> Uni
         Ok(found) => emit(NearbyEv::Browsed(true, nearby_services_json(found)))
         Err(e) => emit(NearbyEv::Browsed(false, e))
       }
-    NearbyCmd::Post(tag, curl, addresses, port, body, link) => emit(NearbyEv::Posted(tag, lan_post(w, curl_program(w, curl), addresses.to_array(), port, body, link)))
+    NearbyCmd::Post(tag, addresses, port, body, link) => emit(NearbyEv::Posted(tag, lan_post(w, addresses.to_array(), port, body, link)))
     NearbyCmd::Serve(link) => lan_serve(w, link, emit)
     NearbyCmd::Stat(id, dir, paths) => emit(NearbyEv::Stated(id, stat_received(w, dir, paths.to_array())))
     NearbyCmd::Prepare(tag, paths, root) => emit(NearbyEv::Prepared(tag, send_files(w, paths.to_array(), root)))
@@ -209,6 +262,14 @@ pub fn nearby_step(w : World, cmd : NearbyCmd, emit : (NearbyEv) -> Unit) -> Uni
       let _ = os_bonjour_start(name, NEARBY_SERVICE, port, lan_id, air_drop)
     }
     NearbyCmd::StopAdvertise => os_bonjour_stop()
+    NearbyCmd::AirDropReceive(tag, name, recv_dir, id_dir, link) =>
+      run_airdrop_receive(w, tag, name, recv_dir, id_dir, link, emit)
+    NearbyCmd::AirDropFind(tag, sender_name, link) =>
+      run_airdrop_find(w, tag, sender_name, link, emit)
+    NearbyCmd::AirDropSendUrl(tag, sender_name, peer_id, url, temp_dir, link) =>
+      run_airdrop_send_url(w, tag, sender_name, peer_id, url, temp_dir, link, emit)
+    NearbyCmd::AirDropSendFiles(tag, sender_name, peer_id, files, temp_dir, link) =>
+      run_airdrop_send_files(w, tag, sender_name, peer_id, files.to_array(), temp_dir, link, emit)
   }
 }
 
@@ -335,90 +396,296 @@ fn lan_near(address : String, own : Array[(Int64, Int)]) -> Bool {
   }
 }
 
-// (Windows' own curl by its path: a bare name is looked for beside the app and where it was started first)
-fn curl_program(w : World, curl : String) -> String {
-  if desktop_os() != DesktopOs::Windows || curl != "curl" {
-    return curl
-  }
-  let own = env_get(w, "SystemRoot").unwrap_or("C:\\Windows") + "\\System32\\curl.exe"
-  if fs_exists(w, own) { own } else { curl }
+// (monotonic clock in milliseconds only — never mix wall clock with monotonic deadlines)
+fn lan_mono_ms() -> Int64 {
+  let ns = tcp::monotonic_ns()
+  if ns >= 0L { ns / 1000000L } else { clock_monotonic_us() / 1000L }
 }
 
-// (curl's answer for one address: `-w '%{http_code} %{time_connect}'`, exit 7 couldn't connect, 28 out of time; the
-// whole send within 30 s (lan-nearby.ts: the receiver's 25 s wait and 5 more), each address 3 s to connect; called off
-// (a session change), curl is ended and the send is `failed`)
-fn lan_post(w : World, curl : String, addresses : Array[String], port : Int, body : String, link : ChildLink) -> String {
+///|
+/// Builds the raw HTTP/1.1 POST request bytes for `/v1/nearby/invite` (`Connection: close`).
+pub fn lan_post_request(host_header : String, body : Bytes) -> Result[Bytes, http1::HttpError] {
+  let headers = [
+    http1::Header::new("host", host_header),
+    http1::Header::new("content-type", "application/json"),
+    http1::Header::new("content-length", body.length().to_string()),
+    http1::Header::new("connection", "close"),
+  ]
+  match http1::encode_request("POST", "/v1/nearby/invite", http1::Version::Http11, headers) {
+    Ok(head) => {
+      let mut req = Bytes::new(head.length() + body.length())
+      for i in 0..<head.length() { req[i] = head[i] }
+      for i in 0..<body.length() { req[head.length() + i] = body[i] }
+      Ok(req)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn lan_is_retryable_dial_error(err : tcp::TcpError) -> Bool {
+  match err {
+    tcp::TcpError::BadHandle
+    | tcp::TcpError::NoMemory
+    | tcp::TcpError::TableFull
+    | tcp::TcpError::TooManyDials => false
+    _ => true
+  }
+}
+
+///|
+/// Decides the outcome after a `try_take` failure before a `TcpStream` is obtained:
+/// `Some("failed")` on cancellation or local resource error, `Some("declined")` when the
+/// total 30 s monotonic budget is exhausted, or `None` to retry the next address.
+pub fn lan_dial_failure_outcome(stopped : Bool, now_ms : Int64, until_ms : Int64, err : tcp::TcpError) -> Option[String] {
+  if stopped {
+    Some("failed")
+  } else if now_ms >= until_ms {
+    Some("declined")
+  } else if !lan_is_retryable_dial_error(err) {
+    Some("failed")
+  } else {
+    None
+  }
+}
+
+// (each address tried in order directly over TCP: 3 s connect timeout per address, 30 s monotonic total budget.
+// Invite HTTP payload is sent at most once: zero bytes leave before `try_take` returns `Ok(TcpStream)`, and once a
+// `TcpStream` is obtained, partial write, timeout, peer drop, or malformed response returns `declined` or `failed`
+// without ever resending to another address.)
+pub fn lan_post(w : World, addresses : Array[String], port : Int, body : String, link : ChildLink) -> String {
   let order = lan_address_order(addresses, own=lan_own_nets())
-  let until = clock_now_ms(w) + 30000L
+  lan_post_ordered(w, order, port, body, link)
+}
+
+pub fn lan_post_ordered(
+  _w : World,
+  order : Array[String],
+  port : Int,
+  body : String,
+  link : ChildLink,
+  total_budget_ms~ : Int64 = 30000L,
+  connect_timeout_ms~ : Int64 = 3000L,
+) -> String {
+  let until = lan_mono_ms() + total_budget_ms
+  let body_bytes = body.to_bytes()
+  let poller = match tcp::TcpPoller::new() {
+    Ok(p) => p
+    Err(_) => return "failed"
+  }
+  link.set_waker(Some(poller.waker()))
+  let evs : Array[tcp::TcpEvent] = []
+  let mut result = "unreachable"
+  let mut finished = false
   for a in order {
-    let left = until - clock_now_ms(w)
-    if left <= 0L || link.stop.load() != 0 {
-      return if link.stop.load() != 0 { "failed" } else { "declined" }
+    if finished {
+      break
     }
-    let host = if a.index_of(":") >= 0 { "[" + a + "]" } else if a.ends_with(".") { a.slice(0, a.length() - 1) } else { a }
-    let url = "http://" + host + ":" + port.to_string() + "/v1/nearby/invite"
-    let secs = (left.to_double() / 1000.0).ceil().to_int()
-    let argv = lan_post_argv(curl, url, secs)
-    let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
-      Ok(c) => c
-      Err(_) => return "unreachable"
-    }
-    let _ = proc::child_write_stdin_str(w, child, body)
-    proc::child_close_stdin(w, child)
-    let out = StringBuilder::new()
-    let mut reading = true
-    while reading {
-      if link.stop.load() != 0 {
-        let _ = proc::child_kill_tree(w, child)
-      }
-      match proc::child_read_stdout_timeout(w, child, 4096, 200) {
-        Ok(proc::ReadChunk::Data(b)) => out.write_string(b.to_string())
-        Ok(proc::ReadChunk::Timeout) => ()
-        _ => reading = false
-      }
-    }
-    let code = match proc::child_wait(w, child) {
-      Ok(proc::ExitStatus::Exited(c)) => c
-      _ => -2
-    }
-    proc::child_close(w, child)
+    let now = lan_mono_ms()
     if link.stop.load() != 0 {
-      return "failed"
+      result = "failed"
+      finished = true
+      break
     }
-    let said = out.to_string().trim(" \n").to_string()
-    let parts = said.split(" ")
-    let status = if parts.length() > 0 { parts[0].to_string().to_int().unwrap_or(0) } else { 0 }
-    let connected = parts.length() > 1 && parts[1].to_string() != "0.000000" && parts[1].to_string() != "0"
-    match lan_post_outcome(code, status, connected) {
-      Some(r) => return r
+    let left = until - now
+    if left <= 0L {
+      result = "declined"
+      finished = true
+      break
+    }
+    let dial_host = if a.ends_with(".") { a.slice(0, a.length() - 1) } else { a }
+    let host_hdr = (if dial_host.index_of(":") >= 0 { "[" + dial_host + "]" } else { dial_host }) + ":" + port.to_string()
+    let req = match lan_post_request(host_hdr, body_bytes) {
+      Ok(r) => r
+      Err(_) => {
+        result = "failed"
+        finished = true
+        break
+      }
+    }
+    let dial_budget = if left < connect_timeout_ms { left } else { connect_timeout_ms }
+    let dial_until = now + dial_budget
+    let dial_ms = if dial_budget < 1L { 1 } else { dial_budget.to_int() }
+    let dial = match tcp::TcpDial::start(dial_host, port, dial_ms, waker=poller.waker()) {
+      Ok(d) => d
+      Err(_) => {
+        result = if link.stop.load() != 0 {
+          "failed"
+        } else if lan_mono_ms() >= until {
+          "declined"
+        } else {
+          "failed"
+        }
+        finished = true
+        continue
+      }
+    }
+    let mut connected : Option[tcp::TcpStream] = None
+    let mut dialing = true
+    while dialing {
+      if link.stop.load() != 0 {
+        result = "failed"
+        finished = true
+        dialing = false
+        break
+      }
+      match dial.try_take() {
+        Ok(s) => {
+          connected = Some(s)
+          dialing = false
+        }
+        Err(tcp::TcpError::WouldBlock) => {
+          let cur = lan_mono_ms()
+          let rem_total = until - cur
+          if rem_total <= 0L {
+            result = "declined"
+            finished = true
+            dialing = false
+            break
+          }
+          let rem_dial = dial_until - cur
+          let wait_budget = if rem_dial < rem_total { rem_dial } else { rem_total }
+          let wait_ms = if wait_budget < 1L { 1 } else { wait_budget.to_int() }
+          if poller.wait_into(evs, wait_ms) is Err(_) {
+            result = "failed"
+            finished = true
+            dialing = false
+            break
+          }
+        }
+        Err(err) => {
+          dialing = false
+          match lan_dial_failure_outcome(link.stop.load() != 0, lan_mono_ms(), until, err) {
+            Some(r) => {
+              result = r
+              finished = true
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    dial.close()
+    if finished {
+      if connected is Some(s) {
+        let _ = s.close()
+      }
+      break
+    }
+    match connected {
+      Some(stream) => {
+        result = lan_post_exchange(stream, req, until, link, poller, evs)
+        let _ = stream.close()
+        finished = true
+        break
+      }
       None => ()
     }
   }
-  "unreachable"
-}
-
-///|
-/// curl's arguments for one address (lan-platform.ts `post`: a direct connection to the receiver, never through the
-/// system's proxy (`--noproxy '*'`), the body on standard input, the answer's status and whether it connected).
-pub fn lan_post_argv(curl : String, url : String, secs : Int, os~ : DesktopOs = desktop_os()) -> Array[String] {
-  let nowhere = if os == DesktopOs::Windows { "NUL" } else { "/dev/null" }
-  [curl, "-sS", "--noproxy", "*", "-o", nowhere, "-w", "%{http_code} %{time_connect}", "--connect-timeout", "3", "-m", secs.to_string(), "-X", "POST", "-H", "content-type: application/json", "--data-binary", "@-", url]
-}
-
-///|
-/// One address's outcome (LanNearby.send): `accepted` on 200, `declined` on another answer or none in time once
-/// connected, `failed` when the exchange broke after the connection (it may have reached them: never sent again), None
-/// when it did not connect (the next address is tried).
-pub fn lan_post_outcome(exit_code : Int, status : Int, connected : Bool) -> Option[String] {
-  if exit_code == 0 && status > 0 {
-    Some(if status == 200 { "accepted" } else { "declined" })
-  } else if !connected || exit_code == 7 || exit_code == 6 {
-    None
-  } else if exit_code == 28 {
-    Some("declined")
-  } else {
-    Some("failed")
+  if !finished {
+    if link.stop.load() != 0 {
+      result = "failed"
+    } else if lan_mono_ms() >= until {
+      result = "declined"
+    }
   }
+  link.set_waker(None)
+  poller.close()
+  result
+}
+
+fn lan_post_exchange(
+  stream : tcp::TcpStream,
+  req : Bytes,
+  until : Int64,
+  link : ChildLink,
+  poller : tcp::TcpPoller,
+  evs : Array[tcp::TcpEvent],
+) -> String {
+  if poller.add(stream, 0, tcp::EVENT_WRITE | tcp::EVENT_READ) is Err(_) {
+    return "failed"
+  }
+  let mut off = 0
+  while off < req.length() {
+    if link.stop.load() != 0 {
+      return "failed"
+    }
+    let left = until - lan_mono_ms()
+    if left <= 0L {
+      return "declined"
+    }
+    match stream.try_write(req, off, req.length() - off) {
+      Ok(n) => off = off + n
+      Err(tcp::TcpError::WouldBlock) => {
+        if poller.wait_into(evs, left.to_int()) is Err(_) {
+          return "failed"
+        }
+      }
+      Err(_) => return "failed"
+    }
+  }
+  if poller.modify(stream, tcp::EVENT_READ) is Err(_) {
+    return "failed"
+  }
+  let max_head = 8192
+  let limits = http1::Limits::default()
+  let mut resp_bytes = Bytes::new(0)
+  let chunk = Bytes::new(4096)
+  while true {
+    if link.stop.load() != 0 {
+      return "failed"
+    }
+    let left = until - lan_mono_ms()
+    if left <= 0L {
+      return "declined"
+    }
+    match stream.try_read_into(chunk, 0, chunk.length()) {
+      Ok(0) => return "failed"
+      Ok(n) => {
+        let room = max_head - resp_bytes.length()
+        if room <= 0 {
+          return "failed"
+        }
+        let take = if n < room { n } else { room }
+        let mut next = Bytes::new(resp_bytes.length() + take)
+        for i in 0..<resp_bytes.length() { next[i] = resp_bytes[i] }
+        for i in 0..<take { next[resp_bytes.length() + i] = chunk[i] }
+        resp_bytes = next
+        let mut roff = 0
+        let mut parsing = true
+        while parsing {
+          match http1::parse_response_at(resp_bytes, roff, resp_bytes.length(), limits) {
+            Ok(http1::ParseStatus::Complete(resp, consumed)) => {
+              if resp.status >= 100 && resp.status < 200 && resp.status != 101 {
+                roff = roff + consumed
+              } else {
+                return if resp.status == 200 { "accepted" } else { "declined" }
+              }
+            }
+            Ok(http1::ParseStatus::Partial) => {
+              if roff > 0 {
+                let rem = resp_bytes.length() - roff
+                let mut trimmed = Bytes::new(rem)
+                for i in 0..<rem { trimmed[i] = resp_bytes[roff + i] }
+                resp_bytes = trimmed
+              }
+              if resp_bytes.length() >= max_head {
+                return "failed"
+              }
+              parsing = false
+            }
+            Err(_) => return "failed"
+          }
+        }
+      }
+      Err(tcp::TcpError::WouldBlock) => {
+        if poller.wait_into(evs, left.to_int()) is Err(_) {
+          return "failed"
+        }
+      }
+      Err(_) => return "failed"
+    }
+  }
+  "failed"
 }
 
 // (an HTTP reply with no body, the connection closed after it)

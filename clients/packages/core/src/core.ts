@@ -420,7 +420,6 @@ export class Core {
     this.search = new Search(ctx, this.workspaces);
     this.skills = new Skills(ctx);
     this.recommendations = new Recommendations(ctx, this.workspaces);
-    this.homeLayout = new HomeLayout(ctx, this.workspaces);
     this.linkPreviews = new LinkPreviews(ctx);
     this.appStoreConnect = new AppStoreConnect(ctx);
     this.taskPreviews = new TaskPreviews(ctx);
@@ -437,7 +436,10 @@ export class Core {
     this.dynamicUis = new DynamicUis(ctx);
     this.dynamicUiStates = new DynamicUiStates(ctx);
     this.taskConversations = new TaskConversations(ctx);
-    this.profiles = new Profiles(ctx);
+    const homeLocale = () => this.profiles.confirmedLocale ?? this.chat.locale;
+    this.profiles = new Profiles(ctx, (fromSave) =>
+      this.homeLayout.setLocale(homeLocale(), fromSave)
+    );
     this.accountSessions = new AccountSessions(ctx);
     registerAccountDeletion(ctx);
     registerImGuest(ctx);
@@ -458,7 +460,7 @@ export class Core {
     registerRepoSnapshots(ctx);
     registerDocSnapshots(ctx);
     registerWhiteboards(ctx);
-    registerCoding(ctx);
+    registerCoding(ctx, () => this.chat.locale);
     this.driveCatalog = new DriveCatalog(ctx, this.workspaces);
     this.marks = new Marks(ctx);
     this.kernel.calls({
@@ -489,6 +491,10 @@ export class Core {
     this.models = new Models(ctx, this.workspaces);
     this.history = new History(ctx);
     this.chat = new Chat(ctx, this.workspaces);
+    this.homeLayout = new HomeLayout(ctx, this.workspaces, homeLocale);
+    this.chat.onLocaleChange(() => {
+      if (!this.profiles.updatingLocale) this.homeLayout.setLocale(homeLocale());
+    });
     this.routerThreads = new RouterThreads(ctx, this.chat);
     this.chat.onThreadEvent = (input) => this.routerThreads.observeThreadEvent(input);
     this.chat.findExternalQuestion = (target, messageId) =>

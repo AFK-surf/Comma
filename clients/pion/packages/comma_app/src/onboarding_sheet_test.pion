@@ -437,7 +437,7 @@ test "R2 P2 #1-#3 & 6 voices: Apps category/states/untruncated list, Name in-fli
   debug_assert(t_sh.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "P2 #3: clearing openCommaShortcut mid-step skips cleanly to Welcome")
   t_sh.dispose()
 
-  // Settings replay on macOS with openCommaShortcut == "" and on Windows must NOT offer Shortcut step!
+  // Settings replay on macOS with openCommaShortcut == "" disables Shortcut; Windows replay enables Shortcut with Apps only (no macOS Permissions).
   let m_rep_mac = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m_rep_mac.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, ""))))
   let _ = m_rep_mac.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
@@ -462,8 +462,8 @@ test "R2 P2 #1-#3 & 6 voices: Apps category/states/untruncated list, Name in-fli
   t_rep_win.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
   t_rep_win.run_for(100.0)
   match signals::untracked(fn() { m_rep_win.more.onboarding.get() }) {
-    Some(o) => debug_assert(o.desktop && !o.shortcut && o.items.length() == 1, "P2 #3: Windows replay starts desktop onboarding with Apps only (no forced Name, Permissions or Shortcut)")
-    None => panic("P2 #3: Windows replay did not start onboarding")
+    Some(o) => debug_assert(o.desktop && o.shortcut && o.items == ["apps"], "W1-9: Windows replay starts desktop onboarding with Apps + Shortcut (no macOS Permissions)")
+    None => panic("W1-9: Windows replay did not start onboarding")
   }
   t_rep_win.dispose()
 

@@ -15,11 +15,13 @@ defmodule Salix.Control.GroupApiKeys do
 
   A key has a `kind` (docs/messaging-voice.md): `inbound` keys (`salix_gk_`)
   open the Router post-message API and Loop events; `voice` keys
-  (`salix_vk_`) open only voice readiness and voice sessions. The prefix
+  (`salix_vk_`) open only voice readiness and voice sessions; `api` keys
+  (`salix_ak_`) open only the external model API (docs/architecture/external-api.md),
+  which the group's billing account pays for. The prefix
   selects the kind before the hash lookup, and the stored kind must match.
   Every management function takes the kind as its last argument; the shorter
-  arities mean `inbound`. A Router never mints a voice key: the actor
-  `agent:<id>` is refused for that kind, because a voice key is a durable,
+  arities mean `inbound`. A Router never mints a voice or api key: the actor
+  `agent:<id>` is refused for those kinds, because each is a durable,
   billable credential. Disabling, deleting or re-expiring a voice key
   notifies the live calls on it through the `:pg` group `{:voice_key, key_id}`
   in `SalixVoice.PG`.
@@ -32,7 +34,8 @@ defmodule Salix.Control.GroupApiKeys do
 
   @key_prefix "salix_gk_"
   @voice_key_prefix "salix_vk_"
-  @kinds ~w(inbound voice)
+  @external_api_key_prefix "salix_ak_"
+  @kinds ~w(inbound voice api)
   @voice_pg SalixVoice.PG
   @prefix_visible_chars 15
   @max_keys_per_group 20
@@ -47,6 +50,7 @@ defmodule Salix.Control.GroupApiKeys do
   @spec key_prefix(String.t()) :: String.t()
   def key_prefix(kind \\ "inbound")
   def key_prefix("voice"), do: @voice_key_prefix
+  def key_prefix("api"), do: @external_api_key_prefix
   def key_prefix(_inbound), do: @key_prefix
 
   @doc "The key kinds."
@@ -146,7 +150,7 @@ defmodule Salix.Control.GroupApiKeys do
     do: {:error, {:bad_request, "invalid key_id"}}
 
   @doc """
-  Removes every key of a group, `inbound` and `voice`, and ends the live
+  Removes every key of a group, of every kind, and ends the live
   calls on its voice keys. The caller owns the decision that the group's
   keys must go (Team Workspace suspension holds the workspace lifecycle lock
   and has re-checked the binding version). It does not require the group to
@@ -226,6 +230,9 @@ defmodule Salix.Control.GroupApiKeys do
 
   def validate(@voice_key_prefix <> _ = raw_key) when byte_size(raw_key) <= 128,
     do: validate_kind_key(raw_key, "voice")
+
+  def validate(@external_api_key_prefix <> _ = raw_key) when byte_size(raw_key) <= 128,
+    do: validate_kind_key(raw_key, "api")
 
   def validate(_raw_key), do: {:error, :unauthorized}
 
@@ -418,12 +425,14 @@ defmodule Salix.Control.GroupApiKeys do
     do: {:error, {:bad_request, "expires_at must be an ISO 8601 instant"}}
 
   defp validate_kind(kind) when kind in @kinds, do: :ok
-  defp validate_kind(_kind), do: {:error, {:bad_request, "kind must be inbound or voice"}}
 
-  # A Router must not mint a voice key: a prompt injection would otherwise
-  # yield a durable, billable voice credential.
-  defp validate_actor("agent:" <> _id, "voice"),
-    do: {:error, {:bad_request, "an agent may not create voice API keys"}}
+  defp validate_kind(_kind),
+    do: {:error, {:bad_request, "kind must be one of: #{Enum.join(@kinds, ", ")}"}}
+
+  # A Router must not mint a voice or api key: a prompt injection would
+  # otherwise yield a durable, billable credential.
+  defp validate_actor("agent:" <> _id, kind) when kind in ["voice", "api"],
+    do: {:error, {:bad_request, "an agent may not create #{kind} API keys"}}
 
   defp validate_actor(actor, _kind), do: validate_actor(actor)
 

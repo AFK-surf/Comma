@@ -83,6 +83,7 @@ fn read_session_cursor(cur : sql_db::RowCursor) -> SessionRow {
     workspace: cur.str(12),
     cwd: cur.opt_str(13),
     token: cur.str(14),
+    // Matches Node `toSession`: strictly `running === 1`.
     running: cur.is_one(15),
     created_at: cur.raw_i64(16),
     last_active_at: cur.raw_i64(17),
@@ -220,6 +221,63 @@ pub fn Store::open(
     clock: clock,
     archived: [],
   })
+}
+
+/// Open an existing `station.db` in strict read-only mode (no `mkdir`, no `Db::create`,
+/// no `init_schema`, no temp archive dir). Closes `db` immediately on pragma failure.
+pub fn Store::open_readonly(
+  w : World,
+  db_path : String,
+  archive_dir : String,
+  wait_ms~ : Int = 250,
+) -> Result[Store, StoreError] {
+  let _ = w
+  let db = match sql_db::Db::attach(db_path, wait_ms=wait_ms) {
+    Ok(d) => d
+    Err(e) => return Err(sql_err(e))
+  }
+  match db.set_read_pragmas(query_only=true) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err(sql_err(e))
+    }
+  }
+  let eff_archive = if archive_dir.length() > 0 {
+    archive_dir
+  } else {
+    fs::join(path_dirname(db_path), "archive")
+  }
+  Ok(Store::{
+    db: db,
+    archive_dir: eff_archive,
+    temp_archive_dir: None,
+    clock: fn() -> Int64 { 0L },
+    archived: [],
+  })
+}
+
+/// Run a read-only snapshot transaction (`BEGIN DEFERRED` ... `COMMIT`/`ROLLBACK`)
+/// so host ownership checks and content reads see a single consistent snapshot.
+pub fn Store::read_tx[T](self : Store, f : () -> Result[T, StoreError]) -> Result[T, StoreError] {
+  self.db.deferred_tx_err(sql_err, f)
+}
+
+/// Borrow an already-open `sql_db::Db` handle (e.g. inside an active `BEGIN IMMEDIATE` transaction)
+/// with the caller's real `clock` and `archive_dir`. Callers MUST NOT call `Store::close` on
+/// a borrowed store and MUST NOT invoke methods that open nested transactions (`tx_err`).
+pub fn Store::from_borrowed_db(
+  db : sql_db::Db,
+  archive_dir : String,
+  clock : () -> Int64,
+) -> Store {
+  Store::{
+    db: db,
+    archive_dir: archive_dir,
+    temp_archive_dir: None,
+    clock: clock,
+    archived: [],
+  }
 }
 
 pub fn Store::close(self : Store, w : World) -> Unit {
@@ -1225,6 +1283,9 @@ pub fn Store::entries_between(
 }
 
 pub fn Store::entries_after(self : Store, w : World, thread : Int64, n : Int64) -> Result[Array[EntryRow], StoreError] {
+  if n == I64_MAX {
+    return Ok([])
+  }
   self.entries_between(w, thread, n + 1L, I64_MAX)
 }
 

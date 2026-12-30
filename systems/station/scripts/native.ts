@@ -495,9 +495,39 @@ async function download(part: string, target: Target, k: string): Promise<string
   }
   const url = `${STORE}/${name}`;
   const started = Date.now();
-  let result: { status: number; ok: boolean; bytes?: Buffer };
+  // Probe with HEAD before GET: Cloudflare's R2 custom domain bypasses edge cache on HEAD (DYNAMIC)
+  // but caches GET 404 responses (max-age=14400). A definitive HEAD 404 skips GET so unbuilt keys
+  // never poison Cloudflare's GET 404 cache; uncertain HEAD results (405/501, exhausted 5xx, network
+  // errors) still fall back to bounded GET so edge-cached downloads keep working. If GET hits a stale
+  // cached 404 after HEAD 200, retry GET against the final response URL with an ETag cache-buster.
+  let headOk = false;
+  let headUrl = url;
+  let headCacheBust = "fresh";
+  try {
+    const head = await fetchRetrying(url, 30_000, "HEAD");
+    await head.body?.cancel().catch(() => {});
+    if (head.status === 404) return null;
+    if (head.ok) {
+      headOk = true;
+      if (head.url) headUrl = head.url;
+      const rawTag = head.headers.get("etag") ?? head.headers.get("last-modified") ?? "";
+      headCacheBust = rawTag.replace(/^W\//i, "").replace(/^"+|"+$/g, "").trim() || "fresh";
+    } else if (head.status !== 405 && head.status !== 501) {
+      log(`${part} ${target}: HEAD ${url} answered ${head.status}; falling back to GET`);
+    }
+  } catch (e) {
+    log(`${part} ${target}: HEAD ${url} failed (${(e as Error).message}); falling back to GET`);
+  }
+  let result: { status: number; ok: boolean; bytes?: Buffer; finalUrl?: string };
   try {
     result = await downloadBytesRetrying(url, 90_000);
+    if (result.status === 404 && headOk) {
+      const bust = new URL(result.finalUrl || headUrl || url);
+      bust.searchParams.set("cb", headCacheBust);
+      const bustUrl = bust.toString();
+      log(`${part} ${target}: ${url} answered 404 after HEAD 200; retrying with cache-bust`);
+      result = await downloadBytesRetrying(bustUrl, 90_000);
+    }
   } catch (e) {
     log(`${part} ${target}: could not reach ${STORE} (${(e as Error).message})`);
     return null;
@@ -530,18 +560,18 @@ function keptDownload(name: string): string | undefined {
 async function downloadBytesRetrying(
   url: string,
   timeoutMs: number
-): Promise<{ status: number; ok: boolean; bytes?: Buffer }> {
+): Promise<{ status: number; ok: boolean; bytes?: Buffer; finalUrl?: string }> {
   for (let attempt = 1; ; attempt++) {
     try {
       const response = await fetch(url, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
-      if (response.status >= 500 && attempt < 3) {
+      if (response.status >= 500 && response.status !== 501 && attempt < 3) {
         await response.body?.cancel().catch(() => {});
         log(`${url} answered ${response.status}; trying again`);
       } else if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        return { status: response.status, ok: false };
+        return { status: response.status, ok: false, finalUrl: response.url || undefined };
       } else {
-        return { status: response.status, ok: true, bytes: Buffer.from(await response.arrayBuffer()) };
+        return { status: response.status, ok: true, bytes: Buffer.from(await response.arrayBuffer()), finalUrl: response.url || undefined };
       }
     } catch (e) {
       if (attempt === 3) throw e;
@@ -551,12 +581,12 @@ async function downloadBytesRetrying(
   }
 }
 
-/// fetch, again after a dropped connection or a 5xx (up to 3 tries, 2 s apart).
+/// fetch, again after a dropped connection or a retriable 5xx (up to 3 tries, 2 s apart).
 async function fetchRetrying(url: string, timeoutMs: number, method = "GET"): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     try {
       const response = await fetch(url, { method, redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
-      if (response.status < 500 || attempt === 3) return response;
+      if (response.status < 500 || response.status === 501 || attempt === 3) return response;
       log(`${url} answered ${response.status}; trying again`);
     } catch (e) {
       if (attempt === 3) throw e;
@@ -624,9 +654,21 @@ function rustEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 /// The toolchain and the target, installed when missing (rustup does it once per machine).
 function rustTarget(triple: string) {
   const env = rustEnv();
-  const installed = spawnSync("rustup", ["target", "list", "--installed", "--toolchain", TOOLCHAIN], { env, encoding: "utf8" });
-  if (installed.status !== 0) run("rustup", ["toolchain", "install", TOOLCHAIN, "--profile", "minimal"], { env });
-  if (!(installed.stdout ?? "").split("\n").includes(triple)) run("rustup", ["target", "add", "--toolchain", TOOLCHAIN, triple], { env });
+  const rustupHome = process.env.RUSTUP_HOME || join(homedir(), ".rustup");
+  const release = acquire(join(rustupHome, `.comma-install-${TOOLCHAIN}`));
+  try {
+    const rustc = spawnSync("rustup", ["run", TOOLCHAIN, "rustc", "-vV"], { env, encoding: "utf8" });
+    if (rustc.status !== 0) {
+      spawnSync("rustup", ["toolchain", "uninstall", TOOLCHAIN], { env, stdio: ["ignore", process.stderr, process.stderr] });
+      run("rustup", ["toolchain", "install", TOOLCHAIN, "--profile", "minimal"], { env });
+    }
+    const installed = spawnSync("rustup", ["target", "list", "--installed", "--toolchain", TOOLCHAIN], { env, encoding: "utf8" });
+    if (installed.status !== 0 || !(installed.stdout ?? "").split("\n").includes(triple)) {
+      run("rustup", ["target", "add", "--toolchain", TOOLCHAIN, triple], { env });
+    }
+  } finally {
+    release();
+  }
 }
 function cargo(args: string[], cwd: string, extra: Record<string, string>) {
   const env = rustEnv(extra);

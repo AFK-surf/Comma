@@ -2822,25 +2822,31 @@ def main() -> int:
     }
 
     # Execute EVERY scenario to completion and record all results + failures without early exit.
+    suite_t0 = time.monotonic()
     for name, fn in scenario_runners:
         t0 = time.monotonic()
         try:
             details = fn(args.host_bin, args.node_bin, repo_root, run_node, mesh_native)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
             report["scenarios"][name] = {
                 "passed": True,
-                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "elapsed_ms": int(elapsed_ms),
+                "duration_ms": round(elapsed_ms, 1),
                 **details,
             }
             report["passed_scenarios"] += 1
         except Exception as exc:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
             report["scenarios"][name] = {
                 "passed": False,
-                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "elapsed_ms": int(elapsed_ms),
+                "duration_ms": round(elapsed_ms, 1),
                 "error": f"{type(exc).__name__}: {exc}",
                 "traceback": traceback.format_exc(),
             }
             report["failed_scenarios"] += 1
 
+    report["duration_ms"] = round((time.monotonic() - suite_t0) * 1000.0, 1)
     report["passed"] = report["failed_scenarios"] == 0 and report["passed_scenarios"] == len(REQUIRED_SCENARIOS)
     text = json.dumps(report, indent=2) + "\n"
     if args.report:

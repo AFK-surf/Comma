@@ -26,7 +26,15 @@ import {
 } from "@comma/test-utils/native-bridge";
 import { APP_KEYBINDING_SEQUENCE_TIMEOUT_MS } from "@comma/ui/components/settings-shortcut";
 import { toast } from "@comma/ui/components/toast";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import * as analyticsClient from "../analytics/client";
 import type { CommaApiSessionTransport } from "../session/controller";
 import { AppSettingsRoute } from "../components/AppSettingsRoute";
@@ -1773,6 +1781,33 @@ describe("AppSettingsRoute", () => {
     renderSettings({ ...defaultAuth(), isGuest: true, userId: "usr_guest" });
     expect(screen.queryByText("Replay onboarding")).toBeNull();
   });
+
+  it.each([
+    ["en", "Keyboard shortcuts", "Clear shortcut"],
+    ["zh-CN", "键盘快捷键", "清除快捷键"],
+  ] as const)(
+    "names both shortcut clear buttons in %s",
+    async (locale, category, clear) => {
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      localStorage.setItem(
+        commaClientSettingsStorageKey,
+        JSON.stringify({ ...defaultCommaClientSettings, localePreference: locale })
+      );
+      renderSettings();
+      await user.click(screen.getByRole("button", { name: category }));
+      await flush();
+      for (const id of ["keyboard.open-comma", "keyboard.go-inbox"]) {
+        const row = setting(id);
+        await user.click(row.getByRole("button"));
+        const button = row.getByRole("button", { name: clear });
+        expect(button).toHaveAttribute("title", clear);
+        expect(button).toHaveAttribute("aria-label", clear);
+        await user.keyboard("{Escape}");
+      }
+    }
+  );
 
   it("customizes general shortcuts and can reset them to defaults", async () => {
     renderSettings();

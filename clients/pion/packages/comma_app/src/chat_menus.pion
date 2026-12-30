@@ -193,7 +193,7 @@ fn link_under(w : view::View, runs : Array[text::Run], x : Double, y : Double) -
 pub fn link_menu_act(m : comma_app_state::AppModel, url : String, what : String) -> Unit {
   match what {
     "open-external-browser" => m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
-    "open-in-comma" => m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
+    "open-in-comma" => m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenInComma(url, "")))
     "copy-link" => {
       ui::clipboard_set(url)
       m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
@@ -468,11 +468,11 @@ fn ChatMenus::open_in_whiteboard(
   is_video~ : Bool = false,
   duration_ms~ : Int = 0,
   source? : comma_app_state::FlightSource,
-) -> Unit {
+) -> String {
   let m = self.model
   let target_task = match self.whiteboard_target_task(x) {
     Some(t) => t
-    None => return
+    None => return ""
   }
   let src_conv = if self.thread == "home" {
     let hc = signals::untracked(fn() { m.more.home_conversation.get() })
@@ -492,7 +492,7 @@ fn ChatMenus::open_in_whiteboard(
   }
   let blob_uuid = signals::untracked(fn() { m.chat_file_blob_uuid_by_key(x.key) })
   let now = signals::untracked(fn() { m.ask_now() })
-  let _ = m.open_or_focus_media_in_board(
+  m.open_or_focus_media_in_board(
     target_task,
     x.name,
     fpath,
@@ -529,7 +529,7 @@ fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu,
                 _ => (0, 0)
               }
           }
-          self.open_in_whiteboard(x, nw, nh)
+          let _ = self.open_in_whiteboard(x, nw, nh)
         }
         "copy" =>
           self.whole_picture(x, fn(got : Option[(Bytes, String)]) {
@@ -547,7 +547,15 @@ fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu,
 
 // Video `x`'s menu: Add to context, Open in Whiteboard (when eligible), Copy (the whole file, where the host puts files on the clipboard, a Mac or Windows: `canCopyFile`) and Copy Current
 // Frame, the frame shown as the menu opens (`captureVideoFrame`).
-fn ChatMenus::video_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu, x : ChatMedia, media : player::Media, copy_frame : (ui::NativeView, Double) -> Unit) -> Unit {
+fn ChatMenus::video_menu(
+  self : ChatMenus,
+  place : MenuPlace,
+  ev : view::Menu,
+  x : ChatMedia,
+  media : player::Media,
+  copy_frame : (ui::NativeView, Double) -> Unit,
+  on_whiteboard_open? : (String, ChatMedia) -> Unit,
+) -> Unit {
   let m = self.model
   let (at, shown) = video_frame_shown(media)
   let wb_label = if self.opens_in_whiteboard(x) { msg("image_context_add_to_whiteboard") } else { "" }
@@ -556,8 +564,12 @@ fn ChatMenus::video_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu, x
       match (what, shown) {
         ("add-to-context", _) => self.attach(x, failed="video_context_attach_failed")
         ("add-to-whiteboard", _) if self.opens_in_whiteboard(x) => {
-          let dur_ms = (media.status().duration * 1000.0).to_int()
-          self.open_in_whiteboard(x, 1280, 720, is_video=true, duration_ms=if dur_ms > 0 { dur_ms } else { 0 })
+          let (nw, nh, dur_ms) = wb_video_metrics_from_status(media.status())
+          let bid = self.open_in_whiteboard(x, nw, nh, is_video=true, duration_ms=dur_ms)
+          match on_whiteboard_open {
+            Some(cb) if bid != "" => cb(bid, x)
+            _ => ()
+          }
         }
         ("copy", _) => {
           if !self.copied.contains(x.key) {

@@ -11,6 +11,10 @@ vi.mock("google-auth-library", () => ({
 }));
 
 const query = "comma-staging-comma-product/429/B";
+const relayOutcomeQuery =
+  /^sum by \(variant, platform, outcome\) \(increase\(comma_product_client_relay_sessions_total\{[^}]+\}\[24h\]\)\) > 0$/;
+const relayOutcomes = "comma-staging-comma-product/428/24h-outcome";
+
 const samples = [
   {
     metric: {
@@ -99,9 +103,12 @@ describe("Grafana smoke stdout", () => {
 
   it("prints 24h outcomes and drops when short-window series omit silent closes", async () => {
     const fixture = (expression: string) => {
-      if (expression.startsWith("sum by (outcome) (increase(comma_product_client_relay_sessions_total") &&
-          expression.endsWith("[24h]))")) {
-        return [{ metric: { outcome: "closed_silent" }, value: [1, "7"] }];
+      if (relayOutcomeQuery.test(expression)) {
+        return [
+          { metric: { variant: "pion", platform: "macos", outcome: "registered" }, value: [1, "13"] },
+          { metric: { variant: "electron", platform: "macos", outcome: "registered" }, value: [1, "11"] },
+          { metric: { variant: "pion", platform: "macos", outcome: "closed_silent" }, value: [1, "7"] },
+        ];
       }
       if (expression.startsWith("sum by (reason) (increase(comma_product_client_relay_drops_total") &&
           expression.endsWith("[24h]))")) {
@@ -124,8 +131,10 @@ describe("Grafana smoke stdout", () => {
       line.startsWith(`${prefix}429/24h-`) || line === `${prefix}428/A\tomitted=52`,
     )).toEqual([
       `${prefix}428/A\tomitted=52`,
-      `${prefix}428/24h-outcome\tstatus=success\tcount=1\trequired=false`,
-      `${prefix}428/24h-outcome\toutcome="closed_silent"\tvalue=7`,
+      `${relayOutcomes}\tstatus=success\tcount=3\trequired=false`,
+      `${relayOutcomes}\tvariant="pion"\tplatform="macos"\toutcome="registered"\tvalue=13`,
+      `${relayOutcomes}\tvariant="electron"\tplatform="macos"\toutcome="registered"\tvalue=11`,
+      `${relayOutcomes}\tvariant="pion"\tplatform="macos"\toutcome="closed_silent"\tvalue=7`,
       `${prefix}429/24h-drops\tstatus=success\tcount=2\trequired=false`,
       `${prefix}429/24h-drops\treason="rate_limit"\tvalue=18`,
       `${prefix}429/24h-drops\treason="mailbox_full"\tvalue=2`,
@@ -136,5 +145,16 @@ describe("Grafana smoke stdout", () => {
         `${prefix}${ref}\tworkload="comma"\tvalue=0`,
       ]);
     }
+  });
+
+  it("passes when the 24h relay outcome filter leaves no series", async () => {
+    const lines = await smokeOutput(["--print-values"], undefined, (expression) =>
+      relayOutcomeQuery.test(expression) ? [] : [{ value: [1, "0"] }],
+    );
+
+    expect(lines.filter((line) => line.startsWith(`${relayOutcomes}\t`))).toEqual([
+      `${relayOutcomes}\tstatus=success\tcount=0\trequired=false`,
+    ]);
+    expect(process.exitCode).toBeUndefined();
   });
 });

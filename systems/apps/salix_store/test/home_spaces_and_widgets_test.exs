@@ -89,6 +89,7 @@ defmodule SalixStore.HomeSpacesAndWidgetsTest do
     assert length(widgets) == 1
     assert hd(widgets)["kind"] == "builtin"
     assert hd(widgets)["builtin_type"] == "meetings"
+    assert hd(widgets)["seed_key"] == "builtin:meetings"
     assert hd(widgets)["size"] == "large"
   end
 
@@ -285,7 +286,7 @@ defmodule SalixStore.HomeSpacesAndWidgetsTest do
         "schedule_id" => "sched_xyz"
       })
 
-    assert w2["size"] == "regular"
+    assert w2["size"] == "small"
 
     # Save persistent user interaction records keyed by widget_id
     {:ok, %{records: recs}} =
@@ -1018,11 +1019,26 @@ defmodule SalixStore.HomeSpacesAndWidgetsTest do
 
     {:ok, w2_sched} =
       HomeWidgets.update(ws, w2["id"], %{
-        "loop_id" => "loop_promote_2",
         "schedule_id" => "sched_promote_2"
       })
 
     assert w2_sched["kind"] == "schedule_ui"
+
+    # Binding both a live Loop and a live Schedule on one widget is rejected atomically
+    assert {:error, :already_bound} =
+             HomeWidgets.update(ws, w2["id"], %{
+               "loop_id" => "loop_promote_2",
+               "schedule_id" => "sched_promote_2"
+             })
+
+    assert {:error, :already_bound} =
+             HomeWidgets.create(ws, %{
+               "space_id" => def_sp["id"],
+               "kind" => "custom_ui",
+               "title" => "Dual Source Rejected",
+               "loop_id" => "loop_both_3",
+               "schedule_id" => "sched_both_3"
+             })
 
     # 2) Declarative cards carrying ui_ref or ui_payload MUST stay kind="custom_ui"
     ph1 = "hwg_55555555-5555-4555-8555-555555555501"
@@ -1073,17 +1089,25 @@ defmodule SalixStore.HomeSpacesAndWidgetsTest do
 
     ui_ref3 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3"
 
+    assert {:error, :already_bound} =
+             HomeWidgets.register_and_pin_view(
+               ws,
+               ui_ref3,
+               payload,
+               %{"loop_id" => "loop_both_3", "schedule_id" => "sched_both_3"},
+               prevalidated: true
+             )
+
     {:ok, created_sched, nil} =
       HomeWidgets.register_and_pin_view(
         ws,
         ui_ref3,
         payload,
-        %{"loop_id" => "loop_both_3", "schedule_id" => "sched_both_3"},
+        %{"schedule_id" => "sched_both_3"},
         prevalidated: true
       )
 
     assert created_sched["kind"] == "custom_ui"
-    assert created_sched["loop_id"] == "loop_both_3"
     assert created_sched["schedule_id"] == "sched_both_3"
   end
 
@@ -1984,9 +2008,339 @@ defmodule SalixStore.HomeSpacesAndWidgetsTest do
     by_id = Map.new(all, &{&1["id"], {&1["sort_order"], &1["col"], &1["size"]}})
 
     # New regular at (0, 0); hero large shifts to row 1 occupying [0, 1]; both row-1 regulars must shift past large to row 2!
-    assert by_id[new_reg["id"]] == {0, 0, "regular"}
+    assert by_id[new_reg["id"]] == {0, 0, "small"}
     assert by_id[w_large["id"]] == {1, 0, "large"}
-    assert by_id[w_r0["id"]] == {2, 0, "regular"}
-    assert by_id[w_r1["id"]] == {2, 1, "regular"}
+    assert by_id[w_r0["id"]] == {2, 0, "small"}
+    assert by_id[w_r1["id"]] == {2, 1, "small"}
+  end
+
+  test "supports small, medium (2x1), and large (2x2) with legacy regular alias and 2-col collision evacuation" do
+    ws = "ws_three_sizes_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    {:ok, layout} = HomeWidgets.get_layout(ws)
+    [space | _] = layout["spaces"]
+
+    # Legacy "regular" alias normalizes to "small"
+    {:ok, w_legacy} =
+      HomeWidgets.create(ws, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "size" => "regular",
+        "title" => "Legacy Regular"
+      })
+
+    assert w_legacy["size"] == "small"
+
+    # Explicit "small" + "medium" + "large"
+    {:ok, w_small} =
+      HomeWidgets.create(ws, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "size" => "small",
+        "title" => "Small Tile"
+      })
+
+    assert w_small["size"] == "small"
+
+    {:ok, w_medium} =
+      HomeWidgets.create(ws, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "size" => "medium",
+        "title" => "Medium Wide Tile"
+      })
+
+    assert w_medium["size"] == "medium"
+    assert w_medium["sort_order"] == 0
+    assert w_medium["col"] == 0
+
+    {:ok, w_large} =
+      HomeWidgets.create(ws, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "size" => "large",
+        "title" => "Large Square Tile"
+      })
+
+    assert w_large["size"] == "large"
+    assert w_large["sort_order"] == 0
+    assert w_large["col"] == 0
+
+    # Reorder mixed small + medium + large without collisions (medium & large normalize col -> 0)
+    {:ok, reordered} =
+      HomeWidgets.reorder(ws, [
+        %{
+          "id" => w_medium["id"],
+          "space_id" => space["id"],
+          "sort_order" => 0,
+          "col" => 1,
+          "size" => "medium"
+        },
+        %{
+          "id" => w_small["id"],
+          "space_id" => space["id"],
+          "sort_order" => 1,
+          "col" => 0,
+          "size" => "small"
+        },
+        %{
+          "id" => w_legacy["id"],
+          "space_id" => space["id"],
+          "sort_order" => 1,
+          "col" => 1,
+          "size" => "regular"
+        },
+        %{
+          "id" => w_large["id"],
+          "space_id" => space["id"],
+          "sort_order" => 2,
+          "col" => 1,
+          "size" => "large"
+        }
+      ])
+
+    by_id = Map.new(reordered, &{&1["id"], {&1["sort_order"], &1["col"], &1["size"]}})
+    assert by_id[w_medium["id"]] == {0, 0, "medium"}
+    assert by_id[w_small["id"]] == {1, 0, "small"}
+    assert by_id[w_legacy["id"]] == {1, 1, "small"}
+    assert by_id[w_large["id"]] == {2, 0, "large"}
+
+    # Invalid size still rejected with clear message
+    assert {:error, {:invalid_field, "size", _}} =
+             HomeWidgets.update(ws, w_small["id"], %{"size" => "giant"})
+  end
+
+  test "get_layout dismissed_loop_conversation_ids is deterministically ordered by most recently archived" do
+    ws = unique_ws()
+    {:ok, [sp]} = HomeSpaces.list(ws)
+
+    {:ok, w_old} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "loop_ui",
+        "title" => "Older Dismissed",
+        "source_conversation_id" => "cnv1_dismiss_old"
+      })
+
+    {:ok, w_new} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "loop_ui",
+        "title" => "Newer Dismissed",
+        "source_conversation_id" => "cnv1_dismiss_new"
+      })
+
+    Repo.query!(
+      "UPDATE home_widgets SET archived_at = $1, updated_at = $1 WHERE id = $2",
+      [1_700_000_001_000, w_old["id"]]
+    )
+
+    Repo.query!(
+      "UPDATE home_widgets SET archived_at = $1, updated_at = $1 WHERE id = $2",
+      [1_700_000_009_000, w_new["id"]]
+    )
+
+    {:ok, layout} = HomeWidgets.get_layout(ws)
+    assert layout["dismissed_loop_conversation_ids"] == ["cnv1_dismiss_new", "cnv1_dismiss_old"]
+  end
+
+  test "legacy dual-source widget remains updatable/restorable, explicit dual-source (even ended) is rejected, and dead loop cleanup clears matching source_conversation_id" do
+    ws = unique_ws()
+    {:ok, [sp]} = HomeSpaces.list(ws)
+    now = SystemsClock.system_time(:millisecond)
+
+    live_loop_id = "lop1_legacy_live_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    ended_loop_id = "lop1_dead_clr_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    ended_conv_id = "cnv1_dead_clr_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    live_sched_id = "sch1_legacy_live_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _} =
+      SalixStore.Loops.create(%{
+        "id" => live_loop_id,
+        "tenant_id" => "ten_legacy",
+        "group_id" => ws,
+        "agent_id" => "agt_legacy",
+        "session_id" => "ses_legacy",
+        "name" => "Live Legacy Loop",
+        "trigger" => %{"every_minutes" => 15},
+        "status" => "active",
+        "config" => %{},
+        "created_at" => now,
+        "updated_at" => now
+      })
+
+    {:ok, _} =
+      SalixStore.Loops.create(%{
+        "id" => ended_loop_id,
+        "tenant_id" => "ten_legacy",
+        "group_id" => ws,
+        "agent_id" => "agt_legacy",
+        "session_id" => "ses_legacy",
+        "task_conversation_id" => ended_conv_id,
+        "name" => "Ended Loop",
+        "trigger" => %{"every_minutes" => 15},
+        "status" => "ended",
+        "ended_at" => now - 1_000,
+        "ended_reason" => "max_runs",
+        "config" => %{},
+        "created_at" => now - 5_000,
+        "updated_at" => now - 1_000
+      })
+
+    seed_schedule!(ws, live_sched_id)
+
+    # 1. Explicit dual-source creation is rejected even when the Loop is already ended
+    assert {:error, :already_bound} =
+             HomeWidgets.create(ws, %{
+               "space_id" => sp["id"],
+               "kind" => "custom_ui",
+               "title" => "Explicit Contradiction",
+               "loop_id" => ended_loop_id,
+               "schedule_id" => live_sched_id
+             })
+
+    # 2. Legacy pre-existing dual-source widget allows content updates and soft-delete + Undo restore
+    {:ok, w_legacy} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Legacy Dual Card",
+        "loop_id" => live_loop_id
+      })
+
+    Repo.query!(
+      "UPDATE home_widgets SET schedule_id = $1 WHERE workspace_id = $2 AND id = $3",
+      [live_sched_id, ws, w_legacy["id"]]
+    )
+
+    assert {:ok, updated_legacy} =
+             HomeWidgets.update(ws, w_legacy["id"], %{"title" => "Legacy Renamed"})
+
+    assert updated_legacy["title"] == "Legacy Renamed"
+    assert updated_legacy["loop_id"] == live_loop_id
+    assert updated_legacy["schedule_id"] == live_sched_id
+
+    assert {:ok, _} = HomeWidgets.delete_with_meta(ws, w_legacy["id"])
+
+    assert {:ok, restored_legacy} =
+             HomeWidgets.create(ws, %{
+               "id" => w_legacy["id"],
+               "space_id" => sp["id"],
+               "kind" => "custom_ui",
+               "title" => "Legacy Renamed",
+               "loop_id" => live_loop_id,
+               "schedule_id" => live_sched_id
+             })
+
+    assert restored_legacy["loop_id"] == live_loop_id
+    assert restored_legacy["schedule_id"] == live_sched_id
+
+    # 3. Attaching live schedule on a widget carrying an ended Loop clears both loop_id and matching source_conversation_id
+    {:ok, w_dead_loop} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Dead Loop Takeover",
+        "loop_id" => ended_loop_id,
+        "source_conversation_id" => ended_conv_id
+      })
+
+    assert {:ok, cleaned} =
+             HomeWidgets.update(ws, w_dead_loop["id"], %{"schedule_id" => live_sched_id})
+
+    assert cleaned["schedule_id"] == live_sched_id
+    assert is_nil(cleaned["loop_id"])
+    assert is_nil(cleaned["source_conversation_id"])
+
+    assert {:ok, %{"loop_id" => nil, "source_conversation_id" => nil}} =
+             HomeWidgets.get(ws, w_dead_loop["id"])
+
+    # 4. Legacy dual-source widget allows update/pin_working_placeholder passing unchanged loop_id
+    assert {:ok, unchanged_legacy} =
+             HomeWidgets.update(ws, w_legacy["id"], %{
+               "loop_id" => live_loop_id,
+               "title" => "Legacy Unchanged Loop"
+             })
+
+    assert unchanged_legacy["loop_id"] == live_loop_id
+    assert unchanged_legacy["schedule_id"] == live_sched_id
+
+    assert {:ok, pinned_legacy} =
+             HomeWidgets.pin_working_placeholder(ws, w_legacy["id"], %{
+               "loop_id" => live_loop_id,
+               "title" => "Legacy Pinned Unchanged Loop"
+             })
+
+    assert pinned_legacy["loop_id"] == live_loop_id
+    assert pinned_legacy["schedule_id"] == live_sched_id
+
+    # 5. Live Schedule widget rejects explicit update adding an ended loop_id (:already_bound)
+    {:ok, w_live_sched} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Live Sched Rejects Ended Loop",
+        "schedule_id" => live_sched_id
+      })
+
+    assert {:error, :already_bound} =
+             HomeWidgets.update(ws, w_live_sched["id"], %{"loop_id" => ended_loop_id})
+
+    # 6. Explicit detach (loop_id: nil alone OR loop_id: nil + schedule_id: live_sched_id) clears matching source_conversation_id in return value AND DB
+    live_conv_1 = "cnv1_detach_1_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    live_loop_1 = "lop1_detach_1_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _} =
+      SalixStore.Loops.create(%{
+        "id" => live_loop_1,
+        "tenant_id" => "ten_legacy",
+        "group_id" => ws,
+        "agent_id" => "agt_legacy",
+        "session_id" => "ses_legacy",
+        "task_conversation_id" => live_conv_1,
+        "name" => "Detach Loop 1",
+        "trigger" => %{"every_minutes" => 15},
+        "status" => "active",
+        "config" => %{},
+        "created_at" => now,
+        "updated_at" => now
+      })
+
+    {:ok, w_detach_swap} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Detach And Swap",
+        "loop_id" => live_loop_1,
+        "source_conversation_id" => live_conv_1
+      })
+
+    assert {:ok, swapped} =
+             HomeWidgets.update(ws, w_detach_swap["id"], %{
+               "loop_id" => nil,
+               "schedule_id" => live_sched_id
+             })
+
+    assert is_nil(swapped["loop_id"])
+    assert swapped["schedule_id"] == live_sched_id
+    assert is_nil(swapped["source_conversation_id"])
+
+    assert {:ok, %{"loop_id" => nil, "source_conversation_id" => nil}} =
+             HomeWidgets.get(ws, w_detach_swap["id"])
+
+    {:ok, w_detach_only} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Detach Only",
+        "loop_id" => live_loop_1,
+        "source_conversation_id" => live_conv_1
+      })
+
+    assert {:ok, detached_only} = HomeWidgets.update(ws, w_detach_only["id"], %{"loop_id" => nil})
+    assert is_nil(detached_only["loop_id"])
+    assert is_nil(detached_only["source_conversation_id"])
+
+    assert {:ok, %{"loop_id" => nil, "source_conversation_id" => nil}} =
+             HomeWidgets.get(ws, w_detach_only["id"])
   end
 end

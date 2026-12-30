@@ -1,0 +1,130 @@
+///| Core types, protocol constants, and error variants for `comma_airdrop`.
+///| Pure Pion cleanroom implementation of the AirDrop wire protocol (HTTP/1.1 + bplist00 + dvzip/cpio.gz).
+
+pub let AIRDROP_SERVICE_TYPE : String = "_airdrop._tcp"
+pub let AIRDROP_DOMAIN : String = "local."
+pub let AIRDROP_FLAGS_DEFAULT : UInt = 137U // 0x89: URLs (bit 0) | Discover/Ask/Upload (bit 3) | dvzip (bit 7)
+pub let AIRDROP_FLAG_URL : UInt = 1U
+
+pub let MAX_HEADER_BYTES : Int = 16384 // 16 KiB
+pub let MAX_CONTROL_BODY_BYTES : Int = 16777216 // 16 MiB
+pub let MAX_UPLOAD_BYTES : Int64 = 10737418240L // 10 GiB
+pub let MAX_SEND_TOTAL_BYTES : Int64 = 1073741824L // 1 GiB
+pub let MAX_ITEMS_PER_OFFER : Int = 50
+pub let MAX_PENDING_APPROVALS : Int = 4
+pub let MAX_APPROVED_OFFERS : Int = 4
+pub let MAX_ARCHIVE_ENTRIES : Int = 100000
+pub let MAX_DVZIP_BLOCK_BYTES : Int = 16777216 // 16 MiB
+
+pub let APPROVAL_TIMEOUT_MS : Int64 = 25000L
+pub let TRANSFER_TIMEOUT_MS : Int64 = 300000L
+pub let IDLE_READ_TIMEOUT_MS : Int64 = 60000L
+pub let DVZIP_TAIL_IDLE_TIMEOUT_MS : Int64 = 1500L
+
+pub let FIND_SCAN_WINDOW_MS : Int64 = 5000L
+pub let FIND_HARD_DEADLINE_MS : Int64 = 25000L
+pub let FIND_DISCOVER_TIMEOUT_MS : Int64 = 3000L
+pub let FIND_MAX_PEERS : Int = 64
+pub let FIND_MAX_CONCURRENT : Int = 4
+pub let PROGRESS_THROTTLE_MS : Int64 = 1000L
+
+pub enum AirDropError {
+  PeerBadCertificate(String)
+  Unsupported
+  Timeout
+  Declined
+  Unauthorized
+  InvalidProtocol(String)
+  InvalidLink(String)
+  Unprocessable(String)
+  SizeLimitExceeded(String)
+  UnsupportedMediaType(String)
+  Io(String)
+  Cancelled
+}
+
+pub fn AirDropError::to_string(self : AirDropError) -> String {
+  match self {
+    AirDropError::PeerBadCertificate(msg) => "peer rejected TLS certificate: " + msg
+    AirDropError::Unsupported => "AirDrop is unsupported on this platform"
+    AirDropError::Timeout => "AirDrop operation timed out"
+    AirDropError::Declined => "transfer declined by peer"
+    AirDropError::Unauthorized => "transfer not authorized"
+    AirDropError::InvalidProtocol(msg) => "invalid AirDrop protocol message: " + msg
+    AirDropError::InvalidLink(msg) => "invalid link URL: " + msg
+    AirDropError::Unprocessable(msg) => "unprocessable AirDrop request: " + msg
+    AirDropError::SizeLimitExceeded(msg) => "size limit exceeded: " + msg
+    AirDropError::UnsupportedMediaType(msg) => "unsupported media type: " + msg
+    AirDropError::Io(msg) => "I/O error: " + msg
+    AirDropError::Cancelled => "operation cancelled"
+  }
+}
+
+pub struct PeerIdentity {
+  pub cert_der : Bytes
+  pub x963_private_key : Bytes
+  pub public_key : Bytes
+  pub cert_sha256 : String
+}
+
+pub struct DiscoveredService {
+  pub id : String
+  pub host : String
+  pub port : Int
+  pub interface_name : String
+  pub flags : UInt
+}
+
+pub struct DiscoveredPeer {
+  pub id : String
+  pub name : Option[String]
+  pub model : Option[String]
+  pub flags : UInt
+  pub error : Option[String]
+}
+
+pub struct AskFileItem {
+  pub file_name : String
+  pub file_bom_path : String
+  pub is_directory : Bool
+  pub file_size : Int64
+  pub file_type : String
+}
+
+pub struct Offer {
+  pub request_id : String
+  pub transfer_id : String
+  pub peer_cert_sha256 : String
+  pub sender_name : String
+  pub sender_model : String
+  pub sender_id : String
+  pub bundle_id : String
+  pub files : ImmArray[AskFileItem]
+  pub links : ImmArray[String]
+  pub created_at_ms : Int64
+}
+
+pub enum ReceiverEvent {
+  Listening(Int, String)
+  ApprovalRequested(String, String, Array[AskFileItem], Int, Array[String])
+  TransferProgress(String, Double, Int64, Int64, Bool, String)
+  TransferSaved(String, Array[String], Bool)
+  TransferWarning(String, String)
+  TransferFailed(String, String)
+  Error(String)
+}
+
+pub enum SenderEvent {
+  Peer(DiscoveredPeer)
+  ScanCompleted(Int, Bool)
+  Progress(String)
+  TransferProgress(Double, Int64, Int64)
+  SendCompleted(String)
+  OperationFailed(String)
+}
+
+pub enum ApprovalDecision {
+  Accept
+  Decline
+  TimedOut
+}

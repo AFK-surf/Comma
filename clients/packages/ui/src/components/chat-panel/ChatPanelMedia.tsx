@@ -273,7 +273,7 @@ export const ChatPanelImage = ({
   onCopy,
   onContextMenu,
   onOpenWhiteboard,
-  previewTitle = "Generated image preview",
+  previewTitle,
   showCopyButton = true,
   src,
 }: ChatPanelImageProps) => {
@@ -319,7 +319,7 @@ export const ChatPanelImage = ({
     <>
       <figure className={cx("chat-panel-image", className)} {...keyboardFocusMotion}>
         <button
-          aria-label="Preview generated image"
+          aria-label={messages.ui_preview_generated_image()}
           className="chat-panel-image-preview-trigger"
           {...buttonPressFeedback}
           onClick={openPreview}
@@ -404,7 +404,7 @@ export const ChatPanelImage = ({
         isOpen={previewOpen}
         onOpenChange={setPreviewOpen}
         returnFocusRef={previewTriggerRef}
-        title={previewTitle}
+        title={previewTitle ?? messages.media_generated_image_preview()}
       >
         <div className="chat-panel-media-preview-stage" data-media-kind="image">
           {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- The displayed image owns its context menu. */}
@@ -479,7 +479,7 @@ export const ChatPanelVideo = ({
   download,
   duration,
   poster,
-  previewTitle = "Generated video preview",
+  previewTitle: suppliedPreviewTitle,
   sourceKey,
   src,
   crossOrigin,
@@ -488,6 +488,7 @@ export const ChatPanelVideo = ({
   overlay,
 }: ChatPanelVideoProps) => {
   const messages = useCommaMessages();
+  const previewTitle = suppliedPreviewTitle ?? messages.media_generated_video_preview();
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewInstantMotion, setPreviewInstantMotion] = useState(false);
   const suppliedAspectRatio = normalizeVideoAspectRatio(aspectRatio);

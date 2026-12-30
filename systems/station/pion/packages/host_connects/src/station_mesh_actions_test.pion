@@ -1,0 +1,1393 @@
+// Comprehensive tests for KR3 Batch 2a-2B (`station_mesh_actions.pion`, routes 14/17-17/17):
+// - `POST /threads/:id/archive` & `DELETE /threads/:id/archive` (+ `POST|DELETE /sessions/:key/archive`)
+//   including `requireFinished: true` 409, active turn interrupt on archive, `.jsonl.zst` file_away/restore,
+//   `task_index` updates, standalone thread unarchive bringing back archived member sessions, and cross-host 404.
+// - `POST /sessions/:key/settings` & `POST /sessions/:key/stop`:
+//   runtime/profile/model/effort/fast validation, strict host/workspace profile isolation (zero borrowed leak),
+//   runtime switch preserving `runtime_sessions`, busy 400, active turn stop + idle stop, read-only 403, cross-host 404.
+// - `POST /threads/:id/run`:
+//   local branch updating home session runtime/model/effort + returning `threadView` (with & without `cloud.json`),
+//   cross-station branch validating invalid `runtime` -> 400 before explicit `501 cross_station_move_not_implemented`,
+//   non-Comma surface -> 400, cross-host -> 404.
+// - `GET /events` (`poll_ms = 0`) real SSE push verification on archive, unarchive, settings, and run.
+
+import "base_codec"
+import "fs"
+import "json"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+import "station_sys"
+import "station_tasks_core"
+
+fn ma_setup_dir(w : World, tag : String) -> String {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-actions-2a2b-" + tag + "-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  assert(station_sys::mkdir_p(fs::join(tmp, "connector/instances")), "mkdir instances")
+  assert(
+    fs::write_file(
+      w,
+      fs::join(tmp, "connector/instances/inst-a.json"),
+      "{\"comma\":{\"workspace_id\":\"ws-a\"}}".to_bytes(),
+    ) is Ok(_),
+    "write inst-a",
+  )
+  assert(
+    fs::write_file(
+      w,
+      fs::join(tmp, "connector/instances/inst-b.json"),
+      "{\"comma\":{\"workspace_id\":\"ws-b\"}}".to_bytes(),
+    ) is Ok(_),
+    "write inst-b",
+  )
+  let cfg = "{\"profiles\":[{\"id\":\"p-codex-a\",\"name\":\"Codex A\",\"credential\":\"machine\",\"runtime\":\"codex\",\"runtimes\":[\"codex\"],\"model\":\"gpt-5\",\"models\":[\"gpt-5\",\"gpt-5-mini\"],\"workspaces\":[\"ws-a\"]},{\"id\":\"p-codex-a2\",\"name\":\"Codex A2\",\"credential\":\"machine\",\"runtime\":\"codex\",\"runtimes\":[\"codex\"],\"model\":\"gpt-5-mini\",\"models\":[\"gpt-5\",\"gpt-5-mini\"],\"workspaces\":[\"ws-a\"]},{\"id\":\"p-claude-a\",\"name\":\"Claude A\",\"credential\":\"api_key\",\"source\":\"anthropic\",\"key\":\"sk-ant-test-2a2b\",\"runtime\":\"claude\",\"runtimes\":[\"claude\"],\"model\":\"claude-sonnet\",\"models\":[\"claude-sonnet\",\"claude-opus\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-a\"}},{\"id\":\"p-codex-b\",\"name\":\"Codex B\",\"credential\":\"machine\",\"runtime\":\"codex\",\"runtimes\":[\"codex\"],\"model\":\"gpt-5\",\"models\":[\"gpt-5\"],\"workspaces\":[\"ws-b\"]}]}"
+  assert(fs::write_file(w, fs::join(tmp, "config.json"), cfg.to_bytes()) is Ok(_), "write config.json")
+  tmp
+}
+
+fn ma_query_session_fields(data_dir : String, key : String) -> (String, String, Int64, String, String, String, Int64, Int64) {
+  let db = match sql_db::Db::attach(fs::join(data_dir, "station.db"), wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach failed: " + e.message)
+  }
+  let mut runtime = ""
+  let mut profile = ""
+  let mut pinned = 0L
+  let mut model = ""
+  let mut effort = ""
+  let mut fast_s = "null"
+  let mut archived_at = 0L
+  let mut shown_at = 0L
+  let _ = db.each_row_args(
+    "SELECT runtime, profile, profile_pinned, IFNULL(model, ''), IFNULL(effort, ''), CASE WHEN fast IS NULL THEN 'null' WHEN fast = 0 THEN 'false' ELSE 'true' END, IFNULL(archived_at, 0), IFNULL(shown_at, 0) FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      runtime = cur.str(0)
+      profile = cur.str(1)
+      pinned = cur.raw_i64(2)
+      model = cur.str(3)
+      effort = cur.str(4)
+      fast_s = cur.str(5)
+      archived_at = cur.raw_i64(6)
+      shown_at = cur.raw_i64(7)
+    },
+  )
+  let _ = db.close()
+  (runtime, profile, pinned, model, effort, fast_s, archived_at, shown_at)
+}
+
+fn ma_query_task_index_status(data_dir : String, tid : Int64) -> String {
+  let db = match sql_db::Db::attach(fs::join(data_dir, "station.db"), wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach failed: " + e.message)
+  }
+  let mut raw = ""
+  let _ = db.each_row_args(
+    "SELECT json FROM task_index WHERE thread = ? AND removed = 0 LIMIT 1",
+    [sql_db::SqlArg::I64(tid)],
+    fn(cur : sql_db::RowCursor) { raw = cur.str(0) },
+  )
+  let _ = db.close()
+  match json::parse(raw) {
+    Ok(doc) => json_get_str(doc, "status").unwrap_or("")
+    Err(_) => ""
+  }
+}
+
+test "Batch 2a-2B 1: archive/unarchive requireFinished 409, archive/restore roundtrip, session archive, standalone & cross-host 404" (
+  w : World,
+) {
+  let tmp = ma_setup_dir(w, "archive")
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  // 1. Create a session + thread on salix:inst-a.
+  let (st_c, body_c, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "member", "{\"runtime\":\"codex\",\"title\":\"Archive Test\"}"),
+    ),
+  )
+  assert(st_c == 200, "POST /sessions expected 200, got " + st_c.to_string() + " " + body_c)
+  let made = mw_decode_made(body_c)
+
+  // 2. Post one message so entries exist to be filed away into `.jsonl.zst` and restored.
+  let (st_m, body_m, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(2L, "POST", "/threads/" + made.thread.to_string() + "/messages", Some("salix:inst-a"), "member", "{\"text\":\"hello archive\"}"),
+    ),
+  )
+  assert(st_m == 200, "POST message expected 200, got " + st_m.to_string() + " " + body_m)
+  assert(ma_query_task_index_status(tmp, made.thread) == "in_progress", "initial task status must be in_progress")
+
+  // 3. `POST /threads/:id/archive` with `requireFinished: true` while `in_progress` -> 409!
+  let (st_409, body_409, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(3L, "POST", "/threads/" + made.thread.to_string() + "/archive", Some("salix:inst-a"), "member", "{\"requireFinished\":true}"),
+    ),
+  )
+  assert(st_409 == 409, "requireFinished:true on in_progress must return 409, got " + st_409.to_string() + " " + body_409)
+  assert(body_409.contains("Task cannot be archived: not_finished"), "unexpected 409 body: " + body_409)
+
+  // 4. Cross-host archive -> 404.
+  let (st_xh_t, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(4L, "POST", "/threads/" + made.thread.to_string() + "/archive", Some("salix:inst-b"), "member", "{}"),
+    ),
+  )
+  assert(st_xh_t == 404, "cross-host POST /threads/:id/archive must return 404, got " + st_xh_t.to_string())
+  let (st_xh_s, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(5L, "POST", "/sessions/" + made.key + "/archive", Some("salix:inst-b"), "member", "{}"),
+    ),
+  )
+  assert(st_xh_s == 404, "cross-host POST /sessions/:key/archive must return 404, got " + st_xh_s.to_string())
+
+  // 5. Read-only viewer -> 403.
+  let (st_ro, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(6L, "POST", "/threads/" + made.thread.to_string() + "/archive", Some("salix:inst-a"), "viewer", "{}"),
+    ),
+  )
+  assert(st_ro == 403, "readonly POST /threads/:id/archive must return 403, got " + st_ro.to_string())
+
+  // 6. Archive thread without `requireFinished` -> 200 full threadView, `.jsonl.zst` created, task_index=archived, hidden from GET /chats!
+  let (st_arch, body_arch, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(7L, "POST", "/threads/" + made.thread.to_string() + "/archive", Some("salix:inst-a"), "member", "{}"),
+    ),
+  )
+  assert(st_arch == 200, "POST /threads/:id/archive expected 200, got " + st_arch.to_string() + " " + body_arch)
+  assert(body_arch.contains("\"hiddenBy\":\"manual\""), "archived threadView must include hiddenBy=manual: " + body_arch)
+  assert(ma_query_task_index_status(tmp, made.thread) == "archived", "task_index status must be archived")
+  let arch_file = station_store::thread_file(fs::join(tmp, "archive"), made.thread)
+  assert(fs::try_stat(w, arch_file) is Ok(Some(_)), "archive .jsonl.zst file must exist after archive")
+
+  let (st_ch0, body_ch0, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(8L, "GET", "/chats", Some("salix:inst-a"), "member", "")),
+  )
+  assert(st_ch0 == 200 && mw_decode_chats(body_ch0).length() == 0, "archived thread must not appear in GET /chats")
+  let (st_cha, body_cha, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(9L, "GET", "/chats?archived=1", Some("salix:inst-a"), "member", "")),
+  )
+  assert(st_cha == 200 && mw_decode_chats(body_cha).length() == 1, "archived thread must appear in GET /chats?archived=1")
+
+  // 7. `DELETE /threads/:id/archive` -> 200 threadView, entries restored, `.jsonl.zst` removed, reappears in GET /chats!
+  let (st_unarch, body_unarch, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(10L, "DELETE", "/threads/" + made.thread.to_string() + "/archive", Some("salix:inst-a"), "member", ""),
+    ),
+  )
+  assert(st_unarch == 200, "DELETE /threads/:id/archive expected 200, got " + st_unarch.to_string() + " " + body_unarch)
+  assert(!body_unarch.contains("\"hiddenAt\""), "unarchived threadView must not have hiddenAt: " + body_unarch)
+  assert(body_unarch.contains("\"shownAt\""), "unarchived threadView must have shownAt: " + body_unarch)
+  assert(fs::try_stat(w, arch_file) is Ok(None), "archive .jsonl.zst must be removed after unarchive")
+  assert(ma_query_task_index_status(tmp, made.thread) == "in_progress", "task_index status must return to in_progress")
+
+  let (st_ch1, body_ch1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(11L, "GET", "/chats", Some("salix:inst-a"), "member", "")),
+  )
+  assert(st_ch1 == 200 && mw_decode_chats(body_ch1).length() == 1, "unarchived thread must reappear in GET /chats")
+
+  // 8. `POST /sessions/:key/archive` & `DELETE /sessions/:key/archive` return session summary without token!
+  let (st_sa, body_sa, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(12L, "POST", "/sessions/" + made.key + "/archive", Some("salix:inst-a"), "member", "{}"),
+    ),
+  )
+  assert(st_sa == 200, "POST /sessions/:key/archive expected 200, got " + st_sa.to_string() + " " + body_sa)
+  assert(body_sa.contains("\"key\":\"" + made.key + "\"") && body_sa.contains("\"archivedBy\":\"manual\"") && !body_sa.contains("\"token\""), "session archive summary invalid: " + body_sa)
+
+  let (st_su, body_su, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(13L, "DELETE", "/sessions/" + made.key + "/archive", Some("salix:inst-a"), "member", ""),
+    ),
+  )
+  assert(st_su == 200, "DELETE /sessions/:key/archive expected 200, got " + st_su.to_string() + " " + body_su)
+  assert(body_su.contains("\"archivedAt\":null") && body_su.contains("\"shownAt\":"), "session unarchive summary invalid: " + body_su)
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2a-2B 2: POST /sessions/:key/settings validation, cross-host profile rejection, runtime switch & POST /sessions/:key/stop" (
+  w : World,
+) {
+  let tmp = ma_setup_dir(w, "settings")
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  let (st_c, body_c, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "member", "{\"runtime\":\"codex\",\"model\":\"gpt-5\"}"),
+    ),
+  )
+  assert(st_c == 200, "POST /sessions failed: " + body_c)
+  let made = mw_decode_made(body_c)
+
+  // 1. Valid settings: pin profile `p-codex-a2`, model `gpt-5-mini`, effort `high`, fast `true`.
+  let (st_s1, body_s1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        2L,
+        "POST",
+        "/sessions/" + made.key + "/settings",
+        Some("salix:inst-a"),
+        "member",
+        "{\"profile\":\"p-codex-a2\",\"model\":\"gpt-5-mini\",\"effort\":\"high\",\"fast\":true}",
+      ),
+    ),
+  )
+  assert(st_s1 == 200 && body_s1 == "{\"ok\":true}", "settings update expected 200 ok, got " + st_s1.to_string() + " " + body_s1)
+  let (rt1, p1, pin1, m1, ef1, f1, _, _) = ma_query_session_fields(tmp, made.key)
+  assert(rt1 == "codex" && p1 == "p-codex-a2" && pin1 == 1L && m1 == "gpt-5-mini" && ef1 == "high" && f1 == "true", "DB fields mismatch after settings 1")
+
+  // 2. Unbind profile (`profile: null`) & clear `fast: null`.
+  let (st_s2, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(3L, "POST", "/sessions/" + made.key + "/settings", Some("salix:inst-a"), "member", "{\"profile\":null,\"fast\":null}"),
+    ),
+  )
+  assert(st_s2 == 200, "unpin profile expected 200, got " + st_s2.to_string())
+  let (_, _, pin2, _, _, f2, _, _) = ma_query_session_fields(tmp, made.key)
+  assert(pin2 == 0L && f2 == "null", "profile must be unpinned and fast cleared")
+
+  // 3. Reject invalid `fast` type -> 400.
+  let (st_bad_fast, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(4L, "POST", "/sessions/" + made.key + "/settings", Some("salix:inst-a"), "member", "{\"fast\":\"yes\"}"),
+    ),
+  )
+  assert(st_bad_fast == 400, "non-boolean fast must return 400, got " + st_bad_fast.to_string())
+
+  // 4. Reject cross-workspace profile `p-codex-b` from `salix:inst-a` -> 400 (no cross-host leak!).
+  let (st_leak1, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(5L, "POST", "/sessions/" + made.key + "/settings", Some("salix:inst-a"), "member", "{\"profile\":\"p-codex-b\"}"),
+    ),
+  )
+  assert(st_leak1 == 400, "other-workspace profile must return 400, got " + st_leak1.to_string())
+
+  // 5. Reject invalid effort -> 400.
+  let (st_bad_eff, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(6L, "POST", "/sessions/" + made.key + "/settings", Some("salix:inst-a"), "member", "{\"effort\":\"bogus\"}"),
+    ),
+  )
+  assert(st_bad_eff == 400, "invalid effort must return 400, got " + st_bad_eff.to_string())
+
+  // 6. Reject cross-host session access -> 404.
+  let (st_xh, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(7L, "POST", "/sessions/" + made.key + "/settings", Some("salix:inst-b"), "member", "{\"model\":\"gpt-5\"}"),
+    ),
+  )
+  assert(st_xh == 404, "cross-host settings must return 404, got " + st_xh.to_string())
+
+  // 7. Switch runtime from `codex` to `claude` (using borrowed `p-claude-a` for `salix:inst-a`).
+  let (st_sw, body_sw, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(8L, "POST", "/sessions/" + made.key + "/settings", Some("salix:inst-a"), "member", "{\"runtime\":\"claude\",\"model\":\"claude-opus\",\"effort\":\"high\"}"),
+    ),
+  )
+  assert(st_sw == 200, "runtime switch to claude expected 200, got " + st_sw.to_string() + " " + body_sw)
+  let (rt3, p3, _, m3, ef3, f3, _, _) = ma_query_session_fields(tmp, made.key)
+  assert(rt3 == "claude" && p3 == "p-claude-a" && m3 == "claude-opus" && ef3 == "high" && f3 == "null", "runtime switch DB state mismatch")
+
+  // 8. Reject `fast: true` on `claude` -> 400.
+  let (st_cf, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(9L, "POST", "/sessions/" + made.key + "/settings", Some("salix:inst-a"), "member", "{\"fast\":true}"),
+    ),
+  )
+  assert(st_cf == 400, "fast:true on claude must return 400, got " + st_cf.to_string())
+
+  // 9. Reject borrowed `p-claude-a` (belongs to `salix:inst-a`) when `salix:inst-b` tries to switch to `claude` -> 400!
+  let (st_cb, body_cb, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(10L, "POST", "/sessions", Some("salix:inst-b"), "member", "{\"runtime\":\"codex\"}"),
+    ),
+  )
+  assert(st_cb == 200, "create session on inst-b failed: " + body_cb)
+  let made_b = mw_decode_made(body_cb)
+  let (st_leak2, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(11L, "POST", "/sessions/" + made_b.key + "/settings", Some("salix:inst-b"), "member", "{\"runtime\":\"claude\",\"profile\":\"p-claude-a\"}"),
+    ),
+  )
+  assert(st_leak2 == 400, "cross-host borrowed profile must be rejected with 400, got " + st_leak2.to_string())
+
+  // 10. `POST /sessions/:key/stop` on idle session -> 200 ok; cross-host -> 404.
+  let (st_stop_ok, body_stop_ok, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(12L, "POST", "/sessions/" + made.key + "/stop", Some("salix:inst-a"), "member", "{}"),
+    ),
+  )
+  assert(st_stop_ok == 200 && body_stop_ok == "{\"ok\":true}", "POST /sessions/:key/stop expected 200 ok, got " + st_stop_ok.to_string())
+  let (st_stop_xh, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(13L, "POST", "/sessions/" + made.key + "/stop", Some("salix:inst-b"), "member", "{}"),
+    ),
+  )
+  assert(st_stop_xh == 404, "cross-host POST /sessions/:key/stop must return 404, got " + st_stop_xh.to_string())
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2a-2B 3: POST /threads/:id/run local switch, local station_id match, cross-station 400/501 & cross-host 404" (
+  w : World,
+) {
+  let tmp = ma_setup_dir(w, "run")
+  assert(station_sys::mkdir_p(fs::join(tmp, "mesh")), "mkdir mesh")
+  assert(
+    fs::write_file(
+      w,
+      fs::join(fs::join(tmp, "mesh"), "cloud.json"),
+      "{\"station\":\"st-local-1\",\"workspace\":\"ws-a\"}".to_bytes(),
+    ) is Ok(_),
+    "write cloud.json",
+  )
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  let (st_c, body_c, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "member", "{\"runtime\":\"codex\",\"model\":\"gpt-5\"}"),
+    ),
+  )
+  assert(st_c == 200, "POST /sessions failed: " + body_c)
+  let made = mw_decode_made(body_c)
+
+  // 1. Local branch (`station` omitted): switch runtime/model/effort -> 200 full threadView!
+  let (st_r1, body_r1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        2L,
+        "POST",
+        "/threads/" + made.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"runtime\":\"claude\",\"model\":\"claude-opus\",\"effort\":\"high\"}",
+      ),
+    ),
+  )
+  assert(st_r1 == 200, "local POST /threads/:id/run expected 200, got " + st_r1.to_string() + " " + body_r1)
+  assert(body_r1.contains("\"id\":" + made.thread.to_string()), "run response must be threadView: " + body_r1)
+  let (rt1, _, _, m1, ef1, _, _, _) = ma_query_session_fields(tmp, made.key)
+  assert(rt1 == "claude" && m1 == "claude-opus" && ef1 == "high", "local /run must update session runtime/model/effort")
+
+  // 2. Local branch (`station` equals local `st-local-1`): switch back to `codex` + `gpt-5-mini`.
+  let (st_r2, body_r2, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        3L,
+        "POST",
+        "/threads/" + made.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"station\":\"st-local-1\",\"runtime\":\"codex\",\"model\":\"gpt-5-mini\",\"effort\":\"medium\"}",
+      ),
+    ),
+  )
+  assert(st_r2 == 200, "matching local station /run expected 200, got " + st_r2.to_string() + " " + body_r2)
+  let (rt2, _, _, m2, ef2, _, _, _) = ma_query_session_fields(tmp, made.key)
+  assert(rt2 == "codex" && m2 == "gpt-5-mini" && ef2 == "medium", "matching station /run must update session")
+
+  // 3. Cross-station branch with invalid runtime -> 400 (matching hub.ts:548-553 before moveTo).
+  let (st_bad_rt, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        4L,
+        "POST",
+        "/threads/" + made.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"station\":\"st-remote-9\",\"runtime\":\"not-a-runtime\"}",
+      ),
+    ),
+  )
+  assert(st_bad_rt == 400, "cross-station invalid runtime must return 400, got " + st_bad_rt.to_string())
+
+  // 4. Cross-station branch with valid runtime (including `cursor` from full `account_runtimes()`) -> explicit 501.
+  let (st_501, body_501, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        5L,
+        "POST",
+        "/threads/" + made.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"station\":\"st-remote-9\",\"runtime\":\"claude\"}",
+      ),
+    ),
+  )
+  assert(st_501 == 501 && body_501.contains("cross_station_move_not_implemented"), "cross-station /run must return 501, got " + st_501.to_string() + " " + body_501)
+  let (st_501_cursor, body_501_cursor, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        15L,
+        "POST",
+        "/threads/" + made.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"station\":\"st-remote-9\",\"runtime\":\"cursor\"}",
+      ),
+    ),
+  )
+  assert(
+    st_501_cursor == 501 && body_501_cursor.contains("cross_station_move_not_implemented"),
+    "P2-1: cross-station /run with runtime=cursor must reach 501, got " + st_501_cursor.to_string() + " " + body_501_cursor,
+  )
+
+  // 5. Cross-host -> 404.
+  let (st_xh, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(6L, "POST", "/threads/" + made.thread.to_string() + "/run", Some("salix:inst-b"), "member", "{\"runtime\":\"codex\"}"),
+    ),
+  )
+  assert(st_xh == 404, "cross-host /run must return 404, got " + st_xh.to_string())
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2a-2B 4: E2E active turn interrupt via POST /threads/:id/archive & POST /sessions/:key/stop + poll_ms=0 GET /events SSE" (
+  w : World,
+) {
+  let tmp = ma_setup_dir(w, "e2e-sse")
+  let skey = bridge_test_key(171)
+  let sign_seed = bridge_test_seed(172)
+  let cli_seed = bridge_test_seed(173)
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli_key: " + e)
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k-act-e2e")) {
+    Ok(k) => k
+    Err(e) => panic(e)
+  }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some("k-act-e2e"),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str("ws-a")),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str("lin@example.com")),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str("owner")),
+      ("sid", base_codec::json_str("sid_act_e2e")),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(t) => t
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-a")),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str("k-act-e2e")),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+  let parsed_facts = match station_mesh::parse_device_mesh_facts(facts) {
+    Some(f) => f
+    None => panic("parse_device_mesh_facts failed")
+  }
+
+  let prompts_log = fs::join(tmp, "act_prompts.jsonl")
+  let ready1 = fs::join(tmp, "act_ready1")
+  let release1 = fs::join(tmp, "act_release1")
+  let fake_claude = min_write_gated_claude(w, tmp, "fake_actions_e2e", "hold_first_then_complete", prompts_log, ready1, release1)
+
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  hub.set_test_claude_bin(Some(fake_claude))
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // 1. Open concurrent `GET /events` SSE stream under `poll_ms = 0`.
+    let cli_ev = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_ev = match tr.loopback_open_request(cli_ev, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (ev_st, _, ev_rest, _) = match tr.loopback_read_header(sid_ev, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(ev_st == 200, "GET /events must return 200")
+    let (_, rem0) = events_test_read_sse_until(tr, sid_ev, ev_rest.to_string(), 2)
+
+    // 2. Create claude session and start turn 1.
+    let (st_c, _, body_c) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/sessions", "{\"runtime\":\"claude\",\"title\":\"SSE Actions\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_c == 200, "POST /sessions failed")
+    let made = mw_decode_made(body_c.to_string())
+    let (ev_create, rem1) = events_test_read_sse_labeled(tr, sid_ev, rem0, 1, "act-create")
+    assert(ev_create[0].event == Some("chat"), "expected chat SSE on create")
+
+    let (st_m, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + made.thread.to_string() + "/messages", "{\"text\":\"start turn\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m == 200, "POST message failed")
+    assert(min_wait_file(w, ready1, 5000L), "fake CLI turn 1 did not reach ready1")
+    let (st_run, gen_run) = min_read_session_state_gen(tmp, made.key)
+    assert(st_run == "running", "turn 1 must be running")
+
+    // 3. `POST /sessions/:key/settings` while running -> 400 busy!
+    let (st_busy, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/sessions/" + made.key + "/settings", "{\"effort\":\"low\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_busy == 400, "settings while running must return 400, got " + st_busy.to_string())
+
+    // 4. `POST /threads/:id/archive` interrupts the active turn AND triggers SSE `chat-removed` event!
+    let (st_arch, _, body_arch) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + made.thread.to_string() + "/archive", "{}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_arch == 200 && body_arch.to_string().contains("\"hiddenBy\":\"manual\""), "archive failed: " + st_arch.to_string())
+    let (st_after_arch, gen_after_arch) = min_read_session_state_gen(tmp, made.key)
+    assert(st_after_arch == "idle" && gen_after_arch == gen_run + 1L, "archive must interrupt running turn and bump generation")
+    assert(fs::write_file(w, release1, "exit".to_bytes()) is Ok(()), "write release1")
+
+    // Drain SSE until we observe `chat-removed` for the archived thread.
+    let mut rem = rem1
+    let mut saw_remove = false
+    for _ in 0..<8 {
+      let (evs, next_rem) = events_test_read_sse_labeled(tr, sid_ev, rem, 1, "act-arch-sse")
+      rem = next_rem
+      for ev in evs {
+        if ev.event == Some("chat-removed") {
+          saw_remove = true
+        }
+      }
+      if saw_remove {
+        break
+      }
+    }
+    assert(saw_remove, "poll_ms=0 GET /events must emit chat-removed SSE on archive")
+
+    // 5. `DELETE /threads/:id/archive` unarchives AND triggers SSE `chat` event!
+    let (st_unarch, _, _) = match tr.loopback_request(
+      cli_seed, cred, "DELETE", "/threads/" + made.thread.to_string() + "/archive", Bytes::new(0), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_unarch == 200, "unarchive failed")
+    let (ev_unarch, _) = events_test_read_sse_labeled(tr, sid_ev, rem, 1, "act-unarch-sse")
+    let mut saw_unarch_chat = false
+    for ev in ev_unarch {
+      if ev.event == Some("chat") {
+        saw_unarch_chat = true
+      }
+    }
+    assert(saw_unarch_chat, "poll_ms=0 GET /events must emit chat SSE on unarchive")
+
+    assert(tr.loopback_stop_stream(sid_ev, timeout_ms=5000L) is Ok(_), "stop sid_ev")
+    tr.loopback_close(cli_ev, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2a-2B 5: P1-1 runtime switch clears runtime_session_id & next turn succeeds; P1-2 unpin/remodel skips exhausted profile" (
+  w : World,
+) {
+  let tmp = ma_setup_dir(w, "p1-1-2")
+  let prompts_log = fs::join(tmp, "p1_1_prompts.jsonl")
+  let fake_claude = sp5c_write_py_script(
+    w,
+    tmp,
+    "fake_claude_no_resume",
+    "import json, sys\n" +
+    "args = sys.argv[1:]\n" +
+    "if any(a == '--resume' or a.startswith('--resume=') for a in args):\n" +
+    "    sys.stderr.write('unexpected --resume after runtime switch\\n')\n" +
+    "    sys.exit(2)\n" +
+    "with open(" + json::stringify(json::JsonValue::JStr(prompts_log)) + ", 'a') as f:\n" +
+    "    f.write(json.dumps({'args': args}) + '\\n')\n" +
+    "print(json.dumps({'type':'system','subtype':'init','session_id':'claude-fresh-1'}), flush=True)\n" +
+    "print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'switched ok'}]}}), flush=True)\n" +
+    "print(json.dumps({'type':'result','subtype':'success','result':'switched ok','session_id':'claude-fresh-1'}), flush=True)\n",
+  )[0]
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  hub.set_test_claude_bin(Some(fake_claude))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  // P1-2: Create codex session pinned to `p-codex-a`, mark `p-codex-a` quota exhausted, keep `p-codex-a2` healthy.
+  let (st_c1, body_c1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "member", "{\"runtime\":\"codex\",\"profile\":\"p-codex-a\",\"model\":\"gpt-5\"}"),
+    ),
+  )
+  assert(st_c1 == 200, "create codex session failed: " + body_c1)
+  let made1 = mw_decode_made(body_c1)
+
+  let db = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach failed: " + e.message)
+  }
+  let future_ms = 4102444800000L
+  let exhausted_quota = "{\"windows\":[{\"usedPercent\":100,\"resetsAt\":" + future_ms.to_string() + "}]}"
+  assert(
+    db.run_args(
+      "INSERT INTO profile_status (profile, quota_json, quota_at) VALUES ('p-codex-a', ?, 1) ON CONFLICT(profile) DO UPDATE SET quota_json = excluded.quota_json",
+      [sql_db::SqlArg::Str(exhausted_quota)],
+    ) is Ok(_),
+    "insert exhausted quota",
+  )
+  // Unpin (`{"profile":null}`) must re-pick healthy `p-codex-a2`.
+  let (st_unpin, body_unpin, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(2L, "POST", "/sessions/" + made1.key + "/settings", Some("salix:inst-a"), "member", "{\"profile\":null}"),
+    ),
+  )
+  assert(st_unpin == 200, "unpin failed: " + st_unpin.to_string() + " " + body_unpin)
+  let (_, p_after_unpin, pin_after_unpin, _, _, _, _, _) = ma_query_session_fields(tmp, made1.key)
+  assert(
+    p_after_unpin == "p-codex-a2" && pin_after_unpin == 0L,
+    "P1-2: unpin must switch from exhausted p-codex-a to healthy p-codex-a2, got " + p_after_unpin,
+  )
+
+  // Re-pin back to `p-codex-a` and remodel (`{"model":"gpt-5-mini"}`) -> must also re-pick `p-codex-a2`.
+  assert(
+    db.run_args("UPDATE sessions SET profile = 'p-codex-a', profile_pinned = 0 WHERE key = ?", [sql_db::SqlArg::Str(made1.key)]) is Ok(_),
+    "reset profile to p-codex-a",
+  )
+  let (st_remodel, body_remodel, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(3L, "POST", "/sessions/" + made1.key + "/settings", Some("salix:inst-a"), "member", "{\"model\":\"gpt-5-mini\"}"),
+    ),
+  )
+  assert(st_remodel == 200, "remodel failed: " + st_remodel.to_string() + " " + body_remodel)
+  let (_, p_after_remodel, _, m_after_remodel, _, _, _, _) = ma_query_session_fields(tmp, made1.key)
+  assert(
+    p_after_remodel == "p-codex-a2" && m_after_remodel == "gpt-5-mini",
+    "P1-2: remodel must switch from exhausted p-codex-a to healthy p-codex-a2, got " + p_after_remodel,
+  )
+
+  // P1-1: Seed an existing codex `runtime_session_id`, switch runtime -> claude, verify cleared + history kept + next turn succeeds.
+  assert(
+    db.run_args("UPDATE sessions SET runtime_session_id = 'codex-old-sid-99' WHERE key = ?", [sql_db::SqlArg::Str(made1.key)]) is Ok(_),
+    "seed runtime_session_id",
+  )
+  let (st_sw, body_sw, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(4L, "POST", "/sessions/" + made1.key + "/settings", Some("salix:inst-a"), "member", "{\"runtime\":\"claude\"}"),
+    ),
+  )
+  assert(st_sw == 200, "runtime switch failed: " + st_sw.to_string() + " " + body_sw)
+  let mut cur_rsid : Option[String] = Some("unexpected")
+  let _ = db.each_row_args(
+    "SELECT runtime_session_id FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(made1.key)],
+    fn(cur : sql_db::RowCursor) { cur_rsid = cur.opt_str(0) },
+  )
+  assert(cur_rsid is None, "P1-1: runtime_session_id must be NULL immediately after runtime switch")
+  let mut saved_old = 0L
+  let _ = db.each_row_args(
+    "SELECT COUNT(*) FROM runtime_sessions WHERE session_key = ? AND id = 'codex-old-sid-99' AND runtime = 'codex'",
+    [sql_db::SqlArg::Str(made1.key)],
+    fn(cur : sql_db::RowCursor) { saved_old = cur.raw_i64(0) },
+  )
+  assert(saved_old == 1L, "P1-1: old runtime_session_id must be preserved in runtime_sessions")
+
+  // Post a real message to trigger next turn under fake claude CLI (which fails with exit 2 if `--resume` is passed).
+  let (st_msg, body_msg, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(5L, "POST", "/threads/" + made1.thread.to_string() + "/messages", Some("salix:inst-a"), "member", "{\"text\":\"run after switch\"}"),
+    ),
+  )
+  assert(st_msg == 200, "post message after switch failed: " + st_msg.to_string() + " " + body_msg)
+  assert(min_wait_file(w, prompts_log, 5000L), "P1-1: fake claude CLI did not run next turn after runtime switch")
+  let mut new_rsid : Option[String] = None
+  let wait_ch : Channel[Unit] = Channel::new(1)
+  let mut waited = 0L
+  while waited < 5000L {
+    let _ = db.each_row_args(
+      "SELECT runtime_session_id FROM sessions WHERE key = ?",
+      [sql_db::SqlArg::Str(made1.key)],
+      fn(cur : sql_db::RowCursor) { new_rsid = cur.opt_str(0) },
+    )
+    if new_rsid == Some("claude-fresh-1") {
+      break
+    }
+    let _ = wait_ch.recv_timeout(25L)
+    waited = waited + 25L
+  }
+  assert(new_rsid == Some("claude-fresh-1"), "P1-1: next turn must complete and record new claude runtime_session_id")
+  let _ = db.close()
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Batch 2a-2B 6: P1-3 unarchive wakes queued delivery & P2-4 live running POST /sessions/:key/stop delivers queued msg once" (
+  w : World,
+) {
+  // Part A (P1-3): Already-archived idle session (zero prior turns) + pre-seeded undelivered message
+  // -> DELETE /threads/:id/archive must unconditionally wake TaskEngine and consume it exactly once
+  // (no prior turn Finished wakeup exists to mask a missing wake).
+  let tmp_a = ma_setup_dir(w, "p1-3-unarchive-wake")
+  let prompts_a = fs::join(tmp_a, "p1_3_prompts.jsonl")
+  let ready_a = fs::join(tmp_a, "p1_3_ready")
+  let release_a = fs::join(tmp_a, "p1_3_release")
+  let fake_claude_a = min_write_gated_claude(w, tmp_a, "fake_p1_3_unarchive", "complete", prompts_a, ready_a, release_a)
+  let hub_a = acquire_station_data_hub(tmp_a)
+  mw_isolate_hub_clis(w, tmp_a, hub_a)
+  hub_a.set_test_claude_bin(Some(fake_claude_a))
+  let guard_a = match start_station_tasks_hub(w, tmp_a) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub A failed: " + e)
+  }
+  let ctx_a = station_mesh_http_context_for_hub(hub_a)
+
+  let (st_ca, body_ca, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx_a, mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "member", "{\"runtime\":\"claude\",\"title\":\"Unarchive Wake\"}")),
+  )
+  assert(st_ca == 200, "create A failed: " + body_ca)
+  let made_a = mw_decode_made(body_ca)
+
+  // Archive immediately while idle (zero turns ever started).
+  let (st_ar, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx_a, mw_make_req(2L, "POST", "/threads/" + made_a.thread.to_string() + "/archive", Some("salix:inst-a"), "member", "{}")),
+  )
+  assert(st_ar == 200, "archive A failed: " + st_ar.to_string())
+
+  // Seed an undelivered message directly in SQLite while archived (no POST /messages wakeup, no prior turn).
+  let db_a = match sql_db::Db::attach(fs::join(tmp_a, "station.db"), wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach db_a failed: " + e.message)
+  }
+  assert(
+    db_a.run_args(
+      "INSERT INTO entries (thread, n, kind, author_kind, author, text, at) VALUES (?, 1, 'message', 'person', 'lin@example.com', 'msg-two-queued', 1000)",
+      [sql_db::SqlArg::I64(made_a.thread)],
+    ) is Ok(_),
+    "seed archived entry",
+  )
+  assert(
+    db_a.run_args(
+      "INSERT INTO deliveries (thread, n, session) VALUES (?, 1, ?)",
+      [sql_db::SqlArg::I64(made_a.thread), sql_db::SqlArg::Str(made_a.key)],
+    ) is Ok(_),
+    "seed undelivered delivery",
+  )
+  let _ = db_a.close()
+
+  // Unarchive thread — must wake TaskEngine and automatically consume msg-two-queued WITHOUT any 3rd message!
+  let (st_un, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx_a, mw_make_req(3L, "DELETE", "/threads/" + made_a.thread.to_string() + "/archive", Some("salix:inst-a"), "member", "")),
+  )
+  assert(st_un == 200, "unarchive A failed: " + st_un.to_string())
+
+  let mut saw_msg2_a = 0
+  let ch_a : Channel[Unit] = Channel::new(1)
+  let mut waited_a = 0L
+  while waited_a < 5000L {
+    match fs::read_file(w, prompts_a) {
+      Ok(b) => {
+        let s = b.to_string()
+        if s.contains("msg-two-queued") {
+          saw_msg2_a = 1
+          break
+        }
+      }
+      Err(_) => ()
+    }
+    let _ = ch_a.recv_timeout(25L)
+    waited_a = waited_a + 25L
+  }
+  assert(saw_msg2_a == 1, "P1-3: unarchive must wake TaskEngine and auto-consume queued msg-two-queued")
+  assert(min_wait_session_state(tmp_a, made_a.key, "idle", 5000L), "P1-3: turn must settle to idle")
+  let log_a = match fs::read_file(w, prompts_a) { Ok(b) => b.to_string(); Err(_) => "" }
+  let lines_a = log_a.trim().split("\n")
+  let mut msg2_count_a = 0
+  for ln in lines_a {
+    if ln.contains("msg-two-queued") {
+      msg2_count_a = msg2_count_a + 1
+    }
+  }
+  assert(msg2_count_a == 1, "P1-3: queued msg-two-queued must be delivered exactly once, got " + msg2_count_a.to_string())
+
+  guard_a.stop_and_join()
+  hub_a.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp_a)
+
+  // Part B (P2-4): turn 1 paused at ready1 -> msg 2 queued -> POST /sessions/:key/stop -> old gen cancelled -> msg 2 delivered once.
+  let tmp_b = ma_setup_dir(w, "p2-4-stop-live")
+  let prompts_b = fs::join(tmp_b, "p2_4_prompts.jsonl")
+  let ready_b = fs::join(tmp_b, "p2_4_ready1")
+  let release_b = fs::join(tmp_b, "p2_4_release1")
+  let fake_claude_b = min_write_gated_claude(w, tmp_b, "fake_p2_4", "hold_first_then_complete", prompts_b, ready_b, release_b)
+  let hub_b = acquire_station_data_hub(tmp_b)
+  mw_isolate_hub_clis(w, tmp_b, hub_b)
+  hub_b.set_test_claude_bin(Some(fake_claude_b))
+  let guard_b = match start_station_tasks_hub(w, tmp_b) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub B failed: " + e)
+  }
+  let ctx_b = station_mesh_http_context_for_hub(hub_b)
+
+  let (st_cb, body_cb, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx_b, mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "member", "{\"runtime\":\"claude\",\"title\":\"Live Stop\"}")),
+  )
+  assert(st_cb == 200, "create B failed: " + body_cb)
+  let made_b = mw_decode_made(body_cb)
+
+  let (st_bm1, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx_b, mw_make_req(2L, "POST", "/threads/" + made_b.thread.to_string() + "/messages", Some("salix:inst-a"), "member", "{\"text\":\"stop-msg-1\"}")),
+  )
+  assert(st_bm1 == 200, "stop msg 1 failed")
+  assert(min_wait_file(w, ready_b, 5000L), "P2-4: turn 1 did not reach ready_b")
+  let (st_run_b, gen_run_b) = min_read_session_state_gen(tmp_b, made_b.key)
+  assert(st_run_b == "running", "P2-4: turn 1 must be running")
+
+  let (st_bm2, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx_b, mw_make_req(3L, "POST", "/threads/" + made_b.thread.to_string() + "/messages", Some("salix:inst-a"), "member", "{\"text\":\"stop-msg-2-once\"}")),
+  )
+  assert(st_bm2 == 200, "stop msg 2 failed")
+
+  let (st_stop, body_stop, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx_b, mw_make_req(4L, "POST", "/sessions/" + made_b.key + "/stop", Some("salix:inst-a"), "member", "{}")),
+  )
+  assert(st_stop == 200 && body_stop == "{\"ok\":true}", "P2-4: live POST /sessions/:key/stop failed: " + st_stop.to_string())
+  let (_, gen_after_stop) = min_read_session_state_gen(tmp_b, made_b.key)
+  assert(gen_after_stop > gen_run_b, "P2-4: stop must bump generation to cancel active turn")
+  assert(fs::write_file(w, release_b, "exit".to_bytes()) is Ok(()), "write release_b")
+
+  let mut saw_msg2_b = 0
+  let ch_b : Channel[Unit] = Channel::new(1)
+  let mut waited_b = 0L
+  while waited_b < 5000L {
+    match fs::read_file(w, prompts_b) {
+      Ok(b) => {
+        if b.to_string().contains("stop-msg-2-once") {
+          saw_msg2_b = 1
+          break
+        }
+      }
+      Err(_) => ()
+    }
+    let _ = ch_b.recv_timeout(25L)
+    waited_b = waited_b + 25L
+  }
+  assert(saw_msg2_b == 1, "P2-4: queued stop-msg-2-once must be delivered after live stop")
+  assert(min_wait_session_state(tmp_b, made_b.key, "idle", 5000L), "P2-4: turn 2 must settle to idle")
+  let log_b = match fs::read_file(w, prompts_b) { Ok(b) => b.to_string(); Err(_) => "" }
+  let mut msg2_count_b = 0
+  for ln in log_b.trim().split("\n") {
+    if ln.contains("stop-msg-2-once") {
+      msg2_count_b = msg2_count_b + 1
+    }
+  }
+  assert(msg2_count_b == 1, "P2-4: stop-msg-2-once must be delivered exactly once, got " + msg2_count_b.to_string())
+
+  guard_b.stop_and_join()
+  hub_b.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp_b)
+}
+
+test "Batch 2a-2B 7: P1-4 mixed-host replay, P1-5 pre-commit validation rollback, P2-2 session summary fields & P2-3 404-before-400" (
+  w : World,
+) {
+  let tmp = ma_setup_dir(w, "p1-4-5-p2-2-3")
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  // Create session A on inst-a and session B on inst-b.
+  let (st_ca, body_ca, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "member", "{\"runtime\":\"codex\",\"title\":\"Mixed Host\"}")),
+  )
+  assert(st_ca == 200, "create A failed: " + body_ca)
+  let made_a = mw_decode_made(body_ca)
+
+  let (st_cb, body_cb, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(2L, "POST", "/sessions", Some("salix:inst-b"), "member", "{\"runtime\":\"codex\",\"title\":\"Foreign B\"}")),
+  )
+  assert(st_cb == 200, "create B failed: " + body_cb)
+  let made_b = mw_decode_made(body_cb)
+
+  // Post a message to thread A so `firstText` and `participants` are populated.
+  let (st_msg, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(3L, "POST", "/threads/" + made_a.thread.to_string() + "/messages", Some("salix:inst-a"), "member", "{\"text\":\"hello summary text\"}")),
+  )
+  assert(st_msg == 200, "post msg failed")
+
+  let db = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach failed: " + e.message)
+  }
+
+  // P2-2: Insert a turn and a running watch job for session A, archive & unarchive session A, verify summary fields!
+  assert(
+    db.run_args(
+      "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, detail) VALUES ('turn-p2-2', ?, 'message', 9999999999000, 9999999999200, 'ok', 'done')",
+      [sql_db::SqlArg::Str(made_a.key)],
+    ) is Ok(_),
+    "insert turn",
+  )
+  let (st_sa, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(4L, "POST", "/sessions/" + made_a.key + "/archive", Some("salix:inst-a"), "member", "{}")),
+  )
+  assert(st_sa == 200, "POST /sessions/:key/archive failed")
+  assert(
+    db.run_args(
+      "INSERT INTO jobs (id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES ('job-watch-1', ?, 'ci-watch', 'echo hi', '/tmp', 'tok-w1', 'running', 1500, '/tmp/j.log', 1)",
+      [sql_db::SqlArg::Str(made_a.key)],
+    ) is Ok(_),
+    "insert watch job",
+  )
+  let (st_su, body_su, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(5L, "DELETE", "/sessions/" + made_a.key + "/archive", Some("salix:inst-a"), "member", "")),
+  )
+  assert(st_su == 200, "DELETE /sessions/:key/archive failed: " + body_su)
+  assert(body_su.contains("\"firstText\":\"hello summary text\""), "P2-2: firstText missing: " + body_su)
+  assert(body_su.contains("\"lastTurn\":{") && body_su.contains("\"outcome\":\"ok\""), "P2-2: lastTurn missing: " + body_su)
+  assert(body_su.contains("\"participants\":[{") && body_su.contains("lin@example.com"), "P2-2: participants missing: " + body_su)
+  assert(body_su.contains("\"watch\":{") && body_su.contains("ci-watch"), "P2-2: watch missing: " + body_su)
+
+  // P2-3: Cross-host & unknown thread/session with invalid JSON or invalid field MUST return 404 (not 400),
+  // and oversized body (>1MiB) MUST return 413 before entering actor queue.
+  let (st_p23_1, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(6L, "POST", "/threads/" + made_a.thread.to_string() + "/archive", Some("salix:inst-b"), "member", "{bad-json")),
+  )
+  assert(st_p23_1 == 404, "P2-3: cross-host archive with invalid JSON must return 404, got " + st_p23_1.to_string())
+  let (st_p23_2, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(7L, "POST", "/sessions/" + made_a.key + "/settings", Some("salix:inst-b"), "member", "{\"fast\":123}")),
+  )
+  assert(st_p23_2 == 404, "P2-3: cross-host settings with invalid field must return 404, got " + st_p23_2.to_string())
+  let (st_p23_3, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(8L, "POST", "/threads/" + made_a.thread.to_string() + "/run", Some("salix:inst-b"), "member", "{bad-json")),
+  )
+  assert(st_p23_3 == 404, "P2-3: cross-host run with invalid JSON must return 404, got " + st_p23_3.to_string())
+  let (st_p23_4, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(9L, "POST", "/sessions/nonexistent-sess/settings", Some("salix:inst-a"), "member", "{bad-json")),
+  )
+  assert(st_p23_4 == 404, "P2-3: unknown session settings with invalid JSON must return 404, got " + st_p23_4.to_string())
+  let big_chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let mut big_body = ""
+  for _ in 0..<17000 {
+    big_body = big_body + big_chunk
+  }
+  let (st_413, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(10L, "POST", "/sessions/" + made_a.key + "/settings", Some("salix:inst-a"), "member", big_body)),
+  )
+  assert(st_413 == 413, "P2-3: oversized body must return 413 before actor queue, got " + st_413.to_string())
+
+  // P1-5: 4,097-char thread title fails `validate_mesh_thread_view` -> 500 -> DB rolls back cleanly & 500 not cached!
+  let mut long_title = "T"
+  for _ in 0..<64 {
+    long_title = long_title + big_chunk
+  }
+  assert(long_title.length() == 4097, "expected 4097-char title")
+  assert(
+    db.run_args("UPDATE threads SET title = ? WHERE id = ?", [sql_db::SqlArg::Str(long_title), sql_db::SqlArg::I64(made_a.thread)]) is Ok(_),
+    "set 4097-char title",
+  )
+  let (st_r500, body_r500, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        11L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"runtime\":\"claude\"}",
+        headers=[("idempotency-key", "k-run-4097")],
+      ),
+    ),
+  )
+  assert(st_r500 == 500 && body_r500.contains("protocol boundary violation"), "P1-5: /run with 4097-char title must return 500, got " + st_r500.to_string() + " " + body_r500)
+  let (rt_rb, _, _, _, _, _, _, _) = ma_query_session_fields(tmp, made_a.key)
+  assert(rt_rb == "codex", "P1-5: /run validation failure must roll back runtime to codex, got " + rt_rb)
+
+  let (st_a500, body_a500, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        12L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/archive",
+        Some("salix:inst-a"),
+        "member",
+        "{}",
+        headers=[("idempotency-key", "k-arch-4097")],
+      ),
+    ),
+  )
+  assert(st_a500 == 500 && body_a500.contains("protocol boundary violation"), "P1-5: /archive with 4097-char title must return 500, got " + st_a500.to_string() + " " + body_a500)
+  let (_, _, _, _, _, _, arch_rb, _) = ma_query_session_fields(tmp, made_a.key)
+  assert(arch_rb == 0L, "P1-5: /archive validation failure must roll back archived_at to NULL, got " + arch_rb.to_string())
+  // P2-2: Verify pre-written archive file was cleaned up and original entries remain in DB.
+  let arch_path_a = station_store::thread_file(fs::join(tmp, "archive"), made_a.thread)
+  assert(fs::try_stat(w, arch_path_a) is Ok(None), "P2-2: failed /archive must delete pre-written archive file")
+  let mut entries_after_rb = 0L
+  let _ = db.each_row_args(
+    "SELECT COUNT(*) FROM entries WHERE thread = ?",
+    [sql_db::SqlArg::I64(made_a.thread)],
+    fn(cur : sql_db::RowCursor) { entries_after_rb = cur.raw_i64(0) },
+  )
+  assert(entries_after_rb > 0L, "P2-2: failed /archive must preserve original entries in DB")
+
+  // Fix title and retry BOTH /run and /archive with the EXACT SAME idempotency keys -> both must succeed 200!
+  assert(
+    db.run_args("UPDATE threads SET title = 'Short Title' WHERE id = ?", [sql_db::SqlArg::I64(made_a.thread)]) is Ok(_),
+    "fix title",
+  )
+  let (st_r200, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        13L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"runtime\":\"claude\"}",
+        headers=[("idempotency-key", "k-run-4097")],
+      ),
+    ),
+  )
+  assert(st_r200 == 200, "P1-5: retry /run with same key after fixing title must succeed 200, got " + st_r200.to_string())
+  let (st_a200, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        130L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/archive",
+        Some("salix:inst-a"),
+        "member",
+        "{}",
+        headers=[("idempotency-key", "k-arch-4097")],
+      ),
+    ),
+  )
+  assert(st_a200 == 200, "P2-2: retry /archive with SAME key k-arch-4097 after fixing title must succeed 200, got " + st_a200.to_string())
+  let (st_un_after_a200, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(131L, "DELETE", "/threads/" + made_a.thread.to_string() + "/archive", Some("salix:inst-a"), "member", ""),
+    ),
+  )
+  assert(st_un_after_a200 == 200, "unarchive after k-arch-4097 retry failed")
+
+  // P1-1 & P1-4: Real mixed-host thread — insert foreign member (made_b on inst-b) with non-null `connect` and verify row count == 1 & read-back == 2!
+  match db.run_args(
+    "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, 'ember', 2000)",
+    [sql_db::SqlArg::I64(made_a.thread), sql_db::SqlArg::Str(made_b.key)],
+  ) {
+    Ok(1) => ()
+    Ok(n) => panic("P1-1: expected 1 inserted thread_sessions row, got " + n.to_string())
+    Err(e) => panic("P1-1: attach foreign member to thread A failed: " + e.message)
+  }
+  let mut member_cnt = 0L
+  let _ = db.each_row_args(
+    "SELECT COUNT(*) FROM thread_sessions WHERE thread = ?",
+    [sql_db::SqlArg::I64(made_a.thread)],
+    fn(cur : sql_db::RowCursor) { member_cnt = cur.raw_i64(0) },
+  )
+  assert(member_cnt == 2L, "P1-1: mixed-host thread must have 2 members in DB, got " + member_cnt.to_string())
+
+  // P0-A: Seed a host-A secret message + delivery for host-B's session `made_b.key` on host-A's thread `made_a.thread`.
+  // Host B calling DELETE /sessions/<made_b.key>/archive MUST NOT leak host A's firstText or participants!
+  assert(
+    db.run_args(
+      "INSERT INTO entries (thread, n, kind, author_kind, author, text, at) VALUES (?, 99, 'message', 'person', 'alice-secret@example.com', 'SECRET-HOST-A-TEXT', 50)",
+      [sql_db::SqlArg::I64(made_a.thread)],
+    ) is Ok(_),
+    "seed host-A secret entry",
+  )
+  assert(
+    db.run_args(
+      "INSERT INTO deliveries (thread, n, session) VALUES (?, 99, ?)",
+      [sql_db::SqlArg::I64(made_a.thread), sql_db::SqlArg::Str(made_b.key)],
+    ) is Ok(_),
+    "seed cross-host delivery for made_b on host-A thread",
+  )
+  let (st_b_ar, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(132L, "POST", "/sessions/" + made_b.key + "/archive", Some("salix:inst-b"), "member", "{}")),
+  )
+  assert(st_b_ar == 200, "P0-A: archive made_b failed")
+  let (st_b_un, body_b_un, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(133L, "DELETE", "/sessions/" + made_b.key + "/archive", Some("salix:inst-b"), "member", "")),
+  )
+  assert(st_b_un == 200, "P0-A: unarchive made_b failed: " + body_b_un)
+  assert(
+    !body_b_un.contains("SECRET-HOST-A-TEXT") && !body_b_un.contains("alice-secret@example.com"),
+    "P0-A: host B session summary MUST NOT leak host A firstText or participants: " + body_b_un,
+  )
+
+  // First call + same-key replay of POST /run on mixed-host thread -> both 200, and response only includes host A's session!
+  let (st_mh_r1, body_mh_r1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        14L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"effort\":\"low\"}",
+        headers=[("idempotency-key", "k-mh-run")],
+      ),
+    ),
+  )
+  assert(st_mh_r1 == 200, "P1-4: mixed-host /run first call must return 200, got " + st_mh_r1.to_string())
+  assert(body_mh_r1.contains(made_a.key) && !body_mh_r1.contains(made_b.key), "P1-1: host A /run view must not leak foreign member made_b")
+  let (st_mh_r2, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        15L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/run",
+        Some("salix:inst-a"),
+        "member",
+        "{\"effort\":\"low\"}",
+        headers=[("idempotency-key", "k-mh-run")],
+      ),
+    ),
+  )
+  assert(st_mh_r2 == 200, "P1-4: mixed-host /run same-key replay must return 200, got " + st_mh_r2.to_string())
+
+  // First call + same-key replay of POST /archive on mixed-host thread -> both 200!
+  let (st_mh_a1, body_mh_a1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        16L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/archive",
+        Some("salix:inst-a"),
+        "member",
+        "{}",
+        headers=[("idempotency-key", "k-mh-arch")],
+      ),
+    ),
+  )
+  assert(st_mh_a1 == 200, "P1-4: mixed-host /archive first call must return 200, got " + st_mh_a1.to_string())
+  assert(body_mh_a1.contains(made_a.key) && !body_mh_a1.contains(made_b.key), "P1-1: host A /archive view must not leak foreign member made_b")
+  let (st_mh_a2, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        17L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/archive",
+        Some("salix:inst-a"),
+        "member",
+        "{}",
+        headers=[("idempotency-key", "k-mh-arch")],
+      ),
+    ),
+  )
+  assert(st_mh_a2 == 200, "P1-4: mixed-host /archive same-key replay must return 200, got " + st_mh_a2.to_string())
+
+  // P0-B: Cache DELETE /sessions/:key/archive on host A (contributing thread = made_a.thread),
+  // then transfer made_a.thread ownership to inst-b while made_a.key stays on inst-a -> same-key replay MUST return 404!
+  let (st_p0b_1, body_p0b_1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        171L,
+        "DELETE",
+        "/sessions/" + made_a.key + "/archive",
+        Some("salix:inst-a"),
+        "member",
+        "",
+        headers=[("idempotency-key", "k-p0-sess-replay")],
+      ),
+    ),
+  )
+  assert(st_p0b_1 == 200 && body_p0b_1.contains("hello summary text"), "P0-B: initial DELETE /sessions/:key/archive must return 200 with summary, got " + st_p0b_1.to_string() + " " + body_p0b_1)
+
+  // Transfer thread ownership to inst-b (session made_a.key remains on inst-a!) -> BOTH /threads/:id/archive replay AND /sessions/:key/archive replay MUST return 404!
+  assert(
+    db.run_args(
+      "UPDATE threads SET home = ? WHERE id = ?",
+      [sql_db::SqlArg::Str(made_b.key), sql_db::SqlArg::I64(made_a.thread)],
+    ) is Ok(_),
+    "transfer thread ownership to inst-b",
+  )
+  let (st_mh_404, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        18L,
+        "POST",
+        "/threads/" + made_a.thread.to_string() + "/archive",
+        Some("salix:inst-a"),
+        "member",
+        "{}",
+        headers=[("idempotency-key", "k-mh-arch")],
+      ),
+    ),
+  )
+  assert(st_mh_404 == 404, "P1-4: same-key replay after thread ownership transfer must return 404, got " + st_mh_404.to_string())
+  let (st_p0b_404, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        181L,
+        "DELETE",
+        "/sessions/" + made_a.key + "/archive",
+        Some("salix:inst-a"),
+        "member",
+        "",
+        headers=[("idempotency-key", "k-p0-sess-replay")],
+      ),
+    ),
+  )
+  assert(st_p0b_404 == 404, "P0-B: DELETE /sessions/:key/archive replay after contributing thread ownership transfer must return 404, got " + st_p0b_404.to_string())
+
+  let _ = db.close()
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}

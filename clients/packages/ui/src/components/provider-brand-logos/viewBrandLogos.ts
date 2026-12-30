@@ -3,6 +3,7 @@ import { DropboxProviderLogo } from "./DropboxProviderLogo";
 import { FeishuProviderLogo } from "./FeishuProviderLogo";
 import { FigmaProviderLogo } from "./FigmaProviderLogo";
 import { HubSpotProviderLogo } from "./HubSpotProviderLogo";
+import { JiraProviderLogo } from "./JiraProviderLogo";
 import {
   GoogleMeetProviderLogo,
   MicrosoftTeamsProviderLogo,
@@ -49,4 +50,5 @@ export const viewBrandLogos = {
   feishu: FeishuProviderLogo,
   dropbox: DropboxProviderLogo,
   hubspot: HubSpotProviderLogo,
+  jira: JiraProviderLogo,
 } satisfies Record<string, ComponentType<ProviderBrandLogoProps>>;

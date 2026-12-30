@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { POLL_S, REGISTER_S, TOTAL_S, waitWindowsParts } from "../.github/scripts/wait-pion-ci.mjs";
 
 const env = { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main", GITHUB_REPOSITORY: "o/r", GITHUB_SHA: "abc" };
@@ -143,4 +145,114 @@ test("a last-minute publication wins over a registration error", async () => {
   const s = scenario([null], [...probes, ""]);
   await s.wait();
   assert.equal(s.seconds(), REGISTER_S);
+});
+
+test("multi-part staging wait blocks while only qcc-driver is missing and unblocks once published", async () => {
+  const allParts = ["launcher", "mesh", "runner", "desktop-screen", "scrcpy-server", "qcc-driver"];
+  let time = 0;
+  let calls = 0;
+  const probes = ["qcc-driver:win32-x64", "qcc-driver:win32-x64", ""];
+  await waitWindowsParts(allParts, {
+    env,
+    log() {},
+    now: () => time,
+    sleep: async (ms) => { time += ms; },
+    missing(parts) {
+      assert.deepEqual(parts, allParts);
+      return probes.length > 1 ? probes.shift() : probes[0];
+    },
+    async read(path) {
+      assert.equal(path, "repos/o/r/actions/workflows/station.yml/runs?head_sha=abc&event=push&branch=main&per_page=100");
+      calls++;
+      return {
+        workflow_runs: [{ path: ".github/workflows/station.yml", event: "push", id: 2, status: "in_progress", conclusion: null }],
+      };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(time / 1000, 2 * POLL_S);
+});
+
+test("staging Windows workflow evaluates start/collect R2 wait conditions across events, passes all 6 parts, and blocks packaging on wait failure", async () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const pyCode = `
+import json, os, shlex, sys
+sys.path.insert(0, os.path.join(sys.argv[1], ".github", "scripts"))
+from test_prune_actions_caches import load_doc, evaluate
+
+doc = load_doc("comma-pion-desktop-staging.yml")
+steps = doc["jobs"]["windows"]["steps"]
+by_id = {s.get("id"): (i, s) for i, s in enumerate(steps) if s.get("id")}
+by_name = {s.get("name"): (i, s) for i, s in enumerate(steps) if s.get("name")}
+
+bg_idx, bg_step = by_id["bg-prep"]
+wait_idx, wait_step = by_name["Wait for Windows native parts on R2"]
+bundle_idx, _ = by_name["Prepare comma-station bundle, synch.exe and cua-driver.exe (Windows x64)"]
+staging_bins_idx, _ = by_name["Prepare Windows staging-only binaries (comma-qcc-driver.exe, comma-station-pion.exe)"]
+
+start_expr = bg_step["env"]["WAIT_PION_CI"]
+collect_expr = wait_step["if"]
+
+cases = [
+    ("push_main_cache_hit", {"github.event_name": "push", "github.ref": "refs/heads/main", "steps.station-bundle-cache.outputs.cache-hit": "true"}),
+    ("push_main_cache_miss", {"github.event_name": "push", "github.ref": "refs/heads/main", "steps.station-bundle-cache.outputs.cache-hit": "false"}),
+    ("pull_request", {"github.event_name": "pull_request", "github.ref": "refs/pull/123/merge", "steps.station-bundle-cache.outputs.cache-hit": "false"}),
+    ("workflow_dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main", "steps.station-bundle-cache.outputs.cache-hit": "false"}),
+    ("tag_push", {"github.event_name": "push", "github.ref": "refs/tags/v1.0.0", "steps.station-bundle-cache.outputs.cache-hit": "false"}),
+]
+evals = {
+    label: {"start": evaluate(start_expr, ctx), "collect": evaluate(collect_expr, ctx)}
+    for label, ctx in cases
+}
+
+parts = None
+for line in bg_step["run"].splitlines():
+    stripped = line.strip()
+    if stripped.startswith("node .github/scripts/wait-pion-ci.mjs ") and "--windows-parts" in stripped:
+        argv = shlex.split(stripped)
+        parts = argv[argv.index("--windows-parts") + 1:]
+        break
+
+print(json.dumps({
+    "evals": evals,
+    "parts": parts,
+    "order": [bg_idx, wait_idx, bundle_idx, staging_bins_idx],
+    "waitContinueOnError": bool(wait_step.get("continue-on-error", False)),
+}))
+`;
+  const res = spawnSync("python3", ["-c", pyCode, repoRoot], { cwd: repoRoot, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  const info = JSON.parse(res.stdout);
+
+  assert.deepEqual(info.evals, {
+    push_main_cache_hit: { start: true, collect: true },
+    push_main_cache_miss: { start: true, collect: true },
+    pull_request: { start: false, collect: false },
+    workflow_dispatch: { start: false, collect: false },
+    tag_push: { start: false, collect: false },
+  });
+  assert.deepEqual(info.parts, ["launcher", "mesh", "runner", "desktop-screen", "scrcpy-server", "qcc-driver"]);
+  const [bgIdx, waitIdx, bundleIdx, stagingBinsIdx] = info.order;
+  assert.ok(bgIdx < waitIdx && waitIdx < bundleIdx && bundleIdx < stagingBinsIdx, `unexpected step order: ${JSON.stringify(info.order)}`);
+  assert.equal(info.waitContinueOnError, false, "Wait for Windows native parts on R2 must block packaging on failure");
+
+  // Running waitWindowsParts with the workflow's actual 6 parts must fail (non-zero exit -> blocks packaging)
+  // when Station completes without publishing a required part.
+  let time = 0;
+  await assert.rejects(
+    () => waitWindowsParts(info.parts, {
+      env,
+      log() {},
+      now: () => time,
+      sleep: async (ms) => { time += ms; },
+      missing(parts) {
+        assert.deepEqual(parts, info.parts);
+        return "qcc-driver:win32-x64";
+      },
+      async read() {
+        return { workflow_runs: [{ path: ".github/workflows/station.yml", event: "push", id: 2, status: "completed", conclusion: "failure", html_url: "https://github.com/o/r/actions/runs/2" }] };
+      },
+    }),
+    /failure.*qcc-driver:win32-x64/,
+  );
 });

@@ -39,11 +39,9 @@ import {
 export function CommaAuthGate({
   children,
   signedOutFallback,
-  localManagementEntry,
 }: {
   children: ReactNode;
   signedOutFallback?: ReactNode;
-  localManagementEntry?: ReactNode;
 }) {
   const messages = useCommaMessages();
   const controller = useSessionHostController();
@@ -350,7 +348,6 @@ export function CommaAuthGate({
           ? { oauthResumeNotice: messages.auth_oauth_continue_notice() }
           : {})}
       />
-      {localManagementEntry}
       <CaptchaChallenge authenticator={controller.authenticator} />
     </>
   );

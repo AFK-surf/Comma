@@ -53,7 +53,11 @@ export function FreeRouterModelsView({
       {policy ? (
         <div className="admin-page-sections">
           <AdminSection
-            action={<span className="admin-section-note">{models.length} of 100</span>}
+            action={
+              <span className="admin-section-note">
+                {messages.admin_free_count({ count: models.length, max: 100 })}
+              </span>
+            }
             label={messages.admin_free_list()}
             title={messages.admin_models()}
           >

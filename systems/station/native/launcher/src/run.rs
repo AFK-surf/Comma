@@ -142,7 +142,15 @@ impl Os for System {
                 Ok(())
             });
         }
-        let child = command.spawn()?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(ref s) = stamp {
+                    self.engines.invalidate_probe(s.path());
+                }
+                return Err(error);
+            }
+        };
         drop(theirs);
         nonblocking(ours.as_raw_fd())?;
         let pid = child.id() as i32;
@@ -161,8 +169,12 @@ impl Os for System {
         self.engines.is_pion(pid)
     }
 
-    fn record_exit(&mut self, pid: u32, unexpected: bool, how: &str) -> bool {
+    fn record_exit(&mut self, pid: u32, unexpected: bool, how: &str) -> crate::lifecycle::ExitAction {
         self.engines.ended(pid, unexpected, how)
+    }
+
+    fn record_stable(&mut self, pid: u32) -> bool {
+        self.engines.stable(pid)
     }
 
     fn parent_gone(&mut self) -> bool {

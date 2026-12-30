@@ -146,7 +146,7 @@ pub fn opening(n : view::View, open : () -> Bool, in_ms : Double, out_ms : Doubl
 
 // (how the press-outside catcher of something that floats is read out: "Close" and its name, in the app's language
 // once the app says how (`set_close_label`))
-let close_label_said : signals::Ref[(String) -> String] = signals::ref_new(fn(label : String) { "Close " + label })
+let close_label_said : signals::Ref[(String) -> String] = signals::ref_new(fn(label : String) { ui_message("common_close_named", args=[("name", label)]) })
 
 ///|
 /// How the press-outside catcher of a floating `label` is named from now on (the app's "Close" in its language).

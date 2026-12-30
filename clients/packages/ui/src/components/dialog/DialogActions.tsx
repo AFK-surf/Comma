@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { useContext } from "react";
 import { Button, CloseButton } from "../Button";
 import { OverlayTriggerStateContext } from "react-aria-components";
@@ -99,7 +100,7 @@ export const DialogCloseButton = ({
 }) => (
   <CloseButton
     {...definedProps({ onPress })}
-    aria-label="Close dialog"
+    aria-label={useCommaMessages().ui_close_dialog()}
     className={cx(compact ? dialogComposeCloseButton : dialogCloseButton, className)}
     size="lg"
     style={dialogCloseButtonStyle}

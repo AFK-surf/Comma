@@ -443,7 +443,7 @@ test "declarative UI table columns share their room: whole, then words whole, th
   debug_assert(widths(50.0) == [30.0, 40.0], "past the room, no head or figure cut")
 }
 
-test "declarative UI tabs and segmented options wider than the card go on to a next line inside it" {
+test "declarative UI tabs and segmented options wider than the card stay single-line without wrapping" {
   let labels = ["14-day trend of visitors", "Sources and landing pages", "Conversions by channel", "7-day comparison"]
   let tabs = "{\"type\":\"tabs\",\"id\":\"report\",\"items\":[{\"id\":\"a\",\"label\":\"14-day trend of visitors\",\"body\":[]},{\"id\":\"b\",\"label\":\"Sources and landing pages\",\"body\":[]},{\"id\":\"c\",\"label\":\"Conversions by channel\",\"body\":[]},{\"id\":\"d\",\"label\":\"7-day comparison\",\"body\":[{\"type\":\"text\",\"text\":\"Week on week\"}]}]}"
   let seg = "{\"type\":\"segmented\",\"bind\":\"mode\",\"label\":\"Report\",\"options\":[{\"value\":\"a\",\"label\":\"14-day trend of visitors\"},{\"value\":\"b\",\"label\":\"Sources and landing pages\"},{\"value\":\"c\",\"label\":\"Conversions by channel\"},{\"value\":\"d\",\"label\":\"7-day comparison\"}]}"
@@ -452,10 +452,15 @@ test "declarative UI tabs and segmented options wider than the card go on to a n
     let (_, t, _, _) = du_open(true, widget=comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Report" })
     let left = match ux_word_rect(t, "Daily report") { Some(r) => r.0; None => -1.0 }
     debug_assert(left >= 0.0, "the card's title")
+    let (x0, y0, _, _) = t.get(view::Role::Radio, label=labels[0]).rect
+    debug_assert(x0 >= left - 1.0, "first option aligned inside card: \{x0}, card from \{left}")
+    let mut prev_x = x0 - 1.0
     for l in labels {
-      let (x, _, w, _) = t.get(view::Role::Radio, label=l).rect
-      // (the card is at most 440 wide, its insets on both sides)
-      debug_assert(x >= left - 1.0 && x + w <= left + 440.0, "\{l} inside the card: \{x} + \{w}, card from \{left}")
+      let (x, y, _, _) = t.get(view::Role::Radio, label=l).rect
+      // Single-line nowrap: every option stays on the exact same row (horizontal scroll on overflow, never wraps)
+      debug_assert((y - y0).abs() <= 1.0, "\{l} stayed on single row: y=\{y} vs y0=\{y0}")
+      debug_assert(x > prev_x, "\{l} laid out left-to-right: x=\{x} after \{prev_x}")
+      prev_x = x
     }
     t.dispose()
   }
@@ -483,7 +488,7 @@ let du_home : String = "{\"version\":5,\"state\":{\"choice\":\"a\",\"sure\":3},\
 test "declarative UI lays one view out for each place it is drawn, a tile its host's box itself" {
   let m = comma_app_state::AppModel::new()
   let opened : signals::Ref[Int] = signals::ref_new(0)
-  let square = du_tile(m, du_home, ViewSize::Regular, 154.0, 154.0)
+  let square = du_tile(m, du_home, ViewSize::Small, 154.0, 154.0)
   debug_assert(ux_word_rect(square, "86") is Some(_), "the figure alone in the square")
   debug_assert(ux_word_rect(square, "34 are done") is None && ux_word_rect(square, "Row 1") is None, "nothing else in the square")
   debug_assert(ux_word_rect(square, "Only when opened") is None, "a tile's head is one line")
@@ -524,7 +529,7 @@ test "declarative UI lays a stack that fills a tile out part by part, and drops 
   for i in 1..<10 { lines.push("{\"type\":\"text\",\"text\":\"Line \{i}\"}") }
   for align in ["", ",\"align\":\"center\""] {
     let payload = "{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"title\":\"Lines\",\"children\":[{\"type\":\"stack\"" + align + ",\"children\":[" + lines.join(",") + "]}]}}"
-    let t = du_tile(comma_app_state::AppModel::new(), payload, ViewSize::Regular, 154.0, 154.0)
+    let t = du_tile(comma_app_state::AppModel::new(), payload, ViewSize::Small, 154.0, 154.0)
     let mut shown = 0
     for i in 1..<10 {
       match ux_word_rect(t, "Line \{i}") {
@@ -549,7 +554,7 @@ test "declarative UI keeps a row's title and time whole in the square, whoever c
     t.dispose()
     out
   }
-  let square = said(ViewSize::Regular, 154.0)
+  let square = said(ViewSize::Small, 154.0)
   for want in [("产品晨会", 4.0 * comma_tokens::type_small.size), ("09:30", 20.0), ("Review", 30.0), ("2:00 PM", 30.0)] {
     let mut whole = false
     for s in square { if s.0 == want.0 && s.2 >= want.1 && s.1 + s.2 <= 154.0 { whole = true } }
@@ -568,7 +573,7 @@ test "declarative UI keeps a row's title and time whole in the square, whoever c
 test "declarative UI sets a gauge's ends clear of its tips" {
   let payload = "{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"title\":\"Tokyo\",\"children\":[{\"type\":\"gauge\",\"value\":11,\"min\":4,\"max\":12,\"valueText\":\"11°\",\"ends\":[\"4°\",\"12°\"]}]}}"
   // (its figure stands in the ring's middle: the tips' foot is `(d - w) / 2 * sin 45° + w / 2` under it)
-  for at in [(ViewSize::Regular, 154.0, 34.0), (ViewSize::Chat, 400.0, 47.0)] {
+  for at in [(ViewSize::Small, 154.0, 32.6), (ViewSize::Chat, 400.0, 47.0)] {
     let t = du_tile(comma_app_state::AppModel::new(), payload, at.0, at.1, if at.1 > 154.0 { 300.0 } else { 154.0 })
     match (ux_word_rect(t, "11°"), ux_word_rect(t, "4°")) {
       (Some(mid), Some(end)) => {
@@ -983,4 +988,137 @@ test "declarative UI table does not shrink from narrowest-word widths on initial
   let h3_after = match ux_word_rect(t3, "WideColumnHead3") { Some(r) => r.0; None => -1.0 }
   debug_assert(h3_after < h3_from - 20.0, "wide table in row failed to scroll horizontally: from=\{h3_from} after=\{h3_after}")
   t3.dispose()
+}
+
+test "GPU vector chart geometry handles degenerate, flat, single-point, and steep series without NaN or overshoot" {
+  // 0, 1, 2 points
+  debug_assert(duv_monotone_points([]).length() == 0, "empty series")
+  debug_assert(duv_monotone_points([(10.0, 20.0)]).length() == 1, "single point")
+  debug_assert(duv_monotone_points([(0.0, 5.0), (100.0, 25.0)]).length() == 2, "two points")
+  // Monotone non-overshoot on step function
+  let step_pts = [(0.0, 100.0), (25.0, 100.0), (50.0, 20.0), (75.0, 20.0), (100.0, 20.0)]
+  let sampled = duv_monotone_points(step_pts)
+  debug_assert(sampled.length() >= step_pts.length(), "step curve sampled")
+  for p in sampled {
+    debug_assert(p.0 == p.0 && p.1 == p.1, "finite coords")
+    debug_assert(p.1 >= 19.999 && p.1 <= 100.001, "no monotone overshoot: y=\{p.1}")
+  }
+  // GPU kind-0 wash mask & GPU kind-10 gradient line segments on flat and duplicate-x inputs
+  let masks = duv_wash_mask_rects(sampled, 100.0, 120.0, 0xFFFFFFFFL)
+  debug_assert(masks.length() >= 10, "valid wash mask rects: \{masks.length()}")
+  for r in masks {
+    debug_assert(r.w > 0.0 && r.h > 0.0 && r.w == r.w && r.h == r.h, "finite positive mask rect")
+  }
+  let segs = duv_gradient_line_segments([(0.0, 10.0), (0.0, 10.0), (50.0, 10.0), (100.0, 10.0)], 0.0, 100.0, 2.25, 0x7C3AEDFFL, 0xFFFFFFFFL)
+  debug_assert(segs.length() == 2, "duplicate-x skipped cleanly: \{segs.length()}")
+  debug_assert(duv_gradient_line_segments([(5.0, 5.0), (5.0, 5.0)], 5.0, 5.0, 2.25, 0x7C3AEDFFL, 0xFFFFFFFFL).length() == 0, "degenerate zero-length line returns empty")
+  debug_assert(duv_gradient_line_segments([(0.0, 0.0), (10.0, 10.0)], 0.0, 10.0, 0.0, 0x7C3AEDFFL, 0xFFFFFFFFL).length() == 0, "zero-width line returns empty")
+  // Large-number domain guard: duv_sig12 rounding must never collapse top == base (which would cause 0/0 NaN).
+  let (b_big, t_big) = duv_chart_domain([1735540000001.0, 1735540000002.0])
+  debug_assert(t_big > b_big, "large-number domain preserves positive span: base=\{b_big}, top=\{t_big}")
+  debug_assert(duv_dashed_vline_rects(5.0, 0.0, 10.0, 1.0, 2.0, 2.0, 0x112233FFL).length() == 3, "vertical dashes")
+  debug_assert(duv_dashed_hline_rects(0.0, 12.0, 5.0, 1.0, 2.0, 3.0, 0x112233FFL).length() == 3, "horizontal dashes")
+}
+
+test "widget micro-charts, gauges, full charts, and range bars resize live across drag widths with zero SVG rasterization and zero blank frames" {
+  // Small tile with line micro-chart (matches the design-dna stars widget) + bar + dots + gauge + full chart + range_bar.
+  let line_tile = "{\"version\":5,\"summary\":\"Stars\",\"view\":{\"type\":\"surface\",\"title\":\"design-dna stars\",\"children\":[{\"type\":\"metric\",\"value\":2384,\"delta\":{\"value\":\"+4\",\"direction\":\"up\",\"good\":true}},{\"type\":\"chart\",\"chart\":\"line\",\"labels\":[\"28\",\"29\",\"30\"],\"values\":[2376,2380,2384]}]}}"
+  let bar_tile = "{\"version\":5,\"summary\":\"Bars\",\"view\":{\"type\":\"surface\",\"title\":\"Daily\",\"children\":[{\"type\":\"chart\",\"chart\":\"bar\",\"labels\":[\"M\",\"T\",\"W\",\"T\",\"F\"],\"values\":[4,9,6,12,8]}]}}"
+  let dots_tile = "{\"version\":5,\"summary\":\"Dots\",\"view\":{\"type\":\"surface\",\"title\":\"Activity\",\"children\":[{\"type\":\"chart\",\"chart\":\"dots\",\"labels\":[\"1\",\"2\",\"3\",\"4\",\"5\"],\"values\":[0,1,3,2,4]}]}}"
+  let gauge_tile = "{\"version\":5,\"summary\":\"Gauge\",\"view\":{\"type\":\"surface\",\"title\":\"Load\",\"children\":[{\"type\":\"gauge\",\"value\":72,\"max\":100,\"label\":\"CPU\",\"ends\":[\"0\",\"100\"]}]}}"
+  let full_chart = "{\"version\":5,\"summary\":\"Full\",\"view\":{\"type\":\"surface\",\"title\":\"Trend\",\"children\":[{\"type\":\"chart\",\"chart\":\"line\",\"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\"],\"values\":[10,18,14,22,28]},{\"type\":\"range_bar\",\"label\":\"Hours\",\"min\":0,\"max\":24,\"ticks\":[\"0\",\"12\",\"24\"],\"ranges\":[{\"label\":\"Work\",\"start\":9,\"end\":17,\"tone\":\"brand\"}]}]}}"
+
+  let m = comma_app_state::AppModel::new()
+  let make_w = fn(id : String, raw : String) -> comma_app_state::UiWidget {
+    comma_app_state::UiWidget::{ ..du_widget, id, payload_json: raw }
+  }
+  let card_w = signals::broadcast_signal(140.0)
+  let full_w = signals::broadcast_signal(280.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(900.0)))
+    let _ = root.box(fn(col : view::View) {
+      let _ = col.gap(view::Live::Is(8.0)).lays_anew(view::Live::By(fn() { card_w.get() }))
+      let tile = fn(id : String, raw : String) {
+        let _ = col.box(fn(box : view::View) {
+          let _ = box.width(view::Live::By(fn() { Some(card_w.get()) })).height(view::Live::By(fn() { Some(card_w.get()) }))
+          let _ = ui_widget_node(box, m, make_w(id, raw), size=ViewSize::Small)
+        })
+      }
+      tile("t-line", line_tile)
+      tile("t-bar", bar_tile)
+      tile("t-dots", dots_tile)
+      tile("t-gauge", gauge_tile)
+      let _ = col.box(fn(wide : view::View) {
+        let _ = wide.width(view::Live::By(fn() { Some(full_w.get()) }))
+        let _ = ui_widget_node(wide, m, make_w("t-full", full_chart), size=ViewSize::Expanded)
+      })
+    })
+  }, w=600.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+
+  t.draw()
+  // Baseline must have zero SVG images (100% GPU-native primitives) and non-empty GPU vector geometry.
+  debug_assert(t.drawn_images().length() == 0, "expected zero SVG images for GPU-native charts/gauges, got \{t.drawn_images().length()}")
+  debug_assert(t.drawn_rects().length() >= 50, "expected GPU kind-0 wash mask/bar/dot/marker/range rects on initial frame, got \{t.drawn_rects().length()}")
+
+  // Simulate 40 continuous 120Hz resize drag frames (widen -> settle -> narrow) and verify:
+  // 1. zero SVG image rasterization
+  // 2. zero CPU Skia rasterization & zero shared glyph-atlas uploads (t.shape_stats() stays strictly flat!)
+  // 3. zero blank frames
+  let mut max_right_narrow = 0.0
+  let mut max_right_wide = 0.0
+  for r in t.drawn_rects() {
+    if r.0 + r.2 > max_right_narrow { max_right_narrow = r.0 + r.2 }
+  }
+  let (r0, _, p0, _) = t.shape_stats()
+  let check_step = fn(step : Int, w : Double) {
+    comma_ui::cause(fn() {
+      card_w.set(w)
+      full_w.set(w * 2.0)
+    })
+    t.draw()
+    debug_assert(t.drawn_images().length() == 0, "step \{step} (w=\{w}): unexpected SVG image rasterization during drag")
+    debug_assert(t.drawn_rects().length() >= 50, "step \{step} (w=\{w}): chart rects disappeared (blank flicker)")
+    debug_assert(t.drawn_of("28") is Some(_) && t.drawn_of("30") is Some(_), "step \{step} (w=\{w}): micro-chart labels missing")
+    let (rast, _, puts, _) = t.shape_stats()
+    debug_assert(rast == r0 && puts == p0, "step \{step} (w=\{w}): CPU Skia/glyph-atlas upload during drag (rast=\{rast} vs \{r0}, puts=\{puts} vs \{p0})")
+  }
+  for step in 1..=20 {
+    check_step(step, 140.0 + step.to_double() * 4.0)
+  }
+  for r in t.drawn_rects() {
+    if r.0 + r.2 > max_right_wide { max_right_wide = r.0 + r.2 }
+  }
+  t.run_for(200.0)
+  for step in 1..=20 {
+    check_step(20 + step, 220.0 - step.to_double() * 4.0)
+  }
+  debug_assert(max_right_wide > max_right_narrow + 60.0, "expected chart geometry to expand live with width drag: narrow=\{max_right_narrow}, wide=\{max_right_wide}")
+  t.dispose()
+}
+
+test "v5 refresh button hides without refresh callback and invokes refresh callback when wired" {
+  let raw = "{\"version\":5,\"summary\":\"GitHub\",\"view\":{\"type\":\"surface\",\"title\":\"GitHub\",\"children\":[{\"type\":\"text\",\"text\":\"Ready\"},{\"type\":\"button\",\"label\":\"Update now\",\"variant\":\"secondary\",\"action\":{\"refresh\":true}}]}}"
+  let w = comma_app_state::UiWidget::{ ..du_widget, id: "v5-refresh-test", payload_json: raw }
+
+  let m0 = comma_app_state::AppModel::new()
+  let t0 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(200.0)))
+    let _ = ui_widget_node(root, m0, w, size=ViewSize::Chat)
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t0.draw()
+  debug_assert(t0.drawn_of("Update now") is None, "v5 refresh button hides without refresh callback")
+  t0.dispose()
+
+  let hits = signals::ref_new(0)
+  let m1 = comma_app_state::AppModel::new()
+  let t1 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(200.0)))
+    let _ = ui_widget_node(root, m1, w, size=ViewSize::Large, refresh=fn() { hits.v = hits.v + 1 })
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t1.draw()
+  debug_assert(t1.drawn_of("Update now") is Some(_), "expected Update now button in v5 view")
+  let _ = t1.click(view::Role::Button, label="Update now")
+  t1.draw()
+  debug_assert(hits.v == 1, "clicking v5 Update now invokes refresh callback once")
+  t1.dispose()
 }

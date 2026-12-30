@@ -317,16 +317,31 @@ fn legacy_blender_apps(text : String) -> Option[String] {
   Some(comma_protocol::encode(json::Json::obj([("apps", json::Json::Array(kept))])) + "\n")
 }
 
-// (an account's intent as it is, only one this app reads, and whose owner, where it names one, is the account its file
-// is named for: the Electron app shows any other as unreadable)
 fn legacy_intent(text : String, name : String) -> Option[String] {
-  match parse_compute_intent(text) {
-    Ok(i) =>
-      match i.account_owner {
-        Some(a) => if compute_intent_path("", a.0, a.1).ends_with("/" + name) { Some(text) } else { None }
-        None => Some(text)
+  if text.length() > 16384 {
+    return None
+  }
+  match json::parse(text) {
+    Ok(v) => {
+      if !(v is json::Json::Object(_)) {
+        return None
       }
-    Err(_) => None
+      if name != "local-sandbox.json" {
+        match v.get("accountOwner") {
+          Some(owner) =>
+            match (owner.get_str("audience"), owner.get_str("subject")) {
+              (Some(aud), Some(sub)) =>
+                if !compute_intent_path("", aud, sub).ends_with("/" + name) {
+                  return None
+                }
+              _ => return None
+            }
+          None => ()
+        }
+      }
+      Some(text)
+    }
+    _ => None
   }
 }
 
@@ -356,50 +371,8 @@ fn legacy_compute(from : String, sep : String, to : String) -> LegacyPart {
   if waits > 0 { LegacyPart::Later(said + ", " + waits.to_string() + " not") } else { LegacyPart::Settled(said) }
 }
 
-// (a local disposal's record as it is: at most 16 KiB, as both apps read one)
-fn legacy_disposal(text : String) -> Option[String] {
-  match json::parse(text) {
-    Ok(json::Json::Object(_)) if text.length() <= compute_record_limit => Some(text)
-    _ => None
-  }
-}
-
-// (`<request>.json`, `superseded/<request>.json` and `current.json`, which names a request: it goes last, and only once
-// every record is here)
-fn legacy_disposals(from : String, sep : String, to : String) -> LegacyPart {
-  let mut taken = 0
-  for sub in ["superseded", ""] {
-    let (src, dst) = if sub == "" { (from, to) } else { (from + sep + sub, to + "/" + sub) }
-    match ls_fs_kind(src) {
-      "none" => continue
-      "dir" => ()
-      "unknown" => return LegacyPart::Later("not readable")
-      _ => continue
-    }
-    let names = match ls_fs_list_dir_whole(src) {
-      Some(ns) => ns
-      None => return LegacyPart::Later("not readable")
-    }
-    let last = names.contains("current.json") && sub == ""
-    let all : Array[String] = []
-    for n in names {
-      if n.ends_with(".json") && uuid_ok(n.slice(0, n.length() - 5).to_string()) {
-        all.push(n)
-      }
-    }
-    if last { all.push("current.json") }
-    for n in all {
-      // (a link or a folder by that name is no record)
-      if ["dir", "other"].contains(ls_fs_kind(src + sep + n)) {
-        continue
-      }
-      match legacy_file(src + sep + n, dst + "/" + n, legacy_disposal) {
-        LegacyPart::Settled(said) => if said == "taken" { taken = taken + 1 }
-        LegacyPart::Later(why) => return LegacyPart::Later(why)
-      }
-    }
-  }
-  LegacyPart::Settled(taken.to_string() + " taken")
+fn legacy_disposals(_from : String, _sep : String, _to : String) -> LegacyPart {
+  LegacyPart::Settled("retired")
 }
 
 // (one part, unless it was settled: what it came to said, and written down once settled)
@@ -436,6 +409,7 @@ pub fn legacy_config_take(profile : LegacyProfile, sep : String, dir : String, l
   part("blender-switch", fn() { legacy_file(electron + sep + "blender" + sep + "switch.json", dir + "/blender/switch.json", legacy_blender_switch) })
   part("blender-apps", fn() { legacy_file(electron + sep + "blender" + sep + "apps.json", dir + "/blender/apps.json", legacy_blender_apps) })
   part("compute", fn() { legacy_compute(electron + sep + "compute-node-intent.json.accounts", sep, dir + "/compute-node-intent.json.accounts") })
+  part("local-sandbox", fn() { legacy_file(electron + sep + "local-sandbox.json", dir + "/local-sandbox.json", fn(t : String) { legacy_intent(t, "local-sandbox.json") }) })
   part("local-disposals", fn() { legacy_disposals(electron + sep + "local-compute-disposals", sep, dir + "/local-compute-disposals") })
   if done.contains("local-files") { "" } else { electron }
 }

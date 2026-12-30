@@ -112,7 +112,6 @@ export interface ElectronE2eHooks {
   /** Stands in for the OS notification authorization readback. */
   systemNotificationsStatus?: SystemNotificationsStatus;
   fallbackUserDataPath?: string;
-  computeNodeLifecyclePath?: string;
   computeNodeHome?: string;
   connectorMode?: ElectronE2eConnectorMode;
   synchronicityMode?: ElectronE2eSynchronicityMode;
@@ -180,7 +179,6 @@ interface ElectronE2eHookEnv {
   COMMA_ELECTRON_E2E_STATUS_TRAY_OPEN_MAIN_RELEASE_FILE_PATH?: string | undefined;
   COMMA_ELECTRON_E2E_SYSTEM_NOTIFICATIONS_STATUS?: string | undefined;
   COMMA_ELECTRON_E2E_COMPUTE_NODE_HOME?: string | undefined;
-  COMMA_ELECTRON_E2E_COMPUTE_NODE_LIFECYCLE_PATH?: string | undefined;
   COMMA_ELECTRON_E2E_CONNECTOR_MODE?: string | undefined;
   COMMA_ELECTRON_E2E_BACKGROUND_WINDOWS?: string | undefined;
   COMMA_ELECTRON_E2E_TEST_CLOCK?: string | undefined;
@@ -278,8 +276,6 @@ export function resolveElectronE2eHooks({
   const operatingSystem = resolveOperatingSystem(
     env.COMMA_ELECTRON_E2E_OPERATING_SYSTEM?.trim()
   );
-  const computeNodeLifecyclePath =
-    env.COMMA_ELECTRON_E2E_COMPUTE_NODE_LIFECYCLE_PATH?.trim();
   const menuBarHiddenMarkerFilePath =
     env.COMMA_ELECTRON_E2E_MENU_BAR_HIDDEN_MARKER_FILE_PATH?.trim();
   const email = env.COMMA_ELECTRON_E2E_SESSION_EMAIL?.trim() || "e2e@example.com";
@@ -457,8 +453,6 @@ export function resolveElectronE2eHooks({
 
   const computeNodeHome = env.COMMA_ELECTRON_E2E_COMPUTE_NODE_HOME?.trim();
   if (computeNodeHome) hooks.computeNodeHome = computeNodeHome;
-  if (computeNodeLifecyclePath)
-    hooks.computeNodeLifecyclePath = computeNodeLifecyclePath;
 
   if (hasAnyHook(hooks)) {
     hooks.fallbackUserDataPath = createUserDataPath();
@@ -788,7 +782,6 @@ const startHookKeys = [
   "browserImportDirectory",
   "browserImportKeychainPassword",
   "cablePhoneOrigin",
-  "computeNodeLifecyclePath",
   "computeNodeHome",
   "googleIdToken",
   "localRun",

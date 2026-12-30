@@ -20,8 +20,6 @@ let LOOP_READ_MS : Int = 5000
 
 struct LoopListener {
   port : Int
-  source : String
-  scheme : String
   cancelled : AtomicInt
   waiting : AtomicInt
   // Connections being read, and the returns told so far (each its number).
@@ -38,14 +36,14 @@ pub fn NetHost::set_provider_fixture(self : NetHost, origin : Origin) -> Unit {
   self.provider_fixture = Some(origin)
 }
 
-fn NetHost::loop_listen(self : NetHost, w : World, s : Scope, id : Int, port : Int, path : String, source : String, scheme : String) -> Unit {
+fn NetHost::loop_listen(self : NetHost, w : World, s : Scope, id : Int, port : Int, path : String, pages : AuthorizationPages) -> Unit {
   let events = self.events
   let fd = tcp_listen(w, "127.0.0.1", port)
   if fd < 0 {
     events.send(NetEvent::LoopbackRefused(id, if port != 0 { "authorization_port_in_use" } else { "cannot listen on 127.0.0.1" }))
     return
   }
-  let l = LoopListener::{ port: tcp_local_port(w, fd), source, scheme, cancelled: AtomicInt::new(0), waiting: AtomicInt::new(0), reading: AtomicInt::new(0), visits: AtomicInt::new(0), closed: Channel::new(1) }
+  let l = LoopListener::{ port: tcp_local_port(w, fd), cancelled: AtomicInt::new(0), waiting: AtomicInt::new(0), reading: AtomicInt::new(0), visits: AtomicInt::new(0), closed: Channel::new(1) }
   self.loops.set(id, l)
   let verifier = random_token(os_random(32))
   events.send(NetEvent::LoopbackOpened(id, l.port, verifier, pkce_challenge(verifier), random_token(os_random(32))))
@@ -60,7 +58,7 @@ fn NetHost::loop_listen(self : NetHost, w : World, s : Scope, id : Int, port : I
         break
       }
       if l.reading.load() >= LOOP_MAX_WAITING {
-        let _ = tcp_write(w, c, authorization_response("invalid", source, scheme))
+        let _ = tcp_write(w, c, pages.invalid)
         tcp_close(w, c)
         continue
       }
@@ -77,14 +75,14 @@ fn NetHost::loop_listen(self : NetHost, w : World, s : Scope, id : Int, port : I
               "invalid"
             } else {
               let _ = l.waiting.fetch_add(1)
-              events.send(NetEvent::LoopbackVisit(id, l.visits.fetch_add(1) + 1, r.target, c))
+              events.send(NetEvent::LoopbackVisit(id, l.visits.fetch_add(1) + 1, r.target, c, pages))
               ""
             }
           _ => "invalid"
         }
         if page != "" {
           if !late {
-            let _ = tcp_write(w, c, authorization_response(page, source, scheme))
+            let _ = tcp_write(w, c, pages.response(page))
           }
           tcp_close(w, c)
         }
@@ -113,21 +111,27 @@ fn read_loopback_request(w : World, c : Int) -> Option[LoopbackRequest] {
   None
 }
 
-fn NetHost::loop_reply(self : NetHost, w : World, id : Int, visit : Int, page : String) -> Unit {
+fn NetHost::take_loop_reply(self : NetHost, id : Int, visit : Int, page : String) -> Option[(Int, String)] {
   let key = id.to_string() + ":" + visit.to_string()
-  let (_, conn) = match self.loop_held.get(key) {
+  let (_, conn, pages) = match self.loop_held.get(key) {
     Some(h) => h
-    None => return
+    None => return None
   }
   self.loop_held.remove(key)
-  let (source, scheme) = match self.loops.get(id) {
-    Some(l) => {
-      let _ = l.waiting.fetch_add(-1)
-      (l.source, l.scheme)
-    }
-    None => ("subscription", "")
+  // A visit can reach the driver after the listener closed. It still owns its response.
+  match self.loops.get(id) {
+    Some(l) => { let _ = l.waiting.fetch_add(-1) }
+    None => ()
   }
-  let _ = tcp_write(w, conn, authorization_response(page, source, scheme))
+  Some((conn, pages.response(page)))
+}
+
+fn NetHost::loop_reply(self : NetHost, w : World, id : Int, visit : Int, page : String) -> Unit {
+  let (conn, response) = match self.take_loop_reply(id, visit, page) {
+    Some(reply) => reply
+    None => return
+  }
+  let _ = tcp_write(w, conn, response)
   tcp_close(w, conn)
   // (received and denied bring the app to the front: `desktop.returnToApp`)
   if page == "received" || page == "denied" {
@@ -143,7 +147,7 @@ fn NetHost::loop_close(self : NetHost, w : World, id : Int) -> Unit {
   // (returns still waiting are shown the invalid page)
   for key in self.loop_held.keys() {
     match self.loop_held.get(key) {
-      Some((lid, _)) if lid == id => self.loop_reply(w, id, key.slice(key.index_of(":") + 1, key.length()).to_int().unwrap_or(0), "invalid")
+      Some((lid, _, _)) if lid == id => self.loop_reply(w, id, key.slice(key.index_of(":") + 1, key.length()).to_int().unwrap_or(0), "invalid")
       _ => ()
     }
   }

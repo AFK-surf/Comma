@@ -223,3 +223,140 @@ test "Wave 2: apply_task_media_to_whiteboard caps 4 concurrent pins, skips singl
   }
   debug_assert(save_count == 1, "exactly 1 SaveBoard emitted for the whole batch, got \{save_count}")
 }
+
+test "register_board_video_poster renders 0ms local poster, uploads <stem>-poster.png, persists poster_path, and discards late upload on deleted node" {
+  let (m, cmds) = w2_model()
+  let board_id = "wb_vposter"
+  let slot = m.board_slot(board_id, title="Poster Board", conversation_id="t_vposter")
+  slot.load_state = BoardLoadState::Loaded
+  let vnode = comma_board::BoardNode::new_video(
+    "v_p1",
+    "demo-clip.mp4",
+    40.0,
+    40.0,
+    360.0,
+    202.5,
+    960,
+    544,
+    1,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-demo-clip.mp4", mime_type: "video/mp4" },
+    comma_board::BoardVideoMeta::new(5042),
+    1000L,
+  )
+  let _ = slot.engine.add_node(vnode, select=true, 1000L)
+  cmds.clear()
+
+  // 1) Register local poster -> immediate video_posters binding + UploadBoardFile("demo-clip-poster.png")
+  let ok = m.register_board_video_poster(
+    board_id,
+    "mem:wb-vposter/demo",
+    Bytes::new(64),
+    node_id="v_p1",
+    file_path="/uploads/aaaaaaaaaaaaaaaaaaaaaa-demo-clip.mp4",
+    title="demo-clip.mp4",
+    now_ms=1100L,
+  )
+  debug_assert(ok, "register_board_video_poster succeeds")
+  debug_assert(slot.video_posters.get("v_p1") == Some("mem:wb-vposter/demo"), "local poster bound immediately by node_id")
+  let mut up_key = ""
+  let mut up_fname = ""
+  for c in cmds {
+    match c {
+      WorkCmd::UploadBoardFile(k, _, fname, _) => { up_key = k; up_fname = fname }
+      _ => ()
+    }
+  }
+  debug_assert(up_key != "" && up_fname == "demo-clip-poster.png", "expected UploadBoardFile demo-clip-poster.png, got \{up_fname}")
+
+  // 2) Upload succeeds -> video.poster_path persisted & board saved; local poster kept as stand_in
+  cmds.clear()
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Work(WorkFeed::Ended(WorkEnd::{
+    op: "wb_upload",
+    task: "",
+    key: up_key,
+    ok: true,
+    status: 200,
+    code: "",
+    words: "",
+    says: [("path", "/uploads/cccccccccccccccccccccc-demo-clip-poster.png")],
+  })))))
+  match slot.engine.find_node("v_p1") {
+    Some(n) => debug_assert(n.video is Some(v) && v.poster_path == Some("/uploads/cccccccccccccccccccccc-demo-clip-poster.png"), "poster_path persisted")
+    None => debug_assert(false, "v_p1 missing")
+  }
+  debug_assert(slot.video_posters.get("v_p1") == Some("mem:wb-vposter/demo"), "local poster retained as stand_in")
+  let mut saw_save = false
+  for c in cmds {
+    if c is WorkCmd::SaveBoard(_, _, _, _) || c is WorkCmd::SaveBoardCollab(_, _, _, _, _, _) {
+      saw_save = true
+    }
+  }
+  debug_assert(saw_save, "board saved after poster_path backfill")
+
+  // 3) Late upload completing after node deletion is safely discarded with zero saves
+  let vnode2 = comma_board::BoardNode::new_video(
+    "v_p2",
+    "gone.mov",
+    440.0,
+    40.0,
+    360.0,
+    202.5,
+    960,
+    544,
+    2,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/dddddddddddddddddddddd-gone.mov", mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(5042),
+    1200L,
+  )
+  let _ = slot.engine.add_node(vnode2, select=false, 1200L)
+  cmds.clear()
+  let _ = m.register_board_video_poster(board_id, "mem:wb-vposter/gone", Bytes::new(32), node_id="v_p2", title="gone.mov", now_ms=1300L)
+  let mut up_key2 = ""
+  for c in cmds {
+    match c {
+      WorkCmd::UploadBoardFile(k, _, _, _) => up_key2 = k
+      _ => ()
+    }
+  }
+  debug_assert(up_key2 != "", "upload started for v_p2")
+  // Delete v_p2 before upload completes
+  slot.engine.selected = ["v_p2"]
+  let _ = slot.engine.delete_selected(1350L)
+  cmds.clear()
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Work(WorkFeed::Ended(WorkEnd::{
+    op: "wb_upload",
+    task: "",
+    key: up_key2,
+    ok: true,
+    status: 200,
+    code: "",
+    words: "",
+    says: [("path", "/uploads/eeeeeeeeeeeeeeeeeeeeee-gone-poster.png")],
+  })))))
+  let mut late_save = false
+  for c in cmds {
+    if c is WorkCmd::SaveBoard(_, _, _, _) || c is WorkCmd::SaveBoardCollab(_, _, _, _, _, _) {
+      late_save = true
+    }
+  }
+  debug_assert(!late_save, "late poster upload for deleted node must not trigger save")
+
+  // 4) UTF-16 CJK filenames slice cleanly without panicking or keeping ".mp4" in the poster stem
+  debug_assert(board_poster_filename("猫猫视频.mp4") == "猫猫视频-poster.png", "CJK .mp4 stem: \{board_poster_filename("猫猫视频.mp4")}")
+  debug_assert(board_poster_filename("猫猫视频") == "猫猫视频-poster.png", "CJK no-ext stem: \{board_poster_filename("猫猫视频")}")
+  debug_assert(board_poster_filename("dir/猫猫视频.MOV") == "猫猫视频-poster.png", "CJK dir stem")
+
+  // 5) Failing a board pin/flight cleans up queued `pending_video_poster_uploads` so PNG bytes do not leak
+  let _ = m.register_board_video_poster(board_id, "mem:wb-vposter/fail", Bytes::new(48), media_key="att:m_fail:0", title="猫猫视频.mp4", now_ms=1400L)
+  debug_assert(slot.pending_video_poster_uploads.contains("att:m_fail:0"), "queued pending poster upload before pin")
+  m.fail_board_flight(board_id, media_key="att:m_fail:0")
+  debug_assert(!slot.pending_video_poster_uploads.contains("att:m_fail:0"), "fail_board_flight clears pending_video_poster_uploads")
+
+  // 6) register_board_video_poster caches local PNG bytes for extract_poster fallback, and WhiteboardState::forget retires mem:wb-vposter keys
+  let _ = m.register_board_video_poster(board_id, "mem:wb-vposter/retire-me", Bytes::new(72), node_id="v_p1", upload=false)
+  debug_assert(slot.video_poster_bytes.get("v_p1") is Some(b) && b.length() == 72, "local poster bytes cached on slot")
+  m.more.whiteboard.forget()
+  let retired = m.more.whiteboard.take_retired_video_poster_keys()
+  debug_assert(retired.contains("mem:wb-vposter/retire-me"), "WhiteboardState::forget queues mem:wb-vposter keys for GPU texture release")
+  debug_assert(m.more.whiteboard.take_retired_video_poster_keys().length() == 0, "take_retired_video_poster_keys drains queue")
+}

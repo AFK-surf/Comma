@@ -1,0 +1,589 @@
+// Golden vector parity, exact decimal comparison, 2s post-refresh delay state
+// machine, mid-roll non-aborting queue, offscreen silence, a11y leaving-layer
+// hiding, zero-leak rapid refresh, and zero-relayout (`laid == 0 && tree_laid == 0`)
+// tests for `rolling_number.pion`.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn rn_test_look() -> view::WordsLook {
+  view::WordsLook::{ ..words_in(comma_tokens::type_title1, weight=comma_tokens::weight_medium), tabular: Some(true) }
+}
+
+fn rn_drawn_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn rn_reconstruct(plan : RollingPlan) -> (String, String) {
+  let mut from_s = ""
+  let mut to_s = ""
+  for col in plan.columns {
+    match col {
+      RollingColumn::Static(txt) => {
+        from_s = from_s + txt
+        to_s = to_s + txt
+      }
+      RollingColumn::Roll(f, t, _) => {
+        from_s = from_s + f
+        to_s = to_s + t
+      }
+    }
+  }
+  (from_s, to_s)
+}
+
+test "rolling number tokenizer: golden vectors match Web 1:1, handles multi-letter currency & minus, rejects identifiers" {
+  match rolling_number_parse("2,380") {
+    Some(p) => debug_assert(p.prefix == "" && p.sign == "" && p.currency == "" && p.int_digits == "2380" && p.frac_digits == "" && p.has_commas && p.suffix == "", "2,380")
+    None => debug_assert(false, "expected 2,380 to parse")
+  }
+  match rolling_number_parse("$232") {
+    Some(p) => debug_assert(p.prefix == "" && p.sign == "" && p.currency == "$" && p.int_digits == "232" && !p.has_commas, "$232")
+    None => debug_assert(false, "expected $232 to parse")
+  }
+  match rolling_number_parse("-$232") {
+    Some(p) => debug_assert(p.sign == "-" && p.sign_raw == "-" && !p.sign_after_currency && p.currency == "$" && p.int_digits == "232", "-$232")
+    None => debug_assert(false, "expected -$232 to parse")
+  }
+  match rolling_number_parse("-US$120") {
+    Some(p) => debug_assert(p.prefix == "" && p.sign == "-" && p.sign_raw == "-" && !p.sign_after_currency && p.currency == "US$" && p.int_digits == "120", "-US$120")
+    None => debug_assert(false, "expected -US$120 to parse")
+  }
+  match rolling_number_parse("US$-120") {
+    Some(p) => debug_assert(p.prefix == "" && p.sign == "-" && p.sign_raw == "-" && p.sign_after_currency && p.currency == "US$" && p.int_digits == "120", "US$-120")
+    None => debug_assert(false, "expected US$-120 to parse")
+  }
+  match rolling_number_parse("−120") {
+    Some(p) => debug_assert(p.prefix == "" && p.sign == "-" && p.sign_raw == "−" && p.int_digits == "120", "unicode minus −120")
+    None => debug_assert(false, "expected −120 to parse")
+  }
+  match rolling_number_parse("HK$ 1,200") {
+    Some(p) => debug_assert(p.currency == "HK$ " && p.int_digits == "1200" && p.has_commas, "HK$ 1,200")
+    None => debug_assert(false, "expected HK$ 1,200 to parse")
+  }
+  match rolling_number_parse("CN¥50.5") {
+    Some(p) => debug_assert(p.currency == "CN¥" && p.int_digits == "50" && p.frac_digits == "5", "CN¥50.5")
+    None => debug_assert(false, "expected CN¥50.5 to parse")
+  }
+  match rolling_number_parse("+0.3%") {
+    Some(p) => debug_assert(p.sign == "+" && p.int_digits == "0" && p.frac_digits == "3" && p.suffix == "%", "+0.3%")
+    None => debug_assert(false, "expected +0.3% to parse")
+  }
+  match rolling_number_parse("-12.5°C") {
+    Some(p) => debug_assert(p.sign == "-" && p.int_digits == "12" && p.frac_digits == "5" && p.suffix == "°C", "-12.5°C")
+    None => debug_assert(false, "expected -12.5°C to parse")
+  }
+  match rolling_number_parse("↓ 29%") {
+    Some(p) => debug_assert(p.prefix == "↓ " && p.int_digits == "29" && p.suffix == "%", "↓ 29%")
+    None => debug_assert(false, "expected ↓ 29% to parse")
+  }
+  match rolling_number_parse("≈ 42") {
+    Some(p) => debug_assert(p.prefix == "≈ " && p.int_digits == "42", "≈ 42")
+    None => debug_assert(false, "expected ≈ 42 to parse")
+  }
+  match rolling_number_parse("1.1K") {
+    Some(p) => debug_assert(p.int_digits == "1" && p.frac_digits == "1" && p.suffix == "K", "1.1K")
+    None => debug_assert(false, "expected 1.1K to parse")
+  }
+
+  // Exact 18-digit decimal comparison (zero Float64 precision loss).
+  match (rolling_number_parse("999999999999999998"), rolling_number_parse("999999999999999999")) {
+    (Some(a), Some(b)) => {
+      debug_assert(rolling_number_compare(a, b) == -1, "18-digit a < b")
+      debug_assert(rolling_number_compare(b, a) == 1, "18-digit b > a")
+    }
+    _ => debug_assert(false, "expected 18-digit numbers to parse")
+  }
+  match (rolling_number_parse("-0.00"), rolling_number_parse("0")) {
+    (Some(a), Some(b)) => debug_assert(rolling_number_compare(a, b) == 0, "-0.00 == 0")
+    _ => debug_assert(false, "expected zeros to parse")
+  }
+
+  let rejected = [
+    "", "--", "N/A", "Idle", "11:00 AM", "09:41", "01:23:45",
+    "1 度电 → 3~4 度热", "3~4", "10-20", "12/28", "5 of 8",
+    "v1.2", "v1.2.3", "Q1", "#12", "P1", "ABCD$10", "a$10",
+    "1,2", "1,,000", ",123", "123.", "1234567890123456789",
+  ]
+  for s in rejected {
+    debug_assert(rolling_number_parse(s) is None, "expected reject: \{s}")
+  }
+}
+
+test "rolling number diff: coalesces static runs, sets direction, handles negative currencies & 9->10" {
+  match rolling_number_diff("2,373", "2,380") {
+    Some(plan) => {
+      debug_assert(plan.direction == 1, "increase rolls up")
+      debug_assert(plan.columns.length() == 3, "2,3 coalesced + 2 rolling digits: \{plan.columns.length()}")
+      debug_assert(plan.columns[0] == RollingColumn::Static("2,3"), "static prefix")
+      debug_assert(plan.columns[1] == RollingColumn::Roll("7", "8", 28.0), "tens digit")
+      debug_assert(plan.columns[2] == RollingColumn::Roll("3", "0", 0.0), "ones digit")
+      debug_assert(rn_reconstruct(plan) == ("2,373", "2,380"), "reconstruct 2,373 -> 2,380")
+    }
+    None => debug_assert(false, "expected 2,373 -> 2,380 plan")
+  }
+  match rolling_number_diff("133", "128") {
+    Some(plan) => {
+      debug_assert(plan.direction == -1, "decrease rolls down")
+      debug_assert(plan.columns[0] == RollingColumn::Static("1"), "unchanged leading 1")
+      debug_assert(rn_reconstruct(plan) == ("133", "128"), "reconstruct 133 -> 128")
+    }
+    None => debug_assert(false, "expected 133 -> 128 plan")
+  }
+  match rolling_number_diff("-US$120", "-US$45") {
+    Some(plan) => {
+      debug_assert(plan.direction == 1, "-120 -> -45 increases so rolls up")
+      debug_assert(rn_reconstruct(plan) == ("-US$120", "-US$45"), "reconstruct -US$120 -> -US$45")
+    }
+    None => debug_assert(false, "expected -US$120 -> -US$45 plan")
+  }
+  match rolling_number_diff("US$-120", "US$-45") {
+    Some(plan) => {
+      debug_assert(plan.direction == 1, "US$-120 -> US$-45 increases so rolls up")
+      debug_assert(rn_reconstruct(plan) == ("US$-120", "US$-45"), "reconstruct US$-120 -> US$-45")
+    }
+    None => debug_assert(false, "expected US$-120 -> US$-45 plan")
+  }
+  match rolling_number_diff("US$120", "-US$45") {
+    Some(plan) => {
+      debug_assert(plan.direction == -1, "US$120 -> -US$45 decreases so rolls down")
+      debug_assert(rn_reconstruct(plan) == ("US$120", "-US$45"), "reconstruct US$120 -> -US$45")
+    }
+    None => debug_assert(false, "expected US$120 -> -US$45 plan")
+  }
+  match rolling_number_diff("−120", "−45") {
+    Some(plan) => {
+      debug_assert(plan.direction == 1, "unicode minus −120 -> −45 rolls up")
+      debug_assert(rn_reconstruct(plan) == ("−120", "−45"), "reconstruct −120 -> −45")
+    }
+    None => debug_assert(false, "expected −120 -> −45 plan")
+  }
+  match rolling_number_diff("999999999999999998", "999999999999999999") {
+    Some(plan) => {
+      debug_assert(plan.direction == 1, "18-digit exact increment rolls up")
+      debug_assert(rn_reconstruct(plan) == ("999999999999999998", "999999999999999999"), "reconstruct 18-digit")
+    }
+    None => debug_assert(false, "expected 18-digit diff")
+  }
+  match rolling_number_diff("9", "10") {
+    Some(plan) => {
+      debug_assert(plan.direction == 1, "9 -> 10 rolls up")
+      debug_assert(plan.columns.length() == 2, "2 columns")
+      debug_assert(plan.columns[0] == RollingColumn::Roll("", "1", 28.0), "entering tens digit")
+      debug_assert(plan.columns[1] == RollingColumn::Roll("9", "0", 0.0), "rolling ones digit")
+    }
+    None => debug_assert(false, "expected 9 -> 10 plan")
+  }
+  debug_assert(rolling_number_diff("$232", "¥232") is None, "currency mismatch snaps")
+  debug_assert(rolling_number_diff("↑ 7", "↓ 3") is None, "direction prefix mismatch snaps")
+  debug_assert(rolling_number_diff("11:00 AM", "11:30 AM") is None, "time snaps")
+  debug_assert(rolling_number_diff("v1.2", "v1.3") is None, "identifier version snaps")
+  debug_assert(rolling_number_diff("Q1", "Q2") is None, "quarter identifier snaps")
+  debug_assert(rolling_number_diff("2,380", "2,380") is None, "equal is no-op")
+}
+
+test "rolling number node: idle has 0 frames, 2s delay holds old value, rolling has laid==0 && tree_laid==0, leaving layer a11y hidden" {
+  ui::set_reduced_motion(Some(false))
+  let text = signals::signal("2,373")
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(260.0)))
+      let _ = rolling_number_node(w, fn() { text.get() }, rn_test_look(), fn() { colors().text_primary })
+    })
+  })
+  // Cold mount: single plain text node, zero animation frames or timers scheduled.
+  t.frame(ms=16.0)
+  let idle_words = rn_drawn_words(t)
+  debug_assert(idle_words.length() == 1 && idle_words[0] == "2,373", "cold mount plain node")
+  debug_assert(t.wanted_why() == "", "idle asks for 0 frames/timers: \{t.wanted_why()}")
+
+  // Trigger refresh: old value held for 2000ms with 0 reel nodes.
+  text.set("2,380")
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["2,373"], "holds old value immediately after refresh")
+  t.advance(1950.0)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["2,373"], "still holds old value before 2000ms")
+
+  // Cross 2000ms boundary: enters rolling mode (1 initial layout on mount of reels).
+  t.advance(60.0)
+  t.frame(ms=16.0)
+  let rolling_words = rn_drawn_words(t)
+  debug_assert(rolling_words.length() > 1 && rolling_words.contains("2,3"), "rolling splits only changed digits")
+
+  // Every subsequent animation frame MUST have laid == 0 && tree_laid == 0!
+  let mut anim_frames = 0
+  let mut max_tree_laid = 0
+  let mut max_laid = 0
+  while anim_frames < 22 {
+    t.frame(ms=16.0)
+    let fp = t.frame_perf()
+    if fp.laid > max_laid { max_laid = fp.laid }
+    if fp.tree_laid > max_tree_laid { max_tree_laid = fp.tree_laid }
+    anim_frames += 1
+  }
+  debug_assert(max_laid == 0 && max_tree_laid == 0, "animation frames must do 0 layout: laid=\{max_laid}, tree_laid=\{max_tree_laid}")
+
+  // After settle (~520ms): collapses back to single plain text node with 0 active frames/timers.
+  t.run_shown(300.0)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["2,380"], "settled back to single plain text node")
+  debug_assert(t.wanted_why() == "", "settled asks for 0 frames/timers: \{t.wanted_why()}")
+  let f0 = t.frames_on()
+  t.run_shown(500.0)
+  debug_assert(t.frames_on() == f0, "0 idle frame requests after settle")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "rolling number node: mid-roll update queues without aborting current roll, and commits only on settle" {
+  ui::set_reduced_motion(Some(false))
+  let text = signals::signal("133")
+  let committed : Array[String] = []
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(260.0)))
+      let _ = rolling_number_node(
+        w,
+        fn() { text.get() },
+        rn_test_look(),
+        fn() { colors().text_primary },
+        on_commit=fn(v : String) { committed.push(v) },
+      )
+    })
+  })
+  t.frame(ms=16.0)
+  debug_assert(committed == ["133"], "cold mount commits 133")
+
+  // Start refresh 133 -> 128 and cross 2000ms to begin rolling.
+  text.set("128")
+  t.advance(2010.0)
+  t.frame(ms=16.0)
+  // Must NOT commit "128" prematurely at roll start.
+  debug_assert(committed == ["133"], "does not commit 128 before settle")
+
+  // Mid-roll (~120ms in): new value 120 arrives. Must NOT teleport or abort 133 -> 128.
+  t.run_shown(120.0)
+  t.frame(ms=16.0)
+  text.set("120")
+  t.frame(ms=16.0)
+  let mid_words = rn_drawn_words(t)
+  let mid_str = mid_words.join(", ")
+  debug_assert(mid_words.contains("8") && !mid_words.contains("0"), "current roll 133 -> 128 continues uninterrupted: \{mid_str}")
+
+  // Let 133 -> 128 finish (~450ms more): commits 128 and enters pending wait for 120.
+  t.run_shown(460.0)
+  t.frame(ms=16.0)
+  debug_assert(committed == ["133", "128"], "committed 128 on settle")
+  debug_assert(rn_drawn_words(t) == ["128"], "holds settled 128 during remaining delay before 120")
+
+  // Cross remaining delay + roll duration for 128 -> 120.
+  t.advance(1700.0)
+  t.frame(ms=16.0)
+  t.run_shown(650.0)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["120"], "settles cleanly on queued 120")
+  debug_assert(committed == ["133", "128", "120"], "commits 120 on second settle")
+  debug_assert(t.wanted_why() == "", "0 frames/timers after queued roll settles: \{t.wanted_why()}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "rolling number node: offscreen (laid_nowhere) snaps silently with 0 timers on mount and mid-pending" {
+  ui::set_reduced_motion(Some(false))
+  let away = signals::signal(true)
+  let text = signals::signal("100")
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(260.0))).laid_nowhere(view::Live::By(fn() { away.get() }))
+      let _ = rolling_number_node(w, fn() { text.get() }, rn_test_look(), fn() { colors().text_primary })
+    })
+  })
+  t.frame(ms=16.0)
+  // Refresh while offscreen: snaps silently with 0 timers.
+  text.set("150")
+  t.frame(ms=16.0)
+  debug_assert(t.wanted_why() == "", "offscreen refresh schedules 0 timers: \{t.wanted_why()}")
+
+  // Bring onscreen: already shows snapped 150 with no delayed roll.
+  away.set(false)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["150"], "shows snapped 150 when returning onscreen")
+
+  // Start a visible 2s pending delay, then move offscreen mid-pending: must snap & cancel timer.
+  text.set("200")
+  t.advance(400.0)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["150"], "holds 150 while onscreen in pending")
+  away.set(true)
+  t.frame(ms=16.0)
+  debug_assert(t.wanted_why() == "", "hiding mid-pending cancels timer immediately: \{t.wanted_why()}")
+  away.set(false)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["200"], "snapped to 200 upon going offscreen")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "rolling number node: 50 rapid refreshes, revert cancel, reduced motion, and non-numeric safety" {
+  ui::set_reduced_motion(Some(false))
+  let text = signals::signal("1,000")
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = rolling_number_node(w, fn() { text.get() }, rn_test_look(), fn() { colors().text_primary })
+    })
+  })
+  // 50 consecutive rapid refreshes during the 2s wait window: never leaks or stacks timers.
+  for i in 1..<51 {
+    text.set((1000 + i).to_string())
+    t.advance(80.0)
+    t.frame(ms=16.0)
+  }
+  debug_assert(rn_drawn_words(t) == ["1,000"], "holds original value across rapid burst")
+  t.advance(2010.0)
+  t.frame(ms=16.0)
+  t.run_shown(700.0)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["1050"], "settles cleanly on final value")
+  debug_assert(t.wanted_why() == "", "zero running frames/timers after 50-burst settle: \{t.wanted_why()}")
+
+  // Reverting to old value during 2s wait cancels cleanly.
+  text.set("1080")
+  t.advance(500.0)
+  t.frame(ms=16.0)
+  text.set("1050")
+  t.advance(2500.0)
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["1050"], "revert cancels delay cleanly")
+  debug_assert(t.wanted_why() == "", "zero running frames/timers after revert: \{t.wanted_why()}")
+
+  // Non-numeric snaps immediately without delay.
+  text.set("11:00 AM")
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["11:00 AM"], "non-numeric snaps immediately")
+
+  // Reduced motion snaps immediately without 2s delay.
+  text.set("$232")
+  t.frame(ms=16.0)
+  ui::set_reduced_motion(Some(true))
+  text.set("$245")
+  t.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t) == ["$245"], "reduced motion snaps immediately")
+  debug_assert(t.wanted_why() == "", "reduced motion asks for 0 frames/timers: \{t.wanted_why()}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+fn rn_find_drawn(t : ui::Tester, words : String) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.01 {
+      return Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  None
+}
+
+test "rolling number shifts: exact start/end geometry for width decrease (-US$120 -> -US$45, 1,000 -> 999) and increase ($980 -> $12,480)" {
+  debug_assert((rolling_solo_exit_alpha(0.0) - 1.0).abs() < 0.001, "solo exit starts opaque")
+  debug_assert(rolling_solo_exit_alpha(0.95).abs() < 0.001, "solo exit clears before shrink shift begins")
+
+  // 1. Width decrease: -US$120 -> -US$45
+  // cols: [Static("-US$"), Roll("1",""), Roll("2","4"), Roll("0","5")]
+  match rolling_number_diff("-US$120", "-US$45") {
+    Some(plan) => {
+      let wf = [40.0, 12.0, 12.0, 12.0]
+      let wt = [40.0, 0.0, 12.0, 12.0]
+      let (s0, tail0) = rolling_number_shifts(plan, wf, wt, 0.0, 0.0)
+      debug_assert(s0[0] == 0.0 && s0[1] == 0.0 && s0[2] == 12.0 && s0[3] == 12.0 && tail0 == 12.0, "t=0 exact from X")
+      let (sm, tailm) = rolling_number_shifts(plan, wf, wt, 0.5, 0.5)
+      debug_assert((sm[2] - 6.0).abs() < 0.001 && (sm[3] - 6.0).abs() < 0.001 && (tailm - 6.0).abs() < 0.001, "mid smooth left glide")
+      let (s1, tail1) = rolling_number_shifts(plan, wf, wt, 1.0, 1.0)
+      debug_assert(s1[2] == 0.0 && s1[3] == 0.0 && tail1 == 0.0, "t=1 exact to X")
+    }
+    None => debug_assert(false, "expected -US$120 -> -US$45 plan")
+  }
+
+  // 2. Multi-column width decrease: 1,000 -> 999
+  // cols: [Roll("1",""), Roll(",",""), Roll("0","9"), Roll("0","9"), Roll("0","9")]
+  match rolling_number_diff("1,000", "999") {
+    Some(plan) => {
+      let wf = [12.0, 6.0, 12.0, 12.0, 12.0]
+      let wt = [0.0, 0.0, 12.0, 12.0, 12.0]
+      let (s0, tail0) = rolling_number_shifts(plan, wf, wt, 0.0, 0.0)
+      debug_assert(s0[0] == 0.0 && s0[1] == 12.0 && s0[2] == 18.0 && tail0 == 18.0, "1,000 -> 999 t=0 exact")
+      let (s1, tail1) = rolling_number_shifts(plan, wf, wt, 1.0, 1.0)
+      debug_assert(s1[2] == 0.0 && tail1 == 0.0, "1,000 -> 999 t=1 exact")
+    }
+    None => debug_assert(false, "expected 1,000 -> 999 plan")
+  }
+
+  // 3. Width increase: $980 -> $12,480
+  // cols: [Static("$"), Roll("","1"), Roll("","2"), Roll("",","), Roll("9","4"), Static("80")]
+  match rolling_number_diff("$980", "$12,480") {
+    Some(plan) => {
+      let wf = [12.0, 0.0, 0.0, 0.0, 12.0, 24.0]
+      let wt = [12.0, 12.0, 12.0, 6.0, 12.0, 24.0]
+      let (s0, tail0) = rolling_number_shifts(plan, wf, wt, 0.0, 0.0)
+      // Entering-only cols ("1", "2", ",") stay at 0 so they never stack; "9"->"4", "80", and unit shift by -30.
+      debug_assert(s0[1] == 0.0 && s0[2] == 0.0 && s0[3] == 0.0, "entering digits keep final spacing")
+      debug_assert(s0[4] == -30.0 && s0[5] == -30.0 && tail0 == -30.0, "trailing digits & unit start at exact $980 X")
+      let (sm, tailm) = rolling_number_shifts(plan, wf, wt, 0.5, 0.5)
+      debug_assert((sm[4] - -15.0).abs() < 0.001 && (sm[5] - -15.0).abs() < 0.001 && (tailm - -15.0).abs() < 0.001, "mid smooth right glide")
+      let (s1, tail1) = rolling_number_shifts(plan, wf, wt, 1.0, 1.0)
+      debug_assert(s1[4] == 0.0 && s1[5] == 0.0 && tail1 == 0.0, "t=1 exact $12,480 X")
+    }
+    None => debug_assert(false, "expected $980 -> $12,480 plan")
+  }
+}
+
+test "rolling number node: continuous horizontal geometry & zero relayout for width decrease (-US$120 -> -US$45) and increase ($980 -> $12,480)" {
+  ui::set_reduced_motion(Some(false))
+
+  // --- Case A: Width decrease (-US$120 -> -US$45) with trailing unit "USD" ---
+  let dec_text = signals::signal("-US$120")
+  let dec_trail = RollingTrail::new()
+  let t1 = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) {
+      let _ = row.width(view::Live::Is(Some(300.0))).row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(6.0))
+      let _ = rolling_number_node(row, fn() { dec_text.get() }, rn_test_look(), fn() { colors().text_primary }, trail=Some(dec_trail))
+      let _ = row.box(fn(u : view::View) {
+        let _ = u
+          .words(view::Live::Is("USD"), look=words_in(comma_tokens::type_regular, weight=comma_tokens::weight_medium))
+          .ink(view::Live::By(fn() { colors().text_tertiary }))
+          .drawn_off(view::Live::By(fn() { (dec_trail.shift_x(u), 0.0) }), exact=true)
+      })
+    })
+  })
+  t1.frame(ms=16.0)
+  let unit_x_from = match rn_find_drawn(t1, "USD") {
+    Some(r) => r.0
+    None => { debug_assert(false, "expected idle USD"); 0.0 }
+  }
+  let unit_y_idle = match rn_find_drawn(t1, "USD") {
+    Some(r) => r.1
+    None => 0.0
+  }
+
+  dec_text.set("-US$45")
+  t1.advance(1984.0)
+  t1.frame(ms=16.0)
+  // Frame 0 of rolling: unit is still at old X (zero start jump), leaving "1" aligned on same Y as "-US$".
+  let unit_x_roll0 = match rn_find_drawn(t1, "USD") {
+    Some(r) => r.0
+    None => 0.0
+  }
+  let unit_y_roll0 = match rn_find_drawn(t1, "USD") {
+    Some(r) => r.1
+    None => 0.0
+  }
+  let pre_rect = rn_find_drawn(t1, "-US$")
+  let leave1_rect = rn_find_drawn(t1, "1")
+  match (pre_rect, leave1_rect) {
+    (Some(pr), Some(lr)) => {
+      debug_assert((pr.1 - lr.1).abs() < 0.5, "leaving '1' shares baseline Y with '-US$': \{pr.1} vs \{lr.1}")
+      debug_assert((lr.0 - (pr.0 + pr.2)).abs() < 1.5, "leaving '1' starts right after '-US$': \{lr.0} vs \{pr.0 + pr.2}")
+    }
+    _ => debug_assert(false, "expected '-US$' and leaving '1' on frame 0")
+  }
+  debug_assert((unit_x_roll0 - unit_x_from).abs() < 2.0, "USD starts at exact old X on frame 0: \{unit_x_roll0} vs \{unit_x_from}")
+  debug_assert((unit_y_roll0 - unit_y_idle).abs() < 0.5, "USD baseline Y unchanged during roll: \{unit_y_roll0} vs \{unit_y_idle}")
+
+  // Advance mid-roll while asserting laid == 0 && tree_laid == 0 on EVERY frame!
+  let mut max_laid = 0
+  let mut max_tree_laid = 0
+  let mut unit_x_mid = unit_x_roll0
+  for step in 0..<24 {
+    t1.frame(ms=16.0)
+    let fp = t1.frame_perf()
+    if fp.laid > max_laid { max_laid = fp.laid }
+    if fp.tree_laid > max_tree_laid { max_tree_laid = fp.tree_laid }
+    if step == 9 {
+      unit_x_mid = match rn_find_drawn(t1, "USD") {
+        Some(r) => r.0
+        None => unit_x_mid
+      }
+    }
+  }
+  debug_assert(max_laid == 0 && max_tree_laid == 0, "width-decreasing roll must do 0 layout: laid=\{max_laid}, tree_laid=\{max_tree_laid}")
+
+  // Let settle and compare final settled USD X.
+  t1.run_shown(300.0)
+  t1.frame(ms=16.0)
+  debug_assert(rn_drawn_words(t1).contains("-US$45"), "settled on -US$45")
+  let unit_x_settled = match rn_find_drawn(t1, "USD") {
+    Some(r) => r.0
+    None => 0.0
+  }
+  debug_assert(unit_x_settled < unit_x_from - 5.0, "settled USD moved left after losing 1 digit: \{unit_x_settled} vs \{unit_x_from}")
+  debug_assert(unit_x_mid < unit_x_roll0 - 1.0 && unit_x_mid > unit_x_settled - 0.5, "mid-roll USD smoothly glided left without staying stuck: start=\{unit_x_roll0}, mid=\{unit_x_mid}, end=\{unit_x_settled}")
+  debug_assert(t1.wanted_why() == "", "0 timers/frames after settle: \{t1.wanted_why()}")
+  t1.dispose()
+
+  // --- Case B: Width increase ($980 -> $12,480) with trailing unit "USD" ---
+  let inc_text = signals::signal("$980")
+  let inc_trail = RollingTrail::new()
+  let t2 = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) {
+      let _ = row.width(view::Live::Is(Some(320.0))).row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(6.0))
+      let _ = rolling_number_node(row, fn() { inc_text.get() }, rn_test_look(), fn() { colors().text_primary }, trail=Some(inc_trail))
+      let _ = row.box(fn(u : view::View) {
+        let _ = u
+          .words(view::Live::Is("USD"), look=words_in(comma_tokens::type_regular, weight=comma_tokens::weight_medium))
+          .ink(view::Live::By(fn() { colors().text_tertiary }))
+          .drawn_off(view::Live::By(fn() { (inc_trail.shift_x(u), 0.0) }), exact=true)
+      })
+    })
+  })
+  t2.frame(ms=16.0)
+  let inc_unit_from = match rn_find_drawn(t2, "USD") {
+    Some(r) => r.0
+    None => 0.0
+  }
+
+  inc_text.set("$12,480")
+  t2.advance(2000.0)
+  t2.frame(ms=0.0)
+  let inc_unit_roll0 = match rn_find_drawn(t2, "USD") {
+    Some(r) => r.0
+    None => 0.0
+  }
+  debug_assert((inc_unit_roll0 - inc_unit_from).abs() < 1.5, "USD starts at exact $980 X on frame 0: \{inc_unit_roll0} vs \{inc_unit_from}")
+
+  let mut max_laid2 = 0
+  let mut max_tree_laid2 = 0
+  let mut inc_unit_mid = inc_unit_roll0
+  for step in 0..<24 {
+    t2.frame(ms=16.0)
+    let fp = t2.frame_perf()
+    if fp.laid > max_laid2 { max_laid2 = fp.laid }
+    if fp.tree_laid > max_tree_laid2 { max_tree_laid2 = fp.tree_laid }
+    if step == 5 {
+      inc_unit_mid = match rn_find_drawn(t2, "USD") {
+        Some(r) => r.0
+        None => inc_unit_mid
+      }
+    }
+  }
+  debug_assert(max_laid2 == 0 && max_tree_laid2 == 0, "width-increasing roll must do 0 layout: laid=\{max_laid2}, tree_laid=\{max_tree_laid2}")
+
+  t2.run_shown(300.0)
+  t2.frame(ms=16.0)
+  let inc_unit_settled = match rn_find_drawn(t2, "USD") {
+    Some(r) => r.0
+    None => 0.0
+  }
+  debug_assert(inc_unit_settled > inc_unit_from + 10.0, "settled USD moved right after gaining '12,': \{inc_unit_settled} vs \{inc_unit_from}")
+  debug_assert(inc_unit_mid > inc_unit_roll0 + 1.0 && inc_unit_mid <= inc_unit_settled + 0.5, "mid-roll USD smoothly glided right: start=\{inc_unit_roll0}, mid=\{inc_unit_mid}, end=\{inc_unit_settled}")
+  debug_assert(t2.wanted_why() == "", "0 timers/frames after width-increase settle: \{t2.wanted_why()}")
+  t2.dispose()
+
+  ui::set_reduced_motion(None)
+}

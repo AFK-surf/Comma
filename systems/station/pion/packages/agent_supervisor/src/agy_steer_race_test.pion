@@ -1,0 +1,390 @@
+// Regression tests for Antigravity CLI (`agy acp`) out-of-order steer reply races
+// and VS16 / network / bare-400 CLI notice classification (vectors aligned with
+// `AFK-surf/monoid` `pion/station/packages/parse_acp/src/agy_{steer_race,network_notice,bare_400}_test.pion`).
+
+import "base_codec"
+import "fs"
+import "host_shim"
+import "station_sys"
+
+fn agy_test_has_turn_ended(evs : Array[RuntimeEvent]) -> Bool {
+  for i in 0..<evs.length() {
+    match evs[i] {
+      RuntimeEvent::TurnEnded(_) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn agy_test_turn_outcome(evs : Array[RuntimeEvent]) -> Option[TurnOutcome] {
+  for i in 0..<evs.length() {
+    match evs[i] {
+      RuntimeEvent::TurnEnded(o) => return Some(o)
+      _ => ()
+    }
+  }
+  None
+}
+
+test "agy_steer_race: out-of-order end_turn promotes remaining in-flight prompt and keeps turn open" {
+  let opts = default_open_options("agy-sr-1", RuntimeKind::Agy, "/work", "/home", "http://127.0.0.1:7101/mcp", "tok")
+  let p = AgyParser::new(opts)
+  p.open = true
+  p.stage = AgyStage::Ready
+  p.session_id = Some("sess-sr-1")
+  p.busy = true
+  p.owner = Some("prompt:1")
+  // Two steers arrive while prompt:1 is still in flight.
+  p.superseded.push("prompt:1")
+  p.owner = Some("prompt:2")
+  p.superseded.push("prompt:2")
+  p.owner = Some("prompt:3")
+
+  // prompt:3 answers end_turn first while prompt:1 and prompt:2 remain unanswered.
+  let evs3 = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:3\",\"result\":{\"stopReason\":\"end_turn\"}}")
+  assert(!agy_test_has_turn_ended(evs3), "must not end turn while superseded prompts remain")
+  assert(p.busy, "turn must stay busy after out-of-order prompt:3")
+  assert(p.owner == Some("prompt:2"), "most recent remaining prompt:2 promoted to owner")
+  assert(p.superseded.length() == 1 && p.superseded[0] == "prompt:1", "prompt:1 remains superseded")
+
+  // prompt:1 answers next: drained from superseded without ending turn.
+  let evs1 = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:1\",\"result\":{\"stopReason\":\"end_turn\"}}")
+  assert(!agy_test_has_turn_ended(evs1), "prompt:1 drain must not end turn")
+  assert(p.busy && p.owner == Some("prompt:2") && p.superseded.length() == 0, "prompt:2 remains sole owner")
+
+  // prompt:2 finishes last: emits TurnEnded(Completed).
+  let evs2 = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:2\",\"result\":{\"stopReason\":\"end_turn\"}}")
+  match agy_test_turn_outcome(evs2) {
+    Some(TurnOutcome::Completed) => ()
+    _ => panic("expected TurnOutcome::Completed when prompt:2 finishes")
+  }
+  assert(!p.busy && p.owner is None && p.superseded.length() == 0, "idle clean state")
+}
+
+test "agy_steer_race: non-aborting cancelled/refusal replies promote remaining superseded prompt (monoid parity)" {
+  let opts = default_open_options("agy-sr-cr", RuntimeKind::Agy, "/work", "/home", "http://127.0.0.1:7101/mcp", "tok")
+  // 1. Non-aborting cancelled reply with superseded prompt in flight promotes superseded prompt.
+  let p_cancel = AgyParser::new(opts)
+  p_cancel.open = true
+  p_cancel.stage = AgyStage::Ready
+  p_cancel.session_id = Some("sess-sr-cancel")
+  p_cancel.busy = true
+  p_cancel.superseded.push("prompt:1")
+  p_cancel.owner = Some("prompt:2")
+
+  let ev_c = p_cancel.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:2\",\"result\":{\"stopReason\":\"cancelled\"}}")
+  assert(!agy_test_has_turn_ended(ev_c), "non-aborting cancelled with superseded must promote instead of ending turn")
+  assert(p_cancel.busy && p_cancel.owner == Some("prompt:1") && p_cancel.superseded.length() == 0, "prompt:1 promoted")
+  let ev_c_done = p_cancel.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:1\",\"result\":{\"stopReason\":\"end_turn\"}}")
+  match agy_test_turn_outcome(ev_c_done) {
+    Some(TurnOutcome::Completed) => ()
+    _ => panic("expected Completed when promoted prompt:1 finishes with end_turn")
+  }
+
+  // 2. Non-aborting refusal reply with superseded prompt in flight promotes superseded prompt,
+  //    and refusal on the last remaining prompt ends with TurnOutcome::Failed(Model, ...).
+  let p_ref = AgyParser::new(opts)
+  p_ref.open = true
+  p_ref.stage = AgyStage::Ready
+  p_ref.session_id = Some("sess-sr-ref")
+  p_ref.busy = true
+  p_ref.superseded.push("prompt:1")
+  p_ref.owner = Some("prompt:2")
+
+  let ev_r = p_ref.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:2\",\"result\":{\"stopReason\":\"refusal\"}}")
+  assert(!agy_test_has_turn_ended(ev_r), "non-aborting refusal with superseded must promote")
+  assert(p_ref.busy && p_ref.owner == Some("prompt:1") && p_ref.superseded.length() == 0, "prompt:1 promoted after refusal")
+  let ev_r_done = p_ref.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:1\",\"result\":{\"stopReason\":\"refusal\"}}")
+  match agy_test_turn_outcome(ev_r_done) {
+    Some(TurnOutcome::Failed(FailureReason::Model, msg)) => assert(msg == "the model refused", "expected refusal failure")
+    _ => panic("expected Failed(Model, refusal) when last prompt returns refusal")
+  }
+}
+
+test "agy_steer_race: error or abort ends immediately and next turn has no zombie promotion" {
+  let opts = default_open_options("agy-sr-2", RuntimeKind::Agy, "/work", "/home", "http://127.0.0.1:7101/mcp", "tok")
+  let p_err = AgyParser::new(opts)
+  p_err.open = true
+  p_err.stage = AgyStage::Ready
+  p_err.session_id = Some("sess-sr-err")
+  p_err.busy = true
+  p_err.superseded.push("prompt:1")
+  p_err.owner = Some("prompt:2")
+
+  let ev_err = p_err.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:2\",\"error\":{\"code\":-32603,\"message\":\"boom\"}}")
+  match agy_test_turn_outcome(ev_err) {
+    Some(TurnOutcome::Failed(_, msg)) => assert(msg.contains("boom"), "error message propagated")
+    _ => panic("expected Failed on JSON-RPC error during steered turn")
+  }
+  assert(!p_err.busy && p_err.owner is None && p_err.superseded.length() == 0, "error clears superseded")
+
+  // Next turn finishes cleanly without zombie promotion.
+  p_err.busy = true
+  p_err.owner = Some("prompt:next")
+  let _ = p_err.feed_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-sr-err\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"after error\"}}}}")
+  let ev_next = p_err.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:next\",\"result\":{\"stopReason\":\"end_turn\"}}")
+  match agy_test_turn_outcome(ev_next) {
+    Some(TurnOutcome::Completed) => ()
+    _ => panic("expected Completed on next turn after errored steer")
+  }
+
+  // Aborting turn ends immediately even with superseded prompts present.
+  let p_abort = AgyParser::new(opts)
+  p_abort.open = true
+  p_abort.stage = AgyStage::Ready
+  p_abort.session_id = Some("sess-sr-abort")
+  p_abort.busy = true
+  p_abort.aborting = true
+  p_abort.superseded.push("prompt:1")
+  p_abort.owner = Some("prompt:2")
+  let ev_abort = p_abort.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:2\",\"result\":{\"stopReason\":\"cancelled\"}}")
+  match agy_test_turn_outcome(ev_abort) {
+    Some(TurnOutcome::Aborted) => ()
+    _ => panic("expected Aborted when aborting steered turn")
+  }
+  assert(!p_abort.busy && p_abort.owner is None && p_abort.superseded.length() == 0, "abort clears superseded")
+}
+
+test "agy_notice_failure: classifies VS16 network issue and bare 400 without false positives" {
+  let net_single = "\n\xe2\x9a\xa0 There was a network issue connecting to the server, please try again.\n"
+  let net_after = "Checked logs.\n\xe2\x9a\xa0\xef\xb8\x8f There was a network issue connecting to the server, please try again.\n"
+  assert(agy_notice_failure(net_single) is Some(FailureReason::Other), "single-line network notice")
+  assert(agy_notice_failure(net_after) is Some(FailureReason::Other), "VS16 multi-line network notice")
+
+  // Counterexamples must NOT trigger false positives.
+  assert(agy_notice_failure("\xe2\x9a\xa0 No network issues found.") is None, "negated network prose")
+  assert(agy_notice_failure("Checked.\n\xe2\x9a\xa0 There was a network issue yesterday, now resolved.") is None, "historical prose")
+  assert(agy_notice_failure("\xe2\x9a\xa0 There was a network issue connecting to the server, please try again. Fixed.") is None, "trailing prose")
+  assert(agy_notice_failure("\xe2\x9a\xa0 There was a network issue: code 401 unauthorized") is Some(FailureReason::Auth), "explicit 401 stays Auth")
+
+  // Bare 400 INVALID_ARGUMENT (with and without VS16).
+  let bare400 = "\xe2\x9a\xa0 INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+  let bare400_vs16 = "\xe2\x9a\xa0\xef\xb8\x8f INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+  assert(agy_notice_failure(bare400) is Some(FailureReason::Other), "bare 400")
+  assert(agy_notice_failure("Thinking.\n" + bare400_vs16 + "\n") is Some(FailureReason::Other), "VS16 bare 400 after prose")
+  assert(agy_notice_failure(bare400 + "\nThen I fixed it.") is None, "trailing prose line after bare 400")
+  let _ = base_codec::json_null()
+}
+
+test "agy_transcript: cancel and close idempotently flush buffered assistant text and unfinished tool call once" (w : World) {
+  station_sys::set_world(w)
+  let dir = make_test_dir(w, "agy-cancel-flush")
+  let agy_home = fs::join(dir, "home")
+  let _ = fs::create_dir_all(w, agy_home)
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake_agy_hold",
+    "import json, sys, time\n" +
+    "for line in sys.stdin:\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'conv-flush-1','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-flush-1','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'partial assistant text'}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-flush-1','update':{'sessionUpdate':'tool_call','toolCallId':'tc-open','title':'Run sleep','rawInput':{'cmd':'sleep'}}}}), flush=True)\n" +
+    "        # Keep both tool call and turn open until cancelled/closed.\n" +
+    "        time.sleep(30)\n",
+  )
+
+  let sup = Supervisor::new(19100L)
+  let opts = OpenOptions::{
+    ..default_open_options("e2e-agy-flush", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4299/mcp", "tok-fl"),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut ready = false
+  let dl1 = host_shim::now_ms() + 5000L
+  while !ready && host_shim::now_ms() < dl1 {
+    for ev in sess.step(sup, 20L) {
+      match ev {
+        RuntimeEvent::SessionReady(_) => ready = true
+        _ => ()
+      }
+    }
+  }
+  assert(ready, "session must reach SessionReady")
+  assert(sess.prompt(sup, "start and hold") is Ok(()), "prompt must succeed")
+
+  let mut saw_tool_start = false
+  let dl2 = host_shim::now_ms() + 5000L
+  while !saw_tool_start && host_shim::now_ms() < dl2 {
+    for ev in sess.step(sup, 20L) {
+      match ev {
+        RuntimeEvent::Live(LiveEvent::Start(_, step, _, _)) if step == "tool" => saw_tool_start = true
+        _ => ()
+      }
+    }
+  }
+  assert(saw_tool_start, "must receive tool_call start before cancel/close")
+
+  // Call cancel() followed by close() to verify idempotent flush with zero duplicates.
+  let _ = sess.cancel(sup, 200L, 200L)
+  sess.close(sup)
+
+  let tpath = match agy_transcript_path(agy_home, "conv-flush-1") {
+    Some(p) => p
+    None => panic("expected valid transcript path")
+  }
+  let raw = match fs::read_file(w, tpath) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("failed to read transcript: " + e.to_string())
+  }
+  let mut assistant_count = 0
+  let mut tool_count = 0
+  let mut end_count = 0
+  for ln in raw.split("\n") {
+    let tr = trim_ascii(ln)
+    if tr == "" { continue }
+    match base_codec::json_parse(tr) {
+      base_codec::JsonParseResult::Ok(j) => {
+        match json_str_field(j, "type") {
+          Some("assistant") => {
+            assert(json_str_field(j, "text") == Some("partial assistant text"), "assistant text mismatch")
+            assistant_count = assistant_count + 1
+          }
+          Some("tool") => {
+            assert(json_str_field(j, "id") == Some("tc-open"), "tool id mismatch")
+            assert(json_str_field(j, "name") == Some("Run sleep"), "tool name mismatch")
+            assert(base_codec::json_get(j, "ok") is Some(base_codec::Json::Bool(false)), "unfinished tool must flush with ok=false")
+            tool_count = tool_count + 1
+          }
+          Some("end") => end_count = end_count + 1
+          _ => ()
+        }
+      }
+      base_codec::JsonParseResult::Err(e) => panic("invalid jsonl line: " + e)
+    }
+  }
+  assert(assistant_count == 1, "expected exactly 1 assistant line, got: " + assistant_count.to_string())
+  assert(tool_count == 1, "expected exactly 1 unfinished tool line, got: " + tool_count.to_string())
+  assert(end_count == 0, "cancel/close must not synthesize a normal end line, got: " + end_count.to_string())
+  cleanup_test_dir(w, dir)
+}
+
+test "agy_transcript: tool then unclosed assistant delta flushes exactly one text line across cancel and close without synthetic end" (w : World) {
+  station_sys::set_world(w)
+  let dir = make_test_dir(w, "agy-tool-then-delta-flush")
+  let agy_home = fs::join(dir, "home")
+  let _ = fs::create_dir_all(w, agy_home)
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake_agy_tool_then_delta",
+    "import json, sys, time\n" +
+    "for line in sys.stdin:\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'conv-flush-2','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-flush-2','update':{'sessionUpdate':'tool_call','toolCallId':'tc-1','title':'Check files','rawInput':{'path':'.'}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-flush-2','update':{'sessionUpdate':'tool_call_update','toolCallId':'tc-1','status':'completed','rawOutput':'ok'}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-flush-2','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'unclosed trailing delta'}}}}), flush=True)\n" +
+    "        time.sleep(30)\n",
+  )
+
+  let sup = Supervisor::new(19200L)
+  let opts = OpenOptions::{
+    ..default_open_options("e2e-agy-flush-2", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4299/mcp", "tok-fl2"),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut ready = false
+  let dl1 = host_shim::now_ms() + 5000L
+  while !ready && host_shim::now_ms() < dl1 {
+    for ev in sess.step(sup, 20L) {
+      match ev {
+        RuntimeEvent::SessionReady(_) => ready = true
+        _ => ()
+      }
+    }
+  }
+  assert(ready, "session must reach SessionReady")
+  assert(sess.prompt(sup, "run tool then stream delta") is Ok(()), "prompt must succeed")
+
+  let mut saw_text_delta = false
+  let dl2 = host_shim::now_ms() + 5000L
+  while !saw_text_delta && host_shim::now_ms() < dl2 {
+    for ev in sess.step(sup, 20L) {
+      match ev {
+        RuntimeEvent::Live(LiveEvent::Delta(_, field, txt)) if field == "text" && txt == "unclosed trailing delta" => {
+          saw_text_delta = true
+        }
+        _ => ()
+      }
+    }
+  }
+  assert(saw_text_delta, "must receive unclosed assistant text delta before cancel")
+
+  let tpath = match agy_transcript_path(agy_home, "conv-flush-2") {
+    Some(p) => p
+    None => panic("expected valid transcript path")
+  }
+  let count_records = fn(label : String) -> (Int, Int, Int) {
+    let raw = match fs::read_file(w, tpath) {
+      Ok(b) => b.to_string()
+      Err(e) => panic(label + ": failed to read transcript: " + e.to_string())
+    }
+    let mut assistant_n = 0
+    let mut tool_n = 0
+    let mut end_n = 0
+    for ln in raw.split("\n") {
+      let tr = trim_ascii(ln)
+      if tr == "" { continue }
+      match base_codec::json_parse(tr) {
+        base_codec::JsonParseResult::Ok(j) => {
+          match json_str_field(j, "type") {
+            Some("assistant") => {
+              assert(json_str_field(j, "text") == Some("unclosed trailing delta"), label + ": assistant text mismatch")
+              assistant_n = assistant_n + 1
+            }
+            Some("tool") => {
+              assert(json_str_field(j, "id") == Some("tc-1"), label + ": tool id mismatch")
+              tool_n = tool_n + 1
+            }
+            Some("end") => end_n = end_n + 1
+            _ => ()
+          }
+        }
+        base_codec::JsonParseResult::Err(e) => panic(label + ": invalid jsonl line: " + e)
+      }
+    }
+    (assistant_n, tool_n, end_n)
+  }
+
+  let _ = sess.cancel(sup, 200L, 200L)
+  let (a1, t1, e1) = count_records("after cancel")
+  assert(a1 == 1, "after cancel: expected exactly 1 assistant line, got: " + a1.to_string())
+  assert(t1 == 1, "after cancel: expected exactly 1 tool line, got: " + t1.to_string())
+  assert(e1 == 0, "after cancel: must not synthesize end line, got: " + e1.to_string())
+
+  sess.close(sup)
+  let (a2, t2, e2) = count_records("after close")
+  assert(a2 == 1, "after close: expected exactly 1 assistant line (no duplicate), got: " + a2.to_string())
+  assert(t2 == 1, "after close: expected exactly 1 tool line (no duplicate), got: " + t2.to_string())
+  assert(e2 == 0, "after close: must not synthesize end line, got: " + e2.to_string())
+  cleanup_test_dir(w, dir)
+}

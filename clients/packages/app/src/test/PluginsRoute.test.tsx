@@ -93,7 +93,10 @@ function catalogValue(
     let category = categories.get(name);
     if (!category) {
       category = {
-        id: name.toLowerCase(),
+        id:
+          name === "中国服务" || name === "China Services"
+            ? "china-services"
+            : name.toLowerCase(),
         name: name === "Integrations" ? null : name,
         plugins: [],
       };
@@ -1548,6 +1551,42 @@ describe("PluginsRoute", () => {
       expect(
         screen.getByRole("button", { name: `View ${plugin.name} plugin details` })
       ).toBeVisible();
+    }
+  });
+
+  it.each(["en", "zh-CN"] as const)("shows category headings in %s", async (locale) => {
+    const names = [
+      "Integrations",
+      "中国服务",
+      "Design",
+      "Compute",
+      "Developer",
+      "Mac",
+      "自定义",
+    ];
+    script.catalog = names.map((category, i) => ({
+      ...linearPlugin,
+      id: `example-${i}`,
+      category,
+    }));
+    render(
+      <CommaI18nProvider locale={locale}>
+        <PluginsRoute />
+      </CommaI18nProvider>
+    );
+    await flush();
+    for (const name of locale === "en"
+      ? [
+          "Integrations",
+          "China Services",
+          "Design",
+          "Compute",
+          "Developer",
+          "Mac",
+          "自定义",
+        ]
+      : ["集成", "中国服务", "设计", "算力", "开发者", "Mac", "自定义"]) {
+      expect(screen.getByRole("heading", { name })).toBeVisible();
     }
   });
 

@@ -1,8 +1,12 @@
+import { makeUserSessionsModel, sessionDeviceLabel } from "../src/UserSessionsModel";
+import { UserSessionsPanel } from "../src/UserSessionsPanel";
+import { initializeCommaI18n } from "@comma/i18n";
 import { screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, it, vi } from "vitest";
 import type {
   AdminApiShape,
+  AdminPage,
   AdminSession,
   AdminSupportSession,
   AdminUser,
@@ -402,4 +406,52 @@ it("guards disabling an account and granting Admin access, not a rename", async 
   expect(
     screen.getByRole("textbox", { name: "Type “owner@example.com” to confirm" })
   ).toBeInTheDocument();
+});
+
+it.each([
+  [
+    "en",
+    "Comma Desktop",
+    "Comma Android app",
+    "Comma on iPhone",
+    "Comma on Apple Watch",
+  ],
+  [
+    "zh-CN",
+    "Comma 桌面端",
+    "Comma Android 应用",
+    "iPhone 上的 Comma",
+    "Apple Watch 上的 Comma",
+  ],
+] as const)(
+  "uses default session names only for missing labels in %s",
+  (locale, desktop, android, ios, watch) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const label = (
+      client_kind: AdminSession["client_kind"],
+      device_label: string | null = null
+    ) => sessionDeviceLabel({ ...webSession, client_kind, device_label });
+    expect(label("electron", "  ")).toBe(desktop);
+    expect(label("android")).toBe(android);
+    expect(label("ios")).toBe(ios);
+    expect(label("watch")).toBe(watch);
+    expect(label("ios", "  Lin’s iPhone  ")).toBe("Lin’s iPhone");
+  }
+);
+
+it.each(["en", "zh-CN"] as const)("shows the session loading state in %s", (locale) => {
+  initializeCommaI18n([locale]);
+  onTestFinished(() => {
+    initializeCommaI18n(["en"]);
+  });
+  const view = mountModel(makeUserSessionsModel(owner), {
+    api: { listUserSessions: () => pending<AdminPage<AdminSession>>().effect },
+  });
+  view.render(<UserSessionsPanel model={view.model} />);
+  expect(
+    screen.getByText(locale === "en" ? "Loading Sessions…" : "正在加载会话…")
+  ).toBeVisible();
 });

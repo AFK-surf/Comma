@@ -1,0 +1,506 @@
+// Pure-Pion device-mesh idempotency book & unified path normalization (KR3 PR 2a-1C).
+// Reference sources:
+// - Monoid `host_mesh/src/member_once.pion:47-92` (ring-buffer expiration pruning <= 32/step, O(1) amortized)
+// - Cue `systems/station/src/api/admin.ts:128-161` (600_000 ms TTL, <500 cache + broadcast, >=500 promote next waiter)
+//
+// Invariants:
+// - Six-tuple key `(email, workspace, host, method, normalized_path, idempotency_key)`
+// - Header `idempotency-key` matched case-insensitively, trimmed, non-empty, <= 200 bytes
+// - Ring eviction clears at most 32 expired entries per lock acquisition (never O(2048) full scan)
+// - Per-key lookup checks expiry directly and removes stale key on hit miss
+// - Never evicts in-flight or unexpired entries; 16 waiters/key, 16 MiB total waiter bytes
+// - P1-A race guard: `mesh_idem_begin` re-checks `req.cancelled` under lock before registering a waiter
+//   so a cancellation consumed before waiter registration never strands a waiter in `in_flight`
+// - O(1) waiter removal via `waiter_key_by_stream` index; no cross-restart persistence
+
+import "station_mesh"
+
+let MESH_IDEM_TTL_MS : Int64 = 600_000L
+let MESH_IDEM_MAX_ENTRIES : Int = 2048
+let MESH_IDEM_MAX_KEY_BYTES : Int = 200
+let MESH_IDEM_MAX_WAITERS_PER_KEY : Int = 16
+let MESH_IDEM_MAX_WAITER_BYTES : Int = 16_777_216
+/// Maximum expired entries pruned per lock acquisition (ported from Monoid `member_once.pion` `ONCE_PRUNE_MOST`).
+let MESH_IDEM_PRUNE_MOST : Int = 32
+
+pub struct MeshBufferedReply {
+  pub status : Int
+  pub headers : ImmArray[(String, String)]
+  pub body : ImmBytes
+}
+
+pub fn mesh_buffered_to_transport(r : MeshBufferedReply) -> station_mesh::TransportReply {
+  station_mesh::TransportReply::Buffered(r.status, r.headers, r.body)
+}
+
+pub fn mesh_transport_to_buffered(r : station_mesh::TransportReply) -> MeshBufferedReply {
+  match r {
+    station_mesh::TransportReply::Buffered(st, hdrs, body) => MeshBufferedReply::{ status: st, headers: hdrs, body }
+    _ => MeshBufferedReply::{
+      status: 500,
+      headers: mesh_http_json_headers(),
+      body: "{\"error\":\"non-buffered reply\"}".to_bytes().to_imm(),
+    }
+  }
+}
+
+/// Send-safe reply sink so write operations and idempotency waiters can cross thread/channel boundaries.
+/// `ReplyCh` is strictly an internal one-shot cap-1 channel so the write thread never blocks on send.
+pub enum MeshWriteSink {
+  Transport(station_mesh::StationMeshTransport, Int64)
+  ReplyCh(Channel[MeshBufferedReply])
+}
+
+pub fn mesh_write_sink_send(sink : MeshWriteSink, reply : MeshBufferedReply) -> Unit {
+  match sink {
+    MeshWriteSink::Transport(tr, stream_id) => {
+      let _ = tr.complete_request(stream_id, mesh_buffered_to_transport(reply))
+    }
+    MeshWriteSink::ReplyCh(ch) => {
+      let _ = ch.try_send(reply)
+      ch.close()
+    }
+  }
+}
+
+/// Settle a cancelled sink outside any lock: `Transport` streams are already reset/dropped,
+/// while internal `ReplyCh` channels are closed immediately so synchronous callers never hang.
+pub fn mesh_write_sink_cancel(sink : MeshWriteSink) -> Unit {
+  match sink {
+    MeshWriteSink::Transport(_, _) => ()
+    MeshWriteSink::ReplyCh(ch) => {
+      ch.close()
+    }
+  }
+}
+
+/// Object targeted by a cached `<500` idempotency entry, verified for current `host` ownership on replay.
+pub enum MeshReplayTarget {
+  Session(String, Int64)
+  Thread(Int64, ImmArray[String])
+  ThreadMark(Int64, ImmArray[String])
+  /// Mixed-host thread actions (`archive`/`run`): verify thread host ownership plus the
+  /// same-host member sessions that were in scope for the cached response.
+  ThreadHostMembers(Int64, ImmArray[String])
+  /// Session summary replay (`DELETE /sessions/:key/archive`): verify session host ownership
+  /// plus every contributing same-host thread is still owned by `host`.
+  SessionWithThreads(String, ImmArray[Int64])
+}
+
+struct MeshIdemWaiter {
+  req : station_mesh::TransportRequest
+  host : String
+  sink : MeshWriteSink
+  body_bytes : Int
+}
+
+/// FIFO ring of completed idempotency entries ordered by completion timestamp (`member_once.pion:47-92`).
+struct MeshIdemAges {
+  mut ats : Array[Int64]
+  mut keys : Array[String]
+  mut head : Int
+  mut len : Int
+}
+
+fn MeshIdemAges::new() -> MeshIdemAges {
+  MeshIdemAges::{ ats: [], keys: [], head: 0, len: 0 }
+}
+
+fn MeshIdemAges::push(self : MeshIdemAges, at : Int64, key : String) -> Unit {
+  let cap = self.ats.length()
+  if self.len == cap {
+    let ats : Array[Int64] = []
+    let keys : Array[String] = []
+    let mut i = 0
+    while i < self.len {
+      let j = (self.head + i) % cap
+      ats.push(self.ats[j])
+      keys.push(self.keys[j])
+      i = i + 1
+    }
+    let more = if cap < 16 { 16 } else { cap * 2 }
+    while ats.length() < more {
+      ats.push(0L)
+      keys.push("")
+    }
+    self.ats = ats
+    self.keys = keys
+    self.head = 0
+  }
+  let at_end = (self.head + self.len) % self.ats.length()
+  self.ats[at_end] = at
+  self.keys[at_end] = key
+  self.len = self.len + 1
+}
+
+/// Pop at most `MESH_IDEM_PRUNE_MOST` expired entries from the ring head.
+/// Re-inserted keys with a newer expiry stay intact.
+fn MeshIdemAges::prune(
+  self : MeshIdemAges,
+  done : Map[String, (Int64, MeshBufferedReply, Option[MeshReplayTarget])],
+  now_ms : Int64,
+) -> Unit {
+  let mut n = 0
+  while n < MESH_IDEM_PRUNE_MOST && self.len > 0 && now_ms - self.ats[self.head] >= MESH_IDEM_TTL_MS {
+    let k = self.keys[self.head]
+    match done.get(k) {
+      Some((exp, _, _)) if exp <= now_ms => {
+        let _ = done.remove(k)
+      }
+      _ => ()
+    }
+    self.keys[self.head] = ""
+    self.head = (self.head + 1) % self.ats.length()
+    self.len = self.len - 1
+    n = n + 1
+  }
+}
+
+struct MeshIdemState {
+  in_flight : Map[String, Array[MeshIdemWaiter]]
+  waiter_key_by_stream : Map[Int64, String]
+  done : Map[String, (Int64, MeshBufferedReply, Option[MeshReplayTarget])]
+  ages : MeshIdemAges
+  mut waiter_bytes : Int
+}
+
+pub struct MeshIdemBook {
+  mu : Mutex[MeshIdemState]
+}
+
+pub fn mesh_idem_book_new() -> MeshIdemBook {
+  MeshIdemBook::{
+    mu: Mutex::new(MeshIdemState::{
+      in_flight: Map::new(),
+      waiter_key_by_stream: Map::new(),
+      done: Map::new(),
+      ages: MeshIdemAges::new(),
+      waiter_bytes: 0,
+    }),
+  }
+}
+
+/// Extract case-insensitive `idempotency-key` header, trimmed, non-empty, <= 200 bytes.
+fn mesh_request_idem_key(req : station_mesh::TransportRequest) -> Option[String] {
+  for h in req.headers {
+    if ascii_lower(h.0) == "idempotency-key" {
+      let k = h.1.trim()
+      if k.length() > 0 && k.to_bytes().length() <= MESH_IDEM_MAX_KEY_BYTES {
+        return Some(k)
+      }
+      return None
+    }
+  }
+  None
+}
+
+/// Strip query string, split segments, single percent-decode per segment preserving `+`,
+/// and canonicalize JS-safe-integer thread IDs under `/threads/:id/...` to decimal.
+fn mesh_normalize_path(raw_path : String) -> (String, Array[String]) {
+  let mut q = raw_path.length()
+  for i in 0..<raw_path.length() {
+    if raw_path.code_unit_at(i) == 63 {
+      q = i
+      break
+    }
+  }
+  let base = raw_path.slice(0, q)
+  let raw_segs = mesh_path_segments(base)
+  let decoded : Array[String] = []
+  for seg in raw_segs {
+    decoded.push(mesh_percent_decode(seg, false))
+  }
+  if decoded.length() >= 2 && decoded[0] == "threads" {
+    match mesh_parse_js_safe_i64(decoded[1]) {
+      Some(tid) => decoded[1] = tid.to_string()
+      None => ()
+    }
+  }
+  if decoded.length() == 0 {
+    return ("/", decoded)
+  }
+  let sb = StringBuilder::new()
+  for seg in decoded {
+    sb.write_string("/")
+    sb.write_string(seg)
+  }
+  (sb.to_string(), decoded)
+}
+
+fn mesh_idem_composite_key(
+  email : String,
+  workspace : String,
+  host : String,
+  method : String,
+  normalized_path : String,
+  idem_key : String,
+) -> String {
+  email + "\x00" + workspace + "\x00" + host + "\x00" + method + "\x00" + normalized_path + "\x00" + idem_key
+}
+
+enum MeshIdemBegin {
+  Lead
+  Joined
+  Cancelled
+  Hit(MeshBufferedReply, Option[MeshReplayTarget])
+  Overloaded
+}
+
+fn mesh_idem_begin(
+  book : MeshIdemBook,
+  now_ms : Int64,
+  composite_key : String,
+  req : station_mesh::TransportRequest,
+  host : String,
+  sink : MeshWriteSink,
+) -> MeshIdemBegin {
+  book.mu.with_lock(fn(st) {
+    st.ages.prune(st.done, now_ms)
+    match st.done.get(composite_key) {
+      Some((exp, reply, target)) => {
+        if exp > now_ms {
+          return MeshIdemBegin::Hit(reply, target)
+        }
+        let _ = st.done.remove(composite_key)
+      }
+      None => ()
+    }
+    match st.in_flight.get(composite_key) {
+      Some(waiters) => {
+        // P1-A race guard: if the stream disconnected before registering as a waiter
+        // (its cancel notification may already have been consumed), drop it immediately.
+        if req.cancelled.load() != 0 {
+          return MeshIdemBegin::Cancelled
+        }
+        let b_len = req.body.length()
+        if waiters.length() >= MESH_IDEM_MAX_WAITERS_PER_KEY || st.waiter_bytes + b_len > MESH_IDEM_MAX_WAITER_BYTES {
+          return MeshIdemBegin::Overloaded
+        }
+        st.waiter_bytes = st.waiter_bytes + b_len
+        waiters.push(MeshIdemWaiter::{ req, host, sink, body_bytes: b_len })
+        st.waiter_key_by_stream.set(req.stream_id, composite_key)
+        MeshIdemBegin::Joined
+      }
+      None => {
+        if st.in_flight.length() + st.done.length() >= MESH_IDEM_MAX_ENTRIES {
+          MeshIdemBegin::Overloaded
+        } else {
+          st.in_flight.set(composite_key, [])
+          MeshIdemBegin::Lead
+        }
+      }
+    }
+  })
+}
+
+/// Complete an in-flight idempotency entry.
+/// - `status < 500`: caches `reply` (with optional ownership `target`) for `MESH_IDEM_TTL_MS`,
+///   pushes onto the FIFO expiry ring, and returns all non-cancelled waiters to broadcast to.
+/// - `status >= 500`: does NOT cache; skips any disconnected/cancelled waiters and promotes
+///   the first live waiter to single-flight retry, keeping remaining waiters queued.
+fn mesh_idem_finish(
+  book : MeshIdemBook,
+  now_ms : Int64,
+  composite_key : String,
+  status : Int,
+  reply : MeshBufferedReply,
+  target : Option[MeshReplayTarget] = None,
+) -> (ImmArray[MeshIdemWaiter], Option[MeshIdemWaiter]) {
+  let (live_waiters, next_retry, cancelled_sinks) = book.mu.with_lock(fn(st) {
+    st.ages.prune(st.done, now_ms)
+    let waiters : Array[MeshIdemWaiter] = match st.in_flight.get(composite_key) {
+      Some(ws) => ws
+      None => []
+    }
+    let _ = st.in_flight.remove(composite_key)
+    let cancelled : Array[MeshWriteSink] = []
+    if status < 500 {
+      let live : Array[MeshIdemWaiter] = []
+      for w in waiters {
+        let _ = st.waiter_key_by_stream.remove(w.req.stream_id)
+        st.waiter_bytes = st.waiter_bytes - w.body_bytes
+        w.req.release_budget()
+        if w.req.cancelled.load() == 0 {
+          live.push(w)
+        } else {
+          cancelled.push(w.sink)
+        }
+      }
+      if st.waiter_bytes < 0 {
+        st.waiter_bytes = 0
+      }
+      st.done.set(composite_key, (now_ms + MESH_IDEM_TTL_MS, reply, target))
+      st.ages.push(now_ms, composite_key)
+      (live.to_imm(), None, cancelled.to_imm())
+    } else {
+      let mut next_lead : Option[MeshIdemWaiter] = None
+      while waiters.length() > 0 {
+        let cand = waiters.remove(0)
+        let _ = st.waiter_key_by_stream.remove(cand.req.stream_id)
+        st.waiter_bytes = st.waiter_bytes - cand.body_bytes
+        if st.waiter_bytes < 0 {
+          st.waiter_bytes = 0
+        }
+        if cand.req.cancelled.load() == 0 {
+          next_lead = Some(cand)
+          break
+        } else {
+          cand.req.release_budget()
+          cancelled.push(cand.sink)
+        }
+      }
+      match next_lead {
+        Some(lead) => {
+          st.in_flight.set(composite_key, waiters)
+          ([].to_imm(), Some(lead), cancelled.to_imm())
+        }
+        None => ([].to_imm(), None, cancelled.to_imm())
+      }
+    }
+  })
+  for cs in cancelled_sinks {
+    mesh_write_sink_cancel(cs)
+  }
+  (live_waiters, next_retry)
+}
+
+/// Remove only the disconnected waiter matching `stream_id` in O(1), leaving the in-flight lead write
+/// and all other waiters intact. Any removed `ReplyCh` sink is settled outside the lock.
+pub fn mesh_idem_remove_waiter(book : MeshIdemBook, stream_id : Int64) -> Bool {
+  let removed_sink : Option[MeshWriteSink] = book.mu.with_lock(fn(st) {
+    let key = match st.waiter_key_by_stream.get(stream_id) {
+      Some(k) => {
+        let _ = st.waiter_key_by_stream.remove(stream_id)
+        k
+      }
+      None => return None
+    }
+    match st.in_flight.get(key) {
+      Some(ws) => {
+        let mut found : Option[MeshWriteSink] = None
+        let kept : Array[MeshIdemWaiter] = []
+        for w in ws {
+          if w.req.stream_id == stream_id && found is None {
+            found = Some(w.sink)
+            w.req.release_budget()
+            st.waiter_bytes = st.waiter_bytes - w.body_bytes
+            if st.waiter_bytes < 0 {
+              st.waiter_bytes = 0
+            }
+          } else {
+            kept.push(w)
+          }
+        }
+        if kept.length() != ws.length() {
+          st.in_flight.set(key, kept)
+        }
+        found
+      }
+      None => None
+    }
+  })
+  match removed_sink {
+    Some(s) => {
+      mesh_write_sink_cancel(s)
+      true
+    }
+    None => false
+  }
+}
+
+/// Bounded full sweep of `in_flight` waiters when `PendingCancelQueue` overflows its 256-item cap.
+/// Removes every waiter whose `req.cancelled != 0` and settles their sinks outside the lock.
+pub fn mesh_idem_sweep_cancelled(book : MeshIdemBook) -> Int {
+  let cancelled_sinks : ImmArray[MeshWriteSink] = book.mu.with_lock(fn(st) {
+    let removed : Array[MeshWriteSink] = []
+    let keys : Array[String] = []
+    for k in st.in_flight.keys() {
+      keys.push(k)
+    }
+    for k in keys {
+      match st.in_flight.get(k) {
+        Some(ws) => {
+          let kept : Array[MeshIdemWaiter] = []
+          for w in ws {
+            if w.req.cancelled.load() != 0 {
+              let _ = st.waiter_key_by_stream.remove(w.req.stream_id)
+              w.req.release_budget()
+              st.waiter_bytes = st.waiter_bytes - w.body_bytes
+              removed.push(w.sink)
+            } else {
+              kept.push(w)
+            }
+          }
+          if kept.length() != ws.length() {
+            st.in_flight.set(k, kept)
+          }
+        }
+        None => ()
+      }
+    }
+    if st.waiter_bytes < 0 {
+      st.waiter_bytes = 0
+    }
+    removed.to_imm()
+  })
+  for cs in cancelled_sinks {
+    mesh_write_sink_cancel(cs)
+  }
+  cancelled_sinks.length()
+}
+
+/// Fail-closed completion (runtime stopped/shutting down): removes the in-flight entry without
+/// caching and returns all waiters so every blocked stream receives `503` immediately.
+fn mesh_idem_fail_all(
+  book : MeshIdemBook,
+  composite_key : String,
+) -> ImmArray[MeshIdemWaiter] {
+  book.mu.with_lock(fn(st) {
+    let waiters : Array[MeshIdemWaiter] = match st.in_flight.get(composite_key) {
+      Some(ws) => ws
+      None => []
+    }
+    let _ = st.in_flight.remove(composite_key)
+    for w in waiters {
+      let _ = st.waiter_key_by_stream.remove(w.req.stream_id)
+      w.req.release_budget()
+      st.waiter_bytes = st.waiter_bytes - w.body_bytes
+    }
+    if st.waiter_bytes < 0 {
+      st.waiter_bytes = 0
+    }
+    waiters.to_imm()
+  })
+}
+
+/// P1-1: Atomically clear all `in_flight` and `done` entries on runtime shutdown,
+/// Atomically drain all in-flight idempotency waiters on runtime shutdown while preserving
+/// process-level completed receipts (`done` / `ages`) for unexpired replays after restart,
+/// returning `(live_waiters, cancelled_sinks)` so the caller settles them outside locks.
+fn mesh_idem_fail_and_clear_all(
+  book : MeshIdemBook,
+) -> (ImmArray[MeshIdemWaiter], Array[MeshWriteSink]) {
+  book.mu.with_lock(fn(st) {
+    let live : Array[MeshIdemWaiter] = []
+    let dead_sinks : Array[MeshWriteSink] = []
+    for k in st.in_flight.keys() {
+      match st.in_flight.get(k) {
+        Some(ws) => {
+          for w in ws {
+            w.req.release_budget()
+            if w.req.cancelled.load() == 0 {
+              live.push(w)
+            } else {
+              dead_sinks.push(w.sink)
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    st.in_flight.clear()
+    st.waiter_key_by_stream.clear()
+    st.waiter_bytes = 0
+    (live.to_imm(), dead_sinks)
+  })
+}

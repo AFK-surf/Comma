@@ -16,8 +16,8 @@ test "desktop OS-seeded cores produce distinct UUID v4 agent browser viewer ids 
   let fixed_ms = 1796825000000L
   let c1 = comma_core::Core::new(host_info(comma_protocol::CommaChannel::Dev, comma_net::os_random_i64()))
   let c2 = comma_core::Core::new(host_info(comma_protocol::CommaChannel::Dev, comma_net::os_random_i64()))
-  let _ = c1.step(fixed_ms, comma_core::Input::Cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "")))
-  let _ = c2.step(fixed_ms, comma_core::Input::Cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "")))
+  let _ = c1.step(fixed_ms, comma_core::Input::Cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "", "", "")))
+  let _ = c2.step(fixed_ms, comma_core::Input::Cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "", "", "")))
   match (c1.browser_view(), c2.browser_view()) {
     (Some(v1), Some(v2)) => {
       debug_assert(is_uuid_v4(v1.viewer), "first viewer id is UUID v4: " + v1.viewer)

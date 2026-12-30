@@ -29,8 +29,15 @@ defmodule SalixAgent.Tools.AppStoreConnect do
   def public_market(args, ctx) do
     ctx = with_group_id(ctx)
 
+    # Leave one second for the Worker to receive partial results before the tool timeout.
+    opts =
+      case ctx do
+        %{tool_deadline_ms: deadline} when is_integer(deadline) -> [deadline_ms: deadline - 1_000]
+        _ -> []
+      end
+
     with :ok <- authorize_base(ctx, "asc.public_market"),
-         {:ok, result} <- Client.public_market(args) do
+         {:ok, result} <- Client.public_market(args, opts) do
       ok(result)
     else
       {:error, reason} -> Diagnostics.failure(reason)

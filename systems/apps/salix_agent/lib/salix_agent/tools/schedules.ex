@@ -94,7 +94,11 @@ defmodule SalixAgent.Tools.Schedules do
     end
 
     session_id = session_id!(ctx)
-    target_widget_id = validate_target_widget_id!(args, ctx)
+    {target_widget_id, authorized_widget} = validate_target_widget_id!(args, ctx, own_work?, spec)
+    replace_schedule_id = validate_replace_schedule_id!(args, target_widget_id)
+
+    expected_revision =
+      validate_expected_revision!(args, target_widget_id, replace_schedule_id, authorized_widget)
 
     params =
       %{agent_id: ctx.agent_id, session_id: session_id, prompt: prompt}
@@ -104,6 +108,7 @@ defmodule SalixAgent.Tools.Schedules do
       |> put_creator(ctx)
       |> put_origin_chat(ctx)
       |> put_present(:deliver_to, deliver_to(args))
+      |> then(fn p -> if own_work?, do: Map.put(p, :own_work, true), else: p end)
       |> put_widget_ownership(target_widget_id, ctx)
 
     id =
@@ -113,15 +118,111 @@ defmodule SalixAgent.Tools.Schedules do
 
     mod = schedules_mod()
 
-    case mod.create(id, params) do
-      {:ok, sched} ->
-        encode_created(sched, ctx, args)
+    if is_binary(target_widget_id) do
+      unless Code.ensure_loaded?(mod) and function_exported?(mod, :prepare_create, 2) do
+        raise "schedule manager does not support atomic widget binding"
+      end
 
-      {:error, :already_exists} when is_binary(dedupe_key) ->
-        handle_dedupe_collision(mod, id, params, ctx, args)
+      create_widget_bound_schedule(
+        mod,
+        id,
+        params,
+        target_widget_id,
+        replace_schedule_id,
+        expected_revision,
+        ctx,
+        args
+      )
+    else
+      case mod.create(id, params) do
+        {:ok, sched} ->
+          encode_created(sched, ctx, args)
 
-      {:error, :already_exists} ->
-        raise "schedule id collision, retry"
+        {:error, :already_exists} when is_binary(dedupe_key) ->
+          handle_dedupe_collision(mod, id, params, ctx, args)
+
+        {:error, :already_exists} ->
+          raise "schedule id collision, retry"
+
+        {:error, :invalid_schedule} ->
+          raise "invalid schedule parameters"
+
+        {:error, reason} ->
+          raise "create schedule failed: #{inspect(reason)}"
+      end
+    end
+  end
+
+  defp create_widget_bound_schedule(
+         mod,
+         id,
+         params,
+         target_widget_id,
+         replace_schedule_id,
+         expected_revision,
+         ctx,
+         args
+       ) do
+    group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+
+    case mod.prepare_create(id, params) do
+      {:ok, sched_record, next_fire_at} ->
+        case SalixStore.HomeWidgets.bind_new_schedule(
+               group_id,
+               target_widget_id,
+               sched_record,
+               next_fire_at,
+               replace_schedule_id: replace_schedule_id,
+               expected_widget_revision: expected_revision
+             ) do
+          {:ok, {:created, sched, _widget}} ->
+            encode_created(sched, ctx, args)
+
+          {:ok, {:deduplicated, existing, _widget}} ->
+            existing
+            |> Map.put("deduplicated", true)
+            |> Map.put("receipt", %{"status" => "not_sent", "reason" => "deduplicated"})
+            |> Jason.encode!()
+
+          {:error, :not_found} ->
+            raise "'target_widget_id' not found in this workspace"
+
+          {:error, :widget_archived} ->
+            raise "'target_widget_id' is archived"
+
+          {:error, {:invalid_field, "target_widget_id", message}} ->
+            raise "invalid target_widget_id: #{message}"
+
+          {:error, {:invalid_field, "expected_revision", message}} ->
+            raise "invalid expected_revision: #{message}"
+
+          {:error, :already_bound} ->
+            raise "'target_widget_id' is already bound to an active schedule or loop"
+
+          {:error, {:conflict, :replace_mismatch}} ->
+            raise "schedule replace conflict: replace_schedule_id does not match the widget's currently owned schedule"
+
+          {:error, {:conflict, :stale_widget_revision}} ->
+            raise "schedule conflict: target widget revision is stale; re-read the widget and retry"
+
+          {:error, {:conflict, :already_bound}} ->
+            raise "schedule dedupe conflict: target widget is already bound to a different schedule"
+
+          {:error, {:conflict, :dedupe_target_mismatch}} ->
+            raise "schedule dedupe conflict: dedupe_key belongs to a different widget"
+
+          {:error, {:conflict, :dedupe_spec_mismatch}} ->
+            raise "schedule dedupe conflict: dedupe_key already exists with different schedule parameters"
+
+          {:error, {:conflict, :schedule_not_active}} ->
+            raise "schedule dedupe conflict: existing schedule is not active"
+
+          {:error, :already_exists} ->
+            raise "schedule id collision, retry"
+
+          {:error, reason} ->
+            raise "create schedule failed: #{inspect(reason)}"
+        end
 
       {:error, :invalid_schedule} ->
         raise "invalid schedule parameters"
@@ -144,6 +245,18 @@ defmodule SalixAgent.Tools.Schedules do
     if function_exported?(mod, :get, 1) do
       case mod.get(id) do
         {:ok, %{"agent_id" => ^agent_id, "session_id" => ^session_id} = existing} ->
+          if is_binary(existing["owned_by_widget_id"]) and existing["owned_by_widget_id"] != "" do
+            raise "schedule dedupe conflict: dedupe_key belongs to a widget-owned schedule"
+          end
+
+          own_work_checkback? =
+            params[:own_work] == true and existing["own_work"] == true and
+              not is_nil(params[:run_at]) and not is_nil(existing["run_at"])
+
+          if not own_work_checkback? and not untargeted_dedupe_spec_matches?(existing, params) do
+            raise "schedule dedupe conflict: dedupe_key already exists with different schedule parameters"
+          end
+
           existing
           |> Map.put("deduplicated", true)
           |> Map.put("receipt", %{"status" => "not_sent", "reason" => "deduplicated"})
@@ -151,10 +264,17 @@ defmodule SalixAgent.Tools.Schedules do
 
         {:error, :not_found} ->
           case mod.create(id, params) do
-            {:ok, sched} -> encode_created(sched, ctx, args)
-            {:error, :already_exists} -> raise "schedule id collision, retry"
-            {:error, :invalid_schedule} -> raise "invalid schedule parameters"
-            {:error, reason} -> raise "create schedule failed: #{inspect(reason)}"
+            {:ok, sched} ->
+              encode_created(sched, ctx, args)
+
+            {:error, :already_exists} ->
+              raise "schedule id collision, retry"
+
+            {:error, :invalid_schedule} ->
+              raise "invalid schedule parameters"
+
+            {:error, reason} ->
+              raise "create schedule failed: #{inspect(reason)}"
           end
 
         _ ->
@@ -167,6 +287,16 @@ defmodule SalixAgent.Tools.Schedules do
         "receipt" => %{"status" => "not_sent", "reason" => "deduplicated"}
       })
     end
+  end
+
+  defp untargeted_dedupe_spec_matches?(existing, params)
+       when is_map(existing) and is_map(params) do
+    existing["own_work"] == true == (params[:own_work] == true) and
+      existing["prompt"] == params[:prompt] and
+      existing["interval_minutes"] == params[:interval_minutes] and
+      existing["cron"] == params[:cron] and
+      existing["run_at"] == params[:run_at] and
+      (existing["timezone"] || "UTC") == (params[:timezone] || "UTC")
   end
 
   defp dedupe_key(args) do
@@ -360,14 +490,35 @@ defmodule SalixAgent.Tools.Schedules do
   end
 
   defp list(ctx) do
-    # Owner-filtered at the store (WHERE agent_id = ...): unrelated schedules
-    # are neither queried nor transferred to this tool.
-    case schedules_mod().list_by_agents([ctx.agent_id]) do
-      {:ok, scheds} ->
-        Jason.encode!(scheds)
+    mod = schedules_mod()
 
-      {:error, reason} ->
-        raise "list schedules failed: #{inspect(reason)}"
+    if worker_role?(ctx) do
+      case SalixAgent.Tools.HomeWidgets.resolve_worker_scope(ctx) do
+        {:ok, %{agent_id: agent_id, session_id: session_id}}
+        when is_binary(session_id) and session_id != "" ->
+          case mod.list_by_agents([agent_id]) do
+            {:ok, scheds} ->
+              scheds
+              |> Enum.filter(&(&1["session_id"] == session_id))
+              |> Jason.encode!()
+
+            {:error, reason} ->
+              raise "list schedules failed: #{inspect(reason)}"
+          end
+
+        _ ->
+          raise "forbidden"
+      end
+    else
+      # Owner-filtered at the store (WHERE agent_id = ...): unrelated schedules
+      # are neither queried nor transferred to this tool.
+      case mod.list_by_agents([ctx.agent_id]) do
+        {:ok, scheds} ->
+          Jason.encode!(scheds)
+
+        {:error, reason} ->
+          raise "list schedules failed: #{inspect(reason)}"
+      end
     end
   end
 
@@ -375,38 +526,167 @@ defmodule SalixAgent.Tools.Schedules do
     id = arg(args, "schedule_id")
     if id == "", do: raise("'schedule_id' is required")
 
-    # Ownership is part of the DELETE predicate (agent-owned, never a Task
-    # row whose owner is its group binding), so there is no read→delete
-    # window and no path to another owner's definition. Anything not owned is
-    # indistinguishable from missing (willow's loadOwnSchedule behavior).
-    case schedules_mod().delete_agent_owned(id, ctx.agent_id) do
-      :ok -> Jason.encode!(%{"status" => "deleted", "schedule_id" => id})
-      {:error, :not_found} -> raise "schedule not found"
-      {:error, reason} -> raise "delete schedule failed: #{inspect(reason)}"
+    mod = schedules_mod()
+
+    if worker_role?(ctx) do
+      case SalixAgent.Tools.HomeWidgets.resolve_worker_scope(ctx) do
+        {:ok, %{agent_id: agent_id, session_id: session_id}}
+        when is_binary(session_id) and session_id != "" ->
+          result =
+            if Code.ensure_loaded?(mod) and function_exported?(mod, :delete_agent_owned, 3) do
+              mod.delete_agent_owned(id, agent_id, session_id)
+            else
+              ensure_worker_owns_schedule_for_delete!(mod, id, agent_id, session_id)
+              mod.delete_agent_owned(id, agent_id)
+            end
+
+          case result do
+            :ok -> Jason.encode!(%{"status" => "deleted", "schedule_id" => id})
+            {:error, :not_found} -> raise "schedule not found"
+            {:error, reason} -> raise "delete schedule failed: #{inspect(reason)}"
+          end
+
+        _ ->
+          raise "schedule not found"
+      end
+    else
+      # Ownership is part of the DELETE predicate (agent-owned, never a Task
+      # row whose owner is its group binding), so there is no read→delete
+      # window and no path to another owner's definition. Anything not owned is
+      # indistinguishable from missing (willow's loadOwnSchedule behavior).
+      case mod.delete_agent_owned(id, ctx.agent_id) do
+        :ok -> Jason.encode!(%{"status" => "deleted", "schedule_id" => id})
+        {:error, :not_found} -> raise "schedule not found"
+        {:error, reason} -> raise "delete schedule failed: #{inspect(reason)}"
+      end
     end
   end
 
+  defp ensure_worker_owns_schedule_for_delete!(mod, id, agent_id, session_id) do
+    owned? =
+      if function_exported?(mod, :get, 1) do
+        match?({:ok, %{"agent_id" => ^agent_id, "session_id" => ^session_id}}, mod.get(id))
+      else
+        case mod.list_by_agents([agent_id]) do
+          {:ok, scheds} ->
+            Enum.any?(scheds, &(&1["id"] == id and &1["session_id"] == session_id))
+
+          _ ->
+            false
+        end
+      end
+
+    unless owned?, do: raise("schedule not found")
+  end
+
+  defp worker_role?(ctx) when is_map(ctx),
+    do: Map.get(ctx, :role) == "worker" or Map.get(ctx, "role") == "worker"
+
+  defp worker_role?(_ctx), do: false
+
   # ---- helpers ----
 
-  defp validate_target_widget_id!(args, ctx) do
-    raw = arg(args, "target_widget_id") |> String.trim()
+  defp validate_replace_schedule_id!(args, target_widget_id) do
+    raw = Map.get(args, "replace_schedule_id", Map.get(args, :replace_schedule_id))
 
-    if raw == "" do
-      nil
-    else
-      group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+    cond do
+      is_nil(raw) ->
+        nil
 
-      unless is_binary(group_id) and group_id != "" do
-        raise "'target_widget_id' requires a workspace scope"
-      end
+      not is_binary(raw) ->
+        raise "'replace_schedule_id' must be a string"
 
-      case SalixStore.HomeWidgets.get(group_id, raw) do
-        {:ok, %{"id" => ^raw}} ->
-          raw
+      String.trim(raw) == "" ->
+        nil
 
-        _ ->
-          raise "'target_widget_id' not found in this workspace"
-      end
+      is_nil(target_widget_id) ->
+        raise "'replace_schedule_id' requires 'target_widget_id'"
+
+      true ->
+        String.trim(raw)
+    end
+  end
+
+  defp validate_expected_revision!(args, target_widget_id, replace_schedule_id, authorized_widget) do
+    raw = Map.get(args, "expected_revision", Map.get(args, :expected_revision))
+
+    cond do
+      is_nil(raw) ->
+        if is_binary(replace_schedule_id) do
+          raise "'expected_revision' is required when 'replace_schedule_id' is set"
+        else
+          case authorized_widget do
+            %{"revision" => rev} when is_integer(rev) and rev >= 1 -> rev
+            _ -> nil
+          end
+        end
+
+      not is_integer(raw) or raw < 1 ->
+        raise "'expected_revision' must be a positive integer"
+
+      is_nil(target_widget_id) ->
+        raise "'expected_revision' requires 'target_widget_id'"
+
+      match?(
+        %{"revision" => auth_rev} when is_integer(auth_rev) and raw > auth_rev,
+        authorized_widget
+      ) ->
+        raise "schedule conflict: target widget revision is stale; re-read the widget and retry"
+
+      true ->
+        raw
+    end
+  end
+
+  defp validate_target_widget_id!(args, ctx, own_work?, spec) do
+    raw = Map.get(args, "target_widget_id", Map.get(args, :target_widget_id))
+
+    cond do
+      is_nil(raw) ->
+        {nil, nil}
+
+      not is_binary(raw) ->
+        raise "'target_widget_id' must be a string"
+
+      String.trim(raw) == "" ->
+        {nil, nil}
+
+      true ->
+        trimmed = String.trim(raw)
+
+        if own_work? do
+          raise "'target_widget_id' cannot be used with 'own_work: true'"
+        end
+
+        if Map.has_key?(spec, :run_at) do
+          raise "'target_widget_id' requires a recurring schedule (interval_minutes or cron), not one-shot 'run_at'"
+        end
+
+        unless SalixAgent.CollaborationPolicy.allowed_tool?(ctx, "home.widget.pin") and
+                 SalixAgent.GuestPolicy.allowed_tool?(ctx, "home.widget.pin") and
+                 SalixAgent.HomeSpaces.allowed_tool?(ctx, "home.widget.pin") do
+          raise "forbidden"
+        end
+
+        group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+
+        unless is_binary(group_id) and group_id != "" do
+          raise "'target_widget_id' requires a workspace scope"
+        end
+
+        authorized_widget =
+          if worker_role?(ctx) do
+            case SalixAgent.Tools.HomeWidgets.authorize_widget_write(group_id, trimmed, ctx) do
+              {:ok, widget} -> widget
+              {:error, :not_found} -> raise "'target_widget_id' not found in this workspace"
+              {:error, :forbidden} -> raise "forbidden"
+              {:error, reason} -> raise "create schedule failed: #{inspect(reason)}"
+            end
+          else
+            nil
+          end
+
+        {trimmed, authorized_widget}
     end
   end
 

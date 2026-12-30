@@ -642,7 +642,7 @@ test "point_ask surface: the picked label becomes the composer, and the card goe
     let opened = signals::signal(0); let ended = signals::signal(0)
     let leaving = signals::signal(false)
     let opens = signals::ref_new(0); let lefts = signals::ref_new(0)
-    let put = fn() { place.set(Some(PointPlace::{ card: (250.0, 228.0, 420.0), overlay: (0.0, 0.0), room, tallest: 600.0 })) }
+    let put = fn() { place.set(Some(PointPlace::{ card: (250.0, 228.0, 420.0), room, tallest: 600.0, work_y: (0.0, 0.0), moved: false, held: false })) }
     put()
     let t = ui::Tester::tree(fn(root) {
       point_ask_panel_node(root, state, fn(q) {
@@ -781,7 +781,7 @@ test "point_ask surface: a card over its target grows up from it and gets shorte
   ui::set_reduced_motion(Some(false))
   let foot = 600.0
   let state = signals::signal(PointAskUiState::{ ..pa_morph_state().untracked(), bx: 200.0, by: foot + 8.0, bw: 520.0, bh: 60.0, input_top: Some(foot - point_input_height()) })
-  let at = fn(h : Double) { Some(PointPlace::{ card: (250.0, foot - h, 420.0), overlay: (0.0, 0.0), room: (960.0, 700.0), tallest: 600.0 }) }
+  let at = fn(h : Double) { Some(PointPlace::{ card: (250.0, foot - h, 420.0), room: (960.0, 700.0), tallest: 600.0, work_y: (0.0, 0.0), moved: false, held: false }) }
   let place = signals::signal(at(point_input_height()))
   let opened = signals::signal(1)
   let t = ui::Tester::tree(fn(root) {
@@ -986,4 +986,380 @@ test "point_ask parity: Windows bundle IDs resolve brand keys and Windows shortc
   debug_assert(comma_app_state::point_to_ask_default_for(comma_app_state::Platform::Linux) == "Alt+Cmd+Space", "Linux preserves default")
   let lm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Linux)
   debug_assert(lm.point_to_ask_shortcut() == "" && !lm.shortcut_clearable("point_to_ask"), "Linux inactive shortcut")
+}
+
+test "point_ask drag: header and pill icon zone emit on_move, non-drag surfaces never do, cursor stays arrow, and focus is preserved" {
+  ui::set_reduced_motion(Some(true))
+  let m = comma_app_state::AppModel::new(route=.Home, platform=.MacOS)
+  let state = signals::signal(PointAskUiState::{
+    ..point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Q4 memo",
+    bx: 120.0, by: 100.0, bw: 400.0, bh: 60.0,
+    input_top: Some(168.0),
+  })
+  let place : signals::Signal[Option[PointPlace]] = signals::signal(Some(PointPlace::{
+    card: (120.0, 168.0, 420.0), room: (960.0, 700.0), tallest: 600.0, work_y: (0.0, 0.0), moved: false, held: false,
+  }))
+  let opened = signals::signal(1)
+  let moves : Array[(view::DragIs, Double, Double)] = []
+  let closed = signals::ref_new(0)
+  let retried = signals::ref_new(0)
+  let filled = signals::ref_new(0)
+  let copied = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(q) {
+      state.set(state.untracked().asks(q))
+    }, fn() { () }, fn() { closed.v += 1 },
+      on_retry=fn() { retried.v += 1 },
+      model=Some(m),
+      on_fill_back=fn(_) { filled.v += 1 },
+      on_copy=fn(_) { copied.v += 1 },
+      on_move=fn(k, dx, dy) { moves.push((k, dx, dy)) },
+      place~, opened~)
+  }, w=960.0, h=700.0)
+  t.run_for(80.0)
+
+  // 1. Pill: left icon zone (0..44px) drags and keeps arrow cursor + input focus; input field & mic button never drag.
+  let pill = pa_face(t)
+  debug_assert(pill.2 > 400.0 && pill.3 > 40.0, "pill laid out: \{pa_at(pill)}")
+  t.move_to(pill.0 + 20.0, pill.1 + pill.3 * 0.5)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::Arrow, "pill icon zone keeps default arrow cursor")
+
+  let input_rect = t.get(view::Role::TextField, label=msg("point_to_ask_question")).rect
+  t.move_to(input_rect.0 + 40.0, input_rect.1 + input_rect.3 * 0.5)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::IBeam, "pill input field keeps I-beam cursor")
+
+  // Microphone button in pill (when empty): dragging never emits on_move, and clicking/holding starts dictation.
+  let pill_mic = t.get(view::Role::Button, label=msg("ui_ai_voice_input")).rect
+  moves.clear()
+  t.drag(pill_mic.0 + pill_mic.2 * 0.5, pill_mic.1 + pill_mic.3 * 0.5, pill_mic.0 + 40.0, pill_mic.1 + 20.0, steps=2)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() == 0, "dragging pill microphone button never emits on_move")
+  if signals::untracked(fn() { dictation_face(m) }) > 0 {
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+  }
+  t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) > 0 && moves.length() == 0, "pill microphone click starts dictation without on_move")
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 0, "Escape cancels dictation back to pill")
+
+  // Dragging in pill left icon zone emits Down -> Moved -> Up with cumulative window deltas.
+  moves.clear()
+  t.drag(pill.0 + 20.0, pill.1 + 10.0, pill.0 + 95.0, pill.1 + 50.0, steps=4)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() >= 3 && moves[0].0 == view::DragIs::Down && moves[moves.length() - 1].0 == view::DragIs::Up, "pill icon drag emitted full lifecycle")
+  let last_pill = moves[moves.length() - 1]
+  debug_assert((last_pill.1 - 75.0).abs() < 0.5 && (last_pill.2 - 40.0).abs() < 0.5, "pill drag delta matches: (\{last_pill.1}, \{last_pill.2})")
+  // Focus stays on input after pill icon drag: typing enters directly into the field.
+  t.type_text("hello")
+  t.frame(ms=16.0)
+  debug_assert(t.field_words() == "hello", "typing immediately after pill drag works: " + t.field_words())
+
+  // Dragging across the pill input selects the whole word (exact replacement to "X", ruling out cursor-only move to start) and NEVER triggers on_move.
+  moves.clear()
+  t.drag(input_rect.0 + 1.0, input_rect.1 + input_rect.3 * 0.5, input_rect.0 + 100.0, input_rect.1 + input_rect.3 * 0.5, steps=4)
+  t.frame(ms=16.0)
+  t.type_text("X")
+  t.frame(ms=16.0)
+  debug_assert(moves.length() == 0 && t.field_words() == "X", "dragging pill input selects and replaces full text without emitting on_move: " + t.field_words())
+
+  // Dragging starting on the pill Send button never triggers on_move.
+  let send_rect = t.get(view::Role::Button, label=msg("common_send")).rect
+  moves.clear()
+  t.drag(send_rect.0 + send_rect.2 * 0.5, send_rect.1 + send_rect.3 * 0.5, send_rect.0 + 40.0, send_rect.1 + 20.0, steps=2)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() == 0, "dragging pill send button never emits on_move")
+
+  // 2. Expanded card with long scrollable reply + fill-back + copy buttons.
+  let mut long_reply = ""
+  for i in 0..<18 {
+    long_reply = long_reply + "Line " + i.to_string() + " of the Q4 budget review notes.\n\n"
+  }
+  state.set(PointAskUiState::{ ..state.untracked(), editable_mode: "replace" }.asks("Summarize").answered("ans-1", long_reply))
+  t.run_for(80.0)
+  let card = pa_face(t)
+  debug_assert(card.3 > 200.0, "card expanded: \{pa_at(card)}")
+
+  // Cursor over header (outside close button) is default arrow; over card input is I-beam.
+  t.move_to(card.0 + 120.0, card.1 + 22.0)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::Arrow, "card header keeps default arrow cursor")
+  let card_input = t.get(view::Role::TextField, label=msg("point_to_ask_question")).rect
+  t.move_to(card_input.0 + 40.0, card_input.1 + card_input.3 * 0.5)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::IBeam, "card input keeps I-beam cursor")
+
+  // Card microphone button (when input is empty): dragging never emits on_move, clicking starts dictation.
+  let card_mic = t.get(view::Role::Button, label=msg("ui_ai_voice_input")).rect
+  moves.clear()
+  t.drag(card_mic.0 + card_mic.2 * 0.5, card_mic.1 + card_mic.3 * 0.5, card_mic.0 + 30.0, card_mic.1 + 20.0, steps=2)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() == 0, "dragging card microphone button never emits on_move")
+  if signals::untracked(fn() { dictation_face(m) }) > 0 {
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+  }
+  t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) > 0 && moves.length() == 0, "card microphone click starts dictation without on_move")
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+
+  // Dragging card header emits Down -> Moved -> Up and keeps input focus.
+  t.click(view::Role::TextField, label=msg("point_to_ask_question"))
+  t.frame(ms=16.0)
+  moves.clear()
+  t.drag(card.0 + 120.0, card.1 + 22.0, card.0 + 200.0, card.1 + 82.0, steps=4)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() >= 3 && moves[0].0 == view::DragIs::Down && moves[moves.length() - 1].0 == view::DragIs::Up, "header drag emitted full lifecycle")
+  let last_hdr = moves[moves.length() - 1]
+  debug_assert((last_hdr.1 - 80.0).abs() < 0.5 && (last_hdr.2 - 60.0).abs() < 0.5, "header drag delta matches: (\{last_hdr.1}, \{last_hdr.2})")
+  t.type_text("follow up")
+  t.frame(ms=16.0)
+  debug_assert(t.field_words().contains("follow up"), "typing immediately after header drag works: " + t.field_words())
+
+  // Close button inside header: dragging starting on it never emits on_move, and clicking it closes the panel.
+  let close_rect = t.get(view::Role::Button, label=msg("common_close")).rect
+  moves.clear()
+  t.drag(close_rect.0 + close_rect.2 * 0.5, close_rect.1 + close_rect.3 * 0.5, close_rect.0 - 40.0, close_rect.1 + 20.0, steps=2)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() == 0, "dragging from close button never emits on_move")
+  t.tap(close_rect.0 + close_rect.2 * 0.5, close_rect.1 + close_rect.3 * 0.5)
+  t.frame(ms=16.0)
+  debug_assert(closed.v == 1, "close button click still closes panel")
+
+  // Conversation body, scrollbar area, copy button, fill-back button, card input, and shadow outside card never emit on_move.
+  moves.clear()
+  let copy_rect = t.get(view::Role::Button, label=msg("common_copy")).rect
+  t.tap(copy_rect.0 + copy_rect.2 * 0.5, copy_rect.1 + copy_rect.3 * 0.5)
+  let fill_rect = t.get(view::Role::Button, label=msg("point_to_ask_replace_selection")).rect
+  t.tap(fill_rect.0 + fill_rect.2 * 0.5, fill_rect.1 + fill_rect.3 * 0.5)
+  t.frame(ms=16.0)
+  t.drag(card.0 + 140.0, card.1 + 110.0, card.0 + 180.0, card.1 + 160.0, steps=3)
+  t.drag(card.0 + card.2 - 4.0, card.1 + 120.0, card.0 + card.2 - 4.0, card.1 + 180.0, steps=3)
+  t.drag(card_input.0 + 10.0, card_input.1 + card_input.3 * 0.5, card_input.0 + 70.0, card_input.1 + card_input.3 * 0.5, steps=3)
+  t.drag(card.0 - 10.0, card.1 + 20.0, card.0 + 40.0, card.1 + 20.0, steps=2)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() == 0, "body, scrollbar, input, shadow, copy, and fill-back never emit on_move: \{moves.length()}")
+  debug_assert(copied.v == 1 && filled.v == 1, "copy and fill-back buttons still work")
+
+  // Failed/retry block never emits on_move and Retry still works.
+  state.set(PointAskUiState::{ ..state.untracked(), awaiting: false, failed: true })
+  t.run_for(48.0)
+  let retry_rect = t.get(view::Role::Button, label=msg("common_retry")).rect
+  moves.clear()
+  t.drag(card.0 + 40.0, retry_rect.1 + retry_rect.3 * 0.5, card.0 + 100.0, retry_rect.1 + retry_rect.3 * 0.5, steps=2)
+  t.tap(retry_rect.0 + retry_rect.2 * 0.5, retry_rect.1 + retry_rect.3 * 0.5)
+  t.frame(ms=16.0)
+  debug_assert(moves.length() == 0 && retried.v == 1, "error/retry block never emits on_move and Retry works")
+
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask drag motion: held=true tracks top instantly while growing, held=false eases, and moved=true collapses in-place" {
+  ui::set_reduced_motion(Some(false))
+  let room = (960.0, 700.0)
+  let picked = PointAskUiState::{ ..pa_morph_state().untracked(), summary: "Launch budget", bx: 120.0, by: 100.0, bw: 400.0, bh: 60.0, input_top: Some(168.0) }
+  let state = signals::signal(picked)
+  let place : signals::Signal[Option[PointPlace]] = signals::signal(Some(PointPlace::{
+    card: (120.0, 168.0, 420.0), room, tallest: 600.0, work_y: (0.0, 0.0), moved: false, held: false,
+  }))
+  let opened = signals::signal(1)
+  let leaving = signals::signal(false)
+  let lefts = signals::ref_new(0)
+  let shown_rects : Array[(Double, Double, Double, Double)] = []
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(q) {
+      state.set(state.untracked().asks(q))
+    }, fn() { () }, fn() { () }, on_shown=fn(r) { shown_rects.push(r) }, place~, opened~, leaving~, on_left=fn() { lefts.v += 1 })
+  }, w=room.0, h=room.1)
+  t.run_for(400.0)
+  debug_assert(shown_rects.length() > 0, "on_shown emitted frames during open morph")
+
+  // Trigger a card growth so `ways.growing` is active.
+  t.type_text("Who approves?")
+  t.key(ui::key_enter)
+  t.frame(ms=16.0)
+
+  // 1. held=true: moving `card.1` jumps immediately on the next frame with zero easing lag.
+  place.set(Some(PointPlace::{ card: (340.0, 290.0, 420.0), room, tallest: 600.0, work_y: (0.0, 0.0), moved: true, held: true }))
+  t.frame(ms=16.0)
+  let snap = pa_face(t)
+  debug_assert((snap.0 - 340.0).abs() < 0.5 && (snap.1 - 290.0).abs() < 0.5, "held=true tracks instantly: \{pa_at(snap)}")
+
+  // 2. held=false while growing: moving `card.1` eases smoothly over multiple frames.
+  t.run_for(320.0)
+  state.set(state.untracked().answered("ans-1", "Finance approves on Thursday after budget review."))
+  t.frame(ms=16.0)
+  place.set(Some(PointPlace::{ card: (340.0, 210.0, 420.0), room, tallest: 600.0, work_y: (0.0, 0.0), moved: true, held: false }))
+  t.frame(ms=16.0)
+  let mid = pa_face(t)
+  debug_assert(mid.1 > 212.0 && mid.1 < 288.0, "held=false eases vertically while growing: \{mid.1}")
+  let last_mid_shown = shown_rects[shown_rects.length() - 1]
+  debug_assert((last_mid_shown.1 - mid.1).abs() < 1.0, "on_shown tracks intermediate eased top: \{last_mid_shown.1} vs \{mid.1}")
+
+  // 3. moved=true: closing mid-easing freezes `top` at current visible `mid.1` (does NOT drift to 210) and stops on_shown.
+  let shown_before_leave = shown_rects.length()
+  leaving.set(true)
+  state.set(point_ask_closed_ui)
+  let mut shrunk = false
+  for _ in 0..<10 {
+    t.frame(ms=16.0)
+    let f = pa_going(t)
+    if f.2 > 0.0 {
+      debug_assert((f.0 - 340.0).abs() < 0.5 && (f.1 - mid.1).abs() < 1.0, "moved card freezes top and collapses in-place: \{pa_at(f)} vs \{mid.1}")
+      if f.2 < 410.0 { shrunk = true }
+    }
+  }
+  t.run_for(200.0)
+  debug_assert(shrunk && lefts.v == 1, "moved card shrank in-place and completed leave")
+  debug_assert(shown_rects.length() == shown_before_leave, "on_shown stays silent while leaving")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask drag motion: PointCard::off work_y clamps bottom <= ymax + 0.001 during held growth, early release, and steady-state shrink" {
+  ui::set_reduced_motion(Some(false))
+  let room = (960.0, 700.0)
+  let ymax = 688.0
+  let work_y = (12.0, ymax)
+  let hold_y = 430.0
+  let picked = PointAskUiState::{ ..pa_morph_state().untracked(), summary: "Launch budget", bx: 120.0, by: 100.0, bw: 400.0, bh: 60.0, input_top: Some(168.0) }
+  let state = signals::signal(picked)
+  let place : signals::Signal[Option[PointPlace]] = signals::signal(Some(PointPlace::{
+    card: (300.0, hold_y, 420.0), room, tallest: 676.0, work_y, moved: true, held: false,
+  }))
+  let opened = signals::signal(1)
+  let leaving = signals::signal(false)
+  let last_shown : signals::Ref[(Double, Double, Double, Double)] = signals::ref_new((0.0, 0.0, 0.0, 0.0))
+  let laid_h : signals::Ref[Double] = signals::ref_new(0.0)
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(q) {
+      state.set(state.untracked().asks(q))
+    }, fn() { () }, fn() { () }, fitted=fn(h) { laid_h.v = h }, on_shown=fn(r) { last_shown.v = r }, place~, opened~, leaving~)
+  }, w=room.0, h=room.1)
+  t.run_for(320.0)
+  t.type_text("Budget?")
+  t.key(ui::key_enter)
+  t.run_for(320.0)
+
+  // Start growth while card is held near bottom: PointCard::off must clamp bottom <= ymax + 0.001 on every frame.
+  let long_reply = "Finance approves on Thursday after reviewing the Q4 launch budget and confirming both the 40k ads cap and the 12k event cap.\n\nNo further sign-off is needed unless the venue or ad spend changes."
+  place.set(Some(PointPlace::{ card: (300.0, hold_y, 420.0), room, tallest: 676.0, work_y, moved: true, held: true }))
+  state.set(PointAskUiState::{ ..state.untracked(), draft_text: long_reply })
+  // Step 2 frames (32ms) held, then release early to final clamped target while tall is still growing.
+  for _ in 0..<2 {
+    t.frame(ms=16.0)
+    let f = pa_face(t)
+    debug_assert(f.1 + f.3 <= ymax + 0.001, "held frame bottom <= ymax + 0.001: \{f.1} + \{f.3} = \{f.1 + f.3}")
+    debug_assert((last_shown.v.1 - f.1).abs() < 0.05 && (last_shown.v.3 - f.3).abs() < 0.05, "on_shown matches clamped face")
+  }
+  let release_y = pa_face(t).1
+  let target_y = if ymax - laid_h.v < hold_y { ymax - laid_h.v } else { hold_y }
+  place.set(Some(PointPlace::{ card: (300.0, target_y, 420.0), room, tallest: 676.0, work_y, moved: true, held: false }))
+  for i in 0..<18 {
+    t.frame(ms=16.0)
+    let f = pa_face(t)
+    if i == 0 {
+      debug_assert(f.1 <= release_y + 0.05, "early release starts from drawn_top without jumping down: \{f.1} vs \{release_y}")
+    }
+    debug_assert(f.1 + f.3 <= ymax + 0.001, "post-early-release frame \{i} bottom <= ymax + 0.001: \{f.1} + \{f.3} = \{f.1 + f.3}")
+    debug_assert((last_shown.v.1 - f.1).abs() < 0.05 && (last_shown.v.3 - f.3).abs() < 0.05, "on_shown matches face on frame \{i}")
+  }
+
+  // Hold at steady state at bottom, release with drawn_top == card.1, then shrink via failed -> zero ghost drop.
+  let steady_y = pa_face(t).1
+  place.set(Some(PointPlace::{ card: (300.0, steady_y, 420.0), room, tallest: 676.0, work_y, moved: true, held: true }))
+  t.frame(ms=16.0)
+  place.set(Some(PointPlace::{ card: (300.0, steady_y, 420.0), room, tallest: 676.0, work_y, moved: true, held: false }))
+  state.set(PointAskUiState::{ ..state.untracked(), draft_text: "", failed: true, awaiting: false })
+  for i in 0..<10 {
+    t.frame(ms=16.0)
+    let f = pa_face(t)
+    debug_assert((f.1 - steady_y).abs() < 0.05, "steady-state release + shrink has zero ghost drop on frame \{i}: \{f.1} vs \{steady_y}")
+    debug_assert(f.1 + f.3 <= ymax + 0.001, "shrink frame \{i} bottom <= ymax + 0.001")
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask drag motion: unmoved half-open leave continues smoothly without double-mix jump, and bottom-dragged 16ms expand leave freezes top and shrinks monotonically" {
+  ui::set_reduced_motion(Some(false))
+  let room = (960.0, 700.0)
+  // 1. Unmoved pill interrupted mid-open (o ~ 0.5): leave() must NOT write interpolated drawn_top into ways.top.
+  let picked = PointAskUiState::{ ..pa_morph_state().untracked(), summary: "Launch budget", bx: 120.0, by: 100.0, bw: 400.0, bh: 60.0, input_top: Some(260.0) }
+  let state1 = signals::signal(picked)
+  let place1 : signals::Signal[Option[PointPlace]] = signals::signal(Some(PointPlace::{
+    card: (120.0, 260.0, 420.0), room, tallest: 600.0, work_y: (12.0, 688.0), moved: false, held: false,
+  }))
+  let opened1 = signals::signal(1)
+  let leaving1 = signals::signal(false)
+  let t1 = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state1, fn(q) { state1.set(state1.untracked().asks(q)) }, fn() { () }, fn() { () }, place=place1, opened=opened1, leaving=leaving1)
+  }, w=room.0, h=room.1)
+  // Advance ~48ms so open is roughly mid-flight (between label ~60 and card 260).
+  t1.frame(ms=16.0)
+  t1.frame(ms=16.0)
+  t1.frame(ms=16.0)
+  let before_rev = pa_face(t1)
+  debug_assert(before_rev.1 > 90.0 && before_rev.1 < 250.0, "unmoved pill is mid-open before leave: \{before_rev.1}")
+  leaving1.set(true)
+  state1.set(point_ask_closed_ui)
+  t1.frame(ms=0.0)
+  let rev_t0 = pa_going(t1)
+  // Without P1-1 fix, writing interpolated drawn_top into ways.top double-mixed immediately (jumping ~36 DIP toward label).
+  debug_assert(rev_t0.1 <= before_rev.1 + 0.5 && (before_rev.1 - rev_t0.1) < 6.0, "unmoved half-open leave avoids immediate double-mix jump: before=\{before_rev.1}, rev_t0=\{rev_t0.1}")
+  t1.frame(ms=16.0)
+  let first_rev = pa_going(t1)
+  debug_assert(first_rev.1 < rev_t0.1 && first_rev.1 > before_rev.1 - 32.0, "unmoved half-open leave reverses smoothly along ease_drawer: before=\{before_rev.1}, first_rev=\{first_rev.1}")
+  t1.dispose()
+
+  // 2. Pill dragged to bottom with real work_y -> submit -> 16ms into expand morph -> leaving:
+  //    c.tall must freeze so top never climbs upward and height shrinks monotonically with bottom <= ymax + 0.001.
+  let ymax = 688.0
+  let work_y = (12.0, ymax)
+  let state2 = signals::signal(picked)
+  let pill_bottom_y = ymax - point_input_height()
+  let place2 : signals::Signal[Option[PointPlace]] = signals::signal(Some(PointPlace::{
+    card: (300.0, pill_bottom_y, 420.0), room, tallest: 676.0, work_y, moved: true, held: false,
+  }))
+  let opened2 = signals::signal(1)
+  let leaving2 = signals::signal(false)
+  let t2 = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state2, fn(q) { state2.set(state2.untracked().asks(q)) }, fn() { () }, fn() { () },
+      fitted=fn(h) {
+        let clamped_y = if ymax - h < pill_bottom_y { ymax - h } else { pill_bottom_y }
+        place2.set(Some(PointPlace::{ card: (300.0, clamped_y, 420.0), room, tallest: 676.0, work_y, moved: true, held: false }))
+      }, place=place2, opened=opened2, leaving=leaving2)
+  }, w=room.0, h=room.1)
+  t2.run_for(320.0)
+  t2.type_text("Why?")
+  t2.key(ui::key_enter)
+  t2.frame(ms=16.0)
+  let at_leave = pa_face(t2)
+  debug_assert(at_leave.3 > point_input_height() + 2.0, "card started expanding at 16ms: \{at_leave.3}")
+  leaving2.set(true)
+  state2.set(point_ask_closed_ui)
+  let mut prev_h = at_leave.3
+  for step in 0..<12 {
+    t2.frame(ms=16.0)
+    let f = pa_going(t2)
+    if f.2 > 0.0 {
+      debug_assert((f.1 - at_leave.1).abs() < 0.05, "bottom-dragged 16ms expand leave keeps top frozen on frame \{step}: \{f.1} vs \{at_leave.1}")
+      debug_assert(f.3 <= prev_h + 0.01, "height shrinks monotonically during leave on frame \{step}: \{f.3} > \{prev_h}")
+      debug_assert(f.1 + f.3 <= ymax + 0.001, "leave frame \{step} bottom <= ymax + 0.001: \{f.1 + f.3}")
+      prev_h = f.3
+    }
+  }
+  debug_assert(prev_h < at_leave.3 - 5.0, "card actually shrank during leave: \{at_leave.3} -> \{prev_h}")
+  t2.dispose()
+  ui::set_reduced_motion(None)
 }

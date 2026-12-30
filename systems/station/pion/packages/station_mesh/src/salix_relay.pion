@@ -1,0 +1,169 @@
+// Salix relay bridge state machine (`SalixRelayHub`): bridges `mesh.salixIn` / `mesh.salixOut`
+// frames with per-Workspace Salix WebSocket signaling connections.
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/mesh/salix-relay.ts
+// - AFK-surf/Cue: clients/pion/packages/comma_mesh/src/driver.pion (`mesh.salixIn`, `mesh.salixOut`)
+//
+// A desktop signed in to several Workspaces has one Salix WebSocket connection (`via_id`) per Group.
+// Outgoing packets for a peer go on the `via_id` that peer was last heard on; until heard (or after
+// LRU eviction past `SALIX_MAX_ROUTES = 4096`), packets fan out across all attached connections.
+
+/// Default driver-side pull batch size when reading `mesh.salixOut` packets.
+pub let SALIX_RELAY_BATCH : Int = 64
+/// Maximum remembered `peer -> via_id` routes before evicting the oldest entry.
+pub let SALIX_MAX_ROUTES : Int = 4096
+
+/// Packet exchanged with the local iroh mesh endpoint (`mesh.salixIn` / `mesh.salixOut`).
+#derive(Eq)
+pub struct SalixRelayPacket {
+  pub peer : String
+  pub data : Bytes
+}
+
+/// Outbound packet targeted at a specific Salix WebSocket connection (`via_id`).
+#derive(Eq)
+pub struct SalixWsOutbound {
+  pub via_id : Int64
+  pub to : String
+  pub data : Bytes
+}
+
+pub struct SalixRelayHub {
+  pub endpoint_id : String
+  max_routes : Int
+  /// Attached Salix WebSocket connection IDs in attachment order.
+  mut attached : Array[Int64]
+  /// Peer -> `(via_id, access_seq)` for O(1) hot-path route updates.
+  heard : Map[String, (Int64, Int64)]
+  mut seq : Int64
+}
+
+pub fn SalixRelayHub::new(endpoint_id : String) -> SalixRelayHub {
+  SalixRelayHub::with_limits(endpoint_id, SALIX_MAX_ROUTES)
+}
+
+pub fn SalixRelayHub::with_limits(
+  endpoint_id : String,
+  max_routes : Int,
+) -> SalixRelayHub {
+  SalixRelayHub::{
+    endpoint_id,
+    max_routes: if max_routes > 0 { max_routes } else { SALIX_MAX_ROUTES },
+    attached: [],
+    heard: Map::new(),
+    seq: 0L,
+  }
+}
+
+pub fn SalixRelayHub::attached_count(self : SalixRelayHub) -> Int {
+  self.attached.length()
+}
+
+pub fn SalixRelayHub::route_count(self : SalixRelayHub) -> Int {
+  self.heard.length()
+}
+
+pub fn SalixRelayHub::route_for(self : SalixRelayHub, peer : String) -> Option[Int64] {
+  match self.heard.get(peer) {
+    Some((via_id, _)) => Some(via_id)
+    None => None
+  }
+}
+
+/// Attach a Salix WebSocket signaling connection (`via_id`) to carry relay packets.
+pub fn SalixRelayHub::attach(self : SalixRelayHub, via_id : Int64) -> Unit {
+  if !self.attached.contains(via_id) {
+    self.attached.push(via_id)
+  }
+}
+
+fn SalixRelayHub::evict_oldest_route(self : SalixRelayHub) -> Unit {
+  let mut oldest_peer : Option[String] = None
+  let mut oldest_seq : Int64 = 0L
+  for peer in self.heard.keys() {
+    match self.heard.get(peer) {
+      Some((_, s)) => {
+        match oldest_peer {
+          None => {
+            oldest_peer = Some(peer)
+            oldest_seq = s
+          }
+          Some(_) if s < oldest_seq => {
+            oldest_peer = Some(peer)
+            oldest_seq = s
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+  }
+  match oldest_peer {
+    Some(p) => {
+      let _ = self.heard.remove(p)
+    }
+    None => ()
+  }
+}
+
+/// Detach a Salix WebSocket connection (`via_id`) and purge routes pointing to it.
+pub fn SalixRelayHub::detach(self : SalixRelayHub, via_id : Int64) -> Unit {
+  let kept : Array[Int64] = []
+  for id in self.attached {
+    if id != via_id {
+      kept.push(id)
+    }
+  }
+  self.attached = kept
+  let stale_peers : Array[String] = []
+  for peer in self.heard.keys() {
+    match self.heard.get(peer) {
+      Some((on, _)) if on == via_id => stale_peers.push(peer)
+      _ => ()
+    }
+  }
+  for peer in stale_peers {
+    let _ = self.heard.remove(peer)
+  }
+}
+
+/// Handle an inbound packet from Salix WebSocket `via_id`: O(1) hot-path route update
+/// (evicting the oldest route only when `heard.length() > max_routes`) and returns the `mesh.salixIn` packet.
+pub fn SalixRelayHub::incoming(self : SalixRelayHub, from_peer : String, data : Bytes, via_id : Int64) -> SalixRelayPacket {
+  if self.attached.contains(via_id) {
+    self.seq = self.seq + 1L
+    self.heard.set(from_peer, (via_id, self.seq))
+    while self.heard.length() > self.max_routes {
+      self.evict_oldest_route()
+    }
+  }
+  SalixRelayPacket::{ peer: from_peer, data }
+}
+
+/// Route a single `mesh.salixOut` packet to its last-heard attached Salix connection,
+/// or broadcast to all attached connections if no route is known. Drops silently if none attached.
+pub fn SalixRelayHub::outgoing(self : SalixRelayHub, to_peer : String, data : Bytes) -> Array[SalixWsOutbound] {
+  let out : Array[SalixWsOutbound] = []
+  match self.heard.get(to_peer) {
+    Some((via_id, _)) if self.attached.contains(via_id) => {
+      out.push(SalixWsOutbound::{ via_id, to: to_peer, data })
+      return out
+    }
+    _ => ()
+  }
+  for via_id in self.attached {
+    out.push(SalixWsOutbound::{ via_id, to: to_peer, data })
+  }
+  out
+}
+
+/// Route all supplied `mesh.salixOut` packets without silently dropping packets beyond `SALIX_RELAY_BATCH`.
+pub fn SalixRelayHub::pump_outgoing(self : SalixRelayHub, packets : Array[SalixRelayPacket]) -> Array[SalixWsOutbound] {
+  let out : Array[SalixWsOutbound] = []
+  for pkt in packets {
+    for msg in self.outgoing(pkt.peer, pkt.data) {
+      out.push(msg)
+    }
+  }
+  out
+}

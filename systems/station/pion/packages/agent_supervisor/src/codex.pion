@@ -19,11 +19,12 @@ pub fn build_codex_launch(opts : OpenOptions, inherited_env : Array[String]) -> 
   }
   let mut env = env_merge(clean_env(inherited_env, codex_scrubbed()), opts.profile_env)
   env = env_set(env, "CODEX_HOME", opts.profile_home)
+  let (resolved_program, resolved_args) = resolve_win_cmd_launch(opts.program, args, env)
 
   Ok(LaunchSpec::{
     runtime: RuntimeKind::Codex,
-    program: opts.program,
-    args: args,
+    program: resolved_program,
+    args: resolved_args,
     env: env_to_pairs(env),
     cwd: opts.profile_home,
     session_id: None,

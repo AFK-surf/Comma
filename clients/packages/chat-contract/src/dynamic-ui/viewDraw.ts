@@ -22,7 +22,7 @@ type ViewChart = Extract<ViewNode, { type: "chart" }>;
 export function viewDrawing() {
   /** Whether the size is a tile, whose height the host bounds. */
   const isTileSize = (size: ViewSize): boolean =>
-    size === "regular" || size === "large";
+    size === "small" || size === "medium" || size === "large";
 
   function formatFiniteNumber(n: number): string {
     if (!Number.isFinite(n)) return "0";
@@ -135,7 +135,8 @@ export function viewDrawing() {
 
   /** The room a micro-graphic's labels have at each size, in points. */
   const MICRO_ROOM: Record<ViewSize, number> = {
-    regular: 116,
+    small: 116,
+    medium: 240,
     large: 240,
     expanded: 320,
     chat: 320,
@@ -300,7 +301,8 @@ export function viewDrawing() {
 
   /** The width a view's body is laid out for, in points. */
   const VIEW_ROOM: Record<ViewSize, number> = {
-    regular: 122,
+    small: 122,
+    medium: 288,
     large: 288,
     expanded: 400,
     chat: 360,
@@ -422,7 +424,7 @@ export function viewDrawing() {
   }
 
   /** The faces a pile shows, and how many more it counts: three places in all. */
-  function facePile(people: readonly string[]): { shown: string[]; more: number } {
+  function facePile<T>(people: readonly T[]): { shown: T[]; more: number } {
     const shown = people.slice(0, people.length > 3 ? 2 : 3);
     return { shown, more: people.length - shown.length };
   }

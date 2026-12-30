@@ -395,6 +395,37 @@ defmodule SalixWeb.TenantErasureTest do
     assert {:ok, _} = S3.get(bystander_blob)
   end
 
+  test "erases a tenant after the VMM install operations and IFC tables have been contracted" do
+    {:ok, tenant} = Tenants.create(%{"name" => "After table contracts"})
+    tenant_id = tenant["tenant_id"]
+
+    tables = ~w(agent_vmm_install_operations ifc_principal_facts ifc_receipts ifc_scope_facts
+                ifc_scope_labels ifc_scope_members ifc_tag_clearances)
+
+    assert {:ok, %{tenant_id: ^tenant_id}} =
+             Repo.transaction(fn ->
+               present =
+                 Enum.filter(tables, fn table ->
+                   %{rows: [[exists?]]} =
+                     Repo.query!("SELECT to_regclass($1) IS NOT NULL", [table])
+
+                   exists?
+                 end)
+
+               Enum.each(present, fn table ->
+                 Repo.query!("ALTER TABLE #{table} RENAME TO before_contract_#{table}")
+               end)
+
+               result = drain_erasure!(tenant_id, group_ids: [])
+
+               Enum.each(present, fn table ->
+                 Repo.query!("ALTER TABLE before_contract_#{table} RENAME TO #{table}")
+               end)
+
+               result
+             end)
+  end
+
   test "refuses protected CFT / CXO / privacy tenants, defers erasure until blob backfill completes cleanly, and propagates manifest read errors" do
     # CFT product tenant is refused.
     cft_tid = SalixStore.Ids.new_tenant_id()

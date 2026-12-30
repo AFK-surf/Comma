@@ -765,12 +765,27 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   @impl true
   def router_reacts?, do: true
 
-  # Read live; only an explicit `external: false` counts as inside.
+  # Read live; only an explicit `external: false` (or an admin-trusted chat /
+  # external group whose every member is internal or explicitly trusted) counts
+  # as inside.
   @impl true
   def external_chat?(batch, connect, opts) do
-    case call(batch, connect, "get_chat", %{"chat_id" => batch.chat_id}, opts) do
-      {:ok, %{"external" => false}} -> false
-      _outside_or_unknown -> true
+    if SalixIM.ConversationAudience.trusted_internal_chat?(connect, batch.chat_id) do
+      false
+    else
+      case call(batch, connect, "get_chat", %{"chat_id" => batch.chat_id}, opts) do
+        {:ok, %{"external" => false}} ->
+          false
+
+        {:ok, %{"external" => true}} ->
+          if is_nil(Keyword.get(opts, :provider_call)) and
+               SalixIM.ConversationAudience.external_lark_group_trusted?(connect, batch.chat_id),
+             do: false,
+             else: true
+
+        _outside_or_unknown ->
+          true
+      end
     end
   rescue
     _exception -> true

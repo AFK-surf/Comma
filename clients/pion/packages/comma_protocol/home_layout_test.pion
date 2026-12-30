@@ -140,3 +140,17 @@ test "home layout: merge_snapshot retains newer tombstones and higher-revision e
   assert(merged.widgets[0].title == "New" && merged.widgets[0].revision == 6L, "higher-rev w1 kept")
   assert(merged.deleted_widget_revs == [("m", 5L)], "tombstone >= snap_rev retained")
 }
+
+test "home layout: source_loop_task_id round-trips through encode/decode and drives dismissed_loops" {
+  let raw = "{\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"size\":\"small\",\"sort_order\":0,\"title\":\"Shanghai Weather\",\"loop_id\":\"lp_1\",\"source_loop_task_id\":\"cnv1_loop_task\",\"source_conversation_id\":\"cnv1_router\",\"revision\":2}]}"
+  let l = match decode_home_layout(home_json(raw)) {
+    Some(x) => x
+    None => abort("decode")
+  }
+  assert(l.widgets.length() == 1 && l.widgets[0].source_loop_task_id == "cnv1_loop_task", "decoded source_loop_task_id")
+  assert(decode_home_layout(encode_home_layout(l)) == Some(l), "source_loop_task_id round-trips")
+  let gone = l.after(home_json("{\"type\":\"widget.deleted\",\"widget_id\":\"w1\",\"revision\":3}"))
+  assert(gone.dismissed_loops == ["cnv1_loop_task"], "delete records source_loop_task_id in dismissed_loops")
+  let back = gone.after(home_json("{\"type\":\"widget.created\",\"widget\":{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"size\":\"small\",\"sort_order\":0,\"title\":\"Shanghai Weather\",\"loop_id\":\"lp_1\",\"source_loop_task_id\":\"cnv1_loop_task\",\"source_conversation_id\":\"cnv1_router\",\"revision\":4}}"))
+  assert(back.dismissed_loops == [], "re-create clears source_loop_task_id from dismissed_loops")
+}

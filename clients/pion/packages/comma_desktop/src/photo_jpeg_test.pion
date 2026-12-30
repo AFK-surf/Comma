@@ -1,5 +1,5 @@
-// A camera's photo made a JPEG by the system (photo_jpeg.pion): a real HEIC on macOS, the bounds a picture is made to fit,
-// what cannot be read; none elsewhere.
+// A camera's photo made a JPEG by the system (photo_jpeg.pion): ImageIO on macOS, WIC on Windows, the bounds a picture
+// is made to fit, what cannot be read; none elsewhere.
 
 import "base64"
 import "comma_host"
@@ -103,14 +103,24 @@ fn pj_made(b : Option[Bytes]) -> (Int, Int) {
   match b { Some(j) => pj_size(j); None => (0, 0) }
 }
 
-test "a camera's photo as a JPEG: a real HEIC at its own size on macOS; what is no picture is not made one; none elsewhere" {
+test "a camera's photo as a JPEG: ImageIO on macOS, WIC on Windows; what is no picture is not made one; none elsewhere" {
   if !makes_photo_jpegs() {
-    debug_assert(desktop_os() != DesktopOs::MacOS, "macOS makes them")
+    debug_assert(desktop_os() != DesktopOs::MacOS && desktop_os() != DesktopOs::Windows, "macOS and Windows make them")
     debug_assert(photo_jpeg(pj_heic()) is None && photo_jpeg(pj_bmp(4, 4)) is None, "none here")
     return
   }
-  debug_assert(desktop_os() == DesktopOs::MacOS, "macOS alone")
-  debug_assert(pj_made(photo_jpeg(pj_heic())) == (1, 1), "the HEIC, one pixel")
+  debug_assert(desktop_os() == DesktopOs::MacOS || desktop_os() == DesktopOs::Windows, "macOS or Windows")
+  if desktop_os() == DesktopOs::MacOS {
+    debug_assert(pj_made(photo_jpeg(pj_heic())) == (1, 1), "the HEIC, one pixel")
+  } else {
+    debug_assert(pj_made(photo_jpeg(pj_bmp(4, 4))) == (4, 4), "Windows WIC encodes BMP to JPEG")
+    // Windows CI runners may not have Microsoft Store HEIF Image Extensions installed:
+    // either HEIC decodes cleanly to 1x1 or fails gracefully with None.
+    match photo_jpeg(pj_heic()) {
+      Some(j) => debug_assert(pj_size(j) == (1, 1), "the HEIC, one pixel when HEIF codec is installed")
+      None => ()
+    }
+  }
   debug_assert(photo_jpeg("no picture".to_bytes()) is None && photo_jpeg(Bytes::new(0)) is None, "no picture")
   let cut = pj_heic()
   debug_assert(photo_jpeg(cut.slice(0, 300)) is None, "one cut short")

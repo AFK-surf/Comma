@@ -1,0 +1,1188 @@
+// Unit tests & production offscreen render harness for Windows explicit file floating card
+// (`file_card_win.pion` + `file_card_presenter.pion`):
+// - `file_card_corner_frame` vectors: 4 taskbar edges x 100/150/200% DPI x (0,0)/(-2560,0)/(0,-1440) + no_room;
+// - `file_card_middle_truncate` & `file_card_layout_metrics`: English, long name, CJK, lone-letter avoidance,
+//   O(log N + K) measure budget, and `(name, width)` cache hit;
+// - `file_card_win_spec` & cubic-Bézier motion curves;
+// - Fake-ports `FileCardWinHost` + `FileCardPresenter` + `CallDeliveryPresenter`: lifecycle, P1-1 atomic no_room
+//   replacement + lock/account hide, P1-2 mixed-DPI 100%/200% negative-origin placement, P1-3 real UI child hover
+//   pause & single-step `DragIs::Down` drag, P1-4 `computer_use` explicit surface sync;
+// - `ui::Tester::tree` + `Tester::assert_ui_craft()` with real non-empty PNG thumbnail key across all 4 variants;
+// - Production-component 2x/3x Metal PNG + 60fps real-speed MP4 render (gated on `COMMA_FILE_CARD_SHOTS=1`).
+
+import "base64"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "host"
+import "hostapi"
+import "json"
+import "png"
+import "signals"
+import "ui"
+import "view"
+
+struct FakeWinFileCardLog {
+  mut next_wid : Int
+  mut open_wid : Int
+  mut visible : Bool
+  mut ignores_mouse : Bool
+  mut work : (Double, Double, Double, Double)
+  mut moved_work : Option[(Double, Double, Double, Double)]
+  mut scale : Double
+  mut scale_after_move : Option[Double]
+  mut on_cursor_monitor : Bool
+  mut now_ms : Int64
+  mut wake_at : Int64
+  mut drag_result : Bool
+  mut on_drag_hook : Option[() -> Unit]
+  mut measure_calls : Int
+  op_log : Array[String]
+  opened_specs : Array[String]
+  frames : Array[(Double, Double, Double, Double)]
+  hit_rects : Array[Array[(Double, Double, Double, Double)]]
+  visible_ops : Array[Bool]
+  mouse_ops : Array[Bool]
+  drag_paths : Array[Array[String]]
+  added_images : Array[String]
+  forgotten_images : Array[String]
+  closed_wids : Array[Int]
+}
+
+fn FakeWinFileCardLog::new() -> FakeWinFileCardLog {
+  FakeWinFileCardLog::{
+    next_wid: 40,
+    open_wid: 0,
+    visible: false,
+    ignores_mouse: true,
+    work: (0.0, 0.0, 1920.0, 1032.0),
+    moved_work: None,
+    scale: 1.5,
+    scale_after_move: None,
+    on_cursor_monitor: false,
+    now_ms: 10_000L,
+    wake_at: -1L,
+    drag_result: true,
+    on_drag_hook: None,
+    measure_calls: 0,
+    op_log: [],
+    opened_specs: [],
+    frames: [],
+    hit_rects: [],
+    visible_ops: [],
+    mouse_ops: [],
+    drag_paths: [],
+    added_images: [],
+    forgotten_images: [],
+    closed_wids: [],
+  }
+}
+
+fn fake_win_file_card_ports(log : FakeWinFileCardLog) -> FileCardWinPorts {
+  FileCardWinPorts::{
+    open: fn(spec : String) {
+      log.op_log.push("open")
+      log.opened_specs.push(spec)
+      log.next_wid += 1
+      log.open_wid = log.next_wid
+      log.on_cursor_monitor = false
+      log.open_wid
+    },
+    set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) {
+      log.op_log.push("set_frame")
+      log.frames.push((x, y, w, h))
+    },
+    set_visible: fn(_wid : Int, vis : Bool) {
+      log.op_log.push(if vis { "set_visible:true" } else { "set_visible:false" })
+      log.visible = vis
+      log.visible_ops.push(vis)
+    },
+    close: fn(wid : Int) {
+      log.op_log.push("close")
+      log.closed_wids.push(wid)
+      if log.open_wid == wid {
+        log.open_wid = 0
+        log.visible = false
+        log.on_cursor_monitor = false
+      }
+    },
+    is_open: fn(wid : Int) { wid > 0 && wid == log.open_wid },
+    set_hit_rects: fn(_wid : Int, rects : Array[(Double, Double, Double, Double)]) {
+      log.op_log.push("set_hit_rects:" + rects.length().to_string())
+      log.hit_rects.push(rects)
+    },
+    ignores_mouse: fn(_wid : Int, on : Bool) {
+      log.op_log.push(if on { "ignores_mouse:true" } else { "ignores_mouse:false" })
+      log.ignores_mouse = on
+      log.mouse_ops.push(on)
+    },
+    work: fn(_wid : Int) {
+      log.op_log.push("work")
+      if log.on_cursor_monitor {
+        match log.moved_work {
+          Some(w) => w
+          None => log.work
+        }
+      } else {
+        (0.0, 0.0, 1920.0, 1032.0)
+      }
+    },
+    work_at_cursor: fn() { log.work },
+    move_to_cursor: fn(_wid : Int) {
+      log.op_log.push("move_to_cursor")
+      log.on_cursor_monitor = true
+      true
+    },
+    scale_of: fn(_wid : Int) {
+      if log.on_cursor_monitor {
+        match log.scale_after_move {
+          Some(s) => s
+          None => log.scale
+        }
+      } else {
+        log.scale
+      }
+    },
+    now_ms: fn() { log.now_ms },
+    wake_at: fn(at : Int64) { log.wake_at = at },
+    start_file_drag: fn(paths : Array[String]) {
+      log.op_log.push("start_file_drag")
+      log.drag_paths.push(paths)
+      match log.on_drag_hook {
+        Some(f) => f()
+        None => ()
+      }
+      log.drag_result
+    },
+    when_closed: fn(_f : (Int) -> Unit) { () },
+    add_image: fn(key : String, _bytes : Bytes) { log.added_images.push(key) },
+    forget_image: fn(key : String) { log.forgotten_images.push(key) },
+    measure: fn(s : String, size : Double, _weight : Int) {
+      log.measure_calls += 1
+      file_card_estimate_text_width(s, size)
+    },
+  }
+}
+
+fn sample_explicit_card(
+  id~ : String = "call:msg-1",
+  name~ : String = "Q3-report.pdf",
+  kind~ : String = "file",
+  path~ : String = "C:\\Users\\lin\\AppData\\Local\\Comma\\Q3-report.pdf",
+  reason~ : String = "Sent during call",
+  label~ : String = "Copy",
+  thumb~ : Option[String] = None,
+  auto_ms~ : Option[Int] = Some(45_000),
+) -> FileCardShow {
+  FileCardShow::{
+    card_id: id,
+    file_name: name,
+    file_extension: if kind == "image" { "png" } else { "pdf" },
+    file_kind: kind,
+    file_path: path,
+    reason,
+    source_label: "Comma",
+    age_label: "",
+    thumbnail_png_base64: thumb,
+    action_mode: FileCardActionMode::CopyOrDrag,
+    primary_action_label: label,
+    target: FileCardTarget::WindowCorner,
+    appearance: "light",
+    preview: None,
+    dismiss_label: Some("Dismiss"),
+    auto_dismiss_ms: auto_ms,
+  }
+}
+
+fn sample_dusk_thumb_png() -> Bytes {
+  let n = 144
+  let px = Bytes::new(n * n * 4)
+  for y in 0..<n {
+    for x in 0..<n {
+      let i = (y * n + x) * 4
+      let dx = x - 104
+      let dy = y - 42
+      let sun = dx * dx + dy * dy < 16 * 16
+      let ridge1 = 92 + ((x - 42) * (x - 42)) / 95
+      let ridge2 = 104 + ((x - 108) * (x - 108)) / 72
+      let (r, g, b) = if y >= ridge1 || y >= ridge2 {
+        (36 + y / 6, 48 + y / 5, 76 + y / 4)
+      } else if sun {
+        (255, 224, 152)
+      } else {
+        let t = y * 255 / n
+        (78 + t * 145 / 255, 134 + t * 44 / 255, 214 - t * 62 / 255)
+      }
+      px[i] = (if r > 255 { 255 } else if r < 0 { 0 } else { r }).to_byte()
+      px[i + 1] = (if g > 255 { 255 } else if g < 0 { 0 } else { g }).to_byte()
+      px[i + 2] = (if b > 255 { 255 } else if b < 0 { 0 } else { b }).to_byte()
+      px[i + 3] = b'\xFF'
+    }
+  }
+  match png::encode_rgba(n, n, px) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn sample_png_b64() -> String {
+  base64::encode(sample_dusk_thumb_png())
+}
+
+test "file_card_corner_frame: 4 taskbar edges x 100/150/200% DPI x positive/negative origins + no_room" {
+  let edges : Array[(String, Double, Double, Double, Double)] = [
+    ("bottom", 0.0, 0.0, 1920.0, 1032.0),
+    ("top", 0.0, 48.0, 1920.0, 1032.0),
+    ("left", 48.0, 0.0, 1872.0, 1080.0),
+    ("right", 0.0, 0.0, 1872.0, 1080.0),
+  ]
+  let origins : Array[(Double, Double)] = [(0.0, 0.0), (-2560.0, 0.0), (0.0, -1440.0)]
+  let scales : Array[Double] = [1.0, 1.5, 2.0]
+  let card_w = 247.0
+  for edge in edges {
+    let (ename, dx, dy, ww, wh) = edge
+    for org in origins {
+      let (ox, oy) = org
+      let work = (ox + dx, oy + dy, ww, wh)
+      for s in scales {
+        let f = match file_card_corner_frame(work, s, card_w) {
+          Some(v) => v
+          None => panic("expected room for \{ename} origin=(\{ox},\{oy}) scale=\{s}")
+        }
+        let expect_x = ((ox + dx + ww - 16.0 - card_w) * s).floor() / s
+        let expect_y = ((oy + dy + wh - 16.0 - 44.0) * s).floor() / s
+        debug_assert((f.card_x - expect_x).abs() < 0.0001, "\{ename} s=\{s} card_x=\{f.card_x} expect=\{expect_x}")
+        debug_assert((f.card_y - expect_y).abs() < 0.0001, "\{ename} s=\{s} card_y=\{f.card_y} expect=\{expect_y}")
+        debug_assert(((f.card_x * s) - (f.card_x * s).round()).abs() < 0.0001, "card_x physical pixel aligned")
+        debug_assert(((f.card_y * s) - (f.card_y * s).round()).abs() < 0.0001, "card_y physical pixel aligned")
+        debug_assert(((f.win_x * s) - (f.win_x * s).round()).abs() < 0.0001, "win_x physical pixel aligned")
+        debug_assert(((f.win_y * s) - (f.win_y * s).round()).abs() < 0.0001, "win_y physical pixel aligned")
+        debug_assert((f.hit_x - 24.0).abs() < 0.0001 && (f.hit_y - 24.0).abs() < 0.0001, "hit rect offset 24")
+        debug_assert((f.hit_w - card_w).abs() < 0.0001 && (f.hit_h - 44.0).abs() < 0.0001, "hit rect matches card")
+        debug_assert((f.win_w - (card_w + 48.0)).abs() < 0.0001 && (f.win_h - 92.0).abs() < 0.0001, "window size = card + 48")
+        debug_assert(f.card_x >= work.0 && f.card_x + f.card_w <= work.0 + work.2, "card x inside work")
+        debug_assert(f.card_y >= work.1 && f.card_y + f.card_h <= work.1 + work.3, "card y inside work")
+      }
+    }
+  }
+  debug_assert(file_card_corner_frame((0.0, 0.0, 231.0, 600.0), 1.0, 200.0) is None, "narrow work area -> no_room")
+  debug_assert(file_card_corner_frame((0.0, 0.0, 600.0, 75.0), 1.0, 200.0) is None, "short work area -> no_room")
+  debug_assert(file_card_corner_frame((0.0, 0.0, 0.0, 0.0), 1.0, 200.0) is None, "empty work area -> no_room")
+  debug_assert(file_card_corner_frame((0.0, 0.0, 232.0, 76.0), 1.0, 200.0) is Some(_), "exact minimum fits")
+}
+
+test "file_card_middle_truncate & layout metrics: English/CJK, lone-letter avoidance, O(log N+K) budget, cache" {
+  debug_assert(FILE_CARD_PAPER_W == 28.0 && FILE_CARD_PAPER_H == 36.0, "paper slot strictly 28x36")
+  let est = fn(s : String, size : Double, _w : Int) { file_card_estimate_text_width(s, size) }
+  let (w_short, shown_short) = file_card_layout_metrics("a.txt", "Sent", "Copy", false, measure=est)
+  debug_assert(w_short == 200.0 && shown_short == "a.txt", "short name clamps to 200")
+  let long_en = "Q4-2026-Architecture-Review-Final-Approved-Version-2.pdf"
+  let (w_en, shown_en) = file_card_layout_metrics(long_en, "Sent during call", "Copy", false, measure=est)
+  debug_assert(w_en >= 200.0 && w_en <= 288.0, "English width clamped 200..288: \{w_en}")
+  debug_assert(shown_en.contains("…") && shown_en.ends_with(".pdf"), "English middle-truncated keeping .pdf: \{shown_en}")
+  let long_zh = "2026年第四季度产品研发路线图与架构评审纪要终版.pdf"
+  let (w_zh, shown_zh) = file_card_layout_metrics(long_zh, "通话中发来", "复制文件", false, measure=est)
+  debug_assert(w_zh >= 200.0 && w_zh <= 288.0, "CJK width clamped 200..288: \{w_zh}")
+  debug_assert(shown_zh.contains("…") && shown_zh.ends_with(".pdf"), "CJK middle-truncated keeping .pdf: \{shown_zh}")
+  debug_assert(shown_zh.starts_with("20") && !shown_zh.starts_with("…"), "CJK keeps leading prefix on UTF-8 boundary: \{shown_zh}")
+
+  // Lone-letter avoidance: never leave a 1-letter word stub beside "…" when a balanced cut fits.
+  let no_breaks = "SupercalifragilisticexpialidociousReport.pdf"
+  let cut_no_lone = file_card_middle_truncate(no_breaks, 100.0, fn(s) { file_card_estimate_text_width(s, 13.0) })
+  debug_assert(cut_no_lone.contains("…") && cut_no_lone.ends_with(".pdf"), "no-break middle cut keeps .pdf: \{cut_no_lone}")
+  let parts = cut_no_lone.split("…")
+  debug_assert(parts.length() == 2 && parts[0].length() >= 2, "avoids 1-char stub before ellipsis: \{cut_no_lone}")
+
+  // Performance budget: 160-char filename without breaks must take << 200 measure calls (binary search, not 11,628).
+  let sb = StringBuilder::new()
+  for i in 0..<150 {
+    sb.write_string(if i % 2 == 0 { "a" } else { "b" })
+  }
+  sb.write_string(".pdf")
+  let giant = sb.to_string()
+  let calls = signals::ref_new(0)
+  let cache : Map[String, String] = Map::new()
+  let res1 = file_card_middle_truncate_cached(cache, giant, 130.0, fn(s) {
+    calls.v += 1
+    file_card_estimate_text_width(s, 13.0)
+  })
+  debug_assert(res1.contains("…") && res1.ends_with(".pdf"), "154-char file truncated cleanly: \{res1}")
+  debug_assert(calls.v < 150, "binary-search middle truncation measure calls < 150 (got \{calls.v})")
+  let calls_after_first = calls.v
+  let res2 = file_card_middle_truncate_cached(cache, giant, 130.0, fn(s) {
+    calls.v += 1
+    file_card_estimate_text_width(s, 13.0)
+  })
+  debug_assert(res2 == res1 && calls.v == calls_after_first, "cached repeat call executes 0 measure calls")
+}
+
+test "file_card_win_spec & cubic-bezier: panel spec matches design §1a (no cornerRadius)" {
+  let f = match file_card_corner_frame((0.0, 0.0, 1920.0, 1032.0), 1.0, 240.0) {
+    Some(v) => v
+    None => panic("expected room")
+  }
+  let spec = file_card_win_spec(f)
+  let panel = match json::parse(spec) { Ok(v) => v; Err(_) => panic("invalid file card window JSON") }
+  debug_assert(spec.contains("\"what\":\"file-card:explicit\""), "spec what")
+  debug_assert(spec.contains("\"role\":\"file_card\""), "spec role")
+  debug_assert(spec.contains("\"panel\":true"), "spec panel")
+  debug_assert(spec.contains("\"clear\":true"), "spec clear")
+  debug_assert(spec.contains("\"noActivate\":true"), "spec noActivate")
+  debug_assert(panel.get_bool("activateOnPress") == Some(false), "pressing the file card must keep foreground focus")
+  debug_assert(spec.contains("\"level\":\"status\""), "spec level:status")
+  debug_assert(spec.contains("\"visible\":false"), "spec visible:false")
+  debug_assert(spec.contains("\"ignoresMouseEvents\":true"), "spec ignoresMouseEvents:true")
+  debug_assert(!spec.contains("cornerRadius"), "solid card must omit cornerRadius")
+  debug_assert(file_card_cubic_bezier(0.0, FILE_CARD_ENTER_CURVE) == 0.0, "enter t=0")
+  debug_assert(file_card_cubic_bezier(1.0, FILE_CARD_ENTER_CURVE) == 1.0, "enter t=1")
+  let mid_enter = file_card_cubic_bezier(0.5, FILE_CARD_ENTER_CURVE)
+  debug_assert(mid_enter > 0.7 && mid_enter < 0.99, "enter ease-out strong curve: \{mid_enter}")
+  let mid_exit = file_card_cubic_bezier(0.5, FILE_CARD_EXIT_USER_CURVE)
+  debug_assert(mid_exit > 0.5 && mid_exit < 0.95, "user exit curve: \{mid_exit}")
+}
+
+test "FileCardWinHost + FileCardPresenter: show, no_room, enter/timeout/user exit, hover pause, replace, drag lock, preemption" {
+  let log = FakeWinFileCardLog::new()
+  let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+  let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+  let events_a : Array[FileCardSlotEvent] = []
+
+  // 1. no_room -> Skipped(id, "no_room"), returns false, slot cleared, window not opened.
+  log.work = (0.0, 0.0, 100.0, 60.0)
+  let ok_nr = presenter.present_explicit_file(sample_explicit_card(id="c-noroom"), on_event=Some(fn(e) { events_a.push(e) }))
+  debug_assert(!ok_nr, "no_room returns false")
+  debug_assert(events_a.contains(FileCardSlotEvent::Host(FileCardHostMessage::Skipped("c-noroom", "no_room"))), "no_room emits Skipped")
+  debug_assert(presenter.active_card_id() is None, "slot cleared after Skipped")
+  debug_assert(log.opened_specs.length() == 0, "window not opened on no_room")
+
+  // 2. Normal show -> opens panel hidden, moves to cursor, sets frame, sets card-only hit rect, shows visible.
+  log.work = (0.0, 0.0, 1920.0, 1032.0)
+  events_a.clear()
+  let ok1 = presenter.present_explicit_file(sample_explicit_card(id="c-1"), on_event=Some(fn(e) { events_a.push(e) }))
+  debug_assert(ok1 && presenter.active_card_id() == Some("c-1"), "card 1 active")
+  debug_assert(events_a.contains(FileCardSlotEvent::Host(FileCardHostMessage::Shown("c-1"))), "Shown emitted")
+  debug_assert(log.opened_specs.length() == 1 && log.visible && !log.ignores_mouse, "panel opened, shown, interactive")
+  debug_assert(log.hit_rects.length() == 1 && log.hit_rects[0].length() == 1, "single card hit rect set")
+  debug_assert(wh.phase == FileCardWinPhase::Entering, "starts in Entering phase")
+  // Animation ticks must execute 0 text shaping calls (cached layout metrics).
+  let measures_before_anim = log.measure_calls
+  for i in 1..<15 {
+    log.now_ms = 10_000L + (i * 16).to_int64()
+    presenter.drain()
+  }
+  debug_assert(log.measure_calls == measures_before_anim, "enter animation ticks make 0 text measure calls")
+  debug_assert(wh.phase == FileCardWinPhase::Visible && signals::untracked(fn() { wh.state_sig.get().alpha }) == 1.0, "settled Visible at 220ms")
+
+  // 3. Hover pauses 45s countdown; leaving with < 3s remaining extends to >= 3s.
+  log.now_ms = 53_500L
+  wh.set_hovered(true)
+  log.now_ms = 80_000L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "hover prevents auto-dismiss")
+  wh.set_hovered(false)
+  debug_assert(wh.deadline_ms == 83_000L, "hover leave extends remaining to at least 3s")
+  log.now_ms = 82_900L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "still visible before 3s tail")
+  log.now_ms = 83_000L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Exiting && log.ignores_mouse, "timeout exit frame 0 ignores mouse")
+  debug_assert(log.hit_rects[log.hit_rects.length() - 1].length() == 0, "timeout exit frame 0 clears hit rects")
+  // Slot is STILL active during timeout Exiting: pressing Copy MUST be blocked by FileCardWinHost's phase guard.
+  debug_assert(presenter.active_card_id() == Some("c-1"), "slot stays active until timeout fade finishes")
+  wh.on_copy_pressed()
+  debug_assert(!events_a.contains(FileCardSlotEvent::Host(FileCardHostMessage::Action("c-1", FileCardAction::Copy))), "Copy pressed during timeout Exiting emits no Action(Copy)")
+  log.now_ms = 83_160L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible, "hidden after 160ms timeout fade")
+  debug_assert(events_a.contains(FileCardSlotEvent::Host(FileCardHostMessage::Closed("c-1", "timeout"))), "Closed(timeout) emitted")
+  debug_assert(presenter.active_card_id() is None, "slot cleared after timeout")
+
+  // 4. Direct replacement hides old card at 0ms AND explicitly clears old hit rects before showing new card.
+  let events_b : Array[FileCardSlotEvent] = []
+  let events_c : Array[FileCardSlotEvent] = []
+  log.now_ms = 90_000L
+  let _ = presenter.present_explicit_file(sample_explicit_card(id="c-2", name="first.pdf"), on_event=Some(fn(e) { events_b.push(e) }))
+  log.now_ms = 90_500L
+  presenter.drain()
+  log.op_log.clear()
+  let _ = presenter.present_explicit_file(sample_explicit_card(id="c-3", name="second.pdf"), on_event=Some(fn(e) { events_c.push(e) }))
+  debug_assert(log.op_log.contains("set_hit_rects:0"), "direct replacement explicitly clears old hit rects")
+  debug_assert(events_b.contains(FileCardSlotEvent::Host(FileCardHostMessage::Closed("c-2", "replaced"))), "old card closed with replaced")
+  debug_assert(presenter.active_card_id() == Some("c-3") && wh.phase == FileCardWinPhase::Entering, "new card immediately enters")
+
+  // 5. Dragging refuses replacement; on return treats as DragCancelled and retains card >= 8s (G2).
+  log.now_ms = 134_000L
+  presenter.drain()
+  let mut replace_during_drag = true
+  log.on_drag_hook = Some(fn() {
+    replace_during_drag = presenter.present_explicit_file(sample_explicit_card(id="c-blocked"))
+  })
+  wh.on_drag_started()
+  log.on_drag_hook = None
+  debug_assert(!replace_during_drag, "replacement refused while dragging")
+  debug_assert(log.drag_paths.length() == 1 && log.drag_paths[0][0] == "C:\\Users\\lin\\AppData\\Local\\Comma\\Q3-report.pdf", "start_file_drag called with file path")
+  debug_assert(events_c.contains(FileCardSlotEvent::Host(FileCardHostMessage::Action("c-3", FileCardAction::DragStarted))), "DragStarted emitted")
+  debug_assert(events_c.contains(FileCardSlotEvent::Host(FileCardHostMessage::Action("c-3", FileCardAction::DragCancelled))), "DragCancelled emitted per G2")
+  debug_assert(wh.phase == FileCardWinPhase::Visible && wh.deadline_ms >= 142_000L, "card retained >= 8s after drag")
+
+  // 6. Explicit surface preemption (`tray_chat` / `nearby` / `computer_use`): 0ms immediate hide & suppress.
+  let cua_prev = signals::ref_new(false)
+  file_card_sync_computer_use_surface(presenter, false, comma_app_state::QuickCuaPhase::CuaRunning, cua_prev)
+  debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible && log.ignores_mouse, "computer_use preempts 0ms hidden")
+  debug_assert(presenter.active_card_id() is None, "slot cleared on computer_use preemption")
+  debug_assert(!presenter.present_explicit_file(sample_explicit_card(id="c-suppressed")), "new card suppressed while computer_use active")
+  file_card_sync_computer_use_surface(presenter, false, comma_app_state::QuickCuaPhase::CuaIdle, cua_prev)
+
+  // 7. Copy emits Action(Copy) only without immediate exit; failure (no Hide) keeps card visible for retry/drag;
+  //    presenter Hide triggers 150ms user exit with frame-0 mouse release and blocks re-entrant Copy.
+  let events_copy : Array[FileCardSlotEvent] = []
+  log.now_ms = 150_000L
+  let ok_copy = presenter.present_explicit_file(sample_explicit_card(id="c-copy", name="notes.pdf", path="C:\\Users\\lin\\Downloads\\notes.pdf"), on_event=Some(fn(e) { events_copy.push(e) }))
+  debug_assert(ok_copy && presenter.active_card_id() == Some("c-copy") && wh.phase == FileCardWinPhase::Entering, "explicit card presented for Copy flow")
+  let b64 = sample_png_b64()
+  presenter.update_mode(FileCardOwner::Explicit, "c-copy", "Copy file", "Updated")
+  debug_assert(signals::untracked(fn() { wh.state_sig.get().primary_action_label }) == "Copy file", "UpdateMode applied")
+  log.now_ms = 150_300L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "card settled Visible")
+  let copy_count = fn() -> Int {
+    let mut n = 0
+    for e in events_copy {
+      if e == FileCardSlotEvent::Host(FileCardHostMessage::Action("c-copy", FileCardAction::Copy)) {
+        n += 1
+      }
+    }
+    n
+  }
+  wh.on_copy_pressed()
+  debug_assert(copy_count() == 1, "Copy emits Action(Copy)")
+  debug_assert(wh.phase == FileCardWinPhase::Visible && log.visible && !log.ignores_mouse, "Copy does not exit before presenter Hide")
+  debug_assert(presenter.active_card_id() == Some("c-copy"), "slot stays active while awaiting copy result")
+  // Simulated copy failure (no Hide received): card stays visible and user can retry Copy or drag out.
+  log.now_ms = 150_600L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible && log.visible && !log.ignores_mouse, "card stays visible when copy fails without Hide")
+  wh.on_copy_pressed()
+  debug_assert(copy_count() == 2, "user can retry Copy after failure")
+  let drags_before = log.drag_paths.length()
+  wh.on_drag_started()
+  debug_assert(log.drag_paths.length() == drags_before + 1 && log.drag_paths[drags_before] == ["C:\\Users\\lin\\Downloads\\notes.pdf"], "user can drag file after failed Copy")
+  debug_assert(wh.phase == FileCardWinPhase::Visible && log.visible && !log.ignores_mouse, "card stays visible after drag cancel")
+  // Presenter Hide (after worker CopyResult(true)) triggers 150ms user exit with frame-0 mouse release.
+  log.now_ms = 151_000L
+  debug_assert(presenter.hide_explicit_file(card_id=Some("c-copy"), immediate=false, reason=Some("copied")), "presenter Hide accepted")
+  debug_assert(wh.phase == FileCardWinPhase::Exiting && log.ignores_mouse, "presenter Hide triggers 150ms user exit with frame-0 mouse release")
+  debug_assert(log.hit_rects[log.hit_rects.length() - 1].length() == 0, "presenter Hide frame 0 clears hit rects")
+  wh.on_copy_pressed()
+  debug_assert(copy_count() == 2, "re-entrant Copy during Exiting is ignored")
+  log.now_ms = 151_149L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Exiting, "still fading before 150ms")
+  log.now_ms = 151_150L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible, "hidden at 150ms")
+
+  // Direct raw-host Exiting guard check (independent of presenter slot clearing): Hide(false) -> Exiting blocks raw Action(Copy).
+  {
+    let raw_log = FakeWinFileCardLog::new()
+    let raw_wh = FileCardWinHost::new(ports=fake_win_file_card_ports(raw_log))
+    let raw_msgs : Array[FileCardHostMessage] = []
+    raw_wh.set_on_message(fn(m) { raw_msgs.push(m) })
+    raw_wh.handle(MainToFileCardHost::Show(sample_explicit_card(id="raw-exit")))
+    raw_log.now_ms = 10_300L
+    raw_wh.tick()
+    raw_wh.handle(MainToFileCardHost::Hide("raw-exit", false))
+    debug_assert(raw_wh.phase == FileCardWinPhase::Exiting, "raw host enters Exiting on Hide(false)")
+    let before_exiting_copy = raw_msgs.length()
+    raw_wh.on_copy_pressed()
+    debug_assert(raw_msgs.length() == before_exiting_copy, "raw FileCardWinHost emits 0 messages on Copy during Exiting")
+    raw_wh.dispose()
+  }
+
+  // 8. Image thumbnail registration + lock screen 0ms hide + dispose closes window.
+  let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-win-test")
+  cd.on_voice_call(Some("vc-win-1"))
+  log.now_ms = 160_000L
+  cd.on_downloaded(1, "m-img", "C:\\Users\\lin\\Downloads\\shot.png", "shot.png", true)
+  cd.on_thumbnail("call:m-img", b64)
+  debug_assert(log.added_images.length() == 1, "thumbnail registered via add_image")
+  cd.on_lock_screen(true)
+  debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible, "lock screen hides card at 0ms")
+  debug_assert(log.forgotten_images.length() == 1, "thumbnail forgotten on hide")
+  presenter.dispose()
+  debug_assert(log.closed_wids.length() == 1, "dispose closes aux window")
+}
+
+test "file_card_win + CallDeliveryPresenter: worker CopyResult(false) keeps card open for retry/drag, CopyResult(true) hides card" {
+  let log = FakeWinFileCardLog::new()
+  let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+  let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+  let (worker, ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
+  // No `on_copy_file` override: matches production `main.pion` wiring through `#9684` worker CopyFile/CopyResult.
+  let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-win-worker-e2e", worker=Some(worker))
+
+  let h = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Dev, 11L))
+  h.start()
+  h.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_wfc\",\"expires_in\":600}"), "login")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_wfc\",\"token\":\"tok\",\"user\":{\"id\":\"u_wfc\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = h.respond("GET", "/v1/comma/me", 200, "{\"id\":\"u_wfc\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_wfc\",\"id\":\"ws_wfc\",\"name\":\"Main\"}}")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_wfc\",\"group_id\":\"g_wfc\",\"name\":\"Main\",\"status\":\"ready\"}]}"), "workspaces")
+  h.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws_wfc")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_wfc/voice-api-keys", 200, "{\"key_id\":\"k_wfc\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}"), "voice key")
+  let voice_cid = h.voice_opens[0].0
+  h.voice_open(voice_cid)
+  h.voice_msg(voice_cid, "{\"type\":\"session.started\",\"call_id\":\"vc_wfc\",\"resume_token\":\"rt_wfc\"}")
+  let core = h.core
+
+  cd.poll(core, fn() { false })
+  debug_assert(cd.active_call_id == Some("vc_wfc"), "poll synced active call")
+  let file_path = "C:\\Users\\lin\\Downloads\\notes.pdf"
+  log.now_ms = 20_000L
+  ctx.emit(CallDeliveryEv::Downloaded(cd.call_gen, "m_wfc", file_path, "notes.pdf", false))
+  cd.poll(core, fn() { false })
+  debug_assert(presenter.active_card_id() == Some("call:m_wfc") && wh.phase == FileCardWinPhase::Entering, "worker Downloaded presents card")
+  log.now_ms = 20_300L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible && log.visible && !log.ignores_mouse, "card settled Visible")
+
+  // 1. Click Copy 3x before worker responds -> deduplicated to strictly 1 CopyFile without closing the card prematurely.
+  wh.on_copy_pressed()
+  wh.on_copy_pressed()
+  wh.on_copy_pressed()
+  debug_assert(wh.phase == FileCardWinPhase::Visible && log.visible && !log.ignores_mouse && presenter.active_card_id() == Some("call:m_wfc"), "card stays visible pending worker CopyResult")
+  match ctx.recv() {
+    Some(CallDeliveryCmd::CopyFile(cid, p)) => debug_assert(cid == "call:m_wfc" && p == file_path, "worker received 1 CopyFile for active card")
+    _ => panic("expected CopyFile command")
+  }
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_wfc"), "copy_inflight_card_id guards against duplicate CopyFile")
+
+  // 2. Worker returns failure -> poll drains CopyResult(false) -> card stays open, clears in-flight state, allows drag & retry Copy.
+  ctx.emit(CallDeliveryEv::CopyResult("call:m_wfc", false))
+  cd.poll(core, fn() { false })
+  presenter.drain()
+  debug_assert(cd.copy_inflight_card_id is None, "CopyResult(false) clears copy_inflight_card_id")
+  debug_assert(presenter.active_card_id() == Some("call:m_wfc") && wh.phase == FileCardWinPhase::Visible && log.visible && !log.ignores_mouse, "CopyResult(false) keeps card visible and interactive")
+
+  wh.on_drag_started()
+  debug_assert(log.drag_paths.length() == 1 && log.drag_paths[0] == [file_path], "file can still be dragged after CopyResult(false)")
+  debug_assert(wh.phase == FileCardWinPhase::Visible && presenter.active_card_id() == Some("call:m_wfc"), "card remains open after drag")
+
+  // 3. Interleaving: Copy -> DragStarted/DragCancelled (enters 8s retention window) -> delayed CopyResult(true) MUST NOT
+  //    abruptly close the card; it only clears copy_inflight_card_id so a subsequent explicit Copy closes normally.
+  log.now_ms = 20_500L
+  wh.on_copy_pressed()
+  match ctx.recv() {
+    Some(CallDeliveryCmd::CopyFile(cid, p)) => debug_assert(cid == "call:m_wfc" && p == file_path, "retry Copy dispatches second CopyFile")
+    _ => panic("expected retry CopyFile command")
+  }
+  wh.on_drag_started()
+  debug_assert(log.drag_paths.length() == 2 && wh.phase == FileCardWinPhase::Visible && wh.deadline_ms >= 28_500L, "drag during in-flight copy enters 8s retention window")
+  ctx.emit(CallDeliveryEv::CopyResult("call:m_wfc", true))
+  cd.poll(core, fn() { false })
+  presenter.drain()
+  debug_assert(cd.copy_inflight_card_id is None, "delayed CopyResult(true) after drag clears copy_inflight_card_id")
+  debug_assert(presenter.active_card_id() == Some("call:m_wfc") && wh.phase == FileCardWinPhase::Visible && log.visible && !log.ignores_mouse, "delayed CopyResult(true) after drag does NOT close 8s retained card")
+
+  // 4. Subsequent explicit Copy after drag -> stale card_id CopyResult(true) ignored -> matching CopyResult(true) hides card in 150ms.
+  wh.on_copy_pressed()
+  match ctx.recv() {
+    Some(CallDeliveryCmd::CopyFile(cid, p)) => debug_assert(cid == "call:m_wfc" && p == file_path, "explicit Copy after drag dispatches third CopyFile")
+    _ => panic("expected post-drag CopyFile command")
+  }
+  ctx.emit(CallDeliveryEv::CopyResult("call:other", true))
+  cd.poll(core, fn() { false })
+  debug_assert(cd.copy_inflight_card_id == Some("call:m_wfc") && presenter.active_card_id() == Some("call:m_wfc") && wh.phase == FileCardWinPhase::Visible, "stale CopyResult(true) ignored")
+
+  log.now_ms = 21_000L
+  ctx.emit(CallDeliveryEv::CopyResult("call:m_wfc", true))
+  cd.poll(core, fn() { false })
+  debug_assert(cd.copy_inflight_card_id is None && presenter.active_card_id() is None, "presenter cleared explicit slot and copy_inflight_card_id on CopyResult(true)")
+  debug_assert(wh.phase == FileCardWinPhase::Exiting && log.ignores_mouse, "CopyResult(true) triggers 150ms exit with frame-0 mouse release")
+  debug_assert(log.hit_rects[log.hit_rects.length() - 1].length() == 0, "CopyResult(true) exit clears hit rects on frame 0")
+
+  wh.on_copy_pressed()
+  log.now_ms = 21_149L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Exiting, "still fading at 149ms")
+  log.now_ms = 21_150L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible, "hidden after 150ms fade")
+
+  // 5. Timeout Exiting with live presenter slot: pressing Copy during Exiting MUST NOT enqueue any CopyFile to worker.
+  log.now_ms = 30_000L
+  ctx.emit(CallDeliveryEv::Downloaded(cd.call_gen, "m_wfc_to", file_path, "notes.pdf", false))
+  cd.poll(core, fn() { false })
+  log.now_ms = 30_300L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible && presenter.active_card_id() == Some("call:m_wfc_to"), "second card settled Visible")
+  log.now_ms = 75_000L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Exiting && presenter.active_card_id() == Some("call:m_wfc_to"), "timeout Exiting keeps presenter slot live")
+  wh.on_copy_pressed()
+  log.now_ms = 75_160L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Hidden && presenter.active_card_id() is None, "timeout card hidden after 160ms")
+
+  cd.dispose()
+  debug_assert(ctx.recv() is None, "no extra worker command queued from duplicates or Exiting clicks")
+  presenter.dispose()
+}
+
+test "file_card_win P1-1: failed replacement (no_room) never orphans old card on lock screen or account switch" {
+  let b64 = sample_png_b64()
+  // Subtest A: A showing with thumbnail -> B hits pre-check no_room -> lock screen hides A and blocks drag.
+  {
+    let log = FakeWinFileCardLog::new()
+    let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+    let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+    let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-p1-1a", on_copy_file=Some(fn(_) { () }), on_cleanup=Some(fn(_) { () }))
+    cd.on_account_changed("acct-1")
+    cd.on_voice_call(Some("vc-1"))
+    cd.on_downloaded(2, "m-A", "C:\\Users\\lin\\Downloads\\a.png", "a.png", true)
+    cd.on_thumbnail("call:m-A", b64)
+    log.now_ms = 10_300L
+    presenter.drain()
+    debug_assert(presenter.active_card_id() == Some("call:m-A") && log.visible && log.added_images.length() == 1 && log.forgotten_images.length() == 0, "A visible with thumbnail")
+    // Shrink cursor work area -> B hits no_room.
+    log.work = (0.0, 0.0, 120.0, 60.0)
+    cd.on_downloaded(2, "m-B", "C:\\Users\\lin\\Downloads\\b.pdf", "b.pdf", false)
+    // A must remain owned, intact (thumbnail NOT freed!), and B must NOT overwrite presenter/CallDelivery slots.
+    debug_assert(presenter.active_card_id() == Some("call:m-A"), "presenter keeps A after B no_room")
+    debug_assert(log.forgotten_images.length() == 0, "A thumbnail preserved when B pre-check fails")
+    // Lock screen MUST cleanly hide A and disable dragging.
+    cd.on_lock_screen(true)
+    debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible && log.ignores_mouse, "lock screen hides A cleanly after B no_room")
+    debug_assert(log.hit_rects[log.hit_rects.length() - 1].length() == 0, "lock screen clears hit rects")
+    debug_assert(log.forgotten_images.length() == 1, "A thumbnail freed on lock hide")
+    wh.on_drag_started()
+    debug_assert(log.drag_paths.length() == 0, "hidden card cannot be dragged")
+  }
+  // Subtest B: A showing -> B hits pre-check no_room -> account switch hides A cleanly.
+  {
+    let log = FakeWinFileCardLog::new()
+    let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+    let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+    let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-p1-1b", on_copy_file=Some(fn(_) { () }), on_cleanup=Some(fn(_) { () }))
+    cd.on_account_changed("acct-1")
+    cd.on_voice_call(Some("vc-1"))
+    cd.on_downloaded(2, "m-A", "C:\\Users\\lin\\Downloads\\a.pdf", "a.pdf", false)
+    log.now_ms = 10_300L
+    presenter.drain()
+    log.work = (0.0, 0.0, 120.0, 60.0)
+    cd.on_downloaded(2, "m-B", "C:\\Users\\lin\\Downloads\\b.pdf", "b.pdf", false)
+    debug_assert(presenter.active_card_id() == Some("call:m-A"), "A still active before account switch")
+    cd.on_account_changed("acct-2")
+    debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible && log.ignores_mouse, "account switch hides A cleanly")
+    debug_assert(presenter.active_card_id() is None, "slot empty after account switch")
+    wh.on_drag_started()
+    debug_assert(log.drag_paths.length() == 0, "card cannot be dragged after account switch")
+  }
+  // Subtest C: A showing -> B passes cursor pre-check, then post-move `work(wid)` returns too-small screen -> clean hide, zero orphan.
+  {
+    let log = FakeWinFileCardLog::new()
+    let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+    let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+    let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-p1-1c", on_copy_file=Some(fn(_) { () }), on_cleanup=Some(fn(_) { () }))
+    cd.on_account_changed("acct-1")
+    cd.on_voice_call(Some("vc-1"))
+    cd.on_downloaded(2, "m-A", "C:\\Users\\lin\\Downloads\\a.png", "a.png", true)
+    cd.on_thumbnail("call:m-A", b64)
+    log.now_ms = 10_300L
+    presenter.drain()
+    log.moved_work = Some((0.0, 0.0, 100.0, 50.0))
+    cd.on_downloaded(2, "m-B", "C:\\Users\\lin\\Downloads\\b.pdf", "b.pdf", false)
+    debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible && log.ignores_mouse, "post-move no_room leaves clean hidden window")
+    debug_assert(log.hit_rects[log.hit_rects.length() - 1].length() == 0, "post-move no_room clears hit rects")
+    debug_assert(log.forgotten_images.length() == 1, "post-move no_room frees A thumbnail")
+    debug_assert(presenter.active_card_id() is None, "presenter slot empty after post-move no_room")
+    wh.on_drag_started()
+    debug_assert(log.drag_paths.length() == 0, "post-move no_room leaves card non-draggable")
+  }
+}
+
+test "file_card_win P1-2: mixed-DPI 100% primary + 200% negative-x left secondary monitor placement" {
+  // Primary monitor: 100% DPI (0, 0, 1920, 1032).
+  // Left secondary monitor: 200% DPI, physical x in [-1920, 0) -> logical (-960, 0, 960, 520).
+  let log = FakeWinFileCardLog::new()
+  log.scale = 1.0 // primary window DPI before move_to_cursor
+  log.scale_after_move = Some(2.0) // left secondary monitor DPI after move_to_cursor
+  log.work = (-960.0, 0.0, 960.0, 520.0)
+  log.moved_work = Some((-960.0, 0.0, 960.0, 520.0))
+  let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+  let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+
+  let card = sample_explicit_card(id="c-dpi", name="Q3-report.pdf")
+  let ok = presenter.present_explicit_file(card)
+  debug_assert(ok, "show succeeds on 200% negative-x left secondary")
+
+  // Verify exact hidden-window monitor switch sequence on FIRST open:
+  // open(visible:false) -> move_to_cursor -> work -> set_frame -> set_hit_rects -> set_visible:true.
+  let idx_of = fn(op : String) -> Int {
+    for i in 0..<log.op_log.length() {
+      if log.op_log[i] == op { return i }
+    }
+    -1
+  }
+  let i_open = idx_of("open")
+  let i_move = idx_of("move_to_cursor")
+  let i_work = idx_of("work")
+  let i_frame = idx_of("set_frame")
+  let i_show = idx_of("set_visible:true")
+  debug_assert(i_open >= 0 && i_open < i_move && i_move < i_work && i_work < i_frame && i_frame < i_show, "mixed-DPI sequence open < move_to_cursor < work < set_frame < set_visible")
+  debug_assert(log.frames.length() == 1, "set_frame invoked even on first open after move_to_cursor")
+  let (wx, wy, ww, wh_h) = log.frames[0]
+  let f = match wh.frame { Some(v) => v; None => panic("expected frame") }
+  // On left secondary (-960..0) at 200% DPI: win_x = -16 - card_w - 24 = -(card_w + 40), physical x = win_x * 2.0.
+  let expect_win_x = (-16.0 - f.card_w) - 24.0
+  let expect_win_y = (520.0 - 16.0 - 44.0) - 24.0
+  debug_assert((wx - expect_win_x).abs() < 0.0001 && (wy - expect_win_y).abs() < 0.0001, "200% negative-x frame=(\{wx},\{wy}) expect=(\{expect_win_x},\{expect_win_y})")
+  debug_assert((wx * 2.0) < -480.0, "physical x on 200% left secondary is doubled (< -480px): \{wx * 2.0}")
+  debug_assert((ww - (f.card_w + 48.0)).abs() < 0.0001 && (wh_h - 92.0).abs() < 0.0001, "window dimensions include 24pt shadow pad")
+
+  // Hide, move cursor back to 100% primary, show again -> switches back cleanly while hidden.
+  let _ = presenter.hide_explicit_file(immediate=true)
+  log.op_log.clear()
+  log.frames.clear()
+  log.work = (0.0, 0.0, 1920.0, 1032.0)
+  log.moved_work = Some((0.0, 0.0, 1920.0, 1032.0))
+  log.scale_after_move = Some(1.0)
+  let ok2 = presenter.present_explicit_file(sample_explicit_card(id="c-dpi-primary", name="Q3-report.pdf"))
+  debug_assert(ok2 && log.frames.length() == 1, "re-shown on 100% primary")
+  debug_assert(log.frames[0].0 > 1500.0 && log.frames[0].0 < 1920.0, "primary x sits near right edge: \{log.frames[0].0}")
+}
+
+test "file_card_win P1-3: real UI child hover (Copy/×/drag_area) pauses 45s countdown & single-step Down triggers drag" {
+  let log = FakeWinFileCardLog::new()
+  let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+  let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+  let ok = presenter.present_explicit_file(sample_explicit_card(id="c-ui-live", name="Q3-report.pdf"))
+  debug_assert(ok, "card presented")
+  log.now_ms = 10_250L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "card settled Visible")
+
+  let f = match wh.frame { Some(v) => v; None => panic("expected frame") }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill().padding(view::Live::Is((FILE_CARD_SHADOW_PAD, FILE_CARD_SHADOW_PAD, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+    let _ = file_card_win_card_node(
+      root,
+      fn() { wh.state_sig.get() },
+      fn(on : Bool) { wh.set_hovered(on) },
+      fn() { wh.on_copy_pressed() },
+      fn() { wh.on_dismiss_pressed() },
+      fn() { wh.on_drag_started() },
+    )
+  }, w=f.card_w + FILE_CARD_SHADOW_PAD * 2.0, h=FILE_CARD_HEIGHT + FILE_CARD_SHADOW_PAD * 2.0, dark=false, scale=2.0, theme=comma_ui::ui_theme)
+
+  let dismiss_cx = FILE_CARD_SHADOW_PAD + f.card_w - FILE_CARD_INSET - FILE_CARD_DISMISS_HIT * 0.5
+  let dismiss_cy = FILE_CARD_SHADOW_PAD + FILE_CARD_HEIGHT * 0.5
+  let copy_cx = dismiss_cx - FILE_CARD_DISMISS_HIT * 0.5 - 16.0
+  let drag_x = FILE_CARD_SHADOW_PAD + 14.0
+  let drag_y = FILE_CARD_SHADOW_PAD + 22.0
+
+  // Hovering Copy child button pauses 45s countdown via `card.pointed_in()`.
+  log.now_ms = 53_500L
+  t.move_to(copy_cx, dismiss_cy)
+  debug_assert(wh.hovered, "hovering Copy child button sets hovered=true")
+  log.now_ms = 90_000L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "45s countdown paused while hovering Copy")
+
+  // Moving directly onto × child button keeps hover active.
+  t.move_to(dismiss_cx, dismiss_cy)
+  debug_assert(wh.hovered, "hovering × child button keeps hovered=true")
+  log.now_ms = 95_000L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "countdown still paused while hovering ×")
+
+  // Moving onto file drag_area child keeps hover active.
+  t.move_to(drag_x, drag_y)
+  debug_assert(wh.hovered, "hovering drag_area keeps hovered=true")
+  log.now_ms = 100_000L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "countdown still paused while hovering drag_area")
+
+  // Moving onto card padding (2pt above Copy button, outside all child controls) still keeps hover active (P2-1).
+  t.move_to(copy_cx, FILE_CARD_SHADOW_PAD + 2.0)
+  debug_assert(wh.hovered, "hovering card top padding above Copy keeps hovered=true")
+  log.now_ms = 100_500L
+  presenter.drain()
+  debug_assert(wh.phase == FileCardWinPhase::Visible, "countdown still paused while hovering card padding")
+
+  // Leaving card resumes countdown with >= 3s remaining.
+  t.move_to(2.0, 2.0)
+  debug_assert(!wh.hovered && wh.deadline_ms >= 103_500L, "leaving card clears hover and leaves >= 3s")
+
+  // Single-step crossing (> 4px slop in 1 move -> fires DragIs::Down, never DragIs::Moved) triggers OS drag!
+  t.drag(drag_x, drag_y, drag_x + 8.0, drag_y, steps=1)
+  debug_assert(log.drag_paths.length() == 1, "single-step threshold crossing (DragIs::Down) triggers start_file_drag")
+  debug_assert(wh.phase == FileCardWinPhase::Visible && wh.paused_remaining_ms >= 8_000L, "drag retains >= 8s budget while hovered")
+  // Moving pointer away after drag resumes countdown with >= 8s remaining per G2.
+  t.move_to(2.0, 2.0)
+  debug_assert(!wh.hovered && wh.deadline_ms >= 108_500L, "drag retains card >= 8s after hover leave per G2")
+  t.dispose()
+}
+
+test "file_card_win R3 P1-4/P2-2/P2-3: Skydive handoff, late thumbnail re-truncation, 150% DPI & unmounted fallback" {
+  // 1. P1-4: Skydive-only active -> engine handoff (Skydive + CUA -> CUA-only) -> both idle recovery.
+  {
+    let log = FakeWinFileCardLog::new()
+    let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+    let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+    let prev = signals::ref_new(false)
+    debug_assert(presenter.present_explicit_file(sample_explicit_card(id="c-sky-1")), "card shown before Skydive")
+    // Skydive-only active (cua_phase == CuaIdle) must preempt at 0ms and suppress new cards.
+    file_card_sync_computer_use_surface(presenter, true, comma_app_state::QuickCuaPhase::CuaIdle, prev)
+    debug_assert(wh.phase == FileCardWinPhase::Hidden && !log.visible && presenter.active_card_id() is None, "Skydive-only preempts card at 0ms")
+    debug_assert(!presenter.present_explicit_file(sample_explicit_card(id="c-sky-blocked")), "new card suppressed while Skydive active")
+    // Handoff from Skydive to CUA: stays continuously suppressed without un-suppressing.
+    file_card_sync_computer_use_surface(presenter, true, comma_app_state::QuickCuaPhase::CuaRunning, prev)
+    file_card_sync_computer_use_surface(presenter, false, comma_app_state::QuickCuaPhase::CuaRunning, prev)
+    debug_assert(!presenter.present_explicit_file(sample_explicit_card(id="c-handoff-blocked")), "card stays suppressed across Skydive->CUA handoff")
+    // Both exit -> cards can show again.
+    file_card_sync_computer_use_surface(presenter, false, comma_app_state::QuickCuaPhase::CuaIdle, prev)
+    debug_assert(presenter.present_explicit_file(sample_explicit_card(id="c-after-exit")), "card shows once both Skydive & CUA exit")
+  }
+
+  // 2. P2-2: Async thumbnail arrival (28pt paper -> 36pt thumbnail, +8pt) re-truncates within locked card width.
+  {
+    let log = FakeWinFileCardLog::new()
+    let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+    let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+    let fname = "Capture-2026-12-30.png" // natural width ~250..265pt without thumbnail (un-truncated)
+    debug_assert(presenter.present_explicit_file(sample_explicit_card(id="c-thumb-late", name=fname, kind="image")), "image card shown before thumbnail")
+    let locked_w = match wh.frame { Some(f) => f.card_w; None => panic("expected frame") }
+    let shown_before = signals::untracked(fn() { wh.state_sig.get().shown_name })
+    debug_assert(shown_before == fname && locked_w < FILE_CARD_MAX_W, "starts un-truncated below maxW: \{locked_w}")
+    // Asynchronous thumbnail arrives -> visual grows 28 -> 36 (+8pt), locked_w stays unchanged, filename re-truncates!
+    presenter.update_thumbnail(FileCardOwner::Explicit, "c-thumb-late", sample_png_b64())
+    let locked_after = match wh.frame { Some(f) => f.card_w; None => panic("expected frame") }
+    let shown_after = signals::untracked(fn() { wh.state_sig.get().shown_name })
+    debug_assert(locked_after == locked_w, "card width stays locked on async thumbnail arrival")
+    debug_assert(shown_after.contains("…") && shown_after.ends_with(".png"), "late thumbnail re-truncates keeping .png: \{shown_after}")
+    let btn_w = file_card_estimate_text_width("Copy", comma_tokens::type_mini.size) + FILE_CARD_BTN_PAD_X * 2.0
+    let fixed_36 = FILE_CARD_INSET + FILE_CARD_THUMB_SIZE + FILE_CARD_VISUAL_GAP + FILE_CARD_TEXT_GAP + btn_w + FILE_CARD_DISMISS_GAP + FILE_CARD_DISMISS_SIZE + (FILE_CARD_INSET + FILE_CARD_DISMISS_SLOP)
+    let room_36 = locked_w - fixed_36
+    let shown_w = file_card_estimate_text_width(shown_after, comma_tokens::type_small.size)
+    debug_assert(shown_w <= room_36 + 0.001, "re-truncated title width \{shown_w} fits within 36pt-thumb room \{room_36}")
+  }
+
+  // 3. P2-3: 150% non-integer DPI secondary monitor & unmounted first-frame `scale_of == 0.0` fallback.
+  {
+    let log = FakeWinFileCardLog::new()
+    log.scale = 0.0 // simulates unmounted default port (scale_of=0.0, root_view=None -> falls back to 1.0)
+    log.scale_after_move = Some(0.0)
+    log.work = (-1281.0, 0.0, 1281.0, 721.0)
+    log.moved_work = Some((-1281.0, 0.0, 1281.0, 721.0))
+    let wh = FileCardWinHost::new(ports=fake_win_file_card_ports(log))
+    let presenter = FileCardPresenter::new(None, supported=true, win_host=Some(wh))
+    debug_assert(presenter.present_explicit_file(sample_explicit_card(id="c-unmounted")), "unmounted scale_of=0.0 falls back cleanly to 1.0")
+    let f1 = match wh.frame { Some(f) => f; None => panic("expected frame") }
+    debug_assert((f1.card_x - f1.card_x.floor()).abs() < 0.0001 && (f1.win_x - f1.win_x.floor()).abs() < 0.0001, "1.0 fallback snaps to integer points")
+    // Now simulate mounted 150% non-integer DPI target monitor with odd logical size (-1281, 0, 1281, 721).
+    log.scale_after_move = Some(1.5)
+    let _ = presenter.hide_explicit_file(immediate=true)
+    debug_assert(presenter.present_explicit_file(sample_explicit_card(id="c-150dpi")), "150% non-integer DPI placement succeeds")
+    let f15 = match wh.frame { Some(f) => f; None => panic("expected frame") }
+    debug_assert(((f15.card_x * 1.5) - (f15.card_x * 1.5).round()).abs() < 0.0001, "150% card_x snaps to physical pixel")
+    debug_assert(((f15.card_y * 1.5) - (f15.card_y * 1.5).round()).abs() < 0.0001, "150% card_y snaps to physical pixel")
+    debug_assert(((f15.win_x * 1.5) - (f15.win_x * 1.5).round()).abs() < 0.0001, "150% win_x snaps to physical pixel")
+    debug_assert(((f15.hit_x - (f15.card_x - f15.win_x)).abs()) < 0.0001, "150% hit_x aligns with card_x - win_x")
+    debug_assert(f15.card_x >= -1281.0 && f15.card_x + f15.card_w <= 0.0, "150% card stays strictly inside odd work area")
+  }
+}
+
+test "file_card_win_card_node: Tester::assert_ui_craft with real PNG thumbnail key, 26x26 hit area, cursor isolation" {
+  let est = fn(s : String, size : Double, _w : Int) { file_card_estimate_text_width(s, size) }
+  let thumb_png = sample_dusk_thumb_png()
+  let thumb_key = "mem:file-card-win-test-thumb"
+  let cases : Array[(String, String, String, String, String, String, Bool)] = [
+    ("file", "Q3-report.pdf", "Sent during call", "Copy", "Dismiss", "file", false),
+    ("image", "Capture-1230.png", "Sent during call", "Copy", "Dismiss", "image", true),
+    ("long-name", "Q4-2026-Architecture-Review-Final-Approved-Version-2.pdf", "Sent during call", "Copy", "Dismiss", "file", false),
+    ("cjk", "2026年第四季度产品研发路线图与架构评审纪要终版.pdf", "通话中发来", "复制文件", "关闭", "file", false),
+  ]
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let appearance = if dark { "dark" } else { "light" }
+    for c in cases {
+      let (tag, fname, reason, primary, dismiss, kind, has_thumb) = c
+      let (card_w, shown_name) = file_card_layout_metrics(fname, reason, primary, has_thumb, measure=est)
+      let st = signals::signal(FileCardWinViewState::{
+        visible: true,
+        phase: FileCardWinPhase::Visible,
+        card_id: "test-" + tag,
+        file_name: fname,
+        shown_name,
+        file_extension: if kind == "image" { "png" } else { "pdf" },
+        file_kind: kind,
+        file_path: "C:\\Users\\lin\\Downloads\\" + fname,
+        reason,
+        primary_action_label: primary,
+        dismiss_label: dismiss,
+        appearance,
+        thumbnail_key: if has_thumb { thumb_key } else { "" },
+        card_w,
+        pad_left: FILE_CARD_SHADOW_PAD,
+        pad_top: FILE_CARD_SHADOW_PAD,
+        alpha: 1.0,
+        dragging: false,
+      })
+      let copied = signals::ref_new(0)
+      let dismissed = signals::ref_new(0)
+      let dragged = signals::ref_new(0)
+      let t = ui::Tester::tree(fn(root : view::View) {
+        if has_thumb {
+          ui::add_image(thumb_key, thumb_png)
+          let _ = root.owns(fn() { ui::forget_image(thumb_key) })
+        }
+        let _ = root.fill().padding(view::Live::Is((FILE_CARD_SHADOW_PAD, FILE_CARD_SHADOW_PAD, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = file_card_win_card_node(
+          root,
+          fn() { st.get() },
+          fn(_on : Bool) { () },
+          fn() { copied.v += 1 },
+          fn() { dismissed.v += 1 },
+          fn() { dragged.v += 1 },
+        )
+      }, w=card_w + FILE_CARD_SHADOW_PAD * 2.0, h=FILE_CARD_HEIGHT + FILE_CARD_SHADOW_PAD * 2.0, dark~, scale=2.0, theme=comma_ui::ui_theme)
+      t.assert_ui_craft(label="file-card-win-\{tag}-\{appearance}")
+      let dismiss_cx = FILE_CARD_SHADOW_PAD + card_w - FILE_CARD_INSET - FILE_CARD_DISMISS_HIT * 0.5
+      let dismiss_cy = FILE_CARD_SHADOW_PAD + FILE_CARD_HEIGHT * 0.5
+      t.move_to(dismiss_cx, dismiss_cy)
+      debug_assert(t.cursor() == view::Cursor::Hand, "\{tag} \{appearance}: dismiss button shows hand cursor")
+      t.tap(dismiss_cx, dismiss_cy)
+      debug_assert(dismissed.v == 1, "\{tag} \{appearance}: dismiss center pressed")
+      t.tap(dismiss_cx - 11.0, dismiss_cy - 11.0)
+      debug_assert(dismissed.v == 2, "\{tag} \{appearance}: dismiss 26x26 slop hit area works")
+      t.move_to(dismiss_cx - FILE_CARD_DISMISS_HIT * 0.5 - 12.0, dismiss_cy)
+      debug_assert(t.cursor() == view::Cursor::Hand, "\{tag} \{appearance}: copy button shows hand cursor")
+      t.tap_text(primary)
+      debug_assert(copied.v == 1, "\{tag} \{appearance}: copy pressed")
+      let drag_x = FILE_CARD_SHADOW_PAD + 14.0
+      let drag_y = FILE_CARD_SHADOW_PAD + 22.0
+      t.move_to(drag_x, drag_y)
+      debug_assert(t.cursor() != view::Cursor::Hand, "\{tag} \{appearance}: non-button area must not show hand cursor")
+      t.drag(drag_x, drag_y, drag_x + 8.0, drag_y, steps=1)
+      debug_assert(dragged.v == 1, "\{tag} \{appearance}: single-step crossing triggers drag")
+      t.dispose()
+    }
+  }
+  comma_ui::set_dark(None)
+}
+
+fn prod_shot_desktop_scene(
+  root : view::View,
+  read_state : () -> Option[FileCardWinViewState],
+  dark : Bool,
+  thumb_key : String,
+  thumb_png : Bytes,
+  on_copy : () -> Unit,
+  on_dismiss : () -> Unit,
+) -> Unit {
+  ui::add_image(thumb_key, thumb_png)
+  let _ = root.owns(fn() { ui::forget_image(thumb_key) })
+  let c = comma_ui::colors_as(dark)
+  let desktop_bg = if dark { 0x14171CFFL } else { 0xE7ECF3FFL }
+  let taskbar_bg = if dark { 0x1B1E24FFL } else { 0xF3F5F9FFL }
+  let taskbar_line = if dark { 0x2F333CFFL } else { 0xD5DAE3FFL }
+  let _ = root.fill().ground(view::Live::Is(desktop_bg))
+  let _ = root.box(fn(work : view::View) -> Unit {
+    let _ = work
+    .grow(view::Live::Is(1.0))
+    .fill()
+    .padding(view::Live::Is((0.0, 0.0, FILE_CARD_CORNER_INSET, FILE_CARD_CORNER_INSET)))
+    .lines_up(view::Live::Is(Some(view::Along::End)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    work.show(fn() { read_state() is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+      // Renders the REAL production `file_card_win_card_node` directly!
+      let _ = file_card_win_card_node(
+        slot,
+        fn() { read_state().unwrap_or(file_card_win_empty_state) },
+        fn(_on : Bool) { () },
+        on_copy,
+        on_dismiss,
+        fn() { () },
+      )
+    })
+  })
+  let _ = root.box(fn(tb : view::View) -> Unit {
+    let _ = tb
+    .height(view::Live::Is(Some(40.0)))
+    .fill()
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xl, 0.0)))
+    .ground(view::Live::Is(taskbar_bg))
+    .edge(view::Live::Is((1.0, taskbar_line)))
+    let clock_look = { ..comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1), tabular: Some(true) }
+    let _ = tb.box(fn(cl : view::View) -> Unit {
+      let _ = cl.words(view::Live::Is("14:32"), look=clock_look).ink(view::Live::Is(c.text_secondary))
+    })
+  })
+}
+
+fn prod_shot_state(
+  tag : String,
+  fname : String,
+  reason : String,
+  primary : String,
+  dismiss : String,
+  is_image : Bool,
+  dark : Bool,
+  thumb_key : String,
+  alpha : Double,
+) -> FileCardWinViewState {
+  let (card_w, shown_name) = file_card_layout_metrics(fname, reason, primary, is_image)
+  FileCardWinViewState::{
+    visible: true,
+    phase: FileCardWinPhase::Visible,
+    card_id: "shot-" + tag,
+    file_name: fname,
+    shown_name,
+    file_extension: if is_image { "png" } else { "pdf" },
+    file_kind: if is_image { "image" } else { "file" },
+    file_path: "C:\\Users\\lin\\Downloads\\" + fname,
+    reason,
+    primary_action_label: primary,
+    dismiss_label: dismiss,
+    appearance: if dark { "dark" } else { "light" },
+    thumbnail_key: if is_image { thumb_key } else { "" },
+    card_w,
+    pad_left: FILE_CARD_SHADOW_PAD,
+    pad_top: FILE_CARD_SHADOW_PAD,
+    alpha,
+    dragging: false,
+  }
+}
+
+test "file_card_win production shots: Metal 2x/3x PNG + 60fps MP4 via real file_card_win_card_node" {
+  host::install()
+  let flag = ui::env("COMMA_FILE_CARD_SHOTS")
+  if flag == "" {
+    return
+  }
+  let was_web = comma_ui::lines_as_web_on()
+  let was_dark = comma_ui::dark_override()
+  comma_ui::set_lines_as_web(true)
+  let font = ui::env("COMMA_SHOTS_FONT")
+  if font != "" {
+    let _ = ui::face_add(hostapi::face_ui, font, weight=0)
+  }
+  let _ = comma_ui::apply_default_cjk_face()
+  let dir = if ui::env("COMMA_SHOTS") == "" { "shots" } else { ui::env("COMMA_SHOTS") }
+  let thumb_key = "mem:file-card-win-prod-thumb"
+  let thumb_png = sample_dusk_thumb_png()
+  let cases : Array[(String, String, String, String, String, Bool)] = [
+    ("file", "Q3-report.pdf", "Sent during call", "Copy", "Dismiss", false),
+    ("image", "Capture-1230.png", "Sent during call", "Copy", "Dismiss", true),
+    ("long-name", "Q4-2026-Architecture-Review-Final-Approved-Version-2.pdf", "Sent during call", "Copy", "Dismiss", false),
+    ("cjk", "2026年第四季度产品研发路线图与架构评审纪要终版.pdf", "通话中发来", "复制文件", "关闭", false),
+  ]
+  let mut failed = 0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for item in cases {
+      let (tag, fname, reason, primary, dismiss, is_img) = item
+      for sc in [(2.0, ""), (3.0, "-3x")] {
+        let (scale, suffix) = sc
+        let path = "\{dir}/file-card-win-\{tag}-\{mode}\{suffix}.png"
+        let ok = film::picture(
+          fn(root : view::View) {
+            let st = prod_shot_state(tag, fname, reason, primary, dismiss, is_img, dark, thumb_key, 1.0)
+            prod_shot_desktop_scene(root, fn() { Some(st) }, dark, thumb_key, thumb_png, fn() { () }, fn() { () })
+          },
+          path=path,
+          w=400.0,
+          h=160.0,
+          scale=scale,
+          dark=dark,
+          at=300.0,
+          theme=comma_ui::ui_theme,
+        )
+        film::say("prod-shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+  }
+  if ui::env("COMMA_SHOTS_FILM") == "1" {
+    comma_ui::set_dark(Some(false))
+    let out = "\{dir}/file-card-win-m1.mp4"
+    let enter_bz = comma_tokens::Bezier::{ x1: FILE_CARD_ENTER_CURVE.0, y1: FILE_CARD_ENTER_CURVE.1, x2: FILE_CARD_ENTER_CURVE.2, y2: FILE_CARD_ENTER_CURVE.3 }
+    let user_exit_bz = comma_tokens::Bezier::{ x1: FILE_CARD_EXIT_USER_CURVE.0, y1: FILE_CARD_EXIT_USER_CURVE.1, x2: FILE_CARD_EXIT_USER_CURVE.2, y2: FILE_CARD_EXIT_USER_CURVE.3 }
+    let timeout_exit_bz = comma_tokens::Bezier::{ x1: FILE_CARD_EXIT_TIMEOUT_CURVE.0, y1: FILE_CARD_EXIT_TIMEOUT_CURVE.1, x2: FILE_CARD_EXIT_TIMEOUT_CURVE.2, y2: FILE_CARD_EXIT_TIMEOUT_CURVE.3 }
+    let script = "wait 550\nhover Copy\nwait 400\ntap Copy\nmove 100 40\nwait 3450"
+    let ok = film::film(
+      fn(root : view::View) {
+        let idx = signals::signal(-1)
+        let fade = comma_ui::Eased::new(0.0)
+        let show_card = fn(i : Int) -> Unit {
+          idx.set(i)
+          fade.put(0.0)
+          fade.go(root, 1.0, 220.0, enter_bz)
+        }
+        let _ = ui::after(root, 50.0, fn() { show_card(0) }, later=true)
+        let _ = ui::after(root, 1500.0, fn() { show_card(1) }, later=true)
+        let _ = ui::after(root, 2450.0, fn() {
+          fade.go(root, 0.0, 160.0, timeout_exit_bz)
+          let _ = ui::after(root, 170.0, fn() { if signals::untracked(fn() { idx.get() }) == 1 { idx.set(-1) } }, later=true)
+        }, later=true)
+        let _ = ui::after(root, 2900.0, fn() { show_card(2) }, later=true)
+        let _ = ui::after(root, 3500.0, fn() { show_card(3) }, later=true)
+        let cached_states : Array[FileCardWinViewState] = []
+        for item in cases {
+          let (tag, fname, reason, primary, dismiss, is_img) = item
+          cached_states.push(prod_shot_state(tag, fname, reason, primary, dismiss, is_img, false, thumb_key, 1.0))
+        }
+        prod_shot_desktop_scene(
+          root,
+          fn() {
+            let i = idx.get()
+            if i >= 0 && i < cached_states.length() {
+              let base = cached_states[i]
+              Some(FileCardWinViewState::{ ..base, alpha: fade.shown(root) })
+            } else {
+              None
+            }
+          },
+          false,
+          thumb_key,
+          thumb_png,
+          fn() {
+            fade.go(root, 0.0, 150.0, user_exit_bz)
+            let cur = signals::untracked(fn() { idx.get() })
+            let _ = ui::after(root, 160.0, fn() { if signals::untracked(fn() { idx.get() }) == cur { idx.set(-1) } }, later=true)
+          },
+          fn() {
+            fade.go(root, 0.0, 150.0, user_exit_bz)
+            let cur = signals::untracked(fn() { idx.get() })
+            let _ = ui::after(root, 160.0, fn() { if signals::untracked(fn() { idx.get() }) == cur { idx.set(-1) } }, later=true)
+          },
+        )
+      },
+      script=script,
+      out=out,
+      w=400.0,
+      h=160.0,
+      scale=2.0,
+      fps=60,
+      dark=false,
+      theme=comma_ui::ui_theme,
+      transitions_only=false,
+    )
+    film::say("prod-shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  comma_ui::set_lines_as_web(was_web)
+  comma_ui::set_dark(was_dark)
+  debug_assert(failed == 0, "production file_card_win shots failed: \{failed}")
+}

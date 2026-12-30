@@ -569,7 +569,7 @@ fn split_handle_node(
       m.palette.get() is None &&
       m.new_task.get() is None &&
       m.more.route.get() is None &&
-      m.more.onboarding.get() is None &&
+      (match m.more.onboarding.get() { Some(o) => o.phase == comma_app_state::OnboardingPhase::Exit; None => true }) &&
       m.more.reset.get() == comma_app_state::AppReset::Idle &&
       (match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, _) => false; _ => true })
     }, fn(a, b) { a == b })

@@ -12,7 +12,12 @@ import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import { easeSmoothOut, viewportWorldBounds, worldToScreen } from "./camera";
 import { computeFailedCardLabelLayout } from "./geometry";
 import type { WhiteboardEngine } from "./fsm";
-import { selectLodTier, type LodEntry, type LodImageCache } from "./lodCache";
+import {
+  localVideoPosterKey,
+  selectLodTier,
+  type LodEntry,
+  type LodImageCache,
+} from "./lodCache";
 import {
   canvasGridDotColor,
   effectiveVideoRange,
@@ -459,10 +464,17 @@ export class WhiteboardRenderer {
   /** True when the card's picture is decoded, or it has none to decode. */
   hasNodePixels(node: WhiteboardNode): boolean {
     if (node.pending_task) return true;
-    if (node.kind === "video" && !node.video?.poster_path) return true;
+    const key = assetKeyOf(node);
+    if (
+      node.kind === "video" &&
+      !node.video?.poster_path &&
+      !this.lodCache.getBlob(key)
+    ) {
+      return true;
+    }
     const cam = this.engine.getRestingCamera();
     const tier = selectLodTier(node.w * cam.zoom, node.h * cam.zoom, this.dpr);
-    return this.lodCache.getBest(assetKeyOf(node), tier) !== null;
+    return this.lodCache.getBest(key, tier) !== null;
   }
 
   /**
@@ -706,15 +718,21 @@ export class WhiteboardRenderer {
     const desiredTier = selectLodTier(sw, sh, this.dpr);
     const entry = this.lodCache.getBest(assetKey, desiredTier);
 
+    const hasRemotePoster = Boolean(node.video?.poster_path);
+    const hasLocalPosterBlob =
+      isVideo && !hasRemotePoster && Boolean(this.lodCache.getBlob(assetKey));
     if (
       !this.lodCache.hasTier(assetKey, desiredTier) &&
-      this.loadAssetBlob &&
-      (!isVideo || Boolean(node.video?.poster_path))
+      ((!isVideo && this.loadAssetBlob) ||
+        (isVideo && hasRemotePoster && this.loadAssetBlob) ||
+        hasLocalPosterBlob)
     ) {
       this.lodCache.requestTier(
         assetKey,
         desiredTier,
-        () => this.loadAssetBlob!(node),
+        hasLocalPosterBlob
+          ? async () => this.lodCache.getBlob(assetKey) ?? null
+          : () => this.loadAssetBlob!(node),
         () => this.requestDraw()
       );
     }
@@ -747,7 +765,7 @@ export class WhiteboardRenderer {
       ctx.shadowColor = palette.nodeShadow;
       ctx.shadowBlur = 4 * this.dpr;
       ctx.shadowOffsetY = 1 * this.dpr;
-      ctx.fillStyle = palette.checkerA;
+      ctx.fillStyle = isVideo ? "#191B1F" : palette.checkerA;
       ctx.fillRect(sx, sy, sw, sh);
       ctx.restore();
     }
@@ -1492,9 +1510,11 @@ export class WhiteboardRenderer {
 
 /** LOD cache key of a node's picture (a video's poster). */
 function assetKeyOf(node: WhiteboardNode): string {
-  return node.kind === "video"
-    ? node.video?.poster_path || node.asset.file_path || node.id
-    : node.asset.file_path || node.id;
+  if (node.kind === "video") {
+    if (node.video?.poster_path) return node.video.poster_path;
+    return localVideoPosterKey(node.asset.file_path || node.id);
+  }
+  return node.asset.file_path || node.id;
 }
 
 function roundRectPath(

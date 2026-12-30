@@ -81,7 +81,9 @@ defmodule Comma.PersonalIMTest do
   test "attribution_text/1 returns localized suffix text" do
     assert PersonalIM.attribution_text("en") == "Sent via Comma"
     assert PersonalIM.attribution_text("zh_Hans") == "经 Comma 发送"
-    assert PersonalIM.attribution_text("other") == "经 Comma 发送"
+
+    for lang <- ["other", "en-US", nil],
+        do: assert(PersonalIM.attribution_text(lang) == "Sent via Comma")
   end
 
   test "fetch_org_policy/2 returns org policy for team workspaces and fails closed on RPC errors" do

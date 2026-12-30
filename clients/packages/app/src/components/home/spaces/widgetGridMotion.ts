@@ -57,8 +57,10 @@ export class WidgetGridMotion implements HomeMover {
   onHeight: (() => void) | undefined;
   /** Being dragged: it is drawn by the drag, over everything. */
   private held: string | undefined;
-  /** How high each Large widget stands. */
+  /** How high each responsive (`medium`/`large`) widget stands at the quantized grid width. */
   private readonly contents = new Map<string, number>();
+  private readonly contentWidths = new Map<string, number>();
+  private readonly seeded = new Set<string>();
   private readonly observer =
     typeof ResizeObserver === "undefined"
       ? undefined
@@ -83,11 +85,50 @@ export class WidgetGridMotion implements HomeMover {
 
   private measure(node: HTMLElement): boolean {
     const { size, widgetId } = node.dataset;
-    if (!widgetId || size !== "large" || widgetId === this.held) return false;
+    if (!widgetId || (size !== "medium" && size !== "large") || widgetId === this.held)
+      return false;
     const height = node.offsetHeight;
-    if (this.contents.get(widgetId) === height) return false;
+    if (!(height > 0)) return false;
+    const prev = this.contents.get(widgetId);
+    const prevWidth = this.contentWidths.get(widgetId);
+    if (
+      prev !== undefined &&
+      prevWidth !== undefined &&
+      Math.abs(prevWidth - this.width) <= 0.5 &&
+      Math.abs(prev - height) < 0.5
+    ) {
+      this.seeded.delete(widgetId);
+      return false;
+    }
     this.contents.set(widgetId, height);
+    this.contentWidths.set(widgetId, this.width);
+    this.seeded.delete(widgetId);
     return true;
+  }
+
+  /** Current grid width in CSS pixels. */
+  getWidth(): number {
+    return this.width;
+  }
+
+  /**
+   * Temporarily seeds a cross-Space dragged card's untransformed layout height in this target grid
+   * so the open placeholder matches the carried card's real height before it mounts here.
+   */
+  seedHeldHeight(id: string, height: number, width: number) {
+    if (!(height > 0) || Math.abs(width - this.width) > 0.5) return;
+    if (!this.contents.has(id)) {
+      this.contents.set(id, height);
+      this.contentWidths.set(id, this.width);
+      this.seeded.add(id);
+    }
+  }
+
+  /** Clears a temporary cross-Space seeded height (e.g. when leaving or cancelling a drag). */
+  clearSeededHeight(id: string) {
+    if (!this.seeded.delete(id)) return;
+    this.contents.delete(id);
+    this.contentWidths.delete(id);
   }
 
   attach(id: string, node: HTMLElement): () => void {
@@ -98,7 +139,12 @@ export class WidgetGridMotion implements HomeMover {
     this.observer?.observe(node);
     return () => {
       this.observer?.unobserve(node);
-      if (this.cards.get(id) === card) this.cards.delete(id);
+      if (this.cards.get(id) === card) {
+        this.cards.delete(id);
+        this.contents.delete(id);
+        this.contentWidths.delete(id);
+        this.seeded.delete(id);
+      }
     };
   }
 
@@ -136,19 +182,116 @@ export class WidgetGridMotion implements HomeMover {
     if (width === this.width) return;
     this.width = width;
     this.reflows = true;
+    // Invalidate stale width measurements and re-measure live responsive cards at the new width.
+    for (const [id, measuredW] of this.contentWidths) {
+      if (Math.abs(measuredW - width) > 0.5) {
+        this.contents.delete(id);
+        this.contentWidths.delete(id);
+      }
+    }
+    for (const { id, size } of this.rows.flat()) {
+      const card = this.cards.get(id);
+      if (card && (size === "medium" || size === "large")) this.measure(card.node);
+    }
     this.place(this.rows, true);
   }
 
   /** Stands the widgets in `rows`: those that moved spring there, new ones are there. */
   place(rows: readonly WidgetRow[], instant = isReducedMotionEnabled()) {
+    const prevRows = this.rows;
+    const prevLayout = this.layout;
     this.rows = rows;
-    // Read once, where a widget is new here or takes another size.
+    // Read once, where a responsive widget is new here or takes another size.
     for (const { id, size } of rows.flat()) {
       const card = this.cards.get(id);
-      if (card && size === "large" && card.size !== size) this.measure(card.node);
+      if (card && (size === "medium" || size === "large") && card.size !== size)
+        this.measure(card.node);
     }
     this.layout = layoutWidgets(rows, this.width, this.contents);
     const now = uiClock.monotonic();
+    const trailing = this.cards.get(trailingKey);
+    const trailingSlot =
+      trailing && this.trailingVisible
+        ? trailingWidgetSlot(rows, this.layout, this.width)
+        : undefined;
+    this.gridHeight = trailingSlot ? trailingSlot.height : this.layout.height;
+    // Scroll anchoring: when scrolled down (`scrollTop > 0`), not dragging, not reflowing width,
+    // and widget IDs + row topology up through the first visible anchor card are unchanged,
+    // compensate `scroller.scrollTop` and shift cards (plus trailing slot) at/below the anchor in
+    // the same frame so visible cards stay locked with 0px jump when an off-screen card above changes height.
+    // For growth (`delta > 0`), grow DOM height (`openSlot`) BEFORE adjusting `scrollTop` so scrolling
+    // at the bottom is never clamped by stale `scrollHeight`; for shrink (`delta < 0`), adjust `scrollTop`
+    // before shrinking DOM height. Always shift cards by the actual applied `anchorDelta`.
+    let anchorDelta = 0;
+    let anchorFromY = Number.POSITIVE_INFINITY;
+    let openedBeforeScroll = false;
+    const scroller = this.scroller;
+    if (
+      scroller &&
+      this.node &&
+      scroller.scrollTop > 0 &&
+      !this.held &&
+      !this.reflows &&
+      prevLayout.rects.size > 0
+    ) {
+      const prevFlat = prevRows.flat();
+      const nextFlat = rows.flat();
+      if (
+        prevFlat.length === nextFlat.length &&
+        prevFlat.length > 0 &&
+        prevFlat.every((p, i) => p.id === nextFlat[i]!.id)
+      ) {
+        const topPad =
+          this.node.getBoundingClientRect().top -
+          scroller.getBoundingClientRect().top +
+          scroller.scrollTop;
+        const viewTop = scroller.scrollTop - topPad;
+        let anchorIdx = -1;
+        for (let i = 0; i < prevFlat.length; i++) {
+          const r = prevLayout.rects.get(prevFlat[i]!.id);
+          if (r && r.y + r.height > viewTop + 0.5) {
+            anchorIdx = i;
+            break;
+          }
+        }
+        if (anchorIdx > 0) {
+          let sameTopology = true;
+          for (let i = 0; i <= anchorIdx; i++) {
+            const id = prevFlat[i]!.id;
+            const a = prevLayout.rects.get(id);
+            const b = this.layout.rects.get(id);
+            if (
+              !a ||
+              !b ||
+              Math.abs(a.x - b.x) > 0.5 ||
+              Math.abs(a.width - b.width) > 0.5
+            ) {
+              sameTopology = false;
+              break;
+            }
+          }
+          if (sameTopology) {
+            const anchorId = prevFlat[anchorIdx]!.id;
+            const prevAnchor = prevLayout.rects.get(anchorId)!;
+            const nextAnchor = this.layout.rects.get(anchorId)!;
+            const delta = nextAnchor.y - prevAnchor.y;
+            if (Math.abs(delta) >= 0.5) {
+              if (delta > 0) {
+                this.openSlot(now);
+                openedBeforeScroll = true;
+              }
+              const prevTop = scroller.scrollTop;
+              scroller.scrollTop = prevTop + delta;
+              const applied = scroller.scrollTop - prevTop;
+              if (Math.abs(applied) >= 0.5) {
+                anchorDelta = applied;
+                anchorFromY = prevAnchor.y - 0.5;
+              }
+            }
+          }
+        }
+      }
+    }
     let moves = false;
     for (const row of rows) {
       for (const { id, size } of row) {
@@ -172,25 +315,34 @@ export class WidgetGridMotion implements HomeMover {
           retargetSpring(card.grow.at, now, 1);
         }
         if (instant) card.grow = undefined;
+        const prevY = prevLayout.rects.get(id)?.y ?? rect.y;
         card.size = size;
         card.box = rect;
+        if (anchorDelta !== 0 && !fresh && !instant && prevY >= anchorFromY) {
+          const shifted = springStateAt(card.y, now).position + anchorDelta;
+          placeSpring(card.y, now, Math.abs(shifted - rect.y) < 0.5 ? rect.y : shifted);
+        }
         moves = this.aim(card, rect, now, instant || fresh) || moves;
         if (card.grow) moves = true;
         if (id !== this.held) this.write(card, now);
       }
     }
-    const trailing = this.cards.get(trailingKey);
-    if (trailing && this.trailingVisible) {
-      const slot = trailingWidgetSlot(rows, this.layout, this.width);
+    if (trailing && trailingSlot) {
       const fresh = trailing.box.width === 0;
-      trailing.box = slot.rect;
-      moves = this.aim(trailing, slot.rect, now, instant || fresh) || moves;
+      const prevTrailingY = springStateAt(trailing.y, now).position;
+      trailing.box = trailingSlot.rect;
+      if (anchorDelta !== 0 && !fresh && !instant && prevTrailingY >= anchorFromY) {
+        const shifted = prevTrailingY + anchorDelta;
+        placeSpring(
+          trailing.y,
+          now,
+          Math.abs(shifted - trailingSlot.rect.y) < 0.5 ? trailingSlot.rect.y : shifted
+        );
+      }
+      moves = this.aim(trailing, trailingSlot.rect, now, instant || fresh) || moves;
       this.write(trailing, now);
-      this.gridHeight = slot.height;
-    } else {
-      this.gridHeight = this.layout.height;
     }
-    this.openSlot(now);
+    if (!openedBeforeScroll) this.openSlot(now);
     if (moves) startMoving(this);
   }
 

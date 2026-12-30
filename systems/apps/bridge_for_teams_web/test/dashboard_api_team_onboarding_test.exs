@@ -253,6 +253,7 @@ defmodule BridgeForTeamsWeb.DashboardAPITeamOnboardingTest do
       assert data["project"] == nil
       assert data["can_create_project"] == true
       assert data["slack"]["status"] == "not_connected"
+      assert data["slack"]["bot_name"] == nil
       assert data["billing"]["controls_status"] == "no_pool"
       assert data["billing"]["daily_spend_cap_credits"] == nil
       assert data["milestones"]["default_swarm_ready"]["ready"] == false
@@ -270,6 +271,103 @@ defmodule BridgeForTeamsWeb.DashboardAPITeamOnboardingTest do
                before_events
 
       assert Repo.aggregate(ReconcileOutbox, :count) == before_outbox
+    end
+
+    test "resolves slack.bot_name with app_name priority, bot_username fallback, and nil when absent",
+         %{conn: conn} do
+      {org, owner} = create_org_and_user("owner")
+      provision_credits(org, owner.id, 1000)
+
+      {:ok, project} =
+        Projects.create_project(org.id, %{"name" => "Core", "slug" => "core"},
+          creator_user_id: owner.id
+        )
+
+      conn = log_in_user(conn, owner)
+
+      # 1. app_name takes priority over bot_username
+      put_mock(
+        :slack_connects,
+        project.salix_group_id,
+        {:ok,
+         [
+           %{
+             "connect_id" => "cn_1",
+             "app_id" => "A_1",
+             "app_name" => "Northstar AI",
+             "bot_username" => "northstar_bot",
+             "oauth_completed_at" => 1_782_000_000,
+             "disabled_at" => nil,
+             "oauth_bot_scopes" => %{
+               "status" => "known",
+               "scopes" => OnboardingStatus.required_slack_bot_scopes()
+             }
+           }
+         ]}
+      )
+
+      resp1 =
+        conn
+        |> get("/dashboard/api/v1/orgs/#{org.slug}/onboarding/team")
+        |> json_response(200)
+
+      assert resp1["data"]["slack"]["bot_name"] == "Northstar AI"
+
+      # 2. Falls back to bot_username when app_name is blank
+      put_mock(
+        :slack_connects,
+        project.salix_group_id,
+        {:ok,
+         [
+           %{
+             "connect_id" => "cn_1",
+             "app_id" => "A_1",
+             "app_name" => "   ",
+             "bot_username" => "northstar_bot",
+             "oauth_completed_at" => 1_782_000_000,
+             "disabled_at" => nil,
+             "oauth_bot_scopes" => %{
+               "status" => "known",
+               "scopes" => OnboardingStatus.required_slack_bot_scopes()
+             }
+           }
+         ]}
+      )
+
+      resp2 =
+        conn
+        |> get("/dashboard/api/v1/orgs/#{org.slug}/onboarding/team")
+        |> json_response(200)
+
+      assert resp2["data"]["slack"]["bot_name"] == "northstar_bot"
+
+      # 3. Returns nil when both app_name and bot_username are absent/blank
+      put_mock(
+        :slack_connects,
+        project.salix_group_id,
+        {:ok,
+         [
+           %{
+             "connect_id" => "cn_1",
+             "app_id" => "A_1",
+             "app_name" => nil,
+             "bot_username" => "",
+             "oauth_completed_at" => 1_782_000_000,
+             "disabled_at" => nil,
+             "oauth_bot_scopes" => %{
+               "status" => "known",
+               "scopes" => OnboardingStatus.required_slack_bot_scopes()
+             }
+           }
+         ]}
+      )
+
+      resp3 =
+        conn
+        |> get("/dashboard/api/v1/orgs/#{org.slug}/onboarding/team")
+        |> json_response(200)
+
+      assert resp3["data"]["slack"]["bot_name"] == nil
     end
 
     test "degrades gracefully when OrgBillingControls query fails instead of returning 500", %{

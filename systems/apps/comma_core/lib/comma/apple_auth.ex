@@ -239,6 +239,7 @@ defmodule Comma.AppleAuth do
             "subject" => claims["sub"],
             "email" => email,
             "email_verified" => true,
+            "request_locale" => attrs["request_locale"],
             "remote_ip" => attrs["remote_ip"] || "unknown"
           }
           |> Map.merge(SessionClientMetadata.attributes(attrs))

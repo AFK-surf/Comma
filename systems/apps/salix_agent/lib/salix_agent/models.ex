@@ -36,18 +36,37 @@ defmodule SalixAgent.Models do
 
   @anthropic_efforts anthropic_efforts
 
+  # A fixed Cloudflare tier can request Vertex directly. Use Google's request
+  # id for that alias, keeping the catalog's outbound gateway route unchanged.
+  @vertex_aliases for %{"vendor" => "google", "routes" => routes, "id" => id} <- @list,
+                      %{
+                        "google" => %{"model" => "gemini-" <> _ = request},
+                        "cloudflare-ai-gateway" => _
+                      } <- [routes],
+                      into: %{},
+                      do: {"google-vertex-ai/google/" <> request, id}
+
+  @doc false
+  def vertex_aliases, do: @vertex_aliases
+
   # `{source, downcased request id} => catalog id`. Two catalog models that
   # share a request id at one source would make a route ambiguous: the
   # catalog fails to compile.
+  aliases =
+    Map.new(@vertex_aliases, fn {request, id} ->
+      {{"cloudflare-ai-gateway", String.downcase(request)}, id}
+    end)
+
   route_ids =
     for model <- @list,
         {source, %{"model" => request}} <-
           Map.to_list(model["routes"]) ++ Map.to_list(model["listed_routes"] || %{}),
         # Historical production GLM-5.2 routes use the Fireworks request ID.
-        reduce: %{
-          {"openai", "accounts/fireworks/models/glm-5p2"} => "glm-5-2",
-          {"fireworks", "accounts/fireworks/models/glm-5p2"} => "glm-5-2"
-        } do
+        reduce:
+          Map.merge(aliases, %{
+            {"openai", "accounts/fireworks/models/glm-5p2"} => "glm-5-2",
+            {"fireworks", "accounts/fireworks/models/glm-5p2"} => "glm-5-2"
+          }) do
       acc ->
         key = {source, String.downcase(request)}
         id = model["id"]

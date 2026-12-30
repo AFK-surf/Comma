@@ -15,8 +15,18 @@ import "view"
 let decide_least : Double = comma_ui::tw(104.0)
 
 ///|
-/// How long a settled note takes to go (homeDeckMotion.ts NOTE_OUT_MS).
-let note_out_ms : Double = 150.0
+/// How long a settled note takes to leave (snappier than its spring enter).
+let note_out_ms : Double = comma_tokens::ms_dialog_exit
+
+///|
+/// Spring physics for the settled toast pill dropping into place (response ~0.275s, crisp settle).
+let note_enter_stiffness : Double = 520.0
+
+let note_enter_ratio : Double = 0.86
+
+///|
+/// Compact max width for the floating settled toast pill inside the Decisions column.
+let settled_pill_most : Double = comma_ui::tw(85.0)
 
 ///|
 /// The most a card of them is.
@@ -313,44 +323,49 @@ fn decide_card(sheet : view::View, c : HomeColumn, x : signals::Signal[DecideIte
   }
 }
 
-// What was just settled, with its Undo, at the foot of the list while it can be taken back.
+// What was just settled, with its Undo, floating at the top of the list while it can be taken back.
 fn decide_note(body : view::View, m : comma_app_state::AppModel) -> Unit {
   body.each(fn() -> Array[comma_app_state::DeckSettled] { match m.ui.settled.get() { Some(r) => [r]; None => [] } }, fn(r : comma_app_state::DeckSettled) { r.serial }, leave=note_out_ms, fn(slot : view::View, said : signals::Signal[comma_app_state::DeckSettled]) -> Unit {
-    let _ = slot.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_md))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = slot
+    .over(view::Live::Is(true), edges=(Some(comma_tokens::space_2xl), Some(comma_tokens::space_md), Some(comma_tokens::space_2xl), None))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
     settled_pill(slot, m, said.untracked())
   })
 }
 
-// The words of what was settled and its Undo, on a pill that comes in from 8 lower at 98% and goes 4 lower as it fades
-// (homeDeckMotion.ts `useLeavingNote`).
+// The words of what was settled and its Undo, on a compact floating pill that springs down from the top and tucks back
+// up as it fades out.
 fn settled_pill(slot : view::View, m : comma_app_state::AppModel, r : comma_app_state::DeckSettled) -> Unit {
   let _ = slot.box(fn(pill : view::View) -> Unit {
     let red = signals::untracked(fn() { ui::reduced_motion() })
     let fade = comma_ui::Fade::new(0.0)
-    let rise = comma_ui::Eased::new(if red { 1.0 } else { 0.0 })
+    let y_off = comma_ui::Eased::new(if red { 0.0 } else { -comma_tokens::space_xl })
+    let scale = comma_ui::Eased::new(if red { 1.0 } else { comma_tokens::motion_scale_action_pressed })
     signals::untracked(fn() {
-      fade.go(pill, 1.0, if red { comma_tokens::ms_state_change } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_surface_smooth_out)
+      fade.go(pill, 1.0, if red { comma_tokens::ms_state_change } else { comma_tokens::ms_feedback_in }, comma_tokens::ease_surface_smooth_out)
       if !red {
-        rise.go(pill, 1.0, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+        y_off.spring(pill, 0.0, note_enter_stiffness, note_enter_ratio, threshold=0.002)
+        scale.spring(pill, 1.0, note_enter_stiffness, note_enter_ratio, threshold=0.002)
       }
     })
-    let gone = comma_ui::Eased::new(0.0)
-    let _ = pill.on_leaving(fn() {
-      fade.go(pill, 0.0, note_out_ms, comma_tokens::ease_surface_smooth_out)
+    let _ = slot.on_leaving(fn() {
+      fade.go(pill, 0.0, note_out_ms, comma_tokens::ease_smooth_out)
       if !ui::reduced_motion() {
-        gone.go(pill, 1.0, note_out_ms, comma_tokens::ease_surface_smooth_out)
+        y_off.go(pill, -comma_tokens::space_lg, note_out_ms, comma_tokens::ease_smooth_out)
+        scale.go(pill, comma_tokens::motion_scale_action_pressed, note_out_ms, comma_tokens::ease_smooth_out)
       }
     })
     let _ = pill
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .shrink(view::Live::Is(0.0))
-    .max_width(view::Live::By(fn() { Some(decide_card_most) }))
+    .max_width(view::Live::By(fn() { Some(settled_pill_most) }))
     .gap(view::Live::Is(comma_tokens::space_sm))
     .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, if r.undoable() { comma_tokens::space_xs } else { comma_tokens::space_lg }, comma_tokens::space_xs)))
     .group_alpha(view::Live::By(fn() { fade.shown(pill) }))
-    .offset(view::Live::By(fn() { (0.0, comma_tokens::motion_distance_reveal_item * (1.0 - rise.shown(pill)) + 4.0 * gone.shown(pill)) }))
-    .scale(view::Live::By(fn() { comma_tokens::motion_scale_pressed + (1.0 - comma_tokens::motion_scale_pressed) * (rise.shown(pill) - gone.shown(pill)) }))
+    .offset(view::Live::By(fn() { (0.0, y_off.shown(pill)) }))
+    .scale(view::Live::By(fn() { scale.shown(pill) }))
+    .presses(view::Live::By(fn() { !slot.leaving() }))
     // (`--fp-card-sheen`: dark, light on its top edge, 12% text-primary)
     comma_ui::face(pill, fn() { comma_tokens::radius_full }, card_bg, edge=fn() { (comma_tokens::border_width_0_5, card_ring(0.0)) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, insets=fn() {
       if comma_ui::is_dark() { [paint::InsetShadow::{ dx: 0.0, dy: comma_tokens::border_width_0_5, blur: 0.0, spread: 0.0, color: comma_ui::alpha(comma_ui::colors().text_primary, 0.12) }] } else { [] }
@@ -361,11 +376,11 @@ fn settled_pill(slot : view::View, m : comma_app_state::AppModel, r : comma_app_
       let _ = words_node(w, fn() { settled_summary(r) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
     })
     if r.undoable() {
-      // (`.comma-review-undo-button`: `padding xxs sm`, rounded sm, text-xs medium tertiary; bg-quaternary and
-      // primary under the pointer)
       let _ = text_button(pill, fn() { msg("home_review_undo") }, fn() {
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled))
-      }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs), wash=fn() { comma_ui::colors().bg_quaternary })
+      }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs), wash=fn() { comma_ui::colors().bg_quaternary })
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .presses(view::Live::By(fn() { !slot.leaving() }))
     }
   })
 }
@@ -517,6 +532,7 @@ fn decide_ask_node(
       },
       submitted=fn(_s : String) { submit() },
       size_by=fn() { comma_tokens::type_scale_text_sm.size },
+      weight=comma_tokens::weight_regular,
       line=comma_tokens::type_scale_text_sm.line,
       colors_by=fn() {
         let c = comma_ui::colors()

@@ -432,7 +432,7 @@ msgstr "继续"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:44
 msgid "Continue as"
-msgstr ""
+msgstr "以此身份继续"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid ""
@@ -441,7 +441,7 @@ msgid ""
 msgstr "无法启用飞书机器人。请填写 App Secret，或先为同一飞书 App ID 启用 SSO，让机器人复用该密钥。"
 
 msgid "Could not run Feishu checks."
-msgstr ""
+msgstr "无法运行飞书检查。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Could not run SSO checks."
@@ -479,9 +479,8 @@ msgstr "外部用户"
 msgid "Feishu app not found."
 msgstr "未找到飞书应用。"
 
-#, fuzzy
 msgid "Gate"
-msgstr "授予时间"
+msgstr "检查项"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_runners.ex
 msgid "Inspect status and logs"
@@ -509,7 +508,6 @@ msgstr "尚未观测到检查结果"
 msgid "No gates recorded"
 msgstr "未记录检查项"
 
-#, fuzzy
 msgid "Participant"
 msgstr "参与者"
 
@@ -543,7 +541,7 @@ msgstr "资源"
 msgid ""
 "Reused the existing Feishu connect and refreshed its credentials from the "
 "org app."
-msgstr ""
+msgstr "已复用现有飞书连接，并使用组织应用刷新了凭据。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_health.ex
 msgid "Runners"
@@ -551,11 +549,11 @@ msgstr "Runner 列表"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:45
 msgid "SSO"
-msgstr ""
+msgstr "SSO"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:202
 msgid "Signing you in..."
-msgstr ""
+msgstr "正在登录…"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_cli_login.ex
 msgid "This CLI login has expired."
@@ -588,12 +586,11 @@ msgstr "一切就绪。"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:53
 msgid "or"
-msgstr ""
+msgstr "或"
 
 msgid "system"
 msgstr "系统"
 
-#, fuzzy
 msgid "user"
 msgstr "用户"
 
@@ -608,13 +605,11 @@ msgstr "普通成员只能创建一个 Agent Swarm；你已经创建过了。"
 msgid "A skill with that name already exists."
 msgstr "已存在同名技能。"
 
-#, fuzzy
 msgid "Account disabled."
-msgstr "已停用连接。"
+msgstr "已停用账号。"
 
-#, fuzzy
 msgid "Account enabled."
-msgstr "账号"
+msgstr "已启用账号。"
 
 msgid "Agent Swarms exist, but no runner is connected."
 msgstr "已有 Agent Swarm，但没有已连接的 Runner。"
@@ -622,7 +617,6 @@ msgstr "已有 Agent Swarm，但没有已连接的 Runner。"
 msgid "Could not disconnect the device."
 msgstr "无法断开该设备。"
 
-#, fuzzy
 msgid "Could not rebind the runtime."
 msgstr "无法重新绑定运行时。"
 
@@ -715,27 +709,25 @@ msgstr "无法发起连接，请重试。"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:172
 msgid "Back to sign in"
-msgstr ""
+msgstr "返回登录"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:166
 msgid "Email me a sign-in link"
-msgstr ""
+msgstr "通过邮件发送登录链接"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:146
-#, fuzzy
 msgid "Organization:"
-msgstr "组织"
+msgstr "组织："
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:109
-#, fuzzy
 msgid "Sign in with email"
-msgstr "使用 SSO 登录"
+msgstr "使用邮箱登录"
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:111
 msgid ""
 "This organization does not use SSO. We'll email you a one-time sign-in link "
 "instead."
-msgstr ""
+msgstr "此组织未使用 SSO。我们将向你的邮箱发送一次性登录链接。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_plugins.ex:76
 msgid "Choose a valid setup destination."
@@ -1011,17 +1003,15 @@ msgstr "任务已发生变化。请重新审核后再完成。"
 msgid "Compute environment updated."
 msgstr "计算环境已更新。"
 
-#, fuzzy
 msgid "Could not delete the device."
 msgstr "无法删除该设备。"
 
 msgid "Could not run Slack calendar checks."
-msgstr ""
+msgstr "无法运行 Slack 日历检查。"
 
 msgid "Could not update Compute environment."
 msgstr "无法更新计算环境。"
 
-#, fuzzy
 msgid "Device deleted."
 msgstr "设备已删除。"
 
@@ -1166,7 +1156,7 @@ msgstr "Router 会话已被切换。当前会话显示如下。"
 #: lib/bridge_for_teams_web/controllers/dashboard_runners.ex
 #, elixir-autogen, elixir-format
 msgid "Server release is unavailable."
-msgstr ""
+msgstr "暂时无法获取服务器版本。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:779
 #, elixir-autogen, elixir-format
@@ -1277,10 +1267,10 @@ msgid "This bot is missing Slack permissions for attendee DMs. Reconnect it, the
 msgstr "当前 Bot 缺少向参会人发送私信所需的 Slack 权限。请重新连接后重试。"
 
 msgid "Default (unavailable)"
-msgstr "Default（暂不可用）"
+msgstr "默认（暂不可用）"
 
 msgid "Default (%{model})"
-msgstr "Default（%{model}）"
+msgstr "默认（%{model}）"
 
 msgid "Platform"
 msgstr "平台"
@@ -3250,3 +3240,335 @@ msgstr "拉取 Slack 频道列表暂时不可用，请稍后重试。"
 
 msgid "Slack channel join is temporarily unavailable. Retry shortly."
 msgstr "批量加入 Slack 频道暂时不可用，请稍后重试。"
+
+msgid "That built-in schedule does not exist."
+msgstr "该内置定时任务不存在。"
+
+msgid "This built-in schedule is already present."
+msgstr "该内置定时任务已存在。"
+
+msgid "This built-in schedule is currently being created. Try again in a moment."
+msgstr "该内置定时任务正在创建中，请稍后再试。"
+
+msgid "Built-in reflection schedules are currently disabled."
+msgstr "内置反思定时任务当前未启用。"
+
+msgid "This Agent Swarm is not eligible for this built-in schedule."
+msgstr "该 Agent Swarm 不适用此内置定时任务。"
+
+msgid "Could not verify billing status. Try again in a moment."
+msgstr "暂时无法校验计费状态，请稍后再试。"
+
+msgid "An active plan is required to restore this built-in schedule."
+msgstr "需要有效的订阅套餐才能恢复此内置定时任务。"
+
+msgid "Could not restore the built-in schedule."
+msgstr "无法恢复该内置定时任务。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
+msgid "%{runtime} (station default)"
+msgstr "%{runtime}（工作站默认）"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
+msgid "%{runtime} (workspace or station default)"
+msgstr "%{runtime}（工作空间或工作站默认）"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "A Google Colab account is already connected to this swarm."
+msgstr "此 Swarm 已连接 Google Colab 账号。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "A list holds at most 50 people."
+msgstr "每个列表最多可添加 50 人。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Active or unconfirmed Google Colab VMs are still running. Stop them first, or reconnect the same Google account if authorization expired."
+msgstr "仍有运行中或状态未确认的 Google Colab 虚拟机。请先停止这些虚拟机，如授权已过期，请重新连接原 Google 账号。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_member_im_policy.ex
+msgid "App permission check is temporarily unavailable."
+msgstr "暂时无法检查应用权限。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Audience exemptions saved."
+msgstr "已保存受众豁免设置。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Authorization is already in progress. Retry shortly."
+msgstr "正在授权，请稍后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Buy more seats before inviting another member."
+msgstr "请先增购席位，再邀请新成员。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Choose a model this organization allows."
+msgstr "请选择组织允许使用的模型。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Choose a person from the list."
+msgstr "请从列表中选择一人。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Choose the Router of this Agent Swarm, or Tasks."
+msgstr "请选择此 Agent Swarm 的 Router 或任务。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Connection state changed concurrently. Refresh the connection status and try again."
+msgstr "连接状态已发生变化，请刷新后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Could not provision Slack app. Retry shortly or use manual setup."
+msgstr "无法创建 Slack 应用。请稍后重试或手动设置。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Couldn't disconnect Tailscale."
+msgstr "无法断开 Tailscale 连接。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Couldn't save the Tailscale settings."
+msgstr "无法保存 Tailscale 设置。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Default Task model"
+msgstr "默认任务模型"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Feishu app made and connected."
+msgstr "已创建并连接飞书应用。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Google Colab authorization is temporarily unavailable. Retry shortly."
+msgstr "暂时无法授权 Google Colab，请稍后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Lark app made and connected."
+msgstr "已创建并连接 Lark 应用。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Loop intervals must be between 5 minutes and 24 hours."
+msgstr "Loop 间隔必须在 5 分钟到 24 小时之间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Loops repeat on an interval or cron schedule and cannot run once."
+msgstr "Loop 必须按间隔或 cron 计划重复执行，不能只运行一次。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Only Agent Swarm admins can manage Tailscale."
+msgstr "只有 Agent Swarm 管理员才能管理 Tailscale。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Only organization owners and admins can initialize the default Swarm."
+msgstr "只有组织所有者和管理员才能初始化默认 Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
+msgid "Only organization owners can change Single Sign-On settings."
+msgstr "只有组织所有者才能更改单点登录设置。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Pick a valid time zone."
+msgstr "请选择有效的时区。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_member_im_policy.ex
+msgid "Provider must be feishu or lark."
+msgstr "服务提供方必须为 feishu 或 lark。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "Renew the Teams subscription before creating a task."
+msgstr "请先续订 Teams，再创建任务。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Renew the Teams subscription before inviting another member."
+msgstr "请先续订 Teams，再邀请新成员。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_task_detail.ex
+msgid "Renew the Teams subscription before sending new work."
+msgstr "请先续订 Teams，再发送新工作。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Salix did not answer. Try again in a moment."
+msgstr "Salix 未响应，请稍后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Set a valid schedule."
+msgstr "请设置有效的计划。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Sign in with %{email} to reconnect this Google Colab account, or disconnect it first to switch accounts."
+msgstr "请使用 %{email} 登录以重新连接此 Google Colab 账号。如需切换账号，请先断开连接。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "Sign in with the connected Google account to reconnect Google Colab, or disconnect it first to switch accounts."
+msgstr "请使用已连接的 Google 账号登录以重新连接 Google Colab。如需切换账号，请先断开连接。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack app %{app_id} was created, but connecting it failed. Open that app in Slack and finish setup manually instead of retrying."
+msgstr "已创建 Slack 应用 %{app_id}，但连接失败。请在 Slack 中打开该应用并手动完成设置，避免重复创建。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack did not respond in time while creating the app. Check api.slack.com/apps before retrying so you do not create a duplicate app."
+msgstr "创建应用时 Slack 响应超时。请在重试前查看 api.slack.com/apps，避免重复创建应用。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack did not respond in time. Retry shortly."
+msgstr "Slack 响应超时，请稍后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack rate-limited app creation. Retry in %{seconds} seconds."
+msgstr "Slack 限制了创建应用的频率。请在 %{seconds} 秒后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Slack rejected the generated app manifest. Retry or use manual setup."
+msgstr "Slack 拒绝了生成的应用清单。请重试或手动设置。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Strict Swarm governance requires an organization owner to create a Swarm."
+msgstr "严格治理模式下，只有组织所有者才能创建 Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Tailscale disconnected."
+msgstr "已断开 Tailscale 连接。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Tasks · %{model}"
+msgstr "任务 · %{model}"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Tasks · default Task model"
+msgstr "任务 · 默认任务模型"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Team Swarm"
+msgstr "团队 Swarm"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "The Slack configuration token is invalid or expired. Generate a new token and retry."
+msgstr "Slack 配置令牌无效或已过期。请生成新令牌后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "The Task requester comes from your signed-in session."
+msgstr "任务发起人由当前登录会话确定。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_meetings.ex
+msgid "The bot cannot read this calendar. Check the calendar ID and the app's calendar permissions."
+msgstr "机器人无法读取此日历。请检查日历 ID 和应用的日历权限。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "The directory could not be read in full, so this person may still exist. Search by email, or check the app's contacts permission range."
+msgstr "未能读取完整通讯录，此人可能仍在其中。请按邮箱搜索，或检查应用的通讯录权限范围。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "The pending Monoid connection was cancelled."
+msgstr "已取消待处理的 Monoid 连接。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "The service rejected this token. Check it and try again."
+msgstr "服务拒绝了此令牌，请检查后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "The token was saved, but the service could not connect. Retry shortly."
+msgstr "令牌已保存，但服务无法连接。请稍后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "This Feishu app is already connected to another Agent Swarm."
+msgstr "此飞书应用已连接到其他 Agent Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This Google Colab account is currently disconnecting. Retry shortly."
+msgstr "正在断开此 Google Colab 账号，请稍后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "This Lark app is already connected to another Agent Swarm."
+msgstr "此 Lark 应用已连接到其他 Agent Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "This Loop is not driven by a timed schedule."
+msgstr "此 Loop 不由定时计划触发。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "This Monoid station is already connected."
+msgstr "此 Monoid 工作站已连接。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "This Slack account cannot create an app in that workspace."
+msgstr "此 Slack 账号无权在该工作空间创建应用。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This account is already connected. Refresh the connection status and try again."
+msgstr "此账号已连接，请刷新连接状态后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This authorization attempt was cancelled or superseded. Start again."
+msgstr "本次授权已取消或已被新的授权请求取代，请重新开始。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_meetings.ex
+msgid "This calendar shows only free/busy to the bot. Ask its owner to make it public or add the bot as a member."
+msgstr "机器人只能查看此日历的忙闲状态。请让日历所有者将其公开，或将机器人添加为成员。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This connection or account was not found. Refresh and try again."
+msgstr "未找到此连接或账号，请刷新后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "This connection token was already registered. Try connecting again."
+msgstr "此连接令牌已注册，请重新连接。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "This swarm has been archived."
+msgstr "此 Swarm 已归档。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
+msgid "This swarm's active Router changed. Re-read status and retry."
+msgstr "此 Swarm 当前使用的 Router 已更改，请重新读取状态后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Type a name, email or user id to search."
+msgstr "输入姓名、邮箱或用户 ID 搜索。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Unable to allocate a unique slug for the team's default Swarm."
+msgstr "无法为团队的默认 Swarm 分配唯一标识。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Unable to initialize the team's default Swarm right now."
+msgstr "暂时无法初始化团队的默认 Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_team_onboarding.ex
+msgid "Unable to initialize the team's default Swarm with the organization name."
+msgstr "无法使用组织名称初始化团队的默认 Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Unsupported provider."
+msgstr "不支持此服务提供方。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Use tags like tag:name (at most 8) and a tailnet name of at most 253 characters."
+msgstr "请使用 tag:name 格式的标签（最多 8 个），并填写不超过 253 个字符的 tailnet 名称。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+msgid "Workers are retired. Deliver to the Router, or make each new thread a Task that runs a model."
+msgstr "Worker 已停用。请发送给 Router，或将每个新话题设为运行模型的任务。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
+msgid "Workers are retired. Tasks run at this Agent Swarm's default place and model; set them in Settings."
+msgstr "Worker 已停用。任务使用此 Agent Swarm 的默认运行位置和模型，可在设置中更改。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
+msgid "Workspace or station default"
+msgstr "工作空间或工作站默认"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "You must hold an admin role on the source Agent Swarm (under strict governance, and for CXO or privacy Swarms, its owner must approve) to reuse its Monoid workspace."
+msgstr "只有源 Agent Swarm 的管理员才能复用其 Monoid 工作空间。严格治理模式下，或源 Swarm 为高管或隐私 Swarm 时，还需获得 Swarm 所有者批准。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex
+msgid "binding_id is required to disconnect a Google Colab account."
+msgstr "断开 Google Colab 账号时必须提供 binding_id。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "replace_device_id must be a station id string."
+msgstr "replace_device_id 必须是工作站 ID 字符串。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "token_hash must be a 64-character lowercase hexadecimal SHA-256 digest."
+msgstr "token_hash 必须是由 64 个小写十六进制字符组成的 SHA-256 摘要。"

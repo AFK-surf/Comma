@@ -651,7 +651,7 @@ test "quick_cua live_control PR-2B: late outcome unknown after cancel disconnect
   debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b4", 204, ""), "late outcome=unknown revokes key")
   let steps = r.over().steps
   debug_assert(
-    steps[steps.length() - 1].text == LC_UNCERTAIN_TEXT &&
+    steps[steps.length() - 1].text == lc_uncertain_text() &&
       steps[steps.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed,
     "late outcome=unknown surfaces CuaFailed uncertain warning",
   )
@@ -701,7 +701,7 @@ test "quick_cua live_control PR-2B R2: disconnect after cancel surfaces interrup
   r.q.tick()
   let steps = r.over().steps
   debug_assert(
-    steps[steps.length() - 1].text == LC_INTERRUPTED_TEXT &&
+    steps[steps.length() - 1].text == lc_interrupted_text() &&
       steps[steps.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed,
     "1006 close after cancel + stale A done/idle still surfaces LC_INTERRUPTED_TEXT CuaFailed",
   )
@@ -733,7 +733,7 @@ test "quick_cua live_control PR-2B R2: uncertain halt drops pending speech segme
   debug_assert(r.host.live_control_opens.length() == opens_before, "same-tick expiry opens zero new LC connections")
   debug_assert(r.host.live_control_sends.length() == sends_before, "same-tick expiry sends zero user.command")
   let s1 = r.over().steps
-  debug_assert(s1[s1.length() - 1].text == LC_UNCERTAIN_TEXT && s1[s1.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed, "keeps uncertain warning on same-tick expiry")
+  debug_assert(s1[s1.length() - 1].text == lc_uncertain_text() && s1[s1.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed, "keeps uncertain warning on same-tick expiry")
 
   // Path 2: late transcription callback from pre-halt listening is dropped without minting or reconnecting.
   let r2 = cua_rig()
@@ -759,7 +759,7 @@ test "quick_cua live_control PR-2B R2: uncertain halt drops pending speech segme
   debug_assert(r2.host.live_control_opens.length() == opens2, "late callback opens zero new LC connections")
   debug_assert(r2.host.live_control_sends.length() == sends2, "late callback sends zero user.command")
   let s2 = r2.over().steps
-  debug_assert(s2[s2.length() - 1].text == LC_UNCERTAIN_TEXT && s2[s2.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed, "keeps uncertain warning after late callback")
+  debug_assert(s2[s2.length() - 1].text == lc_uncertain_text() && s2[s2.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed, "keeps uncertain warning after late callback")
 }
 
 test "quick_cua live_control PR-2B R2: pre-tick workspace switch blocks prefetch, pre-start cancel keeps socket, and idle status ignored while running" {
@@ -1433,7 +1433,7 @@ test "live_control 19B: dismissed TranscriptFinal sends user.cancel without ghos
   debug_assert(
     r.q.heard_n == heard_before_drop + 1 &&
       drop_steps.length() == 1 &&
-      drop_steps[0].text == LC_INTERRUPTED_TEXT &&
+      drop_steps[0].text == lc_interrupted_text() &&
       drop_steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed,
     "transport loss during dismissed cancel triggers uncertain_halt",
   )
@@ -1455,7 +1455,7 @@ test "live_control 19B: dismissed TranscriptFinal sends user.cancel without ghos
     r2.q.heard_n == heard_before_pre + 1 &&
       r2.host.live_control_closes.contains(cid2) &&
       pre_steps.length() == 1 &&
-      pre_steps[0].text == LC_INTERRUPTED_TEXT &&
+      pre_steps[0].text == lc_interrupted_text() &&
       pre_steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed,
     "unsendable dismissed final halts and closes",
   )
@@ -1599,7 +1599,7 @@ test "live_control 20A: seal -> dismiss -> reopen same workspace drops late part
     r2.q.heard_n == heard_before + 1 &&
       r2.host.live_control_closes.contains(cid2) &&
       pre_steps.length() == 1 &&
-      pre_steps[0].text == LC_INTERRUPTED_TEXT &&
+      pre_steps[0].text == lc_interrupted_text() &&
       pre_steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed,
     "reopened unstarted cancelled final fails closed",
   )
@@ -1726,7 +1726,7 @@ test "live_control 20A R2: scoped idle settles superseded cmdA for 15s dismiss a
       ru.host.live_control_closes.contains(cidu) &&
         ru.q.heard_n == heard_before_u + 1 &&
         u_steps.length() > 0 &&
-        u_steps[u_steps.length() - 1].text == LC_UNCERTAIN_TEXT,
+        u_steps[u_steps.length() - 1].text == lc_uncertain_text(),
       "outcome_unknown halts uncertain after >15s delay",
     )
   }
@@ -1872,7 +1872,7 @@ test "live_control 20A R4: pending targeted cancel blocks 15s idle close and dis
       ru.host.live_control_closes.contains(cidu) &&
         ru.q.heard_n == heard_u + 1 &&
         u_steps.length() > 0 &&
-        u_steps[u_steps.length() - 1].text == LC_UNCERTAIN_TEXT,
+        u_steps[u_steps.length() - 1].text == lc_uncertain_text(),
       "C outcome_unknown halts uncertain while dismissed with no displayed cmd",
     )
   }
@@ -1933,7 +1933,7 @@ test "live_control 20A R4: pending targeted cancel blocks 15s idle close and dis
     rnu.host.live_control_closes.contains(cidnu) &&
       rnu.q.heard_n == heard_nu + 1 &&
       nu_steps.length() > 0 &&
-      nu_steps[nu_steps.length() - 1].text == LC_UNCERTAIN_TEXT,
+      nu_steps[nu_steps.length() - 1].text == lc_uncertain_text(),
     "rnu step(C, unknown) halts uncertain after disarming 15s",
   )
 }

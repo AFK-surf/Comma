@@ -1,6 +1,55 @@
 defmodule Comma.EmailDeliveryTest do
   use SystemsClock.Case, async: false
 
+  test "Chinese codes keep purpose-specific warnings, expiration and escaped HTML" do
+    for purpose <-
+          ~w(email_login google_link apple_link ssh_enrollment account_deletion email_change_current email_change_new collaboration_guest) do
+      message = Comma.EmailDelivery.render(purpose, "<123456>", %{"locale" => "zh-Hans"})
+      assert message.html =~ ~s(lang="zh-Hans")
+      assert message.html =~ "&lt;123456&gt;"
+      assert message.text =~ "15 分钟"
+      assert message.text =~ "联系邮箱"
+      refute message.html =~ "Contact "
+      refute message.html =~ "Hi,"
+    end
+
+    ssh = Comma.EmailDelivery.render("ssh_enrollment", "123456", %{locale: "zh", ttl_seconds: 90})
+    assert ssh.text =~ "访问你的账号"
+    assert ssh.html =~ "90 秒"
+  end
+
+  test "Apple link codes warn recipients to use them only for a link they started" do
+    for {locale, subject, warning} <- [
+          {"en", "Confirm your Apple account link",
+           "Use this code only if you started linking Apple to your Comma account."},
+          {"zh-CN", "确认关联 Apple 账号", "仅在你主动将 Apple 账号关联到 Comma 时使用此验证码。"}
+        ] do
+      message = Comma.EmailDelivery.render("apple_link", "123456", %{locale: locale})
+      assert message.subject == subject
+      assert message.text =~ warning
+      assert message.html =~ warning
+    end
+  end
+
+  test "localized invitations escape the host and task in the preheader" do
+    notice =
+      Comma.EmailDelivery.invitation(%{
+        host: %{name: "<Lin>", email: "lin@example.com"},
+        task_title: "<plan>",
+        body: "一起协作",
+        hint: "请查看收件箱",
+        action: "查看邀请",
+        url: "https://example.com",
+        locale: "zh-CN"
+      })
+
+    assert notice.subject =~ "邀请你"
+    assert notice.text =~ "任务：“<plan>”"
+    assert notice.html =~ "&lt;Lin&gt;"
+    assert notice.html =~ "&lt;plan&gt;"
+    refute notice.html =~ "<plan>"
+  end
+
   setup do
     origin = SystemsRuntime.fetch_env!(:comma_web, :web_cookie_origin)
 

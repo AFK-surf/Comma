@@ -5767,595 +5767,39 @@ export const transportStatusSchema = z.object({
 export type NativeTransportStatus = z.infer<typeof transportStatusSchema>;
 
 export const computeNodeStatusSchema = z.enum([
-  "not_set",
-  "processing",
+  "disabled",
+  "preparing",
+  "migrating",
   "ready",
-  "stopped",
-  "action_required",
-  "removed",
+  "error",
 ]);
 
-export const computeNodeOperationSchema = z.strictObject({
-  kind: z.enum(["configure", "repair", "drain", "remove", "rebuild", "recover"]),
-  outcome: z.enum(["pending", "succeeded", "failed", "unknown"]),
-  requestId: z.string().min(1).max(160),
-  stage: z.string().max(160).optional(),
-});
-
-export type ComputeNodeOperation = z.infer<typeof computeNodeOperationSchema>;
-
-/** Why the last operation needs attention. The renderer owns the localized text. */
-export const computeNodeProblemSchema = z.enum([
-  "setup_unknown",
-  "setup_failed",
-  "setup_handoff_expired",
-  "setup_blocked",
-  "components_failed",
-  "connection_failed",
-  "connection_retry_limit",
-  "authorization_attention",
-  "rebuild_failed",
-  "repair_failed",
-  "stop_failed",
-  "removal_failed",
-  "removal_unconfirmed",
-  "remote_revocation_unconfirmed",
-  "intent_unreadable",
-  "operation_unknown",
-  "request_blocked",
-  "operation_failed",
-  /** Automatic continuation reached its overall deadline. Retry continues the same request. */
-  "continuation_paused",
-  /** A workspace manager revoked this registration. Main does not reinstall it automatically. */
-  "registration_revoked",
-  /** The server revoked this registration without a known reason. Enable again retires it and installs a new one. */
-  "registration_invalid",
-  /** The Host rejected the server's trust material because this Mac's clock differs from the server. */
-  "clock_skew",
-  /** The Host rejected the server's trust material because its identity did not match. */
-  "identity_mismatch",
-  /** The Host preflight found too little free disk space. See `diskRequirement`. */
-  "insufficient_disk",
-  /** The Host must update first, and the update would interrupt running work. */
-  "host_update_interrupts_work",
-  /** The Host must update first, and the selected version cannot open this Mac's local data. */
-  "target_older_than_data",
-  /** The Host cannot start because its local data needs a migration that it cannot make. */
-  "local_data_migration",
-  /** The person uninstalled the Host. Setup waits for their reinstall (`update_host`). */
-  "host_uninstalled",
-  "comma_update_required",
-  "service_update_required",
-]);
-
-export type ComputeNodeProblem = z.infer<typeof computeNodeProblemSchema>;
+export type ComputeNodeStatus = z.infer<typeof computeNodeStatusSchema>;
 
 export const computeNodeStateSchema = z.strictObject({
-  currentRequest: z
-    .object({
-      requestId: z.string(),
-      kind: z.enum(["configure", "drain", "remove", "repair", "rebuild", "recover"]),
-    })
-    .optional(),
-  primaryAction: z
-    .enum(["continue", "recover", "remove", "update_host", "check_status"])
-    .optional(),
-  preparation: z
-    .strictObject({
-      source: z.enum(["download", "local"]),
-      location: z.string(),
-      instance: z.string(),
-      phase: z.enum([
-        "idle",
-        "checking",
-        "downloading",
-        "extracting",
-        "building",
-        "installing",
-        "ready",
-        "failed",
-      ]),
-      /** The last failed attempt's error, kept until the next attempt starts. */
-      error: z.string().min(1).max(4096).optional(),
-    })
-    .optional(),
-  confirmationId: z.string().min(1).max(160).optional(),
-  bindingWorkspaceId: z.string().min(1).max(160).optional(),
-  bindingRegistrationId: z.string().min(1).max(160).optional(),
-  bindingRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
-  observedAt: z.string().optional(),
-  observationFresh: z.boolean().optional(),
-  remoteRevocationConfirmed: z.boolean().optional(),
-  canAbandonRequest: z.boolean().optional(),
-  issue: z
-    .enum([
-      "unsupported",
-      "preparation_failed",
-      "connection",
-      "authorization",
-      "enable_incomplete",
-      "operation_unknown",
-      "needs_attention",
-      "removal_incomplete",
-      "shell_initialization_pending",
-      "authorization_unavailable",
-      "capability_missing",
-      "comma_update_required",
-      "service_update_required",
-      "revoked",
-      "insufficient_disk",
-      "host_update_required",
-      "local_data_migration",
-      "local_record_unreadable",
-      "retry_budget_exhausted",
-    ])
-    .optional(),
-  /**
-   * The actions for `issue`. `update_host` calls `maintainHost`
-   * with update/preserve (reinstall/preserve when the Host is not installed). `reinstall_reset` calls `maintainHost` with reinstall/reset (Main confirms it natively).
-   */
-  recoveryActions: z
-    .array(
-      z.enum([
-        "continue_enable",
-        "check_status",
-        "finish_remove",
-        "reset_local_record",
-        "update_host",
-        "reinstall_reset",
-      ])
-    )
-    .optional(),
-  /** When automatic continuation of the current operation gives up (ISO time), while `status` is processing. */
-  deadlineAt: z.string().max(64).optional(),
-  /** The free disk space the Host preflight requires, with `problem: "insufficient_disk"`. */
-  diskRequirement: z
-    .strictObject({
-      requiredBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-      availableBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-    })
-    .optional(),
-  desiredEnabled: z.boolean(),
-  eligibility: z.strictObject({
-    eligible: z.boolean(),
-    reason: z.string().min(1).optional(),
-  }),
-  observed: z.strictObject({
-    connector: z.enum(["absent", "stopped", "ready", "degraded"]),
-    host: z.enum(["absent", "stopped", "ready", "degraded"]),
-    readability: z.enum(["readable", "unreadable"]),
-    salix: z.enum(["unregistered", "enrolling", "ready", "degraded", "revoked"]),
-  }),
-  operation: computeNodeOperationSchema.optional(),
-  facets: z.strictObject({
-    admission: z.enum(["accepting", "draining", "closed"]),
-    connection: z.enum(["disconnected", "connecting", "connected", "degraded"]),
-    installationHealth: z.enum(["absent", "installing", "healthy", "degraded"]),
-    runtimeReadiness: z.enum(["unavailable", "starting", "ready", "degraded"]),
-    workActivity: z.enum(["idle", "active", "unknown"]),
-  }),
-  problem: computeNodeProblemSchema.optional(),
-  /** The raw error text behind `problem`, for diagnostics only. */
-  problemDetail: z.string().min(1).max(4096).optional(),
-  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   status: computeNodeStatusSchema,
+  eligible: z.boolean(),
+  desiredEnabled: z.boolean(),
+  downloadPercent: z.number().int().min(0).max(100).optional(),
+  usedBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  errorReason: z.string().min(1).max(512).optional(),
+  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
 });
 
 export type ComputeNodeState = z.infer<typeof computeNodeStateSchema>;
 
 export const computeNodeConfigureInputSchema = z.strictObject({
   desiredEnabled: z.boolean(),
-  workspaceId: z.string().min(1).max(160).optional(),
 });
 
 export type ComputeNodeConfigureInput = z.infer<typeof computeNodeConfigureInputSchema>;
 
 const unavailableComputeNodeState: ComputeNodeState = {
+  status: "disabled",
+  eligible: false,
   desiredEnabled: false,
-  eligibility: {
-    eligible: false,
-    reason: "Compute node is unavailable in this runtime.",
-  },
-  observed: {
-    connector: "absent",
-    host: "absent",
-    readability: "readable",
-    salix: "unregistered",
-  },
-  facets: {
-    admission: "closed",
-    connection: "disconnected",
-    installationHealth: "absent",
-    runtimeReadiness: "unavailable",
-    workActivity: "unknown",
-  },
   revision: 1,
-  status: "action_required",
 };
-
-const localComputeByteCount = z
-  .string()
-  .max(20)
-  .regex(/^(0|[1-9][0-9]*)$/)
-  .refine((value) => BigInt(value) <= 18446744073709551615n);
-
-export const hostMaintenanceInputSchema = z
-  .strictObject({
-    action: z.enum(["update", "reinstall", "uninstall"]),
-    dataPolicy: z.enum(["preserve", "reset"]),
-    force: z.boolean().optional(),
-  })
-  .superRefine(({ action, dataPolicy, force }, context) => {
-    if (action === "update" && dataPolicy !== "preserve")
-      context.addIssue({
-        code: "custom",
-        path: ["dataPolicy"],
-        message: "Update must preserve data.",
-      });
-    if (force !== undefined && (action !== "reinstall" || dataPolicy !== "reset"))
-      context.addIssue({
-        code: "custom",
-        path: ["force"],
-        message: "Force requires a reset reinstall.",
-      });
-  });
-export type HostMaintenanceInput = z.infer<typeof hostMaintenanceInputSchema>;
-/** The lifecycle owner also accepts IDs from other Host maintenance clients. */
-export const hostMaintenanceRequestIdSchema = z
-  .string()
-  .regex(/^[A-Za-z0-9_-]{1,128}$/);
-
-export const hostMaintenanceStateSchema = z.strictObject({
-  preparationPhase: computeNodeStateSchema.shape.preparation
-    .unwrap()
-    .shape.phase.optional(),
-  installation: z.enum(["installed", "not_installed", "unreadable"]),
-  installedReleaseId: z.string().max(200).optional(),
-  selectedReleaseId: z.string().max(200).optional(),
-  updateAvailable: z.boolean(),
-  operation: z
-    .strictObject({
-      requestId: hostMaintenanceRequestIdSchema,
-      action: z.enum(["update", "reinstall", "uninstall"]),
-      dataPolicy: z.enum(["preserve", "reset"]),
-      phase: z.enum([
-        "preparing",
-        "stopping",
-        "installing",
-        "removing",
-        "checking",
-        "completed",
-        "failed",
-      ]),
-      /** Only Main can continue an intent confirmed and saved by this client. */
-      canResume: z.boolean().optional(),
-      outcome: z.enum(["pending", "failed", "succeeded"]),
-      /** The step at which a failed request stopped. The renderer shows it and its localized reason. */
-      failedPhase: z
-        .enum(["preparing", "stopping", "installing", "removing", "checking"])
-        .optional(),
-      problem: z.string().max(2000).optional(),
-      /**
-       * `host_start_failed`: the Host cannot start after this request, and Main's automatic recovery has no step
-       * left. `target_older_than_data`: the Host's preflight refused this Mac's data, so the same request fails
-       * again. The action for both is a confirmed reinstall/reset.
-       */
-      failureCode: z
-        .enum([
-          "host_start_failed",
-          "target_older_than_data",
-          "prepare_failed",
-          "confirmation_required",
-          "maintenance_rejected",
-          "outcome_unknown",
-        ])
-        .optional(),
-    })
-    .optional(),
-  /**
-   * Main erased this Mac's local compute data and reinstalled the Host to recover stuck maintenance. The renderer
-   * shows it as one information line.
-   */
-  automaticReset: z.literal(true).optional(),
-  /** The installed Host cannot start on this Mac's local data. The action is a confirmed reinstall/reset. */
-  hostStartFailure: z
-    .enum(["STATE_SCHEMA_INCOMPATIBLE", "STATE_MIGRATION_FAILED"])
-    .optional(),
-  /** Main could not read its saved maintenance record. */
-  recordUnreadable: z.boolean().optional(),
-  /** A confirmed regular reset or uninstall could not proceed. */
-  forceRecoveryRecommended: z.literal(true).optional(),
-});
-export type HostMaintenanceState = z.infer<typeof hostMaintenanceStateSchema>;
-const hostMaintenanceFallback: HostMaintenanceState = {
-  installation: "unreadable",
-  selectedReleaseId: "unavailable",
-  updateAvailable: false,
-};
-export const hostMaintenanceStateCapability = defineNativeCapability({
-  bridge: { method: "hostMaintenanceState", namespace: "computeNode" },
-  channel: "comma:compute-node:host-maintenance-state",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "hostMaintenanceState",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.hostMaintenanceState",
-  input: z.void(),
-  output: hostMaintenanceStateSchema,
-  mock: hostMaintenanceFallback,
-  webFallback: hostMaintenanceFallback,
-  permission: "compute-node.read",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Reads local component version and the durable shared Host maintenance receipt without cloud credentials.",
-});
-export const maintainHostCapability = defineNativeCapability({
-  bridge: { method: "maintainHost", namespace: "computeNode" },
-  channel: "comma:compute-node:maintain-host",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "maintainHost",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.maintainHost",
-  input: hostMaintenanceInputSchema,
-  output: hostMaintenanceStateSchema,
-  mock: hostMaintenanceFallback,
-  webFallback: hostMaintenanceFallback,
-  permission: "compute-node.write",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Main confirms the complete shared Host scope and data policy in a trusted native dialog; renderer input cannot authorize deletion.",
-});
-export const resumeHostMaintenanceCapability = defineNativeCapability({
-  bridge: { method: "resumeHostMaintenance", namespace: "computeNode" },
-  channel: "comma:compute-node:resume-host-maintenance",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "resumeHostMaintenance",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.resumeHostMaintenance",
-  input: z.strictObject({ requestId: z.string().uuid() }),
-  output: hostMaintenanceStateSchema,
-  mock: hostMaintenanceFallback,
-  webFallback: hostMaintenanceFallback,
-  permission: "compute-node.write",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Continues only Main's original confirmed shared Host maintenance request and data policy, even without cloud login.",
-});
-
-export const localComputeEnvironmentSchema = z.strictObject({
-  key: z.string().min(1).max(200),
-  label: z.string().max(80),
-  origin: z.enum(["local", "remote"]),
-  state: z.enum(["unknown", "observed_active", "retired", "vm_stopped"]),
-  privateDiskBytes: localComputeByteCount.optional(),
-  sampledAt: z.string().optional(),
-  canDisposeLocal: z.boolean(),
-  disposalScope: z
-    .strictObject({
-      key: z.string().min(1).max(200),
-      label: z.string().max(80),
-    })
-    .optional(),
-  canReadWorkloads: z.boolean(),
-  canOperate: z.boolean(),
-});
-export const localComputeOverviewSchema = z.strictObject({
-  availability: z.enum(["available", "unavailable", "capability_missing"]),
-  collectedAt: z.string().optional(),
-  bootId: z.string().optional(),
-  disk: z
-    .strictObject({
-      usedBytes: localComputeByteCount,
-      capacityBytes: localComputeByteCount,
-      importReservationBytes: localComputeByteCount,
-      imageRuntimeBytes: localComputeByteCount.optional(),
-      buildCacheBytes: localComputeByteCount.optional(),
-      privateBytes: localComputeByteCount.optional(),
-      otherBytes: localComputeByteCount.optional(),
-      breakdownSampledAt: z.string().optional(),
-    })
-    .optional(),
-  environments: z.array(localComputeEnvironmentSchema).max(32),
-  nextCursor: z.string().optional(),
-  disposal: z
-    .strictObject({
-      requestId: z.string().uuid(),
-      operationId: z.string().optional(),
-      outcome: z.enum(["pending", "completed", "unknown", "superseded"]),
-      resetRequestId: z.string().uuid().optional(),
-    })
-    .optional(),
-});
-export type LocalComputeOverview = z.infer<typeof localComputeOverviewSchema>;
-export const localComputeDisposalResultSchema = z.strictObject({
-  outcome: z.enum(["cancelled", "pending", "completed", "unknown", "superseded"]),
-  resetRequestId: z.string().uuid().optional(),
-  requestId: z.string().optional(),
-  operationId: z.string().optional(),
-});
-export type LocalComputeDisposalResult = z.infer<
-  typeof localComputeDisposalResultSchema
->;
-export const localComputeOverviewCapability = defineNativeCapability({
-  bridge: { method: "localOverview", namespace: "computeNode" },
-  channel: "comma:compute-node:local-overview",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "localOverview",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.localOverview",
-  input: z.strictObject({
-    cursor: z.string().max(200).optional(),
-    workspaceId: z.string().min(1).max(160).optional(),
-  }),
-  output: localComputeOverviewSchema,
-  mock: { availability: "unavailable", environments: [] },
-  webFallback: { availability: "unavailable", environments: [] },
-  permission: "compute-node.read",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Reads a bounded local disk and environment summary without cloud content or credentials.",
-});
-export const localComputeDisposeCapability = defineNativeCapability({
-  bridge: { method: "disposeLocal", namespace: "computeNode" },
-  channel: "comma:compute-node:dispose-local",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "disposeLocal",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.disposeLocal",
-  input: z.strictObject({ key: z.string().min(1).max(200) }),
-  output: localComputeDisposalResultSchema,
-  mock: { outcome: "cancelled" },
-  webFallback: { outcome: "cancelled" },
-  permission: "compute-node.write",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Requests Main's exact local disposal preview and trusted native confirmation. Renderer input cannot confirm deletion.",
-});
-
-export const localComputeResumeCapability = defineNativeCapability({
-  bridge: { method: "resumeLocalDisposal", namespace: "computeNode" },
-  channel: "comma:compute-node:resume-local-disposal",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "resumeLocalDisposal",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.resumeLocalDisposal",
-  input: z.strictObject({ requestId: z.string().uuid() }),
-  output: localComputeDisposalResultSchema,
-  mock: { outcome: "unknown" },
-  webFallback: { outcome: "unknown" },
-  permission: "compute-node.write",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Continues only Main's original persisted exact local disposal receipt. It cannot select another target.",
-});
-
-export const computeRecoveryCandidatesSchema = z.strictObject({
-  confirmationId: z.string().min(1).max(160),
-  candidates: z
-    .array(
-      z.strictObject({
-        key: z.string().uuid(),
-        label: z.string().max(80),
-        workspaceId: z.string().max(160).optional(),
-        endpoint: z.string().max(512).optional(),
-        machine: z.string().max(80).optional(),
-      })
-    )
-    .max(32),
-  nextCursor: z.string().max(200).optional(),
-});
-export type ComputeRecoveryCandidates = z.infer<typeof computeRecoveryCandidatesSchema>;
-export const computeRecoveryCandidatesCapability = defineNativeCapability({
-  bridge: { method: "recoveryCandidates", namespace: "computeNode" },
-  channel: "comma:compute-node:recovery-candidates",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "recoveryCandidates",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.recoveryCandidates",
-  input: z.strictObject({
-    workspaceId: z.string().min(1).max(160),
-    cursor: z.string().max(200).optional(),
-  }),
-  output: computeRecoveryCandidatesSchema,
-  mock: { confirmationId: "unavailable", candidates: [] },
-  webFallback: { confirmationId: "unavailable", candidates: [] },
-  permission: "compute-node.read",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Main rechecks the current product Session and verifies original subject and fixed-purpose Host proof before exposing each recovery candidate.",
-});
-export const computeRecoverCapability = defineNativeCapability({
-  bridge: { method: "recover", namespace: "computeNode" },
-  channel: "comma:compute-node:recover",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "recover",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.recover",
-  input: z.strictObject({
-    key: z.string().uuid(),
-    confirmationId: z.string().min(1).max(160),
-  }),
-  output: computeNodeStateSchema,
-  mock: unavailableComputeNodeState,
-  webFallback: unavailableComputeNodeState,
-  permission: "compute-node.write",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Consumes only Main's verified original installation challenge under the same frozen current Session. Local disposal authority is separate.",
-});
-
-export const localComputeWorkloadsSchema = z.strictObject({
-  workloads: z
-    .array(
-      z.strictObject({
-        label: z.string().max(300),
-        state: z.string().max(80),
-        /** The Comma Device that runs it. */
-        deviceId: z.string().max(200).optional(),
-        /** Why its current generation is not ready yet; `retryable: false` needs an action. */
-        problem: z
-          .strictObject({
-            code: z.enum([
-              "capacity_unavailable",
-              "image_unavailable",
-              "runtime_instance_changed",
-              "host_unreachable",
-              "other",
-            ]),
-            retryable: z.boolean(),
-          })
-          .optional(),
-      })
-    )
-    .max(32),
-  nextCursor: z.string().max(200).optional(),
-});
-export type LocalComputeWorkloads = z.infer<typeof localComputeWorkloadsSchema>;
-export const localComputeWorkloadsCapability = defineNativeCapability({
-  bridge: { method: "localWorkloads", namespace: "computeNode" },
-  channel: "comma:compute-node:local-workloads",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "localWorkloads",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.localWorkloads",
-  input: z.strictObject({
-    key: z.string().min(1).max(200),
-    cursor: z.string().max(200).optional(),
-  }),
-  output: localComputeWorkloadsSchema,
-  mock: { workloads: [] },
-  webFallback: { workloads: [] },
-  permission: "compute-node.read",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Main rechecks current cloud read authority and exact native registration/allocation/generation mapping. Local disposal permission does not grant cloud content access.",
-});
 
 export const computeNodeStateCapability = defineNativeCapability({
   bridge: { method: "state", namespace: "computeNode" },
@@ -6373,7 +5817,7 @@ export const computeNodeStateCapability = defineNativeCapability({
   permission: "compute-node.read",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
-    "Reads Main-owned local compute node lifecycle state without exposing its credential.",
+    "Reads Main-owned managed local sandbox state without exposing any credentials.",
   webFallback: unavailableComputeNodeState,
 });
 
@@ -6409,7 +5853,7 @@ export const computeNodeConfigureCapability = defineNativeCapability({
   permission: "compute-node.write",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
-    "Configures the Main-owned local compute node lifecycle without exposing its credential to renderer code.",
+    "Enables or disables the Main-owned managed local sandbox process.",
   webFallback: unavailableComputeNodeState,
 });
 
@@ -6428,101 +5872,47 @@ export const computeNodeRefreshCapability = defineNativeCapability({
   output: computeNodeStateSchema,
   permission: "compute-node.read",
   sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Reads current local and product compute node facts without lifecycle side effects.",
+  sessionAdmissionRationale: "Refreshes managed local sandbox state and disk usage.",
   webFallback: unavailableComputeNodeState,
 });
 
-export const computeNodeContinueCapability = defineNativeCapability({
-  bridge: { method: "continue", namespace: "computeNode" },
-  channel: "comma:compute-node:continue",
+export const computeNodeClearCacheCapability = defineNativeCapability({
+  bridge: { method: "clearCache", namespace: "computeNode" },
+  channel: "comma:compute-node:clear-cache",
   handler: {
     exportName: "ComputeNodeProvider",
-    member: "continue",
+    member: "clearCache",
     module: "../../../apps/electron/src/main/modules/native/index",
     provider: "computeNode",
   },
-  id: "computeNode.continue",
+  id: "computeNode.clearCache",
   input: z.void(),
   mock: unavailableComputeNodeState,
   output: computeNodeStateSchema,
   permission: "compute-node.write",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
-    "Continues the confirmed Main-owned registration request through native execution.",
+    "Clears cached sandbox runtime files under the app data directory.",
   webFallback: unavailableComputeNodeState,
 });
 
-export const computeNodeReauthorizeCapability = defineNativeCapability({
-  bridge: { method: "reauthorize", namespace: "computeNode" },
-  channel: "comma:compute-node:reauthorize",
+export const computeNodeRetryCapability = defineNativeCapability({
+  bridge: { method: "retry", namespace: "computeNode" },
+  channel: "comma:compute-node:retry",
   handler: {
     exportName: "ComputeNodeProvider",
-    member: "reauthorize",
+    member: "retry",
     module: "../../../apps/electron/src/main/modules/native/index",
     provider: "computeNode",
   },
-  id: "computeNode.reauthorize",
-  input: z.strictObject({
-    workspaceId: z.string().min(1).max(160),
-    registrationId: z.string().min(1).max(160).nullable(),
-    bindingRevision: z.number().int().positive(),
-    confirmationId: z.string().min(1).max(160).optional(),
-  }),
+  id: "computeNode.retry",
+  input: z.void(),
   mock: unavailableComputeNodeState,
   output: computeNodeStateSchema,
   permission: "compute-node.write",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
-    "Continues the confirmed Main-owned registration request through native execution.",
-  webFallback: unavailableComputeNodeState,
-});
-
-export const computeNodeExpectedBindingSchema = z.strictObject({
-  confirmationId: z.string().min(1).max(160).optional(),
-  workspaceId: z.string().min(1).max(160),
-  registrationId: z.string().min(1).max(160).nullable(),
-  bindingRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-});
-export type ComputeNodeExpectedBinding = z.infer<
-  typeof computeNodeExpectedBindingSchema
->;
-
-export const computeNodeDrainCapability = defineNativeCapability({
-  bridge: { method: "drain", namespace: "computeNode" },
-  channel: "comma:compute-node:drain",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "drain",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.drain",
-  input: computeNodeExpectedBindingSchema.optional(),
-  mock: unavailableComputeNodeState,
-  output: computeNodeStateSchema,
-  permission: "compute-node.write",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale: "Drains the Main-owned local compute node runtime.",
-  webFallback: unavailableComputeNodeState,
-});
-
-export const computeNodeRemoveCapability = defineNativeCapability({
-  bridge: { method: "remove", namespace: "computeNode" },
-  channel: "comma:compute-node:remove",
-  handler: {
-    exportName: "ComputeNodeProvider",
-    member: "remove",
-    module: "../../../apps/electron/src/main/modules/native/index",
-    provider: "computeNode",
-  },
-  id: "computeNode.remove",
-  input: computeNodeExpectedBindingSchema.optional(),
-  mock: unavailableComputeNodeState,
-  output: computeNodeStateSchema,
-  permission: "compute-node.write",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale: "Removes the Main-owned local compute node lifecycle.",
+    "Retries starting the managed local sandbox after an error.",
   webFallback: unavailableComputeNodeState,
 });
 
@@ -9708,19 +9098,8 @@ export const nativeCapabilityRegistry = [
   computeNodeStateCapability,
   computeNodeConfigureCapability,
   computeNodeRefreshCapability,
-  computeNodeContinueCapability,
-  computeNodeReauthorizeCapability,
-  localComputeOverviewCapability,
-  localComputeDisposeCapability,
-  localComputeResumeCapability,
-  hostMaintenanceStateCapability,
-  maintainHostCapability,
-  resumeHostMaintenanceCapability,
-  computeRecoveryCandidatesCapability,
-  computeRecoverCapability,
-  localComputeWorkloadsCapability,
-  computeNodeDrainCapability,
-  computeNodeRemoveCapability,
+  computeNodeClearCacheCapability,
+  computeNodeRetryCapability,
   chatPickAttachmentsCapability,
   audioCaptureStateCapability,
   voiceCallMicrophoneCapability,

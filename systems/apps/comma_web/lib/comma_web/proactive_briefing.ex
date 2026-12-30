@@ -432,11 +432,12 @@ defmodule CommaWeb.ProactiveBriefing do
   @doc false
   def run_research(queries, env, opts) do
     # Detach timed-out reads so an in-flight OAuth refresh can finish.
-    read = fn ->
-      ProactiveResearch.run_batch(queries, env, Keyword.put(opts, :timeout_ms, :infinity))
-    end
+    timeout = Keyword.fetch!(opts, :timeout_ms)
+    deadline = SystemsClock.monotonic_time(:millisecond) + timeout
+    inner_opts = Keyword.merge(opts, timeout_ms: :infinity, deadline_ms: deadline)
+    read = fn -> ProactiveResearch.run_batch(queries, env, inner_opts) end
 
-    case run_bounded_gather(read, Keyword.fetch!(opts, :timeout_ms)) do
+    case run_bounded_gather(read, timeout) do
       {:ok, batch} ->
         batch
 

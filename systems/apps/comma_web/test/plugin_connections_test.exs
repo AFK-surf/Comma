@@ -198,6 +198,204 @@ defmodule CommaWeb.PluginConnectionsTest do
     end)
   end
 
+  test "every system product plugin has Chinese and English copy, independent of Router and custom plugins" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "catalog-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_composio_workspace!(user)
+    viewer = Map.put(user, "locale", "zh-CN")
+    {:ok, localized} = Comma.Plugins.list(viewer, %{}, workspace["id"])
+    {:ok, english} = Comma.Plugins.list(viewer, %{}, workspace["id"], locale: "en")
+    {:ok, router} = Comma.Plugins.router_catalog(workspace)
+    by_id = fn plugins -> Map.new(plugins, &{&1["id"], &1}) end
+    zh = by_id.(localized)
+    en = by_id.(english)
+    tools = by_id.(router)
+
+    ids =
+      for raw <- Salix.Control.Plugins.system_plugins(),
+          definition = Map.put(raw, "owner_scope", "system"),
+          Comma.Plugins.product_plugin?(definition),
+          do: definition["plugin_id"]
+
+    assert "feishu" in ids
+    assert zh["stillfail"]["credentialSetup"]["label"] == "连接命令"
+    assert zh["feishu"]["name"] == "飞书"
+    assert zh["lark"]["name"] == "Lark"
+
+    for id <- ids, field <- ~w(summary description) do
+      assert zh[id][field] =~ ~r/\p{Han}/u, "#{id} needs Chinese #{field}"
+      assert en[id][field] =~ ~r/[A-Za-z]/, "#{id} needs English #{field}"
+      refute en[id][field] =~ ~r/\p{Han}/u, "#{id} has Chinese in English #{field}"
+      assert tools[id][field] =~ ~r/[A-Za-z]/
+      refute tools[id][field] == zh[id][field]
+    end
+
+    for id <- ids do
+      refute en[id]["category"] =~ ~r/\p{Han}/u, "#{id} has Chinese in English category"
+      assert zh[id]["category"] == tools[id]["category"]
+
+      if tools[id]["credentialSetup"] do
+        label = en[id]["credentialSetup"]["label"]
+        assert label =~ ~r/[A-Za-z]/, "#{id} needs an English credential label"
+        refute label =~ ~r/\p{Han}/u, "#{id} has Chinese in English credential label"
+
+        assert zh[id]["credentialSetup"]["label"] =~ ~r/\p{Han}/u,
+               "#{id} needs a Chinese credential label"
+      end
+    end
+
+    for id <- ~w(feishu amap gitee wecom-msg) do
+      assert en[id]["category"] == "China Services"
+      assert tools[id]["category"] == "中国服务"
+    end
+
+    assert en["gitee"]["credentialSetup"]["label"] == "Personal Access Token"
+    assert zh["gitee"]["credentialSetup"]["label"] == "私人令牌"
+    assert tools["gitee"]["credentialSetup"]["label"] == "私人令牌"
+
+    custom = composio_plugin_id()
+    assert zh[custom] == en[custom]
+    assert zh[custom]["description"] == "Custom messaging integration."
+
+    for scope <- ~w(group tenant) do
+      definition = %{"owner_scope" => scope, "plugin_id" => "github"}
+      assert Comma.Plugins.Localization.project(en[custom], definition, "zh-CN") == en[custom]
+
+      definition = %{"owner_scope" => scope, "plugin_id" => "gitee"}
+      plugin = %{"category" => "中国服务", "credentialSetup" => %{"label" => "自定义"}}
+      assert Comma.Plugins.Localization.project(plugin, definition, "en") == plugin
+
+      assert Comma.Plugins.Localization.project_credential_setup(
+               plugin["credentialSetup"],
+               definition,
+               "en"
+             ) == plugin["credentialSetup"]
+    end
+
+    assert {:ok, installed} =
+             Comma.Plugins.install(user, %{}, workspace["id"], "github", locale: "zh-CN")
+
+    assert installed["summary"] == zh["github"]["summary"]
+  end
+
+  test "credential prompts follow the viewer locale for hosted services and X" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "credentials-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_composio_workspace!(user)
+
+    for {id, en, zh} <- [
+          {"gitee", "Personal Access Token", "私人令牌"},
+          {"x-twitter", "App-only Bearer Token", "应用访问令牌"}
+        ],
+        {locale, label} <- [{"en", en}, {"zh-CN", zh}] do
+      viewer = Map.put(user, "locale", locale)
+      assert {:ok, result} = PluginConnections.install(viewer, %{}, workspace["id"], id)
+      assert result["configuration"]["label"] == label
+      assert result["plugin"]["credentialSetup"]["label"] == label
+    end
+  end
+
+  test "Colab install and reauthorization prompts use the viewer's language" do
+    alias CommaWeb.TestSupport.ColabOAuth
+
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "colab-label-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    {:ok, session} = Comma.Accounts.create_session(user["id"])
+    workspace = create_ready_workspace!(user)
+    id = workspace["id"]
+    previous = SystemsRuntime.get_env(:salix_agent, :colab_oauth)
+
+    on_exit(fn ->
+      restore_env(:salix_agent, :colab_oauth, previous)
+      ColabOAuth.cleanup_colab_tables(workspace["salix_tenant_id"], workspace["default_group_id"])
+    end)
+
+    ColabOAuth.configure_colab_oauth(
+      ColabOAuth.default_plug(scope: "openid https://www.googleapis.com/auth/userinfo.email")
+    )
+
+    viewers = [
+      {Map.put(user, "locale", "en"), "Authorization code",
+       "Google Colab permission was not granted. Sign in again and approve the requested permissions.",
+       "Sign in with lin@example.com to reconnect this Google Colab account, or remove the plugin first to switch accounts."},
+      {Map.put(user, "locale", "zh-CN"), "授权码", "未授予 Google Colab 权限，请重新登录并同意请求的权限。",
+       "请使用 lin@example.com 登录以重新连接此 Google Colab 账号，或先移除该插件后再切换账号。"}
+    ]
+
+    attempts =
+      for {viewer, label, missing_scope, _} <- viewers do
+        assert {:ok, result} = PluginConnections.install(viewer, session, id, "google-colab")
+        assert result["configuration"]["label"] == label
+        assert result["plugin"]["credentialSetup"] == nil
+
+        assert {:ok, retry} =
+                 PluginConnections.install(
+                   viewer,
+                   session,
+                   id,
+                   "google-colab",
+                   colab_submission(result)
+                 )
+
+        assert %{"label" => ^label, "error" => ^missing_scope} = retry["configuration"]
+        retry
+      end
+
+    ColabOAuth.configure_colab_oauth(ColabOAuth.default_plug(email: "lin@example.com"))
+
+    assert {:ok, _} =
+             PluginConnections.install(
+               user,
+               session,
+               id,
+               "google-colab",
+               colab_submission(List.last(attempts))
+             )
+
+    ColabOAuth.configure_colab_oauth(
+      ColabOAuth.default_plug(sub: "sub-other", email: "other@example.com")
+    )
+
+    for {viewer, label, _, wrong_account} <- viewers do
+      assert {:ok, result} =
+               PluginConnections.reauthorize(viewer, session, id, "google-colab", %{})
+
+      assert result["configuration"]["label"] == label
+
+      assert {:ok, retry} =
+               PluginConnections.reauthorize(
+                 viewer,
+                 session,
+                 id,
+                 "google-colab",
+                 colab_submission(result)
+               )
+
+      assert %{"label" => ^label, "error" => ^wrong_account} = retry["configuration"]
+    end
+  end
+
+  defp colab_submission(%{"configuration" => config}) do
+    state = URI.decode_query(URI.parse(config["helpUrl"]).query)["state"]
+
+    redirect =
+      "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/test&state=#{state}"
+
+    %{
+      "attempt_id" => config["attemptId"],
+      "config_values" => %{"GOOGLE_COLAB_AUTH_CODE" => redirect}
+    }
+  end
+
   test "a sole owner's every connected mailbox is read once, also one the Router connected" do
     {:ok, user} =
       Comma.Accounts.create_user(%{
@@ -1547,6 +1745,7 @@ defmodule CommaWeb.PluginConnectionsTest do
         workspace["default_group_id"],
         %{
           "name" => "Test messaging",
+          "description" => "Custom messaging integration.",
           "owner_scope" => "group",
           "setup" => %{
             "type" => "integration",

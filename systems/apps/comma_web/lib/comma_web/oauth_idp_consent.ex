@@ -368,7 +368,7 @@ defmodule CommaWeb.OauthIdpConsent do
       })
 
     render_consent(conn, %{
-      client_name: client_display_name(authorization.client),
+      client: authorization.client,
       user: user,
       redirect_uri: request.redirect_uri,
       redirect_host: URI.parse(request.redirect_uri).host,
@@ -618,13 +618,18 @@ defmodule CommaWeb.OauthIdpConsent do
 
   defp render_consent(conn, assigns) do
     user = assigns.user
-    client_name = assigns.client_name
+    zh = Comma.Locale.zh?(Comma.Locale.resolve(user, conn))
+    client_name = client_display_name(assigns.client, zh)
 
     html =
       consent_template(%{
+        lang: escape(if zh, do: "zh-Hans", else: "en"),
         client_name: escape(client_name),
         client_initial: escape(initial(client_name)),
-        user_name: escape(user["name"] || "#{brand_name(conn)} user"),
+        user_name:
+          escape(
+            user["name"] || if(zh, do: "#{brand_name(conn)} 用户", else: "#{brand_name(conn)} user")
+          ),
         user_initial: escape(initial(user["name"] || user["email"] || "?")),
         user_email: escape(user["email"] || ""),
         redirect_host: escape(assigns.redirect_host || ""),
@@ -639,11 +644,17 @@ defmodule CommaWeb.OauthIdpConsent do
 
   defp render_forbidden_session(conn) do
     brand = brand_name(conn)
+    zh = Comma.Locale.zh?(CommaWeb.PageLocale.resolve(conn))
 
     render_error(conn, :invalid,
-      title: "This session can’t authorize apps",
+      zh: zh,
+      title: if(zh, do: "当前会话无法授权应用", else: "This session can’t authorize apps"),
       body:
-        "Signing in to another app requires a regular #{brand} login session. Sign in to #{brand} yourself, then start again from the app.",
+        if(zh,
+          do: "登录其他应用需要使用普通的 #{brand} 登录会话。请本人登录 #{brand}，然后返回原应用重新开始。",
+          else:
+            "Signing in to another app requires a regular #{brand} login session. Sign in to #{brand} yourself, then start again from the app."
+        ),
       error_code: "restricted_session",
       status: 403
     )
@@ -651,11 +662,17 @@ defmodule CommaWeb.OauthIdpConsent do
 
   defp render_restricted_email(conn) do
     brand = brand_name(conn)
+    zh = Comma.Locale.zh?(CommaWeb.PageLocale.resolve(conn))
 
     render_error(conn, :invalid,
-      title: "This account can’t sign in to other apps",
+      zh: zh,
+      title: if(zh, do: "此账号无法登录其他应用", else: "This account can’t sign in to other apps"),
       body:
-        "#{brand} accounts with this email address can’t be used to sign in to other apps. Sign in to #{brand} with a different email address, then start again from the app.",
+        if(zh,
+          do: "使用此邮箱的 #{brand} 账号无法登录其他应用。请使用其他邮箱登录 #{brand}，然后返回原应用重新开始。",
+          else:
+            "#{brand} accounts with this email address can’t be used to sign in to other apps. Sign in to #{brand} with a different email address, then start again from the app."
+        ),
       error_code: "restricted_email",
       status: 403
     )
@@ -663,11 +680,17 @@ defmodule CommaWeb.OauthIdpConsent do
 
   defp render_login_required(conn) do
     brand = brand_name(conn)
+    zh = Comma.Locale.zh?(CommaWeb.PageLocale.resolve(conn))
 
     render_error(conn, :error,
-      title: "Sign in to #{brand} first",
+      zh: zh,
+      title: if(zh, do: "请先登录 #{brand}", else: "Sign in to #{brand} first"),
       body:
-        "You need an active #{brand} session to continue. Sign in to #{brand}, then start again from the app you came from.",
+        if(zh,
+          do: "你需要先登录 #{brand} 才能继续。登录后请返回原应用重新开始。",
+          else:
+            "You need an active #{brand} session to continue. Sign in to #{brand}, then start again from the app you came from."
+        ),
       error_code: "login_required",
       status: 401
     )
@@ -675,10 +698,16 @@ defmodule CommaWeb.OauthIdpConsent do
 
   @doc false
   def render_error(conn, kind, overrides \\ []) do
-    copy = error_copy(kind, brand_name(conn))
+    zh =
+      Keyword.get_lazy(overrides, :zh, fn ->
+        Comma.Locale.zh?(CommaWeb.PageLocale.resolve(conn))
+      end)
+
+    copy = error_copy(kind, brand_name(conn), zh)
 
     html =
       error_template(%{
+        lang: escape(if zh, do: "zh-Hans", else: "en"),
         icon: kind,
         title: escape(Keyword.get(overrides, :title, copy.title)),
         body: escape(Keyword.get(overrides, :body, copy.body)),
@@ -690,40 +719,52 @@ defmodule CommaWeb.OauthIdpConsent do
     send_html(conn, Keyword.get(overrides, :status, copy.status), html)
   end
 
-  defp error_copy(:expired, _brand) do
+  defp error_copy(:expired, _brand, zh) do
     %{
-      title: "This sign-in request is no longer valid",
+      title: if(zh, do: "此登录请求已失效", else: "This sign-in request is no longer valid"),
       body:
-        "This sign-in request expired or was already used. Go back to the app and start signing in again.",
+        if(zh,
+          do: "此登录请求已过期或已使用。请返回原应用重新登录。",
+          else:
+            "This sign-in request expired or was already used. Go back to the app and start signing in again."
+        ),
       error_code: "authorization_request_expired",
       status: 400
     }
   end
 
-  defp error_copy(:invalid, _brand) do
+  defp error_copy(:invalid, _brand, zh) do
     %{
-      title: "This sign-in request isn’t valid",
+      title: if(zh, do: "登录请求无效", else: "This sign-in request isn’t valid"),
       body:
-        "The app sent an invalid sign-in request. Go back and try again — if this keeps happening, contact the app’s developer.",
+        if(zh,
+          do: "应用发送了无效的登录请求。请返回原应用重试。如果问题仍然存在，请联系应用开发者。",
+          else:
+            "The app sent an invalid sign-in request. Go back and try again — if this keeps happening, contact the app’s developer."
+        ),
       error_code: "invalid_request",
       status: 400
     }
   end
 
-  defp error_copy(:denied, _brand) do
+  defp error_copy(:denied, _brand, zh) do
     %{
-      title: "Sign-in canceled",
-      body: "Nothing was shared. You can close this tab.",
+      title: if(zh, do: "已取消登录", else: "Sign-in canceled"),
+      body: if(zh, do: "未共享任何信息。你可以关闭此标签页。", else: "Nothing was shared. You can close this tab."),
       error_code: "access_denied",
       status: 200
     }
   end
 
-  defp error_copy(:error, brand) do
+  defp error_copy(:error, brand, zh) do
     %{
-      title: "Something went wrong",
+      title: if(zh, do: "出错了", else: "Something went wrong"),
       body:
-        "#{brand} couldn’t process this sign-in. Go back to the app and try again in a moment.",
+        if(zh,
+          do: "#{brand} 暂时无法处理此次登录。请返回原应用，稍后重试。",
+          else:
+            "#{brand} couldn’t process this sign-in. Go back to the app and try again in a moment."
+        ),
       error_code: "server_error",
       status: 500
     }
@@ -838,11 +879,11 @@ defmodule CommaWeb.OauthIdpConsent do
   end
 
   @doc false
-  def client_display_name(client) do
+  def client_display_name(client, zh \\ false) do
     name = String.trim(to_string(client.name || ""))
 
     cond do
-      name == "" -> "This app"
+      name == "" -> if(zh, do: "此应用", else: "This app")
       String.length(name) > @client_name_limit -> String.slice(name, 0, @client_name_limit) <> "…"
       true -> name
     end

@@ -10,6 +10,7 @@ host_shim = { workspace = true }
 zstd = { workspace = true }
 fs = { workspace = true }
 ioerr = { workspace = true }
+rand = { workspace = true }
 
 [link.test.windows]
 c_sources = [

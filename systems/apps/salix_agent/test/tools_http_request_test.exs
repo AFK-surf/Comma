@@ -245,6 +245,33 @@ defmodule SalixAgent.ToolsHttpRequestTest do
   end
 
   describe "destination policy" do
+    test "each address gets only the time left after earlier attempts" do
+      SystemsClock.manual()
+      on_exit(fn -> SystemsClock.reset() end)
+
+      dial = fn address, timeout ->
+        send(self(), {:dial, address, timeout})
+        SystemsClock.advance(800)
+        {:error, :closed}
+      end
+
+      deadline = SystemsClock.monotonic_time(:millisecond) + 1_200
+
+      assert {:error, %Mint.TransportError{reason: :timeout}} =
+               HttpRequest.connect_addresses([:first, :second, :third], deadline, dial)
+
+      assert_received {:dial, :first, 1_200}
+      assert_received {:dial, :second, 400}
+      refute_received {:dial, :third, _}
+
+      deadline = SystemsClock.monotonic_time(:millisecond) + 30_000
+
+      assert {:ok, :first} =
+               HttpRequest.connect_addresses([:first, :second], deadline, fn address, 10_000 ->
+                 {:ok, address}
+               end)
+    end
+
     test "loopback and internal names are refused before any connection", %{base: base, ctx: ctx} do
       SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, false)
 
@@ -478,6 +505,7 @@ defmodule SalixAgent.ToolsHttpRequestTest do
     SystemsRuntime.delete_env(:salix_agent, :oauth_adapters_fn)
     prev_endpoints = SystemsRuntime.get_env(:salix_store, :oauth_endpoint_overrides)
     SystemsRuntime.delete_env(:salix_store, :oauth_endpoint_overrides)
+
     on_exit(fn ->
       restore(:salix_agent, :oauth_adapters_fn, prev_adapters)
       restore(:salix_store, :oauth_endpoint_overrides, prev_endpoints)

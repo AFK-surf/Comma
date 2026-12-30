@@ -31,6 +31,7 @@ import "comma_host"
 import "comma_net"
 import "comma_tls"
 import "comma_protocol"
+import "comma_tokens"
 import "crypto"
 import "hostapi"
 import "json"
@@ -98,6 +99,18 @@ pub fn PasskeyGens::of(self : PasskeyGens, tab : Int) -> Int {
     }
   }
   0
+}
+
+///|
+/// Reclaim a closed popup slot's generation entry while keeping `self.next` monotonic (`of(tab)` returns 0 so late
+/// events from closed tunnels with `gen >= 1` are still dropped).
+pub fn PasskeyGens::forget(self : PasskeyGens, tab : Int) -> Unit {
+  for i in 0..<self.now.length() {
+    if self.now[i].0 == tab {
+      let _ = self.now.remove(i)
+      return
+    }
+  }
 }
 
 // (one tunnel: its tab and generation, what to send, a stop, its socket's interrupt)
@@ -520,13 +533,394 @@ pub fn passkey_deliver(book : comma_host::BrowserPasskeys, gens : PasskeyGens, e
 }
 
 ///|
+/// Standalone window identifier for a browser popup's phone passkey prompt.
+pub let PASSKEY_POPUP_WHAT : String = "passkey:popup"
+
+///|
+/// Width and compact Scan-phase height of the standalone popup passkey window:
+/// `dialog_width_default` (444) × 476 (top inset traffic-light safe area [44] + bottom space_xl [16] + title [22]
+/// + space_xxs [2] + 2-line description [32] + space_lg [12] + QR [208] + 2 * tw(3) [24] + 2-line Bluetooth warning
+/// [36] + security key note [20] + space_2xl [20] + action row [36] = 472, rounded to 476); min_h 408 with
+/// `menu_scroll` keeping actions pinned.
+pub let PASSKEY_WINDOW_W : Double = comma_tokens::dialog_width_default
+
+pub let PASSKEY_WINDOW_H : Double = 476.0
+
+pub let PASSKEY_WINDOW_MIN_H : Double = 408.0
+
+///|
+/// Window spec JSON for the standalone popup passkey window: floating above login popups while Comma is active,
+/// stepping down to normal level when Comma resigns active, with `inset: true` (transparent hidden-title titlebar so
+/// light/dark surfaces stay seamless without a duplicate title bar; `"title"` is kept for macOS Window menu and
+/// accessibility), and intentionally without `"role"` so the transient QR window does not persist frame geometry in
+/// `NSUserDefaults`.
+pub fn passkey_window_spec(what : String, title : String, w : Double, h : Double, min_w : Double, min_h : Double) -> String {
+  "{\"what\":" + comma_host::json_quote(what) + ",\"title\":" + comma_host::json_quote(title) + ",\"w\":" + w.to_string() + ",\"h\":" + h.to_string() + ",\"minW\":" + min_w.to_string() + ",\"minH\":" + min_h.to_string() + ",\"inset\":true,\"level\":\"floating\",\"stepDownOnResign\":true}"
+}
+
+///|
+/// Slot encoding for a popup web view (`<= -2`), strictly disjoint from main tabs (`>= 1`) and the global Bluetooth
+/// scan slot (`-1`).
+pub fn passkey_popup_slot(view_id : Int) -> Int {
+  -(view_id + 1)
+}
+
+struct PasskeyPopup {
+  slot : Int
+  tab : Int
+  view : ui::NativeView
+}
+
+struct PasskeyHostState {
+  book : comma_host::BrowserPasskeys
+  gens : PasskeyGens
+  pages : PasskeyPages
+  popups : Array[PasskeyPopup]
+  rev : signals::Signal[(Int, Int, Int)]
+  open_window : (String, String, Double, Double, Double, Double) -> Int
+  can_fallback : () -> Bool
+  mut flush : () -> Unit
+  mut popup_wid : Int
+  mut popup_slot : Int
+  mut popup_fallback_slot : Int
+  mut popup_title : String
+}
+
+let active_passkey_host : signals::Ref[Option[PasskeyHostState]] = signals::ref_new(None)
+let passkey_close_listener_installed : signals::Ref[Bool] = signals::ref_new(false)
+
+fn install_passkey_close_listener() -> Unit {
+  if passkey_close_listener_installed.v {
+    return
+  }
+  passkey_close_listener_installed.v = true
+  ui::when_window_closed(fn(wid : Int) {
+    match active_passkey_host.v {
+      Some(h) => h.handle_window_closed(wid)
+      None => ()
+    }
+  })
+}
+
+fn PasskeyHostState::register_popup(self : PasskeyHostState, tab : Int, v : ui::NativeView) -> Unit {
+  let vid = v.id()
+  if vid <= 0 || !v.here() {
+    return
+  }
+  let slot = passkey_popup_slot(vid)
+  for i in 0..<self.popups.length() {
+    if self.popups[i].slot == slot {
+      self.popups[i] = PasskeyPopup::{ slot, tab, view: v }
+      return
+    }
+  }
+  self.popups.push(PasskeyPopup::{ slot, tab, view: v })
+}
+
+fn PasskeyHostState::find_popup(self : PasskeyHostState, slot : Int) -> Option[PasskeyPopup] {
+  for p in self.popups {
+    if p.slot == slot {
+      return Some(p)
+    }
+  }
+  None
+}
+
+fn PasskeyHostState::remove_popup(self : PasskeyHostState, slot : Int) -> Unit {
+  let keep : Array[PasskeyPopup] = []
+  for p in self.popups {
+    if p.slot != slot {
+      keep.push(p)
+    }
+  }
+  if keep.length() != self.popups.length() {
+    self.popups.clear()
+    self.popups.extend(keep)
+  }
+}
+
+fn PasskeyHostState::has_other_active_popup(self : PasskeyHostState, slot : Int) -> Bool {
+  for p in self.popups {
+    if p.slot != slot && p.view.here() {
+      match self.book.prompt(p.slot) {
+        Some(pr) if pr.phase != comma_app::BrowserPasskeyPhase::Failed => return true
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+fn PasskeyHostState::active_popup_slot(self : PasskeyHostState) -> Int {
+  // (prefer an active non-Failed prompt over a lingering Failed prompt so another popup can scan without timing out)
+  if self.popup_slot <= -2 {
+    match self.find_popup(self.popup_slot) {
+      Some(p) if p.view.here() =>
+        match self.book.prompt(p.slot) {
+          Some(pr) if pr.phase != comma_app::BrowserPasskeyPhase::Failed => return p.slot
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  for p in self.popups {
+    if p.view.here() {
+      match self.book.prompt(p.slot) {
+        Some(pr) if pr.phase != comma_app::BrowserPasskeyPhase::Failed => return p.slot
+        _ => ()
+      }
+    }
+  }
+  if self.popup_slot <= -2 {
+    match self.find_popup(self.popup_slot) {
+      Some(p) if p.view.here() && self.book.prompt(p.slot) is Some(_) => return p.slot
+      _ => ()
+    }
+  }
+  for p in self.popups {
+    if p.view.here() && self.book.prompt(p.slot) is Some(_) {
+      return p.slot
+    }
+  }
+  0
+}
+
+fn PasskeyHostState::close_popup_window(self : PasskeyHostState) -> Unit {
+  self.popup_slot = 0
+  self.popup_fallback_slot = 0
+  self.popup_title = ""
+  if self.popup_wid != 0 {
+    let wid = self.popup_wid
+    self.popup_wid = 0
+    comma_host::close_aux_window(wid)
+  }
+}
+
+fn chat_layer_alive() -> Bool {
+  match comma_app::chat_layer() {
+    Some(layer) => layer.node().alive()
+    None => false
+  }
+}
+
+fn PasskeyHostState::deliver_settled(self : PasskeyHostState, settled : Array[comma_host::PasskeySettled]) -> Unit {
+  for s in settled {
+    match passkey_settle_script(self.pages, s) {
+      Some(js) =>
+        if s.tab > 0 {
+          match browser_view_of(s.tab) {
+            Some(v) => v.view.script(js)
+            None => ()
+          }
+        } else if s.tab <= -2 {
+          match self.find_popup(s.tab) {
+            Some(p) if p.view.here() => p.view.script(js)
+            _ => ()
+          }
+        }
+      None => ()
+    }
+  }
+}
+
+fn PasskeyHostState::sync_popup_window(self : PasskeyHostState) -> Unit {
+  let prev_slot = self.popup_slot
+  let slot = self.active_popup_slot()
+  self.popup_slot = slot
+  if slot == 0 {
+    self.close_popup_window()
+    return
+  }
+  if !hostapi::windows_in_process() {
+    if (self.can_fallback)() {
+      self.popup_fallback_slot = slot
+    } else {
+      hostapi::log("[browser-passkeys] no in-process window support and chat layer unavailable; dismissing popup passkey request")
+      self.popup_fallback_slot = 0
+      self.popup_slot = 0
+      self.book.dismiss(slot)
+      (self.flush)()
+    }
+    return
+  }
+  if self.popup_fallback_slot == slot {
+    if (self.can_fallback)() {
+      return
+    }
+    hostapi::log("[browser-passkeys] fallback chat layer unavailable; dismissing popup passkey request")
+    self.popup_fallback_slot = 0
+    self.popup_slot = 0
+    self.book.dismiss(slot)
+    (self.flush)()
+    return
+  }
+  if self.popup_fallback_slot != 0 {
+    self.popup_fallback_slot = 0
+  }
+  match self.book.prompt(slot) {
+    Some(p) => {
+      let title = comma_app::browser_passkey_words(p).0
+      if self.popup_wid != 0 && ui::window_shows(self.popup_wid) is Some(_) {
+        if title != self.popup_title {
+          self.popup_title = title
+          hostapi::window_set_title(self.popup_wid, title)
+        }
+        if slot != prev_slot {
+          let _ = hostapi::window_front_id(self.popup_wid)
+        }
+      } else {
+        self.popup_wid = 0
+        let wid = (self.open_window)(PASSKEY_POPUP_WHAT, title, PASSKEY_WINDOW_W, PASSKEY_WINDOW_H, PASSKEY_WINDOW_W, PASSKEY_WINDOW_MIN_H)
+        if wid > 0 {
+          self.popup_wid = wid
+          self.popup_title = title
+          hostapi::window_set_title(wid, title)
+        } else if (self.can_fallback)() {
+          self.popup_fallback_slot = slot
+        } else {
+          hostapi::log("[browser-passkeys] popup passkey window failed to open and chat layer unavailable; dismissing request")
+          self.popup_slot = 0
+          self.book.dismiss(slot)
+          (self.flush)()
+        }
+      }
+    }
+    None => self.close_popup_window()
+  }
+}
+
+fn PasskeyHostState::handle_window_closed(self : PasskeyHostState, wid : Int) -> Unit {
+  if self.popup_wid == 0 || wid != self.popup_wid {
+    return
+  }
+  self.popup_wid = 0
+  self.popup_title = ""
+  let slot = self.popup_slot
+  self.popup_slot = 0
+  if slot <= -2 && self.book.prompt(slot) is Some(_) {
+    self.book.dismiss(slot)
+    (self.flush)()
+  }
+}
+
+///|
+/// Close any open standalone popup passkey window and cancel popup requests immediately (used on reset, sign-out, and app quit).
+pub fn close_browser_passkey_window() -> Unit {
+  match active_passkey_host.v {
+    Some(h) => {
+      let closed_slots : Array[Int] = []
+      for p in h.popups {
+        closed_slots.push(p.slot)
+        h.book.close_tab(p.slot)
+        h.pages.forget_tab(p.slot)
+      }
+      h.popups.clear()
+      h.close_popup_window()
+      (h.flush)()
+      for slot in closed_slots {
+        h.gens.forget(slot)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Register a newly opened browser popup view for phone passkey proxying.
+pub fn browser_passkey_popup_opened(tab : Int, v : ui::NativeView) -> Unit {
+  match active_passkey_host.v {
+    Some(h) => h.register_popup(tab, v)
+    None => ()
+  }
+}
+
+///|
+/// Handle a page-world passkey message from a browser popup. Returns `true` only when the passkey host is installed and
+/// the platform provides host-trusted frame origins (`browser_passkey_bridged`); otherwise returns `false` so the
+/// caller falls back to `unserved`.
+pub fn browser_passkey_popup_heard(tab : Int, v : ui::NativeView, words : String, origin : String, main_frame : Bool, platform~ : Int = hostapi::platform()) -> Bool {
+  if !browser_passkey_bridged(platform) {
+    return false
+  }
+  match active_passkey_host.v {
+    Some(h) => {
+      let vid = v.id()
+      if vid <= 0 {
+        return false
+      }
+      let slot = passkey_popup_slot(vid)
+      let live = v.here() && browser_view_of(tab) is Some(_)
+      if live {
+        h.register_popup(tab, v)
+      }
+      let can_prompt = live && !h.has_other_active_popup(slot)
+      passkey_page_said(h.book, h.pages, slot, words, origin, main_frame, can_prompt)
+      (h.flush)()
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Cancel any in-flight passkey request belonging to popup `view_id` and close its standalone window if shown.
+pub fn browser_passkey_popup_closed(view_id : Int) -> Unit {
+  if view_id <= 0 {
+    return
+  }
+  match active_passkey_host.v {
+    Some(h) => {
+      let slot = passkey_popup_slot(view_id)
+      h.remove_popup(slot)
+      h.book.close_tab(slot)
+      h.pages.forget_tab(slot)
+      if h.popup_slot == slot {
+        h.close_popup_window()
+      }
+      (h.flush)()
+      h.gens.forget(slot)
+    }
+    None => ()
+  }
+}
+
+///|
 /// The browser's phone passkeys for `bridge`'s window, their tunnels on `tunnels`' thread (`passkey_tunnels_run`).
-pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv]) -> comma_host::BrowserPasskeys {
+pub fn install_browser_passkeys(
+  bridge : comma_bridge::Bridge,
+  tunnels : ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv],
+  scan? : CableScanPort,
+  open_window? : (String, String, Double, Double, Double, Double) -> Int,
+) -> comma_host::BrowserPasskeys {
+  close_browser_passkey_window()
   let book = comma_host::BrowserPasskeys::new(passkey_keys)
-  let rev = signals::signal(0)
+  let rev : signals::Signal[(Int, Int, Int)] = signals::signal((0, 0, 0))
   let gens = PasskeyGens::new()
   let pages = PasskeyPages::new()
-  let scan = native_cable_scanner()
+  let scan = match scan {
+    Some(s) => s
+    None => native_cable_scanner()
+  }
+  let open_window = match open_window {
+    Some(f) => f
+    None => fn(what : String, title : String, w : Double, h : Double, min_w : Double, min_h : Double) -> Int {
+      ui::window_open_here(passkey_window_spec(what, title, w, h, min_w, min_h))
+    }
+  }
+  let can_fallback = fn() -> Bool {
+    if !chat_layer_alive() {
+      return false
+    }
+    let sidebar_browser = signals::untracked(fn() { bridge.model.right_sidebar_open.get() && bridge.model.sidebar_tab.get() == comma_app_state::SidebarTab::Browser })
+    if sidebar_browser && browser_front[0] != 0 {
+      match book.prompt(browser_front[0]) {
+        Some(tp) if tp.phase != comma_app::BrowserPasskeyPhase::Failed => return false
+        _ => ()
+      }
+    }
+    true
+  }
+  let state = PasskeyHostState::{ book, gens, pages, popups: [], rev, open_window, can_fallback, flush: fn() { () }, popup_wid: 0, popup_slot: 0, popup_fallback_slot: 0, popup_title: "" }
   let flush = fn() {
     passkey_carry(book, gens, scan, fn(c : PasskeyTunnelCmd) {
       let _ = tunnels.send(c)
@@ -534,17 +928,31 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
     for line in book.take_log() {
       hostapi::log(line)
     }
-    // (the outcome to the document that asked, as Electron's `#settle`; none once the tab shows another)
-    for s in book.take_settled() {
-      match (browser_view_of(s.tab), passkey_settle_script(pages, s)) {
-        (Some(v), Some(js)) => v.view.script(js)
-        _ => ()
-      }
-    }
-    if book.rev() != signals::untracked(fn() { rev.get() }) {
-      rev.set(book.rev())
+    // (the outcome to the document that asked, as Electron's `#settle`; none once the tab or popup shows another)
+    state.deliver_settled(book.take_settled())
+    state.sync_popup_window()
+    let next_rev = (book.rev(), state.popup_slot, state.popup_fallback_slot)
+    if next_rev != signals::untracked(fn() { rev.get() }) {
+      rev.set(next_rev)
     }
   }
+  state.flush = flush
+  active_passkey_host.v = Some(state)
+  install_passkey_close_listener()
+  comma_host::window_kind("passkey", fn(root : view::View, _wid : Int, _what : String) {
+    comma_app::browser_passkey_window_node(root, comma_app::BrowserPasskeyPort::{
+      prompt: fn() {
+        let _ = rev.get()
+        if state.popup_slot <= -2 { book.prompt(state.popup_slot) } else { None }
+      },
+      dismiss: fn() {
+        if state.popup_slot <= -2 && book.prompt(state.popup_slot) is Some(_) {
+          book.dismiss(state.popup_slot)
+          flush()
+        }
+      },
+    })
+  })
   // (what a tab's page says: only while the tab can show its dialog does a request start)
   browser_passkey_said.clear()
   browser_passkey_said.push(fn(tab : Int, words : String, origin : String, main_frame : Bool) {
@@ -561,25 +969,60 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
   let mounted : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = ui::on_before_frame(fn() {
     book.tick(clock_monotonic_us() / 1000L)
-    // (signed out or in, or another workspace: every request ends; a closed tab's ends with it)
+    let forget_slots : Array[Int] = []
+    // (signed out or in, or another workspace: every request ends; a closed tab's or popup's ends with it)
     let now = who()
     if now != seen.v {
       seen.v = now
+      for p in state.popups {
+        forget_slots.push(p.slot)
+      }
       book.close_all()
       pages.forget_all()
+      state.popups.clear()
+      state.close_popup_window()
     } else {
-      let open = signals::untracked(fn() { bridge.model.browser_pages_all() })
-      for tab in book.tabs_asking() {
-        if !open.contains(tab) {
-          book.close_tab(tab)
+      let open_tabs = signals::untracked(fn() { bridge.model.browser_pages_all() })
+      let live_popups : Array[PasskeyPopup] = []
+      for p in state.popups {
+        if p.view.here() && open_tabs.contains(p.tab) {
+          live_popups.push(p)
+        } else {
+          forget_slots.push(p.slot)
         }
       }
-      pages.keep_only(open)
-      // (a tab gone to a document whose guard said nothing: its request ends too)
-      for tab in pages.tabs() {
-        match browser_view_of(tab) {
-          Some(v) => pages.address(book, tab, signals::untracked(fn() { v.view.page_at() }).0)
-          None => ()
+      if live_popups.length() != state.popups.length() {
+        state.popups.clear()
+        state.popups.extend(live_popups)
+      }
+      let open_slots : Array[Int] = []
+      for tab in open_tabs {
+        open_slots.push(tab)
+      }
+      for p in state.popups {
+        open_slots.push(p.slot)
+      }
+      for slot in book.tabs_asking() {
+        if !open_slots.contains(slot) {
+          book.close_tab(slot)
+          if slot <= -2 {
+            forget_slots.push(slot)
+          }
+        }
+      }
+      pages.keep_only(open_slots)
+      // (a tab or popup gone to a document whose guard said nothing: its request ends too)
+      for slot in pages.tabs() {
+        if slot > 0 {
+          match browser_view_of(slot) {
+            Some(v) => pages.address(book, slot, signals::untracked(fn() { v.view.page_at() }).0)
+            None => ()
+          }
+        } else if slot <= -2 {
+          match state.find_popup(slot) {
+            Some(p) => pages.address(book, slot, signals::untracked(fn() { p.view.page_at() }).0)
+            None => ()
+          }
         }
       }
     }
@@ -588,12 +1031,16 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
       ui::wake_now()
     }
     flush()
+    for slot in forget_slots {
+      gens.forget(slot)
+    }
     // (a request's timeouts come due without a frame of their own: one asked for while it runs)
     if book.busy() {
       ui::wake_after(250.0)
     }
     // (the dialog in the chat's layer, the tab in front's request while the sidebar shows its browser: made again
-    // when the layer is (a sign-in again makes a new one))
+    // when the layer is (a sign-in again makes a new one); falls back to popup prompt only when standalone window is
+    // unsupported or failed to open)
     match comma_app::chat_layer() {
       Some(layer) => {
         let fresh = match mounted.v {
@@ -602,14 +1049,40 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
         }
         if fresh {
           mounted.v = Some(layer.node())
+          let layer_slot = fn(tracked : Bool) -> Int {
+            let sidebar_browser = if tracked {
+              bridge.model.right_sidebar_open.get() && bridge.model.sidebar_tab.get() == comma_app_state::SidebarTab::Browser
+            } else {
+              signals::untracked(fn() { bridge.model.right_sidebar_open.get() && bridge.model.sidebar_tab.get() == comma_app_state::SidebarTab::Browser })
+            }
+            let tab_slot = if sidebar_browser && browser_front[0] != 0 { browser_front[0] } else { 0 }
+            let tab_prompt = if tab_slot != 0 { book.prompt(tab_slot) } else { None }
+            let pop_slot = if state.popup_fallback_slot <= -2 && state.popup_fallback_slot == state.popup_slot { state.popup_slot } else { 0 }
+            let pop_prompt = if pop_slot != 0 { book.prompt(pop_slot) } else { None }
+            match (tab_prompt, pop_prompt) {
+              (Some(tp), Some(pp)) =>
+                if tp.phase == comma_app::BrowserPasskeyPhase::Failed && pp.phase != comma_app::BrowserPasskeyPhase::Failed {
+                  pop_slot
+                } else {
+                  tab_slot
+                }
+              (Some(_), None) => tab_slot
+              (None, Some(_)) => pop_slot
+              (None, None) => 0
+            }
+          }
           comma_app::browser_passkey_dialog_node(layer.node(), layer, comma_app::BrowserPasskeyPort::{
             prompt: fn() {
               let _ = rev.get()
-              if bridge.model.right_sidebar_open.get() && bridge.model.sidebar_tab.get() == comma_app_state::SidebarTab::Browser && browser_front[0] != 0 { book.prompt(browser_front[0]) } else { None }
+              let s = layer_slot(true)
+              if s != 0 { book.prompt(s) } else { None }
             },
             dismiss: fn() {
-              book.dismiss(browser_front[0])
-              flush()
+              let s = layer_slot(false)
+              if s != 0 {
+                book.dismiss(s)
+                flush()
+              }
             },
           })
         }
@@ -751,6 +1224,35 @@ pub fn PasskeyPages::keep_only(self : PasskeyPages, open : Array[Int]) -> Unit {
   let kept : Array[(Int, String)] = []
   for e in self.seen {
     if open.contains(e.0) {
+      kept.push(e)
+    }
+  }
+  if kept.length() != self.seen.length() {
+    self.seen.clear()
+    for e in kept {
+      self.seen.push(e)
+    }
+  }
+}
+
+///|
+/// Forget a single tab or popup slot.
+pub fn PasskeyPages::forget_tab(self : PasskeyPages, tab : Int) -> Unit {
+  let keep : Array[(Int, String, String)] = []
+  for e in self.now {
+    if e.0 != tab {
+      keep.push(e)
+    }
+  }
+  if keep.length() != self.now.length() {
+    self.now.clear()
+    for e in keep {
+      self.now.push(e)
+    }
+  }
+  let kept : Array[(Int, String)] = []
+  for e in self.seen {
+    if e.0 != tab {
       kept.push(e)
     }
   }

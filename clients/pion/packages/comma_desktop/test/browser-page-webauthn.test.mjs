@@ -400,7 +400,7 @@ test("leaving for the back-forward cache ends the request in flight, so the page
   await rejectsWith(again, "NotAllowedError");
 });
 
-test("a page the app answers not (a popup's) goes on with the security key alone, what it had asked too", async () => {
+test("a page the host does not proxy passkeys for goes on with the security key alone, what it had asked too", async () => {
   const p = page();
   assert.equal((await p.credentialType.getClientCapabilities()).hybridTransport, true);
   const asked = p.credentials.create({ publicKey: creation });

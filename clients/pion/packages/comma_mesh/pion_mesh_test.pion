@@ -562,7 +562,7 @@ test "mesh: with a station being dialled, a packet too short to be a first one g
       Ok(k) => k.public()
       Err(e) => panic(e.to_string())
     }
-    e.dials.push(Dial::{ op: 1L, peer: to, id: to.to_bytes(), addrs: [], relays: [], salix: false, sought: false, h: 1UL, scid: 0UL, first: None, began: 0L })
+    e.dials.push(Dial::{ op: 1L, peer: to, id: to.to_bytes(), alpn: MESH_ALPN, addrs: [], relays: [], salix: false, sought: false, h: 1UL, scid: 0UL, first: None, began: 0L })
     hold(!e.fanned(Bytes::new(0), 0, 0L), "an empty one")
     let short = Bytes::new(3)
     short[0] = 0xC3.to_byte()
@@ -865,7 +865,7 @@ test "mesh: a station dialled again by its id alone is dialled where the DHT sai
 
 /// A connection of the endpoint's to a station, as the engine says one: its handle.
 fn joined(host : Host, e : Ep, h : UInt64, now : Int64) -> Int64 {
-  e.dials.push(Dial::{ op: 1L, peer: key_of(2), id: peer(2), addrs: [], relays: [], salix: false, sought: false, h, scid: 0UL, first: None, began: now })
+  e.dials.push(Dial::{ op: 1L, peer: key_of(2), id: peer(2), alpn: MESH_ALPN, addrs: [], relays: [], salix: false, sought: false, h, scid: 0UL, first: None, began: now })
   host.event(e, iroh_endpoint::Event::Connected(h, key_of(2), MESH_ALPN), now)
   let said = json::parse(answered(1L)).unwrap_or(json::Json::Null)
   match said.get("id") {

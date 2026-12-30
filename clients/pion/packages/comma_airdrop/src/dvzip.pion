@@ -1,0 +1,285 @@
+///| Streaming `application/x-dvzip` framed decoder feeding directly into `cpio::StreamReader`.
+///| Block format: 4-byte big-endian uint32 header:
+///| - bit 31 (0x80000000): 1 = uncompressed (stored), 0 = zlib-compressed (`flate::ZlibStreamDecoder`)
+///| - bits 0..30: block payload length in bytes (must be <= 16 MiB)
+///| - length == 0: end-of-stream marker (any trailing bytes after it are rejected)
+
+import "cpio"
+import "flate"
+
+pub enum DvzipError {
+  BlockTooLarge(Int)
+  TrailingData
+  Truncated
+  OutputLimitExceeded(Int64)
+  Zlib(String)
+  Cpio(String)
+  InvalidState
+}
+
+pub fn DvzipError::to_string(self : DvzipError) -> String {
+  match self {
+    DvzipError::BlockTooLarge(n) => "dvzip block exceeds 16 MiB limit: " + n.to_string()
+    DvzipError::TrailingData => "dvzip trailing bytes after zero-length terminator"
+    DvzipError::Truncated => "dvzip stream truncated before terminator"
+    DvzipError::OutputLimitExceeded(limit) =>
+      "dvzip expanded output exceeded limit: " + limit.to_string()
+    DvzipError::Zlib(msg) => "dvzip zlib error: " + msg
+    DvzipError::Cpio(msg) => "dvzip cpio error: " + msg
+    DvzipError::InvalidState => "dvzip decoder in invalid state"
+  }
+}
+
+let dv_phase_header : Int = 0
+let dv_phase_stored : Int = 1
+let dv_phase_zlib : Int = 2
+let dv_phase_done : Int = 3
+
+///| Streaming dvzip decoder that drives the caller's `cpio::StreamReader` directly,
+///| eliminating any parser differential between early-stop detection and extraction.
+pub struct DvzipDecoder {
+  priv max_output_bytes : Int64
+  priv hdr_buf : Bytes
+  priv mut hdr_used : Int
+  priv mut phase : Int
+  priv mut block_rem : Int
+  priv mut total_out : Int64
+  priv mut zlib : flate::ZlibStreamDecoder
+  priv mut failure : Option[DvzipError]
+}
+
+pub fn DvzipDecoder::new(max_output_bytes : Int64) -> DvzipDecoder {
+  DvzipDecoder::{
+    max_output_bytes: max_output_bytes,
+    hdr_buf: Bytes::new(4),
+    hdr_used: 0,
+    phase: dv_phase_header,
+    block_rem: 0,
+    total_out: 0L,
+    zlib: flate::ZlibStreamDecoder::new(),
+    failure: None,
+  }
+}
+
+pub fn DvzipDecoder::total_output_bytes(self : DvzipDecoder) -> Int64 {
+  self.total_out
+}
+
+pub fn DvzipDecoder::is_done(self : DvzipDecoder) -> Bool {
+  self.phase == dv_phase_done && self.failure.is_none()
+}
+
+fn DvzipDecoder::emit_cpio(
+  self : DvzipDecoder,
+  data : Bytes,
+  cpio_reader : cpio::StreamReader,
+  emit : (cpio::Event) -> Result[Unit, String],
+) -> Result[Unit, DvzipError] {
+  if data.length() == 0 {
+    return Ok(())
+  }
+  let n = data.length().to_int64()
+  if self.total_out > self.max_output_bytes - n {
+    return Err(DvzipError::OutputLimitExceeded(self.max_output_bytes))
+  }
+  self.total_out = self.total_out + n
+  match cpio_reader.feed(data, emit) {
+    Ok(_) => Ok(())
+    Err(e) => Err(DvzipError::Cpio(e.to_string()))
+  }
+}
+
+fn DvzipDecoder::feed_inner(
+  self : DvzipDecoder,
+  chunk : Bytes,
+  cpio_reader : cpio::StreamReader,
+  emit : (cpio::Event) -> Result[Unit, String],
+) -> Result[Unit, DvzipError] {
+  let mut pos = 0
+  let len = chunk.length()
+  while pos < len {
+    if self.phase == dv_phase_done {
+      return Err(DvzipError::TrailingData)
+    }
+    if self.phase == dv_phase_header {
+      let need = 4 - self.hdr_used
+      let avail = len - pos
+      let take = if avail < need { avail } else { need }
+      chunk.blit_to(self.hdr_buf, pos, self.hdr_used, take)
+      self.hdr_used = self.hdr_used + take
+      pos = pos + take
+      if self.hdr_used < 4 {
+        break
+      }
+      self.hdr_used = 0
+      let b0 = self.hdr_buf[0].to_int()
+      let b1 = self.hdr_buf[1].to_int()
+      let b2 = self.hdr_buf[2].to_int()
+      let b3 = self.hdr_buf[3].to_int()
+      let is_stored = (b0 & 0x80) != 0
+      let block_len = ((b0 & 0x7F) << 24) | (b1 << 16) | (b2 << 8) | b3
+      if block_len == 0 {
+        self.phase = dv_phase_done
+        continue
+      }
+      if block_len > MAX_DVZIP_BLOCK_BYTES {
+        return Err(DvzipError::BlockTooLarge(block_len))
+      }
+      self.block_rem = block_len
+      if is_stored {
+        self.phase = dv_phase_stored
+      } else {
+        let rem_out = self.max_output_bytes - self.total_out
+        match flate::ZlibStreamDecoder::with_max_output(rem_out) {
+          Ok(z) => self.zlib = z
+          Err(e) => return Err(DvzipError::Zlib(e.to_string()))
+        }
+        self.phase = dv_phase_zlib
+      }
+      continue
+    }
+    if self.phase == dv_phase_stored {
+      let avail = len - pos
+      let take = if avail < self.block_rem { avail } else { self.block_rem }
+      let slice = chunk.slice(pos, pos + take)
+      pos = pos + take
+      self.block_rem = self.block_rem - take
+      self.emit_cpio(slice, cpio_reader, emit)?
+      if self.block_rem == 0 {
+        self.phase = dv_phase_header
+      }
+      continue
+    }
+    if self.phase == dv_phase_zlib {
+      let avail = len - pos
+      let take = if avail < self.block_rem { avail } else { self.block_rem }
+      let block_end = pos + take
+      let mut cur = pos
+      let empty = Bytes::new(0)
+      while cur < block_end {
+        let rem_out = self.max_output_bytes - self.total_out
+        let max_step = if rem_out > 65536L { 65536 } else { rem_out.to_int() }
+        let out = match self.zlib.decode_slice(chunk, cur, block_end, max_step, 65536) {
+          Ok(o) => o
+          Err(flate::FlateError::OutputLimitExceeded(_)) =>
+            return Err(DvzipError::OutputLimitExceeded(self.max_output_bytes))
+          Err(e) => return Err(DvzipError::Zlib(e.to_string()))
+        }
+        cur = cur + out.consumed
+        if out.data.length() > 0 {
+          self.emit_cpio(out.data, cpio_reader, emit)?
+        }
+        if out.has_more {
+          // Drain remaining decompressed bytes from buffered state
+          while true {
+            let rem_out2 = self.max_output_bytes - self.total_out
+            let max_step2 = if rem_out2 > 65536L { 65536 } else { rem_out2.to_int() }
+            let drain = match self.zlib.decode(empty, max_step2, 65536) {
+              Ok(o) => o
+              Err(flate::FlateError::OutputLimitExceeded(_)) =>
+                return Err(DvzipError::OutputLimitExceeded(self.max_output_bytes))
+              Err(e) => return Err(DvzipError::Zlib(e.to_string()))
+            }
+            if drain.data.length() > 0 {
+              self.emit_cpio(drain.data, cpio_reader, emit)?
+            }
+            if !drain.has_more {
+              break
+            }
+          }
+        }
+        if out.finished && cur < block_end {
+          return Err(DvzipError::Zlib("trailing bytes inside dvzip zlib block"))
+        }
+        if out.consumed == 0 && !out.has_more {
+          break
+        }
+      }
+      pos = block_end
+      self.block_rem = self.block_rem - take
+      if self.block_rem == 0 {
+        match self.zlib.finish() {
+          Ok(_) => ()
+          Err(e) => return Err(DvzipError::Zlib(e.to_string()))
+        }
+        self.phase = dv_phase_header
+      }
+      continue
+    }
+  }
+  Ok(())
+}
+
+///| Feed raw dvzip bytes into the decoder, pushing decompressed bytes straight into `cpio_reader`.
+pub fn DvzipDecoder::feed(
+  self : DvzipDecoder,
+  chunk : Bytes,
+  cpio_reader : cpio::StreamReader,
+  emit : (cpio::Event) -> Result[Unit, String],
+) -> Result[Unit, DvzipError] {
+  match self.failure {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  match self.feed_inner(chunk, cpio_reader, emit) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      self.failure = Some(e)
+      Err(e)
+    }
+  }
+}
+
+///| Verify the dvzip stream ended cleanly on a zero-length block (or allow early stop when `cpio_reader.trailer_reached()`).
+pub fn DvzipDecoder::finish(
+  self : DvzipDecoder,
+  allow_early_stop : Bool,
+  cpio_reader : cpio::StreamReader,
+) -> Result[Unit, DvzipError] {
+  match self.failure {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.phase == dv_phase_done {
+    return Ok(())
+  }
+  if allow_early_stop && cpio_reader.trailer_reached() {
+    return Ok(())
+  }
+  let e = DvzipError::Truncated
+  self.failure = Some(e)
+  Err(e)
+}
+
+///| Helper: encode a payload as a single stored dvzip block followed by the 4-byte zero terminator.
+pub fn dvzip_encode_stored(payload : Bytes, terminate : Bool = true) -> Bytes {
+  let extra = if terminate { 8 } else { 4 }
+  let out = Bytes::new(payload.length() + extra)
+  let n = payload.length()
+  out[0] = (0x80 | ((n >> 24) & 0x7F)).to_byte()
+  out[1] = ((n >> 16) & 0xFF).to_byte()
+  out[2] = ((n >> 8) & 0xFF).to_byte()
+  out[3] = (n & 0xFF).to_byte()
+  payload.blit_to(out, 0, 4, n)
+  out
+}
+
+///| Helper: encode a payload as a single zlib-compressed dvzip block followed by optional 4-byte zero terminator.
+pub fn dvzip_encode_zlib(payload : Bytes, terminate : Bool = true) -> Result[Bytes, DvzipError] {
+  let compressed = match flate::zlib_compress(payload, 6) {
+    Ok(b) => b
+    Err(e) => return Err(DvzipError::Zlib(e.to_string()))
+  }
+  let n = compressed.length()
+  if n > MAX_DVZIP_BLOCK_BYTES {
+    return Err(DvzipError::BlockTooLarge(n))
+  }
+  let extra = if terminate { 8 } else { 4 }
+  let out = Bytes::new(n + extra)
+  out[0] = ((n >> 24) & 0x7F).to_byte()
+  out[1] = ((n >> 16) & 0xFF).to_byte()
+  out[2] = ((n >> 8) & 0xFF).to_byte()
+  out[3] = (n & 0xFF).to_byte()
+  compressed.blit_to(out, 0, 4, n)
+  Ok(out)
+}

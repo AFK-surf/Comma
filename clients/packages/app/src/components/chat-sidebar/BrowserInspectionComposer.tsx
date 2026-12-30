@@ -85,7 +85,7 @@ export function BrowserInspectionComposer() {
             setDraft("");
             emit({ message, type: "submit" });
           }}
-          placeholder="Ask about this element…"
+          placeholder={messages.browser_ask_element_placeholder()}
           submitDisabled={false}
           toolbarLeading={
             <AriaButton

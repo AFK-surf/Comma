@@ -35,6 +35,9 @@ let card_gone_scale : Double = 0.96
 
 let card_new_ms : Double = 160.0
 
+// (`.comma-widget-refreshing svg`: 750ms/rev smooth linear spin, faster than the 2400ms task status spinner)
+let widget_refresh_spin_ms : Double = 750.0
+
 fn menu_lift_in() -> motion::Spec {
   motion::spring_response(response=0.25, damping_ratio=0.76, threshold=0.001)
 }
@@ -114,6 +117,14 @@ struct Grab {
   mut hand_y : Double
 }
 
+// (viewport virtualization: quantize scroll_y into 100pt buckets with 240pt overscan so most scroll frames
+// never re-evaluate the mounted subset while always maintaining >=200pt overscan above & below the viewport)
+let home_grid_scroll_bucket : Double = 100.0
+
+let home_grid_overscan : Double = 240.0
+
+let home_grid_scroll_settle_ms : Double = 120.0
+
 ///|
 /// The grid of the Space `space` as its page holds it.
 struct HomeGrid {
@@ -122,17 +133,40 @@ struct HomeGrid {
   ink : SpaceInk
   width : () -> Double
   scroll : view::Scroll
+  // Measured viewport height of this Space's scroll host (initialized conservatively from window height, refined on layout).
+  vp_h : signals::Signal[Double]
+  // True while the scroll offset is actively moving (freezes stationary-pointer hover animations during scroll).
+  scrolling : signals::Signal[Bool]
+  // Widget ID currently holding keyboard focus (always kept in the virtualization Pinned Set).
+  focused_id : signals::Signal[String]
   meetings : MeetingsCard
   collabs : HomeCollabs
   widgets : () -> Array[comma_app_state::HomeWidget]
+  widget_by_id : () -> Map[String, comma_app_state::HomeWidget]
   plan : () -> comma_app_state::GridPlan
+  cell_by_id : () -> Map[String, comma_app_state::GridCell]
+  visible_widgets : () -> Array[(String, String)]
   trailing : () -> (comma_app_state::GridCell, Double)
-  // How tall the content of a Large widget came out, by widget.
-  tall : signals::Signal[Array[(String, Double)]]
+  // O(1) Space-level cache of measured natural content heights for responsive (`Medium`/`Large`) widgets,
+  // keyed by widget id -> (size, quantized_gw, natural_height). Invalidated automatically on size or width
+  // change, pruned on widget removal, and batched per layout pass via `tall_rev` + `tall_flush`.
+  tall_map : Map[String, (comma_app_state::WidgetSize, Double, Double)]
+  tall_rev : signals::Signal[Int]
+  tall_flush : signals::Ref[Bool]
+  // Synchronized scroll-anchoring shift shared between `HomeGrid::node`'s plan reaction and per-card `y` springs
+  // so below-viewport-top cards shift on the exact same frame as `scroll.grew_above(delta)` with 0px phase lag.
+  // `plan_rev` increments on every plan reaction so stale `anchor_delta` can never leak into a later non-anchored reaction.
+  plan_rev : signals::Ref[Int]
+  anchor_seq : signals::Ref[Int]
+  anchor_delta : signals::Ref[Double]
+  anchor_from_y : signals::Ref[Double]
   in_hand : signals::Signal[Option[WidgetInHand]]
   grab : Grab
   dock : SpaceDock
   node : signals::Ref[Option[view::View]]
+  // Space-level cache of lightweight per-card interactive state (list/table page, unbound tabs/folds, table scroll)
+  // keyed by card face so viewport virtualization preserves interaction state across scroll-out / remount.
+  duv_kept : Map[String, (String, DuvKept)]
   // The one menu of its widgets: whose it is, open or on its way out, and how the window steps back behind it.
   menu : comma_ui::ContextMenu
   menu_of : signals::Signal[String]
@@ -172,10 +206,63 @@ fn SpaceDock::at(self : SpaceDock, x : Double, y : Double) -> String {
   ""
 }
 
-fn HomeGrid::new(page : view::View, f : Frame, space : String, ink : SpaceInk, width : () -> Double, dock : SpaceDock) -> HomeGrid {
+fn HomeGrid::new(page : view::View, f : Frame, space : String, ink : SpaceInk, width : () -> Double, dock : SpaceDock, collabs : HomeCollabs, meetings_data : MeetingsData) -> HomeGrid {
   let m = f.model
-  let collabs = HomeCollabs::new(page, m)
-  let meetings = MeetingsCard::new(page, f, ink)
+  let meetings = MeetingsCard::with_data(f, ink, meetings_data)
+  let scroll = view::Scroll::new()
+  let win_h = m.window.untracked().1
+  let vp_h : signals::Signal[Double] = signals::broadcast_signal(if win_h > 0.0 { win_h } else { 0.0 })
+  let _ = page.on_layout(fn(_x : Double, _y : Double, _w : Double, h : Double) {
+    if h > 0.0 && (h - vp_h.untracked()).abs() > 0.5 {
+      vp_h.set(h)
+    }
+  })
+  // Freeze stationary-pointer hover animations while the widget list is actively scrolling;
+  // fail-open polling + `in_hand` release reaction guarantee `scrolling` always unlocks once motion stops.
+  let scrolling : signals::Signal[Bool] = signals::broadcast_signal(false)
+  let scroll_last = signals::ref_new(0.0)
+  let scroll_gen = signals::ref_new(0)
+  let unlock_ref : signals::Ref[Option[(Int) -> Unit]] = signals::ref_new(None)
+  let schedule_unlock = fn(turn : Int) {
+    let _ = ui::after(page, home_grid_scroll_settle_ms, fn() {
+      if scroll_gen.v != turn {
+        return
+      }
+      if scroll.in_hand() || scroll.glides_till() is Some(_) {
+        match unlock_ref.v {
+          Some(again) => again(turn)
+          None => ()
+        }
+        return
+      }
+      comma_ui::cause(fn() {
+        if scrolling.untracked() {
+          scrolling.set(false)
+        }
+      })
+    })
+  }
+  unlock_ref.v = Some(schedule_unlock)
+  page.reacts(fn() { scroll.drawn(page.tree) }, fn(now : Double) {
+    if (now - scroll_last.v).abs() <= 0.5 {
+      return
+    }
+    scroll_last.v = now
+    scroll_gen.v += 1
+    let turn = scroll_gen.v
+    if !scrolling.untracked() {
+      scrolling.set(true)
+    }
+    schedule_unlock(turn)
+  }, at_start=false)
+  page.reacts(fn() { scroll.in_hand() }, fn(held : Bool) {
+    if !held && scrolling.untracked() {
+      scroll_gen.v += 1
+      schedule_unlock(scroll_gen.v)
+    }
+  }, at_start=false)
+  let focused_id : signals::Signal[String] = signals::broadcast_signal("")
+  let menu_of : signals::Signal[String] = signals::broadcast_signal("")
   // (Home's own show by themselves only while they have something: what the reader placed always does)
   let widgets = page.memo_by(fn() {
     let out : Array[comma_app_state::HomeWidget] = []
@@ -191,19 +278,81 @@ fn HomeGrid::new(page : view::View, f : Frame, space : String, ink : SpaceInk, w
     }
     out
   }, fn(a, b) { a == b })
+  let widget_by_id = page.memo_by(fn() {
+    let map : Map[String, comma_app_state::HomeWidget] = Map::new()
+    for w in widgets() {
+      map.set(w.id, w)
+    }
+    map
+  }, fn(_a, _b) { false })
   // (each tells the plan, and so every card of the grid: as one comes out another height, or is taken over another)
-  let tall : signals::Signal[Array[(String, Double)]] = signals::broadcast_signal([])
+  let tall_map : Map[String, (comma_app_state::WidgetSize, Double, Double)] = Map::new()
+  let tall_rev : signals::Signal[Int] = signals::broadcast_signal(0)
+  let tall_flush = signals::ref_new(false)
+  let plan_rev = signals::ref_new(0)
+  let anchor_seq = signals::ref_new(0)
+  let anchor_delta = signals::ref_new(0.0)
+  let anchor_from_y = signals::ref_new(0.0)
   let in_hand : signals::Signal[Option[WidgetInHand]] = signals::broadcast_signal(None)
   let plan = page.memo_by(fn() {
+    let _ = tall_rev.get()
+    let gw = width()
+    let ws_by_id = widget_by_id()
     let rows = match in_hand.get() { Some(h) => h.rows; None => comma_app_state::widgets_rows(widgets()) }
-    comma_app_state::grid_plan(rows, width(), fn(id) {
-      for t in tall.get() {
-        if t.0 == id {
-          return t.1
+    comma_app_state::grid_plan(rows, gw, fn(id) {
+      match (ws_by_id.get(id), tall_map.get(id)) {
+        (Some(w), Some((ssz, sgw, sh))) if ssz == w.size && (sgw - gw).abs() <= 0.5 => sh
+        _ => 0.0
+      }
+    })
+  }, fn(a, b) { a == b })
+  let cell_by_id = page.memo_by(fn() {
+    let map : Map[String, comma_app_state::GridCell] = Map::new()
+    for c in plan().cells {
+      map.set(c.id, c)
+    }
+    map
+  }, fn(_a, _b) { false })
+  let scroll_bucket = page.memo_by(fn() -> Int {
+    (scroll.drawn(page.tree) / home_grid_scroll_bucket).floor().to_int()
+  }, fn(a, b) { a == b })
+  // Viewport virtualization over `plan().cells`: mounts only cards within `[scroll_y - overscan, scroll_y + vp_h + overscan]`
+  // plus the Pinned Set (dragged / context-menu / focused / reply-docked / making cards).
+  // Automatically falls back to full mount when `ui::screen_reader_on()` or before viewport height is known (`vp_h <= 0`).
+  let visible_widgets = page.memo_by(fn() -> Array[(String, String)] {
+    let ws = widgets()
+    let h = vp_h.get()
+    if h <= 0.0 || ui::screen_reader_on() {
+      let all : Array[(String, String)] = []
+      for w in ws {
+        all.push((m.home_face(w.id), w.id))
+      }
+      return all
+    }
+    let bucket = scroll_bucket()
+    let y0 = bucket.to_double() * home_grid_scroll_bucket - home_grid_overscan
+    let y1 = (bucket + 1).to_double() * home_grid_scroll_bucket + h + home_grid_overscan
+    let cells = cell_by_id()
+    let held_id = match in_hand.get() { Some(ih) => ih.id; None => "" }
+    let menu_id = menu_of.get()
+    let focus_id = focused_id.get()
+    let reply_id = match m.spaces_home.writing.get() { Some(wr) => wr.about; None => "" }
+    let out : Array[(String, String)] = []
+    for w in ws {
+      let pinned = w.id == held_id || w.id == menu_id || w.id == focus_id || w.id == reply_id || w.making()
+      let in_view = if pinned {
+        true
+      } else {
+        match cells.get(w.id) {
+          Some(c) => c.y + c.h >= y0 && c.y <= y1
+          None => true
         }
       }
-      0.0
-    })
+      if in_view {
+        out.push((m.home_face(w.id), w.id))
+      }
+    }
+    out
   }, fn(a, b) { a == b })
   let trailing = page.memo_by(fn() {
     let rows = match in_hand.get() { Some(h) => h.rows; None => comma_app_state::widgets_rows(widgets()) }
@@ -214,19 +363,32 @@ fn HomeGrid::new(page : view::View, f : Frame, space : String, ink : SpaceInk, w
     space,
     ink,
     width,
-    scroll: view::Scroll::new(),
+    scroll,
+    vp_h,
+    scrolling,
+    focused_id,
     meetings,
     collabs,
     widgets,
+    widget_by_id,
     plan,
+    cell_by_id,
+    visible_widgets,
     trailing,
-    tall,
+    tall_map,
+    tall_rev,
+    tall_flush,
+    plan_rev,
+    anchor_seq,
+    anchor_delta,
+    anchor_from_y,
     in_hand,
     grab: Grab::{ x: 0.0, y: 0.0, wx: 0.0, wy: 0.0, scrolled: 0.0, hand_x: 0.0, hand_y: 0.0 },
     dock,
     node: signals::ref_new(None),
+    duv_kept: Map::new(),
     menu: comma_ui::ContextMenu::new(),
-    menu_of: signals::broadcast_signal(""),
+    menu_of,
     veil: comma_ui::Veil::new(),
     link_menu: comma_ui::ContextMenu::new(),
     link: signals::ref_new(None),
@@ -234,12 +396,22 @@ fn HomeGrid::new(page : view::View, f : Frame, space : String, ink : SpaceInk, w
 }
 
 fn HomeGrid::widget(self : HomeGrid, id : String) -> Option[comma_app_state::HomeWidget] {
-  for w in (self.widgets)() {
-    if w.id == id {
-      return Some(w)
-    }
+  (self.widget_by_id)().get(id)
+}
+
+fn HomeGrid::cell_of(self : HomeGrid, id : String) -> Option[comma_app_state::GridCell] {
+  (self.cell_by_id)().get(id)
+}
+
+fn HomeGrid::tall_of(self : HomeGrid, id : String, size : comma_app_state::WidgetSize, gw : Double) -> Double {
+  match self.tall_map.get(id) {
+    Some((ssz, sgw, sh)) if ssz == size && (sgw - gw).abs() <= 0.5 => sh
+    _ => 0.0
   }
-  None
+}
+
+fn HomeGrid::has_measured(self : HomeGrid, id : String, size : comma_app_state::WidgetSize, gw : Double) -> Bool {
+  self.tall_of(id, size, gw) > 0.0
 }
 
 fn HomeGrid::act(self : HomeGrid, a : comma_app_state::SpacesAct) -> Unit {
@@ -260,7 +432,7 @@ fn widget_title(w : comma_app_state::HomeWidget) -> String {
 ///|
 /// The grid in `v`, as tall as its rows: a card for each widget, keyed by the card it is drawn on, so a page takes over
 /// the one that waited for it.
-fn HomeGrid::node(self : HomeGrid, v : view::View) -> Unit {
+fn HomeGrid::node(self : HomeGrid, v : view::View, top_pad~ : Double = comma_tokens::space_lg) -> Unit {
   let m = self.f.model
   let _ = v.box(fn(grid : view::View) -> Unit {
     self.node.v = Some(grid)
@@ -269,17 +441,105 @@ fn HomeGrid::node(self : HomeGrid, v : view::View) -> Unit {
     .shrink(view::Live::Is(0.0))
     // (a column of another width lays its cards out anew, their words on other lines)
     .lays_anew(view::Live::By(self.width))
-    // (what is there as the page is made is there; what comes after comes in)
+    // (what is there as the page is made is there; only genuinely added faces animate in, never virtualized cards re-entering viewport;
+    // removed faces are pruned from both `known_faces` and `duv_kept` so Undo plays entrance animation and deleted widgets don't leak)
     let made = signals::ref_new(false)
-    let _ = grid.after_layout(fn() { made.v = true })
-    grid.each(fn() -> Array[(String, String)] {
-      let out : Array[(String, String)] = []
+    let known_faces : Map[String, Bool] = Map::new()
+    signals::untracked(fn() {
       for w in (self.widgets)() {
-        out.push((m.home_face(w.id), w.id))
+        known_faces.set(m.home_face(w.id), true)
       }
-      out
-    }, fn(at : (String, String)) -> String { at.0 }, fn(card : view::View, at : signals::Signal[(String, String)]) -> Unit {
-      self.card(grid, card, fn() { at.get().1 }, comes=made.v)
+    })
+    grid.reacts(self.widgets, fn(ws : Array[comma_app_state::HomeWidget]) {
+      let live : Map[String, Option[String]] = Map::new()
+      let live_sizes : Map[String, comma_app_state::WidgetSize] = Map::new()
+      for w in ws {
+        let sk = match w.page { Some(p) => Some(p.state_key); None => None }
+        live.set(m.home_face(w.id), sk)
+        live_sizes.set(w.id, w.size)
+      }
+      let dead_known : Array[String] = []
+      for k in known_faces.keys() {
+        if !live.contains(k) {
+          dead_known.push(k)
+        }
+      }
+      for k in dead_known {
+        known_faces.remove(k)
+      }
+      let dead_kept : Array[String] = []
+      for k in self.duv_kept.keys() {
+        match (live.get(k), self.duv_kept.get(k)) {
+          (Some(Some(cur_sk)), Some((saved_sk, _))) if cur_sk == saved_sk => ()
+          _ => dead_kept.push(k)
+        }
+      }
+      for k in dead_kept {
+        self.duv_kept.remove(k)
+      }
+      let dead_tall : Array[String] = []
+      for k in self.tall_map.keys() {
+        match (live_sizes.get(k), self.tall_map.get(k)) {
+          (Some(sz), Some((ssz, _, _))) if sz != comma_app_state::WidgetSize::Small && sz == ssz => ()
+          _ => dead_tall.push(k)
+        }
+      }
+      for k in dead_tall {
+        self.tall_map.remove(k)
+      }
+    }, at_start=false)
+    // Scroll anchoring: when already scrolled down (`scroll_y > 0`) and a widget completely above the viewport
+    // changes height (pure height update, never during drag, reorder, row-split, or width change), anchor on the
+    // first visible card, compensate scroll via `Scroll::grew_above(delta)`, and synchronously shift below-anchor
+    // card `y` springs in the same frame so visible cards stay locked with 0px phase lag.
+    let anchor_prev = signals::ref_new(signals::untracked(self.plan).cells)
+    let anchor_gw = signals::ref_new(signals::untracked(self.width))
+    grid.reacts(self.plan, fn(next_plan : comma_app_state::GridPlan) {
+      self.plan_rev.v += 1
+      let prev = anchor_prev.v
+      let prev_gw = anchor_gw.v
+      let cur_gw = signals::untracked(self.width)
+      anchor_prev.v = next_plan.cells
+      anchor_gw.v = cur_gw
+      if !made.v || (cur_gw - prev_gw).abs() > 0.5 || signals::untracked(fn() { self.in_hand.get() is Some(_) }) {
+        return
+      }
+      let scroll_y = self.scroll.drawn_now()
+      if !(scroll_y > 0.0) || prev.length() != next_plan.cells.length() || prev.length() == 0 {
+        return
+      }
+      let view_top = scroll_y - top_pad
+      let mut anchor_idx = -1
+      for i in 0..<prev.length() {
+        if prev[i].id != next_plan.cells[i].id {
+          return
+        }
+        if anchor_idx < 0 && prev[i].y + prev[i].h > view_top + 0.5 {
+          anchor_idx = i
+        }
+      }
+      if anchor_idx <= 0 {
+        return
+      }
+      for i in 0..<(anchor_idx + 1) {
+        if (prev[i].x - next_plan.cells[i].x).abs() > 0.5 || (prev[i].w - next_plan.cells[i].w).abs() > 0.5 {
+          return
+        }
+      }
+      let delta = next_plan.cells[anchor_idx].y - prev[anchor_idx].y
+      if delta.abs() >= 0.5 {
+        self.anchor_seq.v = self.plan_rev.v
+        self.anchor_delta.v = delta
+        self.anchor_from_y.v = prev[anchor_idx].y - 0.5
+        self.scroll.grew_above(delta)
+      }
+    }, at_start=false)
+    arm_made(grid, self, made)
+    grid.each(self.visible_widgets, fn(at : (String, String)) -> String { at.0 }, fn(card : view::View, at : signals::Signal[(String, String)]) -> Unit {
+      let face = at.untracked().0
+      let is_new = made.v && !known_faces.contains(face)
+      known_faces.set(face, true)
+      self.card(grid, card, fn() { at.get().1 }, comes=is_new, made=made)
     }, leave=comma_tokens::ms_state_swap_exit)
     self.new_widget_card(grid)
     comma_ui::context_menu_node(self.f.layer, grid, self.menu, fn() {
@@ -295,7 +555,7 @@ fn HomeGrid::node(self : HomeGrid, v : view::View) -> Unit {
 // both. A card partly scrolled away comes in sight, its menu standing where that ends.
 fn HomeGrid::ask_menu(self : HomeGrid, id : String) -> Unit {
   guard signals::untracked(fn() { !self.f.model.spaces_home.editing.get() && self.in_hand.get() is None }) else { return }
-  guard signals::untracked(fn() { (self.plan)().cell(id) }) is Some(c) else { return }
+  guard signals::untracked(fn() { self.cell_of(id) }) is Some(c) else { return }
   let to = self.in_sight(c)
   comma_ui::cause(fn() {
     self.menu_of.set(id)
@@ -313,7 +573,7 @@ fn HomeGrid::in_sight(self : HomeGrid, c : comma_app_state::GridCell) -> Double 
   signals::untracked(fn() { if to > self.scroll.reach() { self.scroll.reach() } else { to } })
 }
 
-fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : () -> String, comes~ : Bool) -> Unit {
+fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : () -> String, comes~ : Bool, made~ : signals::Ref[Bool]) -> Unit {
   let m = self.f.model
   let here = fn() -> String { signals::untracked(id) }
   // (one read of the Space's widgets for the whole card: what changes on another asks nothing of this one)
@@ -327,7 +587,7 @@ fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : ()
   let kept = signals::ref_new(blank)
   // (one on its way out stays where it stood)
   let cell = card.memo_by(fn() {
-    match (self.plan)().cell(id()) { Some(c) => kept.v = c; None => () }
+    match self.cell_of(id()) { Some(c) => kept.v = c; None => () }
     kept.v
   }, fn(a, b) { a == b })
   let first = signals::untracked(cell)
@@ -386,7 +646,19 @@ fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : ()
   card.reacts(replied, fn(on : Bool) {
     apart.go(card, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_spatial_move } else { comma_tokens::ms_menu_exit }, if on { comma_tokens::ease_smooth_out } else { comma_tokens::ease_sharp_in })
   }, at_start=false)
-  let _ = card.on_leaving(fn() { entered.go(card, 0.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_sharp_in) })
+  let _ = card.on_leaving(fn() {
+    if signals::untracked(fn() { self.widget(here()) is None }) {
+      entered.go(card, 0.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_sharp_in)
+    }
+  })
+  card.reacts(fn() { card.has_focus_within() }, fn(has : Bool) {
+    let me = here()
+    if has {
+      if self.focused_id.untracked() != me { self.focused_id.set(me) }
+    } else if self.focused_id.untracked() == me {
+      self.focused_id.set("")
+    }
+  }, at_start=false)
   let drawn_size = fn(v : view::View) -> (Double, Double) {
     let c = cell()
     let k = sized.shown(v)
@@ -399,6 +671,14 @@ fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : ()
   }
   let was = signals::ref_new(first)
   let across = signals::ref_new(signals::untracked(self.width))
+  let was_measured = signals::ref_new(signals::untracked(fn() {
+    match mine() {
+      Some(w) => w.size == comma_app_state::WidgetSize::Small || self.has_measured(here(), w.size, across.v)
+      None => true
+    }
+  }))
+  let pending_turn = signals::ref_new(false)
+  let seen_anchor = signals::ref_new(self.anchor_seq.v)
   card.reacts(cell, fn(c : comma_app_state::GridCell) {
     let before = was.v
     was.v = c
@@ -407,10 +687,26 @@ fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : ()
     let anew = room != across.v
     across.v = room
     let still = ui::reduced_motion()
+    let size = size_of()
+    let cur_measured = signals::untracked(fn() {
+      match size {
+        Some(comma_app_state::WidgetSize::Small) | None => true
+        Some(sz) => self.has_measured(here(), sz, room)
+      }
+    })
+    let size_changed = size != was_size.v
+    if size_changed && !cur_measured {
+      pending_turn.v = true
+    }
+    let first_measure = !was_measured.v && cur_measured && !size_changed && !pending_turn.v
+    was_measured.v = cur_measured
+    let snap = anew || still || before.w <= 0.0 || !made.v || first_measure
     if before.w != c.w || before.h != c.h {
-      if !anew && !still && before.w > 0.0 {
-        let size = size_of()
-        turns.v = size != was_size.v || (turns.v && signals::untracked(fn() { sized.shown(card) }) < 1.0)
+      if !snap {
+        turns.v = size_changed || pending_turn.v || (turns.v && signals::untracked(fn() { sized.shown(card) }) < 1.0)
+        if cur_measured {
+          pending_turn.v = false
+        }
         size_from.v = signals::untracked(fn() {
           let k = sized.shown(card)
           let (w, h) = size_from.v
@@ -418,17 +714,32 @@ fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : ()
         })
         sized.go_from(card, 0.0, 1.0, size_spring())
       } else {
+        pending_turn.v = false
         sized.put(1.0)
       }
+    } else if cur_measured && !size_changed {
+      pending_turn.v = false
     }
-    was_size.v = size_of()
+    was_size.v = size
+    let anchored = self.anchor_seq.v == self.plan_rev.v && seen_anchor.v != self.anchor_seq.v
+    if anchored {
+      seen_anchor.v = self.anchor_seq.v
+    }
     if !signals::untracked(held) {
-      if still || before.w <= 0.0 || anew {
+      if snap {
         x.put(c.x)
         y.put(c.y)
       } else {
+        if anchored && before.y >= self.anchor_from_y.v {
+          let shifted = signals::untracked(fn() { y.shown(card) }) + self.anchor_delta.v
+          y.put(shifted)
+        }
         x.go(card, c.x, place_spring())
-        y.go(card, c.y, place_spring())
+        if (signals::untracked(fn() { y.shown(card) }) - c.y).abs() < 0.5 {
+          y.put(c.y)
+        } else {
+          y.go(card, c.y, place_spring())
+        }
       }
     }
   }, at_start=false)
@@ -487,6 +798,8 @@ fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : ()
     }
   }
   let hovered = fn() {
+    !self.scrolling.get() &&
+    !self.scroll.in_hand() &&
     card.pointer_within() &&
     ui::pointing() == ui::Pointing::Mouse &&
     m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneWidgets &&
@@ -510,17 +823,75 @@ fn HomeGrid::card(self : HomeGrid, grid : view::View, card : view::View, id : ()
     body.switch_by(fn() -> Option[(comma_app_state::WidgetSize, Bool, Bool, comma_app_state::HomeWidgetKind)] {
       match mine() { Some(w) => Some((w.size, w.making(), w.page is Some(_), w.kind)); None => None }
     }, fn(face : view::View, k : Option[(comma_app_state::WidgetSize, Bool, Bool, comma_app_state::HomeWidgetKind)]) -> Unit {
-      let _ = face.fill()
       // (the page lands out of the grid)
       let making = k is Some((_, true, _, _))
-      if was_making.v && !making {
-        cast.begin(card)
-        let _ = face.group_alpha(view::Live::By(fn() { cast.page(face) })).blur(view::Live::By(fn() { cast_page_blur * (1.0 - cast.page(face)) }))
-      }
-      was_making.v = making
       match k {
-        Some((size, _, _, _)) => self.content(face, id, mine, size, cell, links, fn() { let c = corner.shown(face); if c > 0.0 { c } else if m.home_widget_refreshing(id()) { 1.0 } else { 0.0 } })
-        None => ()
+        Some((size, _, _, _)) => {
+          if size == comma_app_state::WidgetSize::Small {
+            let _ = face.fill()
+            if was_making.v && !making {
+              cast.begin(card)
+              let _ = face.group_alpha(view::Live::By(fn() { cast.page(face) })).blur(view::Live::By(fn() { cast_page_blur * (1.0 - cast.page(face)) }))
+            }
+            was_making.v = making
+            self.content(face, id, mine, size, cell, links, fn() { let c = corner.shown(face); if c > 0.0 { c } else if m.home_widget_refreshing(id()) { 1.0 } else { 0.0 } })
+          } else {
+            // Strict DAG decoupling: `face` is a fixed `max_height` stage completely independent of `cell.h`
+            // (so `body`'s height never constrains or feeds back into layout), and `inner` flows naturally
+            // from the top down bounded by `grid_max_height(size, gw)`. Pure (w, h) observer ignores
+            // scroll/Space-switch (x, y) translations so scrolling emits 0 callbacks and 0 signal writes.
+            let max_h = fn() { comma_app_state::grid_max_height(size, (self.width)()) }
+            let _ = face
+            .over_xy(0.0, 0.0)
+            .width(view::Live::By(fn() { Some((self.width)()) }))
+            .height(view::Live::By(fn() { Some(max_h()) }))
+            .shrink(view::Live::Is(0.0))
+            if was_making.v && !making {
+              cast.begin(card)
+              let _ = face.group_alpha(view::Live::By(fn() { cast.page(face) })).blur(view::Live::By(fn() { cast_page_blur * (1.0 - cast.page(face)) }))
+            }
+            was_making.v = making
+            let my_size = size
+            let _ = face.box(fn(inner : view::View) -> Unit {
+              let _ = inner
+              .width(view::Live::By(fn() { Some((self.width)()) }))
+              .min_height(view::Live::By(fn() {
+                let now_making = match mine() {
+                  Some(w) => w.making() && match w.asked { Some(a) => !a.failed; None => true }
+                  None => false
+                }
+                if now_making {
+                  Some(comma_app_state::grid_max_height(comma_app_state::WidgetSize::Medium, (self.width)()))
+                } else {
+                  Some(comma_app_state::grid_min_full)
+                }
+              }))
+              .max_height(view::Live::By(fn() { Some(max_h()) }))
+              .shrink(view::Live::Is(0.0))
+              let last_dim = signals::ref_new((-1.0, -1.0))
+              let _ = inner.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+                // Read untransformed `laid_size()` so ancestor/card scales (menu lift, drag lift, push pane scale)
+                // never perturb measured natural height or trigger spurious layout passes during transitions.
+                let (w, h) = inner.laid_size()
+                let (pw, ph) = last_dim.v
+                if (w - pw).abs() < 0.5 && (h - ph).abs() < 0.5 {
+                  return
+                }
+                last_dim.v = (w, h)
+                let still_same_size = signals::untracked(fn() {
+                  match mine() { Some(mw) => mw.size == my_size; None => false }
+                })
+                if h > 0.0 && still_same_size {
+                  self.came_out(here(), my_size, signals::untracked(self.width), h)
+                }
+              })
+              self.content(inner, id, mine, size, cell, links, fn() { let c = corner.shown(inner); if c > 0.0 { c } else if m.home_widget_refreshing(id()) { 1.0 } else { 0.0 } })
+            })
+          }
+        }
+        None => {
+          was_making.v = making
+        }
       }
     })
     making_over(body, self.ink, here(), mine, cast)
@@ -605,7 +976,7 @@ fn HomeGrid::hand(self : HomeGrid, card : view::View, id : () -> String, x : mot
       self.in_hand.set(None)
     })
     // (to its place from the hand: said once here, whether its place changed under it or not)
-    match signals::untracked(fn() { (self.plan)().cell(me) }) {
+    match signals::untracked(fn() { self.cell_of(me) }) {
       Some(c) =>
         if ui::reduced_motion() {
           x.put(c.x)
@@ -678,14 +1049,12 @@ fn HomeGrid::follow(self : HomeGrid, card : view::View, x : motion::NodeWay, y :
     if onto != "" {
       return
     }
-    let talls = self.tall.get()
-    let rows = comma_app_state::drag_widget_rows(h.rows, (self.width)(), fn(id) {
-      for t in talls {
-        if t.0 == id {
-          return t.1
-        }
+    let gw = (self.width)()
+    let rows = comma_app_state::drag_widget_rows(h.rows, gw, fn(id) {
+      match self.widget(id) {
+        Some(w) => self.tall_of(id, w.size, gw)
+        None => 0.0
       }
-      0.0
     }, h.id, px, py)
     if rows != h.rows {
       comma_ui::cause(fn() { self.in_hand.set(Some(WidgetInHand::{ id: h.id, rows })) })
@@ -705,10 +1074,14 @@ fn HomeGrid::go_on(self : HomeGrid, wy : Double) -> Unit {
 
 // ---- Its menu, its corner, its sizes
 
-let widget_sizes : Array[comma_app_state::WidgetSize] = [comma_app_state::WidgetSize::Regular, comma_app_state::WidgetSize::Large]
+let widget_sizes : Array[comma_app_state::WidgetSize] = [comma_app_state::WidgetSize::Small, comma_app_state::WidgetSize::Medium, comma_app_state::WidgetSize::Large]
 
 fn size_words(size : comma_app_state::WidgetSize) -> String {
-  msg(if size == comma_app_state::WidgetSize::Large { "home_widget_size_large" } else { "home_widget_size_small" })
+  msg(match size {
+    comma_app_state::WidgetSize::Large => "home_widget_size_large"
+    comma_app_state::WidgetSize::Medium => "home_widget_size_medium"
+    comma_app_state::WidgetSize::Small => "home_widget_size_small"
+  })
 }
 
 fn both_sizes(w : comma_app_state::HomeWidget) -> Bool {
@@ -798,7 +1171,7 @@ fn HomeGrid::refresh_badge(self : HomeGrid, card : view::View, corner_shown : ()
     comma_ui::face(slot, fn() { comma_tokens::radius_full }, fn() { self.ink.card() }, edge=fn() { (comma_tokens::border_width_0_5, self.ink.line()) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let spin = comma_ui::icon_node(slot, ic("ReloadIcon"), 14.0, fn() { self.ink.tertiary() })
     if !ui::reduced_motion() {
-      ui::cycle_spin(spin, comma_tokens::ms_task_status_spin)
+      ui::cycle_spin(spin, widget_refresh_spin_ms)
     }
   })
 }
@@ -813,7 +1186,7 @@ fn HomeGrid::corner_button(self : HomeGrid, card : view::View, shown : () -> Dou
       } else {
         self.ask_menu(signals::untracked(id))
       }
-    }, on=open)
+    }, on=open, shown~)
   })
 }
 
@@ -853,77 +1226,98 @@ fn HomeGrid::sizes(self : HomeGrid, v : view::View, id : () -> String, mine : ()
 /// What the widget shows in the size `size`, its cell as it is laid out (`cell`); `covered`, how far its corner's button
 /// has come over the end of its first line.
 fn HomeGrid::content(self : HomeGrid, v : view::View, id : () -> String, mine : () -> Option[comma_app_state::HomeWidget], size : comma_app_state::WidgetSize, cell : () -> comma_app_state::GridCell, links : WidgetLinks, covered : () -> Double) -> Unit {
-  let large = size == comma_app_state::WidgetSize::Large
+  let wide = size != comma_app_state::WidgetSize::Small
+  let view_size = match size {
+    comma_app_state::WidgetSize::Small => ViewSize::Small
+    comma_app_state::WidgetSize::Medium => ViewSize::Medium
+    comma_app_state::WidgetSize::Large => ViewSize::Large
+  }
   guard signals::untracked(mine) is Some(w) else { return }
-  // (as tall as it comes out, told to the grid: laid out in two cells' room, whatever height the grid gives it by now)
-  let measured = fn(v : view::View, make : (view::View) -> Unit) {
-    let _ = v.box(fn(room : view::View) -> Unit {
-      let _ = room.over_xy(0.0, 0.0).width(view::Live::By(fn() { Some(cell().w) })).height(view::Live::By(fn() { Some(cell().w) }))
-      let _ = room.box(fn(c : view::View) -> Unit {
-        make(c)
-        // (as tall as it is laid out: what it is told is as it is drawn, smaller while the column steps back)
-        let _ = c.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) { self.came_out(signals::untracked(id), c.laid_size().1) })
-      })
-    })
+  let kept_of = fn(state_key : String) -> DuvKept {
+    let face = signals::untracked(fn() { self.f.model.home_face(id()) })
+    match self.duv_kept.get(face) {
+      Some((sk, k)) if sk == state_key => k
+      _ => {
+        let fresh = DuvKept::new()
+        self.duv_kept.set(face, (state_key, fresh))
+        fresh
+      }
+    }
   }
   // Orthogonal rendering vs data binding: any widget carrying a declarative page (or making one) renders as
   // `page_tile` / `making_card`, never downgraded to a text-only `loop_card` just because it is bound to a Loop.
   if w.page is Some(_) || (w.kind == comma_app_state::HomeWidgetKind::HomePage && w.making()) {
     if w.making() {
-      making_card(v, self.f, self.ink, mine, covered)
-    } else if large {
-      measured(v, fn(c) {
-        let _ = c.min_height(view::Live::By(fn() { Some((cell().w - comma_app_state::grid_gap) / 2.0) })).max_height(view::Live::By(fn() { Some(cell().w) }))
-        page_tile(c, self.f, self.ink, mine, ViewSize::Large, covered)
-      })
+      making_card(v, self.f, self.ink, mine, covered, fill=!wide)
     } else {
-      page_tile(v, self.f, self.ink, mine, ViewSize::Regular, covered)
+      page_tile(v, self.f, self.ink, mine, view_size, covered, kept_of=kept_of)
     }
     return
   }
   match w.kind {
     comma_app_state::HomeWidgetKind::HomeBuiltin("meetings") =>
-      if large {
-        measured(v, fn(c) { self.meetings.large(c, fn() { cell().w }, links, covered, open=fn() { self.act(comma_app_state::SpacesAct::SpacesExpand(signals::untracked(id))) }) })
+      if wide {
+        self.meetings.large(v, fn() { cell().w }, links, covered, open=fn() { self.act(comma_app_state::SpacesAct::SpacesExpand(signals::untracked(id))) }, compact=size == comma_app_state::WidgetSize::Medium)
       } else {
         self.meetings.regular(v, fn() { cell().w }, links, covered)
       }
     comma_app_state::HomeWidgetKind::HomeBuiltin(_) =>
-      if large {
-        measured(v, fn(c) { self.collabs.large(c, self.f, self.ink, covered) })
+      if wide {
+        self.collabs.large(v, self.f, self.ink, covered, compact=size == comma_app_state::WidgetSize::Medium)
       } else {
         self.collabs.regular(v, self.f, self.ink, covered)
       }
-    comma_app_state::HomeWidgetKind::HomeLoop(task, _) => loop_card(v, self.f, self.ink, task, w.title, large, covered)
+    comma_app_state::HomeWidgetKind::HomeLoop(task, _) =>
+      if wide {
+        loop_card(v, self.f, self.ink, task, w.title, true, covered, compact=size == comma_app_state::WidgetSize::Medium)
+      } else {
+        loop_card(v, self.f, self.ink, task, w.title, false, covered, compact=false, card_height=fn() { cell().h })
+      }
     comma_app_state::HomeWidgetKind::HomePage =>
       if w.making() {
-        making_card(v, self.f, self.ink, mine, covered)
-      } else if large {
-        // (one to two cells high, as what it says asks)
-        measured(v, fn(c) {
-          let _ = c.min_height(view::Live::By(fn() { Some((cell().w - comma_app_state::grid_gap) / 2.0) })).max_height(view::Live::By(fn() { Some(cell().w) }))
-          page_tile(c, self.f, self.ink, mine, ViewSize::Large, covered)
-        })
+        making_card(v, self.f, self.ink, mine, covered, fill=!wide)
       } else {
-        page_tile(v, self.f, self.ink, mine, ViewSize::Regular, covered)
+        page_tile(v, self.f, self.ink, mine, view_size, covered, kept_of=kept_of)
       }
   }
 }
 
-fn HomeGrid::came_out(self : HomeGrid, id : String, h : Double) -> Unit {
-  let was = self.tall.untracked()
-  let next : Array[(String, Double)] = []
-  for t in was {
-    if t.0 == id {
-      if t.1 == h {
-        return
+fn arm_made(grid : view::View, self : HomeGrid, made : signals::Ref[Bool]) -> Unit {
+  let _ = grid.after_layout(fn() {
+    if self.tall_flush.v {
+      if grid.alive() {
+        arm_made(grid, self, made)
       }
     } else {
-      next.push(t)
+      made.v = true
+    }
+  })
+}
+
+fn HomeGrid::came_out(self : HomeGrid, id : String, size : comma_app_state::WidgetSize, gw : Double, h : Double) -> Unit {
+  if !(h > 0.0) || !h.is_finite() {
+    return
+  }
+  match self.tall_map.get(id) {
+    Some((prev_sz, prev_gw, prev_h)) if prev_sz == size && (prev_gw - gw).abs() <= 0.5 && (prev_h - h).abs() < 0.5 => return
+    _ => ()
+  }
+  self.tall_map.set(id, (size, gw, h))
+  if !self.tall_flush.v {
+    self.tall_flush.v = true
+    match self.node.v {
+      Some(grid) if grid.alive() => {
+        let _ = grid.after_layout(fn() {
+          self.tall_flush.v = false
+          self.tall_rev.set(self.tall_rev.untracked() + 1)
+        })
+      }
+      _ => {
+        self.tall_flush.v = false
+        self.tall_rev.set(self.tall_rev.untracked() + 1)
+      }
     }
   }
-  next.push((id, h))
-  self.tall.set(next)
 }
 
 
@@ -945,18 +1339,31 @@ fn HomeGrid::new_widget_card(self : HomeGrid, grid : view::View) -> Unit {
     let _ = slot.on_leaving(fn() { fade.go(slot, 0.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_sharp_in) })
     let was = signals::ref_new(first)
     let across = signals::ref_new(signals::untracked(self.width))
+    let seen_anchor = signals::ref_new(self.anchor_seq.v)
     slot.reacts(cell, fn(c : comma_app_state::GridCell) {
       let before = was.v
       was.v = c
       let room = signals::untracked(self.width)
       let anew = room != across.v
       across.v = room
+      let anchored = self.anchor_seq.v == self.plan_rev.v && seen_anchor.v != self.anchor_seq.v
+      if anchored {
+        seen_anchor.v = self.anchor_seq.v
+      }
       if ui::reduced_motion() || before.w <= 0.0 || anew || c.y > before.y {
         x.put(c.x)
         y.put(c.y)
       } else {
+        if anchored && before.y >= self.anchor_from_y.v {
+          let shifted = signals::untracked(fn() { y.shown(slot) }) + self.anchor_delta.v
+          y.put(shifted)
+        }
         x.go(slot, c.x, place_spring())
-        y.go(slot, c.y, place_spring())
+        if (signals::untracked(fn() { y.shown(slot) }) - c.y).abs() < 0.5 {
+          y.put(c.y)
+        } else {
+          y.go(slot, c.y, place_spring())
+        }
       }
     }, at_start=false)
     let _ = slot

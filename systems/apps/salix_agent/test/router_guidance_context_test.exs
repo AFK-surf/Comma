@@ -70,6 +70,36 @@ defmodule SalixAgent.RouterGuidanceContextTest do
     assert :none = ContextProviders.prepare_activation_delta(compacted_adopted, config)
   end
 
+  test "existing long session with an older router_guidance digest re-emits router_guidance once with the new digest, then returns :none" do
+    config = router_config()
+    provider = RouterGuidanceContext.provider()
+    stale_digest = String.duplicate("0", 64)
+
+    assert {:delta, initial_delta} = ContextProviders.prepare_activation_delta(%{}, config)
+    current_digest = initial_delta.provider_state[provider]["digest"]
+    assert is_binary(current_digest) and byte_size(current_digest) == 64
+    assert current_digest != stale_digest
+
+    session = adopt(%{}, initial_delta)
+    assert is_map(session["context_provider_states"]["model_context"])
+    assert :none = ContextProviders.prepare_activation_delta(session, config)
+
+    stale_session =
+      put_in(session, ["context_provider_states", provider, "digest"], stale_digest)
+
+    assert {:delta, delta} = ContextProviders.prepare_activation_delta(stale_session, config)
+    assert [message] = delta.messages
+    assert [^message] = router_guidance_messages(delta)
+    assert message["runtime_message_type"] == "runtime_guidance"
+    assert message["content_kind"] == "model_context"
+    assert message["source_refs"] == %{"providers" => [provider]}
+    assert byte_size(message["content"]) > 0
+    assert delta.provider_state[provider]["digest"] == current_digest
+
+    adopted = adopt(stale_session, delta)
+    assert :none = ContextProviders.prepare_activation_delta(adopted, config)
+  end
+
   test "Workers receive no router_guidance state or message" do
     worker_config = %{router_config() | role: "worker"}
 

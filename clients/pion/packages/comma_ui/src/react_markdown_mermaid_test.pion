@@ -133,6 +133,7 @@ test "markdown block: a mermaid fence is drawn as its diagram with the switch, n
   debug_assert(t.query(view::Role::Radio, label="Preview") is Some(_), "with its Preview / Source switch")
   t.dispose()
   let z = md_case("```mermaid\ngraph TD\nA-->B\n```", loc=comma_i18n::Locale::ZhCn)
+  debug_assert(z.query(view::Role::Group, label="Mermaid 图表") is Some(_), "the default name follows the block locale")
   debug_assert(z.query(view::Role::Radio, label=comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::require_key("markdown_preview"), [])) is Some(_), "the block's locale reaches the diagram")
   z.dispose()
 }
@@ -144,19 +145,29 @@ test "mermaid block: past the bound or of an unknown kind it shows its source, s
   for i in 0..<(mermaid_nodes_max + 5) {
     big = big + "  N\{i} --> N\{i + 1}\n"
   }
-  let t = layered(fn(p : view::View, _layer : Layer) {
-    let _ = p.box(fn(w : view::View) -> Unit {
-      let _ = w.width(view::Live::Is(Some(600.0)))
-      let _ = mermaid_node(w, big, label="Big")
-    })
-  })
-  debug_assert(t.query(view::Role::Status, label="This diagram is too large to draw here, so it is shown as its source.") is Some(_), "too large said")
-  debug_assert(t.query(view::Role::Radio, label="Preview") is None, "no preview to switch to")
-  debug_assert(any_drawn_has(t, "N0"), "its source drawn")
-  t.click(view::Role::Button, label="Copy Mermaid code")
-  t.run_shown(100.0)
-  debug_assert(t.clipboard() == big, "copies the whole source")
-  t.dispose()
+  for labels in [
+    (comma_i18n::Locale::En, "Mermaid diagram", "This diagram is too large to draw here, so it is shown as its source.", "This diagram is shown as its source.", "Copy Mermaid code"),
+    (comma_i18n::Locale::ZhCn, "Mermaid 图表", "图表过大，无法在此绘制，已改为显示源代码。", "此图表以源代码形式显示。", "复制 Mermaid 代码"),
+  ] {
+    let (loc, diagram, too_large, unknown, copy) = labels
+    for sample in [(big, "Big", too_large, "N0"), ("unknown chart", "", unknown, "unknown")] {
+      let (source, label, note, fragment) = sample
+      let t = layered(fn(p : view::View, _layer : Layer) {
+        let _ = p.box(fn(w : view::View) -> Unit {
+          let _ = w.width(view::Live::Is(Some(600.0)))
+          let _ = mermaid_node(w, source, label~, loc~)
+        })
+      })
+      debug_assert(t.query(view::Role::Group, label=if label == "" { diagram } else { label }) is Some(_), "localized default or custom figure name")
+      debug_assert(t.query(view::Role::Status, label=note) is Some(_) && t.find(note) is Some(_), "the same explanation is visible and read aloud")
+      debug_assert(t.all(view::Role::Radio).length() == 0, "no preview to switch to")
+      debug_assert(any_drawn_has(t, fragment), "its source drawn")
+      t.click(view::Role::Button, label=copy)
+      t.run_shown(100.0)
+      debug_assert(t.clipboard() == source, "copies the whole source")
+      t.dispose()
+    }
+  }
 }
 
 // React: MarkdownStream.test.tsx:227 "renders markdown with Comma-owned text, links, table, and code block header"

@@ -132,25 +132,52 @@ pub fn authorization_csp() -> String {
   "'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
+// Render on the caller's thread. Only immutable responses cross to the listener.
+pub struct AuthorizationPages {
+  received : String
+  denied : String
+  invalid : String
+  missing : String
+}
+
+pub fn authorization_pages(source : String, scheme : String, locale : String) -> AuthorizationPages {
+  AuthorizationPages::{
+    received: authorization_response("received", source, scheme, locale~),
+    denied: authorization_response("denied", source, scheme, locale~),
+    invalid: authorization_response("invalid", source, scheme, locale~),
+    missing: authorization_response("notFound", source, scheme, locale~),
+  }
+}
+
+fn AuthorizationPages::response(self : AuthorizationPages, page : String) -> String {
+  match page {
+    "received" => self.received
+    "denied" => self.denied
+    "invalid" => self.invalid
+    _ => self.missing
+  }
+}
+
 ///|
 /// What a sign-in's browser is shown when it comes back (`loopbackAuthorizationPages`): `received` (200), `denied`,
-/// `invalid` (400) or `notFound` (404), for a plan's sign-in (`subscription`) or TokenDance's (`byok`), in English as
-/// Electron's are; received and denied link back to the app (`<scheme>://authorization/return`) and close themselves.
-pub fn authorization_response(page : String, source : String, scheme : String) -> String {
-  let models = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("settings_models_title"))
+/// `invalid` (400) or `notFound` (404), for a plan's sign-in (`subscription`) or TokenDance's (`byok`), in the app language; received and denied link back to the app (`<scheme>://authorization/return`) and close themselves.
+pub fn authorization_response(page : String, source : String, scheme : String, locale~ : String = "en") -> String {
+  let loc = comma_i18n::locale_of(locale)
+  let lang = match loc { comma_i18n::Locale::En => "en"; comma_i18n::Locale::ZhCn => "zh-CN" }
+  let models = comma_i18n::text(loc, comma_i18n::require_key("settings_models_title"))
   let (status, heading, body) = match page {
-    "received" => ("200 OK", "Authorization received", if source == "byok" { "Comma is saving the TokenDance key. Then choose a model." } else { "Comma is saving the account to " + models + "." })
-    "denied" => ("400 Bad Request", "Authorization not completed", "Nothing was connected. Try again in " + models + ".")
-    "invalid" => ("400 Bad Request", "This link is no longer valid", "Start again from Settings › " + models + ".")
-    _ => ("404 Not Found", "Page not found", "Connect accounts from Settings › " + models + ".")
+    "received" => ("200 OK", comma_i18n::text(loc, comma_i18n::require_key("authorization_page_received")), if source == "byok" { comma_i18n::text(loc, comma_i18n::require_key("authorization_page_byok")) } else { comma_i18n::format(loc, comma_i18n::require_key("authorization_page_saving"), [("models", models)]) })
+    "denied" => ("400 Bad Request", comma_i18n::text(loc, comma_i18n::require_key("authorization_page_denied")), comma_i18n::format(loc, comma_i18n::require_key("authorization_page_retry"), [("models", models)]))
+    "invalid" => ("400 Bad Request", comma_i18n::text(loc, comma_i18n::require_key("authorization_page_invalid")), comma_i18n::format(loc, comma_i18n::require_key("authorization_page_restart"), [("models", models)]))
+    _ => ("404 Not Found", comma_i18n::text(loc, comma_i18n::require_key("authorization_page_missing")), comma_i18n::format(loc, comma_i18n::require_key("authorization_page_connect"), [("models", models)]))
   }
   let returns = page == "received" || page == "denied"
   let action = if returns && scheme != "" {
-    "<a id=\"comma-return\" class=\"action\" href=\"" + escape_html(scheme + "://authorization/return") + "\">Return to Comma</a>"
+    "<a id=\"comma-return\" class=\"action\" href=\"" + escape_html(scheme + "://authorization/return") + "\">" + escape_html(comma_i18n::text(loc, comma_i18n::require_key("authorization_page_return"))) + "</a>"
   } else {
     ""
   }
-  let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" + escape_html(heading) +
+  let html = "<!doctype html><html lang=\"" + lang + "\"><head><meta charset=\"utf-8\"><title>" + escape_html(heading) +
     "</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>" + PAGE_STYLE + ACTION_STYLE +
     "</style></head><body data-auto-close=\"" + returns.to_string() + "\"><main><div class=\"logos\">" + tile(COMMA_SVG) +
     "</div><div class=\"text\"><h1>" + escape_html(heading) + "</h1><p>" + escape_html(body) + "</p></div>" + action +

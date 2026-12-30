@@ -302,7 +302,7 @@ const mkWidget = (id: string, sortOrder: number, col = 0): HomeWidget => ({
   workspace_id: "ws",
   space_id: "sp_first",
   kind: "custom_ui",
-  size: "regular",
+  size: "small",
   sort_order: sortOrder,
   col,
   title: id,
@@ -631,7 +631,7 @@ it("useReaderHomeLayout unifies loop_ui widget removal to homeLayout.removeWidge
         workspace_id: "ws_1",
         space_id: "hsp_home",
         kind: "loop_ui",
-        size: "regular",
+        size: "small",
         sort_order: 0,
         col: 0,
         title: "Daily Digest",
@@ -709,7 +709,7 @@ it("readyHomeWidgets deduplicates placed builtins and loop-bound custom_ui widge
       spaceId: "hsp_home",
       kind: "builtin" as const,
       builtin: "meetings" as const,
-      size: "regular" as const,
+      size: "small" as const,
       title: "Meetings",
     },
     {
@@ -873,7 +873,7 @@ it("does not cross-hide an unpinned sibling dynamic-ui widget in the same messag
   const pinnedWidget: HomeWidgetRecord = {
     id: "hwg-1",
     kind: "custom_ui",
-    size: "regular",
+    size: "small",
     spaceId: "home",
     title: "First",
     ui: { part: pinnedPart, groupId: "g-1" },
@@ -927,7 +927,7 @@ it("hides delegated subtask dynamic-ui parts matching buildHomeWidgetAwaitingCon
     asked: { at: 100, request: "req-sub", sent: "build widget", text: "build widget" },
     id: "hwg-sub",
     kind: "custom_ui",
-    size: "regular",
+    size: "small",
     spaceId: "home",
     title: "Delegated",
   };
@@ -963,7 +963,7 @@ it("enforces strict whitelist on isHiddenWidgetOnlyAssistantMessage and preserve
   const pinnedWidget: HomeWidgetRecord = {
     id: "hwg-only",
     kind: "custom_ui",
-    size: "regular",
+    size: "small",
     spaceId: "home",
     title: "Only",
     ui: { part: pinnedPart, groupId: "g-1" },
@@ -1092,7 +1092,7 @@ it("does not hide unrelated dynamic-ui in a Task or match failed/needs widget re
     },
     id: "w-working",
     kind: "custom_ui",
-    size: "regular",
+    size: "small",
     spaceId: "sp-1",
     title: "Weather",
   };
@@ -1107,7 +1107,7 @@ it("does not hide unrelated dynamic-ui in a Task or match failed/needs widget re
     },
     id: "w-failed",
     kind: "custom_ui",
-    size: "regular",
+    size: "small",
     spaceId: "sp-1",
     title: "Failed",
   };
@@ -1121,7 +1121,7 @@ it("does not hide unrelated dynamic-ui in a Task or match failed/needs widget re
       text: "build needs widget",
     },
     kind: "custom_ui",
-    size: "regular",
+    size: "small",
     spaceId: "sp-1",
     title: "Needs",
   };

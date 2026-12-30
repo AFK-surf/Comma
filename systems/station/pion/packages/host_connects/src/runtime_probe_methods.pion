@@ -1081,12 +1081,13 @@ pub fn agy_linux_keyring_with_runner(run : (String, Array[String]) -> (Bool, Str
   st_ok && st_out != ""
 }
 
-fn check_agy_signed_in(
+fn check_agy_signed_in_with_keyring_override(
   w : World,
   env : Map[String, String],
   now_ms : Int64,
   stop : AtomicInt,
   stop2 : AtomicInt,
+  keyring_override : Option[Bool],
 ) -> Bool {
   let is_win = fs::is_windows()
   let home = home_of_env(env, is_win)
@@ -1102,6 +1103,10 @@ fn check_agy_signed_in(
       }
     }
     Err(_) => ()
+  }
+  match keyring_override {
+    Some(v) => return v
+    None => ()
   }
   let os_n = os::os_name()
   if os_n == "macos" {
@@ -1141,6 +1146,16 @@ fn check_agy_signed_in(
     })
   }
   false
+}
+
+fn check_agy_signed_in(
+  w : World,
+  env : Map[String, String],
+  now_ms : Int64,
+  stop : AtomicInt,
+  stop2 : AtomicInt,
+) -> Bool {
+  check_agy_signed_in_with_keyring_override(w, env, now_ms, stop, stop2, None)
 }
 
 fn json_is_non_empty_obj(v : json::JsonValue) -> Bool {

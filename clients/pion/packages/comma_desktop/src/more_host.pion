@@ -171,6 +171,14 @@ pub struct MoreHost {
   // The recordings ended while their meeting's Task waits for that answer (its key, the WAV, its bytes, ms, channels, rate,
   // whether to summarize it).
   mut unasked : Array[(String, String, Int64, Int64, Int, Int, Bool)]
+  // Async Windows Open With icon cache atomic (rev, pending) snapshot, active menu observer count, and bounded
+  // wake backoff state so open menus swap fallback glyphs to real PNG icons in place with zero wakes once closed.
+  open_with_icon_state : () -> (Int64, Bool)
+  open_with_icon_observers : () -> Int
+  open_with_icon_wake : (Double) -> Unit
+  mut open_with_icon_rev_seen : Int64
+  mut open_with_icon_watch_since_ms : Int64
+  mut open_with_icon_wake_step_ms : Double
 }
 
 // A saved file being handed to an application: its number, its path, the application ("" the system's default), what
@@ -197,7 +205,7 @@ let OPENS_WAITING_MAX : Int = 32
 /// Drive file in a window of its own, `open_url` an address handed to the system, `browser_pages` the sidebar's open tabs
 /// and `browser_ask` whether one is in a Google Meet call asked of its page (browser_meeting.pion), `mono_ms` the clock
 /// the presence polls go by).
-pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : AudioHost, open_window~ : (String) -> Bool = fn(_id : String) { false }, grab~ : () -> Option[Bytes] = grab_browser, reveal~ : (String) -> Bool = hostapi::reveal_file, open_url~ : (String) -> Bool = hostapi::open_url, browser_pages~ : () -> Array[BrowserMeetingPage] = browser_meeting_pages, browser_ask~ : (Int, Int) -> Unit = browser_meeting_ask, mono_ms~ : () -> Int64 = more_mono_ms, to_front~ : () -> Unit = fn() { () }) -> MoreHost {
+pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : AudioHost, open_window~ : (String) -> Bool = fn(_id : String) { false }, grab~ : () -> Option[Bytes] = grab_browser, reveal~ : (String) -> Bool = hostapi::reveal_file, open_url~ : (String) -> Bool = hostapi::open_url, browser_pages~ : () -> Array[BrowserMeetingPage] = browser_meeting_pages, browser_ask~ : (Int, Int) -> Unit = browser_meeting_ask, mono_ms~ : () -> Int64 = more_mono_ms, to_front~ : () -> Unit = fn() { () }, open_with_icon_state~ : () -> (Int64, Bool) = system_open_with_icon_state, open_with_icon_observers~ : () -> Int = comma_app::open_with_icon_observer_count, open_with_icon_wake~ : (Double) -> Unit = fn(ms : Double) { ui::wake_after(ms) }) -> MoreHost {
   MoreHost::{
     bridge,
     desk,
@@ -274,6 +282,12 @@ pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : A
     ask_shown: -1,
     to_front,
     unasked: [],
+    open_with_icon_state,
+    open_with_icon_observers,
+    open_with_icon_wake,
+    open_with_icon_rev_seen: open_with_icon_state().0,
+    open_with_icon_watch_since_ms: -1L,
+    open_with_icon_wake_step_ms: OPEN_WITH_ICON_WAKE_MIN_MS,
   }
 }
 
@@ -1002,8 +1016,72 @@ pub fn MoreHost::tick(self : MoreHost) -> Unit {
   self.tick_reveals()
   self.tick_opens()
   self.tick_meeting()
+  self.sync_open_with_icons()
   if self.waits() {
     hostapi::request_frame()
+  }
+}
+
+let OPEN_WITH_ICON_WAKE_MIN_MS : Double = 32.0
+let OPEN_WITH_ICON_WAKE_MAX_MS : Double = 250.0
+let OPEN_WITH_ICON_WAIT_BUDGET_MS : Int64 = 5000L
+
+fn MoreHost::reset_open_with_icon_watch(self : MoreHost) -> Unit {
+  self.open_with_icon_watch_since_ms = -1L
+  self.open_with_icon_wake_step_ms = OPEN_WITH_ICON_WAKE_MIN_MS
+}
+
+///|
+/// Publishes newly warmed Windows Open With icons to open menus via a single-lock `(rev, pending)` snapshot, and arms
+/// an exponentially backed-off wake (32 -> 64 -> 128 -> 250 ms, 5 s budget per open menu) ONLY while an "Open in"
+/// menu row is mounted and background extraction is still pending. Zero wakes once the menu closes or on macOS/Linux.
+pub fn MoreHost::sync_open_with_icons(self : MoreHost) -> Unit {
+  self.sync_open_with_icons_at((self.mono_ms)())
+}
+
+fn MoreHost::sync_open_with_icons_at(self : MoreHost, now_ms : Int64) -> Unit {
+  let (rev, pending) = (self.open_with_icon_state)()
+  let active = (self.open_with_icon_observers)() > 0
+  if rev != self.open_with_icon_rev_seen {
+    self.open_with_icon_rev_seen = rev
+    if active {
+      comma_app::notify_open_with_icons_ready()
+    }
+    self.open_with_icon_wake_step_ms = OPEN_WITH_ICON_WAKE_MIN_MS
+  }
+  if !active || !pending {
+    self.reset_open_with_icon_watch()
+    return
+  }
+  if self.open_with_icon_watch_since_ms < 0L {
+    self.open_with_icon_watch_since_ms = now_ms
+    self.open_with_icon_wake_step_ms = OPEN_WITH_ICON_WAKE_MIN_MS
+  }
+  if now_ms - self.open_with_icon_watch_since_ms >= OPEN_WITH_ICON_WAIT_BUDGET_MS {
+    return
+  }
+  let delay = self.open_with_icon_wake_step_ms
+  let next = delay * 2.0
+  self.open_with_icon_wake_step_ms = if next > OPEN_WITH_ICON_WAKE_MAX_MS { OPEN_WITH_ICON_WAKE_MAX_MS } else { next }
+  (self.open_with_icon_wake)(delay)
+}
+
+///|
+/// Arms an initial wake when an open menu row misses the icon cache (or when a worker already bumped `rev` before the
+/// frame ran); never wakes when no "Open in" menu row is mounted.
+pub fn MoreHost::watch_open_with_icons(self : MoreHost) -> Unit {
+  if (self.open_with_icon_observers)() <= 0 {
+    self.reset_open_with_icon_watch()
+    return
+  }
+  let (rev, pending) = (self.open_with_icon_state)()
+  if rev != self.open_with_icon_rev_seen {
+    self.open_with_icon_wake_step_ms = OPEN_WITH_ICON_WAKE_MIN_MS
+    (self.open_with_icon_wake)(0.0)
+  } else if pending && self.open_with_icon_watch_since_ms < 0L {
+    self.open_with_icon_watch_since_ms = (self.mono_ms)()
+    self.open_with_icon_wake_step_ms = OPEN_WITH_ICON_WAKE_MIN_MS * 2.0
+    (self.open_with_icon_wake)(OPEN_WITH_ICON_WAKE_MIN_MS)
   }
 }
 
@@ -2212,7 +2290,24 @@ fn Shell::more_host(self : Shell) -> MoreHost {
     let sh = self
     let h = MoreHost::new(self.bridge, open_window=fn(id : String) { sh.open_document_window(id) }, to_front=window_to_front)
     more_hosts.push(h)
-    comma_app::set_open_with(Some(open_with_port(fn(file : String, app : String) { h.open_with(file, app) })), icon=system_open_with_icon)
+    comma_app::set_open_with(
+      Some(open_with_port(
+        fn(file : String, app : String) { h.open_with(file, app) },
+        apps=fn(name : String) {
+          h.reset_open_with_icon_watch()
+          let list = system_open_with_apps(name)
+          h.watch_open_with_icons()
+          list
+        },
+      )),
+      icon=fn(app : String) {
+        let png = system_open_with_icon(app)
+        if png.length() == 0 {
+          h.watch_open_with_icons()
+        }
+        png
+      },
+    )
   }
   more_hosts[0]
 }
@@ -2241,6 +2336,7 @@ fn MoreHost::follow_frame(self : MoreHost, now_ms : Int64) -> Unit {
   self.check_session_isolation()
   self.check_inspections(now_ms)
   self.sync_lane()
+  self.sync_open_with_icons_at(now_ms)
   if self.keeping.length() > 0 {
     self.look_keeping(now_ms)
   }

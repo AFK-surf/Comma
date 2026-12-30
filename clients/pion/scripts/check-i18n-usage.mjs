@@ -1,11 +1,12 @@
 // Checks literal Pion message names against both shared catalogs and rejects Admin-only keys.
-// For msg(), also checks required placeholders when the call supplies inline arguments.
-// Two ratchets over every package's sources (not `*_test.pion`, not generated):
+// For msg() and ui_message(), also checks required placeholders when the call supplies inline arguments.
+// Three ratchets over every package's sources (not `*_test.pion`, not generated):
 // - `en_zh(` lines: at most each package's cap (`enZhCaps`, 0 where none is listed). Words a page says come from the
 //   shared catalogs; lower a cap as lines go, never raise it.
 // - a workspace kind's string compared (`kind == "team"`, `!= "guest"`, `"standard" =>`, `is_team_workspace`) only
 //   in comma_workspace's `workspace_grants.pion`: the rest asks it (`workspace_grants`, `is_team`, ...).
-// Both run on made-up sources first, so a ratchet that stops catching what it is for fails here too.
+// - Multi-word English UI literals, including those in live bindings. A notice title and detail each need their own translation.
+// All run on made-up sources first, so a ratchet that stops catching what it is for fails here too.
 //
 //   node clients/pion/scripts/check-i18n-usage.mjs
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -87,7 +88,7 @@ for (const file of files.sort()) {
       errors.push(`${rel}:${lineAt(match.index)}: Admin-only i18n key or prefix "${key}"`);
     }
   }
-  const re = /\b(msg|require_key)\s*\(\s*"([a-z][a-z0-9_]*)"\s*([,)+])/g;
+  const re = /\b(msg|ui_message|require_key)\s*\(\s*"([a-z][a-z0-9_]*)"\s*([,)+])/g;
   let m;
   while ((m = re.exec(src)) !== null) {
     const [, call, key, next] = m;
@@ -103,7 +104,7 @@ for (const file of files.sort()) {
       continue;
     }
 
-    if (call !== "msg") continue;
+    if (call === "require_key") continue;
     const required = paramsOf(key);
     if (required.length === 0) continue;
 
@@ -114,14 +115,14 @@ for (const file of files.sort()) {
     // Look for `args=` parameter. If `args=[...]`, validate inline parameter names; if `args=ident`, trust the variable.
     const argsMatch = /\bargs\s*=\s*/.exec(callText);
     if (!argsMatch) {
-      errors.push(`${rel}:${lineAt(m.index)}: msg("${key}") missing required args [${required.join(", ")}]`);
+      errors.push(`${rel}:${lineAt(m.index)}: ${call}("${key}") missing required args [${required.join(", ")}]`);
       continue;
     }
     const afterArgs = callText.slice(argsMatch.index + argsMatch[0].length).trimStart();
     if (afterArgs.startsWith("[")) {
       for (const p of required) {
         if (!afterArgs.includes(`"${p}"`)) {
-          errors.push(`${rel}:${lineAt(m.index)}: msg("${key}") inline args missing placeholder "${p}"`);
+          errors.push(`${rel}:${lineAt(m.index)}: ${call}("${key}") inline args missing placeholder "${p}"`);
         }
       }
     }
@@ -136,6 +137,56 @@ const enZhCaps = {
   comma_mobile: 88,
   comma_ui_shots: 2,
   comma_web: 1,
+};
+function englishUi(src) {
+  const hits = [];
+  const stack = [];
+  let previous = "";
+  let test = false;
+  for (const [i, line] of src.split("\n").entries()) {
+    if (/^test\s+"/.test(line)) test = true;
+    if (test) {
+      if (/^}/.test(line)) test = false;
+      continue;
+    }
+    for (const [token] of code(line).matchAll(/"(?:\\.|[^"\\])*"|[\w.]+|==|!=|=>|[^\s]/g)) {
+      if (token === "(") {
+        const say = /\.say$/.test(previous);
+        const ui = say || /(?:^|\.)(?:dialog_node|dialog_action_node|words|words_node|plain_button|button_node|menu_item)$/.test(previous);
+        stack.push({ bilingual: previous === "en_zh", ui, say, arg: "title", translated: new Set(), hits: [] });
+      } else if (token === ")") {
+        const frame = stack.pop();
+        for (const [lineNo, literal, arg] of frame?.hits ?? []) {
+          if (!frame.say || !frame.translated.has(arg)) hits.push([lineNo, literal]);
+        }
+      } else if (stack.length) {
+        const top = stack.at(-1);
+        if (top.say && token === ",") top.arg = "";
+        if (top.say && (token === "=" || token === "~")) {
+          top.arg = previous;
+          if (previous === "title_zh" || previous === "detail_zh") top.translated.add(previous.slice(0, -3));
+        }
+        if (previous !== "==" && previous !== "!=" && token.startsWith('"') && !/\p{Script=Han}/u.test(token)) {
+          const frame = stack.findLast((entry) => entry.ui || entry.bilingual);
+          if (frame?.ui && (!frame.say || ["title", "detail"].includes(frame.arg)) &&
+              (/[A-Za-z]+\s+[A-Za-z]+/.test(token) || (frame === top && frame.say && frame.arg === "detail" && /[A-Za-z]/.test(token)))) {
+            frame.hits.push([i + 1, token, frame.arg]);
+          }
+        }
+      }
+      previous = token;
+    }
+  }
+  return hits;
+}
+
+// Only demo and screenshot files have a budget. No unused allowance transfers to production.
+const englishCaps = {
+  "packages/comma_ui/src/gallery.pion": 8,
+  "packages/comma_ui/src/gallery_more.pion": 1,
+  "packages/comma_ui/src/component_state_matrix.pion": 5,
+  "packages/comma_ui_shots/src/space_theme.pion": 1,
+  "packages/comma_ui_shots/src/primitives.pion": 2,
 };
 const kindHome = "packages/comma_workspace/src/workspace_grants.pion";
 const kindCompared = /[!=]=\s*"(?:team|guest|standard)"|"(?:team|guest|standard)"\s*(?:[!=]=|=>)|\bis_team_workspace\b/;
@@ -161,8 +212,14 @@ function code(line) {
 function ratchetErrors(sources) {
   const out = [];
   const counts = {};
+  const english = {};
   for (const { rel, src } of sources) {
     const pkg = rel.split("/")[1];
+    for (const [line, literal] of (/\/(?:live_e2e|e2e)\//.test(rel) ? [] : englishUi(src))) {
+      english[rel] = (english[rel] ?? 0) + 1;
+      if (english[rel] > (englishCaps[rel] ?? 0))
+        out.push(rel + ":" + line + ": use a shared message for " + literal);
+    }
     src.split("\n").forEach((line, i) => {
       if (line.includes("en_zh(")) counts[pkg] = (counts[pkg] ?? 0) + 1;
       if (rel !== kindHome && kindCompared.test(code(line))) {
@@ -194,6 +251,23 @@ function selfCheck() {
   expect("a kind compared in the grants", [{ rel: kindHome, src: '    "team" => WorkspaceKind::Team' }], false);
   expect("a kind compared in a comment", [{ rel: "packages/comma_core/src/a.pion", src: '// (`kind === "standard"`)' }], false);
   expect("a kind's words in a string", [{ rel: "packages/comma_core/src/a.pion", src: 'let u = "https://x/?k == \\"team\\""' }], false);
+  const checkUi = (src, caught) => expect(src, [{ rel: "packages/comma_app/src/a.pion", src }], caught);
+  for (const call of ["dialog_node", "dialog_action_node", "words_node", "words", "plain_button", "button_node", "menu_item", "m.say"]) {
+    checkUi(call + '(\n  fn() { "New task" })', true);
+    checkUi(call + '(msg("chat_command_new_task_label"))', false);
+    checkUi("// " + call + '("New task")', false);
+  }
+  checkUi('m.say("New task",\n title_zh="新建任务")', false);
+  checkUi('words_node(p, fn() { if x == "Wire value" { msg("key") } else { x } })', false);
+  checkUi('w.words(view::Live::Is("New task"))', true);
+  checkUi('w.words(view::Live::By(fn() { "New task" }))', true);
+  checkUi('w.words(view::Live::By(fn() { msg("task") }))', false);
+  checkUi('model.say("New task", detail="Try again", title_zh="新建任务")', true);
+  checkUi('model.say("New task", detail="Retry", title_zh="新建任务")', true);
+  checkUi('model.say("New task", detail="Try again", detail_zh="重试")', true);
+  checkUi('model.say("New task", title_zh="新建任务", detail="Try again", detail_zh="重试")', false);
+  checkUi('model.say("New task", title_zh="新建任务", detail=msg("task"))', false);
+  checkUi('test "demo" {\n  words("Example text")\n}', false);
   return fails;
 }
 

@@ -205,6 +205,7 @@ pub struct Bridge {
   mut agent_browser_ver : Int
   mut agent_browser_gone_seq : Int
   mut agent_browser_watch : (String, String, String)
+  mut agent_browser_conv : (String, String)
   mut home_browser_participant : (String, String, String)
   mut last_refreshed_browser_req_id : String
   auto_opened_browsers : Map[String, Bool]
@@ -384,6 +385,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     agent_browser_ver: -1,
     agent_browser_gone_seq: 0,
     agent_browser_watch: ("", "", ""),
+    agent_browser_conv: ("", ""),
     home_browser_participant: ("", "", ""),
     last_refreshed_browser_req_id: "",
     auto_opened_browsers: Map::new(),
@@ -477,12 +479,12 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     // the pages' language)
     comma_app_state::Effect::StartGoogle => {
       self.google_current = true
-      send(comma_core::CoreCmd::SetPageLocale(match comma_app::locale() { comma_i18n::Locale::ZhCn => "zh-CN"; comma_i18n::Locale::En => "en" }))
+      self.sync_page_locale()
       send(comma_core::CoreCmd::SignInWithGoogle)
     }
     comma_app_state::Effect::RetrySession => send(comma_core::CoreCmd::RetrySession)
     comma_app_state::Effect::RenameAssistant(req_id, name) => send(comma_core::CoreCmd::RenameRouter(req_id, name))
-    comma_app_state::Effect::RequestHostPermission(_) | comma_app_state::Effect::ReadHostPermissions | comma_app_state::Effect::LocalComputeRefresh => (self.shell)(e)
+    comma_app_state::Effect::RequestHostPermission(_) | comma_app_state::Effect::ReadHostPermissions => (self.shell)(e)
     comma_app_state::Effect::SetLocationSharing(on) =>
     if !on {
       let (acct, ws) = self.location_context()
@@ -871,6 +873,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.agent_browser_ver = -1
   self.agent_browser_gone_seq = 0
   self.agent_browser_watch = ("", "", "")
+  self.agent_browser_conv = ("", "")
   self.home_browser_participant = ("", "", "")
   self.last_refreshed_browser_req_id = ""
   self.auto_opened_browsers.clear()
@@ -1207,6 +1210,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       }
       self.agent_browser_ver = -1
       self.agent_browser_watch = ("", "", "")
+      self.agent_browser_conv = ("", "")
       self.home_browser_participant = ("", "", "")
       self.last_refreshed_browser_req_id = ""
       self.auto_opened_browsers.clear()
@@ -1373,12 +1377,22 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   self.locale_from_core()
 }
 
+fn Bridge::sync_page_locale(self : Bridge) -> Unit {
+  let tag = match comma_app::locale() { comma_i18n::Locale::ZhCn => "zh-CN"; comma_i18n::Locale::En => "en" }
+  // Dispatch also runs the host's after-step hook. An unchanged language must not reload a mounted page.
+  if self.ports.core.page_language() != tag {
+    let send = self.ports.dispatch
+    send(comma_core::CoreCmd::SetPageLocale(tag))
+  }
+}
+
 // The language the pages speak, as core keeps this device's choice.
 fn Bridge::locale_from_core(self : Bridge) -> Unit {
   let st = self.ports.signals.settings.get()
   if self.locale_seen != Some(st.locale) {
     self.locale_seen = Some(st.locale)
     comma_app::set_locale(locale_of(st.locale))
+    self.sync_page_locale()
     // (what the bridge words itself, such as the Task cards' Worker steps, is worded again in the new language)
     self.again = true
   }

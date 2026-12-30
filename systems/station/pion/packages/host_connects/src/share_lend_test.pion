@@ -1,0 +1,2657 @@
+// Unit + mock-Salix WebSocket E2E tests for outbound `share.lend` and `share.status`
+// (`share_lend.pion`, `task_runner.pion`, `task_profiles.pion`, `device_client_methods.pion`, `instances.pion`).
+
+import "comma_tls"
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "sql_db"
+import "station_tasks_core"
+import "thread"
+import "websocket"
+
+// ---------------------------------------------------------------------------
+// 1. Wire-format, parser, auth.json, and borrowed-subscription classification tests
+// ---------------------------------------------------------------------------
+
+test "share_lend: wire request builders match Node connector.ts / station_profiles.ex" {
+  let lend_req = build_share_lend_request("share_1", "sh-0123456789abcdefghij")
+  let lend_raw = host_runtime::encode_message_json(lend_req)
+  let lend_doc = match json::parse(lend_raw) { Ok(v) => v; Err(e) => panic("parse lend: " + e.to_string()) }
+  assert(json_get_str(lend_doc, "id") == Some("share_1"), "lend id")
+  assert(json_get_str(lend_doc, "type") == Some("request"), "lend type")
+  assert(json_get_str(lend_doc, "method") == Some("share.lend"), "lend method")
+  let params = match json_get_field(lend_doc, "params") { Some(v) => v; None => panic("missing params") }
+  assert(json_get_str(params, "method") == Some("share.lend"), "params.method")
+  assert(json_get_str(params, "id") == Some("sh-0123456789abcdefghij"), "params.id")
+  assert(!json_has_field(params, "rejected"), "no rejected field when omitted")
+
+  let lend_rej = build_share_lend_request("share_2", "sh-0123456789abcdefghij", Some("rev-7"))
+  let rej_doc = match json::parse(host_runtime::encode_message_json(lend_rej)) { Ok(v) => v; Err(e) => panic("parse rej: " + e.to_string()) }
+  let rej_params = match json_get_field(rej_doc, "params") { Some(v) => v; None => panic("missing rej params") }
+  assert(json_get_str(rej_params, "rejected") == Some("rev-7"), "params.rejected")
+
+  let st_req = build_share_status_request("share_3", "sh-0123456789abcdefghij")
+  let st_doc = match json::parse(host_runtime::encode_message_json(st_req)) { Ok(v) => v; Err(e) => panic("parse status: " + e.to_string()) }
+  assert(json_get_str(st_doc, "id") == Some("share_3"), "status id")
+  assert(json_get_str(st_doc, "type") == Some("request"), "status type")
+  assert(json_get_str(st_doc, "method") == Some("share.status"), "status method")
+  let st_params = match json_get_field(st_doc, "params") { Some(v) => v; None => panic("missing st params") }
+  assert(json_get_str(st_params, "method") == Some("share.status"), "status params.method")
+  assert(json_get_str(st_params, "id") == Some("sh-0123456789abcdefghij"), "status params.id")
+}
+
+test "share_lend: response parsers and Codex auth.json formatter match Node share/index.ts" {
+  match parse_lent_claude_result("{\"runtime\":\"claude\",\"token\":\"sk-ant-oat-123\",\"expiresAt\":4102444800000}") {
+    Ok(t) => {
+      assert(t.token == "sk-ant-oat-123", "claude token")
+      assert(t.expires_at == 4102444800000L, "claude expiresAt")
+    }
+    Err(e) => panic("unexpected error: " + e)
+  }
+  assert(parse_lent_claude_result("{\"runtime\":\"claude\"}") is Err(_), "missing claude token must fail")
+  assert(parse_lent_claude_result("{\"token\":\"\"}") is Err(_), "empty claude token must fail")
+  assert(parse_lent_claude_result("not json") is Err(_), "invalid json must fail")
+
+  let codex_raw = "{\"runtime\":\"codex\",\"tokens\":{\"id_token\":\"id-jwt\",\"access_token\":\"acc-jwt\",\"account_id\":\"acct-9\"},\"expiresAt\":4102444800000,\"revision\":\"rev-1\"}"
+  let codex = match parse_lent_codex_result(codex_raw) {
+    Ok(a) => a
+    Err(e) => panic("unexpected codex parse error: " + e)
+  }
+  assert(codex.access_token == "acc-jwt", "codex access_token")
+  assert(codex.id_token == Some("id-jwt"), "codex id_token")
+  assert(codex.account_id == Some("acct-9"), "codex account_id")
+  assert(codex.revision == Some("rev-1"), "codex revision")
+  assert(codex.expires_at == 4102444800000L, "codex expiresAt")
+  assert(parse_lent_codex_result("{\"tokens\":{}}") is Err(_), "missing codex access_token must fail")
+
+  assert(share_format_iso_utc_ms(1735689600123L) == "2025-01-01T00:00:00.123Z", "iso utc ms formatting")
+  let auth_json_str = format_codex_lent_auth_json(codex, 1735689600123L)
+  let auth_doc = match json::parse(auth_json_str) { Ok(v) => v; Err(e) => panic("parse auth.json: " + e.to_string()) }
+  assert(json_get_str(auth_doc, "auth_mode") == Some("chatgpt"), "auth_mode chatgpt")
+  assert(json_get_field(auth_doc, "OPENAI_API_KEY") is Some(json::JsonValue::JNull), "OPENAI_API_KEY null")
+  assert(json_get_str(auth_doc, "last_refresh") == Some("2025-01-01T00:00:00.123Z"), "last_refresh iso")
+  let toks = match json_get_field(auth_doc, "tokens") { Some(v) => v; None => panic("missing tokens") }
+  assert(json_get_str(toks, "access_token") == Some("acc-jwt"), "auth tokens.access_token")
+  assert(json_get_str(toks, "id_token") == Some("id-jwt"), "auth tokens.id_token")
+  assert(json_get_str(toks, "account_id") == Some("acct-9"), "auth tokens.account_id")
+  assert(json_get_str(toks, "refresh_token") == Some("lent-by-another-station"), "sentinel refresh_token")
+
+  let st_ok = match parse_share_status_result("{\"check\":{\"state\":\"ok\"},\"quota\":{\"state\":\"ok\",\"windows\":[]}}") {
+    Ok(s) => s
+    Err(e) => panic("parse status: " + e)
+  }
+  assert(st_ok.check_json == Some("{\"state\":\"ok\"}"), "status check json")
+  assert(st_ok.quota_json == Some("{\"state\":\"ok\",\"windows\":[]}"), "status quota json")
+  let st_null = match parse_share_status_result("{\"check\":null,\"quota\":null}") {
+    Ok(s) => s
+    Err(e) => panic("parse null status: " + e)
+  }
+  assert(st_null.check_json is None && st_null.quota_json is None, "null status fields")
+}
+
+test "share_lend: borrowed subscription classifier rejects non-subscriptions and fails closed on bad share metadata" {
+  let sub = match json::parse("{\"id\":\"sh-0123456789abcdefghij\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"share\":{\"id\":\"sh-0123456789abcdefghij\",\"borrowed\":true,\"host\":\"salix\"}}") { Ok(v) => v; Err(_) => panic("parse") }
+  assert(is_borrowed_subscription_doc(sub), "borrowed subscription true")
+  match extract_borrowed_subscription_ref(sub) {
+    Ok(r) => assert(r.host == "salix" && r.share_id == "sh-0123456789abcdefghij" && r.runtime == "claude", "extracted ref")
+    Err(e) => panic("extract failed: " + e)
+  }
+
+  let api_key = match json::parse("{\"id\":\"sh-0123456789abcdefghij\",\"runtime\":\"claude\",\"credential\":\"api_key\",\"share\":{\"id\":\"sh-0123456789abcdefghij\",\"borrowed\":true,\"host\":\"salix\"}}") { Ok(v) => v; Err(_) => panic("parse") }
+  assert(!is_borrowed_subscription_doc(api_key), "borrowed api_key is not a borrowed subscription")
+
+  let local_sub = match json::parse("{\"id\":\"local-claude\",\"runtime\":\"claude\",\"credential\":\"subscription\"}") { Ok(v) => v; Err(_) => panic("parse") }
+  assert(!is_borrowed_subscription_doc(local_sub), "local subscription is not borrowed")
+
+  let bad_host = match json::parse("{\"id\":\"sh-0123456789abcdefghij\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"share\":{\"id\":\"sh-0123456789abcdefghij\",\"borrowed\":true,\"host\":\"\"}}") { Ok(v) => v; Err(_) => panic("parse") }
+  assert(is_borrowed_subscription_doc(bad_host), "bad host still flagged as borrowed subscription")
+  assert(extract_borrowed_subscription_ref(bad_host) is Err(_), "missing host must fail closed")
+
+  let bad_id = match json::parse("{\"id\":\"bad\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"share\":{\"id\":\"bad-id\",\"borrowed\":true,\"host\":\"salix\"}}") { Ok(v) => v; Err(_) => panic("parse") }
+  assert(extract_borrowed_subscription_ref(bad_id) is Err(_), "invalid share id must fail closed")
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for fake Claude / fake Codex CLIs & in-process mock Salix responder
+// ---------------------------------------------------------------------------
+
+/// Writes a fake Claude CLI that records `CLAUDE_CODE_OAUTH_TOKEN` to `token_capture_file`
+/// and completes the turn via MCP `chat_post(kind="all_done")`.
+fn share_test_write_fake_claude_capturing_token(
+  w : World,
+  dir : String,
+  name : String,
+  token_capture_file : String,
+) -> String {
+  let py_body =
+  "import json, os, re, sys, urllib.request\n" +
+  "with open(" + json::stringify(json::JsonValue::JStr(token_capture_file)) + ", 'w', encoding='utf-8') as tf:\n" +
+  "    tf.write(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', ''))\n" +
+  "sid = ''\n" +
+  "mcp_file = ''\n" +
+  "args = sys.argv[1:]\n" +
+  "i = 0\n" +
+  "while i < len(args):\n" +
+  "    a = args[i]\n" +
+  "    if a.startswith('--session-id='):\n" +
+  "        sid = a[len('--session-id='):]\n" +
+  "    elif a.startswith('--resume='):\n" +
+  "        sid = a[len('--resume='):]\n" +
+  "    elif a == '--mcp-config' and i + 1 < len(args):\n" +
+  "        i += 1\n" +
+  "        mcp_file = args[i]\n" +
+  "    i += 1\n" +
+  "with open(mcp_file, 'r', encoding='utf-8') as f:\n" +
+  "    cfg = json.load(f)\n" +
+  "srv = next(iter(cfg['mcpServers'].values()))\n" +
+  "url = srv['url']\n" +
+  "headers = {}\n" +
+  "for k, v in srv.get('headers', {}).items():\n" +
+  "    headers[k] = re.sub(r'\\$\\{([^}]+)\\}', lambda m: os.environ.get(m.group(1), ''), v)\n" +
+  "headers['Content-Type'] = 'application/json'\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line:\n" +
+  "        continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    if msg.get('type') != 'user':\n" +
+  "        continue\n" +
+  "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)\n" +
+  "    req_body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'chat_post', 'arguments': {'text': 'Borrowed Claude ran ok', 'kind': 'all_done', 'done': 'Completed with lent token'}}}).encode('utf-8')\n" +
+  "    req = urllib.request.Request(url, data=req_body, headers=headers, method='POST')\n" +
+  "    with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+  "        _ = resp.read()\n" +
+  "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': sid, 'result': 'ok'}), flush=True)\n" +
+  "sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, name, py_body)[0]
+}
+
+/// Writes a fake Codex app-server (`codex app-server --listen stdio://`) that reads `$CODEX_HOME/auth.json`,
+/// appends its `tokens.access_token` to `tokens_log`, and:
+/// - If `tokens.access_token == "codex-tok-1"`, fails the turn with `codexErrorInfo: "unauthorized"` (401)
+/// - Otherwise posts `all_done` via the MCP server configured in `thread/start` and succeeds.
+fn share_test_write_fake_codex(
+  w : World,
+  dir : String,
+  name : String,
+  tokens_log : String,
+) -> String {
+  let py_body =
+  "import json, os, sys, urllib.request\n" +
+  "codex_home = os.environ.get('CODEX_HOME', '')\n" +
+  "auth_path = os.path.join(codex_home, 'auth.json')\n" +
+  "access_tok = ''\n" +
+  "if os.path.exists(auth_path):\n" +
+  "    with open(auth_path, 'r', encoding='utf-8') as f:\n" +
+  "        auth = json.load(f)\n" +
+  "    access_tok = auth.get('tokens', {}).get('access_token', '')\n" +
+  "with open(" + json::stringify(json::JsonValue::JStr(tokens_log)) + ", 'a', encoding='utf-8') as lf:\n" +
+  "    lf.write(access_tok + '\\n')\n" +
+  "mcp_url = ''\n" +
+  "mcp_auth = ''\n" +
+  "tid = '11111111-2222-4333-8444-555555555555'\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line:\n" +
+  "        continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    m = msg.get('method', '')\n" +
+  "    rid = msg.get('id')\n" +
+  "    if m == 'initialize':\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n" +
+  "    elif m in ('thread/start', 'thread/resume'):\n" +
+  "        cfg = msg.get('params', {}).get('config', {})\n" +
+  "        comma = cfg.get('mcp_servers', {}).get('comma', {})\n" +
+  "        mcp_url = comma.get('url', '')\n" +
+  "        mcp_auth = comma.get('http_headers', {}).get('Authorization', '')\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'thread': {'id': tid}}}), flush=True)\n" +
+  "    elif m == 'turn/start':\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'turn': {'id': 'turn-1'}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': 'turn-1'}}}), flush=True)\n" +
+  "        if access_tok == 'codex-tok-1':\n" +
+  "            print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': 'turn-1', 'status': 'failed', 'error': {'message': 'unauthorized (401)', 'codexErrorInfo': 'unauthorized'}}}}), flush=True)\n" +
+  "            sys.exit(0)\n" +
+  "        req_body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'chat_post', 'arguments': {'text': 'Borrowed Codex succeeded', 'kind': 'all_done', 'done': 'Completed with renewed codex token'}}}).encode('utf-8')\n" +
+  "        req = urllib.request.Request(mcp_url, data=req_body, headers={'Content-Type': 'application/json', 'Authorization': mcp_auth}, method='POST')\n" +
+  "        with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+  "            _ = resp.read()\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': 'turn-1', 'status': 'completed'}}}), flush=True)\n" +
+  "        sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, name, py_body)[0]
+}
+
+enum MockShareMode {
+  ClaudeLend(String, String)
+  Fail(String)
+  CodexRotate(String)
+  CodexAlwaysOk(String)
+  ClaudeExpiringThenFresh(String, Int64, String, Int64)
+  ClaudeAlwaysExpiring(String, Int64)
+  CodexSeqRevs(String)
+  StatusPair(String)
+  StatusScripted(String)
+}
+
+/// Starts a background mock Salix frame pump draining `q_out` and replying to `task.post`,
+/// `share.lend`, and `share.status` frames via the supplied `MockShareMode`.
+fn share_test_start_mock_pump(
+  w : World,
+  hub : StationDataHub,
+  host : String,
+  task_lease : Int,
+  share_lease : Int,
+  q_out : Mutex[Array[OutboundFrame]],
+  stop : AtomicInt,
+  mode : MockShareMode,
+  seen_share_reqs : Mutex[Array[String]],
+) -> thread::Thread {
+  let job = fn() {
+    let mut seq = 1L
+    let mut codex_rev = "rev-1"
+    let mut req_idx = 0
+    while stop.load() == 0 {
+      let batch = q_out.with_lock(fn(q) {
+        let out = q.copy()
+        q.clear()
+        out
+      })
+      for item in batch {
+        match host_runtime::decode_text(item.text) {
+          Ok(msg) => {
+            let rid = msg_get_str(msg, "id")
+            let method = msg_get_str(msg, "method")
+            let params = msg_get_field(msg, "params").unwrap_or(json::JsonValue::JObj([]))
+            if rid.starts_with("st-task-") && method == "task.post" {
+              let reply = host_runtime::response_message(rid, json::JsonValue::JObj([json::field("seq", json::JsonValue::JInt(seq))]))
+              seq = seq + 1L
+              hub.posts.complete(host, task_lease, reply)
+            } else if rid.starts_with("share_") {
+              seen_share_reqs.with_lock(fn(arr) { arr.push(item.text) })
+              req_idx = req_idx + 1
+              let reply_res : Result[json::JsonValue, String] = match mode {
+                MockShareMode::ClaudeLend(expected_id, token) => {
+                  if method == "share.lend" && json_get_str(params, "id") == Some(expected_id) {
+                    Ok(
+                      json::JsonValue::JObj([
+                        json::field("runtime", json::JsonValue::JStr("claude")),
+                        json::field("token", json::JsonValue::JStr(token)),
+                        json::field("expiresAt", json::JsonValue::JInt(4102444800000L)),
+                      ]),
+                    )
+                  } else {
+                    Err("unexpected request: " + method)
+                  }
+                }
+                MockShareMode::Fail(err_msg) => Err(err_msg)
+                MockShareMode::CodexRotate(expected_id) => {
+                  if method == "share.lend" && json_get_str(params, "id") == Some(expected_id) {
+                    let rej = json_get_str(params, "rejected").unwrap_or("")
+                    if rej == codex_rev && codex_rev == "rev-1" {
+                      codex_rev = "rev-2"
+                    }
+                    let tok = if codex_rev == "rev-1" { "codex-tok-1" } else { "codex-tok-2" }
+                    Ok(
+                      json::JsonValue::JObj([
+                        json::field("runtime", json::JsonValue::JStr("codex")),
+                        json::field(
+                          "tokens",
+                          json::JsonValue::JObj([
+                            json::field("id_token", json::JsonValue::JStr("id-jwt-" + codex_rev)),
+                            json::field("access_token", json::JsonValue::JStr(tok)),
+                            json::field("account_id", json::JsonValue::JStr("acct-team")),
+                          ]),
+                        ),
+                        json::field("expiresAt", json::JsonValue::JInt(4102444800000L)),
+                        json::field("revision", json::JsonValue::JStr(codex_rev)),
+                      ]),
+                    )
+                  } else {
+                    Err("unexpected: " + method)
+                  }
+                }
+                MockShareMode::CodexAlwaysOk(expected_id) => {
+                  if method == "share.lend" && json_get_str(params, "id") == Some(expected_id) {
+                    Ok(
+                      json::JsonValue::JObj([
+                        json::field("runtime", json::JsonValue::JStr("codex")),
+                        json::field(
+                          "tokens",
+                          json::JsonValue::JObj([
+                            json::field("id_token", json::JsonValue::JStr("id-jwt-ok")),
+                            json::field("access_token", json::JsonValue::JStr("codex-tok-2")),
+                            json::field("account_id", json::JsonValue::JStr("acct-team")),
+                          ]),
+                        ),
+                        json::field("expiresAt", json::JsonValue::JInt(4102444800000L)),
+                        json::field("revision", json::JsonValue::JStr("rev-ok")),
+                      ]),
+                    )
+                  } else {
+                    Err("unexpected: " + method)
+                  }
+                }
+                MockShareMode::ClaudeExpiringThenFresh(expected_id, soon_exp, fresh_tok, fresh_exp) => {
+                  if method == "share.lend" && json_get_str(params, "id") == Some(expected_id) {
+                    if req_idx == 1 {
+                      Ok(
+                        json::JsonValue::JObj([
+                          json::field("runtime", json::JsonValue::JStr("claude")),
+                          json::field("token", json::JsonValue::JStr("stale-expiring-token")),
+                          json::field("expiresAt", json::JsonValue::JInt(soon_exp)),
+                        ]),
+                      )
+                    } else {
+                      Ok(
+                        json::JsonValue::JObj([
+                          json::field("runtime", json::JsonValue::JStr("claude")),
+                          json::field("token", json::JsonValue::JStr(fresh_tok)),
+                          json::field("expiresAt", json::JsonValue::JInt(fresh_exp)),
+                        ]),
+                      )
+                    }
+                  } else {
+                    Err("unexpected: " + method)
+                  }
+                }
+                MockShareMode::ClaudeAlwaysExpiring(expected_id, soon_exp) => {
+                  if method == "share.lend" && json_get_str(params, "id") == Some(expected_id) {
+                    Ok(
+                      json::JsonValue::JObj([
+                        json::field("runtime", json::JsonValue::JStr("claude")),
+                        json::field("token", json::JsonValue::JStr("always-expiring-token")),
+                        json::field("expiresAt", json::JsonValue::JInt(soon_exp)),
+                      ]),
+                    )
+                  } else {
+                    Err("unexpected: " + method)
+                  }
+                }
+                MockShareMode::CodexSeqRevs(expected_id) => {
+                  if method == "share.lend" && json_get_str(params, "id") == Some(expected_id) {
+                    let rev = "r" + req_idx.to_string()
+                    Ok(
+                      json::JsonValue::JObj([
+                        json::field("runtime", json::JsonValue::JStr("codex")),
+                        json::field(
+                          "tokens",
+                          json::JsonValue::JObj([
+                            json::field("id_token", json::JsonValue::JStr("id-" + rev)),
+                            json::field("access_token", json::JsonValue::JStr("acc-" + rev)),
+                            json::field("account_id", json::JsonValue::JStr("acct-team")),
+                          ]),
+                        ),
+                        json::field("expiresAt", json::JsonValue::JInt(4102444800000L)),
+                        json::field("revision", json::JsonValue::JStr(rev)),
+                      ]),
+                    )
+                  } else {
+                    Err("unexpected: " + method)
+                  }
+                }
+                MockShareMode::StatusPair(bad_id) => {
+                  if method == "share.status" {
+                    let sid = json_get_str(params, "id").unwrap_or("")
+                    let state_str = if sid == bad_id { "login" } else { "ok" }
+                    Ok(
+                      json::JsonValue::JObj([
+                        json::field("check", json::JsonValue::JObj([json::field("state", json::JsonValue::JStr(state_str))])),
+                        json::field("quota", json::JsonValue::JNull),
+                      ]),
+                    )
+                  } else {
+                    Err("unexpected: " + method)
+                  }
+                }
+                MockShareMode::StatusScripted(target_id) => {
+                  if method == "share.status" {
+                    let sid = json_get_str(params, "id").unwrap_or("")
+                    if sid != target_id {
+                      Ok(
+                        json::JsonValue::JObj([
+                          json::field("check", json::JsonValue::JObj([json::field("state", json::JsonValue::JStr("ok"))])),
+                          json::field("quota", json::JsonValue::JNull),
+                        ]),
+                      )
+                    } else if req_idx == 1 {
+                      Ok(
+                        json::JsonValue::JObj([
+                          json::field("check", json::JsonValue::JObj([json::field("state", json::JsonValue::JStr("ok"))])),
+                          json::field(
+                            "quota",
+                            json::JsonValue::JObj([
+                              json::field("state", json::JsonValue::JStr("ok")),
+                              json::field("remaining", json::JsonValue::JInt(80L)),
+                            ]),
+                          ),
+                        ]),
+                      )
+                    } else if req_idx == 2 {
+                      Ok(
+                        json::JsonValue::JObj([
+                          json::field("check", json::JsonValue::JNull),
+                          json::field("quota", json::JsonValue::JNull),
+                        ]),
+                      )
+                    } else {
+                      Err("host offline")
+                    }
+                  } else {
+                    Err("unexpected: " + method)
+                  }
+                }
+              }
+              match reply_res {
+                Ok(res_val) => {
+                  hub.shares.complete(host, share_lease, host_runtime::response_message(rid, res_val))
+                }
+                Err(err_msg) => {
+                  if err_msg != "__DROP_NO_REPLY__" {
+                    hub.shares.complete(host, share_lease, host_runtime::error_message(rid, err_msg))
+                  }
+                }
+              }
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      let _ = os::wait_terminated(w, 10)
+    }
+  }
+  match thread::start(move job) {
+    Ok(th) => th
+    Err(e) => panic("start mock pump failed: " + e.to_string())
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Borrowed Claude subscription E2E: `share.lend` injects `CLAUDE_CODE_OAUTH_TOKEN`
+// ---------------------------------------------------------------------------
+
+test "share_lend E2E: borrowed Claude subscription requests share.lend and injects lent OAuth token" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-claude-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-claude1234567890abcd"
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"" + share_id + "\",\"name\":\"Team Claude Max\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + share_id + "\",\"env\":{},\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  ",{\"id\":\"private-local\",\"name\":\"My Private Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/private-local\",\"env\":{}}" +
+  "]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let tok_file = coding_join(root, "captured_token.txt")
+  let fake_claude = share_test_write_fake_claude_capturing_token(w, bin_dir, "fake_claude", tok_file)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_claude_bin(Some(fake_claude))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::ClaudeLend(share_id, "lent-claude-oauth-secret-42"),
+    seen_reqs,
+  )
+
+  let invite_params = match json::parse("{\"task\":\"T-share-claude\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+  let inv = match hub.dispatch_task("salix", "task.invite", invite_params, managed = true) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  assert(skey != "", "session key must be returned")
+
+  let put_params = match json::parse("{\"task\":\"T-share-claude\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"hello borrowed claude\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse put") }
+  assert(hub.dispatch_task("salix", "task.put", put_params, managed = true) is Ok(_), "task.put ok")
+
+  let (outcome, declared, detail) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub.set_test_claude_bin(None)
+  hub_guard.stop_and_join()
+
+  assert(outcome == "completed", "expected completed turn, got outcome=" + outcome + " detail=" + detail)
+  assert(declared == "all_done", "expected all_done, got " + declared)
+  let captured = match fs::read_file(w, tok_file) { Ok(b) => b.to_string(); Err(e) => panic("read token capture: " + e.to_string()) }
+  assert(captured == "lent-claude-oauth-secret-42", "expected lent OAuth token injected into claude env, got: " + captured)
+  let req_count = seen_reqs.with_lock(fn(a) { a.length() })
+  assert(req_count == 1, "expected exactly 1 share.lend request, got " + req_count.to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fail-closed on refusal / revocation / quota exhaustion / offline / timeout
+//    (MUST NEVER spawn agent or fall back to local private account!)
+// ---------------------------------------------------------------------------
+
+test "share_lend E2E: refusal, revocation, quota exhaustion, offline, and timeout fail closed without private fallback" (w : World) {
+  let modes : Array[(String, String, Bool)] = [
+    ("revoked", "this station does not share that", true),
+    ("signed_out", "the subscription was signed out; sign in to it again in Settings", true),
+    ("quota_unavailable", "the account cannot be lent now", true),
+    ("timeout", "__DROP_NO_REPLY__", true),
+    ("offline", "", false),
+  ]
+  for entry in modes {
+    let (case_name, salix_err, attach_share) = entry
+    let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-fail-" + case_name + "-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+    let data_dir = coding_join(root, "data")
+    let bin_dir = coding_join(root, "bin")
+    assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+    assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+    let share_id = "sh-failcl1234567890abcd"
+    // Both a borrowed subscription AND a private local account exist in config.json.
+    let cfg_json =
+    "{\"profiles\":[" +
+    "{\"id\":\"" + share_id + "\",\"name\":\"Team Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + share_id + "\",\"env\":{},\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+    ",{\"id\":\"private-local\",\"name\":\"Private Local Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/private-local\",\"env\":{}}" +
+    "]}"
+    assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+    let spy_marker = coding_join(root, "agent_was_spawned.marker")
+    let fake_claude = share_test_write_fake_claude_capturing_token(w, bin_dir, "fake_claude_" + case_name, spy_marker)
+
+    let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+    let hub = hub_guard.hub
+    hub.set_test_claude_bin(Some(fake_claude))
+    if case_name == "timeout" {
+      hub.shares.set_timeout_ms_for_test(150)
+    }
+
+    let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+    let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+    let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+    let s_lease = if attach_share { hub.shares.activate("salix", q_out, wk_out, 1L) } else { 0 }
+    let pump_stop = AtomicInt::new(0)
+    let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+
+    let pump_th = share_test_start_mock_pump(
+      w,
+      hub,
+      "salix",
+      t_lease,
+      s_lease,
+      q_out,
+      pump_stop,
+      MockShareMode::Fail(salix_err),
+      seen_reqs,
+    )
+
+    let invite_params = match json::parse("{\"task\":\"T-fail-" + case_name + "\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+    let inv = match hub.dispatch_task("salix", "task.invite", invite_params, managed = true) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+    let skey = json_get_str(inv, "session").unwrap_or("")
+    let put_params = match json::parse("{\"task\":\"T-fail-" + case_name + "\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"must fail closed\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse put") }
+    assert(hub.dispatch_task("salix", "task.put", put_params, managed = true) is Ok(_), "put ok")
+
+    let (outcome, _declared, detail) = task_runner_wait_turn_done(w, data_dir, skey, 10000L)
+    let unreachable_now = hub.shares.is_host_unreachable("salix")
+    pump_stop.store(1)
+    pump_th.join()
+    let _ = hub.posts.disconnect("salix", t_lease)
+    if s_lease != 0 {
+      let _ = hub.shares.disconnect("salix", s_lease)
+    }
+    hub.set_test_claude_bin(None)
+    hub_guard.stop_and_join()
+
+    assert(outcome == "cannot_start", case_name + ": expected cannot_start, got " + outcome + " detail=" + detail)
+    assert(detail.contains("did not lend it"), case_name + ": expected lend error detail, got " + detail)
+    assert(unreachable_now, case_name + ": host must be marked unreachable after lend failure")
+    assert(fs::read_file(w, spy_marker) is Err(_), case_name + ": agent MUST NOT be spawned or fall back to private account")
+    let _ = fs::remove_all(w, root)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Borrowed Codex subscription E2E: auth.json write + 401 `rejected: <revision>` renewal
+// ---------------------------------------------------------------------------
+
+test "share_lend E2E: borrowed Codex writes private auth.json and sends rejected revision after 401 Auth failure" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-codex-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-codex0123456789abcd"
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"" + share_id + "\",\"name\":\"Team ChatGPT Pro\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"],\"home\":\"homes/" + share_id + "\",\"env\":{},\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  "]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let tokens_log = coding_join(root, "codex_tokens.log")
+  let fake_codex = share_test_write_fake_codex(w, bin_dir, "fake_codex", tokens_log)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_codex_bin(Some(fake_codex))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::CodexRotate(share_id),
+    seen_reqs,
+  )
+
+  let invite_params = match json::parse("{\"task\":\"T-share-codex\",\"slot\":\"lead\",\"start\":{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+  let inv = match hub.dispatch_task("salix", "task.invite", invite_params, managed = true) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+
+  // Turn 1: receives rev-1 (codex-tok-1) -> fake Codex returns 401 unauthorized -> marks codex_refused.
+  let put1 = match json::parse("{\"task\":\"T-share-codex\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"turn 1\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse put1") }
+  assert(hub.dispatch_task("salix", "task.put", put1, managed = true) is Ok(_), "put1 ok")
+  let (out1, _, det1) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+  assert(out1 == "failed", "turn 1 must fail with 401, got " + out1 + " detail=" + det1)
+  assert(hub.shares.is_codex_refused(share_id), "codex_refused must be set after 401 Auth failure")
+
+  // Turn 2: next launch sends `rejected: "rev-1"` -> Salix rotates to rev-2 (codex-tok-2) -> succeeds!
+  let put2 = match json::parse("{\"task\":\"T-share-codex\",\"through\":2,\"messages\":[{\"seq\":2,\"author\":\"pat@example.com\",\"text\":\"turn 2\",\"at\":1700000002000}]}") { Ok(v) => v; Err(_) => panic("parse put2") }
+  assert(hub.dispatch_task("salix", "task.put", put2, managed = true) is Ok(_), "put2 ok")
+  // Wait for turn 2 to complete (turns table will have 2 rows).
+  let deadline = proc::monotonic_ms(w) + 15000L
+  let mut turn2_out = ""
+  let mut turn2_decl = ""
+  while proc::monotonic_ms(w) < deadline {
+    let db = match sql_db::Db::create_isolated(coding_join(data_dir, "station.db"), wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut cnt = 0
+    let _ = db.each_row_args("SELECT COUNT(*) FROM turns WHERE session_key = ? AND ended_at IS NOT NULL", [sql_db::SqlArg::Str(skey)], fn(c) { cnt = c.raw_i64(0).to_int() })
+    if cnt >= 2 {
+      let _ = db.each_row_args("SELECT IFNULL(outcome,''), IFNULL(declared,'') FROM turns WHERE session_key = ? ORDER BY started_at DESC LIMIT 1", [sql_db::SqlArg::Str(skey)], fn(c) {
+        turn2_out = c.str(0)
+        turn2_decl = c.str(1)
+      })
+      let _ = db.close()
+      break
+    }
+    let _ = db.close()
+    let _ = os::wait_terminated(w, 25)
+  }
+
+  let refused_after = hub.shares.is_codex_refused(share_id)
+  let rev_after = hub.shares.last_lent_revision(share_id)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub.set_test_codex_bin(None)
+  hub_guard.stop_and_join()
+
+  assert(turn2_out == "completed" && turn2_decl == "all_done", "turn 2 must complete all_done, got " + turn2_out + "/" + turn2_decl)
+  assert(!refused_after, "codex_refused must clear after successful renewal")
+  assert(rev_after == Some("rev-2"), "lent_revision must advance to rev-2")
+
+  let auth_raw = match fs::read_file(w, coding_join(coding_join(coding_join(data_dir, "homes"), share_id), "auth.json")) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("read auth.json: " + e.to_string())
+  }
+  let auth_doc = match json::parse(auth_raw) { Ok(v) => v; Err(e) => panic("parse auth.json: " + e.to_string()) }
+  let toks = match json_get_field(auth_doc, "tokens") { Some(v) => v; None => panic("missing tokens") }
+  assert(json_get_str(toks, "access_token") == Some("codex-tok-2"), "auth.json updated with renewed token")
+  assert(json_get_str(toks, "refresh_token") == Some("lent-by-another-station"), "auth.json keeps sentinel refresh_token")
+
+  let reqs = seen_reqs.with_lock(fn(a) { a.copy() })
+  assert(reqs.length() == 2, "expected 2 share.lend requests, got " + reqs.length().to_string())
+  assert(!reqs[0].contains("\"rejected\""), "first lend must not send rejected")
+  assert(reqs[1].contains("\"rejected\":\"rev-1\""), "second lend must send rejected rev-1: " + reqs[1])
+
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 5. `share.status` sync persists to `station.db` `profile_status` and drives `task_profiles` ranking
+// ---------------------------------------------------------------------------
+
+test "share_lend: share.status sync persists to station.db profile_status and steers task_profiles ranking" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-status-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+
+  let id_bad = "sh-statbad1234567890ab"
+  let id_good = "sh-statgood1234567890a"
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"" + id_bad + "\",\"name\":\"Exhausted Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + id_bad + "\",\"env\":{},\"share\":{\"id\":\"" + id_bad + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  ",{\"id\":\"" + id_good + "\",\"name\":\"Healthy Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + id_good + "\",\"env\":{},\"share\":{\"id\":\"" + id_good + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  "]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::StatusPair(id_bad),
+    seen_reqs,
+  )
+
+  let stop = AtomicInt::new(0)
+  let st_bad = match hub.sync_borrowed_profile_status(w, "salix", id_bad, id_bad, stop) { Ok(s) => s; Err(e) => panic("sync bad: " + e) }
+  let st_good = match hub.sync_borrowed_profile_status(w, "salix", id_good, id_good, stop) { Ok(s) => s; Err(e) => panic("sync good: " + e) }
+  assert(st_bad.check_json == Some("{\"state\":\"login\"}"), "bad check persisted")
+  assert(st_good.check_json == Some("{\"state\":\"ok\"}"), "good check persisted")
+
+  // Invite with no pinned profile: `task_profiles` must read `profile_status` from station.db and pick `id_good` over `id_bad`.
+  let invite_params = match json::parse("{\"task\":\"T-rank\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+  let inv = match hub.dispatch_task("salix", "task.invite", invite_params, managed = true) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+
+  let db = match sql_db::Db::create_isolated(coding_join(data_dir, "station.db"), wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut chosen_profile = ""
+  let _ = db.each_row_args("SELECT profile FROM sessions WHERE key = ?", [sql_db::SqlArg::Str(skey)], fn(c) { chosen_profile = c.str(0) })
+  let _ = db.close()
+
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+
+  assert(chosen_profile == id_good, "task_profiles must pick healthy borrowed profile over login-failed one, got: " + chosen_profile)
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Non-borrowed local account zero regression (zero `share.lend` requests)
+// ---------------------------------------------------------------------------
+
+test "share_lend: non-borrowed local profile runs with zero share.lend traffic" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-local-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let cfg_json = "{\"profiles\":[{\"id\":\"local-claude\",\"name\":\"Local Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/local-claude\",\"env\":{}}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let tok_file = coding_join(root, "local_token.txt")
+  let fake_claude = share_test_write_fake_claude_capturing_token(w, bin_dir, "fake_claude_local", tok_file)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_claude_bin(Some(fake_claude))
+
+  // Attach ONLY task.post (no share route activated) — non-borrowed local account must run cleanly with zero share.lend traffic!
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    0,
+    q_out,
+    pump_stop,
+    MockShareMode::Fail("must not be called"),
+    seen_reqs,
+  )
+
+  let invite_params = match json::parse("{\"task\":\"T-local-ok\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+  let inv = match hub.dispatch_task("salix", "task.invite", invite_params) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let put_params = match json::parse("{\"task\":\"T-local-ok\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"run local\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse put") }
+  match hub.dispatch_task("salix", "task.put", put_params) {
+    Ok(_) => ()
+    Err(e) => panic("task.put failed: " + e)
+  }
+
+  let (outcome, declared, detail) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  hub.set_test_claude_bin(None)
+  hub_guard.stop_and_join()
+
+  assert(outcome == "completed" && declared == "all_done", "local profile must complete cleanly, got " + outcome + "/" + declared + " detail=" + detail)
+  let req_count = seen_reqs.with_lock(fn(a) { a.length() })
+  assert(req_count == 0, "local non-borrowed profile must emit 0 share requests, got " + req_count.to_string())
+  let captured = match fs::read_file(w, tok_file) { Ok(b) => b.to_string(); Err(e) => panic("read local tok: " + e.to_string()) }
+  assert(captured == "", "local non-borrowed profile must not receive a lent CLAUDE_CODE_OAUTH_TOKEN, got: " + captured)
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Real loopback WebSocket `run_connector_instance` mock-Salix E2E
+// ---------------------------------------------------------------------------
+
+test "share_lend E2E: real WebSocket connector wires share.lend and share.status over Salix connection" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-ws-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), "{\"profiles\":[]}".to_bytes()) is Ok(()), "write empty config")
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, lfd)
+  assert(port > 0, "local port > 0")
+  assert(tcp_set_nonblock(w, lfd, true), "nonblock listen fd")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + port.to_string(),
+    token: "wk_test_token",
+    workload_credential: "wk_test_token",
+    name: "share-ws-box",
+    root: root,
+    station_config_path: coding_join(data_dir, "config.json"),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    reconnect: false,
+    read_timeout_ms: 10000,
+  }
+  let stop_conn = AtomicInt::new(0)
+  let wakers_conn = waker_registry_new()
+  let w_cli = w
+  let cfg_cli = cfg
+  let sc = stop_conn
+  let wc = wakers_conn
+  let cli_job = fn() { let _ = run_connector_instance(w_cli, cfg_cli, sc, wc) }
+  let cli_th = match thread::start(move cli_job) {
+    Ok(th) => th
+    Err(e) => panic("start connector thread: " + e.to_string())
+  }
+
+  let (s_dup, s_intr, dec) = ws_test_accept_and_connect(w, lfd, false)
+
+  // Wait for `share` route to be activated on `connected`.
+  let conn_deadline = proc::monotonic_ms(w) + 5000L
+  while proc::monotonic_ms(w) < conn_deadline && !hub.shares.is_host_connected("salix") {
+    let _ = os::wait_terminated(w, 10)
+  }
+  assert(hub.shares.is_host_connected("salix"), "share route must activate on connected")
+
+  let share_id = "sh-ws0123456789abcdefgh"
+  // Push `station_profiles` from mock Salix -> connector persists borrowed profile & triggers `share.status`.
+  let sp_req = "{\"id\":\"srv_sp_1\",\"type\":\"request\",\"method\":\"station_profiles\",\"params\":{\"profiles\":[{\"id\":\"" +
+  share_id +
+  "\",\"version\":1,\"name\":\"WS Claude\",\"profile\":{\"name\":\"WS Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"]},\"email\":\"lin@example.com\"}]}}"
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(sp_req), None))
+
+  // Also trigger an explicit `share.lend` from a worker thread over the live WebSocket.
+  let lend_res_ch : Channel[Result[LentClaudeToken, String]] = Channel::new(1)
+  let w_lend = w
+  let hub_lend = hub
+  let lend_job = fn() {
+    let r = hub_lend.shares.lend_claude(w_lend, "salix", share_id, AtomicInt::new(0))
+    let _ = lend_res_ch.send(r)
+  }
+  let lend_th = match thread::start(move lend_job) {
+    Ok(th) => th
+    Err(e) => panic("start lend thread: " + e.to_string())
+  }
+
+  // Mock Salix loop: consume `task.hello`, `station_profiles` response, `share.status`, and `share.lend`.
+  let mut saw_sp_resp = false
+  let mut saw_share_status = false
+  let mut saw_share_lend = false
+  let loop_deadline = proc::monotonic_ms(w) + 8000L
+  while proc::monotonic_ms(w) < loop_deadline && (!saw_sp_resp || !saw_share_status || !saw_share_lend) {
+    match ws_test_read_msg_budget(s_dup, dec, 100) {
+      websocket::Message::Text(txt) => {
+        match host_runtime::decode_text(txt) {
+          Ok(m) => {
+            let mtype = msg_get_str(m, "type")
+            let mid = msg_get_str(m, "id")
+            let method = msg_get_str(m, "method")
+            if mtype == "response" && mid == "srv_sp_1" {
+              saw_sp_resp = true
+            } else if mtype == "request" && method == "share.status" {
+              assert(mid.starts_with("share_"), "share.status id prefix: " + mid)
+              saw_share_status = true
+              let resp = "{\"id\":" + json::stringify(json::JsonValue::JStr(mid)) + ",\"type\":\"response\",\"result\":{\"check\":{\"state\":\"ok\"},\"quota\":null}}"
+              ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(resp), None))
+            } else if mtype == "request" && method == "share.lend" {
+              assert(mid.starts_with("share_"), "share.lend id prefix: " + mid)
+              saw_share_lend = true
+              let resp = "{\"id\":" + json::stringify(json::JsonValue::JStr(mid)) + ",\"type\":\"response\",\"result\":{\"runtime\":\"claude\",\"token\":\"ws-lent-token-99\",\"expiresAt\":4102444800000}}"
+              ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(resp), None))
+            } else if mtype == "request" && method == "task.hello" {
+              let resp = "{\"id\":" + json::stringify(json::JsonValue::JStr(mid)) + ",\"type\":\"response\",\"result\":{\"ok\":true}}"
+              ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(resp), None))
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      _ => ()
+    }
+  }
+
+  let lent_tok = match lend_res_ch.recv() {
+    Some(Ok(t)) => t
+    Some(Err(e)) => panic("ws share.lend failed: " + e)
+    None => panic("ws share.lend channel closed")
+  }
+  lend_th.join()
+
+  // Close connection cleanly and verify share route detaches.
+  stop_conn.store(1)
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Close(None), None))
+  s_dup.close()
+  tcp_close(w, lfd)
+  cli_th.join()
+  hub_guard.stop_and_join()
+
+  assert(saw_sp_resp, "must receive station_profiles response")
+  assert(saw_share_status, "must receive outbound share.status over WebSocket")
+  assert(saw_share_lend, "must receive outbound share.lend over WebSocket")
+  assert(lent_tok.token == "ws-lent-token-99", "must return exact lent token over WebSocket")
+  assert(!hub.shares.is_host_connected("salix"), "share route must detach on disconnect")
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 8. R1-P0 regression: removing a borrowed Codex profile deletes auth.json and
+//    fails closed (`CannotStart`) on subsequent turns of an existing session
+// ---------------------------------------------------------------------------
+
+test "share_lend R1-P0: removed borrowed Codex profile deletes auth.json and fails closed on turn 2" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-p0-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-p0revoked0123456789"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), "{\"profiles\":[]}".to_bytes()) is Ok(()), "write empty config")
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    station_config_path: coding_join(data_dir, "config.json"),
+    workload_credential: "wk_test_p0",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+
+  // Step 1: Receive `station_profiles` adding borrowed Codex profile.
+  let add_params = match json::parse(
+    "{\"profiles\":[{\"id\":\"" +
+    share_id +
+    "\",\"version\":1,\"name\":\"Team Codex\",\"profile\":{\"name\":\"Team Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"]},\"email\":\"lin@example.com\"}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse add_params")
+  }
+  assert(execute_station_profiles_with_outcome(w, cfg, scope_state, add_params) is Ok(_), "add borrowed profile")
+
+  let tokens_log = coding_join(root, "p0_codex_tokens.log")
+  let fake_codex = share_test_write_fake_codex(w, bin_dir, "fake_codex_p0", tokens_log)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_codex_bin(Some(fake_codex))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::CodexAlwaysOk(share_id),
+    seen_reqs,
+  )
+
+  // Turn 1: succeeds and writes `homes/<share_id>/auth.json`.
+  let invite_params = match json::parse("{\"task\":\"T-p0-revoke\",\"slot\":\"lead\",\"start\":{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+  let inv = match hub.dispatch_task("salix", "task.invite", invite_params, managed = true) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let put1 = match json::parse("{\"task\":\"T-p0-revoke\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"turn 1\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse put1") }
+  assert(hub.dispatch_task("salix", "task.put", put1, managed = true) is Ok(_), "put1 ok")
+  let (out1, decl1, det1) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+  assert(out1 == "completed" && decl1 == "all_done", "turn 1 must complete, got " + out1 + "/" + decl1 + " det=" + det1)
+
+  let auth_path = coding_join(coding_join(coding_join(data_dir, "homes"), share_id), "auth.json")
+  assert(fs::read_file(w, auth_path) is Ok(_), "auth.json must exist after turn 1")
+
+  // Step 2: Receive `station_profiles` removing the borrowed profile.
+  let rm_params = match json::parse("{\"profiles\":[]}") { Ok(v) => v; Err(_) => panic("parse rm_params") }
+  assert(execute_station_profiles_with_outcome(w, cfg, scope_state, rm_params) is Ok(_), "remove borrowed profile")
+  assert(fs::read_file(w, auth_path) is Err(_), "residual auth.json must be deleted when borrowed profile is removed")
+
+  // Step 3: Turn 2 on the SAME existing session must fail closed (`cannot_start`) without spawning fake Codex!
+  let put2 = match json::parse("{\"task\":\"T-p0-revoke\",\"through\":2,\"messages\":[{\"seq\":2,\"author\":\"pat@example.com\",\"text\":\"turn 2 after revoke\",\"at\":1700000002000}]}") { Ok(v) => v; Err(_) => panic("parse put2") }
+  assert(hub.dispatch_task("salix", "task.put", put2, managed = true) is Ok(_), "put2 ok")
+
+  let deadline = proc::monotonic_ms(w) + 10000L
+  let mut turn2_out = ""
+  let mut turn2_det = ""
+  while proc::monotonic_ms(w) < deadline {
+    let db = match sql_db::Db::create_isolated(coding_join(data_dir, "station.db"), wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut cnt = 0
+    let _ = db.each_row_args("SELECT COUNT(*) FROM turns WHERE session_key = ? AND ended_at IS NOT NULL", [sql_db::SqlArg::Str(skey)], fn(c) { cnt = c.raw_i64(0).to_int() })
+    if cnt >= 2 {
+      let _ = db.each_row_args("SELECT IFNULL(outcome,'') FROM turns WHERE session_key = ? ORDER BY started_at DESC LIMIT 1", [sql_db::SqlArg::Str(skey)], fn(c) { turn2_out = c.str(0) })
+      let _ = db.each_row_args("SELECT IFNULL(last_failure,'') FROM pion_turn_sessions WHERE session_key = ?", [sql_db::SqlArg::Str(skey)], fn(c) { turn2_det = c.str(0) })
+      let _ = db.close()
+      break
+    }
+    let _ = db.close()
+    let _ = os::wait_terminated(w, 25)
+  }
+
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub.set_test_codex_bin(None)
+  hub_guard.stop_and_join()
+
+  assert(turn2_out == "cannot_start", "turn 2 must fail closed with cannot_start, got " + turn2_out + " det=" + turn2_det)
+  assert(turn2_det.contains("is not configured") || turn2_det.contains("is no longer configured"), "turn 2 error must explain removed profile, got: " + turn2_det)
+  let log_lines = task_runner_read_lines(w, tokens_log)
+  assert(log_lines.length() == 1, "fake Codex MUST NOT be spawned on turn 2 after profile removal, spawns=" + log_lines.length().to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 9. R1-P1-1 regression: hung `share.lend` does NOT block `pump_agents` for concurrent local tasks
+// ---------------------------------------------------------------------------
+
+test "share_lend R1-P1-1: hung share.lend never blocks concurrent non-borrowed local task" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-p11-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-p11hung0123456789ab"
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"" + share_id + "\",\"name\":\"Hung Borrowed Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + share_id + "\",\"env\":{},\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  ",{\"id\":\"local-fast\",\"name\":\"Local Fast Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/local-fast\",\"env\":{}}" +
+  "]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let tok_file = coding_join(root, "p11_tok.txt")
+  let fake_claude = share_test_write_fake_claude_capturing_token(w, bin_dir, "fake_claude_p11", tok_file)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_claude_bin(Some(fake_claude))
+  // Long timeout on `share.lend` (20s) so if it blocked `pump_agents`, the local task would stall 20s!
+  hub.shares.set_timeout_ms_for_test(20000)
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::Fail("__DROP_NO_REPLY__"),
+    seen_reqs,
+  )
+
+  // Start borrowed task first (its `share.lend` will hang).
+  let inv_b = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    match json::parse("{\"task\":\"T-p11-hung\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"profile\":\"" + share_id + "\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("parse") },
+    managed = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("invite hung: " + e)
+  }
+  let skey_b = json_get_str(inv_b, "session").unwrap_or("")
+  assert(
+    hub.dispatch_task(
+      "salix",
+      "task.put",
+      match json::parse("{\"task\":\"T-p11-hung\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"hang lend\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse") },
+      managed = true,
+    ) is Ok(_),
+    "put hung",
+  )
+
+  // Wait until the hung `share.lend` request is definitely in flight.
+  let wait_req = proc::monotonic_ms(w) + 3000L
+  while proc::monotonic_ms(w) < wait_req && seen_reqs.with_lock(fn(a) { a.length() }) == 0 {
+    let _ = os::wait_terminated(w, 10)
+  }
+  assert(seen_reqs.with_lock(fn(a) { a.length() }) == 1, "hung share.lend must be in flight")
+
+  // Now dispatch a non-borrowed local task concurrently: it MUST complete promptly while `share.lend` is still hung!
+  let t0 = proc::monotonic_ms(w)
+  let inv_l = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    match json::parse("{\"task\":\"T-p11-local\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"profile\":\"local-fast\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("parse") },
+  ) {
+    Ok(v) => v
+    Err(e) => panic("invite local: " + e)
+  }
+  let skey_l = json_get_str(inv_l, "session").unwrap_or("")
+  assert(
+    hub.dispatch_task(
+      "salix",
+      "task.put",
+      match json::parse("{\"task\":\"T-p11-local\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"fast local\",\"at\":1700000002000}]}") { Ok(v) => v; Err(_) => panic("parse") },
+    ) is Ok(_),
+    "put local",
+  )
+
+  let (out_l, decl_l, det_l) = task_runner_wait_turn_done(w, data_dir, skey_l, 5000L)
+  let elapsed_ms = proc::monotonic_ms(w) - t0
+  let (out_b_mid, _, _) = task_runner_query_last_turn(data_dir, skey_b)
+
+  // Shutdown must also cancel the hung `share.lend` promptly (within ~200ms, not 20s).
+  let stop_t0 = proc::monotonic_ms(w)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub.set_test_claude_bin(None)
+  hub_guard.stop_and_join()
+  let stop_elapsed_ms = proc::monotonic_ms(w) - stop_t0
+
+  assert(out_l == "completed" && decl_l == "all_done", "local task must complete while borrowed task is hung, got " + out_l + "/" + decl_l + " det=" + det_l)
+  assert(out_b_mid == "", "borrowed task must still be waiting on share.lend when local task finishes")
+  assert(elapsed_ms < 5000L, "local task must not be blocked by hung share.lend, elapsed=" + elapsed_ms.to_string())
+  assert(stop_elapsed_ms < 3000L, "shutdown cancel must abort hung share.lend promptly, elapsed=" + stop_elapsed_ms.to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 10. R1-P1-2 regression: Claude 5-minute expiry margin retries & fails closed
+// ---------------------------------------------------------------------------
+
+test "share_lend R1-P1-2: Claude 5-minute expiry margin retries expiring token and fails closed if still expiring" (w : World) {
+  let base_now = 1_750_000_000_000L
+  assert(share_claude_token_is_expiring(0L, base_now), "0 expires_at must be treated as invalid/expiring")
+  assert(share_claude_token_is_expiring(-1L, base_now), "negative expires_at must be treated as invalid/expiring")
+  assert(share_claude_token_is_expiring(base_now + SHARE_CLAUDE_EXPIRY_MARGIN_MS - 1L, base_now), "under 5 min left is expiring")
+  assert(!share_claude_token_is_expiring(base_now + SHARE_CLAUDE_EXPIRY_MARGIN_MS, base_now), "exactly 5 min left is fresh (< boundary)")
+  assert(share_claude_token_is_expiring(base_now - 1000L, base_now), "already expired is expiring")
+  assert(!share_claude_token_is_expiring(base_now + SHARE_CLAUDE_EXPIRY_MARGIN_MS + 1L, base_now), "over 5 min left is fresh")
+
+  // Part A: first `share.lend` returns a token expiring in 60s -> retries once and uses fresh token.
+  let root_a = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-p12a-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_a = coding_join(root_a, "data")
+  let bin_a = coding_join(root_a, "bin")
+  assert(coding_mkdir_p(w, data_a) is Ok(()) && coding_mkdir_p(w, bin_a) is Ok(()), "mkdir a")
+  let share_id = "sh-p12exp0123456789abc"
+  let cfg_a = "{\"profiles\":[{\"id\":\"" + share_id + "\",\"name\":\"Team Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + share_id + "\",\"env\":{},\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}]}"
+  assert(fs::write_file(w, coding_join(data_a, "config.json"), cfg_a.to_bytes()) is Ok(()), "write cfg a")
+  let tok_a = coding_join(root_a, "tok_a.txt")
+  let fake_a = share_test_write_fake_claude_capturing_token(w, bin_a, "fake_p12a", tok_a)
+  let guard_a = match start_station_tasks_hub(w, data_a) { Ok(g) => g; Err(e) => panic(e) }
+  let hub_a = guard_a.hub
+  hub_a.set_test_claude_bin(Some(fake_a))
+
+  let q_a : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_a : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let tl_a = hub_a.posts.activate("salix", q_a, wk_a, 1L)
+  let sl_a = hub_a.shares.activate("salix", q_a, wk_a, 1L)
+  let stop_a = AtomicInt::new(0)
+  let seen_a : Mutex[Array[String]] = Mutex::new([])
+  let pump_a = share_test_start_mock_pump(
+    w,
+    hub_a,
+    "salix",
+    tl_a,
+    sl_a,
+    q_a,
+    stop_a,
+    MockShareMode::ClaudeExpiringThenFresh(share_id, 1000000000000L, "fresh-renewed-claude-tok", 4102444800000L),
+    seen_a,
+  )
+  let inv_a = match hub_a.dispatch_task("salix", "task.invite", match json::parse("{\"task\":\"T-p12a\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("p") }, managed = true) { Ok(v) => v; Err(e) => panic(e) }
+  let skey_a = json_get_str(inv_a, "session").unwrap_or("")
+  assert(hub_a.dispatch_task("salix", "task.put", match json::parse("{\"task\":\"T-p12a\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"hi\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("p") }, managed = true) is Ok(_), "put a")
+  let (out_a, decl_a, det_a) = task_runner_wait_turn_done(w, data_a, skey_a, 15000L)
+  stop_a.store(1)
+  pump_a.join()
+  let _ = hub_a.posts.disconnect("salix", tl_a)
+  let _ = hub_a.shares.disconnect("salix", sl_a)
+  hub_a.set_test_claude_bin(None)
+  guard_a.stop_and_join()
+
+  assert(out_a == "completed" && decl_a == "all_done", "Part A must succeed with fresh token, got " + out_a + "/" + decl_a + " det=" + det_a)
+  assert(seen_a.with_lock(fn(a) { a.length() }) == 2, "Part A must issue 2 share.lend calls (retry expiring token)")
+  let cap_a = match fs::read_file(w, tok_a) { Ok(b) => b.to_string(); Err(e) => panic(e.to_string()) }
+  assert(cap_a == "fresh-renewed-claude-tok", "Part A must inject renewed token, got: " + cap_a)
+  let _ = fs::remove_all(w, root_a)
+
+  // Part B: both `share.lend` attempts return expiring token -> fails closed (`cannot_start`), never spawns agent.
+  let root_b = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-p12b-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_b = coding_join(root_b, "data")
+  let bin_b = coding_join(root_b, "bin")
+  assert(coding_mkdir_p(w, data_b) is Ok(()) && coding_mkdir_p(w, bin_b) is Ok(()), "mkdir b")
+  assert(fs::write_file(w, coding_join(data_b, "config.json"), cfg_a.to_bytes()) is Ok(()), "write cfg b")
+  let spy_b = coding_join(root_b, "spy_b.marker")
+  let fake_b = share_test_write_fake_claude_capturing_token(w, bin_b, "fake_p12b", spy_b)
+  let guard_b = match start_station_tasks_hub(w, data_b) { Ok(g) => g; Err(e) => panic(e) }
+  let hub_b = guard_b.hub
+  hub_b.set_test_claude_bin(Some(fake_b))
+
+  let q_b : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_b : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let tl_b = hub_b.posts.activate("salix", q_b, wk_b, 1L)
+  let sl_b = hub_b.shares.activate("salix", q_b, wk_b, 1L)
+  let stop_b = AtomicInt::new(0)
+  let seen_b : Mutex[Array[String]] = Mutex::new([])
+  let pump_b = share_test_start_mock_pump(
+    w,
+    hub_b,
+    "salix",
+    tl_b,
+    sl_b,
+    q_b,
+    stop_b,
+    MockShareMode::ClaudeAlwaysExpiring(share_id, 1000000000000L),
+    seen_b,
+  )
+  let inv_b = match hub_b.dispatch_task("salix", "task.invite", match json::parse("{\"task\":\"T-p12b\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("p") }, managed = true) { Ok(v) => v; Err(e) => panic(e) }
+  let skey_b = json_get_str(inv_b, "session").unwrap_or("")
+  assert(hub_b.dispatch_task("salix", "task.put", match json::parse("{\"task\":\"T-p12b\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"hi\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("p") }, managed = true) is Ok(_), "put b")
+  let (out_b, _, det_b) = task_runner_wait_turn_done(w, data_b, skey_b, 10000L)
+  stop_b.store(1)
+  pump_b.join()
+  let _ = hub_b.posts.disconnect("salix", tl_b)
+  let _ = hub_b.shares.disconnect("salix", sl_b)
+  hub_b.set_test_claude_bin(None)
+  guard_b.stop_and_join()
+
+  assert(out_b == "cannot_start", "Part B must fail closed with cannot_start, got " + out_b + " det=" + det_b)
+  assert(det_b.contains("expires too soon"), "Part B error must mention expiry, got: " + det_b)
+  assert(fs::read_file(w, spy_b) is Err(_), "Part B must NOT spawn fake Claude with expiring token")
+  let _ = fs::remove_all(w, root_b)
+}
+
+// ---------------------------------------------------------------------------
+// 11. R1-P1-3 regression: concurrent Codex A(r1)/B(r2) late 401 from A must NOT reject r2
+// ---------------------------------------------------------------------------
+
+test "share_lend R1-P1-3: late 401 from older Codex process r1 never marks newer revision r2 as rejected" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-p13-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let profile_home = coding_join(data_dir, "homes/sh-p13")
+  assert(coding_mkdir_p(w, profile_home) is Ok(()), "mkdir home")
+
+  let share_id = "sh-p13conc0123456789ab"
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::CodexSeqRevs(share_id),
+    seen_reqs,
+  )
+
+  let stop = AtomicInt::new(0)
+  let pdoc_json =
+  "{\"id\":\"" +
+  share_id +
+  "\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"home\":\"homes/" +
+  share_id +
+  "\",\"share\":{\"id\":\"" +
+  share_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}"
+  let pdoc = match json::parse(pdoc_json) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let lend_and_write = fn() -> LentCodexAuth {
+    let (auth, sent_rej) = match hub.shares.lend_codex_rpc(w, "salix", share_id, share_id, stop) {
+      Ok(v) => v
+      Err(e) => panic("lend_codex_rpc: " + e)
+    }
+    let lk = hub.shares.profile_open_mutex(share_id)
+    match lk.with_lock(fn(_) { hub.shares.write_lent_codex_auth(w, data_dir, pdoc, auth, sent_rej) }) {
+      Ok(()) => auth
+      Err(e) => panic("write_lent_codex_auth: " + e)
+    }
+  }
+  // Process A lends r1.
+  let out_a = lend_and_write()
+  assert(out_a.revision == Some("r1"), "A got r1")
+
+  // Process B concurrently lends r2.
+  let out_b = lend_and_write()
+  assert(out_b.revision == Some("r2"), "B got r2")
+
+  // Process A suffers a late 401 Auth failure on its own revision `r1` -> MUST be ignored since current is `r2`!
+  hub.shares.mark_codex_refused_revision(share_id, out_a.revision)
+  assert(!hub.shares.is_codex_refused(share_id), "late 401 on r1 must NOT mark r2 refused")
+  assert(hub.shares.refused_codex_revision(share_id) is None, "refused revision must remain None")
+
+  // Next lend (Process C) must NOT send `"rejected":"r2"`!
+  let out_c = lend_and_write()
+  assert(out_c.revision == Some("r3"), "C got r3")
+
+  // Now Process C itself fails 401 on `r3` -> MUST record `r3` and send `"rejected":"r3"` on Process D!
+  hub.shares.mark_codex_refused_revision(share_id, out_c.revision)
+  assert(hub.shares.refused_codex_revision(share_id) == Some("r3"), "current revision r3 must be recorded")
+  let _ = lend_and_write()
+
+  let reqs = seen_reqs.with_lock(fn(a) { a.copy() })
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+
+  assert(reqs.length() == 4, "expected 4 lend requests, got " + reqs.length().to_string())
+  assert(!reqs[2].contains("\"rejected\""), "Process C must NOT send rejected after stale r1 401: " + reqs[2])
+  assert(reqs[3].contains("\"rejected\":\"r3\""), "Process D must send rejected r3: " + reqs[3])
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 12. R1-P1-4 regression: `share.status` null check -> unknown, null quota preserves existing,
+//     and RPC failure writes `failed` (demoting stale `ok` in ranking)
+// ---------------------------------------------------------------------------
+
+test "share_lend R1-P1-4: share.status preserves quota on null, maps null check to unknown, and demotes failed RPC" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-p14-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+
+  let id_flaky = "sh-p14flaky0123456789a"
+  let id_steady = "sh-p14steady1234567890"
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"" + id_flaky + "\",\"name\":\"Flaky Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + id_flaky + "\",\"env\":{},\"share\":{\"id\":\"" + id_flaky + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  ",{\"id\":\"" + id_steady + "\",\"name\":\"Steady Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + id_steady + "\",\"env\":{},\"share\":{\"id\":\"" + id_steady + "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  "]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::StatusScripted(id_flaky),
+    seen_reqs,
+  )
+
+  let stop = AtomicInt::new(0)
+  let query_status = fn(pid : String) -> (String, String) {
+    let db = match sql_db::Db::create_isolated(coding_join(data_dir, "station.db"), wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut cj = ""
+    let mut qj = ""
+    let _ = db.each_row_args("SELECT IFNULL(check_json,''), IFNULL(quota_json,'') FROM profile_status WHERE profile = ?", [sql_db::SqlArg::Str(pid)], fn(c) {
+      cj = c.str(0)
+      qj = c.str(1)
+    })
+    let _ = db.close()
+    (cj, qj)
+  }
+
+  // Call 1: ok + quota -> both persisted.
+  assert(hub.sync_borrowed_profile_status(w, "salix", id_flaky, id_flaky, stop) is Ok(_), "call 1 ok")
+  let (c1, q1) = query_status(id_flaky)
+  assert(c1 == "{\"state\":\"ok\"}", "call 1 check ok: " + c1)
+  assert(q1.contains("\"remaining\":80"), "call 1 quota saved: " + q1)
+
+  // Call 2: check=null, quota=null -> check becomes `unknown`, existing quota MUST be preserved!
+  assert(hub.sync_borrowed_profile_status(w, "salix", id_flaky, id_flaky, stop) is Ok(_), "call 2 ok")
+  let (c2, q2) = query_status(id_flaky)
+  assert(c2 == "{\"state\":\"unknown\"}", "call 2 null check -> unknown: " + c2)
+  assert(q2.contains("\"remaining\":80"), "call 2 null quota must preserve existing quota: " + q2)
+
+  // Call 3: RPC failure -> check becomes `failed` (not stale ok/unknown), existing quota STILL preserved!
+  assert(hub.sync_borrowed_profile_status(w, "salix", id_flaky, id_flaky, stop) is Err(_), "call 3 err")
+  let (c3, q3) = query_status(id_flaky)
+  assert(c3.contains("\"state\":\"failed\""), "call 3 RPC failure -> failed: " + c3)
+  assert(q3.contains("\"remaining\":80"), "call 3 RPC failure must preserve existing quota: " + q3)
+
+  // Sync steady profile as `ok` and verify `task_profiles` ranks `id_steady` above failed `id_flaky`.
+  assert(hub.sync_borrowed_profile_status(w, "salix", id_steady, id_steady, stop) is Ok(_), "steady ok")
+  let inv = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    match json::parse("{\"task\":\"T-p14-rank\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("p") },
+    managed = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("invite: " + e)
+  }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let db = match sql_db::Db::create_isolated(coding_join(data_dir, "station.db"), wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut chosen = ""
+  let _ = db.each_row_args("SELECT profile FROM sessions WHERE key = ?", [sql_db::SqlArg::Str(skey)], fn(c) { chosen = c.str(0) })
+  let _ = db.close()
+
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+
+  assert(chosen == id_steady, "task_profiles must demote failed profile behind steady ok profile, got: " + chosen)
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 13. R2-P0a regression: revoking a borrowed Codex profile while `share.lend`
+//     is in flight must NEVER write `auth.json` and NEVER spawn the agent
+// ---------------------------------------------------------------------------
+
+test "share_lend R2-P0a: revocation during in-flight share.lend writes no auth.json and spawns no agent" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r2p0a-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()) && coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir")
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), "{\"profiles\":[]}".to_bytes()) is Ok(()), "write empty config")
+
+  let share_id = "sh-r2p0a0123456789abcd"
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    station_config_path: coding_join(data_dir, "config.json"),
+    workload_credential: "wk_r2p0a",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let add_params = match json::parse(
+    "{\"profiles\":[{\"id\":\"" +
+    share_id +
+    "\",\"version\":1,\"name\":\"Team Codex\",\"profile\":{\"name\":\"Team Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"]},\"email\":\"lin@example.com\"}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse add")
+  }
+  assert(execute_station_profiles_with_outcome(w, cfg, scope_state, add_params) is Ok(_), "add borrowed codex")
+
+  let tokens_log = coding_join(root, "r2p0a_codex.log")
+  let fake_codex = share_test_write_fake_codex(w, bin_dir, "fake_codex_r2p0a", tokens_log)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_codex_bin(Some(fake_codex))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  // Hold `share.lend` without replying so we can revoke mid-flight.
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::Fail("__DROP_NO_REPLY__"),
+    seen_reqs,
+  )
+
+  let inv = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    match json::parse("{\"task\":\"T-r2p0a\",\"slot\":\"lead\",\"start\":{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}}") { Ok(v) => v; Err(_) => panic("p") },
+    managed = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("invite: " + e)
+  }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  assert(
+    hub.dispatch_task(
+      "salix",
+      "task.put",
+      match json::parse("{\"task\":\"T-r2p0a\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"start\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("p") },
+      managed = true,
+    ) is Ok(_),
+    "put ok",
+  )
+
+  // Wait until `share.lend` is definitely in flight.
+  let wait_dl = proc::monotonic_ms(w) + 3000L
+  while proc::monotonic_ms(w) < wait_dl && seen_reqs.with_lock(fn(a) { a.length() }) == 0 {
+    let _ = os::wait_terminated(w, 10)
+  }
+  assert(seen_reqs.with_lock(fn(a) { a.length() }) == 1, "share.lend must be in flight")
+
+  // Revoke the borrowed profile while `share.lend` is in flight!
+  let rm_params = match json::parse("{\"profiles\":[]}") { Ok(v) => v; Err(_) => panic("parse rm") }
+  assert(execute_station_profiles_with_outcome(w, cfg, scope_state, rm_params) is Ok(_), "revoke mid-flight")
+
+  // Even if a delayed reply arrived, the turn MUST fail closed (`cannot_start`) promptly!
+  let (outcome, _, detail) = task_runner_wait_turn_done(w, data_dir, skey, 5000L)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub.set_test_codex_bin(None)
+  hub_guard.stop_and_join()
+
+  let auth_path = coding_join(coding_join(coding_join(data_dir, "homes"), share_id), "auth.json")
+  assert(outcome == "cannot_start", "mid-flight revocation must fail closed, got " + outcome + " det=" + detail)
+  assert(fs::read_file(w, auth_path) is Err(_), "mid-flight revocation MUST NOT write auth.json")
+  assert(task_runner_read_lines(w, tokens_log).length() == 0, "mid-flight revocation MUST NOT spawn Codex")
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 14. R2-P0b regression: revoking or cancelling an already-built `PreparedLaunch`
+//     before `pump_agents` spawns must fail closed without spawning
+// ---------------------------------------------------------------------------
+
+test "share_lend R2-P0b: queued PreparedLaunch fails closed if profile revoked or cancelled before spawn" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r2p0b-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+
+  let share_id = "sh-r2p0b0123456789abcd"
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"" +
+  share_id +
+  "\",\"name\":\"Team Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" +
+  share_id +
+  "\",\"env\":{},\"share\":{\"id\":\"" +
+  share_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write cfg")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::ClaudeLend(share_id, "queued-tok-1"),
+    seen_reqs,
+  )
+
+  let launch = station_tasks_core::TaskLaunch::{
+    peer: "salix",
+    task: "T-r2p0b",
+    generation: 1L,
+    session: "sess-r2p0b",
+    address: "TASK/r2p0b",
+    runtime: "claude",
+    profile: share_id,
+    model: Some("claude-sonnet-4-6"),
+    effort: None,
+    resume: None,
+    workspace: coding_join(root, "ws"),
+    cwd: coding_join(root, "ws"),
+    prompt: "hello",
+    through: 1L,
+    slots: [].to_imm(),
+  }
+  let binding = TaskBinding::{
+    workspace: coding_join(root, "ws"),
+    launch: launch,
+    token: "tok-r2p0b",
+    cancel: AtomicInt::new(0),
+    revoked: AtomicInt::new(0),
+    posted: AtomicInt::new(0),
+    declared: AtomicInt::new(0),
+  }
+  let cmd_ch : Channel[TasksRuntimeCmd] = Channel::new(4)
+  let prep = match prepare_agent_launch(w, data_dir, binding, hub.shares, empty_task_runner_test_overrides()) {
+    Ok(p) => p
+    Err(e) => panic("prepare failed: " + e)
+  }
+  let work = AgentWork::{
+    world: w,
+    binding: binding,
+    data: data_dir,
+    url: "http://127.0.0.1:1",
+    commands: cmd_ch,
+    shares: hub.shares,
+    prep_threads: Mutex::new([]),
+    runner_stop: AtomicInt::new(0),
+    test_overrides: empty_task_runner_test_overrides(),
+    prepared: prep,
+    resume_override: None,
+    initial_prompt: "hello",
+    initial_nudges: 0,
+    initial_relends: 0,
+  }
+  let sup = agent_supervisor::Supervisor::new()
+
+  // Case 1: cancel set while queued -> atomic open gate must fail closed with Cancelled.
+  binding.cancel.store(1)
+  match open_agent_handle(sup, work, None) {
+    OpenAgentOutcome::Cancelled => ()
+    _ => panic("cancelled PreparedAgentLaunch must return Cancelled")
+  }
+  binding.cancel.store(0)
+
+  // Case 2: profile_gen bumped (revoked) while queued -> atomic open gate must fail closed even before config.json write!
+  let _ = hub.shares.bump_profile_generation(share_id)
+  match open_agent_handle(sup, work, None) {
+    OpenAgentOutcome::Failed(e) => assert(e.contains("was revoked"), "expected revoked error, got: " + e)
+    _ => panic("revoked PreparedAgentLaunch must fail closed")
+  }
+
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 15. R2-P1-4 & R2-P1-5 regression: monotonic `checked_at` prevents stale timeout
+//     from overwriting newer `ok`, and Claude `expires_at == 0` fails closed
+// ---------------------------------------------------------------------------
+
+test "share_lend R2-P1-4 & P1-5: monotonic checked_at rejects stale timeout overwrite and Claude expires_at==0 fails closed" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r2p14-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+
+  let share_id = "sh-r2p140123456789abcd"
+  let cfg_json = "{\"profiles\":[{\"id\":\"" + share_id + "\",\"name\":\"Team Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" + share_id + "\",\"env\":{},\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write cfg")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  // Call 1 returns ok+quota; call 2 returns null/null; call 3 fails RPC.
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::StatusScripted(share_id),
+    seen_reqs,
+  )
+
+  let stop = AtomicInt::new(0)
+  // Newer request (started_at_ms = 2000) succeeds with `ok`.
+  assert(hub.sync_borrowed_profile_status(w, "salix", share_id, share_id, stop, started_at_ms = 2000L) is Ok(_), "newer ok")
+  // Consume call 2 with older timestamp 1500 -> must NOT overwrite newer 2000 `ok`!
+  assert(hub.sync_borrowed_profile_status(w, "salix", share_id, share_id, stop, started_at_ms = 1500L) is Ok(_), "older unknown ignored")
+  // Older request (started_at_ms = 1000) fails/times out later -> must NOT overwrite newer 2000 `ok`!
+  assert(hub.sync_borrowed_profile_status(w, "salix", share_id, share_id, stop, started_at_ms = 1000L) is Err(_), "older failure ignored")
+
+  let db = match sql_db::Db::create_isolated(coding_join(data_dir, "station.db"), wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut cj = ""
+  let mut cat = 0L
+  let _ = db.each_row_args("SELECT IFNULL(check_json,''), IFNULL(checked_at,0) FROM profile_status WHERE profile = ?", [sql_db::SqlArg::Str(share_id)], fn(c) {
+    cj = c.str(0)
+    cat = c.raw_i64(1)
+  })
+  let _ = db.close()
+  assert(cj == "{\"state\":\"ok\"}" && cat == 2000L, "stale timeout must not overwrite newer ok status, got " + cj + " at " + cat.to_string())
+
+  pump_stop.store(1)
+  pump_th.join()
+
+  // P1-5: Claude `expires_at == 0` fails closed after retry.
+  let pump_stop2 = AtomicInt::new(0)
+  let seen_reqs2 : Mutex[Array[String]] = Mutex::new([])
+  let pump_th2 = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop2,
+    MockShareMode::ClaudeAlwaysExpiring(share_id, 0L),
+    seen_reqs2,
+  )
+  match hub.shares.lend_claude(w, "salix", share_id, stop) {
+    Err(e) => assert(e.contains("expires too soon"), "expires_at==0 must fail closed, got: " + e)
+    Ok(_) => panic("expires_at==0 must NOT be accepted")
+  }
+  assert(seen_reqs2.with_lock(fn(a) { a.length() }) == 2, "expires_at==0 must retry once then fail closed")
+
+  pump_stop2.store(1)
+  pump_th2.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 16. R3-P0a deterministic regression: Claude validation passes -> revocation
+//     arrives before atomic open() -> zero spawns and CannotStart
+// ---------------------------------------------------------------------------
+
+test "share_lend R3-P0a: Claude validation passes -> revocation arrives before open() -> zero spawns and CannotStart" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r3p0a-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-r3p0a0123456789abcd"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), "{\"profiles\":[]}".to_bytes()) is Ok(()), "write empty config")
+  let spawn_marker = coding_join(root, "claude-spawned.txt")
+  let fake_claude = share_test_write_fake_claude_capturing_token(w, bin_dir, "fake_claude_r3p0a", spawn_marker)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    station_config_path: coding_join(data_dir, "config.json"),
+    workload_credential: "wk_test_r3p0a",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let add_params = match json::parse(
+    "{\"profiles\":[{\"id\":\"" +
+    share_id +
+    "\",\"version\":1,\"name\":\"Team Claude\",\"profile\":{\"name\":\"Team Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"]},\"email\":\"lin@example.com\"}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse add_params")
+  }
+  match execute_station_profiles_with_outcome(w, cfg, scope_state, add_params) {
+    Ok(_) => ()
+    Err(e) => panic("place claude profile: " + e)
+  }
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_claude_bin(Some(fake_claude))
+  let reached : Channel[Unit] = Channel::new(1)
+  let release : Channel[Unit] = Channel::new(1)
+  hub.set_test_borrowed_open_gate(Some((reached, release)))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::ClaudeLend(share_id, "r3p0a-lent-tok"),
+    seen_reqs,
+  )
+
+  let invite = match json::parse("{\"task\":\"T-r3p0a\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+  let inv = match hub.dispatch_task("salix", "task.invite", invite, managed = true) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let put = match json::parse("{\"task\":\"T-r3p0a\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"hello\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse put") }
+  let _ = match hub.dispatch_task("salix", "task.put", put, managed = true) { Ok(v) => v; Err(e) => panic("put: " + e) }
+
+  // Wait deterministically until `prepare_agent_launch` succeeded and `pump_agents` paused right before `open()`.
+  match reached.recv_timeout(10000L) {
+    Ok(Some(())) => ()
+    _ => panic("timed out waiting for borrowed_open_gate")
+  }
+
+  // Revoke the borrowed profile via `station.profiles` while `pump_agents` is paused before `open()`.
+  let revoke_params = match json::parse("{\"profiles\":[]}") { Ok(v) => v; Err(_) => panic("parse revoke") }
+  match execute_station_profiles_with_outcome(w, cfg, scope_state, revoke_params) {
+    Ok(_) => ()
+    Err(e) => panic("revoke claude profile: " + e)
+  }
+
+  // Release `pump_agents` -> atomic open lock MUST reject with CannotStart and spawn zero processes!
+  let _ = release.send(())
+  let (out, _decl, det) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+
+  hub.set_test_borrowed_open_gate(None)
+  hub.set_test_claude_bin(None)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+
+  assert(out == "cannot_start", "revoked Claude launch must end in cannot_start, got " + out + " det=" + det)
+  assert(fs::read_file(w, spawn_marker) is Err(_), "fake Claude process must NEVER be spawned after revocation")
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 17. R3-P0b deterministic regression: Codex validation passes -> revocation
+//     arrives before atomic open() -> no auth.json, zero spawns, CannotStart
+// ---------------------------------------------------------------------------
+
+test "share_lend R3-P0b: Codex validation passes -> revocation arrives before open() -> no auth.json, zero spawns, CannotStart" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r3p0b-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-r3p0b0123456789abcd"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), "{\"profiles\":[]}".to_bytes()) is Ok(()), "write empty config")
+  let tokens_log = coding_join(root, "codex-spawned.log")
+  let fake_codex = share_test_write_fake_codex(w, bin_dir, "fake_codex_r3p0b", tokens_log)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    station_config_path: coding_join(data_dir, "config.json"),
+    workload_credential: "wk_test_r3p0b",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let add_params = match json::parse(
+    "{\"profiles\":[{\"id\":\"" +
+    share_id +
+    "\",\"version\":1,\"name\":\"Team Codex\",\"profile\":{\"name\":\"Team Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"]},\"email\":\"lin@example.com\"}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse add_params")
+  }
+  match execute_station_profiles_with_outcome(w, cfg, scope_state, add_params) {
+    Ok(_) => ()
+    Err(e) => panic("place codex profile: " + e)
+  }
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_codex_bin(Some(fake_codex))
+  let reached : Channel[Unit] = Channel::new(1)
+  let release : Channel[Unit] = Channel::new(1)
+  hub.set_test_borrowed_open_gate(Some((reached, release)))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::CodexAlwaysOk(share_id),
+    seen_reqs,
+  )
+
+  let invite = match json::parse("{\"task\":\"T-r3p0b\",\"slot\":\"lead\",\"start\":{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}}") { Ok(v) => v; Err(_) => panic("parse invite") }
+  let inv = match hub.dispatch_task("salix", "task.invite", invite, managed = true) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let put = match json::parse("{\"task\":\"T-r3p0b\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"hello codex\",\"at\":1700000001000}]}") { Ok(v) => v; Err(_) => panic("parse put") }
+  let _ = match hub.dispatch_task("salix", "task.put", put, managed = true) { Ok(v) => v; Err(e) => panic("put: " + e) }
+
+  match reached.recv_timeout(10000L) {
+    Ok(Some(())) => ()
+    _ => panic("timed out waiting for codex borrowed_open_gate")
+  }
+
+  // Revoke while paused before atomic open().
+  let revoke_params = match json::parse("{\"profiles\":[]}") { Ok(v) => v; Err(_) => panic("parse revoke") }
+  match execute_station_profiles_with_outcome(w, cfg, scope_state, revoke_params) {
+    Ok(_) => ()
+    Err(e) => panic("revoke codex profile: " + e)
+  }
+
+  let _ = release.send(())
+  let (out, _decl, det) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+
+  hub.set_test_borrowed_open_gate(None)
+  hub.set_test_codex_bin(None)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+
+  let auth_path = coding_join(coding_join(coding_join(data_dir, "homes"), share_id), "auth.json")
+  assert(out == "cannot_start", "revoked Codex launch must end in cannot_start, got " + out + " det=" + det)
+  assert(fs::read_file(w, auth_path) is Err(_), "revoked Codex launch must NEVER write auth.json")
+  assert(fs::read_file(w, tokens_log) is Err(_), "fake Codex process must NEVER be spawned after revocation")
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 18. R3-P1-1 regression: concurrent two-session Codex same profile serializes
+//     auth.json write through startup so each process reads its own revision
+// ---------------------------------------------------------------------------
+
+test "share_lend R3-P1-1: concurrent two-session Codex same profile serializes auth.json and preserves revision consistency" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r3p11-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-r3p110123456789abcd"
+  let tokens_log = coding_join(root, "codex-concurrent-tokens.log")
+  let py_body =
+  "import json, os, sys, time, urllib.request\n" +
+  "codex_home = os.environ.get('CODEX_HOME', '')\n" +
+  "auth_path = os.path.join(codex_home, 'auth.json')\n" +
+  "access_tok = ''\n" +
+  "if os.path.exists(auth_path):\n" +
+  "    with open(auth_path, 'r', encoding='utf-8') as f:\n" +
+  "        auth = json.load(f)\n" +
+  "    access_tok = auth.get('tokens', {}).get('access_token', '')\n" +
+  "with open(" + json::stringify(json::JsonValue::JStr(tokens_log)) + ", 'a', encoding='utf-8') as lf:\n" +
+  "    lf.write(access_tok + '\\n')\n" +
+  "mcp_url = ''\n" +
+  "mcp_auth = ''\n" +
+  "tid = '11111111-2222-4333-8444-555555555555'\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line:\n" +
+  "        continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    m = msg.get('method', '')\n" +
+  "    rid = msg.get('id')\n" +
+  "    if m == 'initialize':\n" +
+  "        if access_tok == 'acc-r1':\n" +
+  "            time.sleep(0.25)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n" +
+  "    elif m in ('thread/start', 'thread/resume'):\n" +
+  "        cfg = msg.get('params', {}).get('config', {})\n" +
+  "        comma = cfg.get('mcp_servers', {}).get('comma', {})\n" +
+  "        mcp_url = comma.get('url', '')\n" +
+  "        mcp_auth = comma.get('http_headers', {}).get('Authorization', '')\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'thread': {'id': tid}}}), flush=True)\n" +
+  "    elif m == 'turn/start':\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'turn': {'id': 'turn-1'}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': 'turn-1'}}}), flush=True)\n" +
+  "        if access_tok == 'acc-r1':\n" +
+  "            time.sleep(0.25)\n" +
+  "            print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': 'turn-1', 'status': 'failed', 'error': {'message': 'unauthorized (401)', 'codexErrorInfo': 'unauthorized'}}}}), flush=True)\n" +
+  "            sys.exit(0)\n" +
+  "        req_body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'chat_post', 'arguments': {'text': 'Session B ok', 'kind': 'all_done', 'done': 'Completed with rev 2'}}}).encode('utf-8')\n" +
+  "        req = urllib.request.Request(mcp_url, data=req_body, headers={'Content-Type': 'application/json', 'Authorization': mcp_auth}, method='POST')\n" +
+  "        with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+  "            _ = resp.read()\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': 'turn-1', 'status': 'completed'}}}), flush=True)\n" +
+  "        sys.exit(0)\n"
+  let fake_codex = sp5c_write_py_script(w, bin_dir, "fake_codex_r3p11", py_body)[0]
+
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"" +
+  share_id +
+  "\",\"name\":\"Team Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"],\"home\":\"homes/" +
+  share_id +
+  "\",\"env\":{},\"share\":{\"id\":\"" +
+  share_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write cfg")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_codex_bin(Some(fake_codex))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::CodexSeqRevs(share_id),
+    seen_reqs,
+  )
+
+  let inv_a = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    json::parse("{\"task\":\"T-r3p11-a\",\"slot\":\"lead\",\"start\":{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}}").unwrap_or(json::JsonValue::JNull),
+    managed = true,
+  ) { Ok(v) => v; Err(e) => panic("invite a: " + e) }
+  let skey_a = json_get_str(inv_a, "session").unwrap_or("")
+  let inv_b = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    json::parse("{\"task\":\"T-r3p11-b\",\"slot\":\"lead\",\"start\":{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}}").unwrap_or(json::JsonValue::JNull),
+    managed = true,
+  ) { Ok(v) => v; Err(e) => panic("invite b: " + e) }
+  let skey_b = json_get_str(inv_b, "session").unwrap_or("")
+
+  assert(
+    hub.dispatch_task(
+      "salix",
+      "task.put",
+      json::parse("{\"task\":\"T-r3p11-a\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"run a\",\"at\":1700000001000}]}").unwrap_or(json::JsonValue::JNull),
+      managed = true,
+    ) is Ok(_),
+    "put a",
+  )
+  assert(
+    hub.dispatch_task(
+      "salix",
+      "task.put",
+      json::parse("{\"task\":\"T-r3p11-b\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"run b\",\"at\":1700000002000}]}").unwrap_or(json::JsonValue::JNull),
+      managed = true,
+    ) is Ok(_),
+    "put b",
+  )
+
+  let (out_a, _, det_a) = task_runner_wait_turn_done(w, data_dir, skey_a, 15000L)
+  let (out_b, _, det_b) = task_runner_wait_turn_done(w, data_dir, skey_b, 15000L)
+  assert(
+    (out_a == "failed" && out_b == "completed") || (out_a == "completed" && out_b == "failed"),
+    "expected one failed (r1 401) and one completed (r2 ok), got out_a=" +
+    out_a +
+    " (" +
+    det_a +
+    ") out_b=" +
+    out_b +
+    " (" +
+    det_b +
+    ")",
+  )
+
+  let refused_after = hub.shares.is_codex_refused(share_id)
+  let last_rev = hub.shares.last_lent_revision(share_id)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub.set_test_codex_bin(None)
+  hub_guard.stop_and_join()
+
+  let log_lines = task_runner_read_lines(w, tokens_log)
+  assert(
+    log_lines.length() == 2 && log_lines[0] == "acc-r1" && log_lines[1] == "acc-r2",
+    "concurrent Codex processes must strictly serialize from share.lend through startup in order acc-r1 -> acc-r2, got count=" +
+    log_lines.length().to_string() +
+    (if log_lines.length() >= 2 { " [" + log_lines[0] + ", " + log_lines[1] + "]" } else { "" }),
+  )
+  assert(last_rev == Some("r2"), "latest revision must be r2")
+  assert(!refused_after, "late 401 from r1 process must NOT falsely mark r2 refused")
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 19. R3-P1-2 & LENT_KEPT_MS regression: symmetric `borrowed_codex_auth_path`
+//     ownership gate for write & drop cleanup, plus 60s lease staleness check
+// ---------------------------------------------------------------------------
+
+test "share_lend R3-P1-2: borrowed_codex_auth_path enforces symmetric managed-only ownership and LENT_KEPT_MS staleness" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r3p12-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let custom_home = coding_join(root, "custom-codex-home")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, custom_home) is Ok(()), "mkdir custom home")
+  let custom_auth = coding_join(custom_home, "auth.json")
+  assert(fs::write_file(w, custom_auth, "{\"keep\":\"user-custom\"}\n".to_bytes()) is Ok(()), "seed custom auth")
+
+  let share_id = "sh-r3p120123456789abcd"
+  let managed_codex = json::parse(
+    "{\"id\":\"" + share_id + "\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"home\":\"homes/" + share_id + "\",\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}",
+  ).unwrap_or(json::JsonValue::JNull)
+  let custom_codex = json::parse(
+    "{\"id\":\"" + share_id + "\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"home\":" + json::stringify(json::JsonValue::JStr(custom_home)) + ",\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}",
+  ).unwrap_or(json::JsonValue::JNull)
+  let borrowed_claude = json::parse(
+    "{\"id\":\"" + share_id + "\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"home\":\"homes/" + share_id + "\",\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}",
+  ).unwrap_or(json::JsonValue::JNull)
+  let borrowed_apikey = json::parse(
+    "{\"id\":\"" + share_id + "\",\"runtime\":\"codex\",\"credential\":\"api_key\",\"home\":\"homes/" + share_id + "\",\"share\":{\"id\":\"" + share_id + "\",\"borrowed\":true,\"host\":\"salix\"}}",
+  ).unwrap_or(json::JsonValue::JNull)
+  let local_codex = json::parse(
+    "{\"id\":\"" + share_id + "\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"home\":\"homes/" + share_id + "\"}",
+  ).unwrap_or(json::JsonValue::JNull)
+
+  match borrowed_codex_auth_path(data_dir, managed_codex) {
+    Some(p) => assert(p.ends_with("auth.json"), "managed borrowed codex must return auth.json path")
+    None => panic("managed borrowed codex must be accepted")
+  }
+  assert(borrowed_codex_auth_path(data_dir, custom_codex) is None, "custom home must NOT be owned")
+  assert(borrowed_codex_auth_path(data_dir, borrowed_claude) is None, "claude profile must NOT be owned")
+  assert(borrowed_codex_auth_path(data_dir, borrowed_apikey) is None, "api_key profile must NOT be owned")
+  assert(borrowed_codex_auth_path(data_dir, local_codex) is None, "local non-borrowed profile must NOT be owned")
+
+  // Writing via `write_lent_codex_auth` onto custom home must fail closed and leave user's file untouched.
+  let bridge = share_bridge()
+  let sample_auth = LentCodexAuth::{
+    access_token: "tok-custom-fail",
+    id_token: None,
+    account_id: None,
+    expires_at: 9999999999999L,
+    revision: Some("r-custom"),
+  }
+  match bridge.write_lent_codex_auth(w, data_dir, custom_codex, sample_auth, None) {
+    Err(e) => assert(e.contains("managed home"), "expected managed home error, got: " + e)
+    Ok(()) => panic("write_lent_codex_auth must refuse custom home")
+  }
+  let after_bytes = match fs::read_file(w, custom_auth) { Ok(b) => b; Err(e) => panic(e.to_string()) }
+  assert(after_bytes.to_string().contains("user-custom"), "custom home auth.json must stay untouched")
+
+  // `SHARE_LENT_KEPT_MS` (60_000 ms) staleness boundary checks.
+  assert(!share_lent_is_stale(100000L, 160000L), "exactly 60s old is still valid")
+  assert(share_lent_is_stale(100000L, 160001L), "60001ms old must be stale")
+  assert(share_lent_is_stale(0L, 160000L), "zero timestamp must be stale")
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 20. R4-P1-2 regression: `begin_profile_update` / `end_profile_update` closes
+//     the config.json commit gap without double-bumping `profile_gen`, and
+//     revoking a custom-home borrowed profile leaves custom auth.json untouched
+// ---------------------------------------------------------------------------
+
+test "share_lend R4-P1-2: updating_count blocks launches during update, end_profile_update does not re-bump profile_gen, and custom-home drop preserves user file" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r4p12-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  let custom_home = coding_join(root, "user-custom-codex")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+  assert(coding_mkdir_p(w, custom_home) is Ok(()), "mkdir custom_home")
+  let custom_auth = coding_join(custom_home, "auth.json")
+  assert(fs::write_file(w, custom_auth, "{\"keep\":\"do-not-delete\"}\n".to_bytes()) is Ok(()), "write custom auth")
+
+  let share_id = "sh-r4p120123456789abcd"
+  let custom_id = "sh-r4p12c123456789abcd"
+  let managed_drop_id = "sh-r4p12m123456789abcd"
+  let managed_drop_dir = coding_join(coding_join(data_dir, "homes"), managed_drop_id)
+  assert(coding_mkdir_p(w, managed_drop_dir) is Ok(()), "mkdir managed_drop_dir")
+  let managed_drop_auth = coding_join(managed_drop_dir, "auth.json")
+  assert(fs::write_file(w, managed_drop_auth, "{\"tokens\":{\"access_token\":\"stale-managed\"}}\n".to_bytes()) is Ok(()), "write managed drop auth")
+
+  // Deliberately write ONLY `config.json` (no `share/state.json` `borrowed` entries) so we also
+  // verify full `station.profiles` snapshots drop explicit `share.borrowed` entries from `config.json`.
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"" +
+  share_id +
+  "\",\"name\":\"Team Claude\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"],\"home\":\"homes/" +
+  share_id +
+  "\",\"env\":{},\"share\":{\"id\":\"" +
+  share_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  ",{\"id\":\"" +
+  custom_id +
+  "\",\"name\":\"Custom Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"],\"home\":" +
+  json::stringify(json::JsonValue::JStr(custom_home)) +
+  ",\"env\":{},\"share\":{\"id\":\"" +
+  custom_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  ",{\"id\":\"" +
+  managed_drop_id +
+  "\",\"name\":\"Managed Drop Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"],\"home\":\"homes/" +
+  managed_drop_id +
+  "\",\"env\":{},\"share\":{\"id\":\"" +
+  managed_drop_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  "]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write cfg")
+
+  let tok_file = coding_join(root, "r4p12-tok.txt")
+  let fake_claude = share_test_write_fake_claude_capturing_token(w, bin_dir, "fake_claude_r4p12", tok_file)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_claude_bin(Some(fake_claude))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::ClaudeLend(share_id, "r4p12-lent-tok"),
+    seen_reqs,
+  )
+
+  let launch = station_tasks_core::TaskLaunch::{
+    peer: "salix",
+    task: "T-r4p12-gate",
+    generation: 1L,
+    session: "sess-r4p12-gate",
+    address: "TASK/r4p12",
+    runtime: "claude",
+    profile: share_id,
+    model: Some("claude-sonnet-4-6"),
+    effort: None,
+    resume: None,
+    workspace: coding_join(root, "ws"),
+    cwd: coding_join(root, "ws"),
+    prompt: "hello",
+    through: 1L,
+    slots: [].to_imm(),
+  }
+  let binding = TaskBinding::{
+    workspace: coding_join(root, "ws"),
+    launch: launch,
+    token: "tok-r4p12",
+    cancel: AtomicInt::new(0),
+    revoked: AtomicInt::new(0),
+    posted: AtomicInt::new(0),
+    declared: AtomicInt::new(0),
+  }
+  // Prepare before update starts, then enter `begin_profile_update`.
+  let prep = match prepare_agent_launch(w, data_dir, binding, hub.shares, empty_task_runner_test_overrides()) {
+    Ok(p) => p
+    Err(e) => panic("pre-update prepare failed: " + e)
+  }
+  let gen_before = hub.shares.profile_generation(share_id)
+  assert(hub.shares.begin_profile_update(w, share_id, None) is Ok(()), "begin_profile_update ok")
+  let gen_during = hub.shares.profile_generation(share_id)
+  assert(gen_during == gen_before + 1, "begin_profile_update must bump profile_gen exactly once")
+  assert(hub.shares.is_profile_updating(share_id), "profile must be marked updating")
+
+  // While updating_count > 0: new prepare MUST fail closed with "profile update in progress".
+  match prepare_agent_launch(w, data_dir, binding, hub.shares, empty_task_runner_test_overrides()) {
+    Err(e) => assert(e.contains("profile update in progress"), "expected update-in-progress error, got: " + e)
+    Ok(_) => panic("prepare_agent_launch must fail closed while updating_count > 0")
+  }
+  // While updating_count > 0: already-prepared open_agent_handle MUST also fail closed.
+  let cmd_ch : Channel[TasksRuntimeCmd] = Channel::new(4)
+  let work = AgentWork::{
+    world: w,
+    binding: binding,
+    data: data_dir,
+    url: "http://127.0.0.1:1",
+    commands: cmd_ch,
+    shares: hub.shares,
+    prep_threads: Mutex::new([]),
+    runner_stop: AtomicInt::new(0),
+    test_overrides: empty_task_runner_test_overrides(),
+    prepared: prep,
+    resume_override: None,
+    initial_prompt: "hello",
+    initial_nudges: 0,
+    initial_relends: 0,
+  }
+  let sup = agent_supervisor::Supervisor::new()
+  match open_agent_handle(sup, work, None) {
+    OpenAgentOutcome::Failed(e) => assert(e.contains("profile update in progress") || e.contains("was revoked"), "expected update/revoked error, got: " + e)
+    _ => panic("open_agent_handle must fail closed while updating_count > 0")
+  }
+
+  // `end_profile_update` clears updating_count WITHOUT bumping profile_gen a second time.
+  hub.shares.end_profile_update(share_id)
+  assert(!hub.shares.is_profile_updating(share_id), "updating_count must return to 0")
+  assert(hub.shares.profile_generation(share_id) == gen_during, "end_profile_update must NOT bump profile_gen a second time")
+
+  // Now run real `execute_station_profiles_with_outcome`: keeps `share_id` (updated version=2) and drops `custom_id`.
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    station_config_path: coding_join(data_dir, "config.json"),
+    workload_credential: "wk_test_r4p12",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let update_params = match json::parse(
+    "{\"profiles\":[{\"id\":\"" +
+    share_id +
+    "\",\"version\":2,\"name\":\"Team Claude v2\",\"profile\":{\"name\":\"Team Claude v2\",\"runtime\":\"claude\",\"credential\":\"subscription\",\"source\":\"claude\",\"models\":[\"claude-sonnet-4-6\"]},\"email\":\"lin@example.com\"}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse update_params")
+  }
+  let gen_pre_sp = hub.shares.profile_generation(share_id)
+  let gen_pre_custom = hub.shares.profile_generation(custom_id)
+  let gen_pre_managed = hub.shares.profile_generation(managed_drop_id)
+  match execute_station_profiles_with_outcome(w, cfg, scope_state, update_params) {
+    Ok(_) => ()
+    Err(e) => panic("execute_station_profiles_with_outcome failed: " + e)
+  }
+  assert(!hub.shares.is_profile_updating(share_id), "updating_count must be 0 after station_profiles")
+  assert(!hub.shares.is_profile_updating(custom_id), "dropped custom profile updating_count must be 0 after station_profiles")
+  assert(!hub.shares.is_profile_updating(managed_drop_id), "dropped managed profile updating_count must be 0 after station_profiles")
+  assert(hub.shares.profile_generation(share_id) == gen_pre_sp + 1, "station_profiles must bump profile_gen only once (not twice)")
+  assert(hub.shares.profile_generation(custom_id) == gen_pre_custom + 1, "dropped custom profile must bump profile_gen via begin_profile_update")
+  assert(hub.shares.profile_generation(managed_drop_id) == gen_pre_managed + 1, "dropped managed profile must bump profile_gen via begin_profile_update")
+
+  // Verify BOTH dropped profiles were genuinely removed from `config.json` (only `share_id` remains).
+  let cfg_after = match read_config_doc(w, coding_join(data_dir, "config.json")) {
+    Ok(d) => d
+    Err(e) => panic("read config.json after drop: " + e)
+  }
+  let remaining = task_profiles(cfg_after)
+  assert(task_profile_by_id(remaining, share_id) is Some(_), "kept profile must remain in config.json")
+  assert(task_profile_by_id(remaining, custom_id) is None, "dropped custom-home borrowed profile MUST be removed from config.json")
+  assert(task_profile_by_id(remaining, managed_drop_id) is None, "dropped managed-home borrowed profile MUST be removed from config.json")
+
+  // Dropping custom-home borrowed profile MUST leave user's custom auth.json untouched,
+  // while dropping managed-home borrowed profile MUST delete its managed auth.json!
+  let custom_after = match fs::read_file(w, custom_auth) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("custom auth.json must NOT be deleted on profile drop: " + e.to_string())
+  }
+  assert(custom_after.contains("do-not-delete"), "custom auth.json content preserved")
+  assert(fs::read_file(w, managed_drop_auth) is Err(_), "managed borrowed Codex auth.json MUST be deleted on profile drop")
+
+  // A subsequent launch on the updated `share_id` succeeds cleanly without being killed.
+  let inv = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    json::parse("{\"task\":\"T-r4p12-ok\",\"slot\":\"lead\",\"start\":{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}}").unwrap_or(json::JsonValue::JNull),
+    managed = true,
+  ) { Ok(v) => v; Err(e) => panic("invite ok: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  assert(
+    hub.dispatch_task(
+      "salix",
+      "task.put",
+      json::parse("{\"task\":\"T-r4p12-ok\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"after update\",\"at\":1700000001000}]}").unwrap_or(json::JsonValue::JNull),
+      managed = true,
+    ) is Ok(_),
+    "put ok",
+  )
+  let (out, decl, det) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub.set_test_claude_bin(None)
+  hub_guard.stop_and_join()
+
+  assert(out == "completed" && decl == "all_done", "launch after station_profiles update must succeed, got " + out + "/" + decl + " det=" + det)
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 21. R4-P1-3 regression: `cancel_task_binding` fences against `open()` via
+//     `profile_open_mutex` so cancelled Codex launch neither writes auth.json
+//     nor spawns a child process
+// ---------------------------------------------------------------------------
+
+test "share_lend R4-P1-3: cancel_task_binding before open() prevents auth.json write and Codex spawn" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r4p13-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  let bin_dir = coding_join(root, "bin")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+
+  let share_id = "sh-r4p130123456789abcd"
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"" +
+  share_id +
+  "\",\"name\":\"Team Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"],\"home\":\"homes/" +
+  share_id +
+  "\",\"env\":{},\"share\":{\"id\":\"" +
+  share_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write cfg")
+
+  let tokens_log = coding_join(root, "codex-r4p13.log")
+  let fake_codex = share_test_write_fake_codex(w, bin_dir, "fake_codex_r4p13", tokens_log)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  hub.set_test_codex_bin(Some(fake_codex))
+  let reached : Channel[Unit] = Channel::new(1)
+  let release : Channel[Unit] = Channel::new(1)
+  hub.set_test_borrowed_open_gate(Some((reached, release)))
+
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let t_lease = hub.posts.activate("salix", q_out, wk_out, 1L)
+  let s_lease = hub.shares.activate("salix", q_out, wk_out, 1L)
+  let pump_stop = AtomicInt::new(0)
+  let seen_reqs : Mutex[Array[String]] = Mutex::new([])
+  let pump_th = share_test_start_mock_pump(
+    w,
+    hub,
+    "salix",
+    t_lease,
+    s_lease,
+    q_out,
+    pump_stop,
+    MockShareMode::CodexAlwaysOk(share_id),
+    seen_reqs,
+  )
+
+  let inv = match hub.dispatch_task(
+    "salix",
+    "task.invite",
+    json::parse("{\"task\":\"T-r4p13\",\"slot\":\"lead\",\"start\":{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}}").unwrap_or(json::JsonValue::JNull),
+    managed = true,
+  ) { Ok(v) => v; Err(e) => panic("invite: " + e) }
+  let skey = json_get_str(inv, "session").unwrap_or("")
+  let _ = match hub.dispatch_task(
+    "salix",
+    "task.put",
+    json::parse("{\"task\":\"T-r4p13\",\"through\":1,\"messages\":[{\"seq\":1,\"author\":\"pat@example.com\",\"text\":\"cancel me\",\"at\":1700000001000}]}").unwrap_or(json::JsonValue::JNull),
+    managed = true,
+  ) { Ok(v) => v; Err(e) => panic("put: " + e) }
+
+  // Wait until prepare succeeded and pump_agents is paused right before open().
+  match reached.recv_timeout(10000L) {
+    Ok(Some(())) => ()
+    _ => panic("timed out waiting for r4p13 borrowed_open_gate")
+  }
+
+  // Cancel the task via `task.leave` (triggers `cancel_task_binding` with profile_open_mutex fence).
+  let _ = match hub.dispatch_task(
+    "salix",
+    "task.leave",
+    json::parse("{\"task\":\"T-r4p13\"}").unwrap_or(json::JsonValue::JNull),
+    managed = true,
+  ) { Ok(v) => v; Err(e) => panic("leave: " + e) }
+
+  // Release open gate -> open_agent_handle MUST observe cancel inside profile_open_mutex,
+  // return Cancelled, write NO auth.json, and spawn ZERO Codex processes!
+  let _ = release.send(())
+  let (out, _decl, det) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+
+  hub.set_test_borrowed_open_gate(None)
+  hub.set_test_codex_bin(None)
+  pump_stop.store(1)
+  pump_th.join()
+  let _ = hub.posts.disconnect("salix", t_lease)
+  let _ = hub.shares.disconnect("salix", s_lease)
+  hub_guard.stop_and_join()
+
+  let auth_path = coding_join(coding_join(coding_join(data_dir, "homes"), share_id), "auth.json")
+  assert(out == "aborted", "cancelled Codex launch must end in aborted, got " + out + " det=" + det)
+  assert(fs::read_file(w, auth_path) is Err(_), "cancelled Codex launch must NEVER write auth.json")
+  assert(fs::read_file(w, tokens_log) is Err(_), "cancelled Codex launch must NEVER spawn Codex")
+  let _ = fs::remove_all(w, root)
+}
+
+// ---------------------------------------------------------------------------
+// 22. R5-P1-2 regression: full snapshot drops config-only borrowed profile
+//     (no share/state.json entry), bumps profile_gen, deletes managed auth.json,
+//     and preserves borrowed profiles belonging to a different host
+// ---------------------------------------------------------------------------
+
+test "share_lend R5-P1-2: config-only borrowed profile without share/state.json is dropped and revoked on empty snapshot" (w : World) {
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-share-r5p12-") { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let data_dir = coding_join(root, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+
+  let drop_id = "sh-r5drop0123456789abc"
+  let other_id = "sh-r5othr0123456789abc"
+  let drop_dir = coding_join(coding_join(data_dir, "homes"), drop_id)
+  let other_dir = coding_join(coding_join(data_dir, "homes"), other_id)
+  assert(coding_mkdir_p(w, drop_dir) is Ok(()), "mkdir drop_dir")
+  assert(coding_mkdir_p(w, other_dir) is Ok(()), "mkdir other_dir")
+  let drop_auth = coding_join(drop_dir, "auth.json")
+  let other_auth = coding_join(other_dir, "auth.json")
+  assert(fs::write_file(w, drop_auth, "{\"tokens\":{\"access_token\":\"drop-me\"}}\n".to_bytes()) is Ok(()), "write drop auth")
+  assert(fs::write_file(w, other_auth, "{\"tokens\":{\"access_token\":\"keep-other\"}}\n".to_bytes()) is Ok(()), "write other auth")
+
+  // Write ONLY config.json (no share/state.json exists on disk).
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"" +
+  drop_id +
+  "\",\"name\":\"Config-Only Borrowed Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"],\"home\":\"homes/" +
+  drop_id +
+  "\",\"env\":{},\"share\":{\"id\":\"" +
+  drop_id +
+  "\",\"borrowed\":true,\"host\":\"salix\"}}" +
+  ",{\"id\":\"" +
+  other_id +
+  "\",\"name\":\"Other Host Codex\",\"runtime\":\"codex\",\"credential\":\"subscription\",\"source\":\"codex\",\"models\":[\"gpt-5.4\"],\"home\":\"homes/" +
+  other_id +
+  "\",\"env\":{},\"share\":{\"id\":\"" +
+  other_id +
+  "\",\"borrowed\":true,\"host\":\"other-host\"}}" +
+  "]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+  assert(fs::read_file(w, coding_join(coding_join(data_dir, "share"), "state.json")) is Err(_), "share/state.json must not exist initially")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) { Ok(g) => g; Err(e) => panic("start hub: " + e) }
+  let hub = hub_guard.hub
+  let gen_drop_before = hub.shares.profile_generation(drop_id)
+  let gen_other_before = hub.shares.profile_generation(other_id)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    station_config_path: coding_join(data_dir, "config.json"),
+    workload_credential: "wk_test_r5p12",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let empty_params = match json::parse("{\"profiles\":[]}") { Ok(v) => v; Err(_) => panic("parse empty") }
+  match execute_station_profiles_with_outcome(w, cfg, scope_state, empty_params) {
+    Ok(_) => ()
+    Err(e) => panic("execute_station_profiles_with_outcome: " + e)
+  }
+
+  let cfg_after = match read_config_doc(w, coding_join(data_dir, "config.json")) {
+    Ok(d) => d
+    Err(e) => panic("read config.json: " + e)
+  }
+  let remaining = task_profiles(cfg_after)
+  assert(task_profile_by_id(remaining, drop_id) is None, "config-only borrowed profile for salix MUST be removed")
+  assert(task_profile_by_id(remaining, other_id) is Some(_), "borrowed profile for other-host MUST be preserved")
+  assert(hub.shares.profile_generation(drop_id) == gen_drop_before + 1, "dropped config-only profile must bump profile_gen")
+  assert(hub.shares.profile_generation(other_id) == gen_other_before, "other-host profile_gen must not be bumped")
+  assert(fs::read_file(w, drop_auth) is Err(_), "dropped config-only managed auth.json MUST be deleted")
+  assert(fs::read_file(w, other_auth) is Ok(_), "other-host managed auth.json MUST stay intact")
+
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, root)
+}

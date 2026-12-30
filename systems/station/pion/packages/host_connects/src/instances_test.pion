@@ -1,6 +1,7 @@
 import "fs"
 import "ioerr"
 import "json"
+import "station_store"
 import "thread"
 import "websocket"
 
@@ -1033,7 +1034,7 @@ test "KR3 Stage-0A: relay_register stays signed with endpoint_id and never adver
     Err(e) => panic("spawn connector failed: " + e.to_string())
   }
 
-  let (cfd, _req_line, dec) = ws_accept_salix(w, salix_fd)
+  let (cfd, _req_line, dec) = ws_accept_salix_bounded(w, salix_fd, 5000L)
   let meta_raw = ws_recv_server_text(w, cfd, dec, 5000L)
   assert(meta_raw.contains("\"type\":\"metadata\""), "expected initial metadata: " + meta_raw)
 
@@ -1093,6 +1094,755 @@ test "KR3 Stage-0A: relay_register stays signed with endpoint_id and never adver
   wakers.wake_all()
   let _ = rc_ch.recv_timeout(5000L)
   let _ = th.join()
+  tcp_close(w, cfd)
+  tcp_close(w, salix_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn ws_recv_task_index_req(w : World, cfd : Int, dec : websocket::Decoder) -> (String, json::JsonValue) {
+  let mut tries = 0
+  while tries < 10 {
+    let raw = ws_recv_server_text(w, cfd, dec, 5000L)
+    if raw.contains("\"method\":\"task.index\"") {
+      let parsed = match json::parse(raw) {
+        Ok(v) => v
+        Err(e) => panic("invalid task.index JSON: " + e.to_string() + " raw=" + raw)
+      }
+      let req_id = json_get_str(parsed, "id").unwrap_or("")
+      assert(req_id.starts_with("index_"), "task.index id must start with index_: " + raw)
+      let params = match json_get_field(parsed, "params") {
+        Some(p) => p
+        None => panic("task.index missing params: " + raw)
+      }
+      return (req_id, params)
+    }
+    tries = tries + 1
+  }
+  panic("did not receive task.index request within 10 frames")
+}
+
+fn ws_accept_salix_bounded(w : World, listen_fd : Int, max_wait_ms : Int64) -> (Int, String, websocket::Decoder) {
+  let _ = tcp_set_nonblock(w, listen_fd, true)
+  let max_steps = if max_wait_ms / 5L < 1L { 1L } else { max_wait_ms / 5L }
+  let pause_ch : Channel[Unit] = Channel::new(1)
+  let mut cfd = -1
+  let mut step = 0L
+  while step < max_steps {
+    let accepted = tcp_accept_nb(w, listen_fd)
+    if accepted >= 0 {
+      cfd = accepted
+      break
+    }
+    step = step + 1L
+    let _ = pause_ch.recv_timeout(5L)
+  }
+  assert(cfd >= 0, "ws tcp_accept_nb timed out after " + max_wait_ms.to_string() + "ms")
+  let _ = tcp_set_nonblock(w, cfd, true)
+  let sb = StringBuilder::new()
+  let mut rd_step = 0L
+  while rd_step < max_steps {
+    rd_step = rd_step + 1L
+    let chunk_sb = StringBuilder::new()
+    match net::tcp_read_nb_result(w, cfd, chunk_sb, 4096) {
+      net::IoResult::Bytes(n) if n > 0 => {
+        sb.write_string(chunk_sb.to_string())
+        let cur = sb.to_string()
+        assert(cur.length() <= 16384, "WS upgrade request headers exceeded 16 KiB")
+        if cur.contains("\r\n\r\n") {
+          break
+        }
+      }
+      net::IoResult::WouldBlock => {
+        let _ = pause_ch.recv_timeout(5L)
+      }
+      _ => panic("EOF reading bounded WS upgrade request")
+    }
+  }
+  let head = sb.to_string()
+  assert(head.contains("\r\n\r\n"), "timed out reading WS upgrade request headers")
+  let mut req_line = ""
+  let mut ws_key = ""
+  let lines = head.split("\r\n")
+  let mut i = 0
+  while i < lines.length() {
+    let ln = lines[i]
+    if i == 0 {
+      req_line = ln
+    } else if ascii_lower(ln).starts_with("sec-websocket-key:") {
+      ws_key = ln.slice(18, ln.length()).trim()
+    }
+    i = i + 1
+  }
+  assert(ws_key != "", "missing Sec-WebSocket-Key in upgrade request")
+  let accept = websocket::compute_accept_key(ws_key)
+  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+  accept +
+  "\r\n\r\n"
+  assert(ws_write_all_bytes(w, cfd, resp.to_bytes()), "write 101 upgrade failed")
+  (cfd, req_line, websocket::Decoder::new(websocket::Role::Server, 4 * 1024 * 1024))
+}
+
+/// Wait for a `heartbeat` reply while tolerating asynchronous `metadata` refreshes
+/// (e.g. from background `runtime_probe_methods`), but failing immediately on `task.index`.
+fn ws_recv_heartbeat_skip_metadata(
+  w : World,
+  cfd : Int,
+  dec : websocket::Decoder,
+  timeout_ms : Int64,
+) -> String {
+  let max_frames = 8
+  let per_frame_ms = if timeout_ms / max_frames.to_int64() < 100L {
+    100L
+  } else {
+    timeout_ms / max_frames.to_int64()
+  }
+  let mut tries = 0
+  while tries < max_frames {
+    tries = tries + 1
+    let frame = ws_recv_server_text(w, cfd, dec, per_frame_ms)
+    if frame.contains("\"type\":\"heartbeat\"") {
+      return frame
+    }
+    if frame.contains("\"type\":\"metadata\"") {
+      continue
+    }
+    panic("unexpected frame while waiting for heartbeat: " + frame)
+  }
+  panic("did not receive heartbeat within 8 frames")
+}
+
+test "KR3 Salix task.index E2E: metadata capability, probe, empty reset, wake push, rate_limited retry, not_this_group stop, clean teardown" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-task-index-e2e-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = fs::join(tmp, "data")
+  let mesh_dir = fs::join(data_dir, "mesh")
+  match fs::create_dir_all(w, mesh_dir) {
+    Ok(()) => ()
+    Err(e) => panic("create_dir_all mesh failed: " + e.to_string())
+  }
+  let seed = Bytes::new(32)
+  let mut i = 0
+  while i < 32 {
+    seed.write_u8(i, i + 7)
+    i = i + 1
+  }
+  match fs::write_file(w, fs::join(mesh_dir, "secret.key"), seed) {
+    Ok(()) => ()
+    Err(e) => panic("write secret.key failed: " + e.to_string())
+  }
+
+  let hub = acquire_station_data_hub(data_dir)
+  hub.set_test_task_index_delays_ms(Some((0L, 0L, 0L)))
+  let idle_hook : Channel[Unit] = Channel::new(8)
+  hub.set_test_task_index_idle_hook(Some(idle_hook))
+  let stop_hook : Channel[Unit] = Channel::new(4)
+  hub.set_test_task_index_stop_hook(Some(stop_hook))
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "salix listen failed")
+  let salix_port = tcp_local_port(w, salix_fd)
+
+  let proc_stop = AtomicInt::new(0)
+  let inst_stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let cancels = request_cancel_registry_new()
+  let rc_ch : Channel[Int] = Channel::new(1)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    name: "ti-e2e",
+    server: "http://127.0.0.1:" + salix_port.to_string(),
+    token: "tok-ti-e2e",
+    root: tmp,
+    device_state_root: data_dir,
+    device_mode: true,
+    device_mesh: false,
+    exclusive_task_index_db: true,
+    reconnect: false,
+  }
+  let w_c = w
+  let ps_c = proc_stop
+  let ls_c = inst_stop
+  let wk_c = wakers
+  let cn_c = cancels
+  let rc_c = rc_ch
+  let job = fn() {
+    let code = run_connector_instance_isolated(w_c, cfg, ps_c, ls_c, wk_c, cn_c)
+    let _ = rc_c.send(code)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn connector failed: " + e.to_string())
+  }
+
+  let (cfd, _req_line, dec) = ws_accept_salix_bounded(w, salix_fd, 5000L)
+  let meta_raw = ws_recv_server_text(w, cfd, dec, 5000L)
+  assert(meta_raw.contains("\"type\":\"metadata\""), "expected initial metadata: " + meta_raw)
+  assert(meta_raw.contains("\"task_index\":1"), "metadata must advertise capabilities.task_index = 1: " + meta_raw)
+
+  let connected_msg = "{\"type\":\"connected\",\"connector_run_id\":\"run-ti-e2e\",\"relay_challenge\":\"chal-ti-e2e\",\"binary_streams\":true}"
+  assert(ws_send_server_msg(w, cfd, websocket::Message::Text(connected_msg)), "send connected")
+
+  // Receive relay_register and reply ok (sync_index starts independent of mesh).
+  let mut reg_id = ""
+  let mut tries = 0
+  while tries < 8 {
+    let frame = ws_recv_server_text(w, cfd, dec, 5000L)
+    if frame.contains("\"method\":\"relay_register\"") {
+      let parsed = match json::parse(frame) {
+        Ok(v) => v
+        Err(e) => panic("bad relay_register JSON: " + e.to_string())
+      }
+      reg_id = json_get_str(parsed, "id").unwrap_or("")
+      break
+    }
+    tries = tries + 1
+  }
+  assert(reg_id != "", "expected relay_register")
+  assert(
+    ws_send_server_msg(w, cfd, websocket::Message::Text("{\"id\":\"" + reg_id + "\",\"type\":\"response\",\"result\":{\"ok\":true}}")),
+    "send relay_register response",
+  )
+
+  // 1) Probe page: reset:false, rows:[]
+  let (probe_id, probe_params) = ws_recv_task_index_req(w, cfd, dec)
+  let ep = json_get_str(probe_params, "epoch").unwrap_or("")
+  assert(ep.length() == 32, "probe epoch must be 32-char hex: " + ep)
+  assert(json_get_bool(probe_params, "reset") == Some(false), "probe reset must be false")
+  assert(
+    ws_send_server_msg(
+      w,
+      cfd,
+      websocket::Message::Text("{\"id\":\"" + probe_id + "\",\"type\":\"response\",\"result\":{\"epoch\":null,\"through\":0}}"),
+    ),
+    "reply probe",
+  )
+
+  // 2) Empty-table reset:true page MUST be sent when held.epoch != Some(ep).
+  let (reset_id, reset_params) = ws_recv_task_index_req(w, cfd, dec)
+  assert(reset_id != probe_id, "reset must use new req_id")
+  assert(json_get_bool(reset_params, "reset") == Some(true), "empty table must still send reset:true")
+  assert(
+    ws_send_server_msg(
+      w,
+      cfd,
+      websocket::Message::Text("{\"id\":\"" + reset_id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + ep + "\",\"through\":0}}"),
+    ),
+    "reply reset",
+  )
+
+  // P2-2: Explicit barrier confirming sync_index is suspended in wait_wake BEFORE writing rev 1.
+  assert(idle_hook.recv_timeout(5000L) == Ok(Some(())), "sync_index must enter wait_wake before write")
+
+  // 3) Insert a new row in station.db and trigger wake -> pushes incremental page.
+  let db_path = fs::join(data_dir, "station.db")
+  let db_w = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700000000000L }) {
+    Ok(s) => s
+    Err(e) => panic("open station.db for test write failed: " + e.message)
+  }
+  match db_w.upsert_task_index_row_for_test(
+    77L,
+    1L,
+    false,
+    "{\"task\":\"CHAT/77\",\"title\":\"Live Task\",\"status\":\"in_progress\",\"created_at\":1700000000000,\"last_activity_at\":1700000000000,\"labels\":[\"p1\"]}",
+    None,
+  ) {
+    Ok(()) => ()
+    Err(e) => panic("upsert rev 1 failed: " + e.message)
+  }
+  hub.notify_chats_changed(None)
+
+  let (inc1_id, inc1_params) = ws_recv_task_index_req(w, cfd, dec)
+  assert(json_get_bool(inc1_params, "reset") == Some(false), "incremental reset=false")
+  match json_get_field(inc1_params, "rows") {
+    Some(json::JsonValue::JArr(rows)) => {
+      assert(rows.length() == 1, "incremental page has 1 row")
+      assert(json_get_str(rows[0], "thread") == Some("77"), "thread 77 pushed")
+      assert(json_get_str(rows[0], "title") == Some("Live Task"), "title pushed")
+    }
+    _ => panic("expected rows array")
+  }
+
+  // 4) Reply rate_limited -> connector retries SAME page with a NEW req_id.
+  assert(
+    ws_send_server_msg(
+      w,
+      cfd,
+      websocket::Message::Text("{\"id\":\"" + inc1_id + "\",\"type\":\"error\",\"error\":\"rate_limited\"}"),
+    ),
+    "send rate_limited",
+  )
+  let (retry_id, retry_params) = ws_recv_task_index_req(w, cfd, dec)
+  assert(retry_id != inc1_id, "rate_limited retry must generate new req_id")
+  match json_get_field(retry_params, "rows") {
+    Some(json::JsonValue::JArr(rows)) => assert(rows.length() == 1 && json_get_str(rows[0], "thread") == Some("77"), "retry carries same row")
+    _ => panic("expected retry rows")
+  }
+  assert(
+    ws_send_server_msg(
+      w,
+      cfd,
+      websocket::Message::Text("{\"id\":\"" + retry_id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + ep + "\",\"through\":1}}"),
+    ),
+    "ack retry",
+  )
+
+  // Confirm suspended in wait_wake again before writing rev 2.
+  assert(idle_hook.recv_timeout(5000L) == Ok(Some(())), "sync_index must re-enter wait_wake after rev 1 ACK")
+
+  // 5) Write rev=2 and reply not_this_group -> sync stops & unsubscribes while connection stays alive.
+  match db_w.upsert_task_index_row_for_test(
+    78L,
+    2L,
+    false,
+    "{\"task\":\"CHAT/78\",\"title\":\"Stop Task\",\"status\":\"done\",\"created_at\":1700000000000}",
+    None,
+  ) {
+    Ok(()) => ()
+    Err(e) => panic("upsert rev 2 failed: " + e.message)
+  }
+  hub.notify_chats_changed(None)
+
+  let (inc2_id, _inc2_params) = ws_recv_task_index_req(w, cfd, dec)
+  assert(
+    ws_send_server_msg(
+      w,
+      cfd,
+      websocket::Message::Text("{\"id\":\"" + inc2_id + "\",\"type\":\"error\",\"error\":\"not_this_group\"}"),
+    ),
+    "send not_this_group",
+  )
+
+  // Deterministic completion barrier: wait for sync_index thread to unsubscribe & exit after not_this_group.
+  assert(
+    stop_hook.recv_timeout(5000L) == Ok(Some(())),
+    "sync_index thread must exit and signal stop_hook after not_this_group",
+  )
+  assert(
+    hub.chats_changed_listeners.with_lock(fn(m) { m.length() }) == 0,
+    "wake subscription must be removed after not_this_group",
+  )
+
+  // Verify connection is STILL alive (heartbeat round-trip) and new writes send no task.index.
+  assert(ws_send_server_msg(w, cfd, websocket::Message::Text("{\"type\":\"heartbeat\"}")), "send heartbeat 1")
+  let hb1 = ws_recv_heartbeat_skip_metadata(w, cfd, dec, 5000L)
+  assert(hb1.contains("\"type\":\"heartbeat\""), "connection must remain alive after not_this_group: " + hb1)
+  match db_w.upsert_task_index_row_for_test(
+    79L,
+    3L,
+    false,
+    "{\"task\":\"CHAT/79\",\"title\":\"Post-Stop Task\",\"status\":\"done\",\"created_at\":1700000000000}",
+    None,
+  ) {
+    Ok(()) => ()
+    Err(e) => panic("upsert rev 3 failed: " + e.message)
+  }
+  let _ = db_w.close(w)
+  hub.notify_chats_changed(None)
+  assert(ws_send_server_msg(w, cfd, websocket::Message::Text("{\"type\":\"heartbeat\"}")), "send heartbeat 2")
+  let hb2 = ws_recv_heartbeat_skip_metadata(w, cfd, dec, 5000L)
+  assert(hb2.contains("\"type\":\"heartbeat\""), "no task.index may be sent after not_this_group: " + hb2)
+
+  // Clean shutdown: zero orphan threads, clean exit code 0.
+  proc_stop.store(1)
+  inst_stop.store(1)
+  wakers.wake_all()
+  let _ = ws_send_server_msg(w, cfd, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "done"))))
+  assert(rc_ch.recv_timeout(5000L) == Ok(Some(0)), "connector must exit cleanly with code 0")
+  let _ = th.join()
+  hub.set_test_task_index_stop_hook(None)
+  hub.set_test_task_index_idle_hook(None)
+  hub.set_test_task_index_delays_ms(None)
+  tcp_close(w, cfd)
+  tcp_close(w, salix_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "KR3 Salix task.index P1: sync_published_scope re-checks downgrade barrier before wire send and skips sync" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-ti-p1-barrier-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = fs::join(tmp, "data")
+  let mesh_dir = fs::join(data_dir, "mesh")
+  let _ = fs::create_dir_all(w, mesh_dir)
+  let seed = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => panic("random_bytes failed: " + e.to_string())
+  }
+  match fs::write_file(w, fs::join(mesh_dir, "secret.key"), seed) {
+    Ok(()) => ()
+    Err(e) => panic("write secret.key failed: " + e.to_string())
+  }
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "salix listen failed")
+  let salix_port = tcp_local_port(w, salix_fd)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    name: "ti-p1-barrier",
+    server: "http://127.0.0.1:" + salix_port.to_string(),
+    token: "tok-ti-p1",
+    root: tmp,
+    device_state_root: data_dir,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    device_mesh: false,
+    exclusive_task_index_db: true,
+    reconnect: false,
+  }
+  let dev_hub = shared_device_scope_hub_new()
+  let scope_state = dev_hub.acquire_device_scope(w, cfg)
+  let ctl = instance_live_control_new()
+  let dc = desktop_control_handle_new()
+  let data_hub = acquire_station_data_hub(data_dir)
+  let entered_ch : Channel[Unit] = Channel::new(2)
+  let release_ch : Channel[Unit] = Channel::new(2)
+  data_hub.set_test_task_index_meta_send_hook(Some((entered_ch, release_ch)))
+
+  let rc_ch : Channel[Int] = Channel::new(1)
+  let w_c = w
+  let ctl_c = ctl
+  let dhub_c = dev_hub
+  let dc_c = dc
+  let rc_c = rc_ch
+  let job = fn() {
+    let code = run_managed_connector_instance(w_c, cfg, 5000L, ctl_c, dhub_c, dc_c)
+    let _ = rc_c.send(code)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn connector failed: " + e.to_string())
+  }
+
+  let (cfd, _req_line, dec) = ws_accept_salix_bounded(w, salix_fd, 5000L)
+
+  // Pause right after Full capture & metadata encode, right before wire write.
+  assert(
+    entered_ch.recv_timeout(5000L) == Ok(Some(())),
+    "sync_published_scope must hit before_send_hook after capturing Full",
+  )
+  // Concurrent sibling downgrades shared device scope to Read (bumping scope_revoke_epoch).
+  let _ = scope_state.apply_access_level(AccessLevel::Read)
+  let _ = release_ch.send(())
+  // Close release_ch so subsequent rebuild tries proceed immediately without blocking.
+  release_ch.close()
+
+  // The actual metadata frame sent on the wire MUST be rebuilt for Read and MUST NOT advertise task_index.
+  let meta_raw = ws_recv_server_text(w, cfd, dec, 5000L)
+  assert(meta_raw.contains("\"type\":\"metadata\""), "expected metadata frame: " + meta_raw)
+  assert(meta_raw.contains("\"scope\":\"local_file_read\""), "metadata must reflect Read downgrade: " + meta_raw)
+  assert(!meta_raw.contains("\"task_index\""), "downgraded metadata must NOT advertise task_index: " + meta_raw)
+
+  let connected_msg = "{\"type\":\"connected\",\"connector_run_id\":\"run-ti-p1\",\"relay_challenge\":\"chal-ti-p1\",\"binary_streams\":true}"
+  assert(ws_send_server_msg(w, cfd, websocket::Message::Text(connected_msg)), "send connected")
+
+  let mut reg_id = ""
+  let mut tries = 0
+  while tries < 8 {
+    let frame = ws_recv_server_text(w, cfd, dec, 5000L)
+    if frame.contains("\"method\":\"relay_register\"") {
+      let parsed = match json::parse(frame) {
+        Ok(v) => v
+        Err(e) => panic("bad relay_register JSON: " + e.to_string())
+      }
+      reg_id = json_get_str(parsed, "id").unwrap_or("")
+      break
+    }
+    tries = tries + 1
+  }
+  assert(reg_id != "", "expected relay_register")
+  assert(
+    ws_send_server_msg(w, cfd, websocket::Message::Text("{\"id\":\"" + reg_id + "\",\"type\":\"response\",\"result\":{\"ok\":true}}")),
+    "send relay_register response",
+  )
+
+  // Heartbeat round-trip confirms no task.index request was sent and no wake listener registered.
+  assert(ws_send_server_msg(w, cfd, websocket::Message::Text("{\"type\":\"heartbeat\"}")), "send heartbeat")
+  let hb = ws_recv_heartbeat_skip_metadata(w, cfd, dec, 5000L)
+  assert(hb.contains("\"type\":\"heartbeat\""), "no task.index may be sent after Read downgrade: " + hb)
+  assert(
+    data_hub.chats_changed_listeners.with_lock(fn(m) { m.length() }) == 0,
+    "task.index sync must not start when downgraded before direct metadata send",
+  )
+
+  ctl.request_graceful_stop(false)
+  let _ = ws_send_server_msg(w, cfd, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "done"))))
+  assert(rc_ch.recv_timeout(5000L) == Ok(Some(0)), "connector must exit cleanly with code 0")
+  let _ = th.join()
+  data_hub.set_test_task_index_meta_send_hook(None)
+  tcp_close(w, cfd)
+  tcp_close(w, salix_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "KR3 Salix task.index P2: reconcile preserves receiver on invalid JSON or read failure and removes on genuine delete" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-ti-p2-reconcile-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = fs::join(tmp, "data")
+  let instances_dir = fs::join(fs::join(data_dir, "connector"), "instances")
+  let _ = fs::create_dir_all(w, instances_dir)
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let hub = acquire_station_data_hub(data_dir)
+
+  // Seed epoch + a tombstone at rev 7 on host `salix:ws_a`, and pre-register `salix:ws_a` (offline, rev 0)
+  // alongside an active peer `salix:ws_a_peer` covering the same host `salix:ws_a`.
+  // While `salix:ws_a` remains registered, `salix:ws_a_peer` ACK at rev 10 MUST NOT prune rev 7.
+  let init_snap = match hub.task_index_snapshot(0L, 0, station_store::TaskIndexReadScope::DesktopHost("salix:ws_a")) {
+    Ok(s) => s
+    Err(e) => panic("init snapshot failed: " + e)
+  }
+  let db_path = fs::join(data_dir, "station.db")
+  let db_w = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700000000000L }) {
+    Ok(s) => s
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  match db_w.upsert_task_index_row_for_test(701L, 7L, true, "", Some("salix:ws_a")) {
+    Ok(()) => ()
+    Err(e) => panic("seed tombstone failed: " + e.message)
+  }
+  let _ = db_w.close(w)
+
+  assert(
+    hub.task_index_ensure_receiver("salix:ws_a", station_store::TaskIndexReadScope::DesktopHost("salix:ws_a")) is Ok(()),
+    "ensure salix:ws_a",
+  )
+  assert(
+    hub.task_index_activate_receiver("salix:ws_a_peer", station_store::TaskIndexReadScope::DesktopHost("salix:ws_a"), 1L, 1L) is Ok(()),
+    "activate salix:ws_a_peer",
+  )
+
+  let base_tuning = resolve_instance_tuning(w)
+  let tuning = InstanceRuntimeTuning::{
+    ..base_tuning,
+    station_config_path: fs::join(data_dir, "config.json"),
+    device_state_root: data_dir,
+  }
+  let running : Map[String, RunningInstance] = Map::new()
+  let known_instance_ids : Map[String, Bool] = Map::new()
+  let dev_hub = shared_device_scope_hub_new()
+  let dc = desktop_control_handle_new()
+
+  // 1) Write invalid JSON for `ws_a.json`: file exists -> `known_instance_ids` records `ws_a`,
+  //    receiver `salix:ws_a` MUST remain preserved (not removed), so peer ACK at rev 10 cannot prune rev 7.
+  let ws_a_path = fs::join(instances_dir, "ws_a.json")
+  match fs::write_file(w, ws_a_path, "{corrupt json".to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write corrupt ws_a.json failed: " + e.to_string())
+  }
+  reconcile_instances_once(w, instances_dir, tuning, running, known_instance_ids, dev_hub, dc)
+  assert(known_instance_ids.get("ws_a") is Some(true), "known_instance_ids must track invalid-JSON config")
+  let pruned_invalid = match hub.task_index_ack_prune("salix:ws_a_peer", 1L, 1L, init_snap.epoch, 10L) {
+    Ok(n) => n
+    Err(e) => panic("ack_prune 1 failed: " + e)
+  }
+  assert(pruned_invalid == 0, "invalid JSON config must NOT remove receiver or prune tombstone")
+
+  // 2) On POSIX, make `ws_a.json` unreadable (chmod 000): read_to_string fails, lstat sees file ->
+  //    receiver `salix:ws_a` MUST still be preserved.
+  if !fs::is_windows() {
+    let _ = fs::set_permissions(w, ws_a_path, 0)
+    reconcile_instances_once(w, instances_dir, tuning, running, known_instance_ids, dev_hub, dc)
+    let _ = fs::set_permissions(w, ws_a_path, 384)
+    assert(known_instance_ids.get("ws_a") is Some(true), "unreadable config must remain tracked")
+    let pruned_unread = match hub.task_index_ack_prune("salix:ws_a_peer", 1L, 1L, init_snap.epoch, 10L) {
+      Ok(n) => n
+      Err(e) => panic("ack_prune 2 failed: " + e)
+    }
+    assert(pruned_unread == 0, "unreadable config must NOT remove receiver or prune tombstone")
+  }
+
+  // 3) Now genuinely delete `ws_a.json` even though `ws_a` was NEVER in `running` ->
+  //    `known_instance_ids` triggers `task_index_remove_receiver("salix:ws_a")`, allowing tombstone rev 7 to prune!
+  match fs::remove_file(w, ws_a_path) {
+    Ok(()) => ()
+    Err(e) => panic("remove ws_a.json failed: " + e.to_string())
+  }
+  reconcile_instances_once(w, instances_dir, tuning, running, known_instance_ids, dev_hub, dc)
+  assert(known_instance_ids.get("ws_a") is None, "genuinely deleted config must be cleared from known_instance_ids")
+  let pruned_deleted = match hub.task_index_ack_prune("salix:ws_a_peer", 1L, 1L, init_snap.epoch, 10L) {
+    Ok(n) => n
+    Err(e) => panic("ack_prune 3 failed: " + e)
+  }
+  assert(pruned_deleted == 1, "genuine deletion of previously invalid config must remove receiver and prune tombstone")
+
+  // 4) Non-NotFound lstat errors must conservatively preserve the instance across all platforms.
+  assert(
+    !lstat_error_preserves_instance(ioerr::with_code(ioerr::ErrorKind::NotFound, 2, "not found")),
+    "NotFound must allow receiver removal",
+  )
+  assert(
+    lstat_error_preserves_instance(ioerr::with_code(ioerr::ErrorKind::PermissionDenied, 13, "denied")),
+    "PermissionDenied must preserve receiver",
+  )
+  assert(
+    lstat_error_preserves_instance(ioerr::with_code(ioerr::ErrorKind::Other, 5, "io error")),
+    "Other transient lstat error must preserve receiver",
+  )
+
+  // 5) P2-1 two-scan recovery race: first scan (`present_ids`) misses `ws_c`, second scan (`scanned`)
+  //    recovers `ws_c` with same content -> MUST NOT remove receiver `salix:ws_c`, and original
+  //    `(gen=1, token=1)` ACK still advances and prunes `salix:ws_c` tombstones cleanly.
+  assert(
+    hub.task_index_activate_receiver("salix:ws_c", station_store::TaskIndexReadScope::DesktopHost("salix:ws_c"), 1L, 1L) is Ok(()),
+    "activate salix:ws_c",
+  )
+  let db_w2 = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700000000000L }) {
+    Ok(s) => s
+    Err(e) => panic("reopen station.db failed: " + e.message)
+  }
+  match db_w2.upsert_task_index_row_for_test(702L, 8L, true, "", Some("salix:ws_c")) {
+    Ok(()) => ()
+    Err(e) => panic("seed ws_c tombstone failed: " + e.message)
+  }
+  let _ = db_w2.close(w)
+
+  let race_present : Map[String, Bool] = Map::new()
+  let race_scanned : Array[RawInstanceFile] = [
+    RawInstanceFile::{ id: "ws_c", path: fs::join(instances_dir, "ws_c.json"), raw: "{}" },
+  ]
+  let race_running : Map[String, Bool] = Map::new()
+  race_running.set("ws_c", true)
+  let race_known : Map[String, Bool] = Map::new()
+  race_known.set("ws_c", true)
+  let race_removed = merge_present_and_find_removed_ids(race_present, race_scanned, race_running, race_known)
+  assert(race_removed.length() == 0, "recovered config between two scans must NOT be marked removed")
+  assert(race_present.get("ws_c") is Some(true), "scanned id must be merged into present_ids")
+  let pruned_c = match hub.task_index_ack_prune("salix:ws_c", 1L, 1L, init_snap.epoch, 10L) {
+    Ok(n) => n
+    Err(e) => panic("ack_prune ws_c failed: " + e)
+  }
+  assert(pruned_c == 1, "original (gen=1, token=1) receiver must remain active and prune tombstone")
+
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "KR3 Salix task.index P1-R3: sync_published_scope fails closed with 0 wire frames after 4 concurrent scope changes" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-ti-p1-r3-exhaust-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = fs::join(tmp, "data")
+  let mesh_dir = fs::join(data_dir, "mesh")
+  let _ = fs::create_dir_all(w, mesh_dir)
+  let seed = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => panic("random_bytes failed: " + e.to_string())
+  }
+  match fs::write_file(w, fs::join(mesh_dir, "secret.key"), seed) {
+    Ok(()) => ()
+    Err(e) => panic("write secret.key failed: " + e.to_string())
+  }
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "salix listen failed")
+  let salix_port = tcp_local_port(w, salix_fd)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    name: "ti-p1-r3",
+    server: "http://127.0.0.1:" + salix_port.to_string(),
+    token: "tok-ti-p1-r3",
+    root: tmp,
+    device_state_root: data_dir,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    device_mesh: false,
+    exclusive_task_index_db: true,
+    reconnect: false,
+  }
+  let dev_hub = shared_device_scope_hub_new()
+  let scope_state = dev_hub.acquire_device_scope(w, cfg)
+  let ctl = instance_live_control_new()
+  let dc = desktop_control_handle_new()
+  let data_hub = acquire_station_data_hub(data_dir)
+  let entered_ch : Channel[Unit] = Channel::new(8)
+  let release_ch : Channel[Unit] = Channel::new(8)
+  data_hub.set_test_task_index_meta_send_hook(Some((entered_ch, release_ch)))
+
+  let rc_ch : Channel[Int] = Channel::new(1)
+  let w_c = w
+  let ctl_c = ctl
+  let dhub_c = dev_hub
+  let dc_c = dc
+  let rc_c = rc_ch
+  let job = fn() {
+    let code = run_managed_connector_instance(w_c, cfg, 5000L, ctl_c, dhub_c, dc_c)
+    let _ = rc_c.send(code)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn connector failed: " + e.to_string())
+  }
+
+  let (cfd, _req_line, dec) = ws_accept_salix_bounded(w, salix_fd, 5000L)
+
+  // Perturb scope concurrently on all 4 publish attempts so the retry budget exhausts.
+  let mut i = 0
+  while i < 4 {
+    assert(
+      entered_ch.recv_timeout(5000L) == Ok(Some(())),
+      "sync_published_scope must hit before_send_hook on attempt " + (i + 1).to_string(),
+    )
+    let next_access = if i % 2 == 0 { AccessLevel::Read } else { AccessLevel::Full }
+    let _ = scope_state.apply_access_level(next_access)
+    let _ = release_ch.send(())
+    i = i + 1
+  }
+  release_ch.close()
+
+  // With reconnect=false, sync_published_scope MUST return Err and exit without sending any 5th frame.
+  let rc = match rc_ch.recv_timeout(5000L) {
+    Ok(Some(code)) => code
+    _ => panic("connector must exit promptly after sync_published_scope returns Err")
+  }
+  assert(rc != 0, "connector with reconnect=false must exit non-zero on publish error, got " + rc.to_string())
+  let _ = th.join()
+
+  // Verify 0 metadata text frames were written to the WebSocket before disconnect.
+  let _ = tcp_set_nonblock(w, cfd, true)
+  let mut saw_text = false
+  let mut rd_tries = 0
+  while rd_tries < 16 {
+    rd_tries = rd_tries + 1
+    match dec.next_message() {
+      Ok(Some(websocket::Message::Text(_))) => {
+        saw_text = true
+        break
+      }
+      Ok(Some(websocket::Message::Close(_))) => break
+      Ok(Some(_)) => continue
+      Ok(None) => ()
+      Err(_) => break
+    }
+    let sb = StringBuilder::new()
+    match net::tcp_read_nb_result(w, cfd, sb, 65536) {
+      net::IoResult::Bytes(n) if n > 0 => dec.feed(sb.to_string().to_bytes())
+      _ => break
+    }
+  }
+  assert(!saw_text, "exhausted sync_published_scope must emit 0 wire metadata frames")
+  assert(
+    data_hub.chats_changed_listeners.with_lock(fn(m) { m.length() }) == 0,
+    "task.index sync must not start when metadata publish fails closed",
+  )
+
+  data_hub.set_test_task_index_meta_send_hook(None)
   tcp_close(w, cfd)
   tcp_close(w, salix_fd)
   let _ = fs::remove_all(w, tmp)

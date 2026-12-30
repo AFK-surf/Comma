@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { Header, MenuSection } from "react-aria-components";
 import { LoadingIndicator } from "../LoadingIndicator";
 import {
@@ -456,6 +457,7 @@ export const SettingsControlView = ({
   /** A form row's control spans the row rather than sizing to its content. */
   fullWidth?: boolean;
 }) => {
+  const messages = useCommaMessages();
   const controlId = useId();
   const buttonClassName = useSettingsButtonClassName();
   if (!control) return null;
@@ -726,6 +728,7 @@ export const SettingsControlView = ({
   if (control.type === "shortcut") {
     return (
       <SettingsShortcut
+        emptyLabel={messages.settings_shortcut_empty()}
         ariaLabel={label}
         value={control.value}
         {...definedProps({
@@ -744,6 +747,7 @@ export const SettingsControlView = ({
   if (control.type === "keybinding") {
     return (
       <AppKeybindingShortcut
+        emptyLabel={messages.settings_shortcut_empty()}
         ariaLabel={label}
         value={control.value}
         {...definedProps({
@@ -1260,13 +1264,16 @@ export const SettingsPanel = ({
   sections = defaultSections,
   className,
   surface = "standalone",
-  title = "General",
+  title: titleProp,
   description,
   titleAction,
-  emptyTitle = "No settings available",
+  emptyTitle: emptyTitleProp,
   emptyDescription,
   compact = false,
 }: SettingsPanelProps) => {
+  const messages = useCommaMessages();
+  const emptyTitle = emptyTitleProp ?? messages.settings_empty_title();
+  const title = titleProp ?? messages.settings_general();
   const panelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {

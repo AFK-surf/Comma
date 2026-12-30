@@ -837,6 +837,9 @@ fn computer_runs(station : String, v : Option[comma_core::StationProfilesView]) 
     if p.runtimes.length() == 0 {
       continue
     }
+    if p.id.starts_with("local-model-") && p.models.length() == 0 && p.model.unwrap_or("") == "" {
+      continue
+    }
     let models = if p.models.length() > 0 { p.models } else { [p.model.unwrap_or("")] }
     for m in models {
       runs.push(comma_app_state::NewTaskComputerRun::{ key: p.id + "\t" + m, profile: p.id, profile_name: p.name, runtime: p.runtimes[0], model: m, efforts: comma_protocol::station_run_efforts(p.runtimes[0], if m == "" { p.model } else { Some(m) }, p.efforts) })

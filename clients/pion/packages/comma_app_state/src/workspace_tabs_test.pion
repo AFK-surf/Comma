@@ -1,0 +1,980 @@
+// Deterministic unit & upstream/downstream edge-case verification for Comma Desktop's Workspace Multi-Tab state machine,
+// O(1) closed-form layout/virtualization solver, per-tab history, pinned-tab protection, cross-account/cold-boot/deep-link
+// isolation, invalidation purges, collaboration/Drive/Palette/SplitView integration, keyboard shortcuts, and JSON codec.
+
+import "signals"
+
+fn wt_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.01
+}
+
+fn wt_ws(id : String, name : String) -> WorkspaceRef {
+  WorkspaceRef::{
+    id,
+    name,
+    kind: "team",
+    org_name: name,
+    icon_hash: "",
+    status: "",
+    org_status: None,
+  }
+}
+
+fn wt_desktop_model(w~ : Double = 1440.0) -> AppModel {
+  let m = AppModel::new(route=Route::Home, tasks=fixture_tasks(), w~, h=900.0)
+  m.set_workspace_tabs_enabled(true)
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m
+}
+
+fn wt_has_set_pref_effect(fx : Array[Effect], key : String) -> Bool {
+  for e in fx {
+    match e {
+      Effect::Settings(SettingsCmd::SetPref(k, _)) if k == key => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+test "workspace_tabs_solve: O(1) uniform flex width [112, 200], rapid-close width lock, overflow, and 1000-tab virtualization" {
+  // 0 tabs: safe empty layout
+  let l0 = workspace_tabs_solve(0, 800.0, None, 0.0)
+  debug_assert(l0.count == 0 && !l0.overflows && l0.last_vis == -1, "empty strip")
+
+  // 3 tabs in 900pt room: capped at 200px max-width, no overflow
+  let l3 = workspace_tabs_solve(3, 900.0, None, 0.0)
+  debug_assert(wt_near(l3.tab_w, 200.0) && !l3.overflows && wt_near(l3.content_w, 608.0), "3 tabs capped at 200px: \{l3.tab_w}")
+  debug_assert(l3.first_vis == 0 && l3.last_vis == 2, "all 3 visible")
+
+  // 6 tabs in 920pt room: uniform flex shrink between 112px and 200px ((920 - 20) / 6 = 150px)
+  let l6 = workspace_tabs_solve(6, 920.0, None, 0.0)
+  debug_assert(wt_near(l6.tab_w, 150.0) && !l6.overflows && wt_near(l6.pitch, 154.0), "6 tabs flex to 150px: \{l6.tab_w}")
+
+  // Rapid-close width lock holds pre-close 150px width when closing down from 6 -> 4 tabs in 920pt room,
+  // but clamps cleanly to fit_w if window shrinks narrower (e.g. 540pt room -> (540 - 12)/4 = 132px < 150px).
+  let l4_locked = workspace_tabs_solve(4, 920.0, Some(150.0), 0.0)
+  debug_assert(wt_near(l4_locked.tab_w, 150.0) && !l4_locked.overflows, "locked_w holds 150px: \{l4_locked.tab_w}")
+  let l4_narrow = workspace_tabs_solve(4, 540.0, Some(150.0), 0.0)
+  debug_assert(wt_near(l4_narrow.tab_w, 132.0) && !l4_narrow.overflows, "locked_w clamps when window narrows: \{l4_narrow.tab_w}")
+
+  // 1,000 tabs in 900pt room: overflows at 112px min-width (pitch = 116px), mounting at most ~13 visible tabs!
+  let l1000_start = workspace_tabs_solve(1000, 900.0, None, 0.0)
+  debug_assert(l1000_start.overflows && wt_near(l1000_start.tab_w, 112.0), "1000 tabs overflow at 112px")
+  let vis_start = l1000_start.last_vis - l1000_start.first_vis + 1
+  debug_assert(l1000_start.first_vis == 0 && vis_start <= 14, "start window bounded O(1): \{vis_start}")
+
+  let mid_scroll = 500.0 * l1000_start.pitch
+  let l1000_mid = workspace_tabs_solve(1000, 900.0, None, mid_scroll)
+  let vis_mid = l1000_mid.last_vis - l1000_mid.last_vis + (l1000_mid.last_vis - l1000_mid.first_vis + 1)
+  debug_assert(l1000_mid.first_vis >= 497 && l1000_mid.last_vis <= 512 && vis_mid <= 16, "mid window bounded O(1): [\{l1000_mid.first_vis}..\{l1000_mid.last_vis}]")
+
+  let l1000_end = workspace_tabs_solve(1000, 900.0, None, 9999999.0)
+  let vis_end = l1000_end.last_vis - l1000_end.first_vis + 1
+  debug_assert(l1000_end.last_vis == 999 && vis_end <= 14, "clamped end window bounded O(1): \{vis_end}")
+}
+
+test "workspace_tabs_solve: symmetric ±0.5*pitch drag crossover, bounds clamping, edge auto-scroll, and reveal_scroll" {
+  let lay = workspace_tabs_solve(5, 1100.0, None, 0.0)
+  debug_assert(wt_near(lay.tab_w, 200.0) && wt_near(lay.pitch, 204.0), "200px tabs, 204px pitch")
+
+  let c0 = lay.base_x(2) + lay.tab_w * 0.5
+  debug_assert(lay.drop_index_for_center(c0 + 101.0) == 2, "below +0.5*pitch stays at 2")
+  debug_assert(lay.drop_index_for_center(c0 + 103.0) == 3, "past +0.5*pitch crosses to 3")
+  debug_assert(lay.drop_index_for_center(c0 - 101.0) == 2, "above -0.5*pitch stays at 2")
+  debug_assert(lay.drop_index_for_center(c0 - 103.0) == 1, "past -0.5*pitch crosses to 1")
+
+  debug_assert(wt_near(lay.clamp_drag_dx(0, -150.0), 0.0), "tab 0 cannot drag left into pinned cluster")
+  debug_assert(wt_near(lay.clamp_drag_dx(4, 200.0), 0.0), "last tab cannot drag right into [+] button")
+  debug_assert(wt_near(lay.slot_x(1, Some((0, 2, 300.0))), 0.0), "tab 1 shifts left by 1 pitch when 0 drags to 2")
+  debug_assert(wt_near(lay.slot_x(2, Some((3, 1, -300.0))), 3.0 * 204.0), "tab 2 shifts right by 1 pitch when 3 drags to 1")
+
+  let ov = workspace_tabs_solve(20, 800.0, None, 300.0)
+  debug_assert(ov.auto_scroll_delta(10.0, 300.0) < 0.0, "near left viewport edge scrolls left")
+  debug_assert(ov.auto_scroll_delta(ov.vp_w - 8.0, 300.0) > 0.0, "near right viewport edge scrolls right")
+  debug_assert(ov.auto_scroll_delta(ov.vp_w * 0.5, 300.0) == 0.0, "middle of viewport does not auto-scroll")
+  // Elapsed-time scale parity (`#19`): 1x 60Hz tick (16ms) == 2x 120Hz ticks (8ms) == 4x 240Hz ticks (4ms)
+  let d_60 = ov.auto_scroll_delta(ov.vp_w - 7.0, 300.0, scale=1.0)
+  let d_120 = 2.0 * ov.auto_scroll_delta(ov.vp_w - 7.0, 300.0, scale=0.5)
+  let d_240 = 4.0 * ov.auto_scroll_delta(ov.vp_w - 7.0, 300.0, scale=0.25)
+  debug_assert(wt_near(d_60, d_120) && wt_near(d_60, d_240), "60/120/240Hz elapsed-time auto-scroll parity: \{d_60} vs \{d_120} vs \{d_240}")
+  debug_assert(wt_near(ov.reveal_scroll(0, 300.0), 0.0), "revealing tab 0 scrolls to 0")
+  let last_scroll = ov.reveal_scroll(19, 0.0)
+  debug_assert(wt_near(last_scroll, ov.max_scroll), "revealing last tab scrolls to max_scroll: \{last_scroll} vs \{ov.max_scroll}")
+}
+
+test "workspace tabs: disabled default model and guest sessions keep zero extra signal writes and zero SetPref leaks" {
+  let m = AppModel::new(route=Route::Home)
+  debug_assert(!m.workspace_tabs.enabled.get(), "disabled by default for web/mobile/android parity")
+  let (_, changed) = m.dispatch_said(AppAction::Navigate(Route::Home))
+  debug_assert(!changed, "navigating to current route writes zero signals")
+  let fx_dis = m.dispatch(AppAction::WorkspaceSwitched)
+  debug_assert(!wt_has_set_pref_effect(fx_dis, workspace_tabs_pref), "disabled client emits no workspaceTabs SetPref")
+  // `#07`: Disabled model archiving an Inbox item leaves `AppModel.back_stack` untouched (zero side-effect)
+  let _ = m.dispatch(AppAction::Navigate(Route::InboxOpen("t-dis-arch")))
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let back_len_before = m.back_stack.length()
+  let _ = m.dispatch(AppAction::TaskArchived("t-dis-arch"))
+  debug_assert(m.back_stack.length() == back_len_before, "disabled client back_stack untouched by workspace_tabs_purge_routes")
+
+  // Guest session ignores workspace-tab mutations, kept workspace lookup, and SignedOut wipe of pre-existing prefs!
+  let gm = wt_desktop_model()
+  let seed_json = encode_workspace_tabs_for_test("ws-guest", [WorkspaceTab::new("wtab-1", WorkspaceTabTarget::TabRoute(Route::Place(Nav::Plugins)))], "wtab-1", uid="real-owner")
+  let _ = gm.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(workspace_tabs_pref, seed_json)])))
+  let _ = gm.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::GuestState(true, true, false))))
+  let _ = gm.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-guest", "Guest")], "ws-guest")))
+  let fx_guest = gm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  debug_assert(gm.workspace_tabs.tabs.get().length() == 1 && !wt_has_set_pref_effect(fx_guest, workspace_tabs_pref), "guest session opens no workspace tabs")
+  let fx_guest_out = gm.dispatch(AppAction::SignedOut)
+  debug_assert(!wt_has_set_pref_effect(fx_guest_out, workspace_tabs_pref) && gm.pref(workspace_tabs_pref, "") == seed_json, "guest SignedOut preserves real owner's saved workspaceTabs")
+}
+
+test "workspace tabs: per-tab independent Back/Forward history, pinned cross-family history pruning, and canonical pinned hit" {
+  let m = wt_desktop_model()
+  let first_id = m.workspace_tabs.active_id.get()
+
+  // Navigate Home -> Inbox -> Drive in Tab 1
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  debug_assert(m.can_back() && !m.can_forward(), "Tab 1 has Back history")
+
+  // Open Tab 2 via NewTab (⌘T) and navigate Home -> Plugins -> Apps
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let second_id = m.workspace_tabs.active_id.get()
+  debug_assert(second_id != first_id && m.active_workspace_tab().is_new_home, "NewTab starts as is_new_home")
+  debug_assert(!m.can_back() && !m.can_forward(), "Tab 2 starts with clean empty Back/Forward stacks")
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  debug_assert(!m.active_workspace_tab().is_new_home, "navigating clears is_new_home")
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Apps)))
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() == Route::Place(Nav::Plugins) && m.can_forward(), "Tab 2 stepped back to Plugins")
+
+  // Switch back to Tab 1: its Drive route and Back stack (Inbox -> Home) are completely intact!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(first_id)))
+  debug_assert(m.route.get() == Route::Place(Nav::Drive) && m.can_back() && !m.can_forward(), "Tab 1 route & history intact")
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && m.can_forward(), "Tab 1 stepped back to Inbox")
+
+  // Switch to Tab 2 again: its Forward stack (-> Apps) is still intact!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(second_id)))
+  debug_assert(m.route.get() == Route::Place(Nav::Plugins) && m.can_forward(), "Tab 2 Forward stack preserved")
+  let _ = m.dispatch(AppAction::Forward)
+  debug_assert(m.route.get() == Route::Place(Nav::Apps), "Tab 2 stepped forward to Apps")
+
+  // Pin Tab 1 (currently on Inbox with cross-family Back=[Home], Forward=[Drive]):
+  // Pinning prunes cross-family visits so Back/Forward inside pinned Inbox never hijacks or leaks!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(first_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(first_id)))
+  debug_assert(m.active_workspace_tab().pinned && !m.can_back() && !m.can_forward(), "pinning pruned cross-family history")
+
+  // Navigating inside Inbox family (Inbox -> InboxOpen("t-1")) stays inside the pinned Inbox tab, and Back steps back to Inbox!
+  let _ = m.dispatch(AppAction::Navigate(Route::InboxOpen("t-1")))
+  debug_assert(m.workspace_tabs.active_id.get() == first_id && m.route.get() == Route::InboxOpen("t-1") && m.can_back(), "same family stays in pinned Inbox tab")
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.workspace_tabs.active_id.get() == first_id && m.route.get() == Route::Place(Nav::Inbox) && m.can_forward(), "Back inside pinned family stays on pinned tab")
+  let _ = m.dispatch(AppAction::Forward)
+  debug_assert(m.workspace_tabs.active_id.get() == first_id && m.route.get() == Route::InboxOpen("t-1"), "Forward inside pinned family restores InboxOpen(t-1)")
+
+  // Navigating outside Inbox family (People) protects pinned InboxOpen("t-1") and spawns a normal People tab
+  let tabs_before = m.workspace_tabs.tabs.get().length()
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::People)))
+  let pinned_after = m.pinned_workspace_tabs()[0]
+  debug_assert(pinned_after.id == first_id && pinned_after.target == WorkspaceTabTarget::TabRoute(Route::InboxOpen("t-1")), "pinned tab target untouched")
+  debug_assert(m.workspace_tabs.active_id.get() != first_id && m.route.get() == Route::Place(Nav::People), "external navigate spawned & focused normal People tab")
+  debug_assert(m.workspace_tabs.tabs.get().length() == tabs_before + 1, "one normal tab added")
+
+  // Pin a Home tab too; navigating from pinned Home to Tasks(..., Some("t-1")) hits pinned InboxOpen("t-1") AND preserves
+  // pinned InboxOpen("t-1")'s own canonical target (`InboxOpen("t-1")`) instead of overwriting it with `Tasks("t-1")`!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Home), false)))
+  let home_pin_id = m.workspace_tabs.active_id.get()
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(home_pin_id)))
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-1"))))
+  debug_assert(
+    m.workspace_tabs.active_id.get() == first_id &&
+      m.active_workspace_tab().target == WorkspaceTabTarget::TabRoute(Route::InboxOpen("t-1")) &&
+      m.route.get() == Route::InboxOpen("t-1"),
+    "hitting existing pinned tab preserves its canonical InboxOpen target and activates its state",
+  )
+}
+
+test "workspace tabs: Close neighbor fallback, lone blank Home no-op, CloseOthers/CloseRight, Duplicate, ReorderNormal, and 32-cap ReopenClosed" {
+  let m = wt_desktop_model()
+  debug_assert(m.is_lone_blank_home_tab(), "initial single unpinned Home with no history is lone blank Home")
+  let home_id = m.workspace_tabs.active_id.get()
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(home_id)))
+  debug_assert(m.workspace_tabs.active_id.get() == home_id && m.workspace_tabs.closed.get().length() == 0, "closing lone blank Home is a clean no-op")
+
+  // Home with Forward history (Home -> Drive -> Back) is NOT blank: closing it preserves it in `closed` for `⇧⌘T`!
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(!m.is_lone_blank_home_tab(), "Home with Forward history is closable")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(home_id)))
+  debug_assert(m.workspace_tabs.closed.get().length() == 1 && m.is_lone_blank_home_tab(), "closing Home with Forward history saved it to closed stack")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::ReopenClosed))
+  debug_assert(m.can_forward(), "reopening restored Forward stack")
+
+  // Reset to 1 pinned Home + 4 normal tabs
+  let cur_home = m.workspace_tabs.active_id.get()
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::CloseOthers(cur_home)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(cur_home)))
+  for nav in [Nav::Inbox, Nav::Drive, Nav::Plugins, Nav::Apps] {
+    let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(nav)), true)))
+  }
+  let norms0 = m.normal_workspace_tabs()
+  debug_assert(m.pinned_workspace_tabs().length() == 1 && norms0.length() == 4, "1 pinned + 4 normal")
+
+  // Select Drive (normal[1]) and close it -> focuses right neighbor Plugins (normal[2])
+  let drive_id = norms0[1].id
+  let plugins_id = norms0[2].id
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(drive_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(drive_id)))
+  debug_assert(m.workspace_tabs.active_id.get() == plugins_id && m.route.get() == Route::Place(Nav::Plugins), "closing active tab selects right neighbor")
+
+  // ReopenClosed (⇧⌘T) restores Drive and focuses it
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::ReopenClosed))
+  debug_assert(m.route.get() == Route::Place(Nav::Drive) && m.normal_workspace_tabs().length() == 4, "ReopenClosed restored Drive")
+
+  // ReorderNormal(3, 0) moves Drive to the front of normal tabs while keeping pinned Home at index 0
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::ReorderNormal(3, 0)))
+  debug_assert(m.workspace_tabs.tabs.get()[0].pinned && m.normal_workspace_tabs()[0].target == WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)), "ReorderNormal keeps pinned partition intact")
+
+  // Duplicate pinned Home -> places unpinned Home at start of normal tabs
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Duplicate(cur_home)))
+  debug_assert(m.pinned_workspace_tabs().length() == 1 && m.normal_workspace_tabs()[0].target == WorkspaceTabTarget::TabRoute(Route::Home), "duplicating pinned tab inserts first normal tab")
+
+  // CloseRight & CloseOthers preserve pinned tab
+  let keep_drive_id = m.normal_workspace_tabs()[1].id
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::CloseRight(keep_drive_id)))
+  debug_assert(m.pinned_workspace_tabs().length() == 1 && m.normal_workspace_tabs().length() == 2, "CloseRight closed trailing normal tabs only")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::CloseOthers(keep_drive_id)))
+  debug_assert(m.pinned_workspace_tabs().length() == 1 && m.normal_workspace_tabs().length() == 1 && m.workspace_tabs.active_id.get() == keep_drive_id, "CloseOthers preserved pinned tab")
+
+  // Overflow closed-tab ring past 32 entries: capped strictly at 32
+  for i in 0..<40 {
+    let tid = "t-ring-\{i}"
+    let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some(tid))), false)))
+    let cur_act = m.workspace_tabs.active_id.get()
+    let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(cur_act)))
+  }
+  debug_assert(m.workspace_tabs.closed.get().length() == workspace_tabs_closed_max, "closed ring capped at 32: \{m.workspace_tabs.closed.get().length()}")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::ReopenClosed))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-ring-39")), "LIFO reopens most recent closed tab")
+}
+
+test "workspace tabs: strict Split View gating (excluding collaboration invites), MergeToSplit <-> ExpandTask round-trip, Palette dedup, and Drive preview sync" {
+  let m = wt_desktop_model()
+  // Foreground tab is Task t-1
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-1"))))
+  let fg_id = m.workspace_tabs.active_id.get()
+
+  // Open background tabs including container routes, same Task via InboxOpen, request row, router thread,
+  // collaboration invitation (`collaboration:inv-7`), distinct Task `t-2`, and Drive file `file-spec`
+  for target in [
+    WorkspaceTabTarget::TabRoute(Route::Home),
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox)),
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, None)),
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)),
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Plugins)),
+    WorkspaceTabTarget::TabRoute(Route::InboxOpen("t-1")),
+    WorkspaceTabTarget::TabRoute(Route::InboxOpen(inbox_request_id("req-9"))),
+    WorkspaceTabTarget::TabRoute(Route::InboxOpen(inbox_thread_id("thr-4"))),
+    WorkspaceTabTarget::TabRoute(Route::InboxOpen(inbox_collab_id("inv-7"))),
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-2"))),
+    WorkspaceTabTarget::TabDriveFile("file-spec"),
+  ] {
+    let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(target, true)))
+  }
+  debug_assert(m.workspace_tabs.active_id.get() == fg_id, "background opens preserve active tab")
+
+  for t in m.workspace_tabs.tabs.get() {
+    let is_act = t.id == fg_id
+    let can = m.workspace_tab_can_split(t, is_act)
+    if t.target == WorkspaceTabTarget::TabRoute(Route::InboxOpen(inbox_collab_id("inv-7"))) {
+      debug_assert(workspace_tab_task_id(t) is None && !can, "collaboration invite is NOT a Task and cannot split or copy task link")
+    }
+    let expected = !is_act && (
+      t.target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-2"))) ||
+      t.target == WorkspaceTabTarget::TabDriveFile("file-spec")
+    )
+    debug_assert(can == expected, "split eligibility mismatch for tab \{t.id}: got \{can}, expected \{expected}")
+  }
+
+  // 1. Merge background Task `t-2` (with its own Back history & K/M task sequence) into ChatSidebar Split View ->
+  //    then click `ExpandTask("t-2")` (`⤢`) -> round-trips `t-2` back into a dedicated foreground Workspace Tab
+  //    WITHOUT overwriting foreground `t-1` AND preserving `t-2`'s `Visit` history & `tasks` sequence (`#10`)!
+  let mut t2_tab_id = ""
+  for t in m.workspace_tabs.tabs.get() {
+    if t.target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-2"))) {
+      t2_tab_id = t.id
+    }
+  }
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(t2_tab_id)))
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let _ = m.dispatch(AppAction::OpenListedTask("t-2", ["t-1", "t-2"]))
+  debug_assert(m.can_back() && m.task_opened.get() == ["t-1", "t-2"], "t-2 tab seeded with Back history & K/M task sequence")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(fg_id)))
+  let count_before = m.workspace_tabs.tabs.get().length()
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::MergeToSplit(t2_tab_id)))
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "task:t-2" && m.workspace_tabs.tabs.get().length() == count_before - 1, "merged t-2 into Split View")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::ExpandTask("t-2")))
+  debug_assert(
+    m.workspace_tabs.tabs.get().length() == count_before &&
+      m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-2")) &&
+      m.can_back() &&
+      m.task_opened.get() == ["t-1", "t-2"],
+    "ExpandTask restored t-2 as its own foreground Workspace Tab with its original Back stack & task sequence!",
+  )
+  let mut t1_still_open = false
+  for t in m.workspace_tabs.tabs.get() {
+    if t.id == fg_id && t.target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-1"))) {
+      t1_still_open = true
+    }
+  }
+  debug_assert(t1_still_open, "ExpandTask preserved previous foreground tab t-1 intact")
+
+  // 2. Command Palette (`PaletteChoose`) focuses already-open `t-1` tab, AND `PaletteTaskFile` targeting background `t-2`
+  //    opens the attachment preview inside `t-2`'s `SidebarSession` without contaminating `t-1`'s `SidebarSession` (Astra P1-D)!
+  let count_pre_pal = m.workspace_tabs.tabs.get().length()
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteTask("t-1", "Task 1")))
+  debug_assert(
+    m.workspace_tabs.active_id.get() == fg_id && m.workspace_tabs.tabs.get().length() == count_pre_pal,
+    "⌘K PaletteChoose reused existing t-1 tab without overwriting t-2",
+  )
+  if m.right_sidebar_open.get() {
+    let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  }
+  let t1_files_before = m.more.preview_tabs.get()
+  debug_assert(!m.right_sidebar_open.get() && m.sidebar_view().items.length() == 0, "t-1 starts with clean closed sidebar")
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteTaskFile("t-2", "g1", "msg-att-9", 0)))
+  let expected_att_key = task_file_key("msg-att-9", 0)
+  debug_assert(
+    m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-2")) &&
+      m.sidebar.host.get() == "t-2" &&
+      m.right_sidebar_open.get() &&
+      m.sidebar_view().active() == "file:" + expected_att_key,
+    "PaletteTaskFile activated t-2 host BEFORE opening attachment preview in t-2's sidebar",
+  )
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(fg_id)))
+  debug_assert(
+    !m.right_sidebar_open.get() && m.more.preview_tabs.get() == t1_files_before && m.sidebar_view().items.length() == 0,
+    "returning to t-1 shows t-1's untouched sidebar with zero leaked attachment preview from t-2!",
+  )
+
+  // 3. Drive file tabs (Astra P2-E):
+  //    - Switching between two `TabDriveFile` tabs (`file-spec` -> `file-second`) persists `file-second` on the first SetPref!
+  //    - Hiding right sidebar preserves `TabDriveFile`, while `⌘W` closing the sole preview downgrades to `Place(Drive)` without resurrection!
+  //    - Pinning `TabDriveFile` protects its file identity when previewing another file!
+  //    - Confirmed Drive deletion (`PurgeDriveFiles`) purges open tabs, closed ring (`⇧⌘T`), and persisted JSON!
+  let _ = m.dispatch(AppAction::AccountSwitched("user-drive"))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-drive", "DriveWS")], "ws-drive")))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabDriveFile("file-f"), false)))
+  let tab_f_id = m.workspace_tabs.active_id.get()
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabDriveFile("file-g"), true)))
+  let mut tab_g_id = ""
+  for t in m.workspace_tabs.tabs.get() {
+    if t.target == WorkspaceTabTarget::TabDriveFile("file-g") {
+      tab_g_id = t.id
+    }
+  }
+  debug_assert(m.drive.get().preview == Some("file-f"), "file-f currently previewing")
+  let fx_sel_g = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_g_id)))
+  // Verify the VERY FIRST SetPref payload emitted by `Select(tab_g_id)` already encodes `activeId -> TabDriveFile("file-g")`!
+  let mut first_pref_payload = ""
+  for e in fx_sel_g {
+    match e {
+      Effect::Settings(SettingsCmd::SetPref(k, v)) if k == workspace_tabs_pref && first_pref_payload == "" =>
+        first_pref_payload = v
+      _ => ()
+    }
+  }
+  debug_assert(first_pref_payload != "", "Select(tab_g_id) emitted SetPref immediately")
+  guard decode_workspace_tabs_for_test(first_pref_payload, "ws-drive", expected_uid="user-drive") is Some((d_tabs, d_act, _)) else {
+    debug_assert(false, "first SetPref payload must decode immediately after F -> G switch")
+    return
+  }
+  let mut persisted_g_ok = false
+  for dt in d_tabs {
+    if dt.id == d_act && dt.target == WorkspaceTabTarget::TabDriveFile("file-g") {
+      persisted_g_ok = true
+    }
+  }
+  debug_assert(persisted_g_ok, "first SetPref payload persisted activeId target as file-g (not stale file-f)!")
+
+  // Astra R3-E / #09: Foreground `file-f` (both unpinned and pinned) merging background `file-split` into Split View,
+  // followed by `RouterUnread` and `NewTab`, MUST NEVER overwrite `tab_f_id`'s target with `file-split`!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_f_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabDriveFile("file-split-1"), true)))
+  let mut split1_id = ""
+  for t in m.workspace_tabs.tabs.get() {
+    if t.target == WorkspaceTabTarget::TabDriveFile("file-split-1") {
+      split1_id = t.id
+    }
+  }
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::MergeToSplit(split1_id)))
+  let _ = m.dispatch(AppAction::RouterUnread(1L))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let new_home_1 = m.workspace_tabs.active_id.get()
+  let mut f_unpinned_intact = false
+  for t in m.workspace_tabs.tabs.get() {
+    if t.id == tab_f_id && t.target == WorkspaceTabTarget::TabDriveFile("file-f") {
+      f_unpinned_intact = true
+    }
+  }
+  debug_assert(f_unpinned_intact, "unpinned TabDriveFile(file-f) preserved its identity after MergeToSplit(file-split-1) + NewTab!")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(new_home_1)))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab(SideTab::Drive("file-split-1").id())))
+
+  // Repeat with `tab_f_id` PINNED, then unpin back so subsequent tests continue seamlessly:
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_f_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(tab_f_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabDriveFile("file-split-2"), true)))
+  let mut split2_id = ""
+  for t in m.workspace_tabs.tabs.get() {
+    if t.target == WorkspaceTabTarget::TabDriveFile("file-split-2") {
+      split2_id = t.id
+    }
+  }
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::MergeToSplit(split2_id)))
+  let _ = m.dispatch(AppAction::RouterUnread(2L))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let new_home_2 = m.workspace_tabs.active_id.get()
+  debug_assert(m.pinned_workspace_tabs()[0].id == tab_f_id && m.pinned_workspace_tabs()[0].target == WorkspaceTabTarget::TabDriveFile("file-f"), "pinned TabDriveFile(file-f) preserved its identity after MergeToSplit(file-split-2) + NewTab!")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(new_home_2)))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab(SideTab::Drive("file-split-2").id())))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(tab_f_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_g_id)))
+
+  // Hiding sidebar keeps TabDriveFile("file-g"), whereas ⌘W closing the preview downgrades to Place(Drive) and never resurrects!
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(!m.right_sidebar_open.get() && m.active_workspace_tab().target == WorkspaceTabTarget::TabDriveFile("file-g"), "hiding right sidebar keeps TabDriveFile(file-g)")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  let _ = m.dispatch(AppAction::Key(key("KeyW", mods="cmd"), 0.0, false))
+  debug_assert(
+    m.drive.get().preview is None && m.active_workspace_tab().target == WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)),
+    "⌘W closing sole Drive preview downgrades TabDriveFile(file-g) to Place(Drive)",
+  )
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_f_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_g_id)))
+  debug_assert(m.drive.get().preview is None, "switching back after ⌘W preview close does NOT resurrect file-g")
+  // Verify closing `file-g` via `⌘W` and switching to directory tab `Place(Drive)` NEVER destroyed `file-f`'s sidebar item or pinned state!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_f_id)))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PinTab(SideTab::Drive("file-f").id(), true)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_g_id)))
+  debug_assert(m.drive.get().preview is None && m.sidebar_view().pinned.contains(SideTab::Drive("file-f").id()), "directory tab hid preview while preserving file-f's sidebar pin!")
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_f_id)))
+  debug_assert(m.drive.get().preview == Some("file-f") && m.sidebar_view().pinned.contains(SideTab::Drive("file-f").id()), "returning to file-f restored preview and kept sidebar pin!")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PinTab(SideTab::Drive("file-f").id(), false)))
+
+  // Pin `tab_f_id` (`TabDriveFile("file-f")`) and preview `"file-h"`: pinned `file-f` stays `file-f`!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_f_id)))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(tab_f_id)))
+  let _ = m.dispatch(AppAction::PreviewFile(Some("file-h")))
+  debug_assert(
+    m.pinned_workspace_tabs()[0].target == WorkspaceTabTarget::TabDriveFile("file-f") &&
+      m.active_workspace_tab().target == WorkspaceTabTarget::TabDriveFile("file-h"),
+    "pinned TabDriveFile(file-f) protected when opening file-h",
+  )
+
+  // Confirmed Drive file deletion (including partial batch delete & cross-workspace `PurgeDriveFilesIn`) purges
+  // background & closed `TabDriveFile` targets while keeping surviving unconfirmed files intact!
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabDriveFile("file-keep-batch"), true)))
+  let file_h_tab_id = m.workspace_tabs.active_id.get()
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(file_h_tab_id)))
+  // Switch workspace away from `ws-drive`, then deliver partial batch purge `PurgeDriveFilesIn("ws-drive", ["file-f", "file-h"])`!
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-drive", "DriveWS"), wt_ws("ws-other", "OtherWS")], "ws-other")))
+  let fx_del_files = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::PurgeDriveFilesIn("ws-drive", ["file-f", "file-h"])))
+  debug_assert(wt_has_set_pref_effect(fx_del_files, workspace_tabs_pref), "PurgeDriveFilesIn emits SetPref for ws-drive")
+  debug_assert(
+    !m.pref(workspace_tabs_pref, "").contains("file-f") &&
+      !m.pref(workspace_tabs_pref, "").contains("file-h") &&
+      m.pref(workspace_tabs_pref, "").contains("file-keep-batch"),
+    "confirmed-deleted Drive file IDs purged from ws-drive while surviving batch file-keep-batch stayed intact!",
+  )
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-drive", "DriveWS"), wt_ws("ws-other", "OtherWS")], "ws-drive")))
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::ReopenClosed))
+  debug_assert(m.active_workspace_tab().target != WorkspaceTabTarget::TabDriveFile("file-h"), "⇧⌘T cannot reopen deleted Drive file")
+}
+
+test "workspace tabs: Astra P1-01/02/03/04 upstream/downstream boundary regressions (account switch, cold-boot deep link, cross-workspace pinned deep link, full invalidation purge)" {
+  let ws_list = [wt_ws("ws-a", "Alpha"), wt_ws("ws-b", "Beta")]
+
+  // --- [P1-01 / Astra R2-A] OpenListedTask sequence NEVER leaks across direct AccountSwitched, SignedOut -> SignedIn(B), or fresh WorkspaceSwitched ---
+  let ma = wt_desktop_model()
+  let _ = ma.dispatch(AppAction::AccountSwitched("user-a"))
+  let _ = ma.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = ma.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let _ = ma.dispatch(AppAction::OpenListedTask("t-secret-a", ["t-secret-a", "t-secret-u"]))
+  debug_assert(ma.can_back() && ma.pref(workspace_tabs_pref, "").contains("t-secret-a") && ma.pref(workspace_tabs_pref, "").contains("t-secret-u"), "user-a has listed task sequence persisted")
+
+  // Path A1: OpenListedTask -> WorkspaceSwitched into unvisited ws-fresh -> NewTab: ws-fresh has ZERO t-secret-a / t-secret-u!
+  let ws_three = [wt_ws("ws-a", "Alpha"), wt_ws("ws-b", "Beta"), wt_ws("ws-fresh", "Fresh")]
+  let _ = ma.dispatch(AppAction::WorkspaceSwitched)
+  let _ = ma.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_three, "ws-fresh")))
+  let _ = ma.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  guard decode_workspace_tabs_for_test(ma.pref(workspace_tabs_pref, ""), "ws-fresh", expected_uid="user-a") is Some((fresh_tabs, _, _)) else {
+    debug_assert(false, "ws-fresh must decode")
+    return
+  }
+  for ft in fresh_tabs {
+    debug_assert(ft.tasks.length() == 0, "ws-fresh tabs carry zero leaked task sequence from ws-a: " + ft.tasks.join(", "))
+  }
+  // Switch back to ws-a so user-a is back on OpenListedTask("t-secret-a", ["t-secret-a", "t-secret-u"])
+  let _ = ma.dispatch(AppAction::WorkspaceSwitched)
+  let _ = ma.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_three, "ws-a")))
+  let _ = ma.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let _ = ma.dispatch(AppAction::OpenListedTask("t-secret-a", ["t-secret-a", "t-secret-u"]))
+
+  // Path A2: Direct AccountSwitched(user-a -> user-b) -> NewTab
+  let fx_switch_b = ma.dispatch(AppAction::AccountSwitched("user-b"))
+  debug_assert(
+    ma.user_id.get() == "user-b" &&
+      ma.route.get() == Route::Tasks(TasksView::Board, None, None) &&
+      ma.active_workspace_tab().target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, None)),
+    "user-b strips user-a's Task ID while preserving container place",
+  )
+  debug_assert(!ma.can_back() && !ma.can_forward() && ma.task_opened.get().length() == 0, "user-b has zero leaked history or task_opened")
+  for e in fx_switch_b {
+    match e {
+      Effect::Settings(SettingsCmd::SetPref(k, v)) if k == workspace_tabs_pref =>
+        debug_assert(!v.contains("t-secret-a") && !v.contains("t-secret-u"), "SetPref on AccountSwitched must never write user-a's tasks")
+      _ => ()
+    }
+  }
+  let _ = ma.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  debug_assert(
+    !ma.pref(workspace_tabs_pref, "").contains("t-secret-a") && !ma.pref(workspace_tabs_pref, "").contains("t-secret-u"),
+    "user-b NewTab after direct AccountSwitched contains zero t-secret-a / t-secret-u",
+  )
+
+  // Path A3: OpenListedTask -> SignedOut -> SignedIn -> AccountSwitched("user-c") -> WorkspacesLoaded -> NewTab
+  let _ = ma.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let _ = ma.dispatch(AppAction::OpenListedTask("t-secret-b1", ["t-secret-b1", "t-secret-b2"]))
+  let _ = ma.dispatch(AppAction::SignedOut)
+  let _ = ma.dispatch(AppAction::SignedIn)
+  let _ = ma.dispatch(AppAction::AccountSwitched("user-c"))
+  let _ = ma.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-c", "Charlie")], "ws-c")))
+  let _ = ma.dispatch(AppAction::PrefsReady)
+  let _ = ma.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let user_c_pref = ma.pref(workspace_tabs_pref, "")
+  debug_assert(
+    user_c_pref.contains("user-c") &&
+      !user_c_pref.contains("t-secret-b1") &&
+      !user_c_pref.contains("t-secret-b2"),
+    "SignedOut -> SignedIn(user-c) -> NewTab contains zero leaked task IDs from previous session!",
+  )
+
+  // --- [P1-02 / Astra R2-B] Cold-boot LinkTask preserves ws-a's active Plugins tab (id, route, Back & Forward) AND cross-workspace / unauthorized links ---
+  let seed = wt_desktop_model()
+  let _ = seed.dispatch(AppAction::AccountSwitched("user-1"))
+  let _ = seed.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = seed.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(seed.workspace_tabs.active_id.get())))
+  // Open normal tab in ws-a with Back=[Home, Apps] and Forward=[Inbox] resting on Place(Plugins)
+  let _ = seed.dispatch(AppAction::Navigate(Route::Place(Nav::Apps)))
+  let _ = seed.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  let _ = seed.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = seed.dispatch(AppAction::Back)
+  let orig_plugins_id = seed.workspace_tabs.active_id.get()
+  debug_assert(seed.route.get() == Route::Place(Nav::Plugins) && seed.can_back() && seed.can_forward(), "seed ws-a active Plugins has Back + Forward history")
+  let _ = seed.dispatch(AppAction::WorkspaceSwitched)
+  let _ = seed.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-b")))
+  let _ = seed.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)), false)))
+  let disk_multi_ws = seed.pref(workspace_tabs_pref, "")
+  debug_assert(disk_multi_ws.contains("ws-a") && disk_multi_ws.contains("ws-b") && disk_multi_ws.contains("user-1"), "seed multi-workspace snapshot ready")
+
+  // Strict owner check: empty expected_uid MUST NOT decode a snapshot bound to "user-1"
+  debug_assert(decode_workspace_tabs_for_test(disk_multi_ws, "ws-a", expected_uid="") is None, "empty uid rejected for owned snapshot")
+  debug_assert(decode_workspace_tabs_for_test(disk_multi_ws, "ws-a", expected_uid="user-1") is Some(_), "matching uid accepted")
+
+  // B1: Cold-boot LinkTask("ws-a", "g1", "t-cold") preserves BOTH Pinned Home AND active Plugins (with id + Back/Forward) + adds t-cold once!
+  let cold = AppModel::new(route=Route::Login)
+  cold.set_workspace_tabs_enabled(true)
+  let _ = cold.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-a", "g1", "t-cold")))
+  let fx_si = cold.dispatch(AppAction::SignedIn)
+  debug_assert(!wt_has_set_pref_effect(fx_si, workspace_tabs_pref), "SignedIn before PrefsLoaded must NOT overwrite disk workspaceTabs")
+  let fx_uid = cold.dispatch(AppAction::AccountSwitched("user-1"))
+  debug_assert(!wt_has_set_pref_effect(fx_uid, workspace_tabs_pref), "AccountSwitched before PrefsLoaded must NOT overwrite disk workspaceTabs")
+  let fx_ws = cold.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  debug_assert(!wt_has_set_pref_effect(fx_ws, workspace_tabs_pref), "WorkspacesLoaded before PrefsLoaded must NOT overwrite disk workspaceTabs")
+  let _ = cold.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(workspace_tabs_pref, disk_multi_ws)])))
+  let _ = cold.dispatch(AppAction::PrefsReady)
+  let after_cold_json = cold.pref(workspace_tabs_pref, "")
+  debug_assert(after_cold_json.contains("ws-b") && after_cold_json.contains("nav_drive"), "ws-b snapshot survived cold-boot deep link intact!")
+  debug_assert(cold.pinned_workspace_tabs().length() == 1 && cold.route.get() == Route::Tasks(TasksView::Board, None, Some("t-cold")), "ws-a restored pinned Home AND opened t-cold deep link!")
+  guard decode_workspace_tabs_for_test(after_cold_json, "ws-a", expected_uid="user-1") is Some((wsa_tabs, _, _)) else {
+    debug_assert(false, "ws-a after cold boot must decode")
+    return
+  }
+  let mut found_orig_plugins = false
+  let mut cold_count = 0
+  for wt in wsa_tabs {
+    if wt.id == orig_plugins_id &&
+      wt.target == WorkspaceTabTarget::TabRoute(Route::Place(Nav::Plugins)) &&
+      wt.back.length() > 0 &&
+      wt.forward.length() > 0 {
+      found_orig_plugins = true
+    }
+    if wt.target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-cold"))) {
+      cold_count += 1
+    }
+  }
+  debug_assert(found_orig_plugins && cold_count == 1, "ws-a preserved original Plugins tab (id, route, Back & Forward) AND added t-cold once (found=\{found_orig_plugins}, count=\{cold_count})!")
+
+  // B2: Cross-workspace cold-boot LinkTask("ws-b", "g1", "t-cold-b") arriving when WorkspacesLoaded first reports ws-a NEVER leaks into ws-a!
+  let cold_xb = AppModel::new(route=Route::Login)
+  cold_xb.set_workspace_tabs_enabled(true)
+  let _ = cold_xb.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-b", "g1", "t-cold-b")))
+  let _ = cold_xb.dispatch(AppAction::SignedIn)
+  let _ = cold_xb.dispatch(AppAction::AccountSwitched("user-1"))
+  let _ = cold_xb.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = cold_xb.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(workspace_tabs_pref, disk_multi_ws)])))
+  let _ = cold_xb.dispatch(AppAction::PrefsReady)
+  debug_assert(cold_xb.route.get() == Route::Place(Nav::Plugins), "ws-a restored Plugins without replaying ws-b's t-cold-b into ws-a!")
+  let _ = cold_xb.dispatch(AppAction::WorkspaceSwitched)
+  let _ = cold_xb.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-b")))
+  debug_assert(cold_xb.route.get() == Route::Tasks(TasksView::Board, None, Some("t-cold-b")), "ws-b replayed t-cold-b once ws-b loaded")
+  guard decode_workspace_tabs_for_test(cold_xb.pref(workspace_tabs_pref, ""), "ws-a", expected_uid="user-1") is Some((wsa_xb, _, _)) else {
+    debug_assert(false, "ws-a after cross-ws cold boot must decode")
+    return
+  }
+  for t in wsa_xb {
+    debug_assert(t.target != WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-cold-b"))), "ws-a contains zero trace of ws-b's t-cold-b")
+  }
+
+  // B3: Cross-workspace cold-boot LinkTask("ws-b", "g1", "t-cold-empty") when ws-a has NO snapshot on disk (`PrefsLoaded([])`, Astra R3-B Trigger 1):
+  // ws-a MUST stay on clean Home (zero `t-cold-empty` in ws-a's SetPref, kept snapshot, back_stack, or when switching back to ws-a)!
+  let cold_no_snap = AppModel::new(route=Route::Login)
+  cold_no_snap.set_workspace_tabs_enabled(true)
+  let _ = cold_no_snap.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-b", "g1", "t-cold-empty")))
+  let _ = cold_no_snap.dispatch(AppAction::SignedIn)
+  let _ = cold_no_snap.dispatch(AppAction::AccountSwitched("user-empty"))
+  let _ = cold_no_snap.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = cold_no_snap.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([])))
+  let _ = cold_no_snap.dispatch(AppAction::PrefsReady)
+  debug_assert(cold_no_snap.route.get() == Route::Home && !cold_no_snap.can_back(), "ws-a without snapshot stays on clean Home before switching to ws-b")
+  let fx_leave_wsa = cold_no_snap.dispatch(AppAction::WorkspaceSwitched)
+  for e in fx_leave_wsa {
+    match e {
+      Effect::Settings(SettingsCmd::SetPref(k, v)) if k == workspace_tabs_pref =>
+        debug_assert(!v.contains("t-cold-empty"), "leaving ws-a must never write ws-b's t-cold-empty under ws-a")
+      _ => ()
+    }
+  }
+  let _ = cold_no_snap.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-b")))
+  debug_assert(cold_no_snap.route.get() == Route::Tasks(TasksView::Board, None, Some("t-cold-empty")) && !cold_no_snap.can_back(), "ws-b opened t-cold-empty cleanly")
+  let _ = cold_no_snap.dispatch(AppAction::WorkspaceSwitched)
+  let _ = cold_no_snap.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  debug_assert(
+    cold_no_snap.route.get() == Route::Home &&
+      !cold_no_snap.can_back() &&
+      cold_no_snap.workspace_tabs.tabs.get().length() == 1 &&
+      cold_no_snap.active_workspace_tab().target == WorkspaceTabTarget::TabRoute(Route::Home),
+    "switching back to unseeded ws-a shows clean Home with zero trace of ws-b's t-cold-empty!",
+  )
+
+  // B4: Unauthorized workspace link across BOTH initial cold boot AND same-process re-login after `PrefsReady` is already true (Astra R3-B Trigger 2)!
+  let cold_unauth = AppModel::new(route=Route::Login)
+  cold_unauth.set_workspace_tabs_enabled(true)
+  let _ = cold_unauth.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-missing", "g1", "t-denied")))
+  let _ = cold_unauth.dispatch(AppAction::SignedIn)
+  let _ = cold_unauth.dispatch(AppAction::AccountSwitched("user-1"))
+  let _ = cold_unauth.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = cold_unauth.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(workspace_tabs_pref, disk_multi_ws)])))
+  let _ = cold_unauth.dispatch(AppAction::PrefsReady)
+  debug_assert(
+    cold_unauth.route.get() == Route::Place(Nav::Plugins) && !cold_unauth.pref(workspace_tabs_pref, "").contains("t-denied"),
+    "unauthorized workspace cold-boot link dropped without leaking t-denied",
+  )
+  // Now sign out in the SAME process (`prefs_ready` is ALREADY true!), receive pre-login `LinkTask("ws-missing-2", "g1", "t-denied-relogin")`,
+  // sign in as `user-relogin` with only `[ws-a]`, and open `NewTab`: zero `t-denied-relogin` anywhere!
+  let _ = cold_unauth.dispatch(AppAction::SignedOut)
+  let _ = cold_unauth.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-missing-2", "g1", "t-denied-relogin")))
+  let _ = cold_unauth.dispatch(AppAction::SignedIn)
+  let _ = cold_unauth.dispatch(AppAction::AccountSwitched("user-relogin"))
+  let _ = cold_unauth.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-a", "Alpha")], "ws-a")))
+  let _ = cold_unauth.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  debug_assert(
+    cold_unauth.route.get() == Route::Home &&
+      !cold_unauth.can_back() &&
+      !cold_unauth.pref(workspace_tabs_pref, "").contains("t-denied-relogin"),
+    "same-process re-login with prefs_ready=true dropped unauthorized workspace link with zero leak!",
+  )
+
+  // --- [P1-03] Cross-workspace deep link onto ws-b whose active tab is Pinned Home NEVER mutates Pinned Home ---
+  let cw = wt_desktop_model()
+  let _ = cw.dispatch(AppAction::AccountSwitched("user-1"))
+  let _ = cw.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-b")))
+  // Leaving an unpersisted initial workspace strip emits `SetPref` immediately on `WorkspaceSwitched`:
+  let fx_leave_init = cw.dispatch(AppAction::WorkspaceSwitched)
+  debug_assert(wt_has_set_pref_effect(fx_leave_init, workspace_tabs_pref), "WorkspaceSwitched returns SetPref effect for unpersisted strip")
+  let _ = cw.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-b")))
+  let pin_home_b = cw.workspace_tabs.active_id.get()
+  let fx_pin_b = cw.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(pin_home_b)))
+  debug_assert(cw.active_workspace_tab().pinned && cw.route.get() == Route::Home && wt_has_set_pref_effect(fx_pin_b, workspace_tabs_pref), "ws-b has Pinned Home active & persisted")
+
+  // Switch to ws-a, then click a cross-workspace link targeting ws-b (`LinkTask("ws-b", "g1", "t-cross")`)
+  let _ = cw.dispatch(AppAction::WorkspaceSwitched)
+  let _ = cw.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = cw.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-b", "g1", "t-cross")))
+  let _ = cw.dispatch(AppAction::WorkspaceSwitched)
+  let _ = cw.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-b")))
+  debug_assert(cw.route.get() == Route::Tasks(TasksView::Board, None, Some("t-cross")), "navigated to t-cross in ws-b")
+  debug_assert(cw.active_workspace_tab().target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-cross"))), "active tab matches t-cross immediately")
+  debug_assert(cw.pinned_workspace_tabs().length() == 1 && cw.pinned_workspace_tabs()[0].target == WorkspaceTabTarget::TabRoute(Route::Home), "Pinned Home in ws-b stayed Home")
+  // Subsequent non-navigating dispatch (e.g. RouterUnread) must NOT overwrite Pinned Home either!
+  let _ = cw.dispatch(AppAction::RouterUnread(3L))
+  debug_assert(cw.pinned_workspace_tabs()[0].target == WorkspaceTabTarget::TabRoute(Route::Home), "Pinned Home remained Home after subsequent dispatch")
+
+  // --- [P1-04] Archiving/deleting background or closed Inbox items, leaving a Task, and turning off Router threads ---
+  let inv = wt_desktop_model()
+  let _ = inv.dispatch(AppAction::AccountSwitched("user-1"))
+  let _ = inv.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = inv.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "true"))))
+  // Open background InboxOpen("t-arch"), closed InboxOpen("t-closed-arch"), and background Router thread
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::InboxOpen("t-arch")), true)))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::InboxOpen("t-closed-arch")), false)))
+  let closed_arch_tab_id = inv.workspace_tabs.active_id.get()
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(closed_arch_tab_id)))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::InboxOpen(inbox_thread_id("rt-9"))), true)))
+
+  // Archive both `t-arch` (background open) and `t-closed-arch` (in closed ring): must return SetPref AND purge closed ring!
+  let fx_arch1 = inv.dispatch(AppAction::TaskArchived("t-arch"))
+  let fx_arch2 = inv.dispatch(AppAction::DeleteInbox(["t-closed-arch"]))
+  debug_assert(wt_has_set_pref_effect(fx_arch1, workspace_tabs_pref) && wt_has_set_pref_effect(fx_arch2, workspace_tabs_pref), "background archive & delete immediately persist SetPref")
+  debug_assert(!inv.pref(workspace_tabs_pref, "").contains("t-arch") && !inv.pref(workspace_tabs_pref, "").contains("t-closed-arch"), "persisted JSON purged archived/deleted Inbox targets")
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::ReopenClosed))
+  debug_assert(inv.route.get() != Route::InboxOpen("t-closed-arch"), "⇧⌘T cannot resurrect deleted Inbox item")
+
+  // Turning off Router threads purges background Router thread tabs and persists!
+  let fx_rt_off = inv.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "false"))))
+  debug_assert(wt_has_set_pref_effect(fx_rt_off, workspace_tabs_pref) && !inv.pref(workspace_tabs_pref, "").contains("rt-9"), "disabling Router threads purges background thread tabs & persists")
+
+  // Astra R2-C: Leaving Task `t-leave` while foreground is `InboxOpen("t-leave")` AND background tab `U` holds sequence `["t-leave", "t-keep-u"]`:
+  // replaces foreground `InboxOpen("t-leave")` -> `Place(Inbox)`, purges `"t-leave"` from `U`'s stepping sequence, closed ring, and persisted JSON!
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let _ = inv.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let _ = inv.dispatch(AppAction::OpenListedTask("t-keep-u", ["t-leave", "t-keep-u"]))
+  let tab_u_id = inv.workspace_tabs.active_id.get()
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let _ = inv.dispatch(AppAction::Navigate(Route::InboxOpen("t-leave")))
+  let fx_leave = inv.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Work(WorkFeed::Ended(WorkEnd::{
+    op: "leave",
+    task: "t-leave",
+    key: "",
+    ok: true,
+    code: "",
+    status: 200,
+    says: [],
+    words: "",
+  })))))
+  debug_assert(
+    inv.route.get() == Route::Place(Nav::Inbox) &&
+      inv.active_workspace_tab().target == WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox)) &&
+      wt_has_set_pref_effect(fx_leave, workspace_tabs_pref),
+    "leaving Task on foreground InboxOpen(t-leave) replaces route & active tab with Place(Inbox) and persists",
+  )
+  debug_assert(!inv.pref(workspace_tabs_pref, "").contains("t-leave"), "persisted JSON scrubbed all occurrences of t-leave")
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_u_id)))
+  debug_assert(inv.task_opened.get() == ["t-keep-u"], "background tab U stripped t-leave from its K/M sequence: " + inv.task_opened.get().join(", "))
+  let _ = inv.dispatch(AppAction::StepTask("t-leave"))
+  debug_assert(inv.route.get() == Route::Tasks(TasksView::Board, None, Some("t-keep-u")), "StepTask(t-leave) refused after leaving t-leave!")
+
+  // Astra R3-C / #10 + kept-sidebar purge:
+  // Open `t-split-u` from `["t-leave-2", "t-split-u"]`, merge `t-split-u` (AND `t-leave-2`) into `t-host-v`'s Split View,
+  // switch to another tab and leave `t-leave-2`, then return to `t-host-v`:
+  // 1) `t-leave-2` is purged from `t-host-v`'s kept sidebar (`sidebar_close_kept_tab`)!
+  // 2) Expanding `t-split-u` (`ExpandTask("t-split-u")`) restores `["t-split-u"]` ONLY (zero `t-leave-2` in `task_opened` or `SetPref`)!
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-host-v"))),
+    false,
+  )))
+  let tab_v_id = inv.workspace_tabs.active_id.get()
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let _ = inv.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let _ = inv.dispatch(AppAction::OpenListedTask("t-split-u", ["t-leave-2", "t-split-u"]))
+  let tab_su_id = inv.workspace_tabs.active_id.get()
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-leave-2"))),
+    true,
+  )))
+  let mut tab_l2_id = ""
+  for t in inv.workspace_tabs.tabs.get() {
+    if t.target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-leave-2"))) {
+      tab_l2_id = t.id
+    }
+  }
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_v_id)))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::MergeToSplit(tab_su_id)))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::MergeToSplit(tab_l2_id)))
+  // Switch away from `t-host-v` (putting `t-host-v`'s sidebar into `sidebar.kept`) and leave `t-leave-2`!
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let _ = inv.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Work(WorkFeed::Ended(WorkEnd::{
+    op: "leave",
+    task: "t-leave-2",
+    key: "",
+    ok: true,
+    code: "",
+    status: 200,
+    says: [],
+    words: "",
+  })))))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_v_id)))
+  for item in inv.sidebar_view().items {
+    debug_assert(item.id() != "task:t-leave-2", "t-leave-2 purged from t-host-v's kept sidebar")
+  }
+  let _ = inv.dispatch(AppAction::Sidebar(SidebarAct::ExpandTask("t-split-u")))
+  debug_assert(
+    inv.route.get() == Route::Tasks(TasksView::Board, None, Some("t-split-u")) &&
+      inv.task_opened.get() == ["t-split-u"] &&
+      !inv.pref(workspace_tabs_pref, "").contains("t-leave-2"),
+    "expanding t-split-u after leaving t-leave-2 restored scrubbed sequence without t-leave-2!",
+  )
+  let _ = inv.dispatch(AppAction::StepTask("t-leave-2"))
+  debug_assert(inv.route.get() == Route::Tasks(TasksView::Board, None, Some("t-split-u")), "StepTask(t-leave-2) refused after expanding split tab!")
+
+  // Astra R4-#4/#5/#6:
+  // - Per-host `split_saved`: merging `t-host-iso` (with `["t-seq-x", "t-host-iso"]`) into `t-host-v`, then opening &
+  //   closing `t-host-iso` inside another host `t-other-w`'s sidebar MUST NOT delete `t-host-v`'s saved split history!
+  // - Exact `same_place` deep-link routing: `LinkInbox` while `Tasks(T)` is pinned opens `InboxOpen(T)` without mutating
+  //   pinned `Tasks(T)`, and pre-`PrefsLoaded` user edits (`Pinned Home + NewTab`) survive `OpenLink` + `PrefsLoaded([])`!
+  let _ = inv.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let _ = inv.dispatch(AppAction::OpenListedTask("t-host-iso", ["t-seq-x", "t-host-iso"]))
+  let tab_iso_id = inv.workspace_tabs.active_id.get()
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-other-w"))),
+    true,
+  )))
+  let mut tab_w_id = ""
+  for t in inv.workspace_tabs.tabs.get() {
+    if t.target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-other-w"))) {
+      tab_w_id = t.id
+    }
+  }
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_v_id)))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::MergeToSplit(tab_iso_id)))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_w_id)))
+  let _ = inv.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-host-iso")))
+  let _ = inv.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("task:t-host-iso")))
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(tab_v_id)))
+  let _ = inv.dispatch(AppAction::Sidebar(SidebarAct::ExpandTask("t-host-iso")))
+  debug_assert(
+    inv.task_opened.get() == ["t-seq-x", "t-host-iso"],
+    "closing t-host-iso in t-other-w's sidebar preserved t-host-v's split_saved sequence: " + inv.task_opened.get().join(", "),
+  )
+  let pinned_task_tab = inv.workspace_tabs.active_id.get()
+  let _ = inv.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(pinned_task_tab)))
+  let _ = inv.dispatch(AppAction::OpenLink(AppLink::LinkInbox("ws-a", "g1", "t-host-iso")))
+  debug_assert(
+    inv.route.get() == Route::InboxOpen("t-host-iso") &&
+      inv.pinned_workspace_tabs()[inv.pinned_workspace_tabs().length() - 1].target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-host-iso"))),
+    "LinkInbox landed on InboxOpen(t-host-iso) while leaving pinned Tasks(t-host-iso) untouched!",
+  )
+
+  let pre_edit = AppModel::new(route=Route::Login)
+  pre_edit.set_workspace_tabs_enabled(true)
+  let _ = pre_edit.dispatch(AppAction::SignedIn)
+  let _ = pre_edit.dispatch(AppAction::AccountSwitched("user-pre"))
+  let _ = pre_edit.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-a")))
+  let _ = pre_edit.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::TogglePin(pre_edit.workspace_tabs.active_id.get())))
+  let _ = pre_edit.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  let _ = pre_edit.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-a", "g1", "t-pre-link")))
+  let _ = pre_edit.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([])))
+  let _ = pre_edit.dispatch(AppAction::PrefsReady)
+  debug_assert(
+    pre_edit.pinned_workspace_tabs().length() == 1 &&
+      pre_edit.workspace_tabs.tabs.get().length() >= 3 &&
+      pre_edit.route.get() == Route::Tasks(TasksView::Board, None, Some("t-pre-link")),
+    "pre-PrefsLoaded user edits (Pinned Home + NewTab) survived OpenLink + PrefsLoaded([])!",
+  )
+}
+
+test "workspace tabs: 65-tab bounded persistence preserves active 65th tab & task stepping sequence, plus desktop shortcuts & adversarial JSON" {
+  let m = wt_desktop_model()
+  let _ = m.dispatch(AppAction::AccountSwitched("user-65"))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-65", "Scale")], "ws-65")))
+  for idx in 0..<64 {
+    let i = idx + 1
+    let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(
+      WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-cap-\{i}"))),
+      false,
+    )))
+  }
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, None)),
+    false,
+  )))
+  // `#06`: Open the FIRST of 17 tasks (`t-seq-1`), persist & decode across 65 tabs: center-sliced 16-task window
+  // retains `t-seq-1` AND `t-seq-2` so `M` / `StepTask("t-seq-2")` works after restart!
+  let seq17 : Array[String] = []
+  for k in 1..<18 {
+    seq17.push("t-seq-\{k}")
+  }
+  let _ = m.dispatch(AppAction::OpenListedTask("t-seq-1", seq17))
+  let saved65 = m.pref(workspace_tabs_pref, "")
+  guard decode_workspace_tabs_for_test(saved65, "ws-65", expected_uid="user-65") is Some((tabs65, act65, _)) else {
+    debug_assert(false, "65-tab snapshot must decode")
+    return
+  }
+  debug_assert(tabs65.length() == workspace_tabs_persisted_max, "capped at 64 persisted tabs")
+  let mut found_act65 = false
+  for t in tabs65 {
+    if t.id == act65 {
+      found_act65 = true
+      debug_assert(
+        t.target == WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, Some("t-seq-1"))) &&
+          t.tasks.length() == workspace_tabs_tasks_persisted_max &&
+          t.tasks.contains("t-seq-1") &&
+          t.tasks.contains("t-seq-2"),
+        "65th active tab and its center-windowed 17->16 K/M task sequence survived 64-tab cap: " + t.tasks.join(", "),
+      )
+    }
+  }
+  debug_assert(found_act65, "activeId in 65-tab snapshot resolves to the preserved 65th tab")
+  // Verify restart hydration + StepTask("t-seq-2") works end-to-end!
+  let restarted = wt_desktop_model()
+  let _ = restarted.dispatch(AppAction::AccountSwitched("user-65"))
+  let _ = restarted.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(workspace_tabs_pref, saved65)])))
+  let _ = restarted.dispatch(AppAction::PrefsReady)
+  let _ = restarted.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-65", "Scale")], "ws-65")))
+  let _ = restarted.dispatch(AppAction::StepTask("t-seq-2"))
+  debug_assert(restarted.route.get() == Route::Tasks(TasksView::Board, None, Some("t-seq-2")), "restarted 1st-of-17 task steps forward to t-seq-2!")
+
+  // Desktop shortcuts & ChatSidebar Cmd+W priority
+  let sm = wt_desktop_model()
+  let _ = sm.dispatch(AppAction::Key(key("KeyT", mods="cmd"), 0.0, false))
+  debug_assert(sm.workspace_tabs.tabs.get().length() == 2, "⌘T opened second tab")
+  let _ = sm.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-1"))))
+  let _ = sm.dispatch(AppAction::SetSidebarTab(SidebarTab::Files))
+  let _ = sm.dispatch(AppAction::More(MoreAct::PreviewOpen("doc-1")))
+  debug_assert(sm.right_sidebar_open.get() && sm.sidebar_view().active() == "file:doc-1", "ChatSidebar split tab open")
+
+  let _ = sm.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = sm.dispatch(AppAction::Key(key("KeyW", mods="cmd"), 0.0, false))
+  debug_assert(sm.right_sidebar_open.get() && sm.workspace_tabs.tabs.get().length() == 2, "modal blocks ⌘W")
+  let _ = sm.dispatch(AppAction::CloseSettings)
+
+  let _ = sm.dispatch(AppAction::Key(key("KeyW", mods="cmd"), 0.0, false))
+  debug_assert(!sm.right_sidebar_open.get() && sm.workspace_tabs.tabs.get().length() == 2, "first ⌘W closed ChatSidebar split tab")
+  let _ = sm.dispatch(AppAction::Key(key("KeyW", mods="cmd"), 0.0, false))
+  debug_assert(sm.workspace_tabs.tabs.get().length() == 1, "second ⌘W closed workspace tab")
+  let _ = sm.dispatch(AppAction::Key(key("KeyT", mods="cmd+shift"), 0.0, false))
+  debug_assert(sm.workspace_tabs.tabs.get().length() == 2 && sm.route.get() == Route::Tasks(TasksView::Board, None, Some("t-1")), "⇧⌘T reopened t-1")
+  let _ = sm.dispatch(AppAction::Key(key("Tab", mods="ctrl"), 0.0, false))
+  debug_assert(sm.route.get() == Route::Home, "⌃Tab wrapped to tab 1")
+  let _ = sm.dispatch(AppAction::Key(key("Digit9", mods="cmd"), 0.0, false))
+  debug_assert(sm.route.get() == Route::Tasks(TasksView::Board, None, Some("t-1")), "⌘9 jumped to last tab")
+  let _ = sm.dispatch(AppAction::Key(key("KeyP", mods="ctrl+shift"), 0.0, false))
+  debug_assert(sm.active_workspace_tab().pinned, "⌃⇧P pinned active tab")
+
+  // Adversarial JSON codec recovery
+  debug_assert(decode_workspace_tabs_for_test("{corrupt", "ws-1") is None, "corrupt JSON fails open to None")
+  let adversarial = "{\"v\":1,\"workspaces\":{\"ws-1\":{\"activeId\":\"missing\",\"tabs\":[{\"id\":\"dup\",\"pinned\":false,\"target\":{\"t\":\"route\",\"r\":{\"k\":\"place\",\"nav\":\"nav_drive\"}}},{\"id\":\"dup\",\"pinned\":true,\"target\":{\"t\":\"route\",\"r\":{\"k\":\"home\"}}},{\"id\":\"wtab-999999999\",\"pinned\":false,\"target\":{\"t\":\"drive_file\",\"id\":\"f-9\"}}],\"closed\":[]}}}"
+  guard decode_workspace_tabs_for_test(adversarial, "ws-1") is Some((decoded, act, _)) else {
+    debug_assert(false, "adversarial valid structure should recover")
+    return
+  }
+  debug_assert(decoded.length() == 3 && decoded[0].pinned, "pinned tab sorted before normal tabs")
+  debug_assert(decoded[0].id != decoded[1].id && decoded[1].id != decoded[2].id, "duplicate IDs deduplicated cleanly")
+  debug_assert(act == decoded[0].id, "missing activeId falls back to first sanitized tab")
+}

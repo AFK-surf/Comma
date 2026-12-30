@@ -647,8 +647,19 @@ defmodule SalixVerifiedKernel.Provider.Messages do
         []
 
       true ->
-        m_model = field(m, "model")
         metadata = field(m, "provider_meta")
+
+        m_model =
+          if is_map(metadata) do
+            coalesce([
+              get(metadata, "chat_extra_model"),
+              Map.get(metadata, :chat_extra_model),
+              field(m, "model")
+            ])
+          else
+            field(m, "model")
+          end
+
         other_model = is_binary(m_model) and is_binary(model) and m_model != model
         call_extras = if other_model, do: nil, else: field(metadata, @call_extra_key)
         fallback_extra = if gemini_model?(model), do: @gemini_call_extra, else: nil

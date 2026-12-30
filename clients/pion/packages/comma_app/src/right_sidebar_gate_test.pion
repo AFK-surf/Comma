@@ -368,7 +368,7 @@ test "right sidebar P2-146: the divider lights and says it drags, a double press
   t.key(ui::key_code_home)
   debug_assert(m.sidebar_width.get() == comma_app_state::chat_sidebar_min_width, "Home 320")
   t.key(ui::key_code_end)
-  debug_assert(m.sidebar_width.get() == comma_app_state::chat_sidebar_max_width, "End its most: \{m.sidebar_width.get()}")
+  debug_assert(m.sidebar_width.get() == m.max_sidebar_width(), "End its most: \{m.sidebar_width.get()}")
   t.dispose()
 }
 
@@ -384,6 +384,49 @@ test "right sidebar P2-147: dragged past its least, the way back answers at once
   debug_assert((m.sidebar_width.get() - 330.0).abs() <= 1.0, "10 back is 330: \{m.sidebar_width.get()}")
   t.release(x + 290.0, y)
   debug_assert((m.sidebar_width.get() - 330.0).abs() <= 1.0, "and stays: \{m.sidebar_width.get()}")
+  t.dispose()
+}
+
+test "right sidebar wide window: drags beyond 720pt up to frame room, and answers at once when dragged back from max" {
+  let m = comma_app_state::AppModel::new(w=2560.0, route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  rs_open(m)
+  let t = page(m, w=2560.0)
+  t.run_for(400.0)
+  let max_w = m.max_sidebar_width()
+  debug_assert(max_w > 1100.0, "2560pt frame leaves >1100pt room: \{max_w}")
+  let sep_wide = t.get(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize"))
+  match sep_wide.range {
+    Some((lo, cur, hi)) =>
+      debug_assert(hi == max_w && lo <= cur && cur <= hi, "2560pt Separator range matches max_sidebar_width and stays in bounds: (\{lo}, \{cur}, \{hi}) vs \{max_w}")
+    None => debug_assert(false, "2560pt Separator must expose range")
+  }
+  let (x, y) = rs_edge(t)
+  // Default width is 440; dragging 660pt left brings it to 1100pt (well past 720pt).
+  t.hold_drag(x, y, x - 660.0, y)
+  debug_assert((m.sidebar_width.get() - 1100.0).abs() <= 1.0 && (m.clamped_sidebar_width() - 1100.0).abs() <= 1.0, "dragged to 1100pt past 720pt: \{m.sidebar_width.get()}")
+  // Drag past the max bound (far left to x=0), clamping at max_sidebar_width().
+  t.hold_move(0.0, y)
+  debug_assert((m.sidebar_width.get() - max_w).abs() <= 1.0 && (m.clamped_sidebar_width() - max_w).abs() <= 1.0, "clamped at frame max: \{m.sidebar_width.get()} vs \{max_w}")
+  // Dragging 10pt back right answers immediately with no deadzone.
+  t.hold_move(10.0, y)
+  debug_assert((m.sidebar_width.get() - (max_w - 10.0)).abs() <= 1.0, "10pt back from max answers at once: \{m.sidebar_width.get()} vs \{max_w - 10.0}")
+  t.release(10.0, y)
+  debug_assert((m.sidebar_width.get() - (max_w - 10.0)).abs() <= 1.0, "and stays on release: \{m.sidebar_width.get()}")
+  t.dispose()
+}
+
+test "right sidebar narrow window: Separator a11y range stays within [min, max] when drawn width yields below 320pt" {
+  let m = comma_app_state::AppModel::new(w=800.0)
+  rs_open(m)
+  let t = page(m, w=800.0)
+  t.run_for(400.0)
+  debug_assert(m.clamped_sidebar_width() < comma_app_state::chat_sidebar_min_width, "800pt Home yields drawn width below 320pt: \{m.clamped_sidebar_width()}")
+  let sep = t.get(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize"))
+  match sep.range {
+    Some((lo, cur, hi)) =>
+      debug_assert(lo <= cur && cur <= hi && lo == comma_app_state::chat_sidebar_min_width, "narrow Separator range stays clamped in [min, max]: (\{lo}, \{cur}, \{hi})")
+    None => debug_assert(false, "narrow Separator must expose range")
+  }
   t.dispose()
 }
 

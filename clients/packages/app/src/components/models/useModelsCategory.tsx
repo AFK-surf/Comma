@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
 import { Button } from "@comma/ui/components/Button";
 import { ChoiceList } from "@comma/ui/components/choice-list";
@@ -154,15 +154,23 @@ const defaultResetOffer = (offers: QuotaResetOffer[]) =>
     >((soonest, offer) => (soonest && firstExpiry(soonest) <= firstExpiry(offer) ? soonest : offer), undefined) ??
   offers[0];
 
-const expiryTime = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-});
+const expiryTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+function expiryTime(locale: string) {
+  let formatter = expiryTimeFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    expiryTimeFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
 
 /** Each time a kind's resets expire, soonest first, with how many end then where more than one does. */
-const expiryTimes = (offer: QuotaResetOffer) => {
+const expiryTimes = (offer: QuotaResetOffer, locale: string) => {
   const counts = new Map<number, number>();
   for (const time of offer.expiries ?? []) {
     const at = Date.parse(time);
@@ -170,7 +178,9 @@ const expiryTimes = (offer: QuotaResetOffer) => {
   }
   return [...counts]
     .toSorted(([a], [b]) => a - b)
-    .map(([at, count]) => expiryTime.format(at) + (count > 1 ? ` ×${count}` : ""));
+    .map(
+      ([at, count]) => expiryTime(locale).format(at) + (count > 1 ? ` ×${count}` : "")
+    );
 };
 
 /** Which form a view is, whatever its field values. */
@@ -281,6 +291,7 @@ export function useModelsCategory(enabled: boolean): {
   category: SettingsCategoryDefinition;
   openProfile: (id: string) => void;
 } {
+  const locale = useCommaLocale();
   const m = useCommaMessages();
   const call = useCall();
   const bridge = getNativeBridge();
@@ -614,7 +625,7 @@ export function useModelsCategory(enabled: boolean): {
 
   const resetOfferDetail = (offer: QuotaResetOffer) => {
     const [, hint] = resetOfferLabel(offer);
-    const times = expiryTimes(offer);
+    const times = expiryTimes(offer, locale);
     return [
       hint,
       [
@@ -2603,7 +2614,7 @@ export function useModelsCategory(enabled: boolean): {
       const observed = account.quota?.observed_at;
       const checkedAt = observed
         ? m.settings_providers_checked_at({
-            time: expiryTime.format(new Date(observed)),
+            time: expiryTime(locale).format(new Date(observed)),
           })
         : undefined;
       const shownStatus = profileStatus(account);
@@ -2648,7 +2659,7 @@ export function useModelsCategory(enabled: boolean): {
             ...(window.reset_at
               ? {
                   description: m.settings_providers_window_resets({
-                    time: expiryTime.format(new Date(window.reset_at)),
+                    time: expiryTime(locale).format(new Date(window.reset_at)),
                   }),
                 }
               : {}),

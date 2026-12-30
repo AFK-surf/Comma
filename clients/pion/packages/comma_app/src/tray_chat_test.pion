@@ -3131,7 +3131,7 @@ test "tray chat R7-2: browser handoff card stays closed in tray panel and opens 
     let mut n = 0
     for e in fx {
       match e {
-        comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView(_, _, _)) => n += 1
+        comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView(_, _, _, _, _)) => n += 1
         _ => ()
       }
     }

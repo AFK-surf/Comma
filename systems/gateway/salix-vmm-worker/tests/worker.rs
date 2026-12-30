@@ -3,7 +3,6 @@
 //! Salix's session calls, QUIC for iroh tunnels.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use prost::Message;
 use salix_vmm_worker::{
     Config,
     control::{read_packet, write_packet},
@@ -27,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    sync::Notify,
+    sync::{Notify, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -90,6 +89,7 @@ struct Harness {
     socket: PathBuf,
     token: String,
     salix: Arc<Salix>,
+    frames: mpsc::UnboundedSender<Value>,
     shutdown: CancellationToken,
 }
 
@@ -139,6 +139,18 @@ async fn start(handler: Option<Arc<Handler>>) -> Harness {
 
     let salix = Arc::new(Salix::default());
     let recorder = salix.clone();
+    let (frames, mut outgoing) = mpsc::unbounded_channel::<Value>();
+    let replies = frames.clone();
+    tokio::spawn(async move {
+        while let Some(frame) = outgoing.recv().await {
+            if write_packet(&mut write, frame.to_string().as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     tokio::spawn(async move {
         while let Ok(Some(packet)) = read_packet(&mut read).await {
             let frame: Value = serde_json::from_slice(&packet).unwrap();
@@ -159,9 +171,9 @@ async fn start(handler: Option<Arc<Handler>>) -> Harness {
                 .push((op.to_owned(), frame["body"].clone()));
             recorder.changed.notify_waiters();
             let reply = json!({"type": "reply", "id": frame["id"], "status": status, "body": body});
-            write_packet(&mut write, reply.to_string().as_bytes())
-                .await
-                .unwrap();
+            if replies.send(reply).is_err() {
+                break;
+            }
         }
     });
     Harness {
@@ -171,6 +183,7 @@ async fn start(handler: Option<Arc<Handler>>) -> Harness {
         socket,
         token,
         salix,
+        frames,
         shutdown,
     }
 }
@@ -199,6 +212,13 @@ impl Harness {
                 command: Some(command),
                 ..Default::default()
             });
+        self.wake(REGISTRATION);
+    }
+
+    fn wake(&self, registration_id: &str) {
+        self.frames
+            .send(json!({"type": "command_pending", "registration_id": registration_id}))
+            .unwrap();
     }
 
     /// Opens a session for `allocation` and waits until Salix has observed it.
@@ -1046,6 +1066,7 @@ async fn claims_survive_control_outages_and_inventory_changes_force_a_fresh_hell
 
     // A claim Salix fences as stale is not retried.
     *stale.lock().unwrap() = true;
+    harness.wake(REGISTRATION);
     let status = ended(&mut host).await;
     assert_eq!(
         (status.code, status.message.as_str()),
@@ -1131,72 +1152,41 @@ async fn observation_renewals_are_settled_and_a_replacement_keeps_its_own_epoch(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn registry_calls_carry_the_typed_request_and_the_signed_response() {
-    let snapshot = trust::GetSnapshotResponse {
-        snapshot: Some(trust::MeshSnapshot {
-            mesh_id: "mesh-1".into(),
-            revision: 12,
-            snapshot_digest: vec![5; 32],
-            ..Default::default()
-        }),
-    };
-    let signed = snapshot.encode_to_vec();
-    let handler: Arc<Handler> = Arc::new(move |op, body| match op {
-        "authenticate" if body["registration_id"] == "rejected" => Some((401, Value::Null)),
-        "registry_snapshot" => Some((200, json!({"response_b64": b64(&signed)}))),
-        "registry_endpoints" => {
-            let response = json!({"observations": [{"deviceId": "device-1", "endpointGeneration": "3"}], "meshRevision": "12"});
-            Some((200, json!({"response_b64": b64(response.to_string())})))
-        }
-        "registry_join" => Some((409, json!({"error": "revision_conflict"}))),
-        _ => None,
-    });
-    let harness = start(Some(handler)).await;
+async fn retired_registry_calls_return_unimplemented() {
+    let harness = start(None).await;
     let (mux, _inbound) = testing::dial(&harness.addr, "localhost", harness.certificate.as_bytes())
         .await
         .unwrap();
     let identity = testing::identity("x-agentvmm-registration-id", REGISTRATION, CREDENTIAL);
     let service = "/agentvmm.trust.v1.PersonalMeshRegistryService/";
 
-    let request = trust::GetSnapshotRequest {
-        mesh_id: "mesh-1".into(),
-        minimum_revision: 7,
-    };
-    let response: trust::GetSnapshotResponse = testing::unary(
+    let status = testing::unary::<_, trust::GetSnapshotResponse>(
         &mux,
         &format!("{service}GetSnapshot"),
         identity.clone(),
-        &request,
+        &trust::GetSnapshotRequest {
+            mesh_id: "mesh-1".into(),
+            minimum_revision: 7,
+        },
     )
     .await
-    .unwrap();
-    assert_eq!(response, snapshot);
-    let sent = decode(&harness.salix.call("registry_snapshot", 0).await["request_json_b64"]);
-    assert_eq!(sent, json!({"meshId": "mesh-1", "minimumRevision": "7"}));
+    .unwrap_err();
+    assert_eq!(status.code, Code::Unimplemented);
 
-    let request = trust::ListEndpointsRequest {
-        mesh_id: "mesh-1".into(),
-        expected_revision: 12,
-    };
-    let response: trust::ListEndpointsResponse = testing::unary(
+    let status = testing::unary::<_, trust::ListEndpointsResponse>(
         &mux,
         &format!("{service}ListEndpoints"),
         identity.clone(),
-        &request,
+        &trust::ListEndpointsRequest {
+            mesh_id: "mesh-1".into(),
+            expected_revision: 12,
+        },
     )
     .await
-    .unwrap();
-    assert_eq!(response.mesh_revision, 12);
-    assert_eq!(
-        (
-            response.observations[0].device_id.as_str(),
-            response.observations[0].endpoint_generation
-        ),
-        ("device-1", 3)
-    );
+    .unwrap_err();
+    assert_eq!(status.code, Code::Unimplemented);
 
-    // Salix's refusal reaches the Host with its reason.
-    let conflict = testing::unary::<_, trust::CommitJoinResponse>(
+    let status = testing::unary::<_, trust::CommitJoinResponse>(
         &mux,
         &format!("{service}CommitJoin"),
         identity,
@@ -1204,30 +1194,11 @@ async fn registry_calls_carry_the_typed_request_and_the_signed_response() {
     )
     .await
     .unwrap_err();
-    assert_eq!(
-        (conflict.code, conflict.message.as_str()),
-        (Code::Unknown, "control status 409: revision_conflict")
-    );
+    assert_eq!(status.code, Code::Unimplemented);
 
-    // A rejected credential never reaches the registry.
-    let rejected = testing::identity("x-agentvmm-registration-id", "rejected", CREDENTIAL);
-    let refused = testing::unary::<_, trust::GetSnapshotResponse>(
-        &mux,
-        &format!("{service}GetSnapshot"),
-        rejected,
-        &request_snapshot(),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(refused.code, Code::Unauthenticated);
-    assert_eq!(harness.salix.calls("registry_snapshot").len(), 1);
-}
-
-fn request_snapshot() -> trust::GetSnapshotRequest {
-    trust::GetSnapshotRequest {
-        mesh_id: "mesh-1".into(),
-        minimum_revision: 0,
-    }
+    assert!(harness.salix.calls("registry_snapshot").is_empty());
+    assert!(harness.salix.calls("registry_endpoints").is_empty());
+    assert!(harness.salix.calls("registry_join").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -11,7 +11,9 @@ import "json"
 #derive(Eq)
 pub struct AgentBrowserFrame {
   pub seq : Int
+  pub tab_id : String
   pub data : String
+  pub bytes : Bytes
   pub width : Double
   pub height : Double
 }
@@ -31,7 +33,21 @@ pub struct AgentBrowserView {
   // tabs | stream | control | busy | queueFull | input
   pub error : Option[String]
   pub pending : Bool
+  pub dialog_pending : Bool
   pub frame : Option[AgentBrowserFrame]
+  pub dialog : Option[comma_protocol::BrowserViewDialog]
+  pub restored_text : String
+  pub restored_binding : String
+  pub restored_tab : String
+  pub restored_text_seq : Int
+}
+
+#derive(Eq)
+enum BrowserPendingTransition {
+  NoTransition
+  SelectTab(String)
+  Reconnect
+  ReturnControl
 }
 
 struct AgentBrowserState {
@@ -53,18 +69,33 @@ struct AgentBrowserState {
   mut viewer : String
   mut tabs : Array[comma_protocol::BrowserViewTab]
   mut tab : String
+  mut preferred_tab : String
   mut status : String
   mut controlling : Bool
   mut storage_error : Option[String]
   mut error : Option[String]
-  mut pending : Bool
+  mut command_in_flight : Bool
+  mut tabs_in_flight : Bool
+  mut dialog_in_flight : Bool
+  mut dialog_req_seq : Int
+  mut pending_dialog_cmd : Option[(String, Option[String], String, String)]
+  mut pending_transition : BrowserPendingTransition
   mut frame : Option[AgentBrowserFrame]
+  mut dialog : Option[comma_protocol::BrowserViewDialog]
   mut control_version : String
   mut target : Int
+  mut stream_connected : Bool
   mut stream_id : Option[Int]
   mut stream_reader : comma_protocol::SseReader
   mut queue : Array[comma_protocol::BrowserViewInput]
   mut draining : Bool
+  mut in_flight_input : Option[comma_protocol::BrowserViewInput]
+  mut restored_text : String
+  mut restored_binding : String
+  mut restored_tab : String
+  mut restored_text_seq : Int
+  // Per-tab deferred release events (preserved across tab switches while a dialog blocks an old tab).
+  mut deferred_releases : Map[String, Array[comma_protocol::BrowserViewInput]]
   // Monotonic signal for a view that closed/expired remotely (including cross-session docked tabs).
   mut gone_binding_seq : Int
   mut gone_binding_key : String
@@ -89,18 +120,32 @@ fn new_agent_browser() -> AgentBrowserState {
     viewer: "",
     tabs: [],
     tab: "",
+    preferred_tab: "",
     status: "loading",
     controlling: false,
     storage_error: None,
     error: None,
-    pending: false,
+    command_in_flight: false,
+    tabs_in_flight: false,
+    dialog_in_flight: false,
+    dialog_req_seq: 0,
+    pending_dialog_cmd: None,
+    pending_transition: BrowserPendingTransition::NoTransition,
     frame: None,
+    dialog: None,
     control_version: "",
     target: 0,
+    stream_connected: false,
     stream_id: None,
     stream_reader: comma_protocol::SseReader::new(),
     queue: [],
     draining: false,
+    in_flight_input: None,
+    restored_text: "",
+    restored_binding: "",
+    restored_tab: "",
+    restored_text_seq: 0,
+    deferred_releases: Map::new(),
     gone_binding_seq: 0,
     gone_binding_key: "",
     viewers: Map::new(),
@@ -136,8 +181,14 @@ pub fn Core::browser_view(self : Core) -> Option[AgentBrowserView] {
     controlling: b.controlling,
     storage_error: b.storage_error,
     error: b.error,
-    pending: b.pending,
+    pending: b.command_in_flight || b.tabs_in_flight || b.pending_transition != BrowserPendingTransition::NoTransition,
+    dialog_pending: b.dialog_in_flight || b.pending_dialog_cmd is Some(_),
     frame: b.frame,
+    dialog: b.dialog,
+    restored_text: b.restored_text,
+    restored_binding: b.restored_binding,
+    restored_tab: b.restored_tab,
+    restored_text_seq: b.restored_text_seq,
   })
 }
 
@@ -233,6 +284,7 @@ fn Core::unwatch_session_browser(self : Core) -> Unit {
 fn Core::refresh_session_browser(self : Core) -> Unit {
   let b = self.live.agent_browser
   if b.watch_ws != "" && b.watch_conv != "" && b.watch_part != "" {
+    b.server_empty = false
     b.watch_epoch = b.watch_epoch + 1
     self.read_session_browser(b.watch_epoch)
   }
@@ -307,7 +359,15 @@ fn Core::on_session_browser_poll(self : Core, epoch : Int) -> Unit {
 
 // --- Browser view session (`browser-views.ts`) ---
 
-fn Core::open_browser_view(self : Core, workspace : String, agent : String, session : String, viewer : String) -> Unit {
+fn Core::open_browser_view(
+  self : Core,
+  workspace : String,
+  agent : String,
+  session : String,
+  viewer : String,
+  conversation : String,
+  participant : String,
+) -> Unit {
   self.close_agent_browser_stream()
   let b = self.live.agent_browser
   let key = workspace + ":" + agent + ":" + session
@@ -325,24 +385,48 @@ fn Core::open_browser_view(self : Core, workspace : String, agent : String, sess
     }
   }
   b.view_open = true
-  b.view_conv = if b.watch_ws == workspace && b.watch_conv != "" { b.watch_conv } else { "" }
-  b.view_part = if b.watch_ws == workspace && b.watch_conv != "" { b.watch_part } else { "" }
+  b.view_conv = if conversation != "" {
+    conversation
+  } else if b.watch_ws == workspace && b.watch_conv != "" {
+    b.watch_conv
+  } else {
+    ""
+  }
+  b.view_part = if conversation != "" {
+    participant
+  } else if b.watch_ws == workspace && b.watch_conv != "" {
+    b.watch_part
+  } else {
+    ""
+  }
   b.workspace = workspace
   b.agent = agent
   b.session = session
   b.viewer = vid
   b.tabs = []
   b.tab = ""
+  b.preferred_tab = ""
   b.status = "loading"
   b.controlling = false
   b.storage_error = None
   b.error = None
-  b.pending = false
+  b.command_in_flight = false
+  b.tabs_in_flight = false
+  b.dialog_in_flight = false
+  b.pending_dialog_cmd = None
+  b.pending_transition = BrowserPendingTransition::NoTransition
   b.frame = None
+  b.dialog = None
+  b.restored_text = ""
+  b.restored_binding = ""
+  b.restored_tab = ""
   b.control_version = ""
   b.target = b.target + 1
+  b.stream_connected = false
   b.queue = []
   b.draining = false
+  b.in_flight_input = None
+  b.deferred_releases.clear()
   self.bump_agent_browser()
   self.browser_view_read_tabs(b.target)
 }
@@ -353,12 +437,51 @@ fn Core::close_browser_view(self : Core) -> Unit {
   b.view_open = false
   b.view_conv = ""
   b.view_part = ""
+  b.preferred_tab = ""
+  b.frame = None
+  b.dialog = None
+  b.command_in_flight = false
+  b.tabs_in_flight = false
+  b.dialog_in_flight = false
+  b.pending_dialog_cmd = None
+  b.pending_transition = BrowserPendingTransition::NoTransition
+  b.restored_text = ""
+  b.restored_binding = ""
+  b.restored_tab = ""
+  b.stream_connected = false
   b.target = b.target + 1
   b.queue = []
   b.draining = false
+  b.in_flight_input = None
+  b.deferred_releases.clear()
   b.controlling = false
-  b.pending = false
   self.bump_agent_browser()
+}
+
+fn Core::perform_select_tab(self : Core, tab : String) -> Unit {
+  let b = self.live.agent_browser
+  self.close_agent_browser_stream()
+  b.stream_connected = false
+  b.controlling = false
+  b.command_in_flight = false
+  b.tabs_in_flight = false
+  b.dialog_in_flight = false
+  b.pending_dialog_cmd = None
+  b.pending_transition = BrowserPendingTransition::NoTransition
+  b.frame = None
+  b.dialog = None
+  b.restored_text = ""
+  b.restored_binding = ""
+  b.restored_tab = ""
+  b.tab = tab
+  b.preferred_tab = tab
+  b.target = b.target + 1
+  b.queue = []
+  b.draining = false
+  b.in_flight_input = None
+  // Note: preserve per-tab `b.deferred_releases` across tab switches so returning to a dialog-blocked tab replays its releases!
+  self.bump_agent_browser()
+  self.browser_view_open_stream(b.target)
 }
 
 fn Core::browser_view_select_tab(self : Core, tab : String) -> Unit {
@@ -366,15 +489,59 @@ fn Core::browser_view_select_tab(self : Core, tab : String) -> Unit {
   if !b.view_open || tab == "" {
     return
   }
+  // Never allow SelectTab to cancel an in-flight or queued ReturnControl.
+  if b.command_in_flight || b.pending_transition == BrowserPendingTransition::ReturnControl {
+    return
+  }
+  // If controlling with no dialog open and either wire is busy or releases are queued, drain releases serially first.
+  if b.controlling && b.tab != "" && b.dialog is None {
+    let releases : Array[comma_protocol::BrowserViewInput] = []
+    for inp in b.queue {
+      if is_browser_release_input(inp) {
+        releases.push(inp)
+      }
+    }
+    b.queue = releases
+    let wire_busy = b.draining || b.command_in_flight || b.dialog_in_flight
+    if wire_busy || b.queue.length() > 0 {
+      b.pending_transition = BrowserPendingTransition::SelectTab(tab)
+      self.bump_agent_browser()
+      self.advance_browser_view(b.target)
+      return
+    }
+  }
+  // If dialog is open while wire is busy (e.g. pending dialog POST or input), queue SelectTab so it runs serially after.
+  if b.draining || b.dialog_in_flight {
+    b.pending_transition = BrowserPendingTransition::SelectTab(tab)
+    self.bump_agent_browser()
+    return
+  }
+  self.perform_select_tab(tab)
+}
+
+fn Core::perform_reconnect(self : Core) -> Unit {
+  let b = self.live.agent_browser
   self.close_agent_browser_stream()
+  if b.tab != "" {
+    b.preferred_tab = b.tab
+  }
+  b.stream_connected = false
   b.controlling = false
-  b.pending = false
-  b.tab = tab
+  b.command_in_flight = false
+  b.dialog_in_flight = false
+  b.pending_dialog_cmd = None
+  b.pending_transition = BrowserPendingTransition::NoTransition
+  b.frame = None
+  b.dialog = None
+  b.restored_text = ""
+  b.restored_binding = ""
+  b.restored_tab = ""
   b.target = b.target + 1
   b.queue = []
   b.draining = false
-  self.bump_agent_browser()
-  self.browser_view_open_stream(b.target)
+  b.in_flight_input = None
+  self.browser_view_read_tabs(b.target)
+  self.refresh_session_browser()
 }
 
 fn Core::browser_view_reconnect(self : Core) -> Unit {
@@ -382,14 +549,20 @@ fn Core::browser_view_reconnect(self : Core) -> Unit {
   if !b.view_open {
     return
   }
-  self.close_agent_browser_stream()
-  b.controlling = false
-  b.pending = false
-  b.target = b.target + 1
-  b.queue = []
-  b.draining = false
-  self.browser_view_read_tabs(b.target)
-  self.refresh_session_browser()
+  if b.tabs_in_flight {
+    return
+  }
+  if b.pending_transition == BrowserPendingTransition::ReturnControl {
+    return
+  }
+  if b.draining || b.command_in_flight || b.dialog_in_flight {
+    if b.pending_transition != BrowserPendingTransition::Reconnect {
+      b.pending_transition = BrowserPendingTransition::Reconnect
+      self.bump_agent_browser()
+    }
+    return
+  }
+  self.perform_reconnect()
 }
 
 fn Core::browser_view_read_tabs(self : Core, target : Int) -> Unit {
@@ -397,11 +570,14 @@ fn Core::browser_view_read_tabs(self : Core, target : Int) -> Unit {
   if !b.view_open || target != b.target {
     return
   }
+  b.tabs_in_flight = true
   b.control_version = ""
   b.queue = []
   b.tab = ""
   b.tabs = []
   b.controlling = false
+  b.frame = None
+  b.dialog = None
   b.status = "loading"
   b.error = None
   self.bump_agent_browser()
@@ -444,16 +620,38 @@ fn Core::on_browser_tabs(self : Core, target : Int, after_navigate : Bool, req_k
         }
       Err(_) => ()
     }
-    self.browser_view_drain_next(target)
+    b.draining = false
+    self.advance_browser_view(target)
     return
   }
+  b.tabs_in_flight = false
   match r {
     Ok(v) =>
       match comma_protocol::decode_browser_command_result(v, "$") {
         Ok(res) => {
           let tabs = res.tabs.unwrap_or([])
           b.tabs = tabs
-          b.tab = if tabs.length() > 0 { tabs[0].tab_id } else { "" }
+          let has_tab = fn(id : String) -> Bool {
+            if id == "" {
+              return false
+            }
+            for t in tabs {
+              if t.tab_id == id {
+                return true
+              }
+            }
+            false
+          }
+          let chosen = if has_tab(b.preferred_tab) {
+            b.preferred_tab
+          } else {
+            match res.active_tab_id {
+              Some(aid) if has_tab(aid) => aid
+              _ => if tabs.length() > 0 { tabs[0].tab_id } else { "" }
+            }
+          }
+          b.tab = chosen
+          b.preferred_tab = chosen
           self.bump_agent_browser()
           self.browser_view_open_stream(target)
         }
@@ -474,6 +672,30 @@ fn Core::on_browser_tabs(self : Core, target : Int, after_navigate : Bool, req_k
   }
 }
 
+fn Core::disconnect_browser_stream(self : Core) -> Unit {
+  self.close_agent_browser_stream()
+  let b = self.live.agent_browser
+  b.stream_connected = false
+  b.status = "disconnected"
+  b.controlling = false
+  b.command_in_flight = false
+  b.tabs_in_flight = false
+  b.dialog_in_flight = false
+  b.pending_dialog_cmd = None
+  b.pending_transition = BrowserPendingTransition::NoTransition
+  b.frame = None
+  b.restored_text = ""
+  b.restored_binding = ""
+  b.restored_tab = ""
+  b.queue = []
+  b.draining = false
+  b.in_flight_input = None
+  b.deferred_releases.clear()
+  b.target = b.target + 1
+  b.error = Some("stream")
+  self.bump_agent_browser()
+}
+
 fn Core::browser_view_open_stream(self : Core, target : Int) -> Unit {
   let b = self.live.agent_browser
   if !b.view_open || target != b.target || b.tab == "" {
@@ -487,14 +709,10 @@ fn Core::browser_view_open_stream(self : Core, target : Int) -> Unit {
   match self.open_stream(path) {
     Some(id) => {
       b.stream_id = Some(id)
+      b.stream_connected = true
       b.stream_reader = comma_protocol::SseReader::new()
     }
-    None => {
-      b.status = "disconnected"
-      b.controlling = false
-      b.error = Some("stream")
-      self.bump_agent_browser()
-    }
+    None => self.disconnect_browser_stream()
   }
 }
 
@@ -504,11 +722,9 @@ fn Core::agent_browser_stream_opened(self : Core, id : Int, status : Int, _body 
     return false
   }
   if status < 200 || status >= 300 {
-    self.close_agent_browser_stream()
-    b.status = "disconnected"
-    b.controlling = false
-    b.error = Some("stream")
-    self.bump_agent_browser()
+    self.disconnect_browser_stream()
+  } else {
+    b.stream_connected = true
   }
   true
 }
@@ -519,36 +735,88 @@ fn Core::agent_browser_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Boo
     return false
   }
   let events : Array[comma_protocol::SseEvent] = []
-  let _ = b.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  match b.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () }) {
+    Ok(_) => ()
+    Err(_) => {
+      self.disconnect_browser_stream()
+      return true
+    }
+  }
+  let mut changed = false
+  let mut dialog_cleared = false
   for ev in events {
     match comma_protocol::decode_browser_event(ev.value, "$") {
       Ok(parsed) => {
-        b.status = if parsed.browser.control == "human" {
-          "human"
-        } else if parsed.browser.control == "handoff_pending" {
-          "waiting"
-        } else {
-          "agent"
-        }
+        b.stream_connected = true
         if parsed.browser.updated_at >= b.control_version {
+          let next_status = if parsed.browser.control == "human" {
+            "human"
+          } else if parsed.browser.control == "handoff_pending" {
+            "waiting"
+          } else {
+            "agent"
+          }
+          if next_status != b.status {
+            b.status = next_status
+            changed = true
+          }
+          if parsed.browser.storage_error != b.storage_error {
+            b.storage_error = parsed.browser.storage_error
+            changed = true
+          }
+          if parsed.can_control != b.controlling {
+            let lost_control = b.controlling && !parsed.can_control
+            b.controlling = parsed.can_control
+            changed = true
+            if lost_control {
+              let _ = self.interrupt_queue_for_dialog(None)
+            }
+          }
           b.control_version = parsed.browser.updated_at
-          b.storage_error = parsed.browser.storage_error
-          b.controlling = parsed.can_control
+        }
+        if parsed.dialog != b.dialog {
+          let was_dialog = b.dialog is Some(_)
+          b.dialog = parsed.dialog
+          changed = true
+          if !was_dialog && b.dialog is Some(_) {
+            // Dialog arrived over SSE: immediately truncate queued inputs & restore any unsent text
+            // so closing the dialog never blindly replays pre-dialog queued text.
+            let _ = self.interrupt_queue_for_dialog(None)
+          } else if was_dialog && b.dialog is None {
+            dialog_cleared = true
+          }
         }
         match parsed.frame {
-          Some(f) => {
-            let next_seq = match b.frame {
-              Some(prev) => prev.seq + 1
-              None => 1
+          Some(f) =>
+            if f.data != "" && f.tab_id != "" && f.tab_id == b.tab {
+              let decoded = comma_protocol::decode_agent_browser_b64(f.data)
+              if comma_protocol::is_valid_jpeg_bytes(decoded) {
+                let next_seq = match b.frame {
+                  Some(prev) => prev.seq + 1
+                  None => 1
+                }
+                b.frame = Some(AgentBrowserFrame::{ seq: next_seq, tab_id: f.tab_id, data: f.data, bytes: decoded, width: f.width, height: f.height })
+                changed = true
+              }
             }
-            b.frame = Some(AgentBrowserFrame::{ seq: next_seq, data: f.data, width: f.width, height: f.height })
-          }
           None => ()
         }
-        self.bump_agent_browser()
       }
-      Err(_) => ()
+      Err(_) => {
+        self.disconnect_browser_stream()
+        return true
+      }
     }
+  }
+  if changed {
+    self.bump_agent_browser()
+  }
+  let has_tab_deferred = match b.deferred_releases.get(b.tab) {
+    Some(rel) => rel.length() > 0
+    None => false
+  }
+  if dialog_cleared || (b.controlling && b.dialog is None && has_tab_deferred) {
+    self.advance_browser_view(b.target)
   }
   true
 }
@@ -558,16 +826,13 @@ fn Core::agent_browser_stream_ended(self : Core, id : Int, reason : Option[Strin
   if b.stream_id != Some(id) {
     return false
   }
-  b.stream_id = None
-  b.stream_reader.finish()
   match reason {
-    Some(_) => {
-      b.status = "disconnected"
-      b.controlling = false
-      b.error = Some("stream")
-      self.bump_agent_browser()
+    Some(_) => self.disconnect_browser_stream()
+    None => {
+      b.stream_id = None
+      b.stream_reader.finish()
+      self.set_live_timer(LiveTimer::BrowserViewReconnect(b.target), comma_protocol::BROWSER_VIEW_RECONNECT_MS)
     }
-    None => self.set_live_timer(LiveTimer::BrowserViewReconnect(b.target), comma_protocol::BROWSER_VIEW_RECONNECT_MS)
   }
   true
 }
@@ -579,16 +844,10 @@ fn Core::on_browser_view_reconnect_timer(self : Core, target : Int) -> Unit {
   }
 }
 
-fn Core::browser_view_command(self : Core, operation : String) -> Unit {
+fn Core::send_browser_command_now(self : Core, operation : String) -> Unit {
   let b = self.live.agent_browser
-  if !b.view_open || b.pending {
-    return
-  }
-  if operation != "take_control" && operation != "return_control" && operation != "close" && operation != "clear_storage" {
-    return
-  }
   let target = b.target
-  b.pending = true
+  b.command_in_flight = true
   b.error = None
   self.bump_agent_browser()
   let req_key = browser_binding_key(b.workspace, b.agent, b.session)
@@ -598,22 +857,60 @@ fn Core::browser_view_command(self : Core, operation : String) -> Unit {
   let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserCommand(target, operation, req_key))
 }
 
+fn Core::browser_view_command(self : Core, operation : String) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || b.command_in_flight {
+    return
+  }
+  if operation != "take_control" && operation != "return_control" && operation != "close" && operation != "clear_storage" {
+    return
+  }
+  if operation == "return_control" {
+    if b.pending_transition == BrowserPendingTransition::ReturnControl {
+      return
+    }
+    // Filter queued inputs to releases only when no dialog blocks the tab; always serialize behind any wire-busy request.
+    if b.controlling && b.dialog is None {
+      let releases : Array[comma_protocol::BrowserViewInput] = []
+      for inp in b.queue {
+        if is_browser_release_input(inp) {
+          releases.push(inp)
+        }
+      }
+      b.queue = releases
+    }
+    let wire_busy = b.draining || b.command_in_flight || b.dialog_in_flight
+    let has_releases = b.controlling && b.dialog is None && b.queue.length() > 0
+    if wire_busy || has_releases {
+      // Upgrade any pending SelectTab to ReturnControl; advance_browser_view will emit it serially once wire clears.
+      b.pending_transition = BrowserPendingTransition::ReturnControl
+      self.bump_agent_browser()
+      self.advance_browser_view(b.target)
+      return
+    }
+  } else if b.pending_transition != BrowserPendingTransition::NoTransition {
+    return
+  }
+  self.send_browser_command_now(operation)
+}
+
 fn Core::on_browser_command(self : Core, target : Int, operation : String, req_key : String, r : Result[json::Json, String]) -> Unit {
   let b = self.live.agent_browser
   match r {
     Err(code) =>
       if is_browser_gone_code(code) {
         if b.view_open && target == b.target {
-          b.pending = false
+          b.command_in_flight = false
         }
         self.mark_browser_view_gone(req_key, target)
       } else {
         if !b.view_open || target != b.target {
           return
         }
-        b.pending = false
+        b.command_in_flight = false
         b.error = Some(if is_browser_busy_code(code) { "busy" } else { "control" })
         self.bump_agent_browser()
+        self.advance_browser_view(target)
       }
     Ok(v) =>
       match comma_protocol::decode_browser_command_result(v, "$") {
@@ -621,26 +918,314 @@ fn Core::on_browser_command(self : Core, target : Int, operation : String, req_k
           if res.browser.status == "closed" {
             if b.view_open && target == b.target {
               b.control_version = res.browser.updated_at
-              b.pending = false
+              b.command_in_flight = false
               b.controlling = false
               b.storage_error = res.browser.storage_error
             }
             self.mark_browser_view_gone(req_key, target)
           } else if b.view_open && target == b.target {
-            b.control_version = res.browser.updated_at
-            b.pending = false
-            b.controlling = operation == "take_control"
-            b.storage_error = res.browser.storage_error
+            b.command_in_flight = false
+            if b.stream_connected && res.browser.updated_at >= b.control_version {
+              b.control_version = res.browser.updated_at
+              b.status = if res.browser.control == "human" {
+                "human"
+              } else if res.browser.control == "handoff_pending" {
+                "waiting"
+              } else {
+                "agent"
+              }
+              b.controlling = operation == "take_control"
+              if operation == "return_control" {
+                b.deferred_releases.remove(b.tab)
+              }
+              b.storage_error = res.browser.storage_error
+            }
             self.bump_agent_browser()
+            self.advance_browser_view(target)
           }
         Err(_) =>
           if b.view_open && target == b.target {
-            b.pending = false
+            b.command_in_flight = false
             b.error = Some("control")
             self.bump_agent_browser()
+            self.advance_browser_view(target)
           }
       }
   }
+}
+
+fn is_browser_release_input(input : comma_protocol::BrowserViewInput) -> Bool {
+  match input {
+    comma_protocol::BrowserViewInput::MouseReleased(_, _, _, _, _, _) => true
+    comma_protocol::BrowserViewInput::KeyUp(_, _, _, _) => true
+    _ => false
+  }
+}
+
+fn is_browser_coalescible_input(input : comma_protocol::BrowserViewInput) -> Bool {
+  match input {
+    comma_protocol::BrowserViewInput::MouseMoved(_, _, _, _, _, _) => true
+    comma_protocol::BrowserViewInput::MouseWheel(_, _, _, _, _) => true
+    _ => false
+  }
+}
+
+fn clamp_wheel_delta(v : Double) -> Double {
+  if v < -4000.0 { -4000.0 } else if v > 4000.0 { 4000.0 } else { v }
+}
+
+fn browser_dialog_matches(cur : Option[comma_protocol::BrowserViewDialog], expected_id : String) -> Bool {
+  match cur {
+    None => false
+    Some(d) => expected_id == "" || d.id == "" || d.id == expected_id
+  }
+}
+
+fn Core::record_deferred_release(self : Core, input : comma_protocol::BrowserViewInput) -> Unit {
+  let b = self.live.agent_browser
+  if b.tab == "" {
+    return
+  }
+  let bucket = match b.deferred_releases.get(b.tab) {
+    Some(existing) => existing
+    None => {
+      let fresh : Array[comma_protocol::BrowserViewInput] = []
+      b.deferred_releases.set(b.tab, fresh)
+      fresh
+    }
+  }
+  for i in 0..<bucket.length() {
+    if bucket[i] == input {
+      return
+    }
+  }
+  if bucket.length() < 7 {
+    bucket.push(input)
+  }
+}
+
+///|
+/// Unified single-request scheduler for the remote browser view. Enforces the single-in-flight invariant across
+/// input drain, dialog commands, control commands, and tab switches in strict priority order:
+/// 1. pending dialog command -> 2. per-tab deferred releases + input queue -> 3. ReturnControl -> 4. SelectTab.
+fn Core::advance_browser_view(self : Core, target : Int) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || target != b.target {
+    return
+  }
+  if b.draining || b.command_in_flight || b.dialog_in_flight || b.tabs_in_flight {
+    return
+  }
+  // Priority 1: Pending dialog command.
+  match b.pending_dialog_cmd {
+    Some((act, pt, etab, edid)) => {
+      b.pending_dialog_cmd = None
+      if b.controlling && etab == b.tab && browser_dialog_matches(b.dialog, edid) {
+        self.send_browser_dialog(act, pt, etab, edid)
+        return
+      }
+      self.bump_agent_browser()
+    }
+    None => ()
+  }
+  // If control was lost while inputs remained queued, restore any unsent text and clear queue so a later take_control never replays stale text.
+  if !b.controlling && b.queue.length() > 0 {
+    let _ = self.interrupt_queue_for_dialog(None)
+    self.bump_agent_browser()
+  }
+  // Priority 2: Prepend deferred per-tab releases ahead of queued inputs (so old releases always precede new presses).
+  if b.controlling && b.dialog is None {
+    match b.deferred_releases.get(b.tab) {
+      Some(rel) if rel.length() > 0 => {
+        b.deferred_releases.remove(b.tab)
+        let merged : Array[comma_protocol::BrowserViewInput] = []
+        for inp in rel {
+          merged.push(inp)
+        }
+        for inp in b.queue {
+          merged.push(inp)
+        }
+        b.queue = merged
+      }
+      _ => ()
+    }
+    if b.queue.length() > 0 {
+      b.draining = true
+      self.browser_view_drain_next(target)
+      return
+    }
+  }
+  // Priority 3: Pending ReturnControl.
+  if b.pending_transition == BrowserPendingTransition::ReturnControl {
+    b.pending_transition = BrowserPendingTransition::NoTransition
+    if b.controlling {
+      self.send_browser_command_now("return_control")
+      return
+    }
+    self.bump_agent_browser()
+  }
+  // Priority 4: Pending SelectTab or Reconnect.
+  match b.pending_transition {
+    BrowserPendingTransition::SelectTab(next_tab) => {
+      b.pending_transition = BrowserPendingTransition::NoTransition
+      self.perform_select_tab(next_tab)
+    }
+    BrowserPendingTransition::Reconnect => {
+      b.pending_transition = BrowserPendingTransition::NoTransition
+      self.perform_reconnect()
+    }
+    _ => ()
+  }
+}
+
+fn Core::send_browser_dialog(
+  self : Core,
+  action : String,
+  prompt_text : Option[String],
+  expected_tab : String,
+  expected_dialog_id : String,
+) -> Unit {
+  let b = self.live.agent_browser
+  let tab = if expected_tab != "" { expected_tab } else { b.tab }
+  let target = b.target
+  b.dialog_in_flight = true
+  b.dialog_req_seq = b.dialog_req_seq + 1
+  let req_seq = b.dialog_req_seq
+  b.error = None
+  self.bump_agent_browser()
+  let req_key = browser_binding_key(b.workspace, b.agent, b.session)
+  let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
+  let fields : Array[(String, json::Json)] = [
+    ("tab_id", comma_protocol::jstr(tab)),
+    ("action", comma_protocol::jstr(action)),
+  ]
+  if expected_dialog_id != "" {
+    fields.push(("dialog_id", comma_protocol::jstr(expected_dialog_id)))
+  }
+  match prompt_text {
+    Some(txt) => fields.push(("prompt_text", comma_protocol::jstr(txt)))
+    None => ()
+  }
+  let body = comma_protocol::encode_browser_command(b.viewer, "dialog", comma_protocol::jobj(fields))
+  let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserDialog(target, req_seq, tab, expected_dialog_id, req_key))
+}
+
+fn Core::browser_view_dialog(
+  self : Core,
+  action : String,
+  prompt_text : Option[String],
+  expected_tab : String,
+  expected_dialog_id : String,
+) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || !b.controlling || b.dialog_in_flight || b.pending_dialog_cmd is Some(_) {
+    return
+  }
+  if action != "accept" && action != "dismiss" {
+    return
+  }
+  if expected_tab != "" && expected_tab != b.tab {
+    return
+  }
+  if !browser_dialog_matches(b.dialog, expected_dialog_id) {
+    return
+  }
+  let tab = if expected_tab != "" { expected_tab } else { b.tab }
+  b.pending_dialog_cmd = Some((action, prompt_text, tab, expected_dialog_id))
+  self.bump_agent_browser()
+  self.advance_browser_view(b.target)
+}
+
+fn Core::on_browser_dialog(
+  self : Core,
+  target : Int,
+  req_seq : Int,
+  tab : String,
+  dialog_id : String,
+  req_key : String,
+  r : Result[json::Json, String],
+) -> Unit {
+  let b = self.live.agent_browser
+  match r {
+    Err(code) =>
+      if is_browser_gone_code(code) {
+        if b.view_open && target == b.target && req_seq == b.dialog_req_seq {
+          b.dialog_in_flight = false
+        }
+        self.mark_browser_view_gone(req_key, target)
+      } else {
+        if !b.view_open || target != b.target || req_seq != b.dialog_req_seq {
+          return
+        }
+        b.dialog_in_flight = false
+        b.error = Some(if is_browser_busy_code(code) { "busy" } else { "control" })
+        self.bump_agent_browser()
+        self.advance_browser_view(target)
+      }
+    Ok(v) => {
+      if !b.view_open || target != b.target {
+        return
+      }
+      if req_seq == b.dialog_req_seq {
+        b.dialog_in_flight = false
+      }
+      // Only clear b.dialog if we are still on the same tab and the current dialog matches the answered dialog_id.
+      if tab == b.tab && browser_dialog_matches(b.dialog, dialog_id) {
+        b.dialog = None
+      }
+      match comma_protocol::decode_browser_command_result(v, "$") {
+        Ok(res) =>
+          if res.browser.status == "closed" {
+            if b.stream_connected && res.browser.updated_at >= b.control_version {
+              b.control_version = res.browser.updated_at
+              b.controlling = false
+              b.storage_error = res.browser.storage_error
+            }
+            self.mark_browser_view_gone(req_key, target)
+            return
+          } else if b.stream_connected && res.browser.updated_at >= b.control_version {
+            b.control_version = res.browser.updated_at
+            b.storage_error = res.browser.storage_error
+          }
+        Err(_) => ()
+      }
+      self.bump_agent_browser()
+      self.advance_browser_view(target)
+    }
+  }
+}
+
+fn Core::interrupt_queue_for_dialog(self : Core, rejected_inp : Option[comma_protocol::BrowserViewInput]) -> Bool {
+  let b = self.live.agent_browser
+  let sb = StringBuilder::new()
+  match rejected_inp {
+    Some(comma_protocol::BrowserViewInput::Text(t)) => sb.write_string(t)
+    Some(inp) =>
+      if is_browser_release_input(inp) {
+        self.record_deferred_release(inp)
+      }
+    None => ()
+  }
+  let had_queue = b.queue.length() > 0
+  for q in b.queue {
+    match q {
+      comma_protocol::BrowserViewInput::Text(t) => sb.write_string(t)
+      _ =>
+        if is_browser_release_input(q) {
+          self.record_deferred_release(q)
+        }
+    }
+  }
+  b.queue = []
+  let unsent = sb.to_string()
+  if unsent != "" {
+    b.restored_text = unsent
+    b.restored_binding = browser_binding_key(b.workspace, b.agent, b.session)
+    b.restored_tab = b.tab
+    b.restored_text_seq = b.restored_text_seq + 1
+    return true
+  }
+  had_queue
 }
 
 fn Core::browser_view_input(self : Core, input : comma_protocol::BrowserViewInput) -> Unit {
@@ -648,30 +1233,117 @@ fn Core::browser_view_input(self : Core, input : comma_protocol::BrowserViewInpu
   if !b.view_open || !b.controlling {
     return
   }
-  match input {
-    comma_protocol::BrowserViewInput::Navigate(url) =>
+  let is_release = is_browser_release_input(input)
+  // Reject new non-release inputs while a control command or transition (SelectTab/ReturnControl) is pending/in-flight.
+  if (b.command_in_flight || b.pending_transition != BrowserPendingTransition::NoTransition) && !is_release {
+    return
+  }
+  // While a dialog is open or in flight, never enqueue/drain ordinary inputs; preserve release events per tab for replay once dismissed.
+  if b.dialog is Some(_) || b.dialog_in_flight || b.pending_dialog_cmd is Some(_) {
+    if is_release {
+      self.record_deferred_release(input)
+    }
+    return
+  }
+  let normalized = match input {
+    comma_protocol::BrowserViewInput::Navigate(url) => {
       if !comma_protocol::is_http_url(url) {
         return
       }
-    _ => ()
+      input
+    }
+    comma_protocol::BrowserViewInput::MouseWheel(x, y, dx, dy, mods) => {
+      let has_matching_frame = match b.frame {
+        Some(f) => f.data != "" && f.tab_id != "" && f.tab_id == b.tab
+        None => false
+      }
+      if !has_matching_frame {
+        return
+      }
+      comma_protocol::BrowserViewInput::MouseWheel(x, y, clamp_wheel_delta(dx), clamp_wheel_delta(dy), mods)
+    }
+    _ => {
+      let has_matching_frame = match b.frame {
+        Some(f) => f.data != "" && f.tab_id != "" && f.tab_id == b.tab
+        None => false
+      }
+      if !has_matching_frame {
+        return
+      }
+      input
+    }
   }
-  if b.queue.length() >= comma_protocol::BROWSER_VIEW_MAX_QUEUED {
-    b.error = Some("queueFull")
-    self.bump_agent_browser()
-    return
+  // Coalesce consecutive same-state MouseMoved / same-direction MouseWheel at queue tail (clamping wheel to [-4000, 4000]).
+  if b.queue.length() > 0 {
+    let last_idx = b.queue.length() - 1
+    match (b.queue[last_idx], normalized) {
+      (
+        comma_protocol::BrowserViewInput::MouseMoved(_, _, _, _, lbtns, lmods),
+        comma_protocol::BrowserViewInput::MouseMoved(_, _, _, _, btns, mods),
+      ) if lbtns == btns && lmods == mods => {
+        b.queue[last_idx] = normalized
+        return
+      }
+      (
+        comma_protocol::BrowserViewInput::MouseWheel(_, _, ldx, ldy, lmods),
+        comma_protocol::BrowserViewInput::MouseWheel(x, y, dx, dy, mods),
+      ) if lmods == mods && dx * ldx >= 0.0 && dy * ldy >= 0.0 => {
+        b.queue[last_idx] = comma_protocol::BrowserViewInput::MouseWheel(
+          x,
+          y,
+          clamp_wheel_delta(ldx + dx),
+          clamp_wheel_delta(ldy + dy),
+          mods,
+        )
+        return
+      }
+      _ => ()
+    }
   }
-  b.queue.push(input)
-  if !b.draining {
-    b.draining = true
-    self.browser_view_drain_next(b.target)
+  // Reserve 7 slots (3 mouse buttons + 4 modifiers) for release events so user text/clicks are never displaced.
+  let non_release_cap = comma_protocol::BROWSER_VIEW_MAX_QUEUED - 7
+  if !is_release {
+    if b.queue.length() >= non_release_cap {
+      b.error = Some("queueFull")
+      self.bump_agent_browser()
+      return
+    }
+  } else if b.queue.length() >= comma_protocol::BROWSER_VIEW_MAX_QUEUED {
+    // Only evict coalescible MouseMoved/MouseWheel; never evict user Text/MousePressed/KeyDown.
+    let mut drop_idx = -1
+    for i in 0..<b.queue.length() {
+      if is_browser_coalescible_input(b.queue[i]) {
+        drop_idx = i
+        break
+      }
+    }
+    if drop_idx >= 0 {
+      let next_q : Array[comma_protocol::BrowserViewInput] = []
+      for i in 0..<b.queue.length() {
+        if i != drop_idx {
+          next_q.push(b.queue[i])
+        }
+      }
+      b.queue = next_q
+    } else {
+      b.error = Some("queueFull")
+      self.bump_agent_browser()
+      return
+    }
   }
+  b.queue.push(normalized)
+  self.advance_browser_view(b.target)
 }
 
 fn Core::browser_view_drain_next(self : Core, target : Int) -> Unit {
   let b = self.live.agent_browser
-  if !b.view_open || !b.controlling || target != b.target || b.queue.length() == 0 {
-    b.queue = []
+  if !b.view_open || !b.controlling || target != b.target || b.dialog is Some(_) || b.dialog_in_flight || b.pending_dialog_cmd is Some(_) || b.queue.length() == 0 {
+    if b.dialog is None && !b.dialog_in_flight {
+      b.queue = []
+    }
     b.draining = false
+    b.in_flight_input = None
+    self.advance_browser_view(target)
     return
   }
   let next = b.queue[0]
@@ -680,11 +1352,16 @@ fn Core::browser_view_drain_next(self : Core, target : Int) -> Unit {
     rest.push(b.queue[i])
   }
   b.queue = rest
+  b.in_flight_input = Some(next)
   let req_key = browser_binding_key(b.workspace, b.agent, b.session)
   let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
   match next {
     comma_protocol::BrowserViewInput::Navigate(url) => {
-      let args = comma_protocol::jobj([("tab_id", comma_protocol::jstr(b.tab)), ("url", comma_protocol::jstr(url))])
+      let args = comma_protocol::jobj([
+        ("tab_id", comma_protocol::jstr(b.tab)),
+        ("url", comma_protocol::jstr(url)),
+        ("observe", json::Json::Bool(false)),
+      ])
       let body = comma_protocol::encode_browser_command(b.viewer, "navigate", args)
       let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserInput(target, true, req_key))
     }
@@ -703,6 +1380,8 @@ fn Core::on_browser_input(self : Core, target : Int, is_navigate : Bool, req_key
       if b.view_open && target == b.target {
         b.queue = []
         b.draining = false
+        b.in_flight_input = None
+        b.pending_transition = BrowserPendingTransition::NoTransition
       }
       self.mark_browser_view_gone(req_key, target)
       return
@@ -712,22 +1391,44 @@ fn Core::on_browser_input(self : Core, target : Int, is_navigate : Bool, req_key
   if !b.view_open || target != b.target {
     return
   }
+  let sent_inp = b.in_flight_input
+  b.in_flight_input = None
   match r {
     Err(_) => {
       b.controlling = false
       b.error = Some("input")
-      b.queue = []
+      let _ = self.interrupt_queue_for_dialog(None)
       b.draining = false
+      b.pending_dialog_cmd = None
+      b.dialog_in_flight = false
       self.bump_agent_browser()
+      self.advance_browser_view(target)
     }
-    Ok(_) =>
+    Ok(v) => {
+      match comma_protocol::decode_browser_input_result(v, "$") {
+        Ok((accepted, dlg_opt)) if !accepted || dlg_opt is Some(_) => {
+          match dlg_opt {
+            Some(_) => b.dialog = dlg_opt
+            None => ()
+          }
+          b.draining = false
+          let _ = self.interrupt_queue_for_dialog(if !accepted { sent_inp } else { None })
+          self.bump_agent_browser()
+          self.advance_browser_view(target)
+          return
+        }
+        _ => ()
+      }
       if is_navigate {
-        // Re-read tabs after navigate so the view names the new address (`browser-views.ts:430`).
+        // Re-read tabs after navigate so the view names the new address (`browser-views.ts:430`);
+        // `draining` remains true until `on_browser_tabs` completes and calls `advance_browser_view`.
         let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
         let body = comma_protocol::encode_browser_command(b.viewer, "tabs", comma_protocol::jobj([]))
         let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserTabs(target, true, req_key))
       } else {
-        self.browser_view_drain_next(target)
+        b.draining = false
+        self.advance_browser_view(target)
       }
+    }
   }
 }

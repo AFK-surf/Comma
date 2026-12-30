@@ -1266,5 +1266,124 @@ defmodule SalixAgent.Tools.DynamicUITest do
       cir_worker = DynamicUI.manual(true, true)
       assert byte_size(cir_worker) < byte_size(legacy_worker) - 6_000
     end
+
+    test "ui.create pin schema exposes owns_source & base_view_rev and handles conflict tuples cleanly" do
+      schema = DynamicUI.schema(true, true)
+      pin_props = schema["properties"]["pin"]["properties"]
+      assert Map.has_key?(pin_props, "owns_source")
+      assert Map.has_key?(pin_props, "base_view_rev")
+
+      ws = "grp_dui_pin_cas_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      :ok = SalixStore.HomeSpaces.ensure_default_space(ws)
+
+      ctx = %{
+        agent_id: "agt_dui_cas",
+        group_id: ws,
+        tenant_id: "ten1_test",
+        role: "router",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true
+      }
+
+      base_view = %{
+        "type" => "surface",
+        "title" => "Starter",
+        "children" => [%{"type" => "text", "text" => "Initial"}]
+      }
+
+      {:ok, widget} =
+        SalixStore.HomeWidgets.create(ws, %{
+          "kind" => "custom_ui",
+          "phase" => "pinned",
+          "title" => "Starter",
+          "ui_ref" => SystemsRuntime.Proc.uuid(),
+          "ui_payload" => %{"version" => 5, "summary" => "Starter", "view" => base_view}
+        })
+
+      {:ok, bumped} =
+        SalixStore.HomeWidgets.update(ws, widget["id"], %{
+          "ui_payload" => %{"version" => 5, "summary" => "Bumped", "view" => base_view}
+        })
+
+      assert bumped["view_rev"] == 2
+
+      next_view = %{
+        "type" => "surface",
+        "title" => "Fresh",
+        "children" => [%{"type" => "text", "text" => "Updated"}]
+      }
+
+      # Stale base_view_rev returns structured pin conflict without crashing
+      {conflict_json, _events} =
+        DynamicUI.create(
+          %{
+            "view" => next_view,
+            "summary" => "Fresh",
+            "pin" => %{"widget_id" => widget["id"], "base_view_rev" => 1}
+          },
+          ctx
+        )
+
+      conflict = Jason.decode!(conflict_json)
+      assert conflict["pinned"] == false
+      assert conflict["pin_error"] == "conflict"
+      assert conflict["latest"]["id"] == widget["id"]
+      assert conflict["latest"]["view_rev"] == 2
+      refute Map.has_key?(conflict["latest"], "ui_payload")
+
+      # Matching base_view_rev replaces pinned widget in place
+      {ok_json, _events} =
+        DynamicUI.create(
+          %{
+            "view" => next_view,
+            "summary" => "Fresh",
+            "pin" => %{"widget_id" => widget["id"], "base_view_rev" => 2}
+          },
+          ctx
+        )
+
+      ok = Jason.decode!(ok_json)
+      assert ok["pinned"] == true
+      assert ok["widget_id"] == widget["id"]
+      assert ok["widget"]["view_rev"] == 3
+    end
+
+    test "native refresh action validates in v5, strips in Level4, hides in Slack, and compiles in CIR v1" do
+      refresh_view = %{
+        "type" => "surface",
+        "title" => "GitHub",
+        "children" => [
+          %{
+            "type" => "button",
+            "label" => "Update now",
+            "variant" => "secondary",
+            "action" => %{"refresh" => true}
+          }
+        ]
+      }
+
+      assert :ok = SalixStore.DynamicUIView.validate(refresh_view, %{})
+
+      assert {:error, "view", _, _} =
+               SalixStore.DynamicUIView.validate(
+                 put_in(refresh_view, ["children", Access.at(0), "action"], %{"refresh" => false}),
+                 %{}
+               )
+
+      assert {:error, "view", _, _} =
+               SalixStore.DynamicUIView.Level4.validate(refresh_view, %{})
+
+      jsx = """
+      <UI title="GitHub" summary="GitHub starter">
+        <Surface>
+          <Button label="Update now" onPress={() => refresh()} />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, cir} = SalixStore.IntelligentUI.Compiler.compile(jsx)
+      assert [["refresh"]] in cir["handlers"]
+    end
   end
 end

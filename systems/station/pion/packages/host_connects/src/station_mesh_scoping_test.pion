@@ -1,0 +1,936 @@
+// Deterministic unit tests for PR 2b-2A:
+// 1. Structured JSON field-by-field assertions for unified `scope_host` redaction across `GET /chats`
+//    (`last`, `card`, `decision`, `need`, `before`, mixed Slack origin), `GET /threads/:id`
+//    (`sessions`, `lastMessage`), and `GET /threads/:id/entries` (message + non-message entries,
+//    real-delivery `answers`, real-client display-name `quotes` with `ts`, foreign + deleted sessions).
+// 2. Batched `MeshSessionScopeCache` anti-N+1 regression (60 same-agent messages -> 1 batch fetch).
+// 3. True 5002 distinct-PK SQL `LIMIT 5001` & `too_many_chats` bound + structured `archived`/`alone`/`host=""`.
+// Zero wall clock, sleep, or os_random calls.
+
+import "base_codec"
+import "fs"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+fn scoping_test_raw_body(reply : station_mesh::TransportReply) -> (Int, String) {
+  match reply {
+    station_mesh::TransportReply::Buffered(st, _, body) => (st, body.to_string())
+    _ => panic("expected Buffered reply")
+  }
+}
+
+fn scoping_test_parse_json(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("json_parse failed: " + e)
+  }
+}
+
+fn scoping_test_find_by_i64(arr : base_codec::Json, field : String, target : Int64) -> base_codec::Json {
+  match arr {
+    base_codec::Json::Arr(xs) => {
+      for x in xs {
+        match base_codec::json_get(x, field) {
+          Some(base_codec::Json::Num(n, _)) if n.to_int64() == target => return x
+          _ => ()
+        }
+      }
+      panic("missing item with " + field + "=" + target.to_string())
+    }
+    _ => panic("expected JSON array")
+  }
+}
+
+fn scoping_test_assert_str(obj : base_codec::Json, field : String, want : String, ctx : String) -> Unit {
+  match base_codec::json_get(obj, field) {
+    Some(base_codec::Json::Str(s)) => assert(s == want, ctx + "." + field + ": expected \"" + want + "\", got \"" + s + "\"")
+    other => panic(ctx + "." + field + ": expected Str \"" + want + "\", got " + (match other { Some(v) => base_codec::json_stringify(v); None => "<missing>" }))
+  }
+}
+
+fn scoping_test_assert_null_or_absent(obj : base_codec::Json, field : String, ctx : String) -> Unit {
+  match base_codec::json_get(obj, field) {
+    None | Some(base_codec::Json::Null) => ()
+    Some(v) => panic(ctx + "." + field + ": expected null/absent, got " + base_codec::json_stringify(v))
+  }
+}
+
+fn scoping_test_assert_quotes_redacted(msg : base_codec::Json, ctx : String) -> Unit {
+  match base_codec::json_get(msg, "quotes") {
+    Some(base_codec::Json::Arr(qs)) => {
+      assert(qs.length() == 6, ctx + ": expected 6 quotes, got " + qs.length().to_string())
+      // [0] foreign agent quote with role="agent" (no ts) -> redacted ""
+      scoping_test_assert_str(qs[0], "author", "", ctx + ".quotes[0]")
+      // [1] active foreign session quote with role=None (no ts) -> redacted ""
+      scoping_test_assert_str(qs[1], "author", "", ctx + ".quotes[1]")
+      // [2] same-host agent quote with session_key + role="agent" -> preserved "sA-local"
+      scoping_test_assert_str(qs[2], "author", "sA-local", ctx + ".quotes[2]")
+      // [3] normal human quote -> preserved "Lin Human"
+      scoping_test_assert_str(qs[3], "author", "Lin Human", ctx + ".quotes[3]")
+      // [4] real-client same-host agent quote with historical display name (neither session_key nor current title) + numeric ts -> PRESERVED ONLY via ts lookup!
+      scoping_test_assert_str(qs[4], "author", "OldAliasBeforeRename", ctx + ".quotes[4]")
+      // [5] real-client foreign agent quote with display name + numeric ts -> REDACTED ""!
+      scoping_test_assert_str(qs[5], "author", "", ctx + ".quotes[5]")
+    }
+    _ => panic(ctx + ": missing quotes array")
+  }
+}
+
+fn scoping_test_make_msg(
+  thread_id : Int64,
+  ts : String,
+  author_kind : String,
+  author : String,
+  text : String,
+  quotes : Array[station_store::Quote],
+  card : Option[base_codec::Json],
+  options : Option[base_codec::Json],
+  at : Int64,
+) -> station_store::NewMessage {
+  station_store::NewMessage::{
+    thread: thread_id,
+    ts,
+    author_kind,
+    author,
+    text,
+    attachments: [],
+    quotes,
+    declared: None,
+    client: None,
+    profile: None,
+    card,
+    options,
+    at: Some(at),
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+}
+
+test "station_mesh_scoping 1: structured field-by-field host redaction, non-message entries, real answers, real-client quotes, and mixed Slack origin" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-scoping-redact-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let cfg_json = "{\"connects\":[{\"id\":\"c-foreign\",\"name\":\"ForeignConnectSecret\"},{\"id\":\"c-local-sl\",\"name\":\"LocalSlackConn\"}]}"
+  assert(fs::write_file(w, fs::join(tmp, "config.json"), cfg_json.to_bytes()) is Ok(_), "write config.json")
+
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700001000000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+
+  let s_a = reads_make_session("sA-local", "tok-a", Some("salix:host-a"), 1700001000000L)
+  let s_b = station_store::NewSession::{
+    key: "sB-foreign",
+    connect: "c-foreign",
+    session_scope: Some("thread"),
+    title: Some("ForeignAgentTitleSecret"),
+    created_by: Some("lin@example.com"),
+    runtime: "claude",
+    profile: "foreign-profile-secret",
+    profile_pinned: false,
+    model: Some("foreign-model-xyz99"),
+    effort: Some("ultra-secret-effort"),
+    fast: None,
+    workspace: "/tmp/ws-sb",
+    cwd: None,
+    runtime_session_id: None,
+    token: "tok-b",
+    created_at: 1700001000000L,
+    last_active_at: 1700001000000L,
+    host: Some("salix:host-b"),
+  }
+  let s_c = reads_make_session("sC-foreign-unroled", "tok-c", Some("salix:host-b"), 1700001000000L)
+  assert(st.insert_session(s_a) is Ok(_), "insert sA")
+  assert(st.insert_session(s_b) is Ok(_), "insert sB")
+  assert(st.insert_session(s_c) is Ok(_), "insert sC")
+
+  // Mixed Slack origin thread owned by host-a (home=sA-local), with foreign member joined FIRST:
+  // if `from_members` host filtering were removed, `c-foreign` would win over `c-local-sl`.
+  let sl_ok = match st.open_thread_of("slack", "C-LOCAL", "sl-ok-ts", Some("Slack Origin OK"), Some("slack:c-local-sl:U1"), Some("sA-local")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(sl_ok.id, "sB-foreign", "c-foreign") is Ok(_), "sl_ok join sB first")
+  assert(st.join_thread(sl_ok.id, "sA-local", "c-local-sl") is Ok(_), "sl_ok join sA second")
+
+  // Foreign Slack origin thread owned by host-b (home=sB-foreign) even though sA-local is also a member -> MUST be excluded!
+  let sl_foreign = match st.open_thread_of("slack", "C-FOREIGN-SECRET", "sl-for-ts", Some("Foreign Slack"), Some("slack:c-foreign:U2"), Some("sB-foreign")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(sl_foreign.id, "sB-foreign", "c-foreign") is Ok(_), "sl_foreign join sB")
+  assert(st.join_thread(sl_foreign.id, "sA-local", "c-local-sl") is Ok(_), "sl_foreign join sA")
+  // Give sl_foreign a newer message so only host filtering prevents it from winning over sl_ok!
+  assert(
+    st.insert_message(w, scoping_test_make_msg(sl_foreign.id, "ts-slf", "person", "U2", "foreign newer", [], None, None, 1700001999000L)) is Ok(_),
+    "sl_foreign msg",
+  )
+
+  // Thread 1 (home=sA-local, mixed members sA-local + sB-foreign):
+  let t1 = match st.open_thread_of("ember", "c", "mixed-card", Some("Mixed Card"), Some("lin@example.com"), Some("sA-local")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t1.id, "sA-local", "ember") is Ok(_), "t1 join sA")
+  assert(st.join_thread(t1.id, "sB-foreign", "c-foreign") is Ok(_), "t1 join sB")
+
+  // Entry 1: person message (delivered to both sA-local and sB-foreign to test real `answers`).
+  let m_person = match st.insert_message(
+    w,
+    scoping_test_make_msg(t1.id, "ts-p1", "person", "lin@example.com", "question", [], None, None, 1700001000500L),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("insert p1: " + e.message)
+  }
+  assert(
+    st.db().run_args(
+      "INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, 'sA-local', 1700001000600), (?, ?, 'sB-foreign', 1700001000600)",
+      [sql_db::SqlArg::I64(t1.id), sql_db::SqlArg::I64(m_person.0), sql_db::SqlArg::I64(t1.id), sql_db::SqlArg::I64(m_person.0)],
+    ) is Ok(_),
+    "insert deliveries",
+  )
+
+  // Entry 2: same-host agent message `1700001000.800` (answered person msg 1; target of historical display-name quote).
+  let m_local = match st.insert_message(
+    w,
+    scoping_test_make_msg(t1.id, "1700001000.800", "agent", "sA-local", "local reply", [], None, None, 1700001000800L),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("insert a1: " + e.message)
+  }
+
+  // Entry 3: non-message entry (`kind = 'milestone'`) authored by `sB-foreign` with `agent_identity` + `profile`!
+  assert(
+    st.db().run_args(
+      "INSERT INTO entries (thread, n, kind, author_kind, author, text, at, agent_identity, profile) VALUES (?, 3, 'milestone', 'agent', 'sB-foreign', 'foreign milestone', 1700001000900, '{\"runtime\":\"claude\",\"model\":\"foreign-model-xyz99\"}', 'foreign-profile-secret')",
+      [sql_db::SqlArg::I64(t1.id)],
+    ) is Ok(_),
+    "insert non-message milestone entry",
+  )
+
+  // Entry 4: `before` message from `sB-foreign` (`1700001001.000`, target of foreign display-name quote).
+  let quotes_mix : Array[station_store::Quote] = [
+    station_store::Quote::{ author: "sB-foreign", text: "q1", comment: "c1", ts: None, role: Some("agent"), file: None },
+    station_store::Quote::{ author: "sC-foreign-unroled", text: "q2", comment: "c2", ts: None, role: None, file: None },
+    station_store::Quote::{ author: "sA-local", text: "q3", comment: "c3", ts: None, role: Some("agent"), file: None },
+    station_store::Quote::{ author: "Lin Human", text: "q4", comment: "c4", ts: None, role: None, file: None },
+    station_store::Quote::{ author: "OldAliasBeforeRename", text: "q5", comment: "c5", ts: Some("1700001000.800"), role: Some("agent"), file: None },
+    station_store::Quote::{ author: "ForeignAgentTitleSecret", text: "q6", comment: "c6", ts: Some("1700001001.000"), role: Some("agent"), file: None },
+  ]
+  let m_before = match st.insert_message(
+    w,
+    scoping_test_make_msg(t1.id, "1700001001.000", "agent", "sB-foreign", "before text", quotes_mix, None, None, 1700001001000L),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("insert before: " + e.message)
+  }
+
+  // Entry 5: unanswered options `card` from `sB-foreign` (populates `last`, `card`, `decision`, `lastMessage`).
+  let card_opts = base_codec::json_arr([
+    base_codec::json_obj([("id", base_codec::json_str("opt1")), ("label", base_codec::json_str("Proceed"))]),
+  ])
+  let card_obj = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", card_opts),
+  ])
+  let m_card = match st.insert_message(
+    w,
+    scoping_test_make_msg(
+      t1.id,
+      "ts-card",
+      "agent",
+      "sB-foreign",
+      "please choose",
+      quotes_mix,
+      Some(card_obj),
+      Some(card_opts),
+      1700001002000L,
+    ),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("insert card: " + e.message)
+  }
+  let foreign_id_json = "{\"runtime\":\"claude\",\"model\":\"foreign-model-xyz99\",\"effort\":\"ultra-secret-effort\"}"
+  assert(
+    st.db().run_args(
+      "UPDATE entries SET agent_identity = ?, profile = 'foreign-profile-secret' WHERE thread = ? AND n IN (?, ?)",
+      [
+        sql_db::SqlArg::Str(foreign_id_json),
+        sql_db::SqlArg::I64(t1.id),
+        sql_db::SqlArg::I64(m_before.0),
+        sql_db::SqlArg::I64(m_card.0),
+      ],
+    ) is Ok(_),
+    "set foreign agent_identity on t1",
+  )
+
+  // Thread 2 (home=sA-local, mixed members sA-local + sB-foreign): top-level `need.message` + `need.before`.
+  let t2 = match st.open_thread_of("ember", "c", "mixed-need", Some("Mixed Need"), Some("lin@example.com"), Some("sA-local")) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t2.id, "sA-local", "ember") is Ok(_), "t2 join sA")
+  assert(st.join_thread(t2.id, "sB-foreign", "c-foreign") is Ok(_), "t2 join sB")
+  let m_n0 = match st.insert_message(
+    w,
+    scoping_test_make_msg(t2.id, "1700001000.800", "agent", "sA-local", "local seed", [], None, None, 1700001002500L),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("insert n0: " + e.message)
+  }
+  let _ = m_n0
+  let m_n1 = match st.insert_message(
+    w,
+    scoping_test_make_msg(t2.id, "1700001001.000", "agent", "sB-foreign", "need before", quotes_mix, None, None, 1700001003000L),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("insert n1: " + e.message)
+  }
+  let m_n2 = match st.insert_message(
+    w,
+    scoping_test_make_msg(t2.id, "ts-n2", "agent", "sB-foreign", "need ask", quotes_mix, None, None, 1700001004000L),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("insert n2: " + e.message)
+  }
+  assert(
+    st.db().run_args(
+      "UPDATE entries SET agent_identity = ? WHERE thread = ? AND n IN (?, ?)",
+      [
+        sql_db::SqlArg::Str(foreign_id_json),
+        sql_db::SqlArg::I64(t2.id),
+        sql_db::SqlArg::I64(m_n1.0),
+        sql_db::SqlArg::I64(m_n2.0),
+      ],
+    ) is Ok(_),
+    "set foreign agent_identity on t2",
+  )
+  assert(
+    st.db().run_args(
+      "INSERT INTO turns (id, session_key, kind, outcome, declared, need, about_thread, about_n, about_ts, started_at, ended_at) VALUES ('turn-need-1', 'sA-local', 'turn', 'ok', 'need_help', 'help me', ?, ?, 'ts-n2', 1700001003000, 1700001005000)",
+      [sql_db::SqlArg::I64(t2.id), sql_db::SqlArg::I64(m_n2.0)],
+    ) is Ok(_),
+    "insert need_help turn for sA-local",
+  )
+  st.close(w)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let check_structured = fn(phase : String) -> String {
+    let (st_c, body_c) = scoping_test_raw_body(
+      dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:host-a"), "owner")),
+    )
+    let (st_t1, body_t1) = scoping_test_raw_body(
+      dispatch_station_mesh_http(
+        w,
+        ctx,
+        mesh_reads_test_req("GET", "/threads/" + t1.id.to_string(), Some("salix:host-a"), "owner"),
+      ),
+    )
+    let (st_e1, body_e1) = scoping_test_raw_body(
+      dispatch_station_mesh_http(
+        w,
+        ctx,
+        mesh_reads_test_req("GET", "/threads/" + t1.id.to_string() + "/entries", Some("salix:host-a"), "owner"),
+      ),
+    )
+    assert(st_c == 200 && st_t1 == 200 && st_e1 == 200, phase + ": expected 200 on all 3 read routes")
+
+    for forbidden in [
+      "sB-foreign",
+      "sC-foreign-unroled",
+      "ForeignAgentTitleSecret",
+      "ForeignConnectSecret",
+      "foreign-model-xyz99",
+      "ultra-secret-effort",
+      "foreign-profile-secret",
+      "C-FOREIGN-SECRET",
+    ] {
+      assert(body_c.index_of(forbidden) < 0, phase + " GET /chats leaked " + forbidden)
+      assert(body_t1.index_of(forbidden) < 0, phase + " GET /threads/:id leaked " + forbidden)
+      assert(body_e1.index_of(forbidden) < 0, phase + " GET /threads/:id/entries leaked " + forbidden)
+    }
+
+    // Structured JSON assertions on GET /chats:
+    let chats_j = scoping_test_parse_json(body_c)
+    let row1 = scoping_test_find_by_i64(chats_j, "thread", t1.id)
+    let row2 = scoping_test_find_by_i64(chats_j, "thread", t2.id)
+    // Mixed Slack origin: host-a sees `c-local-sl` (NOT `c-foreign` / `sl_foreign`).
+    scoping_test_assert_str(row1, "connect", "c-local-sl", phase + " row1")
+    match base_codec::json_get(row1, "origin") {
+      Some(orig) => scoping_test_assert_str(orig, "channel", "C-LOCAL", phase + " row1.origin")
+      None => panic(phase + " row1 missing origin")
+    }
+    // row1.last (authored by sB-foreign): redacted author="" & authorName=null
+    match base_codec::json_get(row1, "last") {
+      Some(last_j) => {
+        scoping_test_assert_str(last_j, "author", "", phase + " row1.last")
+        scoping_test_assert_null_or_absent(last_j, "authorName", phase + " row1.last")
+      }
+      None => panic(phase + " row1 missing last")
+    }
+    // row1.card & row1.decision (message + before):
+    for key in ["card", "decision"] {
+      match base_codec::json_get(row1, key) {
+        Some(obj) => {
+          let msg = match base_codec::json_get(obj, "message") { Some(m) => m; None => panic(phase + " missing " + key + ".message") }
+          scoping_test_assert_str(msg, "author", "", phase + " row1." + key + ".message")
+          scoping_test_assert_null_or_absent(msg, "authorName", phase + " row1." + key + ".message")
+          scoping_test_assert_null_or_absent(msg, "agentIdentity", phase + " row1." + key + ".message")
+          scoping_test_assert_quotes_redacted(msg, phase + " row1." + key + ".message")
+          match base_codec::json_get(obj, "before") {
+            Some(base_codec::Json::Arr(bs)) => {
+              let bf = scoping_test_find_by_i64(base_codec::json_arr(bs), "seq", m_before.0)
+              scoping_test_assert_str(bf, "author", "", phase + " row1." + key + ".before")
+              scoping_test_assert_null_or_absent(bf, "authorName", phase + " row1." + key + ".before")
+              scoping_test_assert_null_or_absent(bf, "agentIdentity", phase + " row1." + key + ".before")
+              scoping_test_assert_quotes_redacted(bf, phase + " row1." + key + ".before")
+            }
+            _ => panic(phase + " missing " + key + ".before")
+          }
+        }
+        None => panic(phase + " row1 missing top-level " + key)
+      }
+    }
+    // row2 top-level `need` (message + before) — NOT fooled by `agents[].lastTurn.need`:
+    match base_codec::json_get(row2, "need") {
+      Some(need_obj) => {
+        let nm = match base_codec::json_get(need_obj, "message") { Some(m) => m; None => panic(phase + " missing need.message") }
+        scoping_test_assert_str(nm, "author", "", phase + " row2.need.message")
+        scoping_test_assert_null_or_absent(nm, "authorName", phase + " row2.need.message")
+        scoping_test_assert_null_or_absent(nm, "agentIdentity", phase + " row2.need.message")
+        scoping_test_assert_quotes_redacted(nm, phase + " row2.need.message")
+        match base_codec::json_get(need_obj, "before") {
+          Some(base_codec::Json::Arr(bs)) => {
+            let nb = scoping_test_find_by_i64(base_codec::json_arr(bs), "seq", m_n1.0)
+            scoping_test_assert_str(nb, "author", "", phase + " row2.need.before")
+            scoping_test_assert_null_or_absent(nb, "authorName", phase + " row2.need.before")
+            scoping_test_assert_null_or_absent(nb, "agentIdentity", phase + " row2.need.before")
+            scoping_test_assert_quotes_redacted(nb, phase + " row2.need.before")
+          }
+          _ => panic(phase + " missing need.before")
+        }
+      }
+      None => panic(phase + " row2 missing top-level need")
+    }
+
+    // Structured JSON assertions on GET /threads/:id:
+    let tv_j = scoping_test_parse_json(body_t1)
+    match base_codec::json_get(tv_j, "sessions") {
+      Some(base_codec::Json::Arr(ss)) => {
+        assert(ss.length() == 1, phase + " /threads/:id must expose only 1 same-host session")
+        scoping_test_assert_str(ss[0], "session", "sA-local", phase + " /threads/:id sessions[0]")
+      }
+      _ => panic(phase + " /threads/:id missing sessions")
+    }
+    match base_codec::json_get(tv_j, "lastMessage") {
+      Some(lm) => {
+        scoping_test_assert_str(lm, "author", "", phase + " /threads/:id.lastMessage")
+        scoping_test_assert_null_or_absent(lm, "authorName", phase + " /threads/:id.lastMessage")
+        scoping_test_assert_null_or_absent(lm, "agentIdentity", phase + " /threads/:id.lastMessage")
+        scoping_test_assert_quotes_redacted(lm, phase + " /threads/:id.lastMessage")
+      }
+      None => panic(phase + " /threads/:id missing lastMessage")
+    }
+
+    // Structured JSON assertions on GET /threads/:id/entries:
+    let ep_j = scoping_test_parse_json(body_e1)
+    let entries_j = match base_codec::json_get(ep_j, "entries") { Some(v) => v; None => panic(phase + " missing entries") }
+    // Entry 2 (same-host sA-local): author preserved AND real `answers == m_person.0`!
+    let e_local = scoping_test_find_by_i64(entries_j, "n", m_local.0)
+    scoping_test_assert_str(e_local, "author", "sA-local", phase + " entries[local]")
+    match base_codec::json_get(e_local, "answers") {
+      Some(base_codec::Json::Num(n, _)) => assert(n.to_int64() == m_person.0, phase + " local entry must answer person msg 1")
+      _ => panic(phase + " local entry missing real answers field")
+    }
+    // Entry 3 (non-message `milestone` by sB-foreign): redacted author/authorName/agentIdentity/profile!
+    let e_ms = scoping_test_find_by_i64(entries_j, "n", 3L)
+    scoping_test_assert_str(e_ms, "kind", "milestone", phase + " entries[milestone]")
+    scoping_test_assert_str(e_ms, "author", "", phase + " entries[milestone]")
+    scoping_test_assert_null_or_absent(e_ms, "authorName", phase + " entries[milestone]")
+    scoping_test_assert_null_or_absent(e_ms, "agentIdentity", phase + " entries[milestone]")
+    scoping_test_assert_null_or_absent(e_ms, "profile", phase + " entries[milestone]")
+    // Entry 4 (`before` by sB-foreign): redacted + NO `answers` (foreign delivery ignored)!
+    let e_before = scoping_test_find_by_i64(entries_j, "n", m_before.0)
+    scoping_test_assert_str(e_before, "author", "", phase + " entries[before]")
+    scoping_test_assert_null_or_absent(e_before, "authorName", phase + " entries[before]")
+    scoping_test_assert_null_or_absent(e_before, "agentIdentity", phase + " entries[before]")
+    scoping_test_assert_null_or_absent(e_before, "profile", phase + " entries[before]")
+    scoping_test_assert_null_or_absent(e_before, "answers", phase + " entries[before]")
+    scoping_test_assert_quotes_redacted(e_before, phase + " entries[before]")
+    body_c
+  }
+
+  let body_before_run = check_structured("active-foreign")
+
+  // Mutating `sB-foreign.running = 1` must have ZERO effect on host A's `/chats` output.
+  let db_mut = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach: " + e.message)
+  }
+  assert(db_mut.exec("UPDATE sessions SET running = 1 WHERE key = 'sB-foreign'") is Ok(_), "toggle sB running")
+  let _ = db_mut.close()
+  let body_after_run = check_structured("after-running-toggle")
+  assert(body_before_run == body_after_run, "toggling foreign session running must have 0 effect on host A /chats")
+
+  // Deleted session regression: remove `sB-foreign` from `thread_sessions` and `sessions` while keeping
+  // all historical messages, notes, and quotes -> MUST still pass every structured assertion!
+  let db_del = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach del: " + e.message)
+  }
+  assert(db_del.exec("DELETE FROM thread_sessions WHERE session = 'sB-foreign'") is Ok(_), "del thread_sessions")
+  assert(db_del.exec("DELETE FROM sessions WHERE key = 'sB-foreign'") is Ok(_), "del sessions")
+  let _ = db_del.close()
+  let _ = check_structured("deleted-foreign")
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+test "station_mesh_scoping 2: MeshSessionScopeCache batches 60 same-agent entries into 1 sessions_by_keys fetch (zero N+1)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-scoping-batch-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700001500000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  assert(st.insert_session(reads_make_session("sA-batch", "tok-ba", Some("salix:host-a"), 1700001500000L)) is Ok(_), "ins sA-batch")
+  let t = match st.open_thread_of("ember", "c", "batch-60", Some("Batch 60"), Some("lin@example.com"), Some("sA-batch")) {
+    Ok(row) => row
+    Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t.id, "sA-batch", "ember") is Ok(_), "join")
+  for i in 0..<60 {
+    let q = [
+      station_store::Quote::{ author: "sA-batch", text: "qt", comment: "qc", ts: None, role: Some("agent"), file: None },
+      station_store::Quote::{ author: "deleted-missing-agent", text: "qd", comment: "qc", ts: None, role: Some("agent"), file: None },
+    ]
+    assert(
+      st.insert_message(
+        w,
+        scoping_test_make_msg(t.id, "ts-b-" + i.to_string(), "agent", "sA-batch", "msg " + i.to_string(), q, None, None, 1700001500000L + i.to_int64()),
+      ) is Ok(_),
+      "ins batch msg " + i.to_string(),
+    )
+  }
+  st.close(w)
+
+  let ro = match station_store::Store::open_readonly(w, db_path, fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly: " + e.message)
+  }
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let cfg = load_mesh_read_config(w, ctx)
+  let viewer = mesh_reads_test_req("GET", "/threads/" + t.id.to_string() + "/entries", Some("salix:host-a"), "owner").admitted.viewer
+  let found = match ro.entries_after(w, t.id, 0L) {
+    Ok(xs) => xs
+    Err(e) => panic("entries_after: " + e.message)
+  }
+  assert(found.length() == 60, "expected 60 entries")
+  let (page, fetches) = match mesh_build_entries_page_with_stats(ro, w, t, found, 60L, viewer, cfg, "salix:host-a", false) {
+    Ok(v) => v
+    Err(e) => panic("mesh_build_entries_page_with_stats: " + e.message)
+  }
+  // Single batched `sessions_by_keys` prefetch covers all 60 messages + 120 quotes (including missing-key negative cache)!
+  assert(fetches == 1, "expected exactly 1 batched sessions_by_keys fetch for 60 entries, got " + fetches.to_string())
+  match base_codec::json_get(page, "entries") {
+    Some(base_codec::Json::Arr(xs)) => {
+      assert(xs.length() == 60, "page must have 60 entries")
+      scoping_test_assert_str(xs[59], "author", "sA-batch", "entries[59]")
+    }
+    _ => panic("missing entries array")
+  }
+  ro.close(w)
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+test "station_mesh_scoping 3: true 5002 distinct-PK SQL LIMIT 5001 & too_many_chats bound, plus structured archived/alone/host='' edges" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-scoping-bound-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700002000000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  let db = st.db()
+  assert(db.exec("BEGIN IMMEDIATE") is Ok(_), "begin bulk insert")
+
+  // 1. Insert 5000 DISTINCT active threads + 5000 DISTINCT sessions on salix:host-a.
+  for i in 1..<5001 {
+    let sk = "s-pk-" + i.to_string()
+    let ts = "ts-pk-" + i.to_string()
+    assert(
+      db.run_args(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, host) VALUES (?, 'ember', 'thread', 'claude', 'default', '/tmp/w', ?, 1700002000000, 1700002000000, 'salix:host-a')",
+        [sql_db::SqlArg::Str(sk), sql_db::SqlArg::Str("tok-" + sk)],
+      ) is Ok(_),
+      "ins session " + i.to_string(),
+    )
+    assert(
+      db.run_args(
+        "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES ('ember', 'c', ?, 'T', 'lin@example.com', 1700002000000, ?)",
+        [sql_db::SqlArg::Str(ts), sql_db::SqlArg::Str(sk)],
+      ) is Ok(_),
+      "ins thread " + i.to_string(),
+    )
+    assert(
+      db.run_args(
+        "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (last_insert_rowid(), ?, 'ember', 1700002000000)",
+        [sql_db::SqlArg::Str(sk)],
+      ) is Ok(_),
+      "ins ts " + i.to_string(),
+    )
+  }
+
+  // 2. Also insert 5 zero-visible-member threads and 1 host='' thread, plus archived normal & alone threads.
+  for j in 1..<6 {
+    assert(
+      db.run_args(
+        "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES ('ember', 'c', ?, 'ZeroMem', 'lin@example.com', 1700002000000, 's-pk-1')",
+        [sql_db::SqlArg::Str("ts-zero-" + j.to_string())],
+      ) is Ok(_),
+      "ins zero-member thread",
+    )
+  }
+  assert(
+    db.exec(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, host) VALUES ('s-empty-host', 'ember', 'thread', 'claude', 'default', '/tmp/w', 'tok-eh', 1700002000000, 1700002000000, '')",
+    ) is Ok(_),
+    "ins s-empty-host",
+  )
+  assert(
+    db.exec(
+      "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES ('ember', 'c', 'ts-eh', 'EmptyHost', 'lin@example.com', 1700002000000, 's-empty-host')",
+    ) is Ok(_),
+    "ins empty-host thread",
+  )
+  assert(
+    db.exec(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (last_insert_rowid(), 's-empty-host', 'ember', 1700002000000)",
+    ) is Ok(_),
+    "ins empty-host ts",
+  )
+
+  assert(
+    db.exec(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at, archived_by, host) VALUES ('s-arch', 'ember', 'thread', 'claude', 'default', '/tmp/w', 'tok-arch', 1700002000000, 1700002000000, 1700002005000, 'manual', 'salix:host-a')",
+    ) is Ok(_),
+    "ins s-arch",
+  )
+  assert(
+    db.exec(
+      "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home, hidden_at, hidden_by) VALUES ('ember', 'c', 'ts-arch', 'ArchNormal', 'lin@example.com', 1700002000000, 's-arch', 1700002005000, 'manual')",
+    ) is Ok(_),
+    "ins t-arch",
+  )
+  let mut t_arch_id = 0L
+  assert(
+    db.each_row_args("SELECT id FROM threads WHERE thread_ts = 'ts-arch'", [], fn(cur : sql_db::RowCursor) {
+      t_arch_id = cur.raw_i64(0)
+    }) is Ok(_),
+    "get t_arch_id",
+  )
+  assert(
+    db.run_args(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, 's-arch', 'ember', 1700002000000)",
+      [sql_db::SqlArg::I64(t_arch_id)],
+    ) is Ok(_),
+    "ins ts-arch",
+  )
+
+  assert(
+    db.exec(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, host) VALUES ('s-alone', 'ember', 'thread', 'claude', 'default', '/tmp/w', 'tok-alone', 1700002000000, 1700002000000, 'salix:host-a')",
+    ) is Ok(_),
+    "ins s-alone",
+  )
+  assert(
+    db.exec(
+      "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home, hidden_at, hidden_by) VALUES ('ember', 'c', 'ts-alone', 'ArchAlone', 'lin@example.com', 1700002000000, NULL, 1700002006000, 'manual')",
+    ) is Ok(_),
+    "ins t-alone",
+  )
+  let mut t_alone_id = 0L
+  assert(
+    db.each_row_args("SELECT id FROM threads WHERE thread_ts = 'ts-alone'", [], fn(cur : sql_db::RowCursor) {
+      t_alone_id = cur.raw_i64(0)
+    }) is Ok(_),
+    "get t_alone_id",
+  )
+  assert(
+    db.run_args(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, 's-alone', 'ember', 1700002000000)",
+      [sql_db::SqlArg::I64(t_alone_id)],
+    ) is Ok(_),
+    "ins ts-alone",
+  )
+  assert(db.exec("COMMIT") is Ok(_), "commit bulk insert")
+  st.close(w)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let viewer = mesh_reads_test_req("GET", "/chats", Some("salix:host-a"), "owner").admitted.viewer
+
+  // Exactly 5000 valid active threads MUST succeed.
+  match read_mesh_chats_snapshot(w, ctx, viewer, "salix:host-a", false, false) {
+    Ok(rows) => assert(rows.length() == 5000, "expected exact 5000 active rows, got " + rows.length().to_string())
+    Err(e) => panic("expected 5000 active rows to succeed, got Err: " + e)
+  }
+
+  // Structured per-thread-ID assertion for `archived=1` (`alone: false` vs `alone: true`).
+  let (st_arch, body_arch) = scoping_test_raw_body(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats?archived=1", Some("salix:host-a"), "owner")),
+  )
+  assert(st_arch == 200, "archived=1 must return 200")
+  let arch_j = scoping_test_parse_json(body_arch)
+  let row_norm = scoping_test_find_by_i64(arch_j, "thread", t_arch_id)
+  let row_alone = scoping_test_find_by_i64(arch_j, "thread", t_alone_id)
+  match base_codec::json_get(row_norm, "archived") {
+    Some(a) => match base_codec::json_get(a, "alone") {
+      Some(base_codec::Json::Bool(b)) => assert(!b, "t_arch must have alone=false")
+      _ => panic("t_arch archived.alone must be Bool")
+    }
+    None => panic("t_arch missing archived")
+  }
+  match base_codec::json_get(row_alone, "archived") {
+    Some(a) => match base_codec::json_get(a, "alone") {
+      Some(base_codec::Json::Bool(b)) => assert(b, "t_alone must have alone=true")
+      _ => panic("t_alone archived.alone must be Bool")
+    }
+    None => panic("t_alone missing archived")
+  }
+
+  // Insert 5001st AND 5002nd DISTINCT threads + sessions -> SQL `LIMIT 5001` MUST cap at exact 5001 rows,
+  // and `read_mesh_chats_snapshot` / `handle_mesh_chats` MUST fail with `too_many_chats`!
+  let db2 = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach 5001..5002: " + e.message)
+  }
+  for extra in [5001, 5002] {
+    let sk = "s-pk-" + extra.to_string()
+    assert(
+      db2.run_args(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, host) VALUES (?, 'ember', 'thread', 'claude', 'default', '/tmp/w', ?, 1700002000000, 1700002000000, 'salix:host-a')",
+        [sql_db::SqlArg::Str(sk), sql_db::SqlArg::Str("tok-" + sk)],
+      ) is Ok(_),
+      "ins " + sk,
+    )
+    assert(
+      db2.run_args(
+        "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES ('ember', 'c', ?, 'TExtra', 'lin@example.com', 1700002000000, ?)",
+        [sql_db::SqlArg::Str("ts-pk-" + extra.to_string()), sql_db::SqlArg::Str(sk)],
+      ) is Ok(_),
+      "ins thread " + extra.to_string(),
+    )
+    assert(
+      db2.run_args(
+        "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (last_insert_rowid(), ?, 'ember', 1700002000000)",
+        [sql_db::SqlArg::Str(sk)],
+      ) is Ok(_),
+      "ins ts " + extra.to_string(),
+    )
+  }
+  let _ = db2.close()
+
+  let ro_lim = match station_store::Store::open_readonly(w, db_path, fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly lim: " + e.message)
+  }
+  let capped = match ro_lim.list_host_ember_threads("salix:host-a", false) {
+    Ok(xs) => xs
+    Err(e) => panic("list_host_ember_threads: " + e.message)
+  }
+  assert(capped.length() == 5001, "SQL LIMIT must return exact 5001 rows when 5002 exist, got " + capped.length().to_string())
+  ro_lim.close(w)
+
+  match read_mesh_chats_snapshot(w, ctx, viewer, "salix:host-a", false, false) {
+    Ok(rows) => panic("expected too_many_chats error at 5002 distinct threads, got Ok(" + rows.length().to_string() + ")")
+    Err(msg) => assert(msg.index_of("too_many_chats") >= 0, "expected too_many_chats in Err, got: " + msg)
+  }
+  let (st_5001, body_5001) = scoping_test_raw_body(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:host-a"), "owner")),
+  )
+  assert(st_5001 == 500 && body_5001.index_of("too_many_chats") >= 0, "handle_mesh_chats must return 500 with too_many_chats")
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+/// Helper for Test 4: seed `n_chats` active host-a chats, each with a same-host agent message
+/// (numeric `ts`), a `before` message quoting that `ts` using a distinct renamed display name
+/// `RenamedBot-<i>` (never a session key or current title), and a pending options card.
+/// Runs `read_mesh_chats_snapshot_in_store` under `Db::set_query_observer` and returns
+/// `(rows, sessions_queries, entry_authors_queries, archived_batch_queries, archived_single_queries)`.
+fn scoping_test_run_chats_observer(
+  w : World,
+  n_chats : Int,
+) -> (Array[base_codec::Json], Int, Int, Int, Int) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-scoping-obs-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.message)
+  }
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700003000000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  assert(
+    st.insert_session(reads_make_session("sA-obs", "tok-obs", Some("salix:host-a"), 1700003000000L)) is Ok(_),
+    "insert sA-obs",
+  )
+  let card_opts = base_codec::json_arr([
+    base_codec::json_obj([("id", base_codec::json_str("o1")), ("label", base_codec::json_str("OK"))]),
+  ])
+  let card_obj = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", card_opts),
+  ])
+  for i in 0..<n_chats {
+    let t = match st.open_thread_of(
+      "ember",
+      "c",
+      "obs-" + i.to_string(),
+      Some("Obs " + i.to_string()),
+      Some("lin@example.com"),
+      Some("sA-obs"),
+    ) {
+      Ok(row) => row
+      Err(e) => panic(e.message)
+    }
+    assert(st.join_thread(t.id, "sA-obs", "ember") is Ok(_), "join obs")
+    let orig_ts = "1700003000." + (100 + i).to_string()
+    assert(
+      st.insert_message(
+        w,
+        scoping_test_make_msg(t.id, orig_ts, "agent", "sA-obs", "orig " + i.to_string(), [], None, None, 1700003000100L + i.to_int64()),
+      ) is Ok(_),
+      "ins orig",
+    )
+    let q_before = [
+      station_store::Quote::{
+        author: "RenamedBot-" + i.to_string(),
+        text: "orig",
+        comment: "ref",
+        ts: Some(orig_ts),
+        role: Some("agent"),
+        file: None,
+      },
+    ]
+    assert(
+      st.insert_message(
+        w,
+        scoping_test_make_msg(
+          t.id,
+          "1700003001." + (100 + i).to_string(),
+          "person",
+          "lin@example.com",
+          "before " + i.to_string(),
+          q_before,
+          None,
+          None,
+          1700003001000L + i.to_int64(),
+        ),
+      ) is Ok(_),
+      "ins before",
+    )
+    assert(
+      st.insert_message(
+        w,
+        scoping_test_make_msg(
+          t.id,
+          "1700003002." + (100 + i).to_string(),
+          "agent",
+          "sA-obs",
+          "choose " + i.to_string(),
+          [],
+          Some(card_obj),
+          Some(card_opts),
+          1700003002000L + i.to_int64(),
+        ),
+      ) is Ok(_),
+      "ins card",
+    )
+  }
+  st.close(w)
+
+  let ro = match station_store::Store::open_readonly(w, db_path, fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly obs: " + e.message)
+  }
+  let mut sessions_q = 0
+  let mut entry_authors_q = 0
+  let mut archived_batch_q = 0
+  let mut archived_single_q = 0
+  ro.db().set_query_observer(
+    Some(
+      fn(sql : String, _args : Array[base_codec::Json], _rows : Int, _ms : Int) {
+        if sql.index_of("FROM sessions WHERE key") >= 0 {
+          sessions_q = sessions_q + 1
+        }
+        if sql.index_of("SELECT thread, ts, author_kind, author FROM entries") >= 0 ||
+        sql.index_of("SELECT ts, author_kind, author FROM entries") >= 0 {
+          entry_authors_q = entry_authors_q + 1
+        }
+        if sql.index_of("FROM threads WHERE archived_at IS NOT NULL") >= 0 {
+          archived_batch_q = archived_batch_q + 1
+        }
+        if sql.index_of("SELECT archived_at FROM threads WHERE id =") >= 0 {
+          archived_single_q = archived_single_q + 1
+        }
+      },
+    ),
+  )
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let viewer = mesh_reads_test_req("GET", "/chats", Some("salix:host-a"), "owner").admitted.viewer
+  let rows = match ro.read_tx(fn() -> Result[Array[base_codec::Json], station_store::StoreError] {
+    read_mesh_chats_snapshot_in_store(ro, w, ctx, viewer, "salix:host-a", false, false)
+  }) {
+    Ok(rs) => rs
+    Err(e) => panic("read_mesh_chats_snapshot_in_store: " + e.message)
+  }
+  ro.db().set_query_observer(None)
+  ro.close(w)
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup obs")
+  (rows, sessions_q, entry_authors_q, archived_batch_q, archived_single_q)
+}
+
+test "station_mesh_scoping 4: /chats 1 vs 60 active chats with pending cards + renamed ts quotes executes O(1) sessions and entry_authors SQL" (w : World) {
+  let (rows_1, sess_1, ea_1, ab_1, as_1) = scoping_test_run_chats_observer(w, 1)
+  let (rows_60, sess_60, ea_60, ab_60, as_60) = scoping_test_run_chats_observer(w, 60)
+
+  assert(rows_1.length() == 1, "expected 1 chat row, got " + rows_1.length().to_string())
+  assert(rows_60.length() == 60, "expected 60 chat rows, got " + rows_60.length().to_string())
+
+  // Verify every chat preserved its distinct renamed display name via batched `ts` author lookup.
+  let seen_names : Map[String, Bool] = Map::new()
+  for row in rows_60 {
+    let card_j = match base_codec::json_get(row, "card") { Some(v) => v; None => panic("missing card") }
+    let before_j = match base_codec::json_get(card_j, "before") {
+      Some(base_codec::Json::Arr(xs)) => xs
+      _ => panic("missing card.before")
+    }
+    assert(before_j.length() >= 1, "expected before msg")
+    let bm = before_j[before_j.length() - 1]
+    match base_codec::json_get(bm, "quotes") {
+      Some(base_codec::Json::Arr(qs)) if qs.length() == 1 =>
+      match base_codec::json_get(qs[0], "author") {
+        Some(base_codec::Json::Str(an)) if an.starts_with("RenamedBot-") => seen_names.set(an, true)
+        other => panic("expected RenamedBot-* quote author, got " + (match other { Some(v) => base_codec::json_stringify(v); None => "<none>" }))
+      }
+      _ => panic("expected 1 quote on before msg")
+    }
+  }
+  assert(seen_names.length() == 60, "expected 60 distinct RenamedBot-* authors preserved, got " + seen_names.length().to_string())
+
+  // O(1) constant SQL counts across 1 vs 60 chats (no per-chat `sessions` or `entry_authors` N+1!):
+  assert(sess_1 == 1 && sess_60 == 1, "expected O(1) sessions query (1 vs 1), got " + sess_1.to_string() + " vs " + sess_60.to_string())
+  assert(ea_1 == 1 && ea_60 == 1, "expected O(1) entry_authors query (1 vs 1), got " + ea_1.to_string() + " vs " + ea_60.to_string())
+  assert(ab_1 == 1 && ab_60 == 1, "expected O(1) batched archived check (1 vs 1), got " + ab_1.to_string() + " vs " + ab_60.to_string())
+  let _ = (as_1, as_60)
+}

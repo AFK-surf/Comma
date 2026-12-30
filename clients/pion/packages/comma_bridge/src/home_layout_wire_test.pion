@@ -119,9 +119,9 @@ test "home layout: after each edit, the server's rows read back as the layout sh
   // (as it is kept: its colours' places rounded)
   let theme = comma_app_state::decode_space_theme(comma_app_state::encode_space_theme(comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), points: comma_app_state::space_theme_presets[5].points, grain: 0.25 }))
   let page = comma_app_state::UiWidget::{ id: "ui:w3", message_id: "m_9", thread: "home", title: "Tokyo", summary: "", content_id: "ui_9", state_key: "w3", payload_json: "{\"version\":1}", origin_task_id: "" }
-  let made = comma_app_state::HomeWidget::{ ..comma_app_state::HomeWidget::new("w3", "b", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Tokyo"), page: Some(page), source: "m_9" }
+  let made = comma_app_state::HomeWidget::{ ..comma_app_state::HomeWidget::new("w3", "b", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Small, title="Tokyo"), page: Some(page), source: "m_9" }
   let place = fn(id : String, size : comma_app_state::WidgetSize, beside : Bool) { comma_app_state::WidgetPlace::{ id, size, beside } }
-  let (small, large) = (comma_app_state::WidgetSize::Regular, comma_app_state::WidgetSize::Large)
+  let (small, large) = (comma_app_state::WidgetSize::Small, comma_app_state::WidgetSize::Large)
     let collabs_id = comma_app_state::home_builtin_widget("ws", "collabs", "a").id
     let steps : Array[(String, comma_app_state::HomeEdit)] = [
     ("a Space made", comma_app_state::HomeEdit::SpaceCreate(comma_app_state::HomeSpace::{ id: "c", name: "Trip", icon: "airplane", theme, is_default: false })),
@@ -178,8 +178,8 @@ test "home layout: signed in, the server's layout is the model's; an edit is wri
   debug_assert(m.spaces_home.ready.get() && m.spaces_home.layout.get().spaces.length() == 2, "shown")
   // (the chat's card and Home's keep one state)
   debug_assert(b.ui_state_key("ui_1") == "w1" && b.ui_keys.contains("w1"), "one page")
-  b.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("w1", comma_app_state::WidgetSize::Regular)))
-  debug_assert(m.home_widgets("b")[0].size == comma_app_state::WidgetSize::Regular, "at once")
+  b.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("w1", comma_app_state::WidgetSize::Small)))
+  debug_assert(m.home_widgets("b")[0].size == comma_app_state::WidgetSize::Small, "at once")
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/reorder", 422, "{\"error\":\"widget_limit_reached\"}"), "written")
   debug_assert(h.stream_open(events), "SSE stays open on 4xx")
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, hlw_layout), "reconcile snapshot")
@@ -403,7 +403,7 @@ test "home layout: P0-3/P0-4/P0-5 loop_task, loop_id, schedule_id, dismissed_loo
   let reply_raw = comma_app_state::ask_sent_with_widget_reply("Add humidity", "hwg_123", "Prices", "custom_ui", "Home")
   let reply_parts = user_parts_of_decoded(comma_protocol::decode_user_message(reply_raw))
   debug_assert(reply_parts.length() == 2, "widget reply + body: \{reply_parts.length()}")
-  debug_assert(reply_parts[0] == comma_app_state::Part::WidgetReply("hwg_123", "Prices", "custom_ui", "Home", comma_app_state::WidgetSize::Regular), "widget reply part decoded")
+  debug_assert(reply_parts[0] == comma_app_state::Part::WidgetReply("hwg_123", "Prices", "custom_ui", "Home", comma_app_state::WidgetSize::Small), "widget reply part decoded")
   let large_raw = comma_app_state::ask_sent_with_widget_reply("Move earlier", "home-meet", "Meetings", "meetings", "Home", size=comma_app_state::WidgetSize::Large)
   let large_parts = user_parts_of_decoded(comma_protocol::decode_user_message(large_raw))
   debug_assert(large_parts.length() == 2, "large widget reply + body: \{large_parts.length()}")

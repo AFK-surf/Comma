@@ -1,0 +1,524 @@
+// Shared protocol boundary validation for device-mesh JSON read responses, matching:
+// - `clients/pion/packages/comma_protocol/src/stations.pion:422-674` (`chatRowsSchema`, `runsOnSchema`)
+// - `clients/pion/packages/comma_core/src/station_chat.pion:370-525` (`entrySchema`, `entriesSchema`)
+// Any out-of-bounds value returns `Err(...)` (mapped to HTTP 500) rather than emitting a 200 payload
+// that strict desktop decoders would reject as a whole.
+
+import "base_codec"
+
+let MESH_PROTO_CHAT_ROWS_MAX : Int = 5000
+let MESH_PROTO_AGENTS_MAX : Int = 50
+let MESH_PROTO_ENTRIES_PAGE_MAX : Int = 2000
+let MESH_PROTO_QUOTE_TEXT_MAX : Int = 8000
+
+/// UTF-16 code unit count (matching JS `String.prototype.length` and `comma_protocol::utf16_length`).
+fn mesh_utf16_len(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i) & 0xFF
+    if b < 0x80 || b >= 0xC0 {
+      n = n + (if b >= 0xF0 { 2 } else { 1 })
+    }
+  }
+  n
+}
+
+fn mesh_val_str(v : Option[base_codec::Json], max_u16 : Int, non_empty~ : Bool = false) -> Bool {
+  match v {
+    Some(base_codec::Json::Str(s)) => {
+      if non_empty && s.length() == 0 {
+        return false
+      }
+      mesh_utf16_len(s) <= max_u16
+    }
+    _ => false
+  }
+}
+
+fn mesh_val_opt_str(v : Option[base_codec::Json], max_u16 : Int) -> Bool {
+  match v {
+    None | Some(base_codec::Json::Null) => true
+    Some(base_codec::Json::Str(s)) => mesh_utf16_len(s) <= max_u16
+    _ => false
+  }
+}
+
+/// Optional (omittable, NOT nullable) string: absent or compliant `Str`; explicit `null` is rejected.
+fn mesh_val_optional_str(v : Option[base_codec::Json], max_u16 : Int) -> Bool {
+  match v {
+    None => true
+    Some(base_codec::Json::Str(s)) => mesh_utf16_len(s) <= max_u16
+    _ => false
+  }
+}
+
+/// Optional (omittable, NOT nullable) bool: absent or `Bool`; explicit `null` or non-bool is rejected.
+fn mesh_val_optional_bool(v : Option[base_codec::Json]) -> Bool {
+  match v {
+    None | Some(base_codec::Json::Bool(_)) => true
+    _ => false
+  }
+}
+
+fn mesh_val_safe_int(v : Option[base_codec::Json]) -> Bool {
+  match v {
+    Some(base_codec::Json::Num(n, raw)) => {
+      if raw.length() > 0 {
+        // Non-safe i64 values are stored with a non-empty raw decimal string by `base_codec::json_int64`.
+        return false
+      }
+      n.is_finite() &&
+      n.floor() == n &&
+      n >= -9007199254740991.0 &&
+      n <= 9007199254740991.0
+    }
+    _ => false
+  }
+}
+
+fn mesh_val_opt_safe_int(v : Option[base_codec::Json]) -> Bool {
+  match v {
+    None | Some(base_codec::Json::Null) => true
+    _ => mesh_val_safe_int(v)
+  }
+}
+
+fn mesh_val_num(v : Option[base_codec::Json]) -> Bool {
+  match v {
+    Some(base_codec::Json::Num(n, raw)) => {
+      if raw.length() > 0 {
+        return true
+      }
+      n.is_finite()
+    }
+    _ => false
+  }
+}
+
+fn mesh_val_opt_num(v : Option[base_codec::Json]) -> Bool {
+  match v {
+    None | Some(base_codec::Json::Null) => true
+    _ => mesh_val_num(v)
+  }
+}
+
+fn mesh_val_runs_on(v : base_codec::Json) -> Result[Unit, String] {
+  match v {
+    base_codec::Json::Obj(_) => ()
+    _ => return Err("runsOn must be object")
+  }
+  if !mesh_val_str(base_codec::json_get(v, "station"), 256, non_empty=true) {
+    return Err("runsOn.station exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "session"), 256) {
+    return Err("runsOn.session exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "runtime"), 64) {
+    return Err("runsOn.runtime exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "model"), 256) {
+    return Err("runsOn.model exceeds protocol bounds")
+  }
+  Ok(())
+}
+
+fn mesh_val_options(v : base_codec::Json) -> Result[Unit, String] {
+  let xs = match v {
+    base_codec::Json::Arr(xs) => xs
+    _ => return Err("options must be array")
+  }
+  if xs.length() > 50 {
+    return Err("options length exceeds 50")
+  }
+  for opt in xs {
+    if !(opt is base_codec::Json::Obj(_)) {
+      return Err("option must be object")
+    }
+    if !mesh_val_str(base_codec::json_get(opt, "label"), 4096) {
+      return Err("option.label exceeds protocol bounds")
+    }
+    if !mesh_val_optional_str(base_codec::json_get(opt, "detail"), 4096) {
+      return Err("option.detail invalid or exceeds protocol bounds")
+    }
+    if !mesh_val_optional_bool(base_codec::json_get(opt, "recommended")) {
+      return Err("option.recommended must be bool when present")
+    }
+    if !mesh_val_optional_str(base_codec::json_get(opt, "action"), 64) {
+      return Err("option.action invalid or exceeds protocol bounds")
+    }
+  }
+  Ok(())
+}
+
+fn mesh_val_card(v : base_codec::Json) -> Result[Unit, String] {
+  if !(v is base_codec::Json::Obj(_)) {
+    return Err("card must be object")
+  }
+  if !mesh_val_str(base_codec::json_get(v, "type"), 64) {
+    return Err("card.type exceeds protocol bounds")
+  }
+  match base_codec::json_get(v, "options") {
+    None => ()
+    Some(opts) => mesh_val_options(opts)?
+  }
+  if !mesh_val_optional_str(base_codec::json_get(v, "placeholder"), 4096) {
+    return Err("card.placeholder invalid or exceeds protocol bounds")
+  }
+  if !mesh_val_optional_str(base_codec::json_get(v, "assignee"), 4096) {
+    return Err("card.assignee invalid or exceeds protocol bounds")
+  }
+  Ok(())
+}
+
+fn mesh_val_message(v : base_codec::Json) -> Result[Unit, String] {
+  if !(v is base_codec::Json::Obj(_)) {
+    return Err("message must be object")
+  }
+  if !mesh_val_safe_int(base_codec::json_get(v, "seq")) {
+    return Err("message.seq exceeds safe integer bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "ts"), 256) {
+    return Err("message.ts exceeds protocol bounds")
+  }
+  if !mesh_val_str(base_codec::json_get(v, "authorKind"), 64) {
+    return Err("message.authorKind exceeds protocol bounds")
+  }
+  if !mesh_val_str(base_codec::json_get(v, "author"), 4096) {
+    return Err("message.author exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "authorName"), 4096) {
+    return Err("message.authorName exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "text"), 100000) {
+    return Err("message.text exceeds protocol bounds")
+  }
+  if !mesh_val_opt_num(base_codec::json_get(v, "createdAt")) {
+    return Err("message.createdAt must be finite number")
+  }
+  Ok(())
+}
+
+fn mesh_val_asked(v : base_codec::Json, require_card : Bool) -> Result[Unit, String] {
+  if !(v is base_codec::Json::Obj(_)) {
+    return Err("asked object invalid")
+  }
+  if !mesh_val_safe_int(base_codec::json_get(v, "seq")) {
+    return Err("asked.seq exceeds safe integer bounds")
+  }
+  match base_codec::json_get(v, "message") {
+    Some(m) => mesh_val_message(m)?
+    None => return Err("asked.message missing")
+  }
+  match base_codec::json_get(v, "before") {
+    None => ()
+    Some(base_codec::Json::Arr(xs)) => {
+      if xs.length() > 10 {
+        return Err("asked.before exceeds 10")
+      }
+      for bm in xs {
+        mesh_val_message(bm)?
+      }
+    }
+    _ => return Err("asked.before must be array")
+  }
+  if require_card {
+    match base_codec::json_get(v, "card") {
+      Some(c) => mesh_val_card(c)?
+      None => return Err("card.card missing")
+    }
+  } else {
+    match base_codec::json_get(v, "options") {
+      Some(opts) => mesh_val_options(opts)?
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+fn mesh_val_turn(v : base_codec::Json) -> Result[Unit, String] {
+  if !(v is base_codec::Json::Obj(_)) {
+    return Err("lastTurn must be object")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "outcome"), 256) {
+    return Err("lastTurn.outcome exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "ending"), 64) {
+    return Err("lastTurn.ending exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "declared"), 64) {
+    return Err("lastTurn.declared exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "need"), 4096) {
+    return Err("lastTurn.need exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "waitFor"), 4096) {
+    return Err("lastTurn.waitFor exceeds protocol bounds")
+  }
+  if !mesh_val_opt_str(base_codec::json_get(v, "detail"), 100000) {
+    return Err("lastTurn.detail exceeds protocol bounds")
+  }
+  if !mesh_val_opt_num(base_codec::json_get(v, "endedAt")) {
+    return Err("lastTurn.endedAt invalid")
+  }
+  Ok(())
+}
+
+fn mesh_val_creator(v : base_codec::Json) -> Result[Unit, String] {
+  match v {
+    base_codec::Json::Null => Ok(())
+    base_codec::Json::Obj(_) => {
+      if !mesh_val_opt_str(base_codec::json_get(v, "id"), 4096) ||
+      !mesh_val_opt_str(base_codec::json_get(v, "email"), 4096) ||
+      !mesh_val_opt_str(base_codec::json_get(v, "name"), 4096) {
+        return Err("creator fields exceed protocol bounds")
+      }
+      Ok(())
+    }
+    _ => Err("creator must be object or null")
+  }
+}
+
+/// Validate `GET /chats` rows against `comma_protocol::decode_station_chat_rows`.
+fn validate_mesh_chat_rows(rows : Array[base_codec::Json]) -> Result[Unit, String] {
+  if rows.length() > MESH_PROTO_CHAT_ROWS_MAX {
+    return Err("chat rows exceed protocol max 5000")
+  }
+  for row in rows {
+    if !mesh_val_str(base_codec::json_get(row, "id"), 4096) ||
+    !mesh_val_str(base_codec::json_get(row, "session"), 4096) ||
+    !mesh_val_opt_safe_int(base_codec::json_get(row, "thread")) ||
+    !mesh_val_opt_str(base_codec::json_get(row, "title"), 4096) {
+      return Err("chat row header exceeds protocol bounds")
+    }
+    match base_codec::json_get(row, "agents") {
+      Some(base_codec::Json::Arr(agents)) => {
+        if agents.length() > MESH_PROTO_AGENTS_MAX {
+          return Err("chat row agents exceed protocol max 50")
+        }
+        for a in agents {
+          if !mesh_val_str(base_codec::json_get(a, "key"), 4096) ||
+          !mesh_val_opt_str(base_codec::json_get(a, "runtime"), 4096) ||
+          !mesh_val_opt_str(base_codec::json_get(a, "model"), 4096) ||
+          !mesh_val_opt_str(base_codec::json_get(a, "effort"), 4096) ||
+          !mesh_val_opt_str(base_codec::json_get(a, "process"), 4096) ||
+          !mesh_val_safe_int(base_codec::json_get(a, "pending")) {
+            return Err("chat row agent exceeds protocol bounds")
+          }
+          match base_codec::json_get(a, "lastTurn") {
+            None | Some(base_codec::Json::Null) => ()
+            Some(lt) => mesh_val_turn(lt)?
+          }
+        }
+      }
+      _ => return Err("chat row agents missing")
+    }
+    match base_codec::json_get(row, "last") {
+      None | Some(base_codec::Json::Null) => ()
+      Some(l) => {
+        if !mesh_val_safe_int(base_codec::json_get(l, "seq")) ||
+        !mesh_val_opt_str(base_codec::json_get(l, "text"), 100000) ||
+        !mesh_val_num(base_codec::json_get(l, "createdAt")) {
+          return Err("chat row last exceeds protocol bounds")
+        }
+      }
+    }
+    match base_codec::json_get(row, "creator") {
+      Some(c) => mesh_val_creator(c)?
+      None => ()
+    }
+    match base_codec::json_get(row, "runsOn") {
+      Some(r) => mesh_val_runs_on(r)?
+      None => ()
+    }
+    match base_codec::json_get(row, "card") {
+      Some(c) => mesh_val_asked(c, true)?
+      None => ()
+    }
+    match base_codec::json_get(row, "decision") {
+      Some(d) => mesh_val_asked(d, false)?
+      None => ()
+    }
+    match base_codec::json_get(row, "need") {
+      Some(nd) => mesh_val_asked(nd, false)?
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+/// Validate `GET /threads/:id` view against desktop protocol bounds.
+fn validate_mesh_thread_view(v : base_codec::Json) -> Result[Unit, String] {
+  if !mesh_val_safe_int(base_codec::json_get(v, "id")) ||
+  !mesh_val_safe_int(base_codec::json_get(v, "last")) ||
+  !mesh_val_opt_str(base_codec::json_get(v, "title"), 4096) ||
+  !mesh_val_opt_str(base_codec::json_get(v, "autoTitle"), 4096) ||
+  !mesh_val_opt_str(base_codec::json_get(v, "channelName"), 4096) {
+    return Err("thread view exceeds protocol bounds")
+  }
+  match base_codec::json_get(v, "lastMessage") {
+    None | Some(base_codec::Json::Null) => ()
+    Some(m) => mesh_val_message(m)?
+  }
+  match base_codec::json_get(v, "creator") {
+    Some(c) => mesh_val_creator(c)?
+    None => ()
+  }
+  match base_codec::json_get(v, "runsOn") {
+    Some(r) => mesh_val_runs_on(r)?
+    None => ()
+  }
+  Ok(())
+}
+
+/// Validate `GET /threads/:id/entries` response against `station_valid_entry` / `station_valid_entries_page`.
+/// `check_page_limit` is true ONLY for `Older` / `Context` (`from`/`to`/`before`/`limit`), NEVER for `after`.
+fn validate_mesh_entries_page(
+  v : base_codec::Json,
+  check_page_limit : Bool,
+) -> Result[Unit, String] {
+  if !mesh_val_safe_int(base_codec::json_get(v, "last")) {
+    return Err("entries.last exceeds safe integer bounds")
+  }
+  let xs = match base_codec::json_get(v, "entries") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return Err("entries must be array")
+  }
+  if check_page_limit && xs.length() > MESH_PROTO_ENTRIES_PAGE_MAX {
+    return Err("entries page exceeds protocol max 2000")
+  }
+  for e in xs {
+    if !mesh_val_safe_int(base_codec::json_get(e, "n")) ||
+    !mesh_val_str(base_codec::json_get(e, "kind"), 32, non_empty=true) ||
+    !mesh_val_str(base_codec::json_get(e, "authorKind"), 64) ||
+    !mesh_val_str(base_codec::json_get(e, "author"), 4096) ||
+    !mesh_val_opt_safe_int(base_codec::json_get(e, "target")) ||
+    !mesh_val_opt_str(base_codec::json_get(e, "ts"), 256) ||
+    !mesh_val_opt_str(base_codec::json_get(e, "authorName"), 4096) ||
+    !mesh_val_opt_str(base_codec::json_get(e, "text"), 100000) ||
+    !mesh_val_opt_str(base_codec::json_get(e, "ending"), 64) ||
+    !mesh_val_opt_num(base_codec::json_get(e, "at")) ||
+    !mesh_val_opt_safe_int(base_codec::json_get(e, "answers")) {
+      return Err("entry field exceeds protocol bounds")
+    }
+    match base_codec::json_get(e, "attachments") {
+      None => ()
+      Some(base_codec::Json::Arr(atts)) => {
+        if atts.length() > 50 {
+          return Err("entry.attachments exceeds 50")
+        }
+        for a in atts {
+          if !mesh_val_str(base_codec::json_get(a, "name"), 4096) ||
+          !mesh_val_str(base_codec::json_get(a, "path"), 8192) ||
+          !mesh_val_opt_num(base_codec::json_get(a, "size")) {
+            return Err("entry attachment exceeds protocol bounds")
+          }
+        }
+      }
+      _ => return Err("entry.attachments must be array")
+    }
+    match base_codec::json_get(e, "quotes") {
+      None => ()
+      Some(base_codec::Json::Arr(qts)) => {
+        if qts.length() > 50 {
+          return Err("entry.quotes exceeds 50")
+        }
+        for q in qts {
+          if !mesh_val_opt_str(base_codec::json_get(q, "ts"), 256) ||
+          !mesh_val_opt_str(base_codec::json_get(q, "author"), 4096) ||
+          !mesh_val_opt_str(base_codec::json_get(q, "text"), MESH_PROTO_QUOTE_TEXT_MAX) {
+            return Err("entry quote exceeds protocol bounds")
+          }
+        }
+      }
+      _ => return Err("entry.quotes must be array")
+    }
+    match base_codec::json_get(e, "card") {
+      None => ()
+      Some(c) => mesh_val_card(c)?
+    }
+    match base_codec::json_get(e, "milestones") {
+      None => ()
+      Some(base_codec::Json::Arr(ms)) => {
+        if ms.length() > 50 {
+          return Err("entry.milestones exceeds 50")
+        }
+        for m in ms {
+          if !mesh_val_str(Some(m), 4096) {
+            return Err("entry milestone exceeds protocol bounds")
+          }
+        }
+      }
+      _ => return Err("entry.milestones must be array")
+    }
+  }
+  Ok(())
+}
+
+fn mesh_parse_nonneg_int_param(pairs : Array[(String, String)], name : String) -> Result[Option[Int64], String] {
+  match mesh_query_first(pairs, name) {
+    None => Ok(None)
+    Some(raw) =>
+    match mesh_parse_rust_f64(raw) {
+      Some(f) if f.is_finite() && f.floor() == f && f >= 0.0 => {
+        let num_v = if f >= 9223372036854775807.0 {
+          station_store::I64_MAX
+        } else {
+          f.to_int64()
+        }
+        Ok(Some(num_v))
+      }
+      _ => Err(name + " must be a non-negative integer")
+    }
+  }
+}
+
+fn mesh_entry_view_json(
+  e : station_store::EntryRow,
+  author_name : Option[String],
+  is_request : Bool,
+  answers_n : Option[Int64],
+) -> base_codec::Json {
+  let base = station_store::entry_json(e)
+  let fields : Array[(String, base_codec::Json)] = []
+  let mut has_card = false
+  match base {
+    base_codec::Json::Obj(orig) => {
+      for f in orig {
+        if f.0 == "visibleToSlots" {
+          continue
+        }
+        if f.0 == "declared" {
+          match e.declared {
+            Some(d) => fields.push(("declared", base_codec::json_str(station_store::said_before(d))))
+            None => fields.push(f)
+          }
+          continue
+        }
+        if f.0 == "card" {
+          has_card = true
+        }
+        fields.push(f)
+      }
+    }
+    _ => ()
+  }
+  fields.push(("authorName", mesh_opt_str_json(author_name)))
+  if is_request {
+    fields.push(("request", base_codec::json_bool(true)))
+  }
+  match answers_n {
+    Some(an) => fields.push(("answers", base_codec::json_int64(an)))
+    None => ()
+  }
+  match e.declared {
+    Some(d) => fields.push(("ending", base_codec::json_str(station_store::ending_of(d))))
+    None => ()
+  }
+  if !has_card {
+    match station_store::card_of_entry(e) {
+      Some(c) => fields.push(("card", c))
+      None => ()
+    }
+  }
+  base_codec::json_obj(fields)
+}

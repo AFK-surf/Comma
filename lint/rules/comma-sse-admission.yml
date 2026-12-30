@@ -17,3 +17,5 @@ ignores:
   - systems/apps/salix_web/lib/salix_web/event_stream.ex
   # One-shot transcription delivers a terminal result under its own deadline.
   - systems/apps/comma_web/lib/comma_web/recording_transcription.ex
+  # A model answer cannot be reconnected and is charged in full, so it runs to its end.
+  - systems/apps/salix_web/lib/salix_web/external_api/upstream.ex

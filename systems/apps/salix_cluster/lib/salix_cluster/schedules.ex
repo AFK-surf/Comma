@@ -120,6 +120,18 @@ defmodule SalixCluster.Schedules do
           | {:error, :invalid_schedule}
           | {:error, term()}
   def create(id, params, opts \\ []) do
+    with {:ok, sched, next_fire_at} <- prepare_create(id, params, opts) do
+      case store().create(sched, next_fire_at) do
+        {:ok, record} -> {:ok, record}
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  @doc false
+  @spec prepare_create(String.t(), map(), keyword()) ::
+          {:ok, schedule(), integer()} | {:error, :invalid_schedule | term()}
+  def prepare_create(id, params, opts \\ []) do
     now = opts[:now] || SystemsClock.system_time(:millisecond)
     params = stringify(params)
 
@@ -148,6 +160,8 @@ defmodule SalixCluster.Schedules do
           # Where it posts, as the agent stated it.
           "deliver_to",
           "meeting_preparation",
+          # Silent one-shot checkback flag stamped by Tools.Schedules when `own_work: true`.
+          "own_work",
           # Authoritative server-stamped widget ownership (set only after verifying target_widget_id).
           "owned_by_widget_id",
           "owned_by_workspace_id"
@@ -155,10 +169,7 @@ defmodule SalixCluster.Schedules do
         |> Map.put_new("receiver", "agent")
         |> Map.merge(%{"id" => id, "created_at" => now, "last_run" => nil})
 
-      case store().create(sched, next_fire_ms(sched)) do
-        {:ok, record} -> {:ok, record}
-        {:error, _} = error -> error
-      end
+      {:ok, sched, next_fire_ms(sched)}
     else
       false -> {:error, :invalid_schedule}
       {:error, _} = error -> error
@@ -238,6 +249,11 @@ defmodule SalixCluster.Schedules do
   @spec delete_agent_owned(String.t(), String.t()) ::
           :ok | {:error, :not_found} | {:error, term()}
   def delete_agent_owned(id, agent_id), do: store().delete_agent_owned(id, agent_id)
+
+  @spec delete_agent_owned(String.t(), String.t(), String.t()) ::
+          :ok | {:error, :not_found} | {:error, term()}
+  def delete_agent_owned(id, agent_id, session_id),
+    do: store().delete_agent_owned(id, agent_id, session_id)
 
   @doc "Atomic delete scoped to a Task's group owner."
   @spec delete_task_owned(String.t(), String.t()) ::

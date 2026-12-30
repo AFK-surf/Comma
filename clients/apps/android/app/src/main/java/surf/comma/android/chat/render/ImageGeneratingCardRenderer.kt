@@ -87,7 +87,7 @@ internal class ImageGeneratingChatRow(context: Context) : FrameLayout(context) {
         this.item = item
         val json = runCatching { JSONObject(item.message.cardPayload.orEmpty()) }.getOrNull()
         this.taskId = json?.optString("taskId")?.takeIf { it.isNotBlank() }
-        card.contentDescription = "Generating image"
+        card.contentDescription = context.getString(R.string.chat_generating_image)
         applySheenTheme()
         requestLayout()
     }

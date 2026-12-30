@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -87,9 +87,12 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8])
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<(u16, Value)>>>>;
 
+type CommandWakes = Arc<Mutex<HashMap<String, watch::Sender<()>>>>;
+
 pub struct Control {
     out: mpsc::Sender<Vec<u8>>,
     pending: Pending,
+    command_wakes: CommandWakes,
     next: AtomicU64,
     closed: CancellationToken,
 }
@@ -113,12 +116,23 @@ impl Control {
             }
         });
         let replies = pending.clone();
+        let command_wakes: CommandWakes = Arc::default();
+        let wakes = command_wakes.clone();
         let closed = shutdown.clone();
         tokio::spawn(async move {
             while let Ok(Some(packet)) = read_packet(&mut reader).await {
                 let Ok(reply) = serde_json::from_slice::<Value>(&packet) else {
                     continue;
                 };
+                if reply["type"] == "command_pending" {
+                    if let Some(registration_id) = reply["registration_id"].as_str()
+                        && let Some(wake) =
+                            wakes.lock().expect("command wakes").get(registration_id)
+                    {
+                        wake.send_replace(());
+                    }
+                    continue;
+                }
                 let (Some(id), Some(status)) = (reply["id"].as_u64(), reply["status"].as_u64())
                 else {
                     continue;
@@ -135,9 +149,26 @@ impl Control {
         Arc::new(Self {
             out,
             pending,
+            command_wakes,
             next: AtomicU64::new(1),
             closed,
         })
+    }
+
+    pub fn subscribe_commands(&self, registration_id: &str) -> watch::Receiver<()> {
+        self.command_wakes
+            .lock()
+            .expect("command wakes")
+            .entry(registration_id.to_owned())
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe()
+    }
+
+    pub fn remove_command_subscription(&self, registration_id: &str) {
+        self.command_wakes
+            .lock()
+            .expect("command wakes")
+            .remove(registration_id);
     }
 
     /// One control call. `Ok(None)` is an answer without content (204).

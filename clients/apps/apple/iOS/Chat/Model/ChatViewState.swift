@@ -676,8 +676,8 @@ final class ChatViewReader: @unchecked Sendable {
 }
 
 struct PhoneDynamicUI: Identifiable, Equatable, Sendable {
-    /// Matches `dynamicUiLevel` in `clients/packages/chat-contract/src/dynamic-ui/level.ts`.
-    static let supportedRuntimeLevel = 5
+    /// Supports legacy v1–v5 declarative/script widgets and native CIR v1 (`version: 6, format: "cir/1"`).
+    static let supportedRuntimeLevel = 6
 
     let id: String
     let conversation: String

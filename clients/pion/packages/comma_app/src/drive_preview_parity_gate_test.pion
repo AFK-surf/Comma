@@ -402,6 +402,40 @@ test "Preview P1-180: a notebook's cells, an archive's entries, a JSON document 
   t.dispose()
 }
 
+test "Drive preview: Windows and Linux offer Show in Folder below the applications in the Download menu" {
+  for platform in [comma_app_state::Platform::Windows, comma_app_state::Platform::Linux] {
+    let m = comma_app_state::AppModel::new(files=[dpp_file("brief", "brief.md")], platform~)
+    let fx = effects_of(m)
+    let opened : Array[(String, String)] = []
+    set_open_with(Some(OpenWith::{ apps: fn(_name : String) { [("app.words", "Words")] }, open: fn(file : String, app : String) { opened.push((file, app)) } }))
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      drive_preview_tab(root, m, "brief", Some(layer))
+    }, w=480.0, h=600.0, theme=comma_ui::ui_theme, platform=file_menu_host_platform(platform))
+    t.run_for(300.0)
+    let menu = fn() {
+      t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "brief.md")]))
+      t.run_for(300.0)
+    }
+    menu()
+    debug_assert(t.query(view::Role::MenuItem, label=msg("file_download_reveal_in_finder")) is None, "no Finder outside macOS")
+    let heading = t.get(view::Role::MenuItem, label=msg("ui_file_open_in")).rect
+    let app = t.get(view::Role::MenuItem, label="Words").rect
+    let folder = t.get(view::Role::MenuItem, label=msg("file_download_show_in_folder")).rect
+    debug_assert(heading.1 < app.1 && app.1 < folder.1, "the Open in group precedes Show in Folder")
+    t.assert_ui_craft()
+    t.click(view::Role::MenuItem, label="Words")
+    t.run_for(300.0)
+    debug_assert(opened == [("brief", "app.words")], "open the previewed file in Words")
+    menu()
+    t.click(view::Role::MenuItem, label=msg("file_download_show_in_folder"))
+    debug_assert(asked_more(fx, comma_app_state::MoreCmd::Reveal("brief")), "show the previewed file in its folder")
+    t.dispose()
+    set_open_with(None)
+  }
+}
+
 test "Preview P2-156: a picture's secondary press offers Add to Context, Copy image and Save image; the Download menu's Open in lists the host's apps" {
   let pic = dpp_file("p-pic", "wide.png", kind=comma_app_state::FileKind::KindImage)
   let bytes : Map[String, Bytes] = Map::new()

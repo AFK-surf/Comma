@@ -766,10 +766,10 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
         })
       })
     }
-    // (what this computer hosts: the desktop's sandbox, where its host has one (ComputeSettingsView `host`))
+    // (what this computer hosts: the desktop's managed local sandbox, where its host has one)
     if local {
       match signals::untracked(compute_port) {
-        Some(p) => compute_device_section(page, compute_port_here(m, p))
+        Some(p) => compute_device_section(page, p)
         None => ()
       }
       device_local_cli_section(page, m, r)
@@ -937,21 +937,6 @@ fn device_local_cli_section(parent : view::View, m : comma_app_state::AppModel, 
   })
 }
 
-// (the host's compute port as this page shows it: the workspace its actions act on and name, the bound one, else the
-// one the app works in (useComputeSettingsController's `binding ?? workspaceId`): its name where it is the one worked
-// in, else the end of its id; none: Enable is held)
-fn compute_port_here(m : comma_app_state::AppModel, p : ComputePort) -> ComputePort {
-  let w = signals::untracked(fn() { current_workspace(m) })
-  let id = match w { Some(x) => x.id; None => "" }
-  let bound = match signals::untracked(fn() { p.node.get() }) { Some(n) => n.binding_workspace_id; None => "" }
-  let target = if bound != "" { bound } else { id }
-  let label = match w {
-    Some(x) if x.id == target && x.name != "" => x.name
-    _ => if target != "" { target.slice(if target.length() > 8 { target.length() - 8 } else { 0 }, target.length()).to_string() } else { msg("compute_no_workspace") }
-  }
-  { ..p, workspace: label, workspace_id: target }
-}
-
 // (this Mac's page shows: the sandbox is read again for it)
 fn compute_on_local_page(m : comma_app_state::AppModel) -> Bool {
   match settings_subpage_now(comma_app_state::SettingsTab::Devices) {
@@ -960,11 +945,11 @@ fn compute_on_local_page(m : comma_app_state::AppModel) -> Bool {
   }
 }
 
-// (what the page is made again for: whether the host has a compute port, and the workspace it is bound to)
-fn compute_page_key() -> (Bool, String) {
+// (what the page is made again for: whether the host has a compute port)
+fn compute_page_key() -> Bool {
   match compute_port() {
-    Some(p) => (!p.hidden.get(), match p.node.get() { Some(n) => n.binding_workspace_id; None => "" })
-    None => (false, "")
+    Some(p) => !p.hidden.get()
+    None => false
   }
 }
 
@@ -972,9 +957,6 @@ fn compute_page_key() -> (Bool, String) {
 /// Settings › Devices' body: the list, or the page of the computer open (gone from the list: the list again).
 fn devices_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  // (Devices made again (Settings opened, another workspace while it was closed): recovery from before is let go, and
-  // what details were unfolded)
-  compute_recovery_forget()
   device_facts_open.set(("", ""))
   // (another workspace: the page of a computer of the one before is put away)
   let ws_seen = signals::signal(signals::untracked(fn() { m.devices.get().workspace }))
@@ -985,9 +967,6 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
       if was != "" && settings_subpage_now(comma_app_state::SettingsTab::Devices) != None {
         let _ = settings_pop_subpage()
       }
-      // (what was asked of this Mac's sandbox was asked in the workspace before, its recovery too)
-      compute_dismissed()
-      compute_recovery_forget()
     }
   })
   // (coming back to the window reads the computers again (`focus`): the model asks it while Devices shows)
@@ -1006,7 +985,7 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
       }
     }
   })
-  // (leaving this Mac's page closes its Sandbox settings; opening it reads the sandbox again)
+  // (opening this Mac's page reads the sandbox again)
   c.reacts(fn() { settings_subpage_now(comma_app_state::SettingsTab::Devices) }, fn(sub : Option[SettingsSubpage]) -> Unit {
     // (another page: its details fold)
     match sub {
@@ -1018,37 +997,21 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
         if signals::untracked(fn() { compute_on_local_page(m) }) {
           match signals::untracked(compute_port) { Some(p) => (p.refresh)(); None => () }
         }
-      _ => {
-        if signals::untracked(compute_sandbox_open) { set_compute_sandbox_open(false) }
-        compute_recovery_forget()
-      }
+      _ => ()
     }
   })
-  // (no sandbox to show now (signed out, or a computer that cannot host one): its settings close)
-  c.reacts(fn() { compute_page_key().0 }, fn(on : Bool) -> Unit {
-    if !on && signals::untracked(compute_sandbox_open) {
-      set_compute_sandbox_open(false)
-    }
-  }, at_start=false)
-  // (the workspace's workloads: read while the list shows (the core's clock while something prepares), again as the
-  // local node's binding, eligibility, status, request (its kind and deadline), problem or work changes
-  // (useComputeSettingsController `nativeProjectionKey`: this node's state carries no desired flag or operation id of its
-  // own, its request kind, deadline and problem say them); another workspace or account lets go what was open of them)
   c.reacts(fn() { compute_workloads_place(m) }, fn(k : (String, Int)) -> Unit { compute_workloads_open(k.0) })
-  c.reacts(fn() { match compute_port() { Some(p) => match p.node.get() { Some(n) => ((n.binding_workspace_id, n.binding_registration_id, n.eligible, n.status), (n.request_kind, n.deadline_at, n.problem, n.facets)); None => (("", "", false, ""), ("", 0L, "", "")) }; None => (("", "", false, "-"), ("", 0L, "", "")) } }, fn(_k : ((String, String, Bool, String), (String, Int64, String, String))) -> Unit { compute_workloads_refresh() }, at_start=false)
-  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::Devices), m.devices.get(), locale(), compute_page_key(), compute_sandbox_open(), compute_workloads_key(), m.router_ask_failed()) }, fn(v : view::View, k : (Option[SettingsSubpage], comma_app_state::DevicesFeed, comma_i18n::Locale, (Bool, String), Bool, WorkloadsKey, Bool)) -> Unit {
-    let (sub, feed, _, _, sandbox, _, router_failed) = k
+  c.reacts(fn() { match compute_port() { Some(p) => Some(p.state.get().status); None => None } }, fn(_k : Option[LocalSandboxStatus]) -> Unit { compute_workloads_refresh() }, at_start=false)
+  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::Devices), m.devices.get(), locale(), compute_page_key(), compute_workloads_key(), m.router_ask_failed()) }, fn(v : view::View, k : (Option[SettingsSubpage], comma_app_state::DevicesFeed, comma_i18n::Locale, Bool, WorkloadsKey, Bool)) -> Unit {
+    let (sub, feed, _, _, _, router_failed) = k
     match sub { Some(SettingsSubpage::Workload(_)) => return compute_workloads_screen(v, f); _ => () }
     let opened = match sub {
       Some(SettingsSubpage::Device(id)) => device_card_of(feed, id)
       _ => None
     }
-    // (no sandbox to show now: its settings close)
-    let shown = if sandbox { match signals::untracked(compute_port) { Some(p) if !signals::untracked(fn() { p.hidden.get() }) => Some(p); _ => None } } else { None }
-    match (opened, shown) {
-      (Some(r), Some(p)) if device_is_local(feed, r) => compute_sandbox_page(v, compute_port_here(m, p))
-      (Some(r), _) => device_page(v, f, feed, r)
-      (None, _) => devices_list(v, m, feed, router_failed~)
+    match opened {
+      Some(r) => device_page(v, f, feed, r)
+      None => devices_list(v, m, feed, router_failed~)
     }
   })
 }
@@ -1141,8 +1104,6 @@ fn devices_dialogs(f : Frame) -> Unit {
       }, save, hierarchy=if rename { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::Destructive }, disabled=fn() { pending() || (rename && name.text().trim(" \t\r\n").to_string() == "") })
     })
   }, dismiss_while=fn() { !pending() }, close_button=true, close_label=fn() { msg("common_close") })
-  // (this Mac's sandbox: Disconnect, Recover, Restart and repair, and what deletes data confirm first)
-  compute_dialogs(f.layer)
   // (a workload's Rename and Delete)
   compute_workloads_dialogs(f)
 }

@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { Button as AriaButton } from "react-aria-components";
 import { XIcon } from "../icons";
 import { cx, definedProps } from "../utils";
@@ -13,7 +14,7 @@ export const ToastCloseButton = ({ onPress }: { onPress?: () => void }) => (
   <AriaButton
     type="button"
     {...definedProps({ onPress })}
-    aria-label="Dismiss notification"
+    aria-label={useCommaMessages().ui_dismiss_notification()}
     className={toastCloseButton}
   >
     <XIcon className="size-4 shrink-0" />

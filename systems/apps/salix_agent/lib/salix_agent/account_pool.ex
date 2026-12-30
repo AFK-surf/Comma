@@ -1925,6 +1925,23 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
+  @doc """
+  `platform_catalog_models/1` with the wire protocols that the enabled
+  platform API keys serve each model on: `[{model, [protocol]}]`. Reads the
+  bounded page of usable keys once.
+  """
+  @spec platform_catalog_protocols([map()]) :: {:ok, [{map(), [String.t()]}]} | {:error, term()}
+  def platform_catalog_protocols(models) do
+    with {:ok, keys} <- Store.usable_api_keys(@platform) do
+      {:ok,
+       for model <- models,
+           protocols = for(key <- keys, {:ok, _, p} <- [key_route(key, model["id"])], do: p),
+           protocols != [] do
+         {model, Enum.uniq(protocols)}
+       end}
+    end
+  end
+
   # Every enabled platform key that serves the model, in serving order
   # (higher `priority` first, then by id), so a failure before output moves
   # to the next. A gate asks the caller's check (`platform_admit`,
@@ -3471,13 +3488,11 @@ defmodule SalixAgent.AccountPool do
           report_attempt_model_not_found(result, kind, funding, opts, model)
 
           case tag_funding(result, funding) do
-            {:error, meta} = error ->
-              # Keep the first answer that another Profile could not change.
-              tagged = tag_served_route(error, opts)
+            {:error, _meta} = error ->
+              handle_attempt_error(error, opts, rest, calls, started?, identity, last)
 
-              if not started?.() and fail_over?(meta),
-                do: run_attempts(rest, calls, started?, identity, first_error(last, tagged)),
-                else: tagged
+            {:error, {:http, status, _body}, _usage} = error when is_integer(status) ->
+              handle_attempt_error(error, opts, rest, calls, started?, identity, last)
 
             ok ->
               ok
@@ -3595,15 +3610,63 @@ defmodule SalixAgent.AccountPool do
 
   defp tag_meta(result, _key, _value), do: result
 
+  defp handle_attempt_error(error, opts, rest, calls, started?, identity, last) do
+    # Keep the first answer that another Profile could not change.
+    tagged = tag_served_route(error, opts)
+
+    if not started?.() and fail_over?(error),
+      do: run_attempts(rest, calls, started?, identity, first_error(last, tagged)),
+      else: tagged
+  end
+
   # Another Profile helps only when this one could not take the request: its
   # credential, quota or route was refused, or the provider was down. A timeout
   # may have done the work already, and a request error would recur anywhere.
-  defp fail_over?(%{} = meta) do
-    status = meta["status"] || meta[:status]
-    status in [401, 402, 403, 404, 429] or status in [500, 502, 503, 529]
+  defp fail_over?(error) do
+    status = error_status(error)
+
+    status in [401, 402, 403, 404, 429] or status in [500, 502, 503, 529] or
+      model_not_found_400?(error)
   end
 
-  defp fail_over?(_), do: false
+  defp model_not_found_400?(error) do
+    error_status(error) == 400 and
+      (error_failure_class(error) == "model_not_found" or
+         structured_model_not_found?(error_body(error)))
+  end
+
+  defp structured_model_not_found?(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, %{} = decoded} -> structured_model_not_found?(decoded)
+      _ -> false
+    end
+  end
+
+  defp structured_model_not_found?(%{} = payload) do
+    nested = payload["error"] || payload[:error]
+
+    has_model_not_found_field?(payload) or
+      (is_map(nested) and has_model_not_found_field?(nested))
+  end
+
+  defp structured_model_not_found?(_), do: false
+
+  defp has_model_not_found_field?(%{} = map) do
+    Enum.any?(
+      [
+        map["failure_class"] || map[:failure_class],
+        map["code"] || map[:code],
+        map["type"] || map[:type]
+      ],
+      fn
+        value when is_binary(value) ->
+          value |> String.trim() |> String.downcase() == "model_not_found"
+
+        _ ->
+          false
+      end
+    )
+  end
 
   defp tag_funding({:error, %{} = meta}, funding),
     do: {:error, Map.put_new(meta, "funding", compact_funding(funding))}
@@ -4006,12 +4069,12 @@ defmodule SalixAgent.AccountPool do
 
   defp cooldown_ms(_), do: 0
 
-  # Out of fetched candidates after a model-level rejection (403, 404): fetch
-  # the next accounts this request has not tried, since such an account keeps
-  # its rank. Account-level failures keep the bound of one fetch.
+  # Out of fetched candidates after a model-level rejection (403, 404, or
+  # model_not_found): fetch the next accounts this request has not tried, since
+  # such an account keeps its rank. Account-level failures keep the bound of one
+  # fetch.
   defp execute_candidates(tenant, provider, config, [], calls, started?, last, attempts) do
-    model_rejected =
-      match?({:error, meta} when is_map(meta), last) and error_status(elem(last, 1)) in [403, 404]
+    model_rejected = error_status(last) in [403, 404] or model_not_found_400?(last)
 
     case model_rejected and attempts.budget > 0 and attempts.refill.(attempts.tried) do
       [_ | _] = more ->
@@ -4079,114 +4142,33 @@ defmodule SalixAgent.AccountPool do
           result = Log.span("subscription_account_attempt", [], fn -> call.(resolved) end)
 
           case result do
-            {:error, meta} ->
-              status = error_status(meta)
-              recover_auth? = status == 401 and provider in ["codex", "claude"]
+            {:error, _meta} = error ->
+              handle_candidate_error(
+                error,
+                tenant,
+                provider,
+                config,
+                record,
+                rest,
+                calls,
+                started?,
+                received,
+                attempts
+              )
 
-              # Owner decision: a 400, 403 or 404 rejects this model or
-              # request, not the account, so other requests keep it.
-              # Only Codex and Claude have classified refresh authentication failures.
-              # Their 401 responses use recovery. Other providers' 401, and
-              # 402, 429, 5xx and transport failures still cool it down.
-              # A worker that refused before running says nothing of the account,
-              # nor does a failure of this node's worker (`worker_down`,
-              # `worker_unavailable`, `worker_busy`), even after a partial stream.
-              # A stream that the upstream interrupted after it began is
-              # not an account limit. With no other ready account, a cooldown
-              # would only block the retry of the same request.
-              rejected = SystemsRuntime.Atomics.get(received, 2) == 1
-              local = SystemsRuntime.Atomics.get(received, 3) == 1
-
-              sole_interrupted =
-                rest == [] and SystemsRuntime.Atomics.get(received, 4) == 1 and
-                  attempts.refill.(attempts.tried) == []
-
-              unless rejected or local or sole_interrupted or recover_auth? or
-                       status in [400, 403, 404],
-                     do: cool_down(tenant, record)
-
-              # A 403 for every model means the account itself is refused;
-              # each one is logged against the account so that shows.
-              if status == 403, do: Log.emit("subscription_account_forbidden", http_status: 403)
-
-              cond do
-                rejected ->
-                  result
-
-                # A request-level 400 fails the same way on every account.
-                status == 400 ->
-                  result
-
-                SystemsRuntime.Atomics.get(received, 1) == 1 or started?.() ->
-                  Log.emit("subscription_retry_stopped", candidate_count: length(rest))
-                  result
-
-                recover_auth? and record["id"] not in attempts.refreshed and attempts.budget > 0 ->
-                  attempts = %{attempts | refreshed: [record["id"] | attempts.refreshed]}
-
-                  case recover_rejected_credentials(
-                         tenant,
-                         provider,
-                         config,
-                         record,
-                         attempts.catalog_model
-                       ) do
-                    {:ok, renewed, _credentials} ->
-                      execute_candidates(
-                        tenant,
-                        provider,
-                        config,
-                        [renewed | rest],
-                        calls,
-                        started?,
-                        result,
-                        attempts
-                      )
-
-                    _ ->
-                      execute_candidates(
-                        tenant,
-                        provider,
-                        config,
-                        rest,
-                        calls,
-                        started?,
-                        recovery_failure(tenant, provider, record, %{
-                          pin: config["account_pin"],
-                          model: config["model"],
-                          catalog_model: attempts.catalog_model
-                        }),
-                        attempts
-                      )
-                  end
-
-                true ->
-                  result =
-                    if recover_auth? do
-                      if record["id"] in attempts.refreshed, do: require_sign_in(tenant, record)
-
-                      recovery_failure(tenant, provider, record, %{
-                        pin: config["account_pin"],
-                        model: config["model"],
-                        catalog_model: attempts.catalog_model
-                      })
-                    else
-                      result
-                    end
-
-                  Log.emit("subscription_retry_next", candidate_count: length(rest))
-
-                  execute_candidates(
-                    tenant,
-                    provider,
-                    config,
-                    rest,
-                    calls,
-                    started?,
-                    result,
-                    attempts
-                  )
-              end
+            {:error, {:http, status, _body}, _usage} = error when is_integer(status) ->
+              handle_candidate_error(
+                error,
+                tenant,
+                provider,
+                config,
+                record,
+                rest,
+                calls,
+                started?,
+                received,
+                attempts
+              )
 
             _ ->
               tag_meta(result, "model_account_id", record["id"])
@@ -4238,8 +4220,155 @@ defmodule SalixAgent.AccountPool do
     )
   end
 
+  defp handle_candidate_error(
+         error,
+         tenant,
+         provider,
+         config,
+         record,
+         rest,
+         calls,
+         started?,
+         received,
+         attempts
+       ) do
+    status = error_status(error)
+    recover_auth? = status == 401 and provider in ["codex", "claude"]
+
+    # Owner decision: a 400, 403 or 404 rejects this model or
+    # request, not the account, so other requests keep it.
+    # Only Codex and Claude have classified refresh authentication failures.
+    # Their 401 responses use recovery. Other providers' 401, and
+    # 402, 429, 5xx and transport failures still cool it down.
+    # A worker that refused before running says nothing of the account,
+    # nor does a failure of this node's worker (`worker_down`,
+    # `worker_unavailable`, `worker_busy`), even after a partial stream.
+    # A stream that the upstream interrupted after it began is
+    # not an account limit. With no other ready account, a cooldown
+    # would only block the retry of the same request.
+    rejected = SystemsRuntime.Atomics.get(received, 2) == 1
+    local = SystemsRuntime.Atomics.get(received, 3) == 1
+
+    sole_interrupted =
+      rest == [] and SystemsRuntime.Atomics.get(received, 4) == 1 and
+        attempts.refill.(attempts.tried) == []
+
+    unless rejected or local or sole_interrupted or recover_auth? or
+             status in [400, 403, 404],
+           do: cool_down(tenant, record)
+
+    # A 403 for every model means the account itself is refused;
+    # each one is logged against the account so that shows.
+    if status == 403, do: Log.emit("subscription_account_forbidden", http_status: 403)
+
+    cond do
+      rejected ->
+        error
+
+      # A request-level 400 fails the same way on every account.
+      status == 400 and not model_not_found_400?(error) ->
+        error
+
+      # A gateway timeout (504) may have already run upstream; do not replay
+      # on another account in the pool, matching `fail_over?/1`.
+      status == 504 ->
+        error
+
+      SystemsRuntime.Atomics.get(received, 1) == 1 or started?.() ->
+        Log.emit("subscription_retry_stopped", candidate_count: length(rest))
+        error
+
+      recover_auth? and record["id"] not in attempts.refreshed and attempts.budget > 0 ->
+        attempts = %{attempts | refreshed: [record["id"] | attempts.refreshed]}
+
+        case recover_rejected_credentials(
+               tenant,
+               provider,
+               config,
+               record,
+               attempts.catalog_model
+             ) do
+          {:ok, renewed, _credentials} ->
+            execute_candidates(
+              tenant,
+              provider,
+              config,
+              [renewed | rest],
+              calls,
+              started?,
+              error,
+              attempts
+            )
+
+          _ ->
+            execute_candidates(
+              tenant,
+              provider,
+              config,
+              rest,
+              calls,
+              started?,
+              recovery_failure(tenant, provider, record, %{
+                pin: config["account_pin"],
+                model: config["model"],
+                catalog_model: attempts.catalog_model
+              }),
+              attempts
+            )
+        end
+
+      true ->
+        result =
+          if recover_auth? do
+            if record["id"] in attempts.refreshed, do: require_sign_in(tenant, record)
+
+            recovery_failure(tenant, provider, record, %{
+              pin: config["account_pin"],
+              model: config["model"],
+              catalog_model: attempts.catalog_model
+            })
+          else
+            error
+          end
+
+        Log.emit("subscription_retry_next", candidate_count: length(rest))
+
+        execute_candidates(
+          tenant,
+          provider,
+          config,
+          rest,
+          calls,
+          started?,
+          result,
+          attempts
+        )
+    end
+  end
+
+  defp error_status({:error, inner}), do: error_status(inner)
+  defp error_status({:error, inner, _usage}), do: error_status(inner)
+  defp error_status({:http, status, _body}) when is_integer(status), do: status
   defp error_status(%{} = meta), do: meta["status"] || meta[:status]
   defp error_status(_), do: nil
+
+  defp error_body({:error, inner}), do: error_body(inner)
+  defp error_body({:error, inner, _usage}), do: error_body(inner)
+  defp error_body({:http, status, body}) when is_integer(status), do: body
+  defp error_body(%{} = meta), do: meta["body"] || meta[:body]
+  defp error_body(_), do: nil
+
+  defp error_failure_class({:error, inner}), do: error_failure_class(inner)
+  defp error_failure_class({:error, inner, _usage}), do: error_failure_class(inner)
+
+  defp error_failure_class(%{} = meta) do
+    case meta["failure_class"] || meta[:failure_class] do
+      value when is_binary(value) -> value |> String.trim() |> String.downcase()
+      _ -> nil
+    end
+  end
+
+  defp error_failure_class(_), do: nil
 
   defp cool_down(tenant, record) do
     Log.context(

@@ -566,7 +566,7 @@ pub fn home_builtin_widget(key : String, name : String, space : String) -> HomeW
 /// A Loop's widget, as Home places it. Uses the deterministic SHA-256 UUID v5 shared with the server and Web client.
 pub fn home_loop_widget(l : HomeLoopSource, space : String, workspace_id~ : String = "") -> HomeWidget {
   let id = deterministic_home_widget_id(workspace_id, "loop", l.id)
-  HomeWidget::new(id, space, HomeWidgetKind::HomeLoop(l.id, l.scheduled), WidgetSize::Regular, title=l.title)
+  HomeWidget::new(id, space, HomeWidgetKind::HomeLoop(l.id, l.scheduled), WidgetSize::Small, title=l.title)
 }
 
 ///|

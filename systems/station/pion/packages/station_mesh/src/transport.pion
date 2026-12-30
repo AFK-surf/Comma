@@ -1,0 +1,2984 @@
+// Pure Pion `comma/mesh/1` server transport adapter (`StationMeshTransport`).
+//
+// Bridges `comma_mesh` server mode (`mesh.bind(listen=true)`, `mesh.accept`, `mesh.acceptBi`,
+// `mesh.read`, `mesh.write`, `mesh.finish`, `mesh.stop`, `mesh.reset`, `mesh.close`,
+// `mesh.sendStopped`, `mesh.setRelays`, `mesh.salixIn`, `mesh.salixOut`) with multi-connection
+// `MeshServerConn` state machines on a single dedicated event-loop thread.
+//
+// Design invariants:
+// 1. Control vs data plane separation:
+//    - Exclusive process-global owner guard (`active_transport_owner`) owns `comma_mesh`'s singleton
+//      driver lifecycle (`mesh_open` on start, `mesh_close` on shutdown).
+//    - `stopped : AtomicInt` is checked on every loop iteration; `stop()` wakes the gate once via
+//      `fetch_add(1) == 0`, is idempotent, never blocks on a full data queue, and joins the loop.
+//    - Control commands (`ctrl_q`) are unbounded, reliable, strictly ordered, and drained before data.
+//    - Data commands (`data_q`) keep `CompleteRequest`, `PushChunk`, `FinishStream`, and
+//      `ResetStream` in one strict per-stream FIFO with O(1) amortized head-cursor dequeue: only
+//      `PushChunk` counts against `data_queue_cap`, while `CompleteRequest`, `FinishStream`, and
+//      `ResetStream` are O(1)-deduped per stream and exempt from `data_queue_cap` so a full queue
+//      never orphans `Pending` streams or drops FIN/RESET.
+//    - `salix_in_q` is a separate bounded queue drained in batches so datagram bursts cannot starve control.
+//    - `replace_facts` installs/updates new runs before removing old runs and runs `check_admission`
+//      once across all connections after the batch so reconnect `via` swaps never false-kick live SSE.
+//    - `sync_admissions` tracks `admissions.revision()` and `min(admitted_expires_at_ms)` across all
+//      active connections so credential expiry and cross-connection grace expiry never miss live SSE.
+// 2. Per-stream bounded outbound backpressure + `mesh.sendStopped` + disconnect-safe FIN confirmation:
+//    - Each active stream maintains at most one in-flight `mesh.write`/`mesh.finish` op plus a bounded
+//      pending queue (`max_stream_queue_bytes`, `max_stream_queue_chunks`) for streaming responses.
+//      Finite `Buffered` responses slice on demand in `<= 64 KiB` chunks without tripping streaming reset.
+//    - Every accepted stream immediately arms `mesh.sendStopped`; peer `STOP_SENDING` or read/write
+//      errors trigger a single idempotent `mesh.reset` and `MeshServerConn::stream_reset`.
+//    - On `mesh.read` returning `{"end":true}`, a zero-I/O `ConfirmFin` re-read distinguishes genuine
+//      peer FIN from connection-drop stream reclamation (`conn_over`), preventing partial-body delivery.
+//    - Empty-request FINs dropped by `MeshServerConn` are actively reset and reaped so handles never leak.
+
+import "comma_mesh"
+import "json"
+
+/// Default per-stream outbound queue byte limit (1 MiB).
+pub let TRANSPORT_MAX_STREAM_QUEUE_BYTES : Int = 1048576
+/// Default per-stream outbound queue chunk limit.
+pub let TRANSPORT_MAX_STREAM_QUEUE_CHUNKS : Int = 256
+/// Default maximum data commands drained per event-loop turn.
+pub let TRANSPORT_DATA_BATCH_LIMIT : Int = 32
+/// Default bounded data-plane queue capacity (applies to `PushChunk`).
+pub let TRANSPORT_DATA_QUEUE_CAP : Int = 4096
+/// Default bounded inbound request channel capacity.
+pub let TRANSPORT_REQUEST_QUEUE_CAP : Int = 256
+/// Default bounded inbound Salix datagram queue capacity.
+pub let TRANSPORT_SALIX_IN_CAP : Int = 512
+/// Maximum inbound Salix datagrams drained per event-loop turn.
+let TRANSPORT_SALIX_BATCH_LIMIT : Int = 32
+/// Maximum chunk size for on-demand slicing of finite `Buffered` responses.
+let TRANSPORT_WRITE_CHUNK_BYTES : Int = 65536
+/// Maximum `comma_mesh` answers drained per turn before re-checking `stopped` and `ctrl_q`.
+let TRANSPORT_ANSWER_BATCH_LIMIT : Int = 64
+
+/// Process-global single-owner guard protecting `comma_mesh`'s singleton driver gate.
+let active_transport_owner : Mutex[Bool] = Mutex::new(false)
+
+fn try_acquire_transport_owner() -> Bool {
+  active_transport_owner.replace_with(fn(busy : Bool) -> (Bool, Bool) {
+    if busy {
+      (true, false)
+    } else {
+      (true, true)
+    }
+  })
+}
+
+fn release_transport_owner() -> Unit {
+  let _ = active_transport_owner.replace_with(fn(_ : Bool) -> (Bool, Unit) { (false, ()) })
+}
+
+/// Single entry for atomic batch `replace_facts` updates.
+pub struct TransportFactsEntry {
+  pub run_id : Int64
+  pub facts : Option[DeviceMeshFacts]
+  pub host : Option[String]
+}
+
+/// Send-safe authorized HTTP request dispatched from the transport event loop.
+pub struct TransportRequest {
+  pub stream_id : Int64
+  pub peer : String
+  pub admitted : Admitted
+  pub method : String
+  pub path : String
+  pub clean_path : String
+  pub search : String
+  pub headers : ImmArray[(String, String)]
+  pub body : ImmBytes
+  pub host : Option[String]
+  pub pre_allowlist : Bool
+  /// One-shot inbound byte budget lease owned by this request once enqueued.
+  pub budget_lease : InboundBudgetLease
+  /// Set to non-zero by the transport loop if the originating stream/connection was reset or closed.
+  pub cancelled : AtomicInt
+}
+
+pub fn TransportRequest::is_cancelled(self : TransportRequest) -> Bool {
+  self.cancelled.load() != 0
+}
+
+pub fn TransportRequest::release_budget(self : TransportRequest) -> Unit {
+  self.budget_lease.release()
+}
+
+/// Send-safe reply for `StationMeshTransport::complete_request`.
+pub enum TransportReply {
+  Buffered(Int, ImmArray[(String, String)], ImmBytes)
+  /// Streaming reply whose optional `cancel_ch` receives `true` and closes when the stream ends or resets.
+  Streaming(Int, ImmArray[(String, String)], Option[Channel[Bool]])
+  Error(String, String)
+}
+
+/// Configuration for `StationMeshTransport::start`.
+pub struct TransportConfig {
+  /// 32-byte Ed25519 endpoint secret key seed.
+  pub seed : Bytes
+  /// Initial iroh relay URLs (empty for direct/loopback/Salix-only).
+  pub relay_urls : Array[String]
+  /// Accepted ALPNs (defaults to `[MESH_ALPN]` when empty).
+  pub alpns : Array[String]
+  /// Enable Salix custom transport (`mesh.salixIn` / `mesh.salixOut`).
+  pub salix_relay : Bool
+  /// Optional route policy (`"relay-first"` or `""`).
+  pub route_policy : String
+  /// Enable LAN mDNS discovery when relays are configured.
+  pub lookup : Bool
+  /// Whether the device-mesh runs in sandbox `looks` mode.
+  pub looks : Bool
+  /// Sandbox `looks` staleness timeout in ms (defaults to `STALE_MS`).
+  pub stale_ms : Int64
+  /// Initial facts installed before accepting connections.
+  pub initial_facts : Array[TransportFactsEntry]
+  /// Per-stream outbound backpressure byte limit (applies to streaming responses).
+  pub max_stream_queue_bytes : Int
+  /// Per-stream outbound backpressure chunk count limit (applies to streaming responses).
+  pub max_stream_queue_chunks : Int
+  /// Maximum data commands drained per event-loop turn.
+  pub data_batch_limit : Int
+  /// Maximum queued `PushChunk` commands before non-blocking push returns `false`.
+  pub data_queue_cap : Int
+  /// Maximum queued inbound authorized requests before failing closed with 503.
+  pub request_queue_cap : Int
+  /// Maximum buffered HTTP request body size.
+  pub max_body_bytes : Int
+  /// Cross-connection inbound request body total byte budget (defaults to 192 MiB).
+  pub max_inbound_bytes : Int64
+  /// Optional deterministic clock override in ms (`Some(ms)` overrides `clock_now_ms(w)`).
+  pub clock_override : Option[Mutex[Int64]]
+  /// Atomic flag (`!= 0` = station up, `0` = 502 unreachable).
+  pub station_up : AtomicInt
+  /// Atomic flag (`!= 0` = station removed, 410 / close).
+  pub station_removed : AtomicInt
+  /// Path prefixes handled before `looks || !served_to_owner` allowlist (e.g. `["/screens/"]`).
+  pub pre_allowlist_prefixes : Array[String]
+  /// Optional channel receiving outbound Salix datagrams `(peer_hex, data)` from `mesh.salixOut`.
+  pub salix_out_ch : Option[Channel[(String, ImmBytes)]]
+  /// When > 0, stop the transport automatically after admissions stay empty for this many ms.
+  pub idle_stop_ms : Int64
+  /// Optional deterministic notification channel receiving `stream_id` right after `requests_ch.try_send` succeeds.
+  pub on_request_enqueued : Option[Channel[Int64]]
+  /// Optional deterministic notification channel receiving `conn_id` right after a connection closes.
+  pub on_conn_closed : Option[Channel[Int64]]
+}
+
+/// Build a `TransportConfig` for device-mesh serving with safe defaults.
+pub fn TransportConfig::for_device_mesh(seed : Bytes) -> TransportConfig {
+  TransportConfig::{
+    seed,
+    relay_urls: [],
+    alpns: [MESH_ALPN],
+    salix_relay: false,
+    route_policy: "",
+    lookup: false,
+    looks: false,
+    stale_ms: STALE_MS,
+    initial_facts: [],
+    max_stream_queue_bytes: TRANSPORT_MAX_STREAM_QUEUE_BYTES,
+    max_stream_queue_chunks: TRANSPORT_MAX_STREAM_QUEUE_CHUNKS,
+    data_batch_limit: TRANSPORT_DATA_BATCH_LIMIT,
+    data_queue_cap: TRANSPORT_DATA_QUEUE_CAP,
+    request_queue_cap: TRANSPORT_REQUEST_QUEUE_CAP,
+    max_body_bytes: MESH_MAX_BODY_BYTES,
+    max_inbound_bytes: MESH_MAX_INBOUND_BYTES,
+    clock_override: None,
+    station_up: AtomicInt::new(1),
+    station_removed: AtomicInt::new(0),
+    pre_allowlist_prefixes: [],
+    salix_out_ch: None,
+    idle_stop_ms: 0L,
+    on_request_enqueued: None,
+    on_conn_closed: None,
+  }
+}
+
+/// Point-in-time diagnostic snapshot returned by `StationMeshTransport::snapshot`.
+pub struct TransportSnapshot {
+  pub endpoint_id : String
+  pub port : Int
+  pub running : Bool
+  pub active_conns : Int
+  pub active_streams : Int
+  pub pending_ops : Int
+  pub queued_data_cmds : Int
+  pub backpressure_resets : Int
+  pub send_stopped_events : Int
+  pub salix_out_drops : Int
+  pub salix_out_armed : Bool
+  pub synced_relays : ImmArray[String]
+  pub relay_sync_errors : Int
+  pub inbound_bytes_used : Int64
+  pub inbound_bytes_limit : Int64
+}
+
+struct SendFacts {
+  workspace : String
+  workspace_was : ImmArray[String]
+  grant_keys : ImmArray[GrantKey]
+  revocations : ImmArray[Revocation]
+  owner : String
+  relay_urls : ImmArray[String]
+  route_policy : Option[String]
+}
+
+struct SendFactsEntry {
+  run_id : Int64
+  facts : Option[SendFacts]
+  host : Option[String]
+}
+
+struct SendConfig {
+  seed : ImmBytes
+  relay_urls : ImmArray[String]
+  alpns : ImmArray[String]
+  salix_relay : Bool
+  route_policy : String
+  lookup : Bool
+  looks : Bool
+  stale_ms : Int64
+  initial_facts : ImmArray[SendFactsEntry]
+  max_stream_queue_bytes : Int
+  max_stream_queue_chunks : Int
+  data_batch_limit : Int
+  max_body_bytes : Int
+  inbound_budget : InboundByteBudget
+  clock_override : Option[Mutex[Int64]]
+  station_up : AtomicInt
+  station_removed : AtomicInt
+  pre_allowlist_prefixes : ImmArray[String]
+  salix_out_ch : Option[Channel[(String, ImmBytes)]]
+  idle_stop_ms : Int64
+  on_request_enqueued : Option[Channel[Int64]]
+  on_conn_closed : Option[Channel[Int64]]
+}
+
+struct ExecAnswer {
+  id : Int64
+  json_text : String
+  error : String
+  bytes : Option[ImmBytes]
+}
+
+fn to_send_facts(f : DeviceMeshFacts) -> SendFacts {
+  SendFacts::{
+    workspace: f.workspace,
+    workspace_was: f.workspace_was.to_imm(),
+    grant_keys: f.grant_keys.to_imm(),
+    revocations: f.revocations.to_imm(),
+    owner: f.owner,
+    relay_urls: f.relay_urls.to_imm(),
+    route_policy: f.route_policy,
+  }
+}
+
+fn from_send_facts(f : SendFacts) -> DeviceMeshFacts {
+  let ws_was : Array[String] = []
+  for s in f.workspace_was {
+    ws_was.push(s)
+  }
+  let gks : Array[GrantKey] = []
+  for k in f.grant_keys {
+    gks.push(k)
+  }
+  let revs : Array[Revocation] = []
+  for r in f.revocations {
+    revs.push(r)
+  }
+  let relays : Array[String] = []
+  for u in f.relay_urls {
+    relays.push(u)
+  }
+  DeviceMeshFacts::{
+    workspace: f.workspace,
+    workspace_was: ws_was,
+    grant_keys: gks,
+    revocations: revs,
+    owner: f.owner,
+    relay_urls: relays,
+    route_policy: f.route_policy,
+  }
+}
+
+fn to_send_entries(entries : Array[TransportFactsEntry]) -> ImmArray[SendFactsEntry] {
+  let out : Array[SendFactsEntry] = []
+  for e in entries {
+    let f = match e.facts {
+      Some(v) => Some(to_send_facts(v))
+      None => None
+    }
+    out.push(SendFactsEntry::{ run_id: e.run_id, facts: f, host: e.host })
+  }
+  out.to_imm()
+}
+
+fn imm_headers_to_array(headers : ImmArray[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for h in headers {
+    out.push(h)
+  }
+  out
+}
+
+enum CtrlCmd {
+  ReplaceFacts(ImmArray[SendFactsEntry], Bool, Option[Channel[Bool]])
+  SetFacts(Int64, Option[SendFacts], Option[String], Option[Channel[Bool]])
+  DropRun(Int64, Int64, Option[Channel[Bool]])
+  SetRelays(ImmArray[String], Channel[Result[Unit, String]])
+  KickConn(Int64, Int, String, Option[Channel[Bool]])
+  KickPeer(String, Int, String, Option[Channel[Bool]])
+  CheckAdmissions(Option[Channel[Bool]])
+  Snapshot(Channel[TransportSnapshot])
+  ControlStreamIds(Channel[ImmArray[Int64]])
+  ExecOp(Int64, String, String, Option[ImmBytes], Channel[ExecAnswer])
+  CancelExec(Int64)
+}
+
+enum DataCmd {
+  CompleteRequest(Int64, TransportReply)
+  PushChunk(Int64, ImmBytes, Option[Channel[Bool]])
+  FinishStream(Int64)
+  ResetStream(Int64)
+}
+
+struct CtrlQueue {
+  mut closed : Bool
+  mut items : Array[CtrlCmd]
+}
+
+struct DataQueue {
+  mut closed : Bool
+  mut head : Int
+  mut chunk_count : Int
+  mut items : Array[DataCmd]
+  pending_complete_sids : Map[Int64, Bool]
+  pending_finish_sids : Map[Int64, Bool]
+  pending_reset_sids : Map[Int64, Bool]
+}
+
+struct SalixInQueue {
+  mut closed : Bool
+  mut head : Int
+  mut items : Array[(String, ImmBytes)]
+}
+
+/// Bounded capacity of `PendingCancelQueue` before coalescing into a full waiter-table sweep (P1-7).
+let TRANSPORT_MAX_PENDING_CANCELS : Int = 256
+
+/// Batch of cancelled stream IDs drained from `StationMeshTransport`.
+/// When `sweep_all` is `true`, more than `TRANSPORT_MAX_PENDING_CANCELS` cancellations occurred
+/// between drains, so the consumer must sweep its bounded waiter table for `req.cancelled != 0`.
+pub struct PendingCancelBatch {
+  pub stream_ids : Array[Int64]
+  pub sweep_all : Bool
+}
+
+struct PendingCancelQueue {
+  mut closed : Bool
+  mut overflowed : Bool
+  mut items : Array[Int64]
+}
+
+fn push_pending_cancel(q_mu : Mutex[PendingCancelQueue], wake : Channel[Unit], sid : Int64) -> Unit {
+  let mut pushed = false
+  q_mu.with_lock(fn(q : PendingCancelQueue) -> Unit {
+    if !q.closed {
+      if q.items.length() < TRANSPORT_MAX_PENDING_CANCELS {
+        q.items.push(sid)
+      } else {
+        q.overflowed = true
+      }
+      pushed = true
+    }
+  })
+  if pushed {
+    let _ = wake.try_send(())
+  }
+}
+
+fn close_pending_cancels(q_mu : Mutex[PendingCancelQueue], wake : Channel[Unit]) -> Unit {
+  q_mu.with_lock(fn(q : PendingCancelQueue) -> Unit {
+    q.closed = true
+  })
+  wake.close()
+}
+
+enum OutItem {
+  Chunk(Bytes, Option[Channel[Bool]])
+  /// Finite buffered body sliced on demand in `<= TRANSPORT_WRITE_CHUNK_BYTES` pieces.
+  Buffered(Bytes, Int)
+  Finish
+}
+
+struct TransportStream {
+  stream_id : Int64
+  conn_id : Int64
+  mut read_op : Int64
+  mut send_stopped_op : Int64
+  mut write_op : Int64
+  mut write_op_is_finish : Bool
+  mut write_op_ack : Option[Channel[Bool]]
+  mut out_q : Array[OutItem]
+  mut out_bytes : Int
+  mut finish_queued : Bool
+  mut read_done : Bool
+  mut closed : Bool
+}
+
+struct TransportConn {
+  conn_id : Int64
+  peer : String
+  core : MeshServerConn
+  mut accept_bi_op : Int64
+  mut closed_op : Int64
+  streams : Map[Int64, TransportStream]
+  mut closed : Bool
+}
+
+enum OpKind {
+  AcceptConn
+  SalixOut
+  AcceptBi(Int64)
+  ConnClosed(Int64)
+  StreamRead(Int64, Int64)
+  ConfirmFin(Int64, Int64)
+  StreamWrite(Int64, Int64)
+  StreamSendStopped(Int64, Int64)
+  SetRelays(ImmArray[String], Option[Channel[Result[Unit, String]]])
+  ExecPassthrough(Int64, Channel[ExecAnswer])
+}
+
+struct StartOutcome {
+  ok : Bool
+  endpoint_id : String
+  port : Int
+  error : MeshError
+}
+
+/// Multi-connection `comma/mesh/1` server transport adapter backed by `comma_mesh`.
+pub struct StationMeshTransport {
+  pub endpoint_id : String
+  pub port : Int
+  stopped : AtomicInt
+  next_exec_id : AtomicInt
+  ctrl_q : Mutex[CtrlQueue]
+  data_q : Mutex[DataQueue]
+  salix_in_q : Mutex[SalixInQueue]
+  data_queue_cap : Int
+  requests_ch : Channel[TransportRequest]
+  pending_cancel_q : Mutex[PendingCancelQueue]
+  pending_cancel_wake : Channel[Unit]
+  done_ch : Channel[Bool]
+  inbound_budget : InboundByteBudget
+}
+
+fn j_id(id : Int64) -> json::Json {
+  json::Json::obj([("id", json::Json::Int(id))])
+}
+
+fn j_id_code(id : Int64, code : Int) -> json::Json {
+  json::Json::obj([("id", json::Json::Int(id)), ("code", json::Json::Int(code.to_int64()))])
+}
+
+fn j_close_conn(id : Int64, code : Int, reason : String) -> json::Json {
+  json::Json::obj([
+    ("id", json::Json::Int(id)),
+    ("code", json::Json::Int(code.to_int64())),
+    ("reason", json::Json::Str(reason)),
+  ])
+}
+
+fn j_answer_int64(a : comma_mesh::MeshAnswer, key : String) -> Int64 {
+  match a.json.get(key) {
+    Some(json::Json::Int(n)) => n
+    _ => -1L
+  }
+}
+
+fn j_answer_str(a : comma_mesh::MeshAnswer, key : String) -> String {
+  match a.json.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn j_answer_is_end(a : comma_mesh::MeshAnswer) -> Bool {
+  a.json.get("end") is Some(json::Json::Bool(true))
+}
+
+fn j_bind_server_args(cfg : SendConfig) -> json::Json {
+  let urls : Array[json::Json] = []
+  for r in cfg.relay_urls {
+    urls.push(json::Json::Str(r))
+  }
+  let alpns : Array[json::Json] = []
+  if cfg.alpns.length() == 0 {
+    alpns.push(json::Json::Str(MESH_ALPN))
+  } else {
+    for a in cfg.alpns {
+      alpns.push(json::Json::Str(a))
+    }
+  }
+  let fields : Array[(String, json::Json)] = [
+    ("listen", json::Json::Bool(true)),
+    ("alpns", json::Json::Array(alpns)),
+    ("relayUrls", json::Json::Array(urls)),
+    ("salixRelay", json::Json::Bool(cfg.salix_relay)),
+  ]
+  if cfg.route_policy != "" {
+    fields.push(("routePolicy", json::Json::Str(cfg.route_policy)))
+  }
+  if cfg.lookup {
+    fields.push(("lookup", json::Json::Bool(true)))
+  }
+  json::Json::obj(fields)
+}
+
+fn signal_ack(ack : Option[Channel[Bool]], ok : Bool) -> Unit {
+  match ack {
+    Some(ch) => {
+      let _ = ch.try_send(ok)
+      ch.close()
+    }
+    None => ()
+  }
+}
+
+fn signal_relay_res(ch : Channel[Result[Unit, String]], res : Result[Unit, String]) -> Unit {
+  let _ = ch.try_send(res)
+  ch.close()
+}
+
+fn cleanup_dropped_reply(reply : TransportReply) -> Unit {
+  match reply {
+    TransportReply::Streaming(_, _, cancel_ch) => signal_ack(cancel_ch, true)
+    _ => ()
+  }
+}
+
+fn transport_reply_to_server_reply(reply : TransportReply) -> ServerReply {
+  match reply {
+    TransportReply::Buffered(status, headers, body) => ServerReply::Buffered(status, imm_headers_to_array(headers), body.to_bytes())
+    TransportReply::Streaming(status, headers, cancel_ch) => {
+      ServerReply::Streaming(status, imm_headers_to_array(headers), fn() -> Unit { signal_ack(cancel_ch, true) })
+    }
+    TransportReply::Error(code, msg) => ServerReply::Error(code, msg)
+  }
+}
+
+fn has_prefix(path : String, prefixes : ImmArray[String]) -> Bool {
+  let (clean, _) = split_path_query(path)
+  for p in prefixes {
+    if p != "" {
+      if p.ends_with("/") {
+        if clean.starts_with(p) {
+          return true
+        }
+      } else if clean == p || clean.starts_with(p + "/") {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn dispatch_to_channel(
+  req : HandledRequest,
+  pre_allowlist : Bool,
+  ch : Channel[TransportRequest],
+  pending_flags : Map[Int64, AtomicInt],
+  on_enqueued : Option[Channel[Int64]],
+) -> ServerReply {
+  let lease = req.budget_lease.claim()
+  let cancelled = req.cancel_flag
+  let tr_req = TransportRequest::{
+    stream_id: req.stream_id,
+    peer: req.peer,
+    admitted: req.admitted,
+    method: req.method,
+    path: req.path,
+    clean_path: req.clean_path,
+    search: req.search,
+    headers: req.headers.to_imm(),
+    body: req.body,
+    host: req.host,
+    pre_allowlist,
+    budget_lease: lease,
+    cancelled,
+  }
+  if ch.try_send(tr_req) == Ok(true) {
+    pending_flags.set(req.stream_id, cancelled)
+    match on_enqueued {
+      Some(notify) => {
+        let _ = notify.try_send(req.stream_id)
+      }
+      None => ()
+    }
+    ServerReply::Pending
+  } else {
+    lease.release()
+    json_reply(503, "server busy")
+  }
+}
+
+struct LoopState {
+  w : World
+  caller : comma_mesh::MeshCaller
+  endpoint_handle : Int64
+  endpoint_id : String
+  port : Int
+  cfg : SendConfig
+  admissions : DeviceMeshAdmissions
+  requests_ch : Channel[TransportRequest]
+  pending_cancel_q : Mutex[PendingCancelQueue]
+  pending_cancel_wake : Channel[Unit]
+  pending_cancel_flags : Map[Int64, AtomicInt]
+  stopped : AtomicInt
+  ctrl_q : Mutex[CtrlQueue]
+  data_q : Mutex[DataQueue]
+  salix_in_q : Mutex[SalixInQueue]
+  conns : Map[Int64, TransportConn]
+  stream_to_conn : Map[Int64, Int64]
+  ops : Map[Int64, OpKind]
+  /// Maps active `exec_id -> driver_op_id` so `CancelExec` cancels in-flight driver ops reliably.
+  exec_ops : Map[Int64, Int64]
+  mut accept_op : Int64
+  mut salix_out_op : Int64
+  mut salix_out_closed : Bool
+  mut salix_out_drops : Int
+  mut last_checked_rev : Int64
+  mut synced_relays : Array[String]
+  mut pending_relays : Option[Array[String]]
+  mut pending_relays_op : Int64
+  mut relay_sync_errors : Int
+  mut idle_deadline_ms : Option[Int64]
+  mut backpressure_resets : Int
+  mut send_stopped_events : Int
+}
+
+fn LoopState::now_ms(self : LoopState) -> Int64 {
+  match self.cfg.clock_override {
+    Some(mu) => {
+      let mut t = 0L
+      mu.with_lock(fn(v : Int64) -> Unit { t = v })
+      t
+    }
+    None => clock_now_ms(self.w)
+  }
+}
+
+fn LoopState::make_policy(self : LoopState) -> ServerPolicy {
+  let up_flag = self.cfg.station_up
+  let removed_flag = self.cfg.station_removed
+  let prefixes = self.cfg.pre_allowlist_prefixes
+  let req_ch = self.requests_ch
+  let pending_flags = self.pending_cancel_flags
+  let on_enq = self.cfg.on_request_enqueued
+  let base = device_server_policy(
+    self.admissions,
+    fn() -> Bool { up_flag.load() != 0 },
+    fn(req : HandledRequest) -> ServerReply { dispatch_to_channel(req, false, req_ch, pending_flags, on_enq) },
+  )
+  ServerPolicy::{
+    ..base,
+    station_removed: fn() -> Bool { removed_flag.load() != 0 },
+    is_pre_allowlist_path: fn(_method : String, path : String) -> Bool { has_prefix(path, prefixes) },
+    before_allowlist: fn(req : HandledRequest) -> Option[ServerReply] {
+      if has_prefix(req.path, prefixes) {
+        Some(dispatch_to_channel(req, true, req_ch, pending_flags, on_enq))
+      } else {
+        None
+      }
+    },
+    max_body_bytes: self.cfg.max_body_bytes,
+    inbound_budget: Some(self.cfg.inbound_budget),
+  }
+}
+
+fn LoopState::start_op(self : LoopState, op : String, args : json::Json, bytes : Option[Bytes], kind : OpKind) -> Int64 {
+  let id = self.caller.start(op, args, bytes)
+  self.ops.set(id, kind)
+  id
+}
+
+fn LoopState::cancel_op(self : LoopState, op_id : Int64) -> Unit {
+  if op_id != 0L {
+    let _ = self.ops.remove(op_id)
+    self.caller.cancel(op_id)
+  }
+}
+
+fn LoopState::fire_and_forget(self : LoopState, op : String, args : json::Json, bytes : Option[Bytes]) -> Unit {
+  let id = self.caller.start(op, args, bytes)
+  self.caller.forget(id)
+}
+
+fn LoopState::arm_accept(self : LoopState) -> Unit {
+  if self.accept_op == 0L && self.stopped.load() == 0 {
+    self.accept_op = self.start_op("mesh.accept", j_id(self.endpoint_handle), None, OpKind::AcceptConn)
+  }
+}
+
+fn LoopState::arm_salix_out(self : LoopState) -> Unit {
+  if self.cfg.salix_relay && !self.salix_out_closed && self.salix_out_op == 0L && self.stopped.load() == 0 {
+    self.salix_out_op = self.start_op("mesh.salixOut", j_id(self.endpoint_handle), None, OpKind::SalixOut)
+  }
+}
+
+fn LoopState::arm_accept_bi(self : LoopState, conn : TransportConn) -> Unit {
+  if !conn.closed && conn.accept_bi_op == 0L && self.stopped.load() == 0 {
+    conn.accept_bi_op = self.start_op("mesh.acceptBi", j_id(conn.conn_id), None, OpKind::AcceptBi(conn.conn_id))
+  }
+}
+
+fn LoopState::arm_stream_read(self : LoopState, st : TransportStream) -> Unit {
+  if !st.closed && !st.read_done && st.read_op == 0L && self.stopped.load() == 0 {
+    st.read_op = self.start_op("mesh.read", j_id(st.stream_id), None, OpKind::StreamRead(st.conn_id, st.stream_id))
+  }
+}
+
+fn LoopState::arm_stream_send_stopped(self : LoopState, st : TransportStream) -> Unit {
+  if !st.closed && st.send_stopped_op == 0L && self.stopped.load() == 0 {
+    st.send_stopped_op = self.start_op(
+      "mesh.sendStopped",
+      j_id(st.stream_id),
+      None,
+      OpKind::StreamSendStopped(st.conn_id, st.stream_id),
+    )
+  }
+}
+
+fn LoopState::cancel_stream_ops(self : LoopState, st : TransportStream) -> Unit {
+  if st.read_op != 0L {
+    self.cancel_op(st.read_op)
+    st.read_op = 0L
+  }
+  if st.send_stopped_op != 0L {
+    self.cancel_op(st.send_stopped_op)
+    st.send_stopped_op = 0L
+  }
+  if st.write_op != 0L {
+    self.cancel_op(st.write_op)
+    st.write_op = 0L
+    st.write_op_is_finish = false
+  }
+}
+
+fn LoopState::remove_stream(self : LoopState, conn : TransportConn, st : TransportStream) -> Unit {
+  st.closed = true
+  let inflight_ack = st.write_op_ack
+  st.write_op_ack = None
+  signal_ack(inflight_ack, false)
+  let pending_out = st.out_q
+  st.out_q = []
+  st.out_bytes = 0
+  for item in pending_out {
+    match item {
+      OutItem::Chunk(_, ack_opt) => signal_ack(ack_opt, false)
+      _ => ()
+    }
+  }
+  self.cancel_stream_ops(st)
+  match self.pending_cancel_flags.get(st.stream_id) {
+    Some(flag) => {
+      let _ = self.pending_cancel_flags.remove(st.stream_id)
+      flag.store(1)
+      push_pending_cancel(self.pending_cancel_q, self.pending_cancel_wake, st.stream_id)
+    }
+    None => ()
+  }
+  let _ = conn.streams.remove(st.stream_id)
+  let _ = self.stream_to_conn.remove(st.stream_id)
+}
+
+fn LoopState::maybe_reap_stream(self : LoopState, conn : TransportConn, st : TransportStream) -> Unit {
+  if !st.closed && st.read_done && st.finish_queued && st.write_op == 0L && st.out_q.length() == 0 {
+    self.remove_stream(conn, st)
+  }
+}
+
+fn LoopState::fail_close_stream(self : LoopState, conn_id : Int64, stream_id : Int64, reset_code : Int, send_reset : Bool) -> Unit {
+  let conn = match self.conns.get(conn_id) {
+    Some(c) => c
+    None => return
+  }
+  match conn.streams.get(stream_id) {
+    Some(st) => {
+      if st.closed {
+        return
+      }
+      self.remove_stream(conn, st)
+    }
+    None => ()
+  }
+  if send_reset && !conn.closed {
+    self.fire_and_forget("mesh.reset", j_id_code(stream_id, reset_code), None)
+  }
+  if !conn.closed {
+    conn.core.stream_reset(stream_id)
+    self.drain_actions(conn)
+  }
+}
+
+fn LoopState::pump_stream_write(self : LoopState, st : TransportStream) -> Unit {
+  if st.closed || st.write_op != 0L || st.out_q.length() == 0 || self.stopped.load() != 0 {
+    return
+  }
+  match st.out_q[0] {
+    OutItem::Chunk(bytes, ack_opt) => {
+      let _ = st.out_q.remove(0)
+      st.out_bytes = st.out_bytes - bytes.length()
+      if st.out_bytes < 0 {
+        st.out_bytes = 0
+      }
+      st.write_op_is_finish = false
+      st.write_op_ack = ack_opt
+      st.write_op = self.start_op("mesh.write", j_id(st.stream_id), Some(bytes), OpKind::StreamWrite(st.conn_id, st.stream_id))
+    }
+    OutItem::Buffered(bytes, off) => {
+      let total = bytes.length()
+      let rem = total - off
+      let step = if rem < TRANSPORT_WRITE_CHUNK_BYTES { rem } else { TRANSPORT_WRITE_CHUNK_BYTES }
+      let end = off + step
+      let slice = if off == 0 && end == total { bytes } else { bytes.slice(off, end) }
+      if end >= total {
+        let _ = st.out_q.remove(0)
+      } else {
+        st.out_q[0] = OutItem::Buffered(bytes, end)
+      }
+      st.out_bytes = st.out_bytes - slice.length()
+      if st.out_bytes < 0 {
+        st.out_bytes = 0
+      }
+      st.write_op_is_finish = false
+      st.write_op_ack = None
+      st.write_op = self.start_op("mesh.write", j_id(st.stream_id), Some(slice), OpKind::StreamWrite(st.conn_id, st.stream_id))
+    }
+    OutItem::Finish => {
+      let _ = st.out_q.remove(0)
+      st.write_op_is_finish = true
+      st.write_op_ack = None
+      st.write_op = self.start_op("mesh.finish", j_id(st.stream_id), None, OpKind::StreamWrite(st.conn_id, st.stream_id))
+    }
+  }
+}
+
+fn LoopState::close_conn(
+  self : LoopState,
+  conn_id : Int64,
+  code : Int,
+  reason : String,
+  notify_core : Bool,
+  send_close : Bool,
+) -> Unit {
+  let conn = match self.conns.get(conn_id) {
+    Some(c) => c
+    None => return
+  }
+  if conn.closed {
+    return
+  }
+  conn.closed = true
+  if conn.accept_bi_op != 0L {
+    self.cancel_op(conn.accept_bi_op)
+    conn.accept_bi_op = 0L
+  }
+  if conn.closed_op != 0L {
+    self.cancel_op(conn.closed_op)
+    conn.closed_op = 0L
+  }
+  let sids = conn.streams.keys()
+  for sid in sids {
+    match conn.streams.get(sid) {
+      Some(st) => self.remove_stream(conn, st)
+      None => ()
+    }
+  }
+  let _ = self.conns.remove(conn_id)
+  if notify_core {
+    conn.core.connection_closed()
+    let _ = conn.core.take_actions()
+  }
+  if send_close {
+    self.fire_and_forget("mesh.close", j_close_conn(conn_id, code, reason), None)
+  }
+  match self.cfg.on_conn_closed {
+    Some(notify) => {
+      let _ = notify.try_send(conn_id)
+    }
+    None => ()
+  }
+}
+
+fn LoopState::drain_actions(self : LoopState, conn : TransportConn) -> Unit {
+  self.drain_actions_with_chunk_ack(conn, None)
+}
+
+fn LoopState::drain_actions_with_chunk_ack(
+  self : LoopState,
+  conn : TransportConn,
+  chunk_ack : Option[(Int64, Channel[Bool])],
+) -> Unit {
+  let mut pending_ack = chunk_ack
+  let actions = conn.core.take_actions()
+  for act in actions {
+    if conn.closed {
+      break
+    }
+    match act {
+      ServerAction::SendBytes(stream_id, bytes) => {
+        if bytes.length() == 0 {
+          continue
+        }
+        let mut item_ack : Option[Channel[Bool]] = None
+        match pending_ack {
+          Some((ack_sid, ch)) if ack_sid == stream_id => {
+            item_ack = Some(ch)
+            pending_ack = None
+          }
+          _ => ()
+        }
+        match conn.streams.get(stream_id) {
+          Some(st) if !st.closed && !st.finish_queued => {
+            // Finite buffered responses (already removed from `core.requests`) enqueue one
+            // `OutItem::Buffered(bytes, 0)` and slice on demand in `pump_stream_write` without
+            // triggering streaming backpressure suicide. Active streaming responses and control
+            // streams strictly enforce per-stream backpressure caps.
+            let is_finite_buffered = !conn.core.is_control_stream(stream_id) && !conn.core.has_request(stream_id)
+            if is_finite_buffered {
+              signal_ack(item_ack, false)
+              st.out_q.push(OutItem::Buffered(bytes, 0))
+              st.out_bytes = st.out_bytes + bytes.length()
+              self.pump_stream_write(st)
+            } else if st.out_q.length() >= self.cfg.max_stream_queue_chunks ||
+            st.out_bytes + bytes.length() > self.cfg.max_stream_queue_bytes {
+              self.backpressure_resets = self.backpressure_resets + 1
+              self.fail_close_stream(conn.conn_id, stream_id, MESH_STREAM_CANCELLED, true)
+              signal_ack(item_ack, false)
+            } else {
+              st.out_q.push(OutItem::Chunk(bytes, item_ack))
+              st.out_bytes = st.out_bytes + bytes.length()
+              self.pump_stream_write(st)
+            }
+          }
+          _ => signal_ack(item_ack, false)
+        }
+      }
+      ServerAction::FinishStream(stream_id) => {
+        match conn.streams.get(stream_id) {
+          Some(st) if !st.closed && !st.finish_queued => {
+            st.finish_queued = true
+            st.out_q.push(OutItem::Finish)
+            self.pump_stream_write(st)
+          }
+          _ => ()
+        }
+      }
+      ServerAction::ResetStream(stream_id, code) => {
+        match conn.streams.get(stream_id) {
+          Some(st) => self.remove_stream(conn, st)
+          None => ()
+        }
+        self.fire_and_forget("mesh.reset", j_id_code(stream_id, code), None)
+      }
+      ServerAction::StopRecv(stream_id, code) => {
+        match conn.streams.get(stream_id) {
+          Some(st) if !st.closed => {
+            st.read_done = true
+            if st.read_op != 0L {
+              self.cancel_op(st.read_op)
+              st.read_op = 0L
+            }
+            self.fire_and_forget("mesh.stop", j_id_code(stream_id, code), None)
+            self.maybe_reap_stream(conn, st)
+          }
+          _ => ()
+        }
+      }
+      ServerAction::CloseConn(code, reason) => {
+        self.close_conn(conn.conn_id, code, reason, false, true)
+        break
+      }
+    }
+  }
+  match pending_ack {
+    Some((_, ch)) => signal_ack(Some(ch), false)
+    None => ()
+  }
+}
+
+fn LoopState::check_all_admissions(self : LoopState, now_ms : Int64) -> Unit {
+  let cids = self.conns.keys()
+  for cid in cids {
+    match self.conns.get(cid) {
+      Some(conn) if !conn.closed => {
+        let _ = conn.core.check_admission(now_ms)
+        self.drain_actions(conn)
+      }
+      _ => ()
+    }
+  }
+  self.last_checked_rev = self.admissions.revision()
+}
+
+fn LoopState::has_expired_conn(self : LoopState, now_ms : Int64) -> Bool {
+  for cid in self.conns.keys() {
+    match self.conns.get(cid) {
+      Some(conn) if !conn.closed => {
+        match conn.core.admitted_expires_at_ms() {
+          Some(exp_ms) if exp_ms <= now_ms => return true
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn LoopState::sync_relays_if_changed(self : LoopState) -> Unit {
+  let want = self.admissions.relays()
+  match self.pending_relays {
+    Some(pend) if pend == want => return
+    None if want == self.synced_relays => return
+    _ => ()
+  }
+  let want_imm = want.to_imm()
+  self.pending_relays = Some(want)
+  let arr : Array[json::Json] = []
+  for u in want_imm {
+    arr.push(json::Json::Str(u))
+  }
+  let args = json::Json::obj([
+    ("id", json::Json::Int(self.endpoint_handle)),
+    ("relayUrls", json::Json::Array(arr)),
+  ])
+  self.pending_relays_op = self.start_op("mesh.setRelays", args, None, OpKind::SetRelays(want_imm, None))
+}
+
+fn LoopState::sync_idle_deadline(self : LoopState, now_ms : Int64) -> Unit {
+  if self.cfg.idle_stop_ms <= 0L {
+    return
+  }
+  if self.admissions.active() {
+    self.idle_deadline_ms = None
+    return
+  }
+  match self.idle_deadline_ms {
+    None => self.idle_deadline_ms = Some(now_ms + self.cfg.idle_stop_ms)
+    Some(deadline) =>
+    if now_ms >= deadline {
+      self.stopped.store(1)
+    }
+  }
+}
+
+/// Advance admissions timers and re-check all active connections whenever either the admissions
+/// revision changed (including via another connection's `admit()`/`holds()` internal `step()`)
+/// or any active connection's credential `exp` reached `now_ms`.
+fn LoopState::sync_admissions(self : LoopState, now_ms : Int64) -> Unit {
+  let expired = self.admissions.step(now_ms)
+  let rev_changed = self.admissions.revision() != self.last_checked_rev
+  if expired || rev_changed || self.has_expired_conn(now_ms) {
+    self.check_all_admissions(now_ms)
+  }
+  if expired || rev_changed {
+    self.sync_relays_if_changed()
+  }
+}
+
+fn LoopState::next_admission_deadline_ms(self : LoopState) -> Option[Int64] {
+  let mut earliest = self.admissions.next_deadline_ms()
+  match self.idle_deadline_ms {
+    Some(d) => {
+      earliest = match earliest {
+        Some(cur) if cur <= d => Some(cur)
+        _ => Some(d)
+      }
+    }
+    None => ()
+  }
+  for cid in self.conns.keys() {
+    match self.conns.get(cid) {
+      Some(conn) if !conn.closed => {
+        match conn.core.admitted_expires_at_ms() {
+          Some(exp_ms) => {
+            earliest = match earliest {
+              Some(cur) if cur <= exp_ms => Some(cur)
+              _ => Some(exp_ms)
+            }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  earliest
+}
+
+fn LoopState::active_stream_count(self : LoopState) -> Int {
+  let mut count = 0
+  for cid in self.conns.keys() {
+    match self.conns.get(cid) {
+      Some(conn) if !conn.closed => count = count + conn.streams.length()
+      _ => ()
+    }
+  }
+  count
+}
+
+fn LoopState::queued_data_count(self : LoopState) -> Int {
+  let mut n = 0
+  self.data_q.with_lock(fn(q : DataQueue) -> Unit { n = q.items.length() - q.head })
+  n
+}
+
+fn LoopState::handle_ctrl(self : LoopState, cmd : CtrlCmd, now_ms : Int64) -> Unit {
+  match cmd {
+    CtrlCmd::ReplaceFacts(entries, remove_others, ack) => {
+      let existing : Array[Int64] = []
+      if remove_others {
+        for id in self.admissions.run_order {
+          existing.push(id)
+        }
+      }
+      // Pass 1: install/update all active runs first so reconnect `via` replacements never create a gap.
+      for entry in entries {
+        match entry.facts {
+          Some(f) => self.admissions.set(entry.run_id, Some(from_send_facts(f)), entry.host, now_ms)
+          None => ()
+        }
+      }
+      // Pass 2: remove explicitly cleared runs.
+      for entry in entries {
+        if entry.facts is None {
+          self.admissions.set(entry.run_id, None, None, now_ms)
+        }
+      }
+      // Pass 3: if `remove_others`, drop any prior run not present in `entries`.
+      if remove_others {
+        let kept_ids : Array[Int64] = []
+        for entry in entries {
+          kept_ids.push(entry.run_id)
+        }
+        for old_id in existing {
+          if !kept_ids.contains(old_id) {
+            self.admissions.set(old_id, None, None, now_ms)
+          }
+        }
+      }
+      // Pass 4: check admissions once across all connections after the full atomic batch.
+      self.check_all_admissions(now_ms)
+      self.sync_relays_if_changed()
+      self.sync_idle_deadline(now_ms)
+      signal_ack(ack, true)
+    }
+    CtrlCmd::SetFacts(run_id, facts, host, ack) => {
+      let decoded = match facts {
+        Some(f) => Some(from_send_facts(f))
+        None => None
+      }
+      self.admissions.set(run_id, decoded, host, now_ms)
+      self.check_all_admissions(now_ms)
+      self.sync_relays_if_changed()
+      self.sync_idle_deadline(now_ms)
+      signal_ack(ack, true)
+    }
+    CtrlCmd::DropRun(run_id, grace_ms, ack) => {
+      self.admissions.dropped(run_id, grace_ms, now_ms)
+      self.check_all_admissions(now_ms)
+      self.sync_relays_if_changed()
+      self.sync_idle_deadline(now_ms)
+      signal_ack(ack, true)
+    }
+    CtrlCmd::SetRelays(urls, ch) => {
+      let arr : Array[json::Json] = []
+      let next_relays : Array[String] = []
+      for u in urls {
+        arr.push(json::Json::Str(u))
+        next_relays.push(u)
+      }
+      self.pending_relays = Some(next_relays)
+      let args = json::Json::obj([
+        ("id", json::Json::Int(self.endpoint_handle)),
+        ("relayUrls", json::Json::Array(arr)),
+      ])
+      self.pending_relays_op = self.start_op("mesh.setRelays", args, None, OpKind::SetRelays(urls, Some(ch)))
+    }
+    CtrlCmd::KickConn(conn_id, code, reason, ack) => {
+      self.close_conn(conn_id, code, reason, true, true)
+      signal_ack(ack, true)
+    }
+    CtrlCmd::KickPeer(peer, code, reason, ack) => {
+      let cids = self.conns.keys()
+      for cid in cids {
+        match self.conns.get(cid) {
+          Some(c) if !c.closed && c.peer == peer => self.close_conn(cid, code, reason, true, true)
+          _ => ()
+        }
+      }
+      signal_ack(ack, true)
+    }
+    CtrlCmd::CheckAdmissions(ack) => {
+      let _ = self.admissions.step(now_ms)
+      self.check_all_admissions(now_ms)
+      self.sync_relays_if_changed()
+      self.sync_idle_deadline(now_ms)
+      signal_ack(ack, true)
+    }
+    CtrlCmd::Snapshot(ch) => {
+      let snap = TransportSnapshot::{
+        endpoint_id: self.endpoint_id,
+        port: self.port,
+        running: self.stopped.load() == 0,
+        active_conns: self.conns.length(),
+        active_streams: self.active_stream_count(),
+        pending_ops: self.ops.length(),
+        queued_data_cmds: self.queued_data_count(),
+        backpressure_resets: self.backpressure_resets,
+        send_stopped_events: self.send_stopped_events,
+        salix_out_drops: self.salix_out_drops,
+        salix_out_armed: self.salix_out_op != 0L && !self.salix_out_closed,
+        synced_relays: self.synced_relays.to_imm(),
+        relay_sync_errors: self.relay_sync_errors,
+        inbound_bytes_used: self.cfg.inbound_budget.used(),
+        inbound_bytes_limit: self.cfg.inbound_budget.limit(),
+      }
+      let _ = ch.try_send(snap)
+      ch.close()
+    }
+    CtrlCmd::ControlStreamIds(ch) => {
+      let ids : Array[Int64] = []
+      for cid in self.conns.keys() {
+        match self.conns.get(cid) {
+          Some(c) if !c.closed => {
+            match c.core.control_stream {
+              Some(sid) => ids.push(sid)
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      let _ = ch.try_send(ids.to_imm())
+      ch.close()
+    }
+    CtrlCmd::ExecOp(exec_id, op, args_text, bytes, ch) => {
+      let args = json::parse(args_text).unwrap_or(json::Json::Null)
+      let raw = match bytes {
+        Some(b) => Some(b.to_bytes())
+        None => None
+      }
+      let op_id = self.start_op(op, args, raw, OpKind::ExecPassthrough(exec_id, ch))
+      self.exec_ops.set(exec_id, op_id)
+    }
+    CtrlCmd::CancelExec(exec_id) => {
+      match self.exec_ops.get(exec_id) {
+        Some(op_id) => {
+          let _ = self.exec_ops.remove(exec_id)
+          match self.ops.get(op_id) {
+            Some(OpKind::ExecPassthrough(_, ch)) => ch.close()
+            _ => ()
+          }
+          self.cancel_op(op_id)
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn LoopState::handle_data(self : LoopState, cmd : DataCmd) -> Unit {
+  match cmd {
+    DataCmd::CompleteRequest(stream_id, reply) => {
+      let _ = self.pending_cancel_flags.remove(stream_id)
+      match self.stream_to_conn.get(stream_id) {
+        Some(conn_id) => match self.conns.get(conn_id) {
+          Some(conn) if !conn.closed => {
+            let _ = conn.core.complete_request(stream_id, transport_reply_to_server_reply(reply))
+            self.drain_actions(conn)
+          }
+          _ => cleanup_dropped_reply(reply)
+        }
+        None => cleanup_dropped_reply(reply)
+      }
+    }
+    DataCmd::PushChunk(stream_id, chunk, ack_opt) => {
+      match self.stream_to_conn.get(stream_id) {
+        Some(conn_id) => match self.conns.get(conn_id) {
+          Some(conn) if !conn.closed => {
+            match conn.streams.get(stream_id) {
+              Some(st) if !st.closed && !st.finish_queued => {
+                let bytes = chunk.to_bytes()
+                if conn.core.push_stream_chunk(stream_id, bytes) {
+                  if bytes.length() == 0 {
+                    signal_ack(ack_opt, true)
+                  } else {
+                    let pending_ack = match ack_opt {
+                      Some(ch) => Some((stream_id, ch))
+                      None => None
+                    }
+                    self.drain_actions_with_chunk_ack(conn, pending_ack)
+                  }
+                } else {
+                  signal_ack(ack_opt, false)
+                }
+              }
+              _ => signal_ack(ack_opt, false)
+            }
+          }
+          _ => signal_ack(ack_opt, false)
+        }
+        None => signal_ack(ack_opt, false)
+      }
+    }
+    DataCmd::FinishStream(stream_id) => {
+      match self.stream_to_conn.get(stream_id) {
+        Some(conn_id) => match self.conns.get(conn_id) {
+          Some(conn) if !conn.closed => {
+            if conn.core.finish_stream(stream_id) {
+              self.drain_actions(conn)
+            }
+          }
+          _ => ()
+        }
+        None => ()
+      }
+    }
+    DataCmd::ResetStream(stream_id) => {
+      match self.stream_to_conn.get(stream_id) {
+        Some(conn_id) => match self.conns.get(conn_id) {
+          Some(conn) if !conn.closed && !conn.core.is_control_stream(stream_id) => {
+            self.fail_close_stream(conn.conn_id, stream_id, MESH_STREAM_CANCELLED, true)
+          }
+          _ => ()
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn LoopState::handle_answer(self : LoopState, ans : comma_mesh::MeshAnswer, now_ms : Int64) -> Unit {
+  let kind = match self.ops.get(ans.id) {
+    Some(k) => {
+      let _ = self.ops.remove(ans.id)
+      k
+    }
+    None => return
+  }
+  match kind {
+    OpKind::AcceptConn => {
+      if self.accept_op == ans.id {
+        self.accept_op = 0L
+      }
+      if self.stopped.load() != 0 {
+        return
+      }
+      if ans.error != "" || j_answer_is_end(ans) {
+        // Listening endpoint or driver closed: exit cleanly.
+        self.stopped.store(1)
+        return
+      }
+      let conn_id = j_answer_int64(ans, "id")
+      let remote = j_answer_str(ans, "remote")
+      if conn_id >= 0L {
+        let core = MeshServerConn::new(remote, self.make_policy())
+        let conn = TransportConn::{
+          conn_id,
+          peer: remote,
+          core,
+          accept_bi_op: 0L,
+          closed_op: 0L,
+          streams: Map::new(),
+          closed: false,
+        }
+        self.conns.set(conn_id, conn)
+        conn.closed_op = self.start_op("mesh.closed", j_id(conn_id), None, OpKind::ConnClosed(conn_id))
+        self.arm_accept_bi(conn)
+      }
+      self.arm_accept()
+    }
+    OpKind::SalixOut => {
+      if self.salix_out_op == ans.id {
+        self.salix_out_op = 0L
+      }
+      if self.stopped.load() != 0 || ans.error != "" || j_answer_is_end(ans) {
+        return
+      }
+      let peer = j_answer_str(ans, "peer")
+      match (self.cfg.salix_out_ch, ans.bytes) {
+        (Some(ch), Some(data)) => {
+          // Pion `Channel::try_send` contract:
+          // - `Ok(true)`: delivered
+          // - `Err(())`: channel full but still open (drop datagram and keep polling)
+          // - `Ok(false)`: channel closed (stop arming `mesh.salixOut`)
+          match ch.try_send((peer, data.to_imm())) {
+            Ok(true) => ()
+            Err(_) => self.salix_out_drops = self.salix_out_drops + 1
+            Ok(false) => {
+              self.salix_out_closed = true
+              return
+            }
+          }
+        }
+        _ => ()
+      }
+      self.arm_salix_out()
+    }
+    OpKind::AcceptBi(conn_id) => {
+      let conn = match self.conns.get(conn_id) {
+        Some(c) if !c.closed && c.accept_bi_op == ans.id => c
+        _ => return
+      }
+      conn.accept_bi_op = 0L
+      if ans.error != "" || j_answer_is_end(ans) {
+        return
+      }
+      let stream_id = j_answer_int64(ans, "id")
+      if stream_id >= 0L {
+        let st = TransportStream::{
+          stream_id,
+          conn_id,
+          read_op: 0L,
+          send_stopped_op: 0L,
+          write_op: 0L,
+          write_op_is_finish: false,
+          write_op_ack: None,
+          out_q: [],
+          out_bytes: 0,
+          finish_queued: false,
+          read_done: false,
+          closed: false,
+        }
+        conn.streams.set(stream_id, st)
+        self.stream_to_conn.set(stream_id, conn_id)
+        conn.core.accept_stream(stream_id)
+        self.drain_actions(conn)
+        if !conn.closed {
+          match conn.streams.get(stream_id) {
+            Some(live_st) if !live_st.closed => {
+              self.arm_stream_read(live_st)
+              self.arm_stream_send_stopped(live_st)
+            }
+            _ => ()
+          }
+        }
+      }
+      self.arm_accept_bi(conn)
+    }
+    OpKind::ConnClosed(conn_id) => {
+      match self.conns.get(conn_id) {
+        Some(conn) if !conn.closed && conn.closed_op == ans.id => {
+          conn.closed_op = 0L
+          self.close_conn(conn_id, 0, "", true, false)
+        }
+        _ => ()
+      }
+    }
+    OpKind::StreamRead(conn_id, stream_id) => {
+      let conn = match self.conns.get(conn_id) {
+        Some(c) if !c.closed => c
+        _ => return
+      }
+      let st = match conn.streams.get(stream_id) {
+        Some(s) if !s.closed && s.read_op == ans.id => s
+        _ => return
+      }
+      st.read_op = 0L
+      if ans.error != "" {
+        self.fail_close_stream(conn_id, stream_id, MESH_STREAM_CANCELLED, true)
+        return
+      }
+      if j_answer_is_end(ans) {
+        // Distinguish genuine peer FIN from `conn_over` stream reclamation via a zero-I/O
+        // follow-up `mesh.read`: a live FIN stream immediately returns `{"end":true}`, whereas
+        // a dropped connection's reclaimed stream returns `error: "no handle ..."`.
+        st.read_op = self.start_op("mesh.read", j_id(stream_id), None, OpKind::ConfirmFin(conn_id, stream_id))
+        return
+      }
+      let chunk = ans.bytes.unwrap_or(Bytes::new(0))
+      conn.core.stream_data(stream_id, chunk, false, now_ms)
+      self.drain_actions(conn)
+      if !conn.closed {
+        match conn.streams.get(stream_id) {
+          Some(live_st) if !live_st.closed => {
+            if !live_st.read_done {
+              self.arm_stream_read(live_st)
+            } else {
+              self.maybe_reap_stream(conn, live_st)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    OpKind::ConfirmFin(conn_id, stream_id) => {
+      let conn = match self.conns.get(conn_id) {
+        Some(c) if !c.closed => c
+        _ => return
+      }
+      let st = match conn.streams.get(stream_id) {
+        Some(s) if !s.closed && s.read_op == ans.id => s
+        _ => return
+      }
+      st.read_op = 0L
+      if ans.error != "" {
+        // Connection dropped before real FIN: discard stream without delivering partial body.
+        self.fail_close_stream(conn_id, stream_id, MESH_STREAM_CANCELLED, false)
+        return
+      }
+      st.read_done = true
+      conn.core.stream_data(stream_id, Bytes::new(0), true, now_ms)
+      self.drain_actions(conn)
+      if !conn.closed {
+        match conn.streams.get(stream_id) {
+          Some(live_st) if !live_st.closed => {
+            // Empty request FIN silently dropped by `MeshServerConn`: actively reset and reap.
+            if !conn.core.is_control_stream(stream_id) &&
+            !live_st.finish_queued &&
+            !conn.core.has_request(stream_id) {
+              self.remove_stream(conn, live_st)
+              self.fire_and_forget("mesh.reset", j_id_code(stream_id, MESH_STREAM_CANCELLED), None)
+            } else {
+              self.maybe_reap_stream(conn, live_st)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    OpKind::StreamWrite(conn_id, stream_id) => {
+      let conn = match self.conns.get(conn_id) {
+        Some(c) if !c.closed => c
+        _ => return
+      }
+      let st = match conn.streams.get(stream_id) {
+        Some(s) if !s.closed && s.write_op == ans.id => s
+        _ => return
+      }
+      let was_finish = st.write_op_is_finish
+      st.write_op = 0L
+      st.write_op_is_finish = false
+      if ans.error != "" {
+        self.fail_close_stream(conn_id, stream_id, MESH_STREAM_CANCELLED, true)
+        return
+      }
+      let write_ack = st.write_op_ack
+      st.write_op_ack = None
+      signal_ack(write_ack, true)
+      if was_finish {
+        if st.send_stopped_op != 0L {
+          self.cancel_op(st.send_stopped_op)
+          st.send_stopped_op = 0L
+        }
+        self.maybe_reap_stream(conn, st)
+      } else {
+        self.pump_stream_write(st)
+      }
+    }
+    OpKind::StreamSendStopped(conn_id, stream_id) => {
+      let conn = match self.conns.get(conn_id) {
+        Some(c) if !c.closed => c
+        _ => return
+      }
+      let st = match conn.streams.get(stream_id) {
+        Some(s) if !s.closed && s.send_stopped_op == ans.id => s
+        _ => return
+      }
+      st.send_stopped_op = 0L
+      if ans.error != "" {
+        self.send_stopped_events = self.send_stopped_events + 1
+        self.fail_close_stream(conn_id, stream_id, MESH_STREAM_CANCELLED, true)
+      } else {
+        self.maybe_reap_stream(conn, st)
+      }
+    }
+    OpKind::SetRelays(target_urls, ch_opt) => {
+      let is_latest = ans.id == self.pending_relays_op
+      if is_latest {
+        self.pending_relays = None
+        self.pending_relays_op = 0L
+      }
+      if ans.error == "" {
+        if is_latest {
+          let committed : Array[String] = []
+          for u in target_urls {
+            committed.push(u)
+          }
+          self.synced_relays = committed
+        }
+        match ch_opt {
+          Some(ch) => signal_relay_res(ch, Ok(()))
+          None => ()
+        }
+      } else {
+        self.relay_sync_errors = self.relay_sync_errors + 1
+        match ch_opt {
+          Some(ch) => signal_relay_res(ch, Err(ans.error))
+          None => ()
+        }
+      }
+    }
+    OpKind::ExecPassthrough(exec_id, ch) => {
+      let _ = self.exec_ops.remove(exec_id)
+      let json_text = match json::stringify(ans.json) {
+        Ok(s) => s
+        Err(_) => "null"
+      }
+      let imm_bytes = match ans.bytes {
+        Some(b) => Some(b.to_imm())
+        None => None
+      }
+      let _ = ch.try_send(ExecAnswer::{ id: ans.id, json_text, error: ans.error, bytes: imm_bytes })
+      ch.close()
+    }
+  }
+}
+
+fn fail_ctrl_cmd(cmd : CtrlCmd) -> Unit {
+  match cmd {
+    CtrlCmd::ReplaceFacts(_, _, ack)
+    | CtrlCmd::SetFacts(_, _, _, ack)
+    | CtrlCmd::DropRun(_, _, ack)
+    | CtrlCmd::KickConn(_, _, _, ack)
+    | CtrlCmd::KickPeer(_, _, _, ack)
+    | CtrlCmd::CheckAdmissions(ack) => signal_ack(ack, false)
+    CtrlCmd::SetRelays(_, ch) => signal_relay_res(ch, Err("transport stopped"))
+    CtrlCmd::Snapshot(ch) => ch.close()
+    CtrlCmd::ControlStreamIds(ch) => ch.close()
+    CtrlCmd::ExecOp(_, _, _, _, ch) => ch.close()
+    CtrlCmd::CancelExec(_) => ()
+  }
+}
+
+fn LoopState::drain_ctrl_queue(self : LoopState, now_ms : Int64) -> Unit {
+  let cmds : ImmArray[CtrlCmd] = self.ctrl_q.replace_with(fn(q : CtrlQueue) -> (CtrlQueue, ImmArray[CtrlCmd]) {
+    let taken = q.items.to_imm()
+    (CtrlQueue::{ closed: q.closed, items: [] }, taken)
+  })
+  for cmd in cmds {
+    if self.stopped.load() != 0 {
+      fail_ctrl_cmd(cmd)
+      continue
+    }
+    self.handle_ctrl(cmd, now_ms)
+  }
+}
+
+fn LoopState::drain_salix_in_batch(self : LoopState) -> Bool {
+  let limit = TRANSPORT_SALIX_BATCH_LIMIT
+  let (batch, has_more) : (ImmArray[(String, ImmBytes)], Bool) = self.salix_in_q.with_lock(
+    fn(q : SalixInQueue) -> (ImmArray[(String, ImmBytes)], Bool) {
+      let avail = q.items.length() - q.head
+      if avail <= 0 {
+        q.head = 0
+        q.items.clear()
+        return ([].to_imm(), false)
+      }
+      let take = if avail < limit { avail } else { limit }
+      let taken_arr : Array[(String, ImmBytes)] = []
+      for i in 0..<take {
+        taken_arr.push(q.items[q.head + i])
+      }
+      q.head = q.head + take
+      if q.head >= q.items.length() {
+        q.head = 0
+        q.items.clear()
+        return (taken_arr.to_imm(), false)
+      }
+      if q.head >= 256 && q.head * 2 >= q.items.length() {
+        let rest_arr : Array[(String, ImmBytes)] = []
+        for i in q.head..<q.items.length() {
+          rest_arr.push(q.items[i])
+        }
+        q.items = move rest_arr
+        q.head = 0
+      }
+      (taken_arr.to_imm(), true)
+    },
+  )
+  for pkt in batch {
+    if self.stopped.load() != 0 {
+      break
+    }
+    let args = json::Json::obj([
+      ("id", json::Json::Int(self.endpoint_handle)),
+      ("peer", json::Json::Str(pkt.0)),
+    ])
+    self.fire_and_forget("mesh.salixIn", args, Some(pkt.1.to_bytes()))
+  }
+  has_more
+}
+
+fn LoopState::drain_data_batch(self : LoopState) -> Bool {
+  let limit = self.cfg.data_batch_limit
+  let (batch, has_more) : (ImmArray[DataCmd], Bool) = self.data_q.with_lock(
+    fn(q : DataQueue) -> (ImmArray[DataCmd], Bool) {
+      let avail = q.items.length() - q.head
+      if avail <= 0 {
+        q.head = 0
+        q.chunk_count = 0
+        q.items.clear()
+        q.pending_complete_sids.clear()
+        q.pending_finish_sids.clear()
+        q.pending_reset_sids.clear()
+        return ([].to_imm(), false)
+      }
+      let take = if avail < limit { avail } else { limit }
+      let taken_arr : Array[DataCmd] = []
+      for i in 0..<take {
+        let item = q.items[q.head + i]
+        match item {
+          DataCmd::CompleteRequest(sid, _) => {
+            let _ = q.pending_complete_sids.remove(sid)
+          }
+          DataCmd::PushChunk(_, _, _) => {
+            if q.chunk_count > 0 {
+              q.chunk_count = q.chunk_count - 1
+            }
+          }
+          DataCmd::FinishStream(sid) => {
+            let _ = q.pending_finish_sids.remove(sid)
+          }
+          DataCmd::ResetStream(sid) => {
+            let _ = q.pending_reset_sids.remove(sid)
+          }
+        }
+        taken_arr.push(item)
+      }
+      q.head = q.head + take
+      if q.head >= q.items.length() {
+        q.head = 0
+        q.items.clear()
+        return (taken_arr.to_imm(), false)
+      }
+      if q.head >= 256 && q.head * 2 >= q.items.length() {
+        let rest_arr : Array[DataCmd] = []
+        for i in q.head..<q.items.length() {
+          rest_arr.push(q.items[i])
+        }
+        q.items = move rest_arr
+        q.head = 0
+      }
+      (taken_arr.to_imm(), true)
+    },
+  )
+  for cmd in batch {
+    if self.stopped.load() != 0 {
+      match cmd {
+        DataCmd::CompleteRequest(_, reply) => cleanup_dropped_reply(reply)
+        DataCmd::PushChunk(_, _, ack_opt) => signal_ack(ack_opt, false)
+        _ => ()
+      }
+      continue
+    }
+    self.handle_data(cmd)
+  }
+  has_more
+}
+
+fn LoopState::has_pending_ctrl(self : LoopState) -> Bool {
+  let mut any = false
+  self.ctrl_q.with_lock(fn(q : CtrlQueue) -> Unit { any = q.items.length() > 0 })
+  any
+}
+
+fn LoopState::shutdown(self : LoopState) -> Unit {
+  if self.accept_op != 0L {
+    self.cancel_op(self.accept_op)
+    self.accept_op = 0L
+  }
+  if self.salix_out_op != 0L {
+    self.cancel_op(self.salix_out_op)
+    self.salix_out_op = 0L
+  }
+  let cids = self.conns.keys()
+  for cid in cids {
+    self.close_conn(cid, MESH_CLOSE_DONE, "shutdown", true, true)
+  }
+  // Fail/close any remaining passthrough or ack ops so no external caller ever hangs.
+  for op_id in self.ops.keys() {
+    match self.ops.get(op_id) {
+      Some(OpKind::SetRelays(_, Some(ch))) => signal_relay_res(ch, Err("transport stopped"))
+      Some(OpKind::ExecPassthrough(_, ch)) => ch.close()
+      _ => ()
+    }
+    self.caller.cancel(op_id)
+  }
+  self.ops.clear()
+  self.exec_ops.clear()
+  // Atomically close and drain ctrl_q so no late caller can enqueue an unclosed channel.
+  let rem_ctrl : ImmArray[CtrlCmd] = self.ctrl_q.replace_with(fn(q : CtrlQueue) -> (CtrlQueue, ImmArray[CtrlCmd]) {
+    let taken = q.items.to_imm()
+    (CtrlQueue::{ closed: true, items: [] }, taken)
+  })
+  for cmd in rem_ctrl {
+    fail_ctrl_cmd(cmd)
+  }
+  // Atomically close and drain data_q, cleaning up any unexecuted Streaming replies.
+  let rem_data : ImmArray[DataCmd] = self.data_q.with_lock(fn(q : DataQueue) -> ImmArray[DataCmd] {
+    q.closed = true
+    let out : Array[DataCmd] = []
+    for i in q.head..<q.items.length() {
+      out.push(q.items[i])
+    }
+    q.head = 0
+    q.chunk_count = 0
+    q.items.clear()
+    q.pending_complete_sids.clear()
+    q.pending_finish_sids.clear()
+    q.pending_reset_sids.clear()
+    out.to_imm()
+  })
+  for cmd in rem_data {
+    match cmd {
+      DataCmd::CompleteRequest(_, reply) => cleanup_dropped_reply(reply)
+      DataCmd::PushChunk(_, _, ack_opt) => signal_ack(ack_opt, false)
+      _ => ()
+    }
+  }
+  // Atomically close and clear salix_in_q.
+  self.salix_in_q.with_lock(fn(q : SalixInQueue) -> Unit {
+    q.closed = true
+    q.head = 0
+    q.items.clear()
+  })
+  let rem_pending_sids = self.pending_cancel_flags.keys()
+  for sid in rem_pending_sids {
+    match self.pending_cancel_flags.get(sid) {
+      Some(flag) => {
+        flag.store(1)
+        push_pending_cancel(self.pending_cancel_q, self.pending_cancel_wake, sid)
+      }
+      None => ()
+    }
+  }
+  self.pending_cancel_flags.clear()
+  self.requests_ch.close()
+  close_pending_cancels(self.pending_cancel_q, self.pending_cancel_wake)
+  while true {
+    match self.requests_ch.try_recv() {
+      Ok(Some(req)) => req.release_budget()
+      _ => break
+    }
+  }
+  match self.cfg.salix_out_ch {
+    Some(ch) => ch.close()
+    None => ()
+  }
+  self.fire_and_forget("mesh.endpointClose", j_id(self.endpoint_handle), None)
+  comma_mesh::mesh_close()
+}
+
+fn LoopState::run(self : LoopState) -> Unit {
+  self.arm_accept()
+  self.arm_salix_out()
+  while self.stopped.load() == 0 {
+    let now_ms = self.now_ms()
+    // 1. Advance admission timers and re-check on revision bump or credential expiry.
+    self.sync_admissions(now_ms)
+    if self.stopped.load() != 0 {
+      break
+    }
+    // 2. Always drain control plane first (unbounded, reliable, never starved).
+    self.drain_ctrl_queue(now_ms)
+    if self.stopped.load() != 0 {
+      break
+    }
+    // 3. Drain bounded batches from salix_in_q and data_q (strict FIFO for CompleteRequest/PushChunk/FinishStream).
+    let more_salix = self.drain_salix_in_batch()
+    let more_data = self.drain_data_batch()
+    if self.stopped.load() != 0 {
+      break
+    }
+    // 4. Re-sync admissions and evaluate idle auto-stop AFTER ctrl_q has drained.
+    let post_now = self.now_ms()
+    self.sync_admissions(post_now)
+    self.sync_idle_deadline(post_now)
+    if self.stopped.load() != 0 {
+      break
+    }
+    // 5. Compute wait timeout from queued work, admissions deadlines, and active conn expiries.
+    let wait_ms = if more_data || more_salix || self.has_pending_ctrl() {
+      0
+    } else {
+      match self.next_admission_deadline_ms() {
+        Some(deadline) => {
+          let left = deadline - self.now_ms()
+          if left <= 0L {
+            0
+          } else if left > 5000L {
+            5000
+          } else {
+            left.to_int()
+          }
+        }
+        None => -1
+      }
+    }
+    if self.stopped.load() != 0 {
+      break
+    }
+    // 6. Wait for next `comma_mesh` answer or wakeup, then drain up to `TRANSPORT_ANSWER_BATCH_LIMIT`.
+    let first = self.caller.next_or_woken(fn(id : Int64) -> Bool { self.ops.get(id) is Some(_) }, wait_ms)
+    match first {
+      Some(ans) => {
+        self.handle_answer(ans, self.now_ms())
+        let mut drained = 1
+        while drained < TRANSPORT_ANSWER_BATCH_LIMIT && self.stopped.load() == 0 && !self.has_pending_ctrl() {
+          match self.caller.next_or_woken(fn(id : Int64) -> Bool { self.ops.get(id) is Some(_) }, 0) {
+            Some(next_ans) => {
+              self.handle_answer(next_ans, self.now_ms())
+              drained = drained + 1
+            }
+            None => break
+          }
+        }
+        // Catch cross-connection internal `step()` triggered during `admit()`/`holds()` in answer handling.
+        if self.stopped.load() == 0 {
+          self.sync_admissions(self.now_ms())
+        }
+      }
+      None => ()
+    }
+  }
+  self.shutdown()
+}
+
+fn run_transport_thread(
+  w : World,
+  cfg : SendConfig,
+  requests_ch : Channel[TransportRequest],
+  pending_cancel_q : Mutex[PendingCancelQueue],
+  pending_cancel_wake : Channel[Unit],
+  stopped : AtomicInt,
+  ctrl_q : Mutex[CtrlQueue],
+  data_q : Mutex[DataQueue],
+  salix_in_q : Mutex[SalixInQueue],
+  ready_ch : Channel[StartOutcome],
+  done_ch : Channel[Bool],
+) -> Unit {
+  scope(w, fn(own : Scope) -> Unit {
+    if !comma_mesh::mesh_open(w, own) {
+      requests_ch.close()
+      close_pending_cancels(pending_cancel_q, pending_cancel_wake)
+      let _ = ready_ch.try_send(StartOutcome::{
+        ok: false,
+        endpoint_id: "",
+        port: 0,
+        error: MeshError::new("mesh_open_failed", "failed to start comma_mesh driver"),
+      })
+      ready_ch.close()
+      return
+    }
+    let admissions = DeviceMeshAdmissions::new(cfg.looks, cfg.stale_ms)
+    let init_now = match cfg.clock_override {
+      Some(mu) => {
+        let mut t = 0L
+        mu.with_lock(fn(v : Int64) -> Unit { t = v })
+        t
+      }
+      None => clock_now_ms(w)
+    }
+    for entry in cfg.initial_facts {
+      match entry.facts {
+        Some(f) => admissions.set(entry.run_id, Some(from_send_facts(f)), entry.host, init_now)
+        None => ()
+      }
+    }
+    let caller = comma_mesh::MeshCaller::new()
+    match caller.call("mesh.bind", j_bind_server_args(cfg), bytes=Some(cfg.seed.to_bytes()), timeout_ms=10000) {
+      Err(e) => {
+        requests_ch.close()
+        close_pending_cancels(pending_cancel_q, pending_cancel_wake)
+        comma_mesh::mesh_close()
+        let _ = ready_ch.try_send(StartOutcome::{
+          ok: false,
+          endpoint_id: "",
+          port: 0,
+          error: MeshError::new(e.code, e.message),
+        })
+        ready_ch.close()
+      }
+      Ok(ans) => {
+        let ep_handle = j_answer_int64(ans, "id")
+        let ep_id = j_answer_str(ans, "endpoint")
+        let ep_port = j_answer_int64(ans, "port").to_int()
+        let init_rev = admissions.revision()
+        let init_relays : Array[String] = []
+        for u in cfg.relay_urls {
+          init_relays.push(u)
+        }
+        let state = LoopState::{
+          w,
+          caller,
+          endpoint_handle: ep_handle,
+          endpoint_id: ep_id,
+          port: ep_port,
+          cfg,
+          admissions,
+          requests_ch,
+          pending_cancel_q,
+          pending_cancel_wake,
+          pending_cancel_flags: Map::new(),
+          stopped,
+          ctrl_q,
+          data_q,
+          salix_in_q,
+          conns: Map::new(),
+          stream_to_conn: Map::new(),
+          ops: Map::new(),
+          exec_ops: Map::new(),
+          accept_op: 0L,
+          salix_out_op: 0L,
+          salix_out_closed: false,
+          salix_out_drops: 0,
+          last_checked_rev: init_rev,
+          synced_relays: init_relays,
+          pending_relays: None,
+          pending_relays_op: 0L,
+          relay_sync_errors: 0,
+          idle_deadline_ms: None,
+          backpressure_resets: 0,
+          send_stopped_events: 0,
+        }
+        let _ = ready_ch.try_send(StartOutcome::{
+          ok: true,
+          endpoint_id: ep_id,
+          port: ep_port,
+          error: MeshError::new("", ""),
+        })
+        ready_ch.close()
+        state.run()
+      }
+    }
+  })
+  release_transport_owner()
+  done_ch.close()
+}
+
+/// Start a listening `StationMeshTransport` as the exclusive owner of `comma_mesh` server mode.
+pub fn StationMeshTransport::start(
+  w : World,
+  s : Scope,
+  config : TransportConfig,
+) -> Result[StationMeshTransport, MeshError] {
+  if config.seed.length() != 32 {
+    return Err(MeshError::new("invalid_seed", "endpoint seed must be 32 bytes"))
+  }
+  if !try_acquire_transport_owner() {
+    return Err(MeshError::new("already_running", "StationMeshTransport already running"))
+  }
+  let stopped = AtomicInt::new(0)
+  let next_exec_id = AtomicInt::new(1)
+  let ctrl_q : Mutex[CtrlQueue] = Mutex::new(CtrlQueue::{ closed: false, items: [] })
+  let data_q : Mutex[DataQueue] = Mutex::new(DataQueue::{
+    closed: false,
+    head: 0,
+    chunk_count: 0,
+    items: [],
+    pending_complete_sids: Map::new(),
+    pending_finish_sids: Map::new(),
+    pending_reset_sids: Map::new(),
+  })
+  let salix_in_q : Mutex[SalixInQueue] = Mutex::new(SalixInQueue::{ closed: false, head: 0, items: [] })
+  let data_queue_cap = if config.data_queue_cap > 0 { config.data_queue_cap } else { TRANSPORT_DATA_QUEUE_CAP }
+  let req_cap = if config.request_queue_cap > 0 { config.request_queue_cap } else { TRANSPORT_REQUEST_QUEUE_CAP }
+  let requests_ch : Channel[TransportRequest] = Channel::new(req_cap)
+  let pending_cancel_q : Mutex[PendingCancelQueue] = Mutex::new(PendingCancelQueue::{
+    closed: false,
+    overflowed: false,
+    items: [],
+  })
+  let pending_cancel_wake : Channel[Unit] = Channel::new(1)
+  let done_ch : Channel[Bool] = Channel::new(1)
+  let ready_ch : Channel[StartOutcome] = Channel::new(1)
+  let inbound_limit = if config.max_inbound_bytes > 0L { config.max_inbound_bytes } else { MESH_MAX_INBOUND_BYTES }
+  let inbound_budget = InboundByteBudget::new(inbound_limit)
+  let send_cfg = SendConfig::{
+    seed: config.seed.to_imm(),
+    relay_urls: config.relay_urls.to_imm(),
+    alpns: config.alpns.to_imm(),
+    salix_relay: config.salix_relay,
+    route_policy: config.route_policy,
+    lookup: config.lookup,
+    looks: config.looks,
+    stale_ms: if config.stale_ms > 0L { config.stale_ms } else { STALE_MS },
+    initial_facts: to_send_entries(config.initial_facts),
+    max_stream_queue_bytes: if config.max_stream_queue_bytes > 0 {
+      config.max_stream_queue_bytes
+    } else {
+      TRANSPORT_MAX_STREAM_QUEUE_BYTES
+    },
+    max_stream_queue_chunks: if config.max_stream_queue_chunks > 0 {
+      config.max_stream_queue_chunks
+    } else {
+      TRANSPORT_MAX_STREAM_QUEUE_CHUNKS
+    },
+    data_batch_limit: if config.data_batch_limit > 0 { config.data_batch_limit } else { TRANSPORT_DATA_BATCH_LIMIT },
+    max_body_bytes: if config.max_body_bytes > 0 { config.max_body_bytes } else { MESH_MAX_BODY_BYTES },
+    inbound_budget,
+    clock_override: config.clock_override,
+    station_up: config.station_up,
+    station_removed: config.station_removed,
+    pre_allowlist_prefixes: config.pre_allowlist_prefixes.to_imm(),
+    salix_out_ch: config.salix_out_ch,
+    idle_stop_ms: if config.idle_stop_ms > 0L { config.idle_stop_ms } else { 0L },
+    on_request_enqueued: config.on_request_enqueued,
+    on_conn_closed: config.on_conn_closed,
+  }
+  spawn(s, fn() -> Unit {
+    run_transport_thread(
+      w,
+      send_cfg,
+      requests_ch,
+      pending_cancel_q,
+      pending_cancel_wake,
+      stopped,
+      ctrl_q,
+      data_q,
+      salix_in_q,
+      ready_ch,
+      done_ch,
+    )
+  })
+  match ready_ch.recv() {
+    Some(out) if out.ok => Ok(StationMeshTransport::{
+      endpoint_id: out.endpoint_id,
+      port: out.port,
+      stopped,
+      next_exec_id,
+      ctrl_q,
+      data_q,
+      salix_in_q,
+      data_queue_cap,
+      requests_ch,
+      pending_cancel_q,
+      pending_cancel_wake,
+      done_ch,
+      inbound_budget,
+    })
+    Some(out) => {
+      let _ = done_ch.recv()
+      Err(out.error)
+    }
+    None => {
+      let _ = done_ch.recv()
+      Err(MeshError::new("start_failed", "transport event loop exited before bind"))
+    }
+  }
+}
+
+/// Channel of authorized inbound `TransportRequest`s (closed on shutdown).
+pub fn StationMeshTransport::requests(self : StationMeshTransport) -> Channel[TransportRequest] {
+  self.requests_ch
+}
+
+/// Non-blocking drain of currently queued cancelled stream IDs (bounded queue with overflow sweep flag).
+pub fn StationMeshTransport::try_drain_pending_cancels(self : StationMeshTransport) -> PendingCancelBatch {
+  let out : Array[Int64] = []
+  let mut sweep_all = false
+  self.pending_cancel_q.with_lock(fn(q : PendingCancelQueue) -> Unit {
+    for sid in q.items {
+      out.push(sid)
+    }
+    q.items.clear()
+    sweep_all = q.overflowed
+    q.overflowed = false
+  })
+  PendingCancelBatch::{ stream_ids: out, sweep_all }
+}
+
+/// Blocking batch drain of stream IDs that disconnected or reset while awaiting a pending response.
+/// Returns `None` once the transport is closed and all queued cancellations have been drained.
+pub fn StationMeshTransport::drain_pending_cancels(self : StationMeshTransport) -> Option[PendingCancelBatch] {
+  while true {
+    let mut closed = false
+    let mut sweep_all = false
+    let out : Array[Int64] = []
+    self.pending_cancel_q.with_lock(fn(q : PendingCancelQueue) -> Unit {
+      for sid in q.items {
+        out.push(sid)
+      }
+      q.items.clear()
+      sweep_all = q.overflowed
+      q.overflowed = false
+      closed = q.closed
+    })
+    if out.length() > 0 || sweep_all {
+      return Some(PendingCancelBatch::{ stream_ids: out, sweep_all })
+    }
+    if closed {
+      return None
+    }
+    let _ = self.pending_cancel_wake.recv()
+  }
+  None
+}
+
+pub fn StationMeshTransport::is_stopped(self : StationMeshTransport) -> Bool {
+  self.stopped.load() != 0
+}
+
+/// Current cross-connection inbound request body bytes held across active streams and pending requests.
+pub fn StationMeshTransport::inbound_bytes_used(self : StationMeshTransport) -> Int64 {
+  self.inbound_budget.used()
+}
+
+/// Idempotently stop the transport and join its event-loop thread.
+/// Never blocks on a full data queue, and repeated `stop()` calls never emit extra wakes.
+pub fn StationMeshTransport::stop(self : StationMeshTransport) -> Unit {
+  if self.stopped.fetch_add(1) == 0 {
+    comma_mesh::mesh_wake()
+  }
+  let _ = self.done_ch.recv()
+}
+
+fn StationMeshTransport::push_ctrl(self : StationMeshTransport, cmd : CtrlCmd) -> Bool {
+  if self.stopped.load() != 0 {
+    return false
+  }
+  let mut accepted = false
+  self.ctrl_q.with_lock(fn(q : CtrlQueue) -> Unit {
+    if !q.closed {
+      q.items.push(cmd)
+      accepted = true
+    }
+  })
+  if accepted {
+    comma_mesh::mesh_wake()
+  }
+  accepted
+}
+
+/// Atomically install/update `entries` (new/updated runs first, removals second) and run
+/// `check_admission` once across all active connections.
+pub fn StationMeshTransport::replace_facts(
+  self : StationMeshTransport,
+  entries : Array[TransportFactsEntry],
+  remove_others~ : Bool = false,
+) -> Bool {
+  self.push_ctrl(CtrlCmd::ReplaceFacts(to_send_entries(entries), remove_others, None))
+}
+
+/// Synchronous variant of `replace_facts` that waits until the event loop has applied the batch.
+pub fn StationMeshTransport::replace_facts_sync(
+  self : StationMeshTransport,
+  entries : Array[TransportFactsEntry],
+  remove_others~ : Bool = false,
+) -> Bool {
+  let ack : Channel[Bool] = Channel::new(1)
+  if !self.push_ctrl(CtrlCmd::ReplaceFacts(to_send_entries(entries), remove_others, Some(ack))) {
+    return false
+  }
+  ack.recv().unwrap_or(false)
+}
+
+pub fn StationMeshTransport::set_facts(
+  self : StationMeshTransport,
+  run_id : Int64,
+  facts : Option[DeviceMeshFacts],
+  host : Option[String],
+) -> Bool {
+  let f = match facts {
+    Some(v) => Some(to_send_facts(v))
+    None => None
+  }
+  self.push_ctrl(CtrlCmd::SetFacts(run_id, f, host, None))
+}
+
+pub fn StationMeshTransport::drop_run(
+  self : StationMeshTransport,
+  run_id : Int64,
+  grace_ms : Int64,
+) -> Bool {
+  self.push_ctrl(CtrlCmd::DropRun(run_id, grace_ms, None))
+}
+
+/// Synchronous variant of `drop_run` that waits until the event loop has applied the drop.
+pub fn StationMeshTransport::drop_run_sync(
+  self : StationMeshTransport,
+  run_id : Int64,
+  grace_ms : Int64,
+) -> Bool {
+  let ack : Channel[Bool] = Channel::new(1)
+  if !self.push_ctrl(CtrlCmd::DropRun(run_id, grace_ms, Some(ack))) {
+    return false
+  }
+  ack.recv().unwrap_or(false)
+}
+
+/// Update own relay URLs via `mesh.setRelays`, returning any driver error to the caller.
+pub fn StationMeshTransport::set_relays(self : StationMeshTransport, relay_urls : Array[String]) -> Result[Unit, String] {
+  let ch : Channel[Result[Unit, String]] = Channel::new(1)
+  if !self.push_ctrl(CtrlCmd::SetRelays(relay_urls.to_imm(), ch)) {
+    return Err("transport stopped")
+  }
+  match ch.recv() {
+    Some(res) => res
+    None => Err("transport stopped")
+  }
+}
+
+/// Enqueue an inbound Salix datagram on the bounded `salix_in_q` (returns `false` when full or stopped).
+pub fn StationMeshTransport::salix_in(self : StationMeshTransport, peer : String, data : Bytes) -> Bool {
+  if self.stopped.load() != 0 {
+    return false
+  }
+  let mut accepted = false
+  let imm = data.to_imm()
+  self.salix_in_q.with_lock(fn(q : SalixInQueue) -> Unit {
+    if !q.closed && (q.items.length() - q.head) < TRANSPORT_SALIX_IN_CAP {
+      q.items.push((peer, imm))
+      accepted = true
+    }
+  })
+  if accepted {
+    comma_mesh::mesh_wake()
+  }
+  accepted
+}
+
+pub fn StationMeshTransport::kick_connection(
+  self : StationMeshTransport,
+  conn_id : Int64,
+  code : Int,
+  reason : String,
+) -> Bool {
+  self.push_ctrl(CtrlCmd::KickConn(conn_id, code, reason, None))
+}
+
+pub fn StationMeshTransport::kick_peer(
+  self : StationMeshTransport,
+  peer : String,
+  code : Int,
+  reason : String,
+) -> Bool {
+  self.push_ctrl(CtrlCmd::KickPeer(peer, code, reason, None))
+}
+
+pub fn StationMeshTransport::check_admissions(self : StationMeshTransport) -> Bool {
+  self.push_ctrl(CtrlCmd::CheckAdmissions(None))
+}
+
+/// Synchronous variant of `check_admissions` that waits until the event loop completes the check.
+pub fn StationMeshTransport::check_admissions_sync(self : StationMeshTransport) -> Bool {
+  let ack : Channel[Bool] = Channel::new(1)
+  if !self.push_ctrl(CtrlCmd::CheckAdmissions(Some(ack))) {
+    return false
+  }
+  ack.recv().unwrap_or(false)
+}
+
+/// Request a point-in-time diagnostic snapshot from the event loop.
+pub fn StationMeshTransport::snapshot(self : StationMeshTransport) -> Option[TransportSnapshot] {
+  let ch : Channel[TransportSnapshot] = Channel::new(1)
+  if !self.push_ctrl(CtrlCmd::Snapshot(ch)) {
+    return None
+  }
+  ch.recv()
+}
+
+/// Package-private helper returning active server-side control stream IDs (used by loopback tests).
+fn StationMeshTransport::control_stream_ids(self : StationMeshTransport) -> Array[Int64] {
+  let ch : Channel[ImmArray[Int64]] = Channel::new(1)
+  if !self.push_ctrl(CtrlCmd::ControlStreamIds(ch)) {
+    return []
+  }
+  let out : Array[Int64] = []
+  match ch.recv() {
+    Some(ids) => {
+      for id in ids {
+        out.push(id)
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+/// Package-private helper submitting a `comma_mesh` op on the transport's single `MeshCaller`
+/// with reliable driver-op cancellation on timeout (used by in-package loopback tests).
+fn StationMeshTransport::exec_op_timeout(
+  self : StationMeshTransport,
+  op : String,
+  args : json::Json,
+  bytes : Option[Bytes],
+  timeout_ms : Int64,
+) -> Option[comma_mesh::MeshAnswer] {
+  let exec_id = self.next_exec_id.fetch_add(1).to_int64()
+  let ch : Channel[ExecAnswer] = Channel::new(1)
+  let args_text = match json::stringify(args) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+  let imm_bytes = match bytes {
+    Some(b) => Some(b.to_imm())
+    None => None
+  }
+  if !self.push_ctrl(CtrlCmd::ExecOp(exec_id, op, args_text, imm_bytes, ch)) {
+    return None
+  }
+  let got = if timeout_ms > 0L {
+    match ch.recv_timeout(timeout_ms) {
+      Ok(opt) => opt
+      Err(_) => {
+        let _ = self.push_ctrl(CtrlCmd::CancelExec(exec_id))
+        None
+      }
+    }
+  } else {
+    ch.recv()
+  }
+  match got {
+    Some(a) => {
+      let decoded_bytes = match a.bytes {
+        Some(b) => Some(b.to_bytes())
+        None => None
+      }
+      Some(comma_mesh::MeshAnswer::{
+        id: a.id,
+        json: json::parse(a.json_text).unwrap_or(json::Json::Null),
+        error: a.error,
+        bytes: decoded_bytes,
+      })
+    }
+    None => None
+  }
+}
+
+/// Complete a dispatched request on `stream_id` in strict per-stream FIFO order with `push_stream_chunk`
+/// and `finish_stream`. Exempt from `data_queue_cap` (deduped per stream) so a full chunk queue never
+/// orphans a `Pending` stream. If rejected due to shutdown, signals any `Streaming` cancel channel immediately.
+pub fn StationMeshTransport::complete_request(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  reply : TransportReply,
+) -> Bool {
+  if self.stopped.load() != 0 {
+    cleanup_dropped_reply(reply)
+    return false
+  }
+  let mut accepted = false
+  self.data_q.with_lock(fn(q : DataQueue) -> Unit {
+    if !q.closed && !(q.pending_complete_sids.get(stream_id) is Some(_)) {
+      q.pending_complete_sids.set(stream_id, true)
+      q.items.push(DataCmd::CompleteRequest(stream_id, reply))
+      accepted = true
+    }
+  })
+  if accepted {
+    comma_mesh::mesh_wake()
+    true
+  } else {
+    cleanup_dropped_reply(reply)
+    false
+  }
+}
+
+fn StationMeshTransport::push_stream_chunk_inner(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  chunk : Bytes,
+  ack_ch : Option[Channel[Bool]],
+) -> Bool {
+  if self.stopped.load() != 0 {
+    return false
+  }
+  let mut accepted = false
+  let cap = self.data_queue_cap
+  let imm = chunk.to_imm()
+  self.data_q.with_lock(fn(q : DataQueue) -> Unit {
+    if !q.closed && q.chunk_count < cap {
+      q.chunk_count = q.chunk_count + 1
+      q.items.push(DataCmd::PushChunk(stream_id, imm, ack_ch))
+      accepted = true
+    }
+  })
+  if accepted {
+    comma_mesh::mesh_wake()
+  }
+  accepted
+}
+
+/// Enqueue a response body chunk for an active streaming response (`TransportReply::Streaming`).
+/// Non-blocking: returns `false` when stopped or when queued `PushChunk` count reaches `data_queue_cap`.
+pub fn StationMeshTransport::push_stream_chunk(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  chunk : Bytes,
+) -> Bool {
+  self.push_stream_chunk_inner(stream_id, chunk, None)
+}
+
+/// Enqueue a response body chunk with an exclusive capacity-1 write-completion receipt channel.
+/// Returns `None` when stopped or when queued `PushChunk` count reaches `data_queue_cap`.
+/// When returning `Some(ch)`, the transport guarantees to deliver `true` (on `mesh.write`
+/// completion or empty chunk on a live `StreamingOut` stream) or `false` (on any error, cancel,
+/// backpressure, or stop path) exactly once and then close `ch`.
+pub fn StationMeshTransport::push_stream_chunk_ack(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  chunk : Bytes,
+) -> Option[Channel[Bool]] {
+  let ch : Channel[Bool] = Channel::new(1)
+  if self.push_stream_chunk_inner(stream_id, chunk, Some(ch)) {
+    Some(ch)
+  } else {
+    None
+  }
+}
+
+/// Enqueue graceful completion for an active streaming response.
+/// Exempt from `data_queue_cap` (deduped per stream) and strictly FIFO after earlier chunks.
+pub fn StationMeshTransport::finish_stream(self : StationMeshTransport, stream_id : Int64) -> Bool {
+  if self.stopped.load() != 0 {
+    return false
+  }
+  let mut accepted = false
+  self.data_q.with_lock(fn(q : DataQueue) -> Unit {
+    if !q.closed && !(q.pending_finish_sids.get(stream_id) is Some(_)) {
+      q.pending_finish_sids.set(stream_id, true)
+      q.items.push(DataCmd::FinishStream(stream_id))
+      accepted = true
+    }
+  })
+  if accepted {
+    comma_mesh::mesh_wake()
+  }
+  accepted
+}
+
+/// Enqueue an explicit stream reset (`mesh.reset`) for an active request stream.
+/// Exempt from `data_queue_cap` (deduped per stream) and strictly FIFO with `complete_request`,
+/// `push_stream_chunk`, `push_stream_chunk_ack`, and `finish_stream`. Safe no-op on control
+/// streams or already-closed streams.
+pub fn StationMeshTransport::reset_stream(self : StationMeshTransport, stream_id : Int64) -> Bool {
+  if self.stopped.load() != 0 {
+    return false
+  }
+  let mut accepted = false
+  self.data_q.with_lock(fn(q : DataQueue) -> Unit {
+    if !q.closed && !(q.pending_reset_sids.get(stream_id) is Some(_)) {
+      q.pending_reset_sids.set(stream_id, true)
+      q.items.push(DataCmd::ResetStream(stream_id))
+      accepted = true
+    }
+  })
+  if accepted {
+    comma_mesh::mesh_wake()
+  }
+  accepted
+}
+
+/// Connected loopback client handle for cross-package UDP E2E tests.
+pub struct TransportLoopbackClient {
+  pub ep_handle : Int64
+  pub conn_id : Int64
+  pub ctrl_sid : Int64
+}
+
+/// One read result from a loopback response stream.
+pub struct TransportLoopbackChunk {
+  pub bytes : Bytes
+  pub ended : Bool
+}
+
+fn loopback_remaining_ms(deadline_us : Int64) -> Int64 {
+  (deadline_us - clock_monotonic_us()) / 1000L
+}
+
+/// Execute one driver op bounded by a shared monotonic `deadline_us`.
+/// Never passes `<= 0L` to `exec_op_timeout` (which treats `0L` as an unbounded wait).
+fn StationMeshTransport::exec_op_deadline(
+  self : StationMeshTransport,
+  op : String,
+  args : json::Json,
+  bytes : Option[Bytes],
+  deadline_us : Int64,
+) -> Option[comma_mesh::MeshAnswer] {
+  let rem = loopback_remaining_ms(deadline_us)
+  if rem <= 0L {
+    return None
+  }
+  self.exec_op_timeout(op, args, bytes, rem)
+}
+
+fn StationMeshTransport::loopback_connect_deadline(
+  self : StationMeshTransport,
+  client_seed : Bytes,
+  credential : String,
+  deadline_us : Int64,
+) -> Result[TransportLoopbackClient, String] {
+  let bind_ans = match self.exec_op_deadline(
+    "mesh.bind",
+    json::Json::obj([("relayUrls", json::Json::Array([]))]),
+    Some(client_seed),
+    deadline_us,
+  ) {
+    Some(a) if a.error == "" => a
+    Some(a) => return Err("mesh.bind failed: " + a.error)
+    None => return Err("mesh.bind timed out")
+  }
+  let ep_handle = j_answer_int64(bind_ans, "id")
+  if ep_handle <= 0L {
+    return Err("mesh.bind returned invalid handle")
+  }
+  let addr = json::Json::obj([
+    ("id", json::Json::Str(self.endpoint_id)),
+    ("relays", json::Json::Array([])),
+    ("ips", json::Json::Array([json::Json::Str("127.0.0.1:" + self.port.to_string())])),
+  ])
+  let conn_ans = match self.exec_op_deadline(
+    "mesh.connect",
+    json::Json::obj([("id", json::Json::Int(ep_handle)), ("addr", addr)]),
+    Some(MESH_ALPN.to_bytes()),
+    deadline_us,
+  ) {
+    Some(a) if a.error == "" => a
+    Some(a) => {
+      let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+      return Err("mesh.connect failed: " + a.error)
+    }
+    None => {
+      let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+      return Err("mesh.connect timed out")
+    }
+  }
+  let conn_id = j_answer_int64(conn_ans, "id")
+  let auth_bytes = match mesh_encode_frame(mesh_control_json(MeshControl::Hello(credential))) {
+    Ok(b) => b
+    Err(e) => {
+      let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+      let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+      return Err("encode auth failed: " + e.message)
+    }
+  }
+  let ctrl_ans = match self.exec_op_deadline(
+    "mesh.openBi",
+    json::Json::obj([("id", json::Json::Int(conn_id)), ("finish", json::Json::Bool(false))]),
+    Some(auth_bytes),
+    deadline_us,
+  ) {
+    Some(a) if a.error == "" => a
+    Some(a) => {
+      let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+      let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+      return Err("open control stream failed: " + a.error)
+    }
+    None => {
+      let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+      let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+      return Err("open control stream timed out")
+    }
+  }
+  let ctrl_sid = j_answer_int64(ctrl_ans, "id")
+  let ctrl_reader = MeshFrameReader::new()
+  let mut got_welcome = false
+  while !got_welcome {
+    let r = match self.exec_op_deadline("mesh.read", j_id(ctrl_sid), None, deadline_us) {
+      Some(a) if a.error == "" => a
+      Some(a) => {
+        let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+        let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+        return Err("control read failed: " + a.error)
+      }
+      None => {
+        let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+        let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+        return Err("control read timed out")
+      }
+    }
+    match r.bytes {
+      Some(b) => ctrl_reader.feed(b)
+      None => ()
+    }
+    if j_answer_is_end(r) {
+      ctrl_reader.end()
+    }
+    match ctrl_reader.next_frame() {
+      Ok(MeshRead::Frame(v)) => {
+        match mesh_control_frame(v) {
+          Ok(MeshControl::Welcome) => {
+            got_welcome = true
+            break
+          }
+          _ => {
+            let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+            let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+            return Err("unexpected control frame during auth")
+          }
+        }
+      }
+      Ok(MeshRead::NeedMore) => ()
+      _ => {
+        let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+        let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+        return Err("control stream ended before welcome")
+      }
+    }
+  }
+  if !got_welcome {
+    let _ = self.exec_op_timeout("mesh.close", j_close_conn(conn_id, MESH_CLOSE_DONE, "err"), None, 1000L)
+    let _ = self.exec_op_timeout("mesh.endpointClose", j_id(ep_handle), None, 1000L)
+    return Err("did not receive welcome")
+  }
+  Ok(TransportLoopbackClient::{ ep_handle, conn_id, ctrl_sid })
+}
+
+/// Open a real UDP-loopback authenticated `comma/mesh/1` client connection against this transport.
+pub fn StationMeshTransport::loopback_connect(
+  self : StationMeshTransport,
+  client_seed : Bytes,
+  credential : String,
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[TransportLoopbackClient, String] {
+  if timeout_ms <= 0L {
+    return Err("loopback_connect timed out")
+  }
+  self.loopback_connect_deadline(client_seed, credential, clock_monotonic_us() + timeout_ms * 1000L)
+}
+
+/// Close a loopback client connection and endpoint handle.
+pub fn StationMeshTransport::loopback_close(
+  self : StationMeshTransport,
+  cli : TransportLoopbackClient,
+  timeout_ms~ : Int64 = 5000L,
+) -> Unit {
+  let bound = if timeout_ms > 0L { timeout_ms } else { 1000L }
+  let _ = self.exec_op_timeout("mesh.close", j_close_conn(cli.conn_id, MESH_CLOSE_DONE, "done"), None, bound)
+  let _ = self.exec_op_timeout("mesh.endpointClose", j_id(cli.ep_handle), None, bound)
+}
+
+fn StationMeshTransport::loopback_open_request_deadline(
+  self : StationMeshTransport,
+  cli : TransportLoopbackClient,
+  method : String,
+  path : String,
+  body : Bytes,
+  deadline_us : Int64,
+  headers~ : Array[(String, String)] = [],
+) -> Result[Int64, String] {
+  let req_frame = match mesh_encode_frame(mesh_request_json(MeshRequest::{ method, path, headers })) {
+    Ok(b) => b
+    Err(e) => return Err("encode request failed: " + e.message)
+  }
+  let payload = if body.length() > 0 { req_frame.concat(body) } else { req_frame }
+  match self.exec_op_deadline(
+    "mesh.openBi",
+    json::Json::obj([("id", json::Json::Int(cli.conn_id)), ("finish", json::Json::Bool(true))]),
+    Some(payload),
+    deadline_us,
+  ) {
+    Some(a) if a.error == "" => Ok(j_answer_int64(a, "id"))
+    Some(a) => Err("open request stream failed: " + a.error)
+    None => Err("open request stream timed out")
+  }
+}
+
+/// Open a bidirectional HTTP request stream on a connected loopback client.
+pub fn StationMeshTransport::loopback_open_request(
+  self : StationMeshTransport,
+  cli : TransportLoopbackClient,
+  method : String,
+  path : String,
+  body : Bytes,
+  headers~ : Array[(String, String)] = [],
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[Int64, String] {
+  if timeout_ms <= 0L {
+    return Err("open request stream timed out")
+  }
+  self.loopback_open_request_deadline(cli, method, path, body, clock_monotonic_us() + timeout_ms * 1000L, headers=headers)
+}
+
+fn StationMeshTransport::loopback_read_header_deadline(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  deadline_us : Int64,
+) -> Result[(Int, Array[(String, String)], Bytes, Bool), String] {
+  let reader = MeshFrameReader::new()
+  while true {
+    let r = match self.exec_op_deadline("mesh.read", j_id(stream_id), None, deadline_us) {
+      Some(a) if a.error == "" => a
+      Some(a) => return Err("mesh.read failed: " + a.error)
+      None => return Err("mesh.read header timed out")
+    }
+    let ended = j_answer_is_end(r)
+    match r.bytes {
+      Some(b) if b.length() > 0 => reader.feed(b)
+      _ => ()
+    }
+    if ended {
+      reader.end()
+    }
+    match reader.next_frame() {
+      Ok(MeshRead::Frame(v)) => {
+        let (st, hdrs) = match mesh_reply_frame(v) {
+          Ok(MeshReply::Response(s, h)) => (s, h)
+          Ok(MeshReply::Failed(e)) => return Err("mesh reply error " + e.code + ": " + e.message)
+          Err(e) => return Err("invalid response frame: " + e.message)
+        }
+        return Ok((st, hdrs, reader.take_rest(), ended))
+      }
+      Ok(MeshRead::NeedMore) =>
+      if ended {
+        return Err("response stream ended before header")
+      }
+      Ok(MeshRead::Ended) => return Err("response stream ended before header")
+      Err(e) => return Err("response frame decode error: " + e.message)
+    }
+  }
+  Err("missing response header")
+}
+
+/// Read the framed HTTP response header from an open loopback request stream.
+/// Returns `(status, headers, initial_body_bytes, ended)`.
+pub fn StationMeshTransport::loopback_read_header(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[(Int, Array[(String, String)], Bytes, Bool), String] {
+  if timeout_ms <= 0L {
+    return Err("mesh.read header timed out")
+  }
+  self.loopback_read_header_deadline(stream_id, clock_monotonic_us() + timeout_ms * 1000L)
+}
+
+/// Read one body chunk from an open loopback response stream (preserves peer reset error strings).
+pub fn StationMeshTransport::loopback_read_chunk(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[TransportLoopbackChunk, String] {
+  if timeout_ms <= 0L {
+    return Err("mesh.read timed out")
+  }
+  match self.exec_op_timeout("mesh.read", j_id(stream_id), None, timeout_ms) {
+    Some(a) if a.error == "" =>
+    Ok(TransportLoopbackChunk::{
+      bytes: match a.bytes { Some(b) => b; None => Bytes::new(0) },
+      ended: j_answer_is_end(a),
+    })
+    Some(a) => Err(a.error)
+    None => Err("mesh.read timed out")
+  }
+}
+
+fn StationMeshTransport::loopback_read_all_deadline(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  initial_body : Bytes,
+  already_ended : Bool,
+  deadline_us : Int64,
+) -> Result[Bytes, String] {
+  let chunks : Array[Bytes] = []
+  let mut total = 0
+  if initial_body.length() > 0 {
+    if initial_body.length() > MESH_MAX_BODY_BYTES {
+      return Err("response body exceeded MESH_MAX_BODY_BYTES")
+    }
+    chunks.push(initial_body)
+    total = initial_body.length()
+  }
+  let mut finished = already_ended
+  while !finished {
+    let ans = match self.exec_op_deadline("mesh.read", j_id(stream_id), None, deadline_us) {
+      Some(a) if a.error == "" => a
+      Some(a) => return Err(a.error)
+      None => return Err("response stream timed out before EOF")
+    }
+    match ans.bytes {
+      Some(b) if b.length() > 0 => {
+        if total + b.length() > MESH_MAX_BODY_BYTES {
+          return Err("response body exceeded MESH_MAX_BODY_BYTES")
+        }
+        chunks.push(b)
+        total = total + b.length()
+      }
+      _ => ()
+    }
+    if j_answer_is_end(ans) {
+      finished = true
+    }
+  }
+  let body = Bytes::new(total)
+  let mut off = 0
+  for c in chunks {
+    c.blit_to(body, 0, off, c.length())
+    off = off + c.length()
+  }
+  Ok(body)
+}
+
+/// Drain the remainder of an open loopback response stream under one shared monotonic deadline.
+/// Preserves exact peer reset error strings when reset mid-stream.
+pub fn StationMeshTransport::loopback_read_all(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  initial_body : Bytes,
+  already_ended : Bool,
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[Bytes, String] {
+  if timeout_ms <= 0L {
+    return Err("response stream timed out before EOF")
+  }
+  self.loopback_read_all_deadline(stream_id, initial_body, already_ended, clock_monotonic_us() + timeout_ms * 1000L)
+}
+
+/// Send QUIC `STOP_SENDING` (`mesh.stop`) on an open loopback response stream.
+pub fn StationMeshTransport::loopback_stop_stream(
+  self : StationMeshTransport,
+  stream_id : Int64,
+  code~ : Int = MESH_STREAM_CANCELLED,
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[Unit, String] {
+  if timeout_ms <= 0L {
+    return Err("mesh.stop timed out")
+  }
+  match self.exec_op_timeout("mesh.stop", j_id_code(stream_id, code), None, timeout_ms) {
+    Some(a) if a.error == "" => Ok(())
+    Some(a) => Err("mesh.stop failed: " + a.error)
+    None => Err("mesh.stop timed out")
+  }
+}
+
+fn loopback_read_response_deadline(
+  transport : StationMeshTransport,
+  stream_id : Int64,
+  deadline_us : Int64,
+) -> Result[(Int, Array[(String, String)], Bytes), String] {
+  let (status, headers, first_rest, first_ended) = transport.loopback_read_header_deadline(stream_id, deadline_us)?
+  let body = transport.loopback_read_all_deadline(stream_id, first_rest, first_ended, deadline_us)?
+  Ok((status, headers, body))
+}
+
+/// Perform one real UDP-loopback `comma/mesh/1` HTTP exchange against this running transport.
+/// Reuses the transport's single `comma_mesh` driver gate (for cross-package integration tests)
+/// under one shared monotonic total deadline across connect, request open, header read, and body EOF.
+pub fn StationMeshTransport::loopback_request(
+  self : StationMeshTransport,
+  client_seed : Bytes,
+  credential : String,
+  method : String,
+  path : String,
+  body : Bytes,
+  headers~ : Array[(String, String)] = [],
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[(Int, Array[(String, String)], Bytes), String] {
+  if timeout_ms <= 0L {
+    return Err("loopback_request timed out")
+  }
+  let deadline_us = clock_monotonic_us() + timeout_ms * 1000L
+  let cli = self.loopback_connect_deadline(client_seed, credential, deadline_us)?
+  let res = match self.loopback_open_request_deadline(cli, method, path, body, deadline_us, headers=headers) {
+    Ok(req_sid) => loopback_read_response_deadline(self, req_sid, deadline_us)
+    Err(e) => Err(e)
+  }
+  self.loopback_close(cli, timeout_ms=1000L)
+  res
+}

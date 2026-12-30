@@ -90,6 +90,19 @@ defmodule CommaWeb.EmailDeliveryPostmarkTest do
     :ok
   end
 
+  test "Postmark sends the selected locale in both alternatives" do
+    assert :ok =
+             Postmark.send_login_code("lin@example.com", "123456", %{
+               "locale" => "zh",
+               "purpose" => "google_link"
+             })
+
+    assert [%{body: mail}] = MockPostmark.requests()
+    assert mail["Subject"] =~ "关联 Google"
+    assert mail["TextBody"] =~ "验证码"
+    assert mail["HtmlBody"] =~ ~s(lang="zh-Hans")
+  end
+
   test "sends distinct login and Google-link OTP messages through the shared Postmark adapter" do
     assert :ok = Postmark.send_login_code("person@example.com", "123456", %{})
 

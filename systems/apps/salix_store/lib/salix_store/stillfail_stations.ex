@@ -158,6 +158,211 @@ defmodule SalixStore.StillfailStations do
     end)
   end
 
+  @doc """
+  Atomically replaces a single owned, unclaimed still.fail station (`old_device_id`)
+  in `(tenant_id, group_id)` with `new_device_id` under the Group's advisory lock.
+
+  Verifies inside the transaction that `old_device_id` is still the sole row in
+  `(tenant_id, group_id)`, has `source_group_id IS NULL` and `workspace_id IS NULL`,
+  has no downstream shared links in other Groups, and satisfies `verify_fn.(old_row)`.
+  If any condition no longer holds (e.g., the old device just claimed a workspace or
+  connected), rolls back and returns `{:error, :too_many_stillfail_stations}`.
+  """
+  @spec replace_unclaimed_and_register(
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          (Station.t() -> :ok | {:error, term()})
+        ) ::
+          {:ok, Station.t()}
+          | {:error, :too_many_stillfail_stations}
+          | {:error, :not_this_group}
+          | {:error, term()}
+  def replace_unclaimed_and_register(
+        tenant_id,
+        group_id,
+        old_device_id,
+        new_device_id,
+        verify_fn \\ fn _row -> :ok end
+      )
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(old_device_id) and
+             is_binary(new_device_id) and is_function(verify_fn, 1) do
+    new_station_id = id(new_device_id)
+
+    safe_repo(fn ->
+      case Repo.transaction(fn ->
+             Repo.query!(
+               "SELECT pg_advisory_xact_lock(hashtext('salix_stillfail_group:' || $1))",
+               [group_id]
+             )
+
+             rows =
+               Repo.all(
+                 from(s in Station,
+                   where: s.tenant_id == ^tenant_id and s.group_id == ^group_id,
+                   lock: "FOR UPDATE"
+                 )
+               )
+
+             old_row =
+               case rows do
+                 [
+                   %Station{
+                     device_id: ^old_device_id,
+                     source_group_id: nil,
+                     workspace_id: nil
+                   } = row
+                 ] ->
+                   row
+
+                 _other ->
+                   Repo.rollback(:too_many_stillfail_stations)
+               end
+
+             has_downstream_links? =
+               Repo.exists?(
+                 from(s in Station,
+                   where:
+                     s.tenant_id == ^tenant_id and s.source_group_id == ^group_id and
+                       s.device_id == ^old_device_id
+                 )
+               )
+
+             if has_downstream_links?, do: Repo.rollback(:too_many_stillfail_stations)
+
+             case verify_fn.(old_row) do
+               :ok -> :ok
+               {:error, reason} -> Repo.rollback(reason)
+             end
+
+             case Repo.delete_all(
+                    from(s in Station,
+                      where:
+                        s.id == ^old_row.id and s.tenant_id == ^tenant_id and
+                          s.group_id == ^group_id and is_nil(s.source_group_id) and
+                          is_nil(s.workspace_id)
+                    )
+                  ) do
+               {1, _} -> :ok
+               _ -> Repo.rollback(:too_many_stillfail_stations)
+             end
+
+             now = SystemsClock.timestamp(:utc_datetime_usec)
+
+             Repo.insert_all(
+               Station,
+               [
+                 %{
+                   id: new_station_id,
+                   tenant_id: tenant_id,
+                   group_id: group_id,
+                   device_id: new_device_id,
+                   inserted_at: now,
+                   updated_at: now
+                 }
+               ],
+               on_conflict: :nothing,
+               conflict_target: [:id]
+             )
+
+             case Repo.get(Station, new_station_id) do
+               %Station{tenant_id: ^tenant_id, group_id: ^group_id} = created -> created
+               _ -> Repo.rollback(:not_this_group)
+             end
+           end) do
+        {:ok, %Station{} = station} -> {:ok, station}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  @doc """
+  Atomically removes a single owned, unclaimed still.fail station (`device_id`)
+  from `(tenant_id, group_id)` only if `source_group_id IS NULL`,
+  `workspace_id IS NULL`, no downstream shared links exist, and
+  `verify_fn.(row)` returns `:ok`. Returns `{:error, :already_connected}` when
+  the row is already claimed, connected, or shared.
+  """
+  @spec remove_unclaimed_owned(
+          String.t(),
+          String.t(),
+          String.t(),
+          (Station.t() -> :ok | {:error, term()})
+        ) ::
+          {:ok, :removed}
+          | {:error, :not_found}
+          | {:error, :already_connected}
+          | {:error, term()}
+  def remove_unclaimed_owned(
+        tenant_id,
+        group_id,
+        device_id,
+        verify_fn \\ fn _row -> :ok end
+      )
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) and
+             is_function(verify_fn, 1) do
+    safe_repo(fn ->
+      case Repo.transaction(fn ->
+             Repo.query!(
+               "SELECT pg_advisory_xact_lock(hashtext('salix_stillfail_group:' || $1))",
+               [group_id]
+             )
+
+             row =
+               Repo.one(
+                 from(s in Station,
+                   where:
+                     s.tenant_id == ^tenant_id and s.group_id == ^group_id and
+                       s.device_id == ^device_id,
+                   limit: 1,
+                   lock: "FOR UPDATE"
+                 )
+               )
+
+             case row do
+               nil ->
+                 Repo.rollback(:not_found)
+
+               %Station{source_group_id: nil, workspace_id: nil} = owned ->
+                 has_downstream_links? =
+                   Repo.exists?(
+                     from(s in Station,
+                       where:
+                         s.tenant_id == ^tenant_id and s.source_group_id == ^group_id and
+                           s.device_id == ^device_id
+                     )
+                   )
+
+                 if has_downstream_links?, do: Repo.rollback(:already_connected)
+
+                 case verify_fn.(owned) do
+                   :ok -> :ok
+                   {:error, reason} -> Repo.rollback(reason)
+                 end
+
+                 case Repo.delete_all(
+                        from(s in Station,
+                          where:
+                            s.id == ^owned.id and s.tenant_id == ^tenant_id and
+                              s.group_id == ^group_id and is_nil(s.source_group_id) and
+                              is_nil(s.workspace_id)
+                        )
+                      ) do
+                   {1, _} -> :removed
+                   _ -> Repo.rollback(:already_connected)
+                 end
+
+               %Station{} ->
+                 Repo.rollback(:already_connected)
+             end
+           end) do
+        {:ok, :removed} -> {:ok, :removed}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
   @doc "The record of a still.fail device of the Group, created idempotently if absent."
   def ensure(tenant_id, group_id, device_id)
       when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) do
@@ -227,15 +432,29 @@ defmodule SalixStore.StillfailStations do
   false`). Connecting the same `workspace_id` in another Group succeeds. When
   another device in the same Group holds `workspace_id`, answers
   `{:error, {:workspace_held, holder_device_id}}`.
+
+  When `require_registered: true` is passed (used for CFT connections), runs
+  under the Group's advisory lock and refuses with `{:error, :not_registered}`
+  if `device_id` is not currently registered in `(tenant_id, group_id)`, so a
+  cancelled or replaced registration can never recreate a ghost directory row.
   """
-  @spec claim_workspace(String.t(), String.t(), String.t(), String.t()) ::
+  @spec claim_workspace(String.t(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, %{station: Station.t(), newly_claimed: boolean()}}
           | {:error, {:workspace_held, String.t() | nil}}
+          | {:error, :not_registered}
           | {:error, :not_this_group}
           | {:error, {:stillfail_directory_unavailable, term()}}
-  def claim_workspace(tenant_id, group_id, device_id, workspace_id)
+  def claim_workspace(tenant_id, group_id, device_id, workspace_id, opts \\ [])
       when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) and
-             is_binary(workspace_id) do
+             is_binary(workspace_id) and is_list(opts) do
+    if Keyword.get(opts, :require_registered, false) do
+      claim_workspace_registered(tenant_id, group_id, device_id, workspace_id)
+    else
+      claim_workspace_ensure(tenant_id, group_id, device_id, workspace_id)
+    end
+  end
+
+  defp claim_workspace_ensure(tenant_id, group_id, device_id, workspace_id) do
     case normalize_workspace(workspace_id) do
       nil ->
         with {:ok, station} <- ensure(tenant_id, group_id, device_id),
@@ -262,6 +481,71 @@ defmodule SalixStore.StillfailStations do
           end
         end
     end
+  end
+
+  defp claim_workspace_registered(tenant_id, group_id, device_id, workspace_id) do
+    station_id = id(device_id)
+    ws = normalize_workspace(workspace_id)
+
+    safe_repo(fn ->
+      case Repo.transaction(fn ->
+             Repo.query!(
+               "SELECT pg_advisory_xact_lock(hashtext('salix_stillfail_group:' || $1))",
+               [group_id]
+             )
+
+             case Repo.one(from(s in Station, where: s.id == ^station_id, lock: "FOR UPDATE")) do
+               nil ->
+                 Repo.rollback(:not_registered)
+
+               %Station{tenant_id: ^tenant_id, group_id: ^group_id} = station ->
+                 cond do
+                   is_nil(ws) or station.workspace_id == ws ->
+                     %{station: station, newly_claimed: false}
+
+                   true ->
+                     holder =
+                       Repo.one(
+                         from(s in Station,
+                           where:
+                             s.tenant_id == ^tenant_id and s.group_id == ^group_id and
+                               s.workspace_id == ^ws and s.device_id != ^device_id,
+                           limit: 1,
+                           select: s.device_id
+                         )
+                       )
+
+                     if holder do
+                       Repo.rollback({:workspace_held, holder})
+                     else
+                       now = SystemsClock.timestamp(:utc_datetime_usec)
+
+                       case Repo.update_all(
+                              from(s in Station,
+                                where:
+                                  s.id == ^station_id and s.tenant_id == ^tenant_id and
+                                    s.group_id == ^group_id
+                              ),
+                              set: [workspace_id: ws, updated_at: now]
+                            ) do
+                         {1, _} ->
+                           updated = Repo.get!(Station, station_id)
+                           %{station: updated, newly_claimed: true}
+
+                         _ ->
+                           Repo.rollback(:not_registered)
+                       end
+                     end
+                 end
+
+               %Station{} ->
+                 Repo.rollback(:not_this_group)
+             end
+           end) do
+        {:ok, result} -> {:ok, result}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
   end
 
   @doc """

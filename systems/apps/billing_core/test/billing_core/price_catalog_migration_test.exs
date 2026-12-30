@@ -172,12 +172,12 @@ defmodule BillingCore.PriceCatalogMigrationTest do
     {"deepseek-v4.1-flash-1214", [{"openrouter", "deepseek/deepseek-v4.1-flash-1214"}]},
     {"grok-4.6", [{"x-ai", "grok-4.6"}, {"x-ai", "x-ai/grok-4.6"}]},
     {"grok-4.7", [{"x-ai", "grok-4.7"}, {"x-ai", "x-ai/grok-4.7"}]},
+    {"gemini-helium", [{"cloudflare-ai-gateway", "google-ai-studio/gemini-4-helium"}]},
     {nil,
      [
        {"anthropic", "claude-haiku-4-5-20251001"},
        {"cloudflare", "clef"},
        {"cloudflare", "clef-flash"},
-       {"cloudflare-ai-gateway", "google-ai-studio/gemini-4-helium"},
        {"deepseek", "deepseek-reasoner"},
        {"glm", "glm-4-32b-0414-128k"},
        {"glm", "glm-4.5-airx"},
@@ -209,6 +209,26 @@ defmodule BillingCore.PriceCatalogMigrationTest do
     Ecto.Migrator.run(Repo, :up, all: true)
     Ecto.Adapters.SQL.Sandbox.mode(Repo, :manual)
     :ok
+  end
+
+  test "both Helium gateway routes pass admission with the public token prices" do
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo)
+    assert :ok = PriceCatalog.project(Repo)
+
+    for sku <- ~w(google-ai-studio/gemini-4-helium google-vertex-ai/google/gemini-helium) do
+      assert {"catalog", "gemini-helium", "google"} =
+               Pricing.llm_identity("gemini-helium", "cloudflare-ai-gateway", sku)
+
+      assert :ok =
+               BillingCore.LLMMetering.check_route_pricing(%{
+                 provider: "cloudflare-ai-gateway",
+                 sku: sku,
+                 catalog_id: "gemini-helium",
+                 at: ~U[2026-12-30 00:00:00Z],
+                 repo: Repo,
+                 cache: false
+               })
+    end
   end
 
   test "public LLM prices preserve migrated rates, token components and effective windows" do

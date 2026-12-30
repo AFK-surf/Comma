@@ -46,6 +46,44 @@ defmodule BridgeForTeamsWeb.ProjectIMConnectControllerTest do
     end
 
     def update_slack_im_connect(_tenant_id, group_id, connect_id, attrs) do
+      case validate_fake_exemptions(attrs) do
+        :ok ->
+          do_update_slack_im_connect(group_id, connect_id, attrs)
+
+        {:error, _} = error ->
+          error
+      end
+    end
+
+    defp validate_fake_exemptions(attrs) do
+      Enum.reduce_while(
+        ["trusted_internal_chat_ids", "trusted_external_user_ids"],
+        :ok,
+        fn key, :ok ->
+          case Map.fetch(attrs, key) do
+            :error ->
+              {:cont, :ok}
+
+            {:ok, list} when is_list(list) ->
+              cond do
+                not Enum.all?(list, &is_binary/1) ->
+                  {:halt, {:error, {:bad_request, "#{key} must be a list of strings"}}}
+
+                length(Enum.uniq(list)) > 200 ->
+                  {:halt, {:error, {:bad_request, "#{key} has more than 200 entries"}}}
+
+                true ->
+                  {:cont, :ok}
+              end
+
+            {:ok, _} ->
+              {:halt, {:error, {:bad_request, "#{key} must be a list of strings"}}}
+          end
+        end
+      )
+    end
+
+    defp do_update_slack_im_connect(group_id, connect_id, attrs) do
       updated =
         Agent.get_and_update(__MODULE__, fn connects ->
           connect =
@@ -60,7 +98,7 @@ defmodule BridgeForTeamsWeb.ProjectIMConnectControllerTest do
                 |> Map.merge(
                   Map.take(
                     attrs,
-                    ~w(app_id client_id app_name inbound_agent_id auto_join_public_channels)
+                    ~w(app_id client_id app_name inbound_agent_id auto_join_public_channels trusted_internal_chat_ids trusted_external_user_ids)
                   )
                 )
                 |> Map.put("group_id", group_id)
@@ -288,6 +326,77 @@ defmodule BridgeForTeamsWeb.ProjectIMConnectControllerTest do
     invalid = api(:patch, base <> "/conn_slack_1", token, %{"member_scope" => "everyone"})
     assert invalid.status == 400
     assert Jason.decode!(invalid.resp_body)["error"]["code"] == "invalid_member_scope"
+
+    # Audience exemptions can be set, cleared, and reject invalid inputs with 400.
+    exempted =
+      api(:patch, base <> "/conn_slack_1", token, %{
+        "trusted_internal_chat_ids" => ["C_TRUSTED_1"],
+        "trusted_external_user_ids" => ["U_PARTNER_1"]
+      })
+      |> json_data()
+
+    assert exempted["connect"]["trusted_internal_chat_ids"] == ["C_TRUSTED_1"]
+    assert exempted["connect"]["trusted_external_user_ids"] == ["U_PARTNER_1"]
+
+    cleared =
+      api(:patch, base <> "/conn_slack_1", token, %{
+        "trusted_internal_chat_ids" => [],
+        "trusted_external_user_ids" => []
+      })
+      |> json_data()
+
+    assert cleared["connect"]["trusted_internal_chat_ids"] == []
+    assert cleared["connect"]["trusted_external_user_ids"] == []
+
+    bad_type =
+      api(:patch, base <> "/conn_slack_1", token, %{
+        "trusted_internal_chat_ids" => "C_NOT_A_LIST"
+      })
+
+    assert bad_type.status == 400
+
+    too_many =
+      api(:patch, base <> "/conn_slack_1", token, %{
+        "trusted_external_user_ids" => Enum.map(1..201, &"U_#{&1}")
+      })
+
+    assert too_many.status == 400
+
+    # Combined PATCH validates every field before writing: invalid exemptions
+    # must not mutate auto_join_public_channels on a 400 response.
+    combined_invalid =
+      api(:patch, base <> "/conn_slack_1", token, %{
+        "auto_join_public_channels" => true,
+        "trusted_external_user_ids" => Enum.map(1..201, &"U_#{&1}")
+      })
+
+    assert combined_invalid.status == 400
+
+    %{"connects" => [refreshed]} = api(:get, base, token) |> json_data()
+    assert refreshed["auto_join_public_channels"] == false
+
+    # Malformed inbound_tasks in a combined PATCH must return 400 and not persist exemptions.
+    malformed_inbound =
+      api(:patch, base <> "/conn_slack_1", token, %{
+        "inbound_tasks" => "bad",
+        "trusted_internal_chat_ids" => ["C_BAD_TEST"]
+      })
+
+    assert malformed_inbound.status == 400
+    %{"connects" => [refreshed_after]} = api(:get, base, token) |> json_data()
+    refute "C_BAD_TEST" in List.wrap(refreshed_after["trusted_internal_chat_ids"])
+
+    # Valid inbound_agent_id combined with malformed inbound_tasks must still return 400 and not write.
+    malformed_both =
+      api(:patch, base <> "/conn_slack_1", token, %{
+        "inbound_agent_id" => inbound_agent_id,
+        "inbound_tasks" => "bad",
+        "trusted_internal_chat_ids" => ["C_BAD_BOTH"]
+      })
+
+    assert malformed_both.status == 400
+    %{"connects" => [refreshed_both]} = api(:get, base, token) |> json_data()
+    refute "C_BAD_BOTH" in List.wrap(refreshed_both["trusted_internal_chat_ids"])
   end
 
   test "project Slack connect API enforces project read and write permissions", %{

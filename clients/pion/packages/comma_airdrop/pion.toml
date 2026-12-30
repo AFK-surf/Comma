@@ -1,0 +1,16 @@
+[package]
+name = "comma_airdrop"
+version = "0.1.0"
+
+[dependencies]
+asn1 = { workspace = true }
+bplist = { workspace = true }
+cpio = { workspace = true }
+crypto = { workspace = true }
+flate = { workspace = true }
+fs_ops = { workspace = true }
+http1 = { workspace = true }
+unicode_norm = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+xml = { workspace = true }

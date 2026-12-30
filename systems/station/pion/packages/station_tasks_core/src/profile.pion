@@ -1,5 +1,12 @@
 import "sql_db"
 
+/// Runtimes currently implemented by the Pion Station task runner.
+/// Single source of truth shared with `host_connects` (`compute_task_models_from_doc`,
+/// `choose_task_profile`, `task_runner`).
+pub fn is_supported_task_runtime(rt : String) -> Bool {
+  rt == "claude" || rt == "codex" || rt == "agy"
+}
+
 pub struct TaskProfile {
   pub runtime : String
   pub profile : String
@@ -21,6 +28,10 @@ pub struct ProfileSignals {
   pub quota_json : String
 }
 
+pub fn db_profile_signals(d : sql_db::Db) -> Result[Map[String, ProfileSignals], TaskError] {
+  profile_signals(d)
+}
+
 fn profile_signals(d : sql_db::Db) -> Result[Map[String,ProfileSignals],TaskError] {
   let signals : Map[String,ProfileSignals] = Map::new()
   match d.each_row_args("WITH busy AS (SELECT profile, COUNT(*) AS n FROM sessions WHERE running=1 GROUP BY profile) SELECT COALESCE(b.profile,p.profile), IFNULL(n,0), p.check_json, p.quota_json FROM busy b FULL JOIN profile_status p USING(profile)", [], fn(c : sql_db::RowCursor) {
@@ -31,12 +42,57 @@ fn profile_signals(d : sql_db::Db) -> Result[Map[String,ProfileSignals],TaskErro
   }
 }
 
+/// Atomically upserts a profile's latest `check_json` / `quota_json` into `station.db` `profile_status`.
+/// Used by borrowed-profile `share.status` sync so `task_rank` sees host health/cooldowns without
+/// creating any sidecar JSON files outside `station.db`.
+pub fn TaskEngine::put_profile_status(
+  self : TaskEngine,
+  profile : String,
+  check_json : Option[String],
+  quota_json : Option[String],
+  now_ms : Int64,
+) -> Result[Unit, TaskError] {
+  if profile == "" {
+    return Err(task_err("invalid_request", "profile is required"))
+  }
+  if self.db.is_closed() {
+    return Err(task_err("storage_error", "database is closed"))
+  }
+  let check_arg = match check_json {
+    Some(s) if s != "" => sql_db::SqlArg::Str(s)
+    _ => sql_db::SqlArg::Null
+  }
+  let check_at_arg = match check_json {
+    Some(s) if s != "" => sql_db::SqlArg::I64(now_ms)
+    _ => sql_db::SqlArg::Null
+  }
+  let quota_arg = match quota_json {
+    Some(s) if s != "" => sql_db::SqlArg::Str(s)
+    _ => sql_db::SqlArg::Null
+  }
+  let quota_at_arg = match quota_json {
+    Some(s) if s != "" => sql_db::SqlArg::I64(now_ms)
+    _ => sql_db::SqlArg::Null
+  }
+  self.db.tx_task(fn(d : sql_db::Db) -> Result[Unit, TaskError] {
+    match d.run_args(
+      "INSERT INTO profile_status (profile, check_json, checked_at, quota_json, quota_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(profile) DO UPDATE SET check_json = CASE WHEN excluded.check_json IS NOT NULL AND (profile_status.checked_at IS NULL OR excluded.checked_at >= profile_status.checked_at) THEN excluded.check_json ELSE profile_status.check_json END, checked_at = CASE WHEN excluded.check_json IS NOT NULL AND (profile_status.checked_at IS NULL OR excluded.checked_at >= profile_status.checked_at) THEN excluded.checked_at ELSE profile_status.checked_at END, quota_json = CASE WHEN excluded.quota_json IS NOT NULL AND (profile_status.quota_at IS NULL OR excluded.quota_at >= profile_status.quota_at) THEN excluded.quota_json ELSE profile_status.quota_json END, quota_at = CASE WHEN excluded.quota_json IS NOT NULL AND (profile_status.quota_at IS NULL OR excluded.quota_at >= profile_status.quota_at) THEN excluded.quota_at ELSE profile_status.quota_at END",
+      [sql_db::SqlArg::Str(profile), check_arg, check_at_arg, quota_arg, quota_at_arg],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(task_err("storage_error", e.message))
+    }
+  })
+}
+
 fn check_bound_profile(d : sql_db::Db, sl : SlotInfo, req : TaskProfile, invite : Option[String]) -> Result[Unit,TaskError] {
   let mut conflict = ""
   let mut pending = false
+  let mut bound_runtime = ""
   match d.each_row_args("SELECT s.runtime,s.profile,s.model,s.effort,t.invite_id FROM sessions s JOIN task_session_slots t ON t.session=s.key WHERE s.key=? AND t.slot=?", [sql_db::SqlArg::Str(sl.session_key),sql_db::SqlArg::Str(sl.slot)], fn(c : sql_db::RowCursor) {
     let prior = c.opt_str(4).unwrap_or("")
     pending = !sl.claim_committed && prior != "" && invite.unwrap_or(prior) != prior
+    bound_runtime = c.opt_str(0).unwrap_or("")
     let names = ["runtime","profile","model","effort"]
     let values = [req.runtime,req.profile,req.model,req.effort]
     for i in 0..<4 {
@@ -53,5 +109,8 @@ fn check_bound_profile(d : sql_db::Db, sl : SlotInfo, req : TaskProfile, invite 
   }
   if pending { return Err(task_err("slot_invite_pending","slot_invite_pending: slot "+sl.slot+" awaiting settlement")) }
   if conflict != "" { return Err(task_err("slot_config_conflict",conflict)) }
+  if bound_runtime != "" && !is_supported_task_runtime(bound_runtime) {
+    return Err(task_err("invalid_params", "unsupported runtime"))
+  }
   Ok(())
 }

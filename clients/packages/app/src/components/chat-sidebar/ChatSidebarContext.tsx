@@ -2572,9 +2572,9 @@ export function chatSidebarBrowserPageSessionId(hostKey: string, pageId: string)
   return `${hostKey}::${pageId}`;
 }
 
-export function browserPageLabel(page: ChatSidebarBrowserPage) {
+export function browserPageLabel(page: ChatSidebarBrowserPage, newTab: string) {
   if (page.title?.trim()) return page.title.trim();
-  if (!page.url) return "New tab";
+  if (!page.url) return newTab;
   try {
     return new URL(page.url).hostname || page.url;
   } catch {

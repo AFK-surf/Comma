@@ -1771,7 +1771,7 @@ defmodule SalixAgent.Round do
     %{
       "leading" => if(is_map(delta), do: delta.messages, else: []),
       "trace" => host.trace_ctx,
-      "model" => llm_opt(host.llm_opts, :model),
+      "model" => text_opt(llm_opt(host.llm_opts, :model)),
       # The profile and protocol of this request: a handover reads them to
       # notice that the next request goes to another prompt cache.
       "profile_id" => text_opt(llm_opt(host.llm_opts, :profile_id)),
@@ -1852,6 +1852,11 @@ defmodule SalixAgent.Round do
       visible_reply_scope: visible_scope(host),
       intelligent_ui_enabled: SalixStore.IntelligentUI.enabled?(host.context)
     }
+    |> SalixAgent.RoundConfig.put_activation_target_widget_ids(
+      session,
+      source_message_ids,
+      role: config[:role]
+    )
   end
 
   defp run_tools(host, calls, %{"mode" => "model_turn"} = flags) do
@@ -2461,6 +2466,7 @@ defmodule SalixAgent.Round do
 
   # Selected provider-config fields for the llm_request log line. NEVER widen
   # this to the whole opts — they carry credentials (api_key).
+  defp llm_opt(opts, :model) when is_map(opts), do: opts["model"] || opts[:model]
   defp llm_opt(opts, key) when is_map(opts), do: opts[key] || opts[Atom.to_string(key)]
   defp llm_opt(opts, key) when is_list(opts), do: Keyword.get(opts, key)
   defp llm_opt(_opts, _key), do: nil

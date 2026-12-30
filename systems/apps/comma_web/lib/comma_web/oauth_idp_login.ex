@@ -159,7 +159,7 @@ defmodule CommaWeb.OauthIdpLogin do
       {:error, :invalid_email} ->
         render_login(conn, request, client,
           email: email,
-          error: "Enter a valid email address."
+          error: {"Enter a valid email address.", "请输入有效的邮箱地址。"}
         )
 
       other ->
@@ -546,9 +546,16 @@ defmodule CommaWeb.OauthIdpLogin do
     apple? = not fresh_only? and Comma.AppleAuth.web_configured?()
     account = Keyword.get(opts, :account)
 
+    zh =
+      Comma.Locale.zh?(
+        if account,
+          do: Comma.Locale.resolve(account, conn),
+          else: CommaWeb.PageLocale.resolve(conn)
+      )
+
     html =
       login_template(
-        Map.merge(base_assigns(conn, request, client), %{
+        Map.merge(base_assigns(conn, request, client, zh), %{
           google: google?,
           apple: apple?,
           account: account != nil,
@@ -557,7 +564,7 @@ defmodule CommaWeb.OauthIdpLogin do
           account_initial:
             escape(account && Consent.initial(account["name"] || account["email"])),
           email: escape(Keyword.get(opts, :email) || ""),
-          error: escape(Keyword.get(opts, :error) || "")
+          error: error_text(opts, zh)
         })
       )
 
@@ -576,13 +583,15 @@ defmodule CommaWeb.OauthIdpLogin do
   end
 
   defp render_code(conn, request, client, kind, challenge_id, email, opts \\ []) do
+    zh = Comma.Locale.zh?(CommaWeb.PageLocale.resolve(conn))
+
     html =
       code_template(
-        Map.merge(base_assigns(conn, request, client), %{
+        Map.merge(base_assigns(conn, request, client, zh), %{
           kind: escape(kind),
           challenge_id: escape(challenge_id),
           email: escape(email),
-          error: escape(Keyword.get(opts, :error) || ""),
+          error: error_text(opts, zh),
           back_url: escape(login_url(conn, request.id))
         })
       )
@@ -590,11 +599,12 @@ defmodule CommaWeb.OauthIdpLogin do
     Consent.send_html(conn, 200, html, Consent.csp_with_form_actions([request.redirect_uri]))
   end
 
-  defp base_assigns(conn, request, client) do
-    client_name = Consent.client_display_name(client)
+  defp base_assigns(conn, request, client, zh) do
+    client_name = Consent.client_display_name(client, zh)
     brand = Consent.brand_name(conn)
 
     %{
+      lang: escape(if zh, do: "zh-Hans", else: "en"),
       brand: escape(brand),
       brand_logo: brand == "Comma",
       client_name: escape(client_name),
@@ -611,27 +621,32 @@ defmodule CommaWeb.OauthIdpLogin do
   defp code_failure_copy({:error, :auth_unavailable}), do: unavailable_copy()
 
   defp code_failure_copy(_invalid),
-    do: "That code isn’t right or has expired. Check it and try again."
+    do: {"That code isn’t right or has expired. Check it and try again.", "验证码错误或已过期。请核对后重试。"}
 
   defp failure_copy({:error, :rate_limited, _retry_after}), do: rate_limited_copy()
-  defp failure_copy({:error, :disabled}), do: "This account is disabled."
+  defp failure_copy({:error, :disabled}), do: {"This account is disabled.", "此账号已停用。"}
 
   defp failure_copy({:error, :signup_disabled}),
-    do: "There’s no account for this sign-in, and new accounts can’t be created here."
+    do:
+      {"There’s no account for this sign-in, and new accounts can’t be created here.",
+       "未找到对应账号，且此处无法创建新账号。"}
 
   defp failure_copy({:challenge, _reason, _payload}),
     do:
-      "This sign-in needs an extra verification step. Try another way to sign in, or try again later."
+      {"This sign-in needs an extra verification step. Try another way to sign in, or try again later.",
+       "此次登录需要额外验证。请使用其他方式登录或稍后重试。"}
 
   defp failure_copy({:error, :apple_email_required}),
-    do: "Apple didn’t share a verified email address. Sign in with your email instead."
+    do:
+      {"Apple didn’t share a verified email address. Sign in with your email instead.",
+       "Apple 未提供已验证的邮箱地址。请改用邮箱登录。"}
 
   defp failure_copy({:error, reason})
        when reason in [:identity_conflict, :provider_already_linked],
-       do: "That sign-in is already linked to a different account."
+       do: {"That sign-in is already linked to a different account.", "此登录方式已关联其他账号。"}
 
   defp failure_copy({:error, :provider_canceled}),
-    do: "Sign-in was canceled. Choose a way to continue."
+    do: {"Sign-in was canceled. Choose a way to continue.", "已取消登录。请选择登录方式继续。"}
 
   defp failure_copy({:error, reason})
        when reason in [:google_provider_unavailable, :apple_provider_unavailable],
@@ -643,12 +658,20 @@ defmodule CommaWeb.OauthIdpLogin do
               :invalid_apple_credential,
               :invalid_google_identity
             ],
-       do: "Sign-in didn’t complete. Try again."
+       do: {"Sign-in didn’t complete. Try again.", "登录未完成，请重试。"}
 
   defp failure_copy(_other), do: unavailable_copy()
 
-  defp rate_limited_copy, do: "Too many attempts. Wait a few minutes, then try again."
-  defp unavailable_copy, do: "Sign-in is unavailable right now. Try again in a moment."
+  defp rate_limited_copy,
+    do: {"Too many attempts. Wait a few minutes, then try again.", "尝试次数过多。请等待几分钟后重试。"}
+
+  defp unavailable_copy,
+    do: {"Sign-in is unavailable right now. Try again in a moment.", "暂时无法登录，请稍后重试。"}
+
+  defp error_text(opts, zh) do
+    {en, chinese} = Keyword.get(opts, :error, {"", ""})
+    escape(if zh, do: chinese, else: en)
+  end
 
   defp escape(nil), do: ""
   defp escape(value), do: Consent.escape(value)
@@ -657,6 +680,7 @@ defmodule CommaWeb.OauthIdpLogin do
 
   defp auth_attrs(conn, attrs) do
     Map.merge(attrs, %{
+      "request_locale" => Comma.Locale.resolve(nil, conn),
       "remote_ip" => remote_ip(conn),
       "api_origin" => SystemsRuntime.get_env(:salix_web, :public_base_url),
       "platform" => "web",

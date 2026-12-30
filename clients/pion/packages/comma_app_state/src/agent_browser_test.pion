@@ -38,7 +38,7 @@ test "agent browser float, dock in sidebar, pop out, and close stay synchronized
   // Float opens the view.
   let fx_float = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Floating)))
   debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Floating, "floating")
-  debug_assert(fx_float.contains(Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1"))), "OpenView emitted")
+  debug_assert(fx_float.contains(Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1", "c_1", "p_1"))), "OpenView emitted with ownership")
 
   // Dock opens Chat Sidebar tab without reopening view.
   let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Docked)))
@@ -63,9 +63,9 @@ test "agent browser OpenInline mounts inline, preserves viewer on pop out, and d
     participant_id: "p_1",
     shared_storage: true,
   }
-  let fx_open = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(b)))
+  let fx_open = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(b, 1)))
   debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Inline, "mounted inline")
-  debug_assert(fx_open.contains(Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1"))), "OpenView emitted once")
+  debug_assert(fx_open.contains(Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1", "c_1", "p_1"))), "OpenView emitted once")
 
   // Popping out to Floating keeps the live viewer without CloseView/OpenView.
   let fx_pop = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Floating)))
@@ -73,7 +73,7 @@ test "agent browser OpenInline mounts inline, preserves viewer on pop out, and d
   debug_assert(fx_pop.length() == 0, "no CloseView or OpenView when promoting Inline -> Floating")
 
   // A subsequent OpenInline for the same browser must not steal it back from Floating.
-  let fx_reopen = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(b)))
+  let fx_reopen = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(b, 1)))
   debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Floating, "stays floating")
   debug_assert(fx_reopen.length() == 0, "no effects on redundant OpenInline")
 
@@ -84,7 +84,7 @@ test "agent browser OpenInline mounts inline, preserves viewer on pop out, and d
   debug_assert(fx_leave.contains(Effect::AgentBrowser(AgentBrowserFx::CloseView)), "CloseView emitted on leave")
 }
 
-test "agent browser OpenInline guards empty workspace, returns seamlessly from Floating/Docked, CloseInline cleans up, and frames do not wake meta signal" {
+test "agent browser OpenInline guards empty workspace, returns seamlessly from Floating/Docked, CloseInline enforces mount_id, fallback dock survives pop-out/close, cross-session dock close leaves no invisible stream, and frames do not wake meta signal" {
   let m = AppModel::new()
   let bad = AgentBrowserBinding::{
     workspace_id: "",
@@ -94,14 +94,19 @@ test "agent browser OpenInline guards empty workspace, returns seamlessly from F
     participant_id: "p_1",
     shared_storage: false,
   }
-  let fx_bad = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(bad)))
+  let fx_bad = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(bad, 1)))
   debug_assert(fx_bad.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Closed, "empty workspace_id rejected")
 
   let b = AgentBrowserBinding::{ ..bad, workspace_id: "w_1" }
   let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetBinding(Some(b))))
-  let fx_open = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(b)))
-  debug_assert(fx_open == [Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1"))], "OpenInline opens view")
-  debug_assert(m.agent_browser.get().active_inline == Some(b), "active_inline recorded")
+  let fx_open = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(b, 10)))
+  debug_assert(fx_open == [Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1", "c_1", "p_1"))], "OpenInline opens view")
+  debug_assert(m.agent_browser.get().active_inline == Some(b) && m.agent_browser.get().active_inline_mount_id == 10, "active_inline + mount_id recorded")
+
+  // Remounted card (mount_id=11) takes ownership; stale mount 10 unmounting must NOT close mount 11's live inline browser.
+  let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenInline(b, 11)))
+  let fx_stale_close = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::CloseInline(b, 10)))
+  debug_assert(fx_stale_close.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Inline && m.agent_browser.get().active_inline_mount_id == 11, "stale mount unmount ignored")
 
   // Pop out via SetPlace(Floating), then close floating -> returns seamlessly to Inline without CloseView.
   let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Floating)))
@@ -109,22 +114,26 @@ test "agent browser OpenInline guards empty workspace, returns seamlessly from F
   debug_assert(fx_close_float.length() == 0, "closing Floating while inline mounted emits no CloseView")
   debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Inline, "returned seamlessly to Inline")
 
-  // OpenFromHeader on Inline promotes to Floating without CloseView/OpenView, and second click returns to Inline.
-  let fx_hdr1 = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenFromHeader))
-  debug_assert(fx_hdr1.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Floating, "OpenFromHeader promotes Inline -> Floating")
-  let fx_hdr2 = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenFromHeader))
-  debug_assert(fx_hdr2.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Inline, "OpenFromHeader toggles Floating -> Inline")
+  // OpenFromHeader while Floating returns to Inline (if active_inline mounted); while Inline collapses to Closed (never auto-Floating).
+  let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Floating)))
+  let fx_hdr_float = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenFromHeader))
+  debug_assert(fx_hdr_float.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Inline, "OpenFromHeader on Floating returns to Inline")
+  let fx_hdr_collapse = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenFromHeader))
+  debug_assert(fx_hdr_collapse == [Effect::AgentBrowser(AgentBrowserFx::CloseView)] && m.agent_browser.get().place == AgentBrowserPlace::Closed, "OpenFromHeader on Inline collapses to Closed")
+  let fx_hdr_reopen = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::OpenFromHeader))
+  debug_assert(fx_hdr_reopen == [Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1", "c_1", "p_1"))] && m.agent_browser.get().place == AgentBrowserPlace::Inline && m.agent_browser.get().inline_fallback_open, "OpenFromHeader from Closed opens Inline with inline_fallback_open")
 
   // Frame-only ViewUpdated writes agent_browser_frame without mutating agent_browser meta signal.
   let base_meta = AgentBrowserState::{
     ..m.agent_browser.get(),
     status: AgentBrowserStatus::Agent,
     has_frame: true,
+    frame_tab: "t1",
     frame_seq: 1,
     frame_data: "AAAA",
   }
   let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::ViewUpdated(base_meta)))
-  debug_assert(m.agent_browser_frame.get() == AgentBrowserFrame::{ seq: 1, data: "AAAA" }, "frame 1 stored in frame signal")
+  debug_assert(m.agent_browser_frame.get() == AgentBrowserFrame::{ seq: 1, tab_id: "t1", data: "AAAA", bytes: Bytes::new(0) }, "frame 1 stored in frame signal")
   debug_assert(m.agent_browser.get().frame_data == "", "meta signal strips frame_data")
   let meta_before = m.agent_browser.get()
   let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::ViewUpdated(AgentBrowserState::{
@@ -132,13 +141,26 @@ test "agent browser OpenInline guards empty workspace, returns seamlessly from F
     frame_seq: 2,
     frame_data: "BBBB",
   })))
-  debug_assert(m.agent_browser_frame.get() == AgentBrowserFrame::{ seq: 2, data: "BBBB" }, "frame 2 stored in frame signal")
+  debug_assert(m.agent_browser_frame.get() == AgentBrowserFrame::{ seq: 2, tab_id: "t1", data: "BBBB", bytes: Bytes::new(0) }, "frame 2 stored in frame signal")
   debug_assert(m.agent_browser.get() == meta_before, "meta state unchanged on frame-only update")
 
-  // CloseInline closes Inline view and clears active_inline.
-  let fx_ci = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::CloseInline(b)))
-  debug_assert(fx_ci == [Effect::AgentBrowser(AgentBrowserFx::CloseView)], "CloseInline closes Inline view")
-  debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Closed && m.agent_browser.get().active_inline is None, "Inline closed and active_inline cleared")
+  // Card unmounting while inline_fallback_open is true keeps Inline open without CloseView.
+  let fx_ci_keep = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::CloseInline(b, 11)))
+  debug_assert(fx_ci_keep.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Inline && m.agent_browser.get().active_inline is None, "fallback dock keeps stream alive on card unmount")
+
+  // Fallback inline popped out to Floating and closed returns seamlessly to Inline without CloseView.
+  let fx_pop_fb = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Floating)))
+  debug_assert(fx_pop_fb.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Floating, "fallback popped out to Floating")
+  let fx_ret_fb = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Closed)))
+  debug_assert(fx_ret_fb.length() == 0 && m.agent_browser.get().place == AgentBrowserPlace::Inline, "closing Floating returns to fallback Inline without CloseView")
+
+  // Dock fallback browser, leave conversation A, then close A's sidebar tab from conversation B:
+  // must emit CloseView and land in Closed (never an invisible Inline stream).
+  let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Docked)))
+  let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::LeaveConversation))
+  debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Docked && !m.agent_browser.get().inline_fallback_open, "LeaveConversation clears inline_fallback_open while keeping Docked")
+  let fx_cross_close = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("agent-browser:" + b.key())))
+  debug_assert(fx_cross_close.contains(Effect::AgentBrowser(AgentBrowserFx::CloseView)) && m.agent_browser.get().place == AgentBrowserPlace::Closed, "closing cross-session docked tab closes view cleanly")
 }
 
 test "agent browser keys: other keyboards' characters have the keyCode a browser gives them there" {

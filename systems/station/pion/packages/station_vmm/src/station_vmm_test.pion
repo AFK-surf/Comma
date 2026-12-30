@@ -1,0 +1,936 @@
+import "crypto"
+import "dial"
+import "fs"
+import "json"
+import "os"
+import "thread"
+
+fn make_temp_dir(w : World, _label : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "sv_XXXXXX") {
+    Ok(path) => match fs::canonicalize_existing(w, path) {
+      Ok(canon) => canon
+      Err(_) => path
+    }
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+}
+
+fn test_ipc_endpoint(w : World, dir : String, name : String) -> String {
+  if fs::is_windows() {
+    "\\\\.\\pipe\\station_vmm_" + os::pid(w).to_string() + "_" + name
+  } else {
+    dir + "/" + name + ".sock"
+  }
+}
+
+fn sample_boot_json(scope_id : String, sandbox_id : String, instance_id : String) -> json::JsonValue {
+  let hash : Array[json::JsonValue] = []
+  let mut i = 0
+  while i < 32 {
+    hash.push(json::JsonValue::JInt((i + 1).to_int64()))
+    i = i + 1
+  }
+  json::JsonValue::JObj([
+    json::field(
+      "sandbox",
+      json::JsonValue::JObj([
+        json::field("scope_id", json::JsonValue::JStr(scope_id)),
+        json::field("sandbox_id", json::JsonValue::JStr(sandbox_id)),
+        json::field("generation_id", json::JsonValue::JStr("gen-1")),
+      ]),
+    ),
+    json::field("instance_id", json::JsonValue::JStr(instance_id)),
+    json::field("boot_token_hash", json::JsonValue::JArr(hash)),
+  ])
+}
+
+/// Spawn a mock `carrier.sock` (or direct Linux `dom0` socket) speaking the real
+/// `agent-vmm` wire protocol including lease-holding `AcquireWorkspace`,
+/// `AcquireBuild` (expecting close byte `0x01`), and `StageImage` -> `Install`.
+fn spawn_fake_dom0_server(
+  w : World,
+  sock_path : String,
+  is_carrier : Bool,
+  inspect_reply_json : String,
+  stop_flag : AtomicInt,
+) -> (Channel[Unit], thread::Thread) {
+  let ready_ch : Channel[Unit] = Channel::new(1)
+  let ready_t = ready_ch
+  let stop_t = stop_flag
+  let sock_t = sock_path
+  let inspect_t = inspect_reply_json
+  let tw = w
+  let installed_flag = AtomicInt::new(0)
+  let stage_held = AtomicInt::new(0)
+  let worker = fn() {
+    let listener = match dial::local_listen(tw, sock_t) {
+      Ok(l) => l
+      Err(_) => {
+        let _ = ready_t.send(())
+        return
+      }
+    }
+    let _ = ready_t.send(())
+    while stop_t.load() == 0 {
+      match dial::local_accept(tw, listener, 150) {
+        Ok(raw_conn) => {
+          let conn_mu = Mutex::new(move raw_conn)
+          let mut ok_hs = true
+          if is_carrier {
+            let hs_ok = conn_mu.with_lock(fn(conn) {
+              match read_frame(tw, conn, CARRIER_FRAME_LIMIT, 5000L) {
+                Ok(json::JsonValue::JArr(arr)) if arr.length() == 2 => {
+                  match json::obj_get(arr[1], "OpenVsock") {
+                    Some(ov) => {
+                      let port = match json::obj_get(ov, "port") {
+                        Some(p) => json::as_int(p).unwrap_or(0L)
+                        None => 0L
+                      }
+                      if port == 8180L || port == 8183L {
+                        let _ = write_frame(tw, conn, "\"Stream\"", CARRIER_FRAME_LIMIT)
+                        true
+                      } else {
+                        let _ = write_frame(tw, conn, "{\"Error\":\"bad port\"}", CARRIER_FRAME_LIMIT)
+                        false
+                      }
+                    }
+                    None => {
+                      let _ = write_frame(tw, conn, "{\"Error\":\"expected OpenVsock\"}", CARRIER_FRAME_LIMIT)
+                      false
+                    }
+                  }
+                }
+                _ => false
+              }
+            })
+            ok_hs = hs_ok
+          }
+          if !ok_hs {
+            conn_mu.with_lock(fn(conn) { dial::local_close(tw, conn) })
+            continue
+          }
+          let req_str_opt : Option[String] = conn_mu.with_lock(fn(conn) {
+            match read_frame(tw, conn, DOM0_FRAME_LIMIT, 5000L) {
+              Ok(v) => Some(json::stringify(v))
+              Err(_) => None
+            }
+          })
+          match req_str_opt {
+            Some(req_str) => match json::parse(req_str) {
+              Ok(json::JsonValue::JArr(arr)) if arr.length() == 2 => {
+                let req = arr[1]
+                match req {
+                  json::JsonValue::JStr("Inspect") => {
+                    conn_mu.with_lock(fn(conn) {
+                      let _ = write_frame(tw, conn, "{\"Ok\":" + inspect_t + "}", DOM0_FRAME_LIMIT)
+                      dial::local_close(tw, conn)
+                    })
+                  }
+                  json::JsonValue::JObj(_) if json::obj_get(req, "StageImage") is Some(_) => {
+                    let stage_arr = json::as_arr(json::obj_get(req, "StageImage").unwrap_or(json::JsonValue::JNull)).unwrap_or([])
+                    let tar_sz = if stage_arr.length() == 2 {
+                      json::as_int(stage_arr[1]).unwrap_or(0L).to_int()
+                    } else {
+                      0
+                    }
+                    conn_mu.with_lock(fn(conn) {
+                      let _ = write_frame(tw, conn, "{\"Ok\":null}", DOM0_FRAME_LIMIT)
+                      let _ = read_exact_with_stop(tw, conn, tar_sz, proc::monotonic_ms(tw) + 5000L, None)
+                      let _ = stage_held.fetch_add(1)
+                      let _ = write_frame(tw, conn, "{\"Ok\":[\"staged-ext-1\"," + tar_sz.to_string() + "]}", DOM0_FRAME_LIMIT)
+                    })
+                    let held_conn = conn_mu
+                    let sh = stage_held
+                    let _ = thread::start(fn() {
+                      let _ = held_conn.with_lock(fn(c) { dial::local_read(tw, c, 1, 5000) })
+                      let _ = sh.fetch_add(-1)
+                      held_conn.with_lock(fn(c) { dial::local_close(tw, c) })
+                    })
+                  }
+                  json::JsonValue::JObj(_) if json::obj_get(req, "Install") is Some(_) => {
+                    conn_mu.with_lock(fn(conn) {
+                      if stage_held.load() <= 0 {
+                        let _ = write_frame(tw, conn, "{\"Err\":\"Fenced\"}", DOM0_FRAME_LIMIT)
+                      } else {
+                        installed_flag.store(1)
+                        let _ = write_frame(tw, conn, "{\"Ok\":{\"manifest_digest\":[1,2,3,4],\"extent_id\":\"ext-1\",\"physical_bytes\":16}}", DOM0_FRAME_LIMIT)
+                      }
+                      dial::local_close(tw, conn)
+                    })
+                  }
+                  json::JsonValue::JObj(_) if json::obj_get(req, "ImageInstalled") is Some(_) => {
+                    conn_mu.with_lock(fn(conn) {
+                      let ans = if installed_flag.load() == 1 { "{\"Ok\":true}" } else { "{\"Ok\":false}" }
+                      let _ = write_frame(tw, conn, ans, DOM0_FRAME_LIMIT)
+                      dial::local_close(tw, conn)
+                    })
+                  }
+                  json::JsonValue::JObj(_) if json::obj_get(req, "AcquireWorkspace") is Some(_) => {
+                    let boot_s = json::stringify(sample_boot_json("scope-ws", "ws-1", "inst-ws"))
+                    conn_mu.with_lock(fn(conn) {
+                      let _ = write_frame(tw, conn, "{\"Ok\":[" + boot_s + ",\"vol-alias\"]}", DOM0_FRAME_LIMIT)
+                    })
+                    let held_conn = conn_mu
+                    let _ = thread::start(fn() {
+                      let _ = held_conn.with_lock(fn(c) { dial::local_read(tw, c, 1, 5000) })
+                      held_conn.with_lock(fn(c) { dial::local_close(tw, c) })
+                    })
+                  }
+                  json::JsonValue::JObj(_) if json::obj_get(req, "AcquireBuild") is Some(_) => {
+                    let boot_s = json::stringify(sample_boot_json("scope-build", "build-1", "inst-b1"))
+                    conn_mu.with_lock(fn(conn) {
+                      let _ = write_frame(tw, conn, "{\"Ok\":" + boot_s + "}", DOM0_FRAME_LIMIT)
+                    })
+                    let held_conn = conn_mu
+                    let _ = thread::start(fn() {
+                      let got = held_conn.with_lock(fn(c) {
+                        match dial::local_read(tw, c, 1, 5000) {
+                          Ok(b) => b.length() == 1 && b[0].to_int() == 1
+                          Err(_) => false
+                        }
+                      })
+                      if got {
+                        let _ = held_conn.with_lock(fn(c) { write_frame(tw, c, "{\"Ok\":null}", DOM0_FRAME_LIMIT) })
+                      }
+                      held_conn.with_lock(fn(c) { dial::local_close(tw, c) })
+                    })
+                  }
+                  json::JsonValue::JObj(_) => {
+                    let reply = if json::obj_get(req, "Exec") is Some(_) {
+                      if json::stringify(req).contains("trigger-fenced") {
+                        "{\"Err\":\"Fenced\"}"
+                      } else {
+                        "{\"Ok\":\"real-dom0-exec-ok\"}"
+                      }
+                    } else if json::obj_get(req, "Start") is Some(_) {
+                      "{\"Ok\":{\"boot\":" + json::stringify(sample_boot_json("scope-1", "sb-1", "inst-1")) + ",\"l4h_vm_id\":\"vm-started-1\",\"slot_ip\":\"10.0.0.2\",\"started_at\":1000}}"
+                    } else if json::obj_get(req, "Shutdown") is Some(_) ||
+                    json::obj_get(req, "Quiesce") is Some(_) ||
+                    json::obj_get(req, "Destroy") is Some(_) ||
+                    json::obj_get(req, "Volume") is Some(_) ||
+                    json::obj_get(req, "DiscardVolume") is Some(_) ||
+                    json::obj_get(req, "Overlay") is Some(_) ||
+                    json::obj_get(req, "DiscardOverlay") is Some(_) ||
+                    json::obj_get(req, "SettleBuild") is Some(_) {
+                      "{\"Ok\":null}"
+                    } else if json::obj_get(req, "Workspace") is Some(_) {
+                      "{\"Ok\":[111,107]}"
+                    } else if json::obj_get(req, "Logs") is Some(_) {
+                      "{\"Ok\":[108,111,103]}"
+                    } else if json::obj_get(req, "Process") is Some(_) {
+                      "{\"Ok\":null}"
+                    } else {
+                      "{\"Err\":\"Invalid\"}"
+                    }
+                    conn_mu.with_lock(fn(conn) {
+                      let _ = write_frame(tw, conn, reply, DOM0_FRAME_LIMIT)
+                      dial::local_close(tw, conn)
+                    })
+                  }
+                  _ => {
+                    conn_mu.with_lock(fn(conn) {
+                      let _ = write_frame(tw, conn, "{\"Err\":\"Invalid\"}", DOM0_FRAME_LIMIT)
+                      dial::local_close(tw, conn)
+                    })
+                  }
+                }
+              }
+              _ => conn_mu.with_lock(fn(conn) { dial::local_close(tw, conn) })
+            }
+            None => conn_mu.with_lock(fn(conn) { dial::local_close(tw, conn) })
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    dial::local_listener_close(tw, listener)
+  }
+  let handle = match thread::start(move worker) {
+    Ok(h) => h
+    Err(e) => {
+      assert(false, "spawn_fake_dom0_server failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  (ready_ch, handle)
+}
+
+test "VmmHostService connects directly to carrier.sock OpenVsock(8180), parses non-empty Inspect objects, and adopts/retires across restart" (w : World) {
+  let dir = make_temp_dir(w, "carrier_inspect_adopt")
+  let carrier_sock = test_ipc_endpoint(w, dir, "c")
+  let lock_path = dir + "/c.lock"
+
+  let lock_opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, mode: 0x180 }
+  let carrier_lock_file = match fs::open(w, lock_path, lock_opts) {
+    Ok(f) => f
+    Err(e) => {
+      assert(false, "open carrier.lock failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  match fs::try_lock_whole(w, carrier_lock_file) {
+    Ok(true) => ()
+    _ => assert(false, "failed to acquire mock carrier lock")
+  }
+
+  let boot1 = sample_boot_json("scope-1", "sb-1", "inst-1")
+  let inspect_non_empty = json::stringify(
+    json::JsonValue::JArr([
+      json::JsonValue::JObj([
+        json::field("boot", boot1),
+        json::field("l4h_vm_id", json::JsonValue::JStr("vm-live-1")),
+        json::field("state", json::JsonValue::JStr("verified")),
+        json::field("quiesced", json::JsonValue::JBool(false)),
+      ]),
+      json::JsonValue::JObj([
+        json::field("boot", json::JsonValue::JNull),
+        json::field("l4h_vm_id", json::JsonValue::JStr("vm-unverified-2")),
+        json::field("state", json::JsonValue::JStr("unverified")),
+        json::field("quiesced", json::JsonValue::JBool(false)),
+      ]),
+    ]),
+  )
+
+  let stop_dom0 = AtomicInt::new(0)
+  let (ready_ch, dom0_handle) = spawn_fake_dom0_server(w, carrier_sock, true, inspect_non_empty, stop_dom0)
+  let _ = ready_ch.recv()
+
+  let cfg = VmmHostConfig::{
+    ..empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-1",
+    endpoint_mode: "carrier",
+    dom0_socket: carrier_sock,
+    carrier_lock: lock_path,
+  }
+  let svc1 = match start_vmm_host_service(w, cfg) {
+    Ok(s) => s
+    Err(e) => {
+      stop_dom0.store(1)
+      let _ = dom0_handle.join()
+      assert(false, "svc1 carrier start failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(svc1.is_ready(), "svc1 must be ready without backend_socket")
+  assert(start_vmm_host_service(w, cfg).is_err(), "second opener must fail lock contention")
+
+  let reg_res = dispatch_vmm_request(
+    w,
+    Some(svc1),
+    "req-reg-1",
+    "vmm.register",
+    json::JsonValue::JObj([json::field("registration_id", json::JsonValue::JStr("reg-1"))]),
+  ).unwrap_or(json::JsonValue::JNull)
+  assert(json::as_str(json::obj_get(reg_res, "phase").unwrap_or(json::JsonValue::JNull)).unwrap_or("") == "active", "expected active")
+
+  assert(
+    dispatch_vmm_request(
+      w,
+      Some(svc1),
+      "req-boot-1",
+      "vmm.record_boot",
+      json::JsonValue::JObj([
+        json::field("registration_id", json::JsonValue::JStr("reg-1")),
+        json::field("boot", boot1),
+      ]),
+    ).is_ok(),
+    "vmm.record_boot must succeed",
+  )
+
+  let recon_res = dispatch_vmm_request(
+    w,
+    Some(svc1),
+    "req-recon-1",
+    "vmm.reconcile",
+    json::JsonValue::JObj([]),
+  ).unwrap_or(json::JsonValue::JNull)
+  assert(json::as_int(json::obj_get(recon_res, "adopted").unwrap_or(json::JsonValue::JNull)).unwrap_or(-1L) == 1L, "expected 1 adopted VM")
+  assert(json::as_int(json::obj_get(recon_res, "unowned").unwrap_or(json::JsonValue::JNull)).unwrap_or(-1L) == 1L, "expected 1 unowned VM")
+
+  let obs_res = dispatch_vmm_request(
+    w,
+    Some(svc1),
+    "req-obs-1",
+    "vmm.observations",
+    json::JsonValue::JObj([json::field("registration_id", json::JsonValue::JStr("reg-1"))]),
+  ).unwrap_or(json::JsonValue::JNull)
+  let obs_arr = json::as_arr(json::obj_get(obs_res, "observations").unwrap_or(json::JsonValue::JNull)).unwrap_or([])
+  assert(obs_arr.length() == 1, "expected 1 observation")
+  assert(json::as_str(json::obj_get(obs_arr[0], "vm_id").unwrap_or(json::JsonValue::JNull)).unwrap_or("") == "vm-live-1", "expected vm-live-1")
+
+  svc1.shutdown()
+  let db_check = open_db(dir + "/vmm.sqlite").unwrap_or(VmmDatabase::{ handle: unsafe { ptr_null() } })
+  let uv = query(db_check, "PRAGMA user_version").unwrap_or([])
+  let _ = unsafe { sqlite3_close(db_check.handle) }
+  assert(uv.length() == 1 && uv[0][0] == "2", "expected SQLite user_version=2")
+
+  stop_dom0.store(1)
+  let _ = dom0_handle.join()
+  let _ = fs::unlock(w, carrier_lock_file)
+  let _ = fs::close(w, carrier_lock_file)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "legacy 0x564d4d43 sqlite fails closed by default and rebuilds metadata on explicit reset without touching pool.raw" (w : World) {
+  let dir = make_temp_dir(w, "legacy_db")
+  let dom0_sock = test_ipc_endpoint(w, dir, "d_leg")
+  let stop_dom0 = AtomicInt::new(0)
+  let (ready_ch, dom0_handle) = spawn_fake_dom0_server(w, dom0_sock, false, "[]", stop_dom0)
+  let _ = ready_ch.recv()
+
+  let legacy_db = match open_db(dir + "/vmm.sqlite") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "open legacy db failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let _ = query(legacy_db, "CREATE TABLE legacy_tbl (x INTEGER)")
+  let _ = query(legacy_db, "PRAGMA application_id=1447906627")
+  let _ = query(legacy_db, "PRAGMA user_version=1")
+  let _ = unsafe { sqlite3_close(legacy_db.handle) }
+  // Place a sentinel pool.raw file: metadata reset MUST NOT touch it!
+  let _ = fs::write_file(w, dir + "/pool.raw", "active-disk-sentinel".to_bytes())
+
+  let strict_cfg = VmmHostConfig::{
+    ..empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-leg",
+    endpoint_mode: "linux",
+    dom0_socket: dom0_sock,
+    reset_corrupt_or_legacy_pool: false,
+  }
+  assert(start_vmm_host_service(w, strict_cfg).is_err(), "legacy 0x564d4d43 must fail closed by default")
+
+  let reset_cfg = VmmHostConfig::{ ..strict_cfg, reset_corrupt_or_legacy_pool: true }
+  let svc = match start_vmm_host_service(w, reset_cfg) {
+    Ok(s) => s
+    Err(e) => {
+      stop_dom0.store(1)
+      let _ = dom0_handle.join()
+      assert(false, "explicit metadata reset failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(svc.is_ready() && svc.pool_was_reset, "expected ready service with pool_was_reset=true")
+  svc.shutdown()
+
+  // pool.raw MUST still exist untouched!
+  assert(fs::lstat(w, dir + "/pool.raw").is_ok(), "metadata reset must never delete pool.raw")
+  let db_after = open_db(dir + "/vmm.sqlite").unwrap_or(VmmDatabase::{ handle: unsafe { ptr_null() } })
+  let app = query(db_after, "PRAGMA application_id").unwrap_or([])
+  let uv = query(db_after, "PRAGMA user_version").unwrap_or([])
+  let _ = unsafe { sqlite3_close(db_after.handle) }
+  assert(app.length() == 1 && app[0][0] == "1447906610", "expected VMM2 application_id")
+  assert(uv.length() == 1 && uv[0][0] == "2", "expected user_version=2")
+
+  stop_dom0.store(1)
+  let _ = dom0_handle.join()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "unknown newer user_version=3 database is ALWAYS refused even with reset_corrupt_or_legacy_pool=true" (w : World) {
+  let dir = make_temp_dir(w, "future_v3")
+  let dom0_sock = test_ipc_endpoint(w, dir, "d_v3")
+  let stop_dom0 = AtomicInt::new(0)
+  let (ready_ch, dom0_handle) = spawn_fake_dom0_server(w, dom0_sock, false, "[]", stop_dom0)
+  let _ = ready_ch.recv()
+
+  let v3_db = match open_db(dir + "/vmm.sqlite") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "open v3 db failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let _ = query(v3_db, "PRAGMA page_size=4096")
+  let _ = query(v3_db, "CREATE TABLE future_tbl (id INTEGER PRIMARY KEY)")
+  let _ = query(v3_db, "INSERT INTO future_tbl VALUES (42)")
+  let _ = query(v3_db, "CREATE TABLE corrupt_tbl (id INTEGER PRIMARY KEY, body TEXT)")
+  let _ = query(v3_db, "INSERT INTO corrupt_tbl VALUES (1, 'payload')")
+  let _ = query(v3_db, "PRAGMA application_id=1447906610")
+  let _ = query(v3_db, "PRAGMA user_version=3")
+  let _ = unsafe { sqlite3_close(v3_db.handle) }
+
+  // Corrupt page 3 (corrupt_tbl) so PRAGMA quick_check fails while page 1 header + page 2 future_tbl remain intact.
+  let raw_v3 = match fs::read_file(w, dir + "/vmm.sqlite") {
+    Ok(b) => b
+    Err(e) => {
+      assert(false, "read v3 sqlite failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  assert(raw_v3.length() >= 12288, "expected at least 3 pages in v3 sqlite")
+  let mut p = 8192
+  while p < 8208 {
+    raw_v3[p] = 255.to_byte()
+    p = p + 1
+  }
+  let _ = fs::write_file(w, dir + "/vmm.sqlite", raw_v3)
+  let qc_db = open_db(dir + "/vmm.sqlite").unwrap_or(VmmDatabase::{ handle: unsafe { ptr_null() } })
+  let qc_res = query_scalar(qc_db, "PRAGMA quick_check", "quick_check")
+  let _ = unsafe { sqlite3_close(qc_db.handle) }
+  assert(qc_res != Ok("ok"), "precondition: PRAGMA quick_check must fail on corrupted page 3")
+
+  let reset_cfg = VmmHostConfig::{
+    ..empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-v3",
+    endpoint_mode: "linux",
+    dom0_socket: dom0_sock,
+    reset_corrupt_or_legacy_pool: true,
+  }
+  match start_vmm_host_service(w, reset_cfg) {
+    Ok(s) => {
+      s.shutdown()
+      assert(false, "user_version=3 database MUST NEVER be reset")
+    }
+    Err(msg) => assert(msg.contains("Unsupported VMM database"), "expected Unsupported VMM database, got: " + msg)
+  }
+
+  // Verify the v3 database and its table row 42 are completely preserved!
+  let check_db = open_db(dir + "/vmm.sqlite").unwrap_or(VmmDatabase::{ handle: unsafe { ptr_null() } })
+  let rows = query(check_db, "SELECT id FROM future_tbl").unwrap_or([])
+  let _ = unsafe { sqlite3_close(check_db.handle) }
+  assert(rows.length() == 1 && rows[0][0] == "42", "v3 database must remain intact")
+
+  stop_dom0.store(1)
+  let _ = dom0_handle.join()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "legacy 0x564d4d43 with unsupported user_version=3 is ALWAYS refused and transient SQLite errors never trigger reset" (w : World) {
+  assert(!is_sqlite_corruption_error("SQLite step: 5"), "SQLITE_BUSY must not classify as corrupt")
+  assert(!is_sqlite_corruption_error("SQLite step: 10"), "SQLITE_IOERR must not classify as corrupt")
+  assert(!is_sqlite_corruption_error("SQLite prepare: 110"), "110 must not substring-match 11")
+  assert(is_sqlite_corruption_error("SQLite step: 11"), "SQLITE_CORRUPT must classify as corrupt")
+  assert(is_sqlite_corruption_error("SQLite prepare: 26"), "SQLITE_NOTADB must classify as corrupt")
+
+  let dir = make_temp_dir(w, "legacy_v3")
+  let dom0_sock = test_ipc_endpoint(w, dir, "d_lv3")
+  let stop_dom0 = AtomicInt::new(0)
+  let (ready_ch, dom0_handle) = spawn_fake_dom0_server(w, dom0_sock, false, "[]", stop_dom0)
+  let _ = ready_ch.recv()
+
+  let lv3_db = match open_db(dir + "/vmm.sqlite") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "open legacy v3 db failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let _ = query(lv3_db, "PRAGMA page_size=4096")
+  let _ = query(lv3_db, "CREATE TABLE keep_tbl (id INTEGER PRIMARY KEY)")
+  let _ = query(lv3_db, "INSERT INTO keep_tbl VALUES (99)")
+  let _ = query(lv3_db, "CREATE TABLE corrupt_tbl (id INTEGER PRIMARY KEY, body TEXT)")
+  let _ = query(lv3_db, "INSERT INTO corrupt_tbl VALUES (1, 'payload')")
+  let _ = query(lv3_db, "PRAGMA application_id=1447906627")
+  let _ = query(lv3_db, "PRAGMA user_version=3")
+  let _ = unsafe { sqlite3_close(lv3_db.handle) }
+
+  // Corrupt page 3 so PRAGMA quick_check fails while header + keep_tbl remain intact.
+  let raw_lv3 = match fs::read_file(w, dir + "/vmm.sqlite") {
+    Ok(b) => b
+    Err(e) => {
+      assert(false, "read legacy v3 sqlite failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  assert(raw_lv3.length() >= 12288, "expected at least 3 pages in legacy v3 sqlite")
+  let mut lp = 8192
+  while lp < 8208 {
+    raw_lv3[lp] = 255.to_byte()
+    lp = lp + 1
+  }
+  let _ = fs::write_file(w, dir + "/vmm.sqlite", raw_lv3)
+  let lqc_db = open_db(dir + "/vmm.sqlite").unwrap_or(VmmDatabase::{ handle: unsafe { ptr_null() } })
+  let lqc_res = query_scalar(lqc_db, "PRAGMA quick_check", "quick_check")
+  let _ = unsafe { sqlite3_close(lqc_db.handle) }
+  assert(lqc_res != Ok("ok"), "precondition: PRAGMA quick_check must fail on legacy v3 page 3")
+
+  let reset_cfg = VmmHostConfig::{
+    ..empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-lv3",
+    endpoint_mode: "linux",
+    dom0_socket: dom0_sock,
+    reset_corrupt_or_legacy_pool: true,
+  }
+  match start_vmm_host_service(w, reset_cfg) {
+    Ok(s) => {
+      s.shutdown()
+      assert(false, "legacy 0x564d4d43 with user_version=3 MUST NEVER be reset")
+    }
+    Err(msg) => assert(msg.contains("Unsupported VMM database"), "expected Unsupported VMM database, got: " + msg)
+  }
+
+  let check_db = open_db(dir + "/vmm.sqlite").unwrap_or(VmmDatabase::{ handle: unsafe { ptr_null() } })
+  let rows = query(check_db, "SELECT id FROM keep_tbl").unwrap_or([])
+  let _ = unsafe { sqlite3_close(check_db.handle) }
+  assert(rows.length() == 1 && rows[0][0] == "99", "legacy v3 database must remain intact")
+
+  stop_dom0.store(1)
+  let _ = dom0_handle.join()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "direct dom0 RPC dispatch: real URL image import, lease-held workspace/build, structured Fault, and no fake stubs" (w : World) {
+  let dir = make_temp_dir(w, "dom0_rpc_all")
+  let dom0_sock = test_ipc_endpoint(w, dir, "d_rpc")
+  let boot = sample_boot_json("scope-rpc", "sb-rpc", "inst-rpc")
+
+  let stop_dom0 = AtomicInt::new(0)
+  let (ready_ch, dom0_handle) = spawn_fake_dom0_server(w, dom0_sock, false, "[]", stop_dom0)
+  let _ = ready_ch.recv()
+
+  let cfg = VmmHostConfig::{
+    ..empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-rpc",
+    endpoint_mode: "linux",
+    dom0_socket: dom0_sock,
+  }
+  let svc = match start_vmm_host_service(w, cfg) {
+    Ok(s) => s
+    Err(e) => {
+      stop_dom0.store(1)
+      let _ = dom0_handle.join()
+      assert(false, "svc start failed: " + e)
+      panic("unreachable")
+    }
+  }
+
+  // 1. Fake stubs MUST be rejected (not in is_vmm_method and rejected by dispatch).
+  assert(!is_vmm_method("vmm.image.list"), "vmm.image.list must not be advertised")
+  assert(!is_vmm_method("vmm.volume.list"), "vmm.volume.list must not be advertised")
+  assert(!is_vmm_method("vmm.process.write"), "vmm.process.write must not be advertised")
+  assert(!is_vmm_method("vmm.process.stop"), "vmm.process.stop must not be advertised")
+  assert(
+    dispatch_vmm_request(
+      w,
+      Some(svc),
+      "r-ws-list",
+      "vmm.workspace",
+      json::JsonValue::JObj([json::field("op", json::JsonValue::JStr("list")), json::field("boot", boot)]),
+    ).is_err(),
+    "vmm.workspace op=list must fail closed",
+  )
+
+  // 2. Structured dom0 Fault propagation (`Fenced` -> `dom0_fault:fenced:...`).
+  match dispatch_vmm_request(
+    w,
+    Some(svc),
+    "r-fenced",
+    "vmm.exec",
+    json::JsonValue::JObj([
+      json::field("boot", boot),
+      json::field("command", json::JsonValue::JArr([json::JsonValue::JStr("trigger-fenced")])),
+    ]),
+  ) {
+    Ok(_) => assert(false, "expected Fenced error")
+    Err(e) => match parse_dom0_fault(e) {
+      Some((code, _)) => assert(code == "fenced", "expected structured code fenced, got: " + code)
+      None => assert(false, "expected structured dom0_fault, got: " + e)
+    }
+  }
+
+  // 3. Real HTTP URL image import -> SHA-256 verification -> StageImage (held through Install!) -> ImageInstalled.
+  let archive_payload = "fake-oci-tar-123".to_bytes()
+  let archive_sha = crypto::sha256_hex(archive_payload)
+  let http_ready : Channel[Int] = Channel::new(1)
+  let http_ready_t = http_ready
+  let tw = w
+  let http_srv = match thread::start(fn() {
+    let lfd = tcp_listen(tw, "127.0.0.1", 0)
+    let port = tcp_local_port(tw, lfd)
+    let _ = http_ready_t.send(port)
+    let cfd = tcp_accept(tw, lfd)
+    if cfd >= 0 {
+      let _ = tcp_read(tw, cfd, 4096)
+      let resp = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfake-oci-tar-123"
+      let _ = tcp_write(tw, cfd, resp)
+      tcp_close(tw, cfd)
+    }
+    tcp_close(tw, lfd)
+  }) {
+    Ok(h) => h
+    Err(e) => {
+      assert(false, "http server failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  let http_port = http_ready.recv().unwrap_or(0)
+  let imp_res = match dispatch_vmm_request(
+    w,
+    Some(svc),
+    "r-imp-url",
+    "vmm.image.import",
+    json::JsonValue::JObj([
+      json::field("x-comma-archive-url", json::JsonValue::JStr("http://127.0.0.1:" + http_port.to_string() + "/img.tar")),
+      json::field("x-comma-archive-sha256", json::JsonValue::JStr(archive_sha)),
+      json::field("x-comma-archive-size", json::JsonValue::JStr("16")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "real URL image import failed: " + e)
+      json::JsonValue::JNull
+    }
+  }
+  let _ = http_srv.join()
+  assert(json::as_bool(json::obj_get(imp_res, "imported").unwrap_or(json::JsonValue::JNull)).unwrap_or(false), "expected imported=true")
+
+  // 4. AcquireWorkspace lease held until explicit release.
+  assert(
+    dispatch_vmm_request(
+      w,
+      Some(svc),
+      "ws-lease-1",
+      "vmm.workspace",
+      json::JsonValue::JObj([
+        json::field("op", json::JsonValue::JStr("acquire")),
+        json::field("scope_id", json::JsonValue::JStr("scope-ws")),
+      ]),
+    ).is_ok(),
+    "workspace acquire must succeed",
+  )
+  assert(
+    dispatch_vmm_request(
+      w,
+      Some(svc),
+      "ws-rel-1",
+      "vmm.workspace",
+      json::JsonValue::JObj([
+        json::field("op", json::JsonValue::JStr("release")),
+        json::field("lease_id", json::JsonValue::JStr("ws-lease-1")),
+      ]),
+    ).is_ok(),
+    "workspace release must succeed",
+  )
+
+  // 5. AcquireBuild lease held until protocol close byte 0x01 + confirmation.
+  assert(
+    dispatch_vmm_request(
+      w,
+      Some(svc),
+      "bld-1",
+      "vmm.build_vm",
+      json::JsonValue::JObj([
+        json::field("build_id", json::JsonValue::JStr("build-lease-1")),
+        json::field("scope", json::JsonValue::JObj([json::field("id", json::JsonValue::JStr("scope-build"))])),
+      ]),
+    ).is_ok(),
+    "build acquire must succeed",
+  )
+  assert(
+    dispatch_vmm_request(
+      w,
+      Some(svc),
+      "bld-close-1",
+      "vmm.build_vm",
+      json::JsonValue::JObj([
+        json::field("op", json::JsonValue::JStr("close")),
+        json::field("build_id", json::JsonValue::JStr("build-lease-1")),
+      ]),
+    ).is_ok(),
+    "build close with 0x01 byte confirmation must succeed",
+  )
+
+  svc.shutdown()
+  stop_dom0.store(1)
+  let _ = dom0_handle.join()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "stop flag interrupts blocked dom0 write when peer accepts without reading, and vmm.lock is re-acquirable" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let dir = make_temp_dir(w, "write_stop")
+  let sock = test_ipc_endpoint(w, dir, "t3_dom0")
+  let accepted_ch : Channel[Unit] = Channel::new(1)
+  let release_peer_ch : Channel[Unit] = Channel::new(1)
+  let ready_ch : Channel[Unit] = Channel::new(1)
+
+  let ready_t = ready_ch
+  let accepted_t = accepted_ch
+  let release_t = release_peer_ch
+  let sock_t = sock
+  let tw = w
+  let peer_worker = fn() {
+    let listener = match dial::local_listen(tw, sock_t) {
+      Ok(l) => l
+      Err(_) => {
+        let _ = ready_t.send(())
+        return
+      }
+    }
+    let _ = ready_t.send(())
+    match dial::local_accept(tw, listener, 5000) {
+      Ok(conn) => {
+        let _ = read_frame(tw, conn, 65536, 5000L)
+        let _ = write_frame(tw, conn, "{\"Ok\":[]}", 65536)
+        dial::local_close(tw, conn)
+      }
+      Err(_) => ()
+    }
+    let stalled_opt = match dial::local_accept(tw, listener, 5000) {
+      Ok(conn) => {
+        let _ = accepted_t.send(())
+        Some(conn)
+      }
+      Err(_) => None
+    }
+    let _ = release_t.recv()
+    match stalled_opt {
+      Some(conn) => dial::local_close(tw, conn)
+      None => ()
+    }
+    match dial::local_accept(tw, listener, 5000) {
+      Ok(conn) => {
+        let _ = read_frame(tw, conn, 65536, 5000L)
+        let _ = write_frame(tw, conn, "{\"Ok\":[]}", 65536)
+        dial::local_close(tw, conn)
+      }
+      Err(_) => ()
+    }
+    dial::local_listener_close(tw, listener)
+  }
+  let peer_handle = match thread::start(move peer_worker) {
+    Ok(h) => h
+    Err(e) => {
+      assert(false, "peer_worker failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  let _ = ready_ch.recv()
+
+  let cfg = VmmHostConfig::{
+    ..empty_vmm_host_config(),
+    pool_dir: dir,
+    registration_id: "reg-write-stop",
+    endpoint_mode: "linux",
+    dom0_socket: sock,
+  }
+  let svc1 = match start_vmm_host_service(w, cfg) {
+    Ok(s) => s
+    Err(e) => {
+      assert(false, "svc1 start failed: " + e)
+      panic("unreachable")
+    }
+  }
+
+  let sb = StringBuilder::new()
+  let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let mut k = 0
+  while k < 32768 {
+    sb.write_string(chunk)
+    k = k + 1
+  }
+  let big_arg = sb.to_string()
+  let stop_flag = AtomicInt::new(0)
+  let done_ch : Channel[Result[String, String]] = Channel::new(1)
+  let stop_t = stop_flag
+  let done_t = done_ch
+  let svc_t = svc1
+  let cw = w
+  let caller = fn() {
+    let params = json::JsonValue::JObj([
+      json::field("boot", sample_boot_json("s-stop", "sb-stop", "i-stop")),
+      json::field("command", json::JsonValue::JArr([json::JsonValue::JStr("/bin/echo"), json::JsonValue::JStr(big_arg)])),
+      json::field("timeout_ms", json::JsonValue::JInt(300000L)),
+    ])
+    let res = match dispatch_vmm_request_with_stop(cw, Some(svc_t), "w-stop-1", "vmm.exec", params, Some(stop_t)) {
+      Ok(_) => Ok("ok")
+      Err(e) => Err(e)
+    }
+    let _ = done_t.send(res)
+  }
+  let caller_handle = match thread::start(move caller) {
+    Ok(h) => h
+    Err(e) => {
+      assert(false, "caller thread failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+
+  let _ = accepted_ch.recv()
+  stop_flag.store(1)
+
+  let call_res = match done_ch.recv() {
+    Some(r) => r
+    None => Err("caller exited without reply")
+  }
+  let _ = caller_handle.join()
+  match call_res {
+    Ok(_) => assert(false, "expected shutdown interruption error")
+    Err(msg) => assert(msg.contains("station shutting down"), "expected station shutting down, got: " + msg)
+  }
+
+  svc1.shutdown()
+  let _ = release_peer_ch.send(())
+  let svc2 = match start_vmm_host_service(w, cfg) {
+    Ok(s) => s
+    Err(e) => {
+      assert(false, "svc2 re-acquire after shutdown failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(svc2.is_ready(), "svc2 must be ready after lock re-acquisition")
+  svc2.shutdown()
+  let _ = peer_handle.join()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "VmmStreamRegistry enforces bidirectional credit windows, generation+instance cleanup, and bounded capacity" {
+  let reg = vmm_stream_registry_new()
+  let stream = match reg.open("s-1", 1L, "reg-1", "exec", 10, 8) {
+    Ok(s) => s
+    Err(e) => {
+      assert(false, "open failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(reg.active_count() == 1, "expected 1 active stream")
+  assert(reg.open("s-1", 1L, "reg-1", "exec", 10, 8).is_err(), "duplicate stream id must fail")
+
+  // Reconnect stream ID reuse safety: closing old (gen 1, old instance_id) must NOT remove gen 2 stream!
+  let old_inst = stream.instance_id
+  assert(reg.close_instance("s-1", 1L, old_inst, "gen1-done"), "close_instance removes matching gen1")
+  let stream2 = match reg.open("s-1", 2L, "reg-1", "exec", 10, 8) {
+    Ok(s) => s
+    Err(e) => {
+      assert(false, "reopen gen2 failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(!reg.close_instance("s-1", 1L, old_inst, "stale-gen1-exit"), "stale gen1 close_instance must NOT remove gen2 stream")
+  assert(!stream2.is_closed() && reg.active_count() == 1, "gen2 stream must remain open")
+  assert(reg.close_for_gen("s-1", 1L, "stale-close") == false, "close_for_gen(1) must ignore gen2")
+  assert(reg.close_for_gen("s-1", 2L, "gen2-close") == true, "close_for_gen(2) closes gen2")
+  assert(reg.active_count() == 0, "expected 0 active streams")
+
+  // Bounded capacity: 8 admitted, 9th rejected.
+  let mut i = 0
+  while i < VMM_STREAM_MAX_CONCURRENT {
+    assert(reg.open("cap-" + i.to_string(), 1L, "reg-1", "exec", 64, 64).is_ok(), "slot " + i.to_string())
+    i = i + 1
+  }
+  assert(reg.open("cap-over", 1L, "reg-1", "exec", 64, 64).is_err(), "9th stream must be rejected")
+  assert(reg.close_all("shutdown") == VMM_STREAM_MAX_CONCURRENT, "close_all closes all 8")
+}
+
+test "canonicalize_endpoint_path skips fs::canonicalize for Windows named pipe paths" (w : World) {
+  assert(
+    canonicalize_endpoint_path(w, "\\\\.\\pipe\\test_pipe") == Ok("\\\\.\\pipe\\test_pipe"),
+    "backslash named pipe path must be returned as-is",
+  )
+  assert(
+    canonicalize_endpoint_path(w, "//./pipe/test_pipe") == Ok("//./pipe/test_pipe"),
+    "forward-slash named pipe path must be returned as-is",
+  )
+}

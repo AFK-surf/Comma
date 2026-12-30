@@ -154,6 +154,30 @@ defmodule SalixIM.Provider.Util do
       "The Teams subscription has expired. Ask an organization admin to renew it, then try again."
 
   def control_error({:bad_request, message}) when is_binary(message), do: message
+
+  def control_error({:task_loop, :already_bound}),
+    do:
+      "The target Home Widget is already bound to an active or paused Loop or Schedule. End or detach the existing source first, or pass loop.target_widget_id: null to create an independent Loop Task."
+
+  def control_error({:task_loop, {:conflict, :already_bound}}),
+    do:
+      "This Task already has a pending Loop with different parameters or widget target. Retry with the original Loop parameters or wait until the current Loop finishes."
+
+  def control_error({:task_loop, :widget_archived}),
+    do:
+      "The target Home Widget is archived. Restore it first, or pass loop.target_widget_id: null to create an independent Loop Task."
+
+  def control_error({:task_loop, :not_found}),
+    do:
+      "The target Home Widget was not found in this workspace. Verify loop.target_widget_id or pass loop.target_widget_id: null."
+
+  def control_error({:task_loop, {:invalid_field, "target_widget_id", message}})
+      when is_binary(message),
+      do: "Invalid loop.target_widget_id: #{message}"
+
+  def control_error({:task_loop, {:invalid, "target_widget_id"}}),
+    do: "Invalid loop.target_widget_id."
+
   def control_error(reason), do: inspect(reason)
 
   defp utf8_prefix(value, max_bytes) do

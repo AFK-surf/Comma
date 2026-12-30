@@ -1,5 +1,6 @@
 import { useCall } from "@comma/core-client";
 import type { ResolvedConversationRef } from "@comma/core/chat";
+import { useCommaMessages } from "@comma/i18n/react";
 import { useCallback, useMemo } from "react";
 import { useOptionalChatSidebarActions } from "../chat-sidebar/ChatSidebarContext";
 import {
@@ -29,6 +30,7 @@ export function FeedColumnTaskChat({
   title,
   workspaceId,
 }: FeedColumnTaskChatProps) {
+  const messages = useCommaMessages();
   const call = useCall();
   const conversation = useConversation(workspaceId, groupId, conversationId);
   const skills = useWorkspaceSkills(workspaceId);
@@ -124,7 +126,11 @@ export function FeedColumnTaskChat({
 
   return (
     <div
-      aria-label={title ? `Chat: ${title}` : "Task chat"}
+      aria-label={
+        title?.trim()
+          ? messages.chat_sidebar_conversation({ title })
+          : messages.task_chat_label()
+      }
       className="comma-chat-sidebar-chat comma-feed-column-chat flex size-full min-h-0 flex-1 flex-col"
       data-testid={`task-feed-column-chat-${conversationId}`}
     >

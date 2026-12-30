@@ -190,6 +190,78 @@ pub struct QuickCuaHost {
   mut wake_asked : Int64
   // What the apps' thread said, handed to Quick CUA in `follow` once it is turned on or off and its time looked at.
   apps_said : () -> Unit
+  // Work area and full bounds sampled/aligned when the capsule window opened; reused by the Windows floating cursor.
+  mut last_work : (Double, Double, Double, Double)
+  mut last_full : (Double, Double, Double, Double)
+  // Whether capsule and cursor converged onto the same monitor during the latest Windows Live Control open.
+  mut cursor_aligned : Bool
+  // Pure Pion/Invar floating cursor host on Windows (`None` on macOS/Linux).
+  win_cursor : Option[CuaCursorHost]
+}
+
+fn quick_cua_route_window(
+  os : DesktopOs,
+  on : Bool,
+  fly : Bool,
+  open_capsule : () -> Bool,
+  close_capsule : () -> Unit,
+  last_work : () -> (Double, Double, Double, Double),
+  cursor_aligned : () -> Bool,
+  win_cursor : Option[CuaCursorHost],
+  mac_show : () -> Unit,
+  mac_close : (Bool) -> Unit,
+) -> Bool {
+  if on {
+    if !open_capsule() { return false }
+    match os {
+      DesktopOs::MacOS => mac_show()
+      DesktopOs::Windows =>
+        match win_cursor {
+          Some(c) => if cursor_aligned() { let _ = c.show_aligned(last_work()) } else { c.close(false) }
+          None => ()
+        }
+      DesktopOs::Linux => ()
+    }
+  } else {
+    match os {
+      DesktopOs::MacOS => mac_close(fly)
+      DesktopOs::Windows => match win_cursor { Some(c) => c.close(fly); None => () }
+      DesktopOs::Linux => ()
+    }
+    close_capsule()
+  }
+  true
+}
+
+fn quick_cua_shutdown_cursor(os : DesktopOs, win_cursor : Option[CuaCursorHost], mac_shutdown : () -> Unit) -> Unit {
+  match os {
+    DesktopOs::MacOS => mac_shutdown()
+    DesktopOs::Windows => match win_cursor { Some(c) => c.shutdown(); None => () }
+    DesktopOs::Linux => ()
+  }
+}
+
+fn QuickCuaHost::route_bridge_window(
+  self : QuickCuaHost,
+  os : DesktopOs,
+  on : Bool,
+  fly : Bool,
+  mac_show : () -> Unit,
+  mac_close : (Bool) -> Unit,
+) -> Bool {
+  let use_cur = os == DesktopOs::Windows && self.win_cursor is Some(_) && !self.use_skydive_for(os)
+  quick_cua_route_window(
+    os,
+    on,
+    fly,
+    fn() { self.open(with_cursor=use_cur) },
+    fn() { self.close_window() },
+    fn() { self.last_work },
+    fn() { self.cursor_aligned },
+    self.win_cursor,
+    mac_show,
+    mac_close,
+  )
 }
 
 ///|
@@ -214,14 +286,13 @@ pub fn install_quick_cua(
     device_of: fn(ws : String) { bridge.quick_cua_device(ws) },
     window: fn(on : Bool, fly : Bool) {
       with(fn(h) {
-        if on {
-          if !h.open() { return false }
-          unsafe { comma_cua_cursor_show() }
-        } else {
-          unsafe { comma_cua_cursor_close(if fly { 1 } else { 0 }) }
-          h.close_window()
-        }
-        true
+        h.route_bridge_window(
+          desktop_os(),
+          on,
+          fly,
+          fn() { unsafe { comma_cua_cursor_show() } },
+          fn(f : Bool) { unsafe { comma_cua_cursor_close(if f { 1 } else { 0 }) } },
+        )
       })
     },
     listen: fn(n : Int) { let _ = with(fn(h) { h.listen(n); true }) },
@@ -281,11 +352,15 @@ pub fn install_quick_cua(
       }
     }
   }
-  unsafe { comma_cua_cursor_start() }
+  let win_cursor = if desktop_os() == DesktopOs::Windows { Some(install_cua_cursor_win()) } else { None }
+  if desktop_os() == DesktopOs::MacOS {
+    unsafe { comma_cua_cursor_start() }
+  }
   let h = QuickCuaHost::{
     cancel_point: fn() { () }, cua, skydive: None, bridge, ports, wid: 0, frame_h: 0.0, wanted_h: 0.0, wanted: "", chord: "", stop_chord: "", shortcut_status: "unset", enabled: false,
     sid: quick_cua_sid_base, heard_n: 0,
     close_at: -1L, dictation: None, wake, wake_asked: -1L, apps_said,
+    last_work: (0.0, 0.0, 0.0, 0.0), last_full: (0.0, 0.0, 0.0, 0.0), cursor_aligned: false, win_cursor,
   }
   cell.v = Some(h)
   comma_host::window_kind("quick-cua", fn(root : view::View, _wid : Int, _what : String) {
@@ -298,21 +373,7 @@ pub fn install_quick_cua(
     }
     let ui_ = comma_app_state::QuickCuaUi::{
       stop: fn() { h.stop_active() },
-      action: fn(id) {
-        if h.wid != _wid { return }
-        for a in ov().actions {
-          if a.id == id {
-            h.stop_active()
-            if id == "open_debug_settings" {
-              window_to_front()
-              h.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
-            } else if id == "switch_live_control" && desktop_os() == DesktopOs::MacOS {
-              h.bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "live_control"))))
-            }
-            return
-          }
-        }
-      },
+      action: fn(id) { let _ = h.overlay_action(_wid, id) },
       control: fn(action, value) {
         if h.skydive is Some(sh) { sh.control(action, value) }
       },
@@ -408,10 +469,10 @@ fn cua_window_up(up : () -> Bool, hold : () -> Unit) -> Bool {
   true
 }
 
-fn QuickCuaHost::open(self : QuickCuaHost) -> Bool {
+fn QuickCuaHost::open(self : QuickCuaHost, with_cursor~ : Bool = false) -> Bool {
   (self.cancel_point)()
   self.close_at = -1L
-  cua_window_up(fn() { self.open_window() }, fn() {
+  cua_window_up(fn() { self.open_window(with_cursor~) }, fn() {
     self.stop_chord = follow_cua_stop_chord(self.use_skydive(), self.stop_chord,
       fn() { hostapi::hotkey_clear(quick_cua_esc) }, fn(chord) { hostapi::hotkey_set(quick_cua_esc, chord) })
   })
@@ -444,17 +505,96 @@ fn quick_cua_window_spec(work : (Double, Double, Double, Double)) -> String {
     n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 
-fn QuickCuaHost::open_window(self : QuickCuaHost) -> Bool {
+fn QuickCuaHost::align_windows_on_cursor_monitor(
+  self : QuickCuaHost,
+  cursor : CuaCursorHost,
+  seed_work : (Double, Double, Double, Double),
+) -> (Bool, (Double, Double, Double, Double), (Double, Double, Double, Double)) {
+  let cur_wid = cursor.ensure_open_hidden(seed_work)
+  if cur_wid <= 0 || self.wid == 0 {
+    return (false, (0.0, 0.0, 0.0, 0.0), seed_work)
+  }
+  let cap_wid = self.wid
+  let move_fn = fn(w : Int) {
+    if w == cur_wid { (cursor.ports.move_to_cursor)(w) } else { (self.ports.move_to_cursor)(w) }
+  }
+  let full_fn = fn(w : Int) {
+    if w == cur_wid { (cursor.ports.full_area)(w) } else { (self.ports.full)(w) }
+  }
+  let work_fn = fn(w : Int) {
+    if w == cur_wid { (cursor.ports.work_area)(w) } else { (self.ports.work)(w) }
+  }
+  cursor.hide_for_reframe()
+  let (aligned, target_full, aligned_work) = quick_chat_align_monitors(cur_wid, cap_wid, move_fn, full_fn, work_fn)
+  // `move_to_cursor` (Windows `win_app.c` op 10) unconditionally resets BOTH HWNDs to `(rcMonitor.left, rcMonitor.top)`
+  // even when already on the target monitor. Always invalidate the cursor's cached frame and unconditionally re-apply
+  // the capsule frame so neither window is ever left stuck at a monitor origin.
+  cursor.invalidate_frame()
+  let cap_work_now = (self.ports.work)(cap_wid)
+  let chosen_work = if aligned && aligned_work.2 > 0.0 && aligned_work.3 > 0.0 {
+    aligned_work
+  } else if cap_work_now.2 > 0.0 && cap_work_now.3 > 0.0 {
+    cap_work_now
+  } else {
+    seed_work
+  }
+  let cap_full_now = (self.ports.full)(cap_wid)
+  let chosen_full = if aligned && target_full.2 > 0.0 && target_full.3 > 0.0 {
+    target_full
+  } else {
+    cap_full_now
+  }
+  if chosen_work.2 > 0.0 && chosen_work.3 > 0.0 {
+    let (x, y, w, h) = quick_cua_frame(chosen_work, self.frame_h)
+    (self.ports.set_frame)(cap_wid, x, y, w, h)
+  }
+  if !aligned {
+    // Persistent cursor oscillation prevented convergence: capsule frame is restored above; keep cursor hidden.
+    cursor.close(false)
+  }
+  (aligned, chosen_full, chosen_work)
+}
+
+fn QuickCuaHost::open_window(self : QuickCuaHost, with_cursor~ : Bool = false) -> Bool {
+  self.cursor_aligned = false
   if self.wid != 0 && (self.ports.is_open)(self.wid) {
+    let w = (self.ports.work)(self.wid)
+    let base_work = if w.2 > 0.0 && w.3 > 0.0 { w } else { self.last_work }
+    match (with_cursor, self.win_cursor) {
+      (true, Some(c)) => {
+        let (aligned, chosen_full, chosen_work) = self.align_windows_on_cursor_monitor(c, base_work)
+        self.cursor_aligned = aligned
+        self.last_full = chosen_full
+        self.last_work = chosen_work
+      }
+      _ => {
+        self.last_work = base_work
+        self.last_full = (self.ports.full)(self.wid)
+      }
+    }
     self.fit_window()
     (self.ports.ignores_mouse)(self.wid, false)
     return true
   }
   self.frame_h = comma_app::quick_cua_height(0.0, 0.0)
   self.wanted_h = self.frame_h
-  let spec = quick_cua_window_spec((self.ports.work_at_cursor)())
+  let work = (self.ports.work_at_cursor)()
+  self.last_work = work
+  self.last_full = (0.0, 0.0, 0.0, 0.0)
+  let spec = quick_cua_window_spec(work)
   let wid = (self.ports.open)(spec)
   self.wid = if wid > 0 { wid } else { 0 }
+  if self.wid > 0 {
+    match (with_cursor, self.win_cursor) {
+      (true, Some(c)) => {
+        let (aligned, chosen_full, chosen_work) = self.align_windows_on_cursor_monitor(c, work)
+        self.cursor_aligned = aligned
+        self.last_full = chosen_full
+        self.last_work = chosen_work
+      }
+      _ => self.last_full = (self.ports.full)(self.wid)
+    }
+  }
   self.wid > 0
 }
 
@@ -492,13 +632,95 @@ fn QuickCuaHost::stop_listening(self : QuickCuaHost) -> Unit {
 /// Whether Quick CUA runs Skydive: always when `"skydive"` is chosen, and also on Windows when a stale
 /// `"live_control"` preference is present while Live Control is unavailable on this host (e.g. Prod, missing/rejected
 /// QCC driver, or offline explicit QCC pipe), preventing both engines from stopping and preserving the global shortcut.
+///|
+/// Whether the overlay's "Switch to Live Control" action may commit the `"live_control"` engine preference:
+/// always allowed on macOS (which also runs Quick CUA when Live Control is off), allowed on Windows only when
+/// both the model advertises `live_control_host` and `QuickCua` currently has Live Control enabled, and never on Linux.
+pub fn quick_cua_can_switch_live_control(
+  os : DesktopOs,
+  model_can_live_control : Bool,
+  live_control_ready : Bool,
+) -> Bool {
+  os == DesktopOs::MacOS || (os == DesktopOs::Windows && model_can_live_control && live_control_ready)
+}
+
+fn quick_cua_handle_overlay_action(
+  window_matches : Bool,
+  actions : Array[comma_app_state::QuickCuaAction],
+  id : String,
+  os : DesktopOs,
+  model_can_live_control : Bool,
+  live_control_ready : Bool,
+  stop_active : () -> Unit,
+  open_debug_settings : () -> Unit,
+  switch_live_control : () -> Unit,
+) -> Bool {
+  if !window_matches { return false }
+  for a in actions {
+    if a.id == id {
+      if id == "open_debug_settings" {
+        stop_active()
+        open_debug_settings()
+        return true
+      } else if id == "switch_live_control" {
+        if !quick_cua_can_switch_live_control(os, model_can_live_control, live_control_ready) {
+          return false
+        }
+        stop_active()
+        switch_live_control()
+        return true
+      }
+      stop_active()
+      return true
+    }
+  }
+  false
+}
+
+fn QuickCuaHost::overlay_action(
+  self : QuickCuaHost,
+  wid : Int,
+  id : String,
+  os~ : DesktopOs = desktop_os(),
+  to_front~ : () -> Unit = window_to_front,
+) -> Bool {
+  if self.wid == 0 || self.wid != wid { return false }
+  let (ov, skydive_signed_in) = match self.skydive {
+    Some(sh) if sh.active => (signals::untracked(fn() { sh.overlay.get() }), sh.auth.status == "signed_in")
+    _ => (signals::untracked(fn() { self.cua.overlay.get() }), false)
+  }
+  if os == DesktopOs::Windows && id == "switch_live_control" && skydive_signed_in { return false }
+  let model_can_lc = signals::untracked(fn() { self.bridge.model.can(comma_app_state::live_control_host) })
+  let lc_ready = self.cua.is_live_control()
+  quick_cua_handle_overlay_action(
+    true,
+    ov.actions,
+    id,
+    os,
+    model_can_lc,
+    lc_ready,
+    fn() { self.stop_active() },
+    fn() {
+      to_front()
+      self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+    },
+    fn() {
+      self.bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "live_control"))))
+    },
+  )
+}
+
 pub fn quick_cua_use_skydive(os : DesktopOs, engine : String, live_control_ready : Bool) -> Bool {
   engine == "skydive" || (os == DesktopOs::Windows && !live_control_ready)
 }
 
-fn QuickCuaHost::use_skydive(self : QuickCuaHost) -> Bool {
+fn QuickCuaHost::use_skydive_for(self : QuickCuaHost, os : DesktopOs) -> Bool {
   let m = self.bridge.model
-  quick_cua_use_skydive(desktop_os(), signals::untracked(fn() { m.quick_cua_engine() }), self.cua.is_live_control())
+  quick_cua_use_skydive(os, signals::untracked(fn() { m.quick_cua_engine() }), self.cua.is_live_control())
+}
+
+fn QuickCuaHost::use_skydive(self : QuickCuaHost) -> Bool {
+  self.use_skydive_for(desktop_os())
 }
 
 pub fn QuickCuaHost::stop_active(self : QuickCuaHost) -> Unit {
@@ -535,8 +757,8 @@ fn quick_cua_unrestricted(m : comma_app_state::AppModel) -> Bool {
   signals::untracked(fn() { m.pref_on(comma_app_state::quick_cua_unrestricted_pref, false) })
 }
 
-pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
-  if self.use_skydive() {
+pub fn QuickCuaHost::summon(self : QuickCuaHost, os~ : DesktopOs = desktop_os()) -> Bool {
+  if self.use_skydive_for(os) {
     match self.skydive {
       Some(sh) => {
         let m = self.bridge.model
@@ -548,9 +770,10 @@ pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
         }
         let dry_run = signals::untracked(fn() { m.pref_on(comma_app_state::quick_cua_dry_run_pref, false) })
         self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
-        if !self.open() {
+        if !self.open(with_cursor=false) {
           return false
         }
+        sh.set_live_control_ready(fn() { self.cua.is_live_control() })
         sh.set_reasoning(signals::untracked(fn() { m.quick_cua_reasoning() }))
         sh.set_allow_sensitive(quick_cua_unrestricted(m))
         sh.start(dry_run)
@@ -559,7 +782,6 @@ pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
       None => ()
     }
   }
-  let os = desktop_os()
   let win_lc = os == DesktopOs::Windows && self.cua.is_live_control()
   if os != DesktopOs::MacOS && !win_lc {
     return false
@@ -592,12 +814,18 @@ fn should_stop_skydive(on : Bool, skydive_engine : Bool) -> Bool {
 ///|
 /// Each frame: whether it runs (macOS, or Windows with Skydive, signed in, turned on), its shortcut while it runs, and its
 /// deadlines; then what the apps' thread said, so an answer never reads a state this frame has not brought up to date.
-pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
+pub fn QuickCuaHost::follow(
+  self : QuickCuaHost,
+  quick_on : Bool,
+  os~ : DesktopOs = desktop_os(),
+  now_ms~ : Int64 = -1L,
+) -> Unit {
   let m = self.bridge.model
-  let skydive_engine = self.use_skydive()
+  let skydive_engine = self.use_skydive_for(os)
   let dry_run = signals::untracked(fn() { m.pref_on(comma_app_state::quick_cua_dry_run_pref, false) })
   match self.skydive {
     Some(sh) => {
+      sh.set_live_control_ready(fn() { self.cua.is_live_control() })
       sh.set_reasoning(signals::untracked(fn() { m.quick_cua_reasoning() }))
       sh.set_dry_run(dry_run)
       sh.set_allow_sensitive(quick_cua_unrestricted(m))
@@ -608,7 +836,6 @@ pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
   let qcc_pref_on = signals::untracked(fn() {
     m.route.get() != comma_app_state::Route::Login && m.pref_on(comma_app_state::quick_cua_pref, false)
   })
-  let os = desktop_os()
   let mac_on = quick_on && os == DesktopOs::MacOS && qcc_pref_on
   let lc_ready = self.cua.is_live_control()
   let win_lc_on = os == DesktopOs::Windows && qcc_pref_on && lc_ready
@@ -638,7 +865,7 @@ pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
   }
   self.cua.tick()
   (self.apps_said)()
-  let now_ms = qc_mono_ms()
+  let now_ms = if now_ms >= 0L { now_ms } else { qc_mono_ms() }
   let skydive_on = match self.skydive { Some(sh) => sh.active; None => false }
   let cua_on = signals::untracked(fn() { self.cua.overlay.get().phase != comma_app_state::QuickCuaPhase::CuaIdle })
   if self.wid != 0 && self.close_at < 0L && !skydive_on && !cua_on {
@@ -652,8 +879,49 @@ pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
       (self.ports.close)(wid)
     }
   }
+  match self.win_cursor {
+    Some(c) => {
+      if self.wid != 0 && c.is_active() {
+        let cap_full = (self.ports.full)(self.wid)
+        let cap_work = (self.ports.work)(self.wid)
+        let cur_full = if c.wid != 0 { (c.ports.full_area)(c.wid) } else { (0.0, 0.0, 0.0, 0.0) }
+        let cur_work = if c.wid != 0 { (c.ports.work_area)(c.wid) } else { (0.0, 0.0, 0.0, 0.0) }
+        let split_full = cap_full.2 > 0.0 && cur_full.2 > 0.0 && cap_full != cur_full
+        let split_work = cap_work.2 > 0.0 && cur_work.2 > 0.0 && cap_work != cur_work
+        if split_full || split_work {
+          // Capsule and cursor drifted onto different monitors/work-areas: re-frame capsule if open and hide cursor.
+          if self.close_at < 0L && cap_work.2 > 0.0 && cap_work.3 > 0.0 && cap_work != self.last_work {
+            self.last_work = cap_work
+            self.last_full = cap_full
+            let (cx, cy, cw, ch) = quick_cua_frame(cap_work, self.frame_h)
+            (self.ports.set_frame)(self.wid, cx, cy, cw, ch)
+          }
+          c.close(false)
+        } else if cap_work.2 > 0.0 && cap_work.3 > 0.0 && cap_work != self.last_work {
+          // Same monitor, work area changed: re-frame BOTH capsule and cursor together.
+          self.last_work = cap_work
+          self.last_full = cap_full
+          if self.close_at < 0L {
+            let (cx, cy, cw, ch) = quick_cua_frame(cap_work, self.frame_h)
+            (self.ports.set_frame)(self.wid, cx, cy, cw, ch)
+          }
+          let scale = if c.observed_scale > 0.0 { c.observed_scale } else { c.last_scale }
+          c.on_display_changed(cap_work, scale)
+        }
+      }
+      c.tick(now_ms)
+    }
+    None => ()
+  }
   let mut due = self.cua.next_due()
   if self.close_at >= 0L && (due < 0L || self.close_at < due) { due = self.close_at }
+  match self.win_cursor {
+    Some(c) => {
+      let cdue = c.next_due()
+      if cdue >= 0L && (due < 0L || cdue < due) { due = cdue }
+    }
+    None => ()
+  }
   if due >= 0L && due != self.wake_asked {
     self.wake_asked = due
     self.wake.wake_at(due)
@@ -705,7 +973,7 @@ pub fn QuickCuaHost::shutdown(self : QuickCuaHost) -> Unit {
     None => ()
   }
   self.cua.set_enabled(false)
-  unsafe { comma_cua_cursor_shutdown() }
+  quick_cua_shutdown_cursor(desktop_os(), self.win_cursor, fn() { unsafe { comma_cua_cursor_shutdown() } })
   hostapi::hotkey_clear(quick_cua_hotkey)
   hostapi::hotkey_clear(quick_cua_esc)
   self.stop_chord = ""

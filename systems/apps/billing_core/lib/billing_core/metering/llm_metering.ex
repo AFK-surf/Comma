@@ -213,6 +213,13 @@ defmodule BillingCore.LLMMetering do
     end
   end
 
+  @doc """
+  Queues the charge of a finished call.
+
+  The queue refuses a charge when it is full or it stops. A call on the
+  `external_api` channel is then charged before this returns: nothing else
+  keeps its usage. The `source_key` makes a second delivery free.
+  """
   def after_llm_call(fact) when is_map(fact) do
     row = usage_row(fact)
 
@@ -224,14 +231,23 @@ defmodule BillingCore.LLMMetering do
         %{row: row, fact: delivery_fact(fact)}
       end
 
-    SalixAnalytics.TypedSinkWorker.enqueue([entry],
-      server: BillingCore.Metering.LLMUsageWorker
-    )
+    case SalixAnalytics.TypedSinkWorker.enqueue([entry],
+           server: BillingCore.Metering.LLMUsageWorker
+         ) do
+      {:error, reason} when reason in [:queue_full, :unavailable] ->
+        if entry.fact.channel == "external_api", do: deliver_now(entry), else: {:error, reason}
+
+      result ->
+        result
+    end
   rescue
     exception -> {:error, {exception.__struct__, Exception.message(exception)}}
   catch
     kind, reason -> {:error, {kind, reason}}
   end
+
+  defp deliver_now(%{analytics_dispatched: true, fact: fact}), do: deliver_charge(fact)
+  defp deliver_now(%{row: row, fact: fact}), do: deliver(row, fact)
 
   @doc false
   def usage_row(fact), do: SalixAnalytics.LLMCallEvent.build(row_attrs(fact))

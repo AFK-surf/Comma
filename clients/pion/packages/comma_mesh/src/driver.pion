@@ -1,6 +1,7 @@
 // The mesh: the `mesh.*` operations of the phones' library (clients/packages/mesh/native/src/lib.rs) on
-// pion-packages' `iroh_endpoint`, answered as it answers them. One thread holds everything here: what the others ask
-// reaches it by its inbox (`Port`), and its answers wait in the gate (`gate.pion`).
+// pion-packages' `iroh_endpoint`, answered as it answers them, plus opt-in server-mode operations (`listen`/`alpns` in
+// `mesh.bind`, `mesh.accept`, `mesh.setRelays`, and `mesh.salixIn`/`mesh.salixOut`). One thread holds everything here:
+// what the others ask reaches it by its inbox (`Port`), and its answers wait in the gate (`gate.pion`).
 
 import "base64"
 import "iroh_endpoint"
@@ -259,12 +260,19 @@ struct St {
   mut late : Bool
   mut readers : Array[Int64]
   mut sends : Array[Sending]
+  mut send_stop_waiters : Array[Int64]
 }
+
+/// Packets waiting for `mesh.salixOut` before more are dropped, matching `systems/station/native/mesh/src/salix.rs`.
+let salix_out_most : Int = 1024
+/// Unaccepted inbound connections queued for `mesh.accept` before excess inbound connections are closed.
+let incoming_conns_most : Int = 64
 
 struct Conn {
   handle : Int64
   ep : Int64
   h : UInt64
+  is_server : Bool
   streams : Map[UInt64, St]
   /// Streams the peer opened that nobody took, and the operations waiting for one.
   mut incoming : Array[St]
@@ -293,6 +301,7 @@ struct Dial {
   op : Int64
   peer : iroh_relay::EndpointId
   id : Bytes
+  alpn : String
   addrs : Array[netaddr::SocketAddr]
   relays : Array[String]
   salix : Bool
@@ -312,13 +321,25 @@ struct Ep {
   udp : UdpPort
   roots : Roots
   seed : Bytes
+  listen : Bool
+  alpns : Array[String]
+  salix : Bool
   mut relays : Array[Relay]
   /// Bound with relays: without, no relay is used and nothing is looked up, as the library.
-  relayed : Bool
+  mut relayed : Bool
   carriers : Option[SalixCarriers]
   lookup : Option[Lookup]
   conns : Map[UInt64, Conn]
   mut dials : Array[Dial]
+  /// Engine handles of outbound dials cancelled or timed out before their `Connected`/`ConnectFailed` event arrived.
+  mut abandoned_dials : Array[UInt64]
+  /// Inbound connections accepted on a listening endpoint, and operations waiting for one (`mesh.accept`).
+  mut incoming_conns : Array[(Int64, String, String)]
+  mut accept_waiters : Array[Int64]
+  /// Outgoing Salix custom-transport packets queued for `mesh.salixOut`, and operations waiting for one.
+  mut salix_out_enabled : Bool
+  mut salix_out : Array[(Bytes, Bytes)]
+  mut salix_out_waiters : Array[Int64]
   /// What the engine said before a dial and in it: heard first.
   mut said : Array[iroh_endpoint::Output]
   /// The handles of what is over, and when each goes: the first of them first.
@@ -346,6 +367,8 @@ struct Gone {
 enum Wait {
   Dial(Int64)
   Carry(Int64)
+  Accept(Int64)
+  SalixOut(Int64)
   Conn(Int64)
   Stream(Int64)
   Carried(Int64)
@@ -744,7 +767,12 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
       Ok((handle, name)) => {
         self.stats.bind_ok = self.stats.bind_ok + 1
         the_gate.mark_stats_dirty()
-        self.say(id, [("id", json::Json::Int(handle)), ("endpoint", json::Json::Str(name))])
+        let fields : Array[(String, json::Json)] = [("id", json::Json::Int(handle)), ("endpoint", json::Json::Str(name))]
+        match self.ep_of(handle) {
+          Some(e) if e.listen => fields.push(("port", json::Json::Int(e.udp.port.to_int64())))
+          _ => ()
+        }
+        self.say(id, fields)
       }
       Err(why) => {
         // `bind_err` is accounted in `run_mesh` on `MeshJob::Open` failure so both
@@ -768,16 +796,43 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
     return
   }
   match op {
-    "mesh.connect" | "mesh.networkChange" | "mesh.carry" => match item {
+    "mesh.connect" | "mesh.networkChange" | "mesh.carry" | "mesh.setRelays" | "mesh.salixIn" => match item {
       Some(Item::E(e)) if e.closing is None => match op {
         "mesh.connect" => self.connect(e, id, args, bytes.to_string(), now)
         "mesh.carry" => self.carry(e, id, args, now)
+        "mesh.setRelays" => self.set_relays(e, id, args, now)
+        "mesh.salixIn" => self.salix_in(e, id, args, bytes, now)
         _ => {
           self.stats.net_changes = self.stats.net_changes + 1
           the_gate.mark_stats_dirty()
           e.network_changed(now)
           self.done(id)
         }
+      }
+      _ => self.fail(id, "not an endpoint")
+    }
+    "mesh.accept" => match item {
+      Some(Item::E(e)) => if !e.listen {
+        self.fail(id, "endpoint is not listening")
+      } else if e.closing is Some(_) {
+        self.ended(id)
+      } else {
+        e.accept_waiters.push(id)
+        self.waits.set(id, Wait::Accept(e.handle))
+        self.take_conns(e)
+      }
+      _ => self.fail(id, "not an endpoint")
+    }
+    "mesh.salixOut" => match item {
+      Some(Item::E(e)) => if !e.salix {
+        self.fail(id, "bound without Salix")
+      } else if e.closing is Some(_) {
+        self.ended(id)
+      } else {
+        e.salix_out_enabled = true
+        e.salix_out_waiters.push(id)
+        self.waits.set(id, Wait::SalixOut(e.handle))
+        self.take_salix_out(e)
       }
       _ => self.fail(id, "not an endpoint")
     }
@@ -790,7 +845,7 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
       _ => self.done(id)
     }
     "mesh.openBi" | "mesh.acceptBi" | "mesh.closed" | "mesh.close" | "mesh.nextVia" => self.on_conn(id, op, on, args, bytes, now)
-    "mesh.read" | "mesh.write" | "mesh.finish" | "mesh.stop" | "mesh.reset" => match item {
+    "mesh.read" | "mesh.write" | "mesh.finish" | "mesh.stop" | "mesh.reset" | "mesh.sendStopped" => match item {
       Some(Item::S(s)) => self.on_stream(id, op, s, args, bytes, now)
       _ if op == "mesh.reset" => self.done(id)
       _ => self.fail(id, "not a stream")
@@ -824,9 +879,15 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
 
 /// What the endpoint speaks: iroh 1.x's own (raw keys, X25519, multipath). A path that is silent for 3 s is left for
 /// another; a connection is given up after 10 minutes of silence, as the library's.
-fn mesh_endpoint_config(secret : iroh_endpoint::SecretKey, home : Option[String], route_policy : String, lot : Int) -> iroh_endpoint::EndpointConfig {
+fn mesh_endpoint_config(
+  secret : iroh_endpoint::SecretKey,
+  home : Option[String],
+  route_policy : String,
+  lot : Int,
+  alpns~ : Array[String] = [MESH_ALPN],
+) -> iroh_endpoint::EndpointConfig {
   iroh_endpoint::EndpointConfig::{
-    ..iroh_endpoint::EndpointConfig::new(secret, [MESH_ALPN]),
+    ..iroh_endpoint::EndpointConfig::new(secret, alpns),
     relay_url: home,
     identity_mode: iroh_endpoint::IdentityMode::RawPublicKey,
     disco: false,
@@ -856,11 +917,28 @@ fn Host::bind(self : Host, args : json::Json, key : Bytes, now : Int64) -> Resul
     Ok(k) => k
     Err(e) => return Err(e.to_string())
   }
+  let listen = bool_arg(args, "listen")
+  let alpns : Array[String] = []
+  match args.get("alpns") {
+    None => alpns.push(MESH_ALPN)
+    Some(json::Json::Array(items)) => {
+      if items.length() == 0 {
+        return Err("invalid alpns")
+      }
+      for item in items {
+        match item {
+          json::Json::Str(a) if a != "" => if !alpns.contains(a) { alpns.push(a) }
+          _ => return Err("invalid alpns")
+        }
+      }
+    }
+    _ => return Err("invalid alpns")
+  }
   let homes : Array[(String, LinkTarget)] = []
   for u in strs_arg(args, "relayUrls") { homes.push(relay_name(u)?) }
   let home = if homes.length() > 0 { Some(homes[0].0) } else { None }
   let udp = UdpPort::open(self.waiter, false)?
-  let ep = match iroh_endpoint::IrohEndpoint::new(mesh_endpoint_config(secret, home, str_arg(args, "routePolicy").unwrap_or(""), udp.lot), OsEntropy::{ unused: 0 }) {
+  let ep = match iroh_endpoint::IrohEndpoint::new(mesh_endpoint_config(secret, home, str_arg(args, "routePolicy").unwrap_or(""), udp.lot, alpns~), OsEntropy::{ unused: 0 }) {
     Ok(ep) => ep
     Err(e) => {
       udp.close()
@@ -875,16 +953,24 @@ fn Host::bind(self : Host, args : json::Json, key : Bytes, now : Int64) -> Resul
   let roots = Roots::{ store: None }
   let id = secret.public()
   let relays : Array[Relay] = []
-  // (the home relay is kept; another is dialled for a station that is on it)
-  if homes.length() > 0 {
+  // (the home relay is kept; when listening, every configured relay is kept as own)
+  if listen {
+    let seen : Array[String] = []
+    for h in homes {
+      if !seen.contains(h.0) {
+        seen.push(h.0)
+        relays.push(Relay::new(tcp, roots, h.0, h.1, key, true, now))
+      }
+    }
+  } else if homes.length() > 0 {
     relays.push(Relay::new(tcp, roots, homes[0].0, homes[0].1, key, true, now))
   }
   let handle = self.keep(fn(handle : Int64) -> Item {
     Item::E(Ep::{
-      handle, tcp, ep, udp, roots, seed: key, relays, relayed: homes.length() > 0,
+      handle, tcp, ep, udp, roots, seed: key, listen, alpns, salix, relays, relayed: homes.length() > 0,
       carriers: if salix { Some(SalixCarriers::new(tcp, roots, key)) } else { None },
       lookup: if homes.length() > 0 { Some(Lookup::new(self.waiter, id.to_bytes(), bool_arg(args, "lookup"), now)) } else { None },
-      conns: Map::new(), dials: [], said: [], late: [], closing: None, until: 0L,
+      conns: Map::new(), dials: [], abandoned_dials: [], incoming_conns: [], accept_waiters: [], salix_out_enabled: false, salix_out: [], salix_out_waiters: [], said: [], late: [], closing: None, until: 0L,
     })
   })
   match self.ep_of(handle) {
@@ -901,10 +987,19 @@ fn Host::bind(self : Host, args : json::Json, key : Bytes, now : Int64) -> Resul
 fn Host::shut(self : Host, e : Ep, now : Int64) -> Unit {
   let dials = e.dials
   e.dials = []
+  e.abandoned_dials = []
   for d in dials {
     if d.h != 0UL { e.ep.close(now, d.h, 0UL, "") }
     self.fail(d.op, "the endpoint is closed")
   }
+  let accept_waiters = e.accept_waiters
+  e.accept_waiters = []
+  e.incoming_conns = []
+  for op in accept_waiters { self.ended(op) }
+  let salix_waiters = e.salix_out_waiters
+  e.salix_out_waiters = []
+  e.salix_out = []
+  for op in salix_waiters { self.ended(op) }
   for h in e.conns.keys() {
     match e.conns.get(h) {
       Some(c) => {
@@ -936,6 +1031,7 @@ fn Host::cancel(self : Host, op : Int64, now : Int64) -> Unit {
             if d.op != op {
               rest.push(d)
             } else if d.h != 0UL {
+              e.abandon_dial(d.h)
               e.ep.close(now, d.h, 0UL, "")
             }
           }
@@ -950,6 +1046,14 @@ fn Host::cancel(self : Host, op : Int64, now : Int64) -> Unit {
         Some(c) => c.give_up(op)
         None => ()
       }
+      None => ()
+    }
+    Wait::Accept(k) => match self.ep_of(k) {
+      Some(e) => e.accept_waiters = without(e.accept_waiters, op)
+      None => ()
+    }
+    Wait::SalixOut(k) => match self.ep_of(k) {
+      Some(e) => e.salix_out_waiters = without(e.salix_out_waiters, op)
       None => ()
     }
     Wait::Conn(k) => match self.conn_of(k) {
@@ -968,6 +1072,7 @@ fn Host::cancel(self : Host, op : Int64, now : Int64) -> Unit {
     Wait::Stream(k) => match self.items.get(k) {
       Some(Item::S(s)) => {
         s.readers = without(s.readers, op)
+        s.send_stop_waiters = without(s.send_stop_waiters, op)
         let rest : Array[Sending] = []
         for w in s.sends { if w.op != op { rest.push(w) } }
         s.sends = rest
@@ -1009,8 +1114,12 @@ fn Ep::dial(self : Ep, op : Int64, args : json::Json, alpn : String, now : Int64
     Ok(b) if b.length() == 32 => b
     _ => return Err("the id is not 32 bytes")
   }
-  if alpn != MESH_ALPN {
-    return Err("the mesh speaks " + MESH_ALPN + " alone")
+  if !self.alpns.contains(alpn) {
+    return Err(if self.alpns.length() == 1 && self.alpns[0] == MESH_ALPN {
+      "the mesh speaks " + MESH_ALPN + " alone"
+    } else {
+      "unsupported alpn: " + alpn
+    })
   }
   // Whether it is a key at all the engine looks once, as it dials; twice would cost every dial.
   let peer = match iroh_relay::EndpointId::from_bytes(id) {
@@ -1018,7 +1127,7 @@ fn Ep::dial(self : Ep, op : Int64, args : json::Json, alpn : String, now : Int64
     None => return Err("the id is no endpoint's")
   }
   let d = Dial::{
-    op, peer, id, addrs: [], relays: [], salix: self.carriers is Some(_) && bool_arg(addr, "salix"), sought: false, h: 0UL, scid: 0UL, first: None, began: now,
+    op, peer, id, alpn, addrs: [], relays: [], salix: self.carriers is Some(_) && bool_arg(addr, "salix"), sought: false, h: 0UL, scid: 0UL, first: None, began: now,
   }
   for u in strs_arg(addr, "relays") {
     let (name, target) = relay_name(u)?
@@ -1075,7 +1184,7 @@ fn Ep::begin(self : Ep, d : Dial, now : Int64) -> Result[Unit, String] {
   if d.relays.length() > 0 { to = to.with_relay(d.relays[0]) }
   if d.salix { to = to.with_custom_addrs([iroh_endpoint::CustomAddr::new(salix_transport_id, d.id)]) }
   self.said.extend(self.ep.drain_outputs())
-  d.h = match self.ep.connect(now, to, MESH_ALPN) {
+  d.h = match self.ep.connect(now, to, d.alpn) {
     Ok(h) => h
     Err(e) => return Err(e.to_string())
   }
@@ -1128,10 +1237,104 @@ fn Ep::to_relay(self : Ep, name : String, dst : iroh_relay::EndpointId, ecn : In
   for r in self.relays { if r.url == name { r.put(RelayPacket::{ dst, ecn, data }, now) } }
 }
 
+fn Ep::abandon_dial(self : Ep, h : UInt64) -> Unit {
+  if h != 0UL && !self.abandoned_dials.contains(h) {
+    self.abandoned_dials.push(h)
+  }
+}
+
+fn Ep::take_abandoned_dial(self : Ep, h : UInt64) -> Bool {
+  for i in 0..<self.abandoned_dials.length() {
+    if self.abandoned_dials[i] == h {
+      let _ = self.abandoned_dials.remove(i)
+      return true
+    }
+  }
+  false
+}
+
 fn Ep::to_salix(self : Ep, id : Bytes, data : Bytes) -> Unit {
+  let mut sent = false
   match self.carriers {
-    Some(c) => c.send(id, data)
-    None => ()
+    Some(c) if c.sockets.length() > 0 => {
+      c.send(id, data)
+      sent = true
+    }
+    _ => ()
+  }
+  if !sent && self.salix && (self.listen || self.salix_out_enabled) {
+    if self.salix_out.length() < salix_out_most {
+      self.salix_out.push((id, data))
+    }
+  }
+}
+
+fn Host::set_relays(self : Host, e : Ep, op : Int64, args : json::Json, now : Int64) -> Unit {
+  let want : Array[(String, LinkTarget)] = []
+  let names : Array[String] = []
+  for u in strs_arg(args, "relayUrls") {
+    match relay_name(u) {
+      Ok((name, target)) => if !names.contains(name) {
+        names.push(name)
+        want.push((name, target))
+      }
+      Err(why) => {
+        self.fail(op, why)
+        return
+      }
+    }
+  }
+  let kept : Array[Relay] = []
+  let have : Array[String] = []
+  for r in e.relays {
+    if names.contains(r.url) {
+      r.own = true
+      kept.push(r)
+      have.push(r.url)
+    } else {
+      r.own = false
+      kept.push(r)
+    }
+  }
+  for w in want {
+    if !have.contains(w.0) {
+      kept.push(Relay::new(e.tcp, e.roots, w.0, w.1, e.seed, true, now))
+    }
+  }
+  e.relays = kept
+  e.relayed = want.length() > 0
+  self.done(op)
+}
+
+fn Host::salix_in(self : Host, e : Ep, op : Int64, args : json::Json, bytes : Bytes, now : Int64) -> Unit {
+  if !e.salix {
+    self.fail(op, "bound without Salix")
+    return
+  }
+  let peer = match base64::hex_decode(str_arg(args, "peer").unwrap_or("")) {
+    Ok(b) if b.length() == 32 => b
+    _ => {
+      self.fail(op, "the peer is not 32 bytes")
+      return
+    }
+  }
+  e.ep.on_custom_datagram(now, iroh_endpoint::CustomAddr::new(salix_transport_id, peer), 0, bytes)
+  self.done(op)
+}
+
+fn Host::take_salix_out(self : Host, e : Ep) -> Unit {
+  while e.salix_out_waiters.length() > 0 && e.salix_out.length() > 0 {
+    let op = e.salix_out_waiters.remove(0)
+    let (peer, data) = e.salix_out.remove(0)
+    self.answer(op, "{\"peer\":\"" + base64::hex_encode(peer) + "\"}", "", Some(data))
+  }
+}
+
+fn Host::take_conns(self : Host, e : Ep) -> Unit {
+  while e.accept_waiters.length() > 0 && e.incoming_conns.length() > 0 {
+    let op = e.accept_waiters.remove(0)
+    let (handle, remote, alpn) = e.incoming_conns.remove(0)
+    self.say(op, [("id", json::Json::Int(handle)), ("remote", json::Json::Str(remote)), ("alpn", json::Json::Str(alpn))])
   }
 }
 
@@ -1220,7 +1423,10 @@ fn Host::turn_dials(self : Host, e : Ep, now : Int64) -> Unit {
       }
     }
     if why != "" {
-      if d.h != 0UL { e.ep.close(now, d.h, 0UL, "") }
+      if d.h != 0UL {
+        e.abandon_dial(d.h)
+        e.ep.close(now, d.h, 0UL, "")
+      }
       self.fail(d.op, why)
       continue
     }
@@ -1306,6 +1512,7 @@ fn Host::outputs(self : Host, e : Ep, now : Int64) -> Bool {
   let outs = e.ep.drain_outputs()
   for o in before { self.output(e, o, now) }
   for o in outs { self.output(e, o, now) }
+  self.take_salix_out(e)
   before.length() + outs.length() > 0
 }
 
@@ -1324,8 +1531,9 @@ fn coded(what : String, code : UInt64, why : String) -> String {
 
 fn Host::event(self : Host, e : Ep, ev : iroh_endpoint::Event, now : Int64) -> Unit {
   match ev {
-    iroh_endpoint::Event::Connected(h, id, _) => self.connected(e, h, id, now)
+    iroh_endpoint::Event::Connected(h, id, alpn) => self.connected(e, h, id, alpn, now)
     iroh_endpoint::Event::ConnectFailed(h, why) => {
+      let _ = e.take_abandoned_dial(h)
       let rest : Array[Dial] = []
       for d in e.dials { if d.h == h { self.fail(d.op, why) } else { rest.push(d) } }
       e.dials = rest
@@ -1350,7 +1558,7 @@ fn Host::event(self : Host, e : Ep, ev : iroh_endpoint::Event, now : Int64) -> U
     iroh_endpoint::Event::Closed(h, code, why) => match e.conns.get(h) {
       // (the engine says so of a connection that heard nothing for too long)
       Some(c) => self.conn_over(e, c, if code == 0UL && why == "" { "timed out" } else { coded("closed by peer", code, why) }, now)
-      None => ()
+      None => { let _ = e.take_abandoned_dial(h) }
     }
     // (a station's datagrams, its probe of whether this side answers among them, ask for nothing)
     _ => ()
@@ -1364,7 +1572,7 @@ fn Ep::stream_of(self : Ep, h : UInt64, sid : UInt64) -> Option[St] {
   }
 }
 
-fn Host::connected(self : Host, e : Ep, h : UInt64, id : iroh_relay::EndpointId, now : Int64) -> Unit {
+fn Host::connected(self : Host, e : Ep, h : UInt64, id : iroh_relay::EndpointId, alpn : String, now : Int64) -> Unit {
   let rest : Array[Dial] = []
   let mut mine : Option[Dial] = None
   for d in e.dials { if d.h == h { mine = Some(d) } else { rest.push(d) } }
@@ -1373,7 +1581,7 @@ fn Host::connected(self : Host, e : Ep, h : UInt64, id : iroh_relay::EndpointId,
       e.dials = rest
       let handle = self.keep(fn(handle : Int64) -> Item {
         Item::C(Conn::{
-          handle, ep: e.handle, h, streams: Map::new(), incoming: [], accepts: [], opens: [], closed: [], vias: [],
+          handle, ep: e.handle, h, is_server: false, streams: Map::new(), incoming: [], accepts: [], opens: [], closed: [], vias: [],
           path: iroh_endpoint::PathKind::Unreachable, quickest: 0L, quickest_at: 0L, near: false,
         })
       })
@@ -1383,14 +1591,36 @@ fn Host::connected(self : Host, e : Ep, h : UInt64, id : iroh_relay::EndpointId,
       }
       self.say(d.op, [("id", json::Json::Int(handle)), ("remote", json::Json::Str(id.to_hex()))])
     }
-    // A client takes no connection, and one given up is wanted no more.
-    None => e.ep.close(now, h, 0UL, "")
+    None => if e.take_abandoned_dial(h) {
+      e.ep.close(now, h, 0UL, "")
+    } else if e.listen && e.closing is None && e.incoming_conns.length() < incoming_conns_most {
+      let handle = self.keep(fn(handle : Int64) -> Item {
+        Item::C(Conn::{
+          handle, ep: e.handle, h, is_server: true, streams: Map::new(), incoming: [], accepts: [], opens: [], closed: [], vias: [],
+          path: iroh_endpoint::PathKind::Unreachable, quickest: 0L, quickest_at: 0L, near: false,
+        })
+      })
+      match self.conn_of(handle) {
+        Some(c) => e.conns.set(h, c)
+        None => ()
+      }
+      e.incoming_conns.push((handle, id.to_hex(), alpn))
+      self.take_conns(e)
+    } else {
+      // A client takes no connection, a full queue drops excess inbound, and one given up is wanted no more.
+      e.ep.close(now, h, 0UL, "")
+    }
   }
 }
 
 /// A connection that is over, let go: why is kept, its streams go, and whoever waits on it hears.
 fn Host::conn_over(self : Host, e : Ep, c : Conn, why : String, now : Int64) -> Unit {
   e.conns.remove(c.h)
+  if e.incoming_conns.length() > 0 {
+    let kept_in : Array[(Int64, String, String)] = []
+    for inc in e.incoming_conns { if inc.0 != c.handle { kept_in.push(inc) } }
+    e.incoming_conns = kept_in
+  }
   self.items.set(c.handle, Item::G(Gone::{ ep: e.handle, why }))
   e.later(c.handle, now)
   for sid in c.streams.keys() {
@@ -1461,7 +1691,7 @@ fn Host::on_conn(self : Host, id : Int64, op : String, on : Int64, args : json::
 }
 
 fn new_stream(conn : Int64, sid : UInt64) -> St {
-  St::{ handle: 0L, conn, sid, chunks: [], fin: false, rx_error: "", tx_error: "", ended: false, finished: false, rx_told: false, tx_told: false, late: false, readers: [], sends: [] }
+  St::{ handle: 0L, conn, sid, chunks: [], fin: false, rx_error: "", tx_error: "", ended: false, finished: false, rx_told: false, tx_told: false, late: false, readers: [], sends: [], send_stop_waiters: [] }
 }
 
 /// Opens the streams asked for, as many as the peer lets be open; what they say first goes in this turn.
@@ -1565,6 +1795,16 @@ fn Host::on_stream(self : Host, id : Int64, op : String, s : St, args : json::Js
       self.stream_done(e, c.h, s, now)
       self.done(id)
     }
+    "mesh.sendStopped" => if s.finished {
+      self.ended(id)
+    } else if s.tx_error != "" {
+      s.tx_told = true
+      self.fail(id, s.tx_error)
+      self.stream_done(e, c.h, s, now)
+    } else {
+      s.send_stop_waiters.push(id)
+      self.waits.set(id, Wait::Stream(s.handle))
+    }
     _ => {
       let _ = e.ep.reset_stream(c.h, s.sid, code_arg(args))
       let _ = e.ep.stop_sending(c.h, s.sid, code_arg(args))
@@ -1597,10 +1837,11 @@ fn Host::stream_data(self : Host, e : Ep, h : UInt64, sid : UInt64, data : Bytes
     Some(c) => c
     None => return
   }
+  let own_bit = if c.is_server { 1UL } else { 0UL }
   let s = match c.streams.get(sid) {
     Some(s) => s
-    // The engine's own streams are even: one that is not here was let go.
-    None => if (sid & 1UL) == 0UL {
+    // Own streams are even for clients and odd for servers: one that is not here was let go.
+    None => if (sid & 1UL) == own_bit {
       e.credit(h, sid, data.length())
       return
     } else if (sid & 2UL) != 0UL {
@@ -1692,6 +1933,9 @@ fn Host::stream_done(self : Host, e : Ep, h : UInt64, s : St, now : Int64) -> Un
 }
 
 fn Host::drop_stream(self : Host, c : Conn, s : St) -> Unit {
+  let waiters = s.send_stop_waiters
+  s.send_stop_waiters = []
+  for op in waiters { self.ended(op) }
   c.streams.remove(s.sid)
   if s.handle != 0L {
     self.items.remove(s.handle)
@@ -1711,6 +1955,16 @@ fn Host::sends_over(self : Host, s : St, why : String) -> Unit {
     if w.op != 0L {
       s.tx_told = true
       self.fail(w.op, s.tx_error)
+    }
+  }
+  let waiters = s.send_stop_waiters
+  s.send_stop_waiters = []
+  for op in waiters {
+    if s.finished {
+      self.ended(op)
+    } else {
+      s.tx_told = true
+      self.fail(op, s.tx_error)
     }
   }
 }

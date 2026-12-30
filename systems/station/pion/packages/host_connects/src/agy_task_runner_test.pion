@@ -1,0 +1,1023 @@
+// Tests for KR3 Stage-0D-2: wiring pure-Pion `agy` (Antigravity CLI ACP) driver into
+// `task_profiles.pion`, `station_config_check.pion`, and `task_runner.pion`.
+
+import "agent_supervisor"
+import "fs"
+import "host_runtime"
+import "json"
+import "proc"
+import "sql_db"
+import "station_sys"
+import "station_tasks_core"
+
+fn agy_tr_write_token(w : World, home : String, content : String) -> Unit {
+  let dir = coding_join(coding_join(home, ".gemini"), "antigravity-cli")
+  assert(coding_mkdir_p(w, dir) is Ok(()), "mkdir antigravity-cli dir")
+  assert(fs::write_file(w, coding_join(dir, "antigravity-oauth-token"), content.to_bytes()) is Ok(()), "write agy token")
+}
+
+/// Writes a fake `agy` ACP CLI script supporting:
+/// - `normal`: full `initialize` -> `session/new` or `session/load` -> `session/set_model` ->
+///   `session/prompt` -> calls real `AgentsDoor` MCP `chat_post(kind="all_done")` -> `end_turn`,
+///   logging argv, scrubbed/leaked env vars, MCP server config, instructions, model, and RPC methods.
+/// - `no_catalog`: answers `initialize` ok, then returns empty `models: { availableModels: [] }`
+///   on every `session/new` attempt and increments an attempt counter file.
+fn agy_tr_write_fake_agy(
+  w : World,
+  dir : String,
+  name : String,
+  mode : String,
+  trace_log : String,
+  session_id : String,
+) -> String {
+  agy_tr_write_fake_agy_with_delete(w, dir, name, mode, trace_log, session_id, "")
+}
+
+fn agy_tr_write_fake_agy_with_delete(
+  w : World,
+  dir : String,
+  name : String,
+  mode : String,
+  trace_log : String,
+  session_id : String,
+  delete_transcript_path : String,
+) -> String {
+  let py_body =
+  "import json, os, sys, urllib.request\n" +
+  "mode = " + json::stringify(json::JsonValue::JStr(mode)) + "\n" +
+  "trace_log = " + json::stringify(json::JsonValue::JStr(trace_log)) + "\n" +
+  "fixed_sid = " + json::stringify(json::JsonValue::JStr(session_id)) + "\n" +
+  "delete_transcript_path = " + json::stringify(json::JsonValue::JStr(delete_transcript_path)) + "\n" +
+  "def record(obj):\n" +
+  "    with open(trace_log, 'a', encoding='utf-8') as f:\n" +
+  "        f.write(json.dumps(obj) + '\\n')\n" +
+  "if len(sys.argv) > 1 and sys.argv[1] == '--version':\n" +
+  "    print('1.6.3-fake', flush=True)\n" +
+  "    sys.exit(0)\n" +
+  "record({\n" +
+  "    'event': 'start',\n" +
+  "    'argv': sys.argv[1:],\n" +
+  "    'disable_auto_update': os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE', ''),\n" +
+  "    'mcp_url_env': os.environ.get('COMMA_STATION_MCP_URL', ''),\n" +
+  "    'mcp_tok_env': os.environ.get('COMMA_STATION_MCP_TOKEN', ''),\n" +
+  "    'leaked_gemini_key': 'GEMINI_API_KEY' in os.environ,\n" +
+  "    'leaked_google_key': 'GOOGLE_API_KEY' in os.environ,\n" +
+  "    'leaked_profile_env': 'SHOULD_NOT_LEAK' in os.environ,\n" +
+  "})\n" +
+  "mcp_url = ''\n" +
+  "mcp_auth = ''\n" +
+  "rpc_id = 0\n" +
+  "def mcp_call(tool_name, arguments):\n" +
+  "    global rpc_id\n" +
+  "    rpc_id += 1\n" +
+  "    req_body = json.dumps({'jsonrpc': '2.0', 'id': rpc_id, 'method': 'tools/call', 'params': {'name': tool_name, 'arguments': arguments}}).encode('utf-8')\n" +
+  "    headers = {'Content-Type': 'application/json'}\n" +
+  "    if mcp_auth:\n" +
+  "        headers['Authorization'] = mcp_auth\n" +
+  "    req = urllib.request.Request(mcp_url, data=req_body, headers=headers, method='POST')\n" +
+  "    with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+  "        data = json.loads(resp.read().decode('utf-8'))\n" +
+  "        if data.get('result', {}).get('isError'):\n" +
+  "            sys.stderr.write('MCP_ERR:' + json.dumps(data) + '\\n')\n" +
+  "            sys.exit(12)\n" +
+  "        return data['result']['content'][0]['text']\n" +
+  "sid = fixed_sid\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line:\n" +
+  "        continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    mid = msg.get('id')\n" +
+  "    meth = msg.get('method', '')\n" +
+  "    params = msg.get('params', {}) or {}\n" +
+  "    if meth == 'initialize':\n" +
+  "        record({'event': 'initialize', 'protocolVersion': params.get('protocolVersion')})\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}), flush=True)\n" +
+  "    elif meth in ('session/new', 'session/load'):\n" +
+  "        srvs = params.get('mcpServers', []) or []\n" +
+  "        if srvs:\n" +
+  "            mcp_url = srvs[0].get('url', '')\n" +
+  "            hdrs = srvs[0].get('headers', []) or []\n" +
+  "            if hdrs:\n" +
+  "                mcp_auth = hdrs[0].get('value', '')\n" +
+  "        inst = (((params.get('_meta') or {}).get('antigravity') or {}).get('systemPrompt') or {}).get('append', '')\n" +
+  "        record({\n" +
+  "            'event': meth,\n" +
+  "            'sessionId': params.get('sessionId', ''),\n" +
+  "            'mcp_name': srvs[0].get('name', '') if srvs else '',\n" +
+  "            'mcp_url': mcp_url,\n" +
+  "            'has_bearer': mcp_auth.startswith('Bearer '),\n" +
+  "            'has_instructions': len(inst) > 0,\n" +
+  "        })\n" +
+  "        if mode == 'no_catalog':\n" +
+  "            print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid, 'models': {'availableModels': []}}}), flush=True)\n" +
+  "            continue\n" +
+  "        if meth == 'session/load':\n" +
+  "            sid = params.get('sessionId', fixed_sid)\n" +
+  "            # Emit historical replay update before response (must be ignored by AgyParser).\n" +
+  "            print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'stale replay'}}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid, 'models': {'currentModelId': 'gemini-4-carbon-medium', 'availableModels': [{'modelId': 'gemini-4-carbon-medium'}, {'modelId': 'gemini-4-carbon-high'}]}}}), flush=True)\n" +
+  "    elif meth == 'session/set_model':\n" +
+  "        record({'event': 'session/set_model', 'sessionId': params.get('sessionId', ''), 'modelId': params.get('modelId', '')})\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n" +
+  "    elif meth == 'session/prompt':\n" +
+  "        prompt_text = ((params.get('prompt') or [{}])[0]).get('text', '')\n" +
+  "        record({'event': 'session/prompt', 'sessionId': params.get('sessionId', ''), 'text': prompt_text})\n" +
+  "        if mode == 'undeclared_exit_delete_transcript':\n" +
+  "            tpath = delete_transcript_path\n" +
+  "            if tpath:\n" +
+  "                if os.path.isfile(tpath):\n" +
+  "                    os.remove(tpath)\n" +
+  "                if not os.path.exists(tpath):\n" +
+  "                    os.mkdir(tpath)\n" +
+  "            try:\n" +
+  "                os.close(0)\n" +
+  "            except OSError:\n" +
+  "                pass\n" +
+  "            print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'no declaration'}}}}), flush=True)\n" +
+  "            print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n" +
+  "            sys.exit(0)\n" +
+  "        mcp_call('chat_post', {'text': 'agy completed turn', 'kind': 'all_done', 'done': 'agy finished'})\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_thought_chunk', 'content': {'text': 'agy thinking'}}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'agy done'}}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'tool_call', 'toolCallId': 'tc-1', 'title': 'Run ls', 'rawInput': {'command': 'ls'}}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'tool_call_update', 'toolCallId': 'tc-1', 'status': 'completed', 'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'a.txt'}}]}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n" +
+  "sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, name, py_body)[0]
+}
+
+fn agy_tr_set_session_profile(data_dir : String, skey : String, profile : String, effort : Option[String]) -> Unit {
+  let db_path = coding_join(data_dir, "station.db")
+  let db = match sql_db::Db::create_isolated(db_path, wait_ms = 2000) {
+    Ok(d) => d
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  let eff_arg = match effort {
+    Some(e) => sql_db::SqlArg::Str(e)
+    None => sql_db::SqlArg::Null
+  }
+  assert(
+    db.run_args(
+      "UPDATE sessions SET profile = ?, effort = ? WHERE key = ?",
+      [sql_db::SqlArg::Str(profile), eff_arg, sql_db::SqlArg::Str(skey)],
+    ) is Ok(_),
+    "update session profile/effort failed",
+  )
+  let _ = db.close()
+}
+
+fn agy_tr_query_session_resume(data_dir : String, skey : String) -> String {
+  let db_path = coding_join(data_dir, "station.db")
+  let db = match sql_db::Db::create_isolated(db_path, wait_ms = 2000) {
+    Ok(d) => d
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  let mut resume = ""
+  let _ = db.each_row_args(
+    "SELECT IFNULL(runtime_session_id, '') FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(skey)],
+    fn(c : sql_db::RowCursor) { resume = c.str(0) },
+  )
+  let _ = db.close()
+  resume
+}
+
+fn agy_tr_set_session_resume(data_dir : String, skey : String, sid : String) -> Unit {
+  let db_path = coding_join(data_dir, "station.db")
+  let db = match sql_db::Db::create_isolated(db_path, wait_ms = 2000) {
+    Ok(d) => d
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  assert(
+    db.run_args(
+      "UPDATE sessions SET runtime_session_id = ? WHERE key = ?",
+      [sql_db::SqlArg::Str(sid), sql_db::SqlArg::Str(skey)],
+    ) is Ok(_),
+    "update session runtime_session_id failed",
+  )
+  let _ = db.close()
+}
+
+fn agy_tr_query_turns_count_and_nth(data_dir : String, skey : String, min_count : Int) -> Option[(String, String, String)] {
+  let db_path = coding_join(data_dir, "station.db")
+  let db = match sql_db::Db::create_isolated(db_path, wait_ms = 2000) {
+    Ok(d) => d
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  let outcomes : Array[(String, String)] = []
+  let _ = db.each_row_args(
+    "SELECT IFNULL(outcome, ''), IFNULL(declared, '') FROM turns WHERE session_key = ? AND outcome IS NOT NULL AND outcome != '' ORDER BY started_at ASC, rowid ASC",
+    [sql_db::SqlArg::Str(skey)],
+    fn(c : sql_db::RowCursor) { outcomes.push((c.str(0), c.str(1))) },
+  )
+  let mut detail = ""
+  let _ = db.each_row_args(
+    "SELECT IFNULL(last_failure, '') FROM pion_turn_sessions WHERE session_key = ?",
+    [sql_db::SqlArg::Str(skey)],
+    fn(c : sql_db::RowCursor) { detail = c.str(0) },
+  )
+  let _ = db.close()
+  if outcomes.length() >= min_count {
+    let last = outcomes[min_count - 1]
+    Some((last.0, last.1, detail))
+  } else {
+    None
+  }
+}
+
+fn agy_tr_wait_nth_turn_done(
+  w : World,
+  data_dir : String,
+  skey : String,
+  nth : Int,
+  timeout_ms : Int64,
+) -> (String, String, String) {
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  while proc::monotonic_ms(w) < deadline {
+    match agy_tr_query_turns_count_and_nth(data_dir, skey, nth) {
+      Some(res) => return res
+      None => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 50L)
+  }
+  agy_tr_query_turns_count_and_nth(data_dir, skey, nth).unwrap_or(("", "", "timeout waiting for turn " + nth.to_string()))
+}
+
+fn agy_tr_query_agent_post_count(data_dir : String, skey : String) -> Int {
+  let db_path = coding_join(data_dir, "station.db")
+  let db = match sql_db::Db::create_isolated(db_path, wait_ms = 2000) {
+    Ok(d) => d
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  let mut count = 0
+  let _ = db.each_row_args(
+    "SELECT COUNT(*) FROM entries WHERE author_kind = 'agent' AND author = ?",
+    [sql_db::SqlArg::Str(skey)],
+    fn(c : sql_db::RowCursor) { count = c.i64(0, 0L).to_int() },
+  )
+  let _ = db.close()
+  count
+}
+
+test "agy_task_runner: profile selection, effort validation, no share.lend/borrowed, and empty profile.env" {
+  let doc = match json::parse(
+    "{\"profiles\":[" +
+    "{\"id\":\"agy-sub\",\"runtime\":\"agy\",\"credential\":\"subscription\",\"home\":\"homes/agy-sub\",\"models\":[\"gemini-4-carbon\"]}," +
+    "{\"id\":\"agy-lent\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/agy-lent\",\"models\":[\"gemini-4-carbon\"],\"share\":{\"lend\":true},\"workspaces\":[\"ws-1\"]}," +
+    "{\"id\":\"agy-borrowed\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/agy-bor\",\"models\":[\"gemini-4-carbon\"],\"share\":{\"borrowed\":true,\"host\":\"salix:a\"}}," +
+    "{\"id\":\"machine-agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/machine-agy\",\"model\":\"gemini-4-carbon\",\"models\":[\"gemini-4-carbon\",\"claude-opus-5-5\"],\"workspaces\":[\"ws-1\"],\"env\":{\"SHOULD_NOT_LEAK\":\"secret\",\"GEMINI_API_KEY\":\"evil\"}}" +
+    "]}",
+  ) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let profiles = task_profiles(doc)
+  // Only valid machine-agy without share.lend/borrowed yields ["agy"].
+  assert(profile_runtimes_for_doc(profiles[0]).length() == 0, "subscription agy rejected")
+  assert(profile_runtimes_for_doc(profiles[1]).length() == 0, "share.lend agy rejected")
+  assert(profile_runtimes_for_doc(profiles[2]).length() == 0, "share.borrowed agy rejected")
+  assert(profile_runtimes_for_doc(profiles[3]) == ["agy"], "valid machine-agy accepted")
+
+  // `task_profile_env` never forwards external profile.env to agy.
+  assert(task_profile_env(profiles[3], "agy", "sess-1").length() == 0, "agy profile_env must be empty")
+
+  // `compute_task_models_from_doc` advertises agy models for ws-1.
+  let tm = host_runtime::stringify_ecma_json(
+    compute_task_models_from_doc(doc, false, true, "salix:a", "ws-1"),
+  )
+  assert(tm == "{\"agy\":[\"gemini-4-carbon\",\"claude-opus-5-5\"]}", "task_models mismatch: " + tm)
+
+  // `choose_task_profile` without catalog defaults agy efforts to ["low", "medium", "high"].
+  let signals : Map[String, station_tasks_core::ProfileSignals] = Map::new()
+  for eff in ["low", "medium", "high"] {
+    let req = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "", model: "gemini-4-carbon", effort: eff }
+    match choose_task_profile(doc, "salix:a", "ws-1", false, req, signals, 1L) {
+      Ok(v) => assert(v.profile == "machine-agy" && v.runtime == "agy" && v.effort == eff, "picked machine-agy for fallback effort " + eff)
+      Err(e) => panic("choose_task_profile failed for fallback effort " + eff + ": " + e)
+    }
+  }
+  for rejected in ["none", "minimal", "xhigh", "max", "turbo"] {
+    let bad = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "", model: "gemini-4-carbon", effort: rejected }
+    assert(choose_task_profile(doc, "salix:a", "ws-1", false, bad, signals, 1L) is Err(_), "fallback agy must reject effort " + rejected)
+  }
+  let bad_lent = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "agy-lent", model: "", effort: "" }
+  assert(choose_task_profile(doc, "salix:a", "ws-1", false, bad_lent, signals, 1L) is Err(_), "lent agy profile rejected")
+
+  // Empty config.json must reject agy (no fallback to compatibility_profile).
+  let empty_doc = match json::parse("{\"profiles\":[]}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let empty_req = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "", model: "", effort: "" }
+  match choose_task_profile(empty_doc, "salix:a", "ws-1", false, empty_req, signals, 1L) {
+    Err(e) => assert(e.contains("no agy profile configured"), "empty config must reject agy, got: " + e)
+    Ok(_) => panic("empty config must not accept agy")
+  }
+}
+
+test "agy_task_runner: catalog-aware effort validation (subset, single-variant empty, multi-profile intersection, pinned)" {
+  let doc = match json::parse(
+    "{\"profiles\":[" +
+    "{\"id\":\"agy-a\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/agy-a\",\"model\":\"gemini-4-carbon\",\"models\":[\"gemini-4-carbon\",\"single-var\"],\"workspaces\":[\"ws-1\"]}," +
+    "{\"id\":\"agy-b\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/agy-b\",\"model\":\"gemini-4-carbon\",\"models\":[\"gemini-4-carbon\",\"single-var\"],\"workspaces\":[\"ws-1\"]}" +
+    "]}",
+  ) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let signals : Map[String, station_tasks_core::ProfileSignals] = Map::new()
+  // agy-a offers medium/high/max for gemini-4-carbon and [] for single-var.
+  // agy-b offers medium/high for gemini-4-carbon and [] for single-var.
+  signals.set(
+    "agy-a",
+    station_tasks_core::ProfileSignals::{
+      load: 0L,
+      check_json: "{\"state\":\"ok\",\"modelEfforts\":{\"agy\":{\"gemini-4-carbon\":[\"medium\",\"high\",\"max\"],\"single-var\":[]}}}",
+      quota_json: "",
+    },
+  )
+  signals.set(
+    "agy-b",
+    station_tasks_core::ProfileSignals::{
+      load: 0L,
+      check_json: "{\"state\":\"ok\",\"modelEfforts\":{\"agy\":{\"gemini-4-carbon\":[\"medium\",\"high\"],\"single-var\":[]}}}",
+      quota_json: "",
+    },
+  )
+
+  // Auto-select takes intersection across agy-a and agy-b: ["medium", "high"].
+  for ok_eff in ["medium", "high"] {
+    let req = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "", model: "gemini-4-carbon", effort: ok_eff }
+    assert(choose_task_profile(doc, "salix:a", "ws-1", false, req, signals, 1L) is Ok(_), "intersection allows " + ok_eff)
+  }
+  for bad_eff in ["low", "max"] {
+    let req = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "", model: "gemini-4-carbon", effort: bad_eff }
+    assert(choose_task_profile(doc, "salix:a", "ws-1", false, req, signals, 1L) is Err(_), "intersection rejects " + bad_eff)
+  }
+
+  // Pinned profile agy-a allows "max", while pinned agy-b rejects "max".
+  let pin_a = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "agy-a", model: "gemini-4-carbon", effort: "max" }
+  assert(choose_task_profile(doc, "salix:a", "ws-1", false, pin_a, signals, 1L) is Ok(_), "pinned agy-a allows max")
+  let pin_b = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "agy-b", model: "gemini-4-carbon", effort: "max" }
+  assert(choose_task_profile(doc, "salix:a", "ws-1", false, pin_b, signals, 1L) is Err(_), "pinned agy-b rejects max")
+
+  // Single-variant model with empty catalog [] rejects any non-empty effort, allows empty effort.
+  let sv_bad = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "agy-a", model: "single-var", effort: "medium" }
+  assert(choose_task_profile(doc, "salix:a", "ws-1", false, sv_bad, signals, 1L) is Err(_), "single-variant empty efforts must reject medium")
+  let sv_ok = station_tasks_core::TaskProfile::{ runtime: "agy", profile: "agy-a", model: "single-var", effort: "" }
+  assert(choose_task_profile(doc, "salix:a", "ws-1", false, sv_ok, signals, 1L) is Ok(_), "single-variant allows empty effort")
+}
+
+test "agy_task_runner: runtime_discovery discovers agy on PATH" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "agy-disc-") {
+    Ok(d) => d
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let bin_dir = coding_join(tmp, "bin")
+  assert(coding_mkdir_p(w, bin_dir) is Ok(()), "mkdir bin")
+  let agy_name = if fs::is_windows() { "agy.cmd" } else { "agy" }
+  let agy_path = coding_join(bin_dir, agy_name)
+  assert(fs::write_file(w, agy_path, "#!/bin/sh\necho 1.6.3\n".to_bytes()) is Ok(()), "write fake agy")
+  if !fs::is_windows() {
+    let _ = fs::set_permissions(w, agy_path, 493)
+  }
+  let env : Map[String, String] = Map::new()
+  env.set("PATH", bin_dir)
+  if fs::is_windows() {
+    env.set("PATHEXT", ".CMD;.EXE")
+  }
+  let targets = discover_agent_runtime_targets(w, env, "")
+  let mut found_agy = false
+  for t in targets {
+    if t.provider == "agy" {
+      found_agy = true
+    }
+  }
+  assert(is_supported_runtime_provider("agy"), "agy supported provider")
+  assert(found_agy, "discover_agent_runtime_targets must discover agy")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "agy_task_runner: fail-closed CannotStart when agy binary missing, unsigned, or expired" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "agy-failclosed-") {
+    Ok(d) => d
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let machine_home = coding_join(tmp, "machine-home")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, machine_home) is Ok(()), "mkdir machine_home")
+  let cfg_json = "{\"profiles\":[{\"id\":\"machine-agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/machine-agy\",\"models\":[\"gemini-4-carbon\"]}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let trace_log = coding_join(tmp, "fake-agy.log")
+  let fake_agy = agy_tr_write_fake_agy(w, tmp, "fake-agy-fc", "normal", trace_log, "agy-fc-1")
+
+  let make_binding = fn(skey : String) -> TaskBinding {
+    TaskBinding::{
+      workspace: coding_join(tmp, "ws"),
+      launch: station_tasks_core::TaskLaunch::{
+        task: "t-fc",
+        session: skey,
+        address: "EMBER/1700000090.000001",
+        peer: "",
+        runtime: "agy",
+        profile: "machine-agy",
+        model: Some("gemini-4-carbon"),
+        effort: Some("high"),
+        cwd: coding_join(tmp, "ws"),
+        workspace: coding_join(tmp, "ws"),
+        resume: None,
+        prompt: "hi",
+        through: 1L,
+        generation: 1L,
+        slots: [].to_imm(),
+      },
+      token: "tok-fc",
+      cancel: AtomicInt::new(0),
+      revoked: AtomicInt::new(0),
+      posted: AtomicInt::new(0),
+      declared: AtomicInt::new(0),
+    }
+  }
+
+  let shares = share_bridge()
+
+  // 1. Missing binary -> Err("...agy is not installed")
+  let ov_missing = TaskRunnerTestOverrides::{
+    ..empty_task_runner_test_overrides(),
+    agy_bin: Some(coding_join(tmp, "does-not-exist-agy")),
+    machine_home: Some(machine_home),
+    agy_keyring: Some(false),
+  }
+  match prepare_agent_launch(w, data_dir, make_binding("s-miss"), shares, ov_missing) {
+    Err(e) => assert(e.contains("agy is not installed"), "expected not installed error, got: " + e)
+    Ok(_) => panic("missing agy binary must fail closed")
+  }
+
+  // 2. Installed binary, no token file, keyring=false -> Err("...agy is not signed in")
+  let ov_unsigned = TaskRunnerTestOverrides::{
+    ..empty_task_runner_test_overrides(),
+    agy_bin: Some(fake_agy),
+    machine_home: Some(machine_home),
+    agy_keyring: Some(false),
+  }
+  match prepare_agent_launch(w, data_dir, make_binding("s-unsign"), shares, ov_unsigned) {
+    Err(e) => assert(e.contains("agy is not signed in"), "expected not signed in error, got: " + e)
+    Ok(_) => panic("unsigned agy must fail closed")
+  }
+
+  // 3. Expired token without refresh_token, keyring=false -> Err("...agy is not signed in")
+  agy_tr_write_token(w, machine_home, "{\"token\":{\"access_token\":\"tok\",\"expiry\":\"1970-01-01T00:00:00Z\"}}")
+  match prepare_agent_launch(w, data_dir, make_binding("s-exp"), shares, ov_unsigned) {
+    Err(e) => assert(e.contains("agy is not signed in"), "expected expired token fail closed, got: " + e)
+    Ok(_) => panic("expired agy token must fail closed")
+  }
+
+  // 4. Valid token -> succeeds and creates `<profile_home>/agy-sessions`
+  agy_tr_write_token(w, machine_home, "{\"token\":{\"access_token\":\"tok\",\"refresh_token\":\"ref\"}}")
+  match prepare_agent_launch(w, data_dir, make_binding("s-ok"), shares, ov_unsigned) {
+    Ok(prep) => {
+      assert(prep.profile_env.length() == 0, "agy prepared profile_env must be empty")
+      let sess_dir = fs::join(prep.profile_home, "agy-sessions")
+      match fs::stat(w, sess_dir) {
+        Ok(st) => assert(st.kind == fs::FileKind::Dir, "agy-sessions must be a directory")
+        Err(e) => panic("agy-sessions directory missing: " + e.to_string())
+      }
+    }
+    Err(e) => panic("valid agy prepare_agent_launch failed: " + e)
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "agy_task_runner: full ACP turn, MCP chat_post, and resume via session/load E2E" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "agy-e2e-full-") {
+    Ok(d) => d
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let machine_home = coding_join(tmp, "machine-home")
+  let ws_dir = coding_join(tmp, "ws")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, machine_home) is Ok(()), "mkdir machine_home")
+  assert(coding_mkdir_p(w, ws_dir) is Ok(()), "mkdir ws")
+  agy_tr_write_token(w, machine_home, "{\"token\":{\"access_token\":\"tok-live\",\"refresh_token\":\"ref-live\"}}")
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"machine-agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/machine-agy\",\"model\":\"gemini-4-carbon\",\"models\":[\"gemini-4-carbon\"],\"env\":{\"SHOULD_NOT_LEAK\":\"nope\"}}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let addr = "EMBER/1700000091.000001"
+  let skey = "sess-agy-e2e-full"
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_091_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(
+    seed.open_local_page(
+      "EMBER",
+      "1700000091.000001",
+      session_key = Some(skey),
+      runtime = "agy",
+      model = "gemini-4-carbon",
+      workspace = ws_dir,
+    ) is Ok(_),
+    "open_local_page agy failed",
+  )
+  let _ = seed.close()
+  agy_tr_set_session_profile(data_dir, skey, "machine-agy", Some("high"))
+
+  let trace_log = coding_join(tmp, "agy-trace.jsonl")
+  let fake_agy = agy_tr_write_fake_agy(w, tmp, "fake-agy-e2e", "normal", trace_log, "agy-sid-42")
+  let hub = acquire_station_data_hub(data_dir)
+  hub.set_test_agy_bin(Some(fake_agy))
+  hub.set_test_machine_home(Some(machine_home))
+  hub.set_test_agy_keyring(Some(false))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // Turn 1: fresh session (`session/new` -> `session/set_model` -> `session/prompt` -> `chat_post(all_done)`).
+  let say1 = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr(addr)),
+    json::field("text", json::JsonValue::JStr("first agy turn")),
+    json::field("key", json::JsonValue::JStr("k-agy-1")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say1) is Ok(_), "task.say 1 failed")
+  let (out1, decl1, det1) = agy_tr_wait_nth_turn_done(w, data_dir, skey, 1, 15000L)
+  assert(out1 == "completed", "turn 1 expected completed, got: " + out1 + " detail=" + det1)
+  assert(decl1 == "all_done", "turn 1 expected all_done, got: " + decl1)
+  let persisted_sid = agy_tr_query_session_resume(data_dir, skey)
+  assert(persisted_sid == "agy-sid-42", "expected persisted resume agy-sid-42, got: " + persisted_sid)
+
+  // Verify `<profile_home>/agy-sessions/agy-sid-42.jsonl` was persisted with Node-compatible KeptLine records.
+  let transcript_file = coding_join(coding_join(coding_join(coding_join(data_dir, "homes"), "machine-agy"), "agy-sessions"), "agy-sid-42.jsonl")
+  let t1_lines = task_runner_read_lines(w, transcript_file)
+  assert(t1_lines.length() == 6, "turn 1 transcript must have 6 lines (session+user+thinking+assistant+tool+end), got: " + t1_lines.length().to_string())
+
+  // Turn 2: follow-up message resumes via `session/load` with `agy-sid-42`.
+  let say2 = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr(addr)),
+    json::field("text", json::JsonValue::JStr("second resumed turn")),
+    json::field("key", json::JsonValue::JStr("k-agy-2")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say2) is Ok(_), "task.say 2 failed")
+  let (out2, decl2, det2) = agy_tr_wait_nth_turn_done(w, data_dir, skey, 2, 15000L)
+  hub_guard.stop_and_join()
+  hub.set_test_agy_bin(None)
+  hub.set_test_machine_home(None)
+  hub.set_test_agy_keyring(None)
+
+  assert(out2 == "completed", "turn 2 expected completed, got: " + out2 + " detail=" + det2)
+  assert(decl2 == "all_done", "turn 2 expected all_done, got: " + decl2)
+  assert(agy_tr_query_agent_post_count(data_dir, skey) == 2, "expected exactly 2 agent chat_post entries")
+
+  // Parse trace_log line-by-line to assert exact per-event fields (including session/load + sessionId on the same line).
+  let mut saw_start = false
+  let mut saw_new = false
+  let mut saw_set_model = false
+  let mut saw_load_with_sid = false
+  let mut prompt_texts : Array[String] = []
+  for ln in task_runner_read_lines(w, trace_log) {
+    if ln.trim() == "" { continue }
+    let obj = match json::parse(ln) {
+      Ok(v) => v
+      Err(e) => panic("invalid trace json: " + e + " line=" + ln)
+    }
+    match json_get_str(obj, "event") {
+      Some("start") => {
+        saw_start = true
+        assert(json_get_str(obj, "disable_auto_update") == Some("1"), "expected AGY_CLI_DISABLE_AUTO_UPDATE=1")
+        assert(json_get_bool(obj, "leaked_gemini_key") == Some(false), "GEMINI_API_KEY must be scrubbed")
+        assert(json_get_bool(obj, "leaked_profile_env") == Some(false), "profile.env must not leak to agy")
+        assert(ln.contains("[\"acp\", \"--dangerously-skip-permissions\", \"--disable-telemetry\"]"), "expected agy args")
+      }
+      Some("session/new") => {
+        saw_new = true
+        assert(json_get_str(obj, "mcp_name") == Some("comma"), "comma HTTP MCP required")
+        assert(json_get_bool(obj, "has_bearer") == Some(true), "Bearer auth required")
+        assert(json_get_bool(obj, "has_instructions") == Some(true), "system instructions required")
+      }
+      Some("session/set_model") => {
+        if json_get_str(obj, "modelId") == Some("gemini-4-carbon-high") {
+          saw_set_model = true
+        }
+      }
+      Some("session/load") => {
+        if json_get_str(obj, "sessionId") == Some("agy-sid-42") {
+          saw_load_with_sid = true
+        }
+      }
+      Some("session/prompt") => {
+        prompt_texts.push(json_get_str(obj, "text").unwrap_or(""))
+      }
+      _ => ()
+    }
+  }
+  assert(saw_start && saw_new && saw_set_model && saw_load_with_sid, "missing expected trace events")
+  assert(prompt_texts.length() == 2, "expected 2 session/prompt events, got: " + prompt_texts.length().to_string())
+  assert(prompt_texts[0].contains("first agy turn"), "turn 1 prompt text mismatch")
+  assert(prompt_texts[1].contains("second resumed turn"), "turn 2 prompt text mismatch")
+
+  // Parse `<profile_home>/agy-sessions/agy-sid-42.jsonl` line-by-line after Turn 2:
+  // Turn 1 records must remain intact followed in order by Turn 2 records, with zero stale replay.
+  let t2_lines = task_runner_read_lines(w, transcript_file)
+  let t2_objs : Array[json::JsonValue] = []
+  for ln in t2_lines {
+    if ln.trim() == "" { continue }
+    assert(!ln.contains("stale replay"), "historical replay must never be recorded in transcript")
+    let obj = match json::parse(ln) {
+      Ok(v) => v
+      Err(e) => panic("invalid transcript jsonl: " + e + " line=" + ln)
+    }
+    let at = json_get_str(obj, "at").unwrap_or("")
+    assert(at.ends_with("Z") && at.length() >= 20, "expected ISO UTC timestamp in at, got: " + at)
+    t2_objs.push(obj)
+  }
+  assert(t2_objs.length() == 11, "expected 11 transcript lines (1 session + 5 turn1 + 5 turn2), got: " + t2_objs.length().to_string())
+  assert(json_get_str(t2_objs[0], "type") == Some("session") && json_get_str(t2_objs[0], "id") == Some("agy-sid-42"), "line 0 session")
+  // Turn 1 order & fields
+  assert(json_get_str(t2_objs[1], "type") == Some("user") && json_get_str(t2_objs[1], "text").unwrap_or("").contains("first agy turn"), "line 1 turn1 user")
+  assert(json_get_str(t2_objs[2], "type") == Some("thinking") && json_get_str(t2_objs[2], "text") == Some("agy thinking"), "line 2 turn1 thinking")
+  assert(json_get_str(t2_objs[3], "type") == Some("assistant") && json_get_str(t2_objs[3], "text") == Some("agy done"), "line 3 turn1 assistant")
+  assert(
+    json_get_str(t2_objs[4], "type") == Some("tool") &&
+    json_get_str(t2_objs[4], "id") == Some("tc-1") &&
+    json_get_str(t2_objs[4], "name") == Some("Run ls") &&
+    json_get_str(t2_objs[4], "output") == Some("a.txt") &&
+    json_get_bool(t2_objs[4], "ok") == Some(true),
+    "line 4 turn1 tool",
+  )
+  assert(json_get_str(t2_objs[5], "type") == Some("end") && json_get_str(t2_objs[5], "outcome") == Some("completed"), "line 5 turn1 end")
+  // Turn 2 order & fields
+  assert(json_get_str(t2_objs[6], "type") == Some("user") && json_get_str(t2_objs[6], "text").unwrap_or("").contains("second resumed turn"), "line 6 turn2 user")
+  assert(json_get_str(t2_objs[7], "type") == Some("thinking") && json_get_str(t2_objs[7], "text") == Some("agy thinking"), "line 7 turn2 thinking")
+  assert(json_get_str(t2_objs[8], "type") == Some("assistant") && json_get_str(t2_objs[8], "text") == Some("agy done"), "line 8 turn2 assistant")
+  assert(
+    json_get_str(t2_objs[9], "type") == Some("tool") &&
+    json_get_str(t2_objs[9], "id") == Some("tc-1") &&
+    json_get_str(t2_objs[9], "name") == Some("Run ls") &&
+    json_get_str(t2_objs[9], "output") == Some("a.txt") &&
+    json_get_bool(t2_objs[9], "ok") == Some(true),
+    "line 9 turn2 tool",
+  )
+  assert(json_get_str(t2_objs[10], "type") == Some("end") && json_get_str(t2_objs[10], "outcome") == Some("completed"), "line 10 turn2 end")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "agy_task_runner: nudge reopen validates agy resume transcript and fails without session/load when missing" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "agy-e2e-nudge-nores-") {
+    Ok(d) => d
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let machine_home = coding_join(tmp, "machine-home")
+  let ws_dir = coding_join(tmp, "ws")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, machine_home) is Ok(()), "mkdir machine_home")
+  assert(coding_mkdir_p(w, ws_dir) is Ok(()), "mkdir ws")
+  agy_tr_write_token(w, machine_home, "{\"token\":{\"access_token\":\"tok-live\",\"refresh_token\":\"ref-live\"}}")
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"machine-agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/machine-agy\",\"model\":\"gemini-4-carbon\",\"models\":[\"gemini-4-carbon\"]}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let transcript_file = coding_join(coding_join(coding_join(coding_join(data_dir, "homes"), "machine-agy"), "agy-sessions"), "agy-nudge-1.jsonl")
+  let trace_log = coding_join(tmp, "agy-nudge-nores.jsonl")
+  let fake_agy = agy_tr_write_fake_agy_with_delete(
+    w,
+    tmp,
+    "fake-agy-nudge",
+    "undeclared_exit_delete_transcript",
+    trace_log,
+    "agy-nudge-1",
+    transcript_file,
+  )
+
+  let binding = TaskBinding::{
+    workspace: ws_dir,
+    launch: station_tasks_core::TaskLaunch::{
+      task: "t-nudge-nores",
+      session: "sess-agy-nudge-nores",
+      address: "EMBER/1700000094.000001",
+      peer: "",
+      runtime: "agy",
+      profile: "machine-agy",
+      model: Some("gemini-4-carbon"),
+      effort: None,
+      cwd: ws_dir,
+      workspace: ws_dir,
+      resume: None,
+      prompt: "undeclared then exit",
+      through: 1L,
+      generation: 1L,
+      slots: [].to_imm(),
+    },
+    token: "tok-nudge-nores",
+    cancel: AtomicInt::new(0),
+    revoked: AtomicInt::new(0),
+    posted: AtomicInt::new(0),
+    declared: AtomicInt::new(0),
+  }
+  let shares = share_bridge()
+  let overrides = TaskRunnerTestOverrides::{
+    ..empty_task_runner_test_overrides(),
+    agy_bin: Some(fake_agy),
+    machine_home: Some(machine_home),
+    agy_keyring: Some(false),
+  }
+  let prepared = match prepare_agent_launch(w, data_dir, binding, shares, overrides) {
+    Ok(p) => p
+    Err(e) => panic("prepare_agent_launch failed: " + e)
+  }
+  let cmds : Channel[TasksRuntimeCmd] = Channel::new(16)
+  let work = AgentWork::{
+    world: w,
+    binding,
+    data: data_dir,
+    url: "http://127.0.0.1:1/mcp",
+    commands: cmds,
+    shares,
+    prep_threads: Mutex::new([]),
+    runner_stop: AtomicInt::new(0),
+    test_overrides: overrides,
+    prepared,
+    resume_override: None,
+    initial_prompt: binding.launch.prompt,
+    initial_nudges: 0,
+    initial_relends: 0,
+  }
+  let sup = agent_supervisor::Supervisor::new(19400L)
+  let live = match start_agent(sup, work) {
+    StartAgentOutcome::Started(a) => a
+    StartAgentOutcome::Failed(e) => panic("start_agent failed: " + e)
+    _ => panic("start_agent returned unexpected non-started outcome")
+  }
+
+  // Step until Turn 1 prompt is sent (after SessionReady).
+  let dl1 = proc::monotonic_ms(w) + 5000L
+  while !live.prompted && proc::monotonic_ms(w) < dl1 {
+    let _ = sup.poll_once(20L)
+    let _ = sup.drain_ready()
+    match step_agent(sup, live) {
+      StepAgentResult::Continue => ()
+      StepAgentResult::Finish(station_tasks_core::TurnExecOutcome::Completed(_)) =>
+      panic("unexpected early outcome before prompt: Completed")
+      StepAgentResult::Finish(station_tasks_core::TurnExecOutcome::Failed(detail)) =>
+      panic("unexpected early outcome before prompt: Failed(" + detail + ")")
+      StepAgentResult::Finish(station_tasks_core::TurnExecOutcome::CannotStart(detail)) =>
+      panic("unexpected early outcome before prompt: CannotStart(" + detail + ")")
+      StepAgentResult::Finish(station_tasks_core::TurnExecOutcome::Cancelled) =>
+      panic("unexpected early outcome before prompt: Cancelled")
+      StepAgentResult::Finish(station_tasks_core::TurnExecOutcome::TimedOut) =>
+      panic("unexpected early outcome before prompt: TimedOut")
+      StepAgentResult::RelendReopen(_, _, _, _) =>
+      panic("unexpected early outcome before prompt: RelendReopen")
+    }
+  }
+  assert(live.prompted, "turn 1 prompt must be sent")
+
+  // Wait deterministically for the fake agy process to finish printing end_turn,
+  // remove/corrupt its transcript, and exit before stepping so nudge reopen is guaranteed.
+  assert(sup.wait_exit(live.handle.event_id, 5000L) is Ok(_), "fake agy must exit after undeclared turn 1")
+
+  let outcome = match step_agent(sup, live) {
+    StepAgentResult::Finish(o) => o
+    _ => panic("expected step_agent to settle via nudge reopen failure")
+  }
+  live.handle.close(sup)
+  cmds.close()
+
+  match outcome {
+    station_tasks_core::TurnExecOutcome::Failed(detail) => {
+      assert(detail.contains("nudge reopen failed: no Antigravity conversation agy-nudge-1"), "expected nudge reopen missing conversation error, got: " + detail)
+    }
+    _ => panic("expected Failed on nudge reopen with missing transcript")
+  }
+  let mut load_count = 0
+  for ln in task_runner_read_lines(w, trace_log) {
+    if ln.trim() == "" { continue }
+    match json::parse(ln) {
+      Ok(obj) => {
+        if json_get_str(obj, "event") == Some("session/load") {
+          load_count = load_count + 1
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  assert(load_count == 0, "must never issue session/load when resume transcript is missing, got: " + load_count.to_string())
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "agy_task_runner: full hub fail-closed for missing binary, unsigned, changed runtime, missing resume transcript, and empty effort" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "agy-e2e-edge-") {
+    Ok(d) => d
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let machine_home = coding_join(tmp, "machine-home")
+  let ws_dir = coding_join(tmp, "ws")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, machine_home) is Ok(()), "mkdir machine_home")
+  assert(coding_mkdir_p(w, ws_dir) is Ok(()), "mkdir ws")
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"machine-agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/machine-agy\",\"model\":\"gemini-4-carbon\",\"models\":[\"gemini-4-carbon\"]},{\"id\":\"changed-claude\",\"runtime\":\"claude\",\"credential\":\"machine\",\"home\":\"homes/changed-claude\",\"models\":[\"claude-sonnet-4-6\"]}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let trace_log = coding_join(tmp, "agy-edge.jsonl")
+  let fake_agy = agy_tr_write_fake_agy(w, tmp, "fake-agy-edge", "normal", trace_log, "agy-edge-1")
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_093_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  let cases = [
+    ("EMBER", "1700000093.000001", "s-hub-miss"),
+    ("EMBER", "1700000093.000002", "s-hub-unsign"),
+    ("EMBER", "1700000093.000003", "s-hub-rtchg"),
+    ("EMBER", "1700000093.000004", "s-hub-nores"),
+    ("EMBER", "1700000093.000005", "s-hub-empeff"),
+  ]
+  for c in cases {
+    assert(
+      seed.open_local_page(
+        c.0,
+        c.1,
+        session_key = Some(c.2),
+        runtime = "agy",
+        model = "gemini-4-carbon",
+        workspace = ws_dir,
+      ) is Ok(_),
+      "open_local_page failed for " + c.2,
+    )
+  }
+  let _ = seed.close()
+  agy_tr_set_session_profile(data_dir, "s-hub-miss", "machine-agy", None)
+  agy_tr_set_session_profile(data_dir, "s-hub-unsign", "machine-agy", None)
+  agy_tr_set_session_profile(data_dir, "s-hub-rtchg", "changed-claude", None)
+  agy_tr_set_session_profile(data_dir, "s-hub-nores", "machine-agy", None)
+  agy_tr_set_session_resume(data_dir, "s-hub-nores", "missing-conv-9")
+  // SQLite empty-string effort ("") must normalize to None and succeed.
+  agy_tr_set_session_profile(data_dir, "s-hub-empeff", "machine-agy", Some(""))
+
+  let hub = acquire_station_data_hub(data_dir)
+  hub.set_test_machine_home(Some(machine_home))
+  hub.set_test_agy_keyring(Some(false))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // 1. Missing binary through full hub path -> cannot_start.
+  hub.set_test_agy_bin(Some(coding_join(tmp, "no-such-agy-bin")))
+  let say_miss = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000093.000001")),
+    json::field("text", json::JsonValue::JStr("miss")),
+    json::field("key", json::JsonValue::JStr("k-miss")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say_miss) is Ok(_), "task.say miss")
+  let (o_miss, _, d_miss) = agy_tr_wait_nth_turn_done(w, data_dir, "s-hub-miss", 1, 10000L)
+  assert(o_miss == "cannot_start" && d_miss.contains("agy is not installed"), "hub missing binary expected cannot_start, got: " + o_miss + " detail=" + d_miss)
+
+  // 2. Installed binary but unsigned through full hub path -> cannot_start.
+  hub.set_test_agy_bin(Some(fake_agy))
+  let say_unsign = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000093.000002")),
+    json::field("text", json::JsonValue::JStr("unsign")),
+    json::field("key", json::JsonValue::JStr("k-unsign")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say_unsign) is Ok(_), "task.say unsign")
+  let (o_uns, _, d_uns) = agy_tr_wait_nth_turn_done(w, data_dir, "s-hub-unsign", 1, 10000L)
+  assert(o_uns == "cannot_start" && d_uns.contains("agy is not signed in"), "hub unsigned expected cannot_start, got: " + o_uns + " detail=" + d_uns)
+
+  // Now sign in for remaining cases.
+  agy_tr_write_token(w, machine_home, "{\"token\":{\"access_token\":\"tok-live\",\"refresh_token\":\"ref-live\"}}")
+
+  // 3. Persisted task whose profile was changed to non-agy runtime -> cannot_start.
+  let say_rtchg = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000093.000003")),
+    json::field("text", json::JsonValue::JStr("rtchg")),
+    json::field("key", json::JsonValue::JStr("k-rtchg")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say_rtchg) is Ok(_), "task.say rtchg")
+  let (o_rt, _, d_rt) = agy_tr_wait_nth_turn_done(w, data_dir, "s-hub-rtchg", 1, 10000L)
+  assert(o_rt == "cannot_start" && d_rt.contains("does not provide agy runtime"), "hub changed runtime expected cannot_start, got: " + o_rt + " detail=" + d_rt)
+
+  // 4. Resume session with missing `<profile_home>/agy-sessions/<id>.jsonl` -> cannot_start.
+  let say_nores = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000093.000004")),
+    json::field("text", json::JsonValue::JStr("nores")),
+    json::field("key", json::JsonValue::JStr("k-nores")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say_nores) is Ok(_), "task.say nores")
+  let (o_nr, _, d_nr) = agy_tr_wait_nth_turn_done(w, data_dir, "s-hub-nores", 1, 10000L)
+  assert(o_nr == "cannot_start" && d_nr.contains("no Antigravity conversation missing-conv-9"), "hub missing resume transcript expected cannot_start, got: " + o_nr + " detail=" + d_nr)
+
+  // 5. SQLite empty-string effort ("") normalized to None and completes cleanly.
+  let say_ee = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000093.000005")),
+    json::field("text", json::JsonValue::JStr("empty effort turn")),
+    json::field("key", json::JsonValue::JStr("k-ee")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say_ee) is Ok(_), "task.say empty effort")
+  let (o_ee, decl_ee, d_ee) = agy_tr_wait_nth_turn_done(w, data_dir, "s-hub-empeff", 1, 15000L)
+  hub_guard.stop_and_join()
+  hub.set_test_agy_bin(None)
+  hub.set_test_machine_home(None)
+  hub.set_test_agy_keyring(None)
+
+  assert(o_ee == "completed" && decl_ee == "all_done", "empty effort expected completed/all_done, got: " + o_ee + "/" + decl_ee + " detail=" + d_ee)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "agy_task_runner: AgyNoCatalog retries and fails closed as CannotStart" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "agy-e2e-nocat-") {
+    Ok(d) => d
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let machine_home = coding_join(tmp, "machine-home")
+  let ws_dir = coding_join(tmp, "ws")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, machine_home) is Ok(()), "mkdir machine_home")
+  assert(coding_mkdir_p(w, ws_dir) is Ok(()), "mkdir ws")
+  agy_tr_write_token(w, machine_home, "{\"token\":{\"access_token\":\"tok-live\",\"refresh_token\":\"ref-live\"}}")
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"machine-agy\",\"runtime\":\"agy\",\"credential\":\"machine\",\"home\":\"homes/machine-agy\",\"models\":[\"gemini-4-carbon\"]}]}"
+  assert(fs::write_file(w, coding_join(data_dir, "config.json"), cfg_json.to_bytes()) is Ok(()), "write config.json")
+
+  let addr = "EMBER/1700000092.000001"
+  let skey = "sess-agy-e2e-nocat"
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_092_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(
+    seed.open_local_page(
+      "EMBER",
+      "1700000092.000001",
+      session_key = Some(skey),
+      runtime = "agy",
+      model = "gemini-4-carbon",
+      workspace = ws_dir,
+    ) is Ok(_),
+    "open_local_page nocat failed",
+  )
+  let _ = seed.close()
+  agy_tr_set_session_profile(data_dir, skey, "machine-agy", None)
+
+  let trace_log = coding_join(tmp, "agy-nocat.jsonl")
+  let fake_agy = agy_tr_write_fake_agy(w, tmp, "fake-agy-nocat", "no_catalog", trace_log, "agy-nocat-1")
+  let hub = acquire_station_data_hub(data_dir)
+  hub.set_test_agy_bin(Some(fake_agy))
+  hub.set_test_machine_home(Some(machine_home))
+  hub.set_test_agy_keyring(Some(false))
+  hub.set_test_agy_catalog_retry_ms(Some([10L, 10L].to_imm()))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let say = json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr(addr)),
+    json::field("text", json::JsonValue::JStr("trigger no catalog")),
+    json::field("key", json::JsonValue::JStr("k-agy-nocat")),
+  ])
+  assert(hub.dispatch_task("", "task.say", say) is Ok(_), "task.say nocat failed")
+  let (out, _, detail) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+  hub_guard.stop_and_join()
+  hub.set_test_agy_bin(None)
+  hub.set_test_machine_home(None)
+  hub.set_test_agy_keyring(None)
+  hub.set_test_agy_catalog_retry_ms(None)
+
+  assert(out == "cannot_start", "AgyNoCatalog must settle as cannot_start, got: " + out + " detail=" + detail)
+  assert(detail.contains(agent_supervisor::AGY_NO_CATALOG_MESSAGE), "expected AgyNoCatalog message in detail, got: " + detail)
+  let mut new_attempts = 0
+  for ln in task_runner_read_lines(w, trace_log) {
+    if ln.contains("\"event\": \"session/new\"") {
+      new_attempts = new_attempts + 1
+    }
+  }
+  assert(new_attempts == 3, "expected 1 initial + 2 retries = 3 session/new attempts, got: " + new_attempts.to_string())
+  let _ = station_sys::SIG_TERM
+  let _ = fs::remove_all(w, tmp)
+}

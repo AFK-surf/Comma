@@ -1307,7 +1307,7 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/me/email-change/new-email-code" do
     with_session_management(conn, fn user, _session ->
-      attrs = Map.merge(auth_request_attrs(conn), conn.body_params || %{})
+      attrs = auth_request_attrs(conn)
 
       Comma.EmailChange.request_new_code(user["id"], attrs)
       |> send_email_change_challenge(conn)
@@ -2748,6 +2748,10 @@ defmodule CommaWeb.Router do
 
   put "/v1/comma/admin/billing/package-multipliers" do
     admin_models_result(conn, CommaWeb.AdminPackageMultipliers.put(conn))
+  end
+
+  put "/v1/comma/admin/billing/package-multipliers/purchasable" do
+    admin_models_result(conn, CommaWeb.AdminPackageMultipliers.put_purchasable(conn))
   end
 
   get "/v1/comma/admin/models/providers" do
@@ -4671,6 +4675,50 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  # ---- External API keys (docs/architecture/external-api.md) ----
+  #
+  # The `api` kind of the same Group API Key record. A key opens only the
+  # external model API, which the workspace's billing account pays for. There
+  # is no update: revoking a key deletes it.
+  get "/v1/comma/workspaces/:workspace_id/api-keys",
+    private: %{workspace_capability: :workspace} do
+    with_external_api_keys(conn, workspace_id, fn workspace, _user ->
+      Salix.Control.GroupApiKeys.list(
+        workspace["default_group_id"],
+        workspace["salix_tenant_id"],
+        "api"
+      )
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/api-keys",
+    private: %{workspace_capability: :workspace} do
+    with_external_api_keys(conn, workspace_id, 201, fn workspace, user ->
+      Salix.Control.GroupApiKeys.create(
+        workspace["default_group_id"],
+        workspace["salix_tenant_id"],
+        Map.take(conn.body_params, ["name", "expires_at"]),
+        "comma_user:" <> user["id"],
+        "api"
+      )
+    end)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/api-keys/:key_id",
+    private: %{workspace_capability: :workspace} do
+    with_external_api_keys(conn, workspace_id, fn workspace, _user ->
+      case Salix.Control.GroupApiKeys.delete(
+             workspace["default_group_id"],
+             workspace["salix_tenant_id"],
+             key_id,
+             "api"
+           ) do
+        :ok -> {:ok, %{"deleted" => true}}
+        error -> error
+      end
+    end)
+  end
+
   # ---- Voice (docs/messaging-voice.md) ----
   #
   # Voice agent API keys are the `voice` kind of the same Group API Key record
@@ -5621,7 +5669,10 @@ defmodule CommaWeb.Router do
                workspace_id
              ),
            {:ok, plugins} <-
-             Comma.Plugins.list(user, session, workspace_id, client: client_capabilities(conn)) do
+             Comma.Plugins.list(user, session, workspace_id,
+               client: client_capabilities(conn),
+               locale: Comma.Locale.resolve(user, conn)
+             ) do
         send_json(conn, 200, %{"data" => plugins})
       else
         {:error, reason} -> comma_error(conn, reason)
@@ -5799,7 +5850,7 @@ defmodule CommaWeb.Router do
   # The current Comma client does not expose connection as a product action.
   get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/connection",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, status} <-
              CommaWeb.PluginConnections.get(user, session, workspace_id, plugin_id) do
@@ -5812,7 +5863,7 @@ defmodule CommaWeb.Router do
 
   get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, sources} <-
              CommaWeb.PluginConnections.personal_sources(user, session, workspace_id, plugin_id) do
@@ -5825,7 +5876,7 @@ defmodule CommaWeb.Router do
 
   get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/tool-groups",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, groups} <-
              CommaWeb.PluginConnections.tool_groups(user, session, workspace_id, plugin_id) do
@@ -5837,7 +5888,7 @@ defmodule CommaWeb.Router do
   end
 
   get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/stillfail-stations" do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, stations} <-
              CommaWeb.PluginConnections.stillfail_stations(user, session, workspace_id, plugin_id) do
@@ -5849,7 +5900,7 @@ defmodule CommaWeb.Router do
   end
 
   delete "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/stillfail-stations/:device_id" do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, stations} <-
              CommaWeb.PluginConnections.disconnect_stillfail_station(
@@ -5868,7 +5919,7 @@ defmodule CommaWeb.Router do
 
   put "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/tool-groups/:tool_group",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, groups} <-
              CommaWeb.PluginConnections.set_tool_group(
@@ -5888,7 +5939,7 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/prepare",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, confirmation} <-
              CommaWeb.PluginConnections.prepare_existing(
@@ -5909,7 +5960,7 @@ defmodule CommaWeb.Router do
 
   delete "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/accounts/:account_id",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       opts =
         Map.merge(
           if(is_map(conn.query_params), do: conn.query_params, else: %{}),
@@ -5935,7 +5986,7 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/confirm",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, confirmed} <-
              CommaWeb.PluginConnections.confirm_existing(
@@ -5954,7 +6005,7 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/reauthorize",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, result} <-
              CommaWeb.PluginConnections.reauthorize(
@@ -5980,7 +6031,7 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/cancel",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, :ok} <-
              CommaWeb.PluginConnections.cancel_operation(
@@ -5999,7 +6050,7 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/authorize",
     workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, authorization} <-
              CommaWeb.PluginConnections.authorize_legacy(
@@ -6252,7 +6303,7 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
-        CommaWeb.HomeLayoutEndpoints.reorder_widgets(conn, workspace, conn.body_params)
+        CommaWeb.HomeLayoutEndpoints.reorder_widgets(conn, workspace, conn.body_params, user)
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -6276,7 +6327,13 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
-        CommaWeb.HomeLayoutEndpoints.update_widget(conn, workspace, widget_id, conn.body_params)
+        CommaWeb.HomeLayoutEndpoints.update_widget(
+          conn,
+          workspace,
+          widget_id,
+          conn.body_params,
+          user
+        )
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -6327,7 +6384,7 @@ defmodule CommaWeb.Router do
   end
 
   post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/install" do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       install =
         cond do
           conn.body_params["contract"] == "unified_v1" ->
@@ -6378,7 +6435,7 @@ defmodule CommaWeb.Router do
   end
 
   delete "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id", workspace_policy: :operation do
-    with_user(conn, fn user, session ->
+    with_plugin_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, plugin} <-
              CommaWeb.PluginConnections.uninstall(user, session, workspace_id, plugin_id) do
@@ -8780,6 +8837,8 @@ defmodule CommaWeb.Router do
   defp admin_models_result(conn, {:error, reason})
        when reason in [
               :invalid_package_multiplier_override,
+              :invalid_package_purchasable,
+              :provider_price_not_synced,
               :invalid_multiplier_value,
               :invalid_multiplier_wildcard,
               :protected_resource_multiplier,
@@ -8794,6 +8853,8 @@ defmodule CommaWeb.Router do
 
   defp admin_models_result(conn, {:error, reason})
        when reason in [
+              :stripe_not_configured,
+              :stripe_price_update_failed,
               :hosted_model_policy_unavailable,
               :billing_policy_unavailable,
               :pricing_lookup_unavailable,
@@ -8920,6 +8981,14 @@ defmodule CommaWeb.Router do
       conn |> get_req_header("x-comma-client") |> List.first(),
       conn |> get_req_header("x-comma-client-capabilities") |> List.first()
     )
+  end
+
+  # Connection flows can return a plugin after several nested operations.
+  # Carry the request language on the viewer for all of them.
+  defp with_plugin_user(conn, fun) do
+    with_user(conn, fn user, session ->
+      fun.(Map.put(user, "locale", Comma.Locale.resolve(user, conn)), session)
+    end)
   end
 
   defp with_user(conn, fun) do
@@ -9991,6 +10060,14 @@ defmodule CommaWeb.Router do
   # the workspace authorized for this user, and the Salix scope resolved
   # in-process. The Salix ids never leave this endpoint.
   defp with_router_api_keys(conn, workspace_id, status \\ 200, operation) do
+    with_group_api_keys(conn, workspace_id, status, operation, &public_router_api_keys/1)
+  end
+
+  defp with_external_api_keys(conn, workspace_id, status \\ 200, operation) do
+    with_group_api_keys(conn, workspace_id, status, operation, &public_external_api_keys/1)
+  end
+
+  defp with_group_api_keys(conn, workspace_id, status, operation, public) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
@@ -9998,7 +10075,7 @@ defmodule CommaWeb.Router do
            {:ok, result} <- operation.(workspace, user) do
         conn
         |> put_resp_header("cache-control", "no-store")
-        |> send_json(status, public_router_api_keys(result))
+        |> send_json(status, public.(result))
       else
         {:error, :unavailable} -> send_error(conn, 503, :unavailable)
         {:error, reason} -> comma_error(conn, reason)
@@ -10020,6 +10097,18 @@ defmodule CommaWeb.Router do
 
   defp public_router_api_keys(%{} = result),
     do: Map.drop(result, ["tenant_id", "group_id", "key_hash"])
+
+  # Each key carries the base URL that an OpenAI or Anthropic client uses with it.
+  defp public_external_api_keys(keys) when is_list(keys),
+    do: Enum.map(keys, &public_external_api_keys/1)
+
+  defp public_external_api_keys(%{"key_id" => _} = key) do
+    key
+    |> Map.put("base_url", SalixWeb.ExternalAPI.base_url())
+    |> Map.drop(["tenant_id", "group_id", "key_hash"])
+  end
+
+  defp public_external_api_keys(%{} = result), do: result
 
   defp router_post_message_url(group_id), do: Salix.App.RouterInbox.post_message_url(group_id)
 
@@ -11207,6 +11296,8 @@ defmodule CommaWeb.Router do
       managed_by_org: false,
       team_pool: nil,
       current_credits: summary.current_credits,
+      held_credits: summary.held_credits,
+      available_credits: summary.available_credits,
       non_llm_credits: summary.non_llm_credits,
       non_llm_credits_expires_at: summary.non_llm_credits_expires_at,
       active_subscription: public_active_subscription(summary.active_subscription),
@@ -12605,7 +12696,15 @@ defmodule CommaWeb.Router do
           else: ""
         )
 
-    html = CommaWeb.TelegramCallbackPage.render(client, deep_link, success?, reason)
+    html =
+      CommaWeb.TelegramCallbackPage.render(
+        client,
+        deep_link,
+        success?,
+        reason,
+        "Telegram",
+        CommaWeb.PageLocale.resolve(conn)
+      )
 
     conn
     |> put_resp_header("cache-control", "no-store")
@@ -12628,7 +12727,15 @@ defmodule CommaWeb.Router do
           else: ""
         )
 
-    html = CommaWeb.TelegramCallbackPage.render(client, deep_link, success?, reason, "Linear")
+    html =
+      CommaWeb.TelegramCallbackPage.render(
+        client,
+        deep_link,
+        success?,
+        reason,
+        "Linear",
+        CommaWeb.PageLocale.resolve(conn)
+      )
 
     conn
     |> put_resp_header("cache-control", "no-store")
@@ -12641,8 +12748,10 @@ defmodule CommaWeb.Router do
   end
 
   defp send_billing_return_page(conn, environment, status) do
+    zh = Comma.Locale.zh?(CommaWeb.PageLocale.resolve(conn))
+
     with {:ok, client} <- billing_return_client(environment),
-         {:ok, result} <- billing_return_status(status) do
+         {:ok, result} <- billing_return_status(status, zh) do
       deep_link = "#{client.scheme}://billing/return?status=#{result.status}"
 
       conn
@@ -12652,7 +12761,7 @@ defmodule CommaWeb.Router do
         CommaWeb.AppReturnPage.content_security_policy()
       )
       |> put_resp_content_type("text/html")
-      |> send_resp(200, billing_return_html(client, result, deep_link))
+      |> send_resp(200, billing_return_html(client, result, deep_link, zh))
     else
       :error -> send_error(conn, 400, :invalid_billing_return)
     end
@@ -12669,54 +12778,75 @@ defmodule CommaWeb.Router do
 
   defp billing_return_client(_environment), do: :error
 
-  defp billing_return_status("success") do
+  defp billing_return_status("success", zh) do
     {:ok,
      %{
-       detail: "Your subscription or credits are being activated.",
+       detail:
+         if(zh, do: "正在为你开通订阅或发放积分。", else: "Your subscription or credits are being activated."),
        status: "success",
-       title: "Payment successful"
+       title: if(zh, do: "支付成功", else: "Payment successful")
      }}
   end
 
-  defp billing_return_status("cancel") do
+  defp billing_return_status("cancel", zh) do
     {:ok,
      %{
-       detail: "No payment was completed.",
+       detail: if(zh, do: "本次未完成支付。", else: "No payment was completed."),
        status: "cancel",
-       title: "Checkout canceled"
+       title: if(zh, do: "已取消结账", else: "Checkout canceled")
      }}
   end
 
-  defp billing_return_status("portal") do
+  defp billing_return_status("portal", zh) do
     {:ok,
      %{
-       detail: "Return to Comma to view your latest billing status.",
+       detail:
+         if(zh,
+           do: "请返回 Comma 查看最新账单状态。",
+           else: "Return to Comma to view your latest billing status."
+         ),
        status: "portal",
-       title: "Billing updated"
+       title: if(zh, do: "账单已更新", else: "Billing updated")
      }}
   end
 
-  defp billing_return_status("subscription") do
+  defp billing_return_status("subscription", zh) do
     {:ok,
      %{
-       detail: "Return to Comma to view your updated plan and credits.",
+       detail:
+         if(zh,
+           do: "请返回 Comma 查看更新后的套餐和积分。",
+           else: "Return to Comma to view your updated plan and credits."
+         ),
        status: "subscription",
-       title: "Subscription updated"
+       title: if(zh, do: "订阅已更新", else: "Subscription updated")
      }}
   end
 
-  defp billing_return_status(_status), do: :error
+  defp billing_return_status(_status, _zh), do: :error
 
-  defp billing_return_html(client, result, deep_link) do
+  defp billing_return_html(client, result, deep_link, zh) do
+    environment =
+      if zh,
+        do: CommaWeb.PageLocale.environment(client.environment, true),
+        else: "#{client.environment} environment"
+
+    open = if zh, do: "打开 #{client.name}", else: "Open #{client.name}"
+
+    opening =
+      if zh,
+        do: "正在自动打开 #{client.name}。此标签页将在 1.5 秒后关闭。",
+        else: "Opening #{client.name} automatically. This tab will close after 1.5 seconds."
+
     """
     <!doctype html>
-    <html lang="en">
+    <html lang="#{if zh, do: "zh-Hans", else: "en"}">
       <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>#{result.title} · #{client.name}</title>
         <style>
-          :root { color-scheme: light dark; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+          :root { color-scheme: light dark; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
           body { align-items: center; background: Canvas; color: CanvasText; display: flex; justify-content: center; margin: 0; min-height: 100vh; padding: 24px; }
           main { border: 1px solid color-mix(in srgb, CanvasText 14%, transparent); border-radius: 22px; box-shadow: 0 18px 55px color-mix(in srgb, CanvasText 10%, transparent); box-sizing: border-box; max-width: 520px; padding: 38px; width: 100%; }
           .environment { color: color-mix(in srgb, CanvasText 58%, transparent); font-size: 13px; font-weight: 650; letter-spacing: .08em; margin: 0 0 18px; text-transform: uppercase; }
@@ -12729,11 +12859,11 @@ defmodule CommaWeb.Router do
       </head>
       <body>
         <main>
-          <p class="environment">#{client.environment} environment</p>
+          <p class="environment">#{environment}</p>
           <h1>#{result.title}</h1>
           <p>#{result.detail}</p>
-          <p class="opening">Opening #{client.name} automatically. This tab will close after 1.5 seconds.</p>
-          <a id="comma-return" data-auto-return="true" href="#{deep_link}" aria-label="Open #{client.name}">Open #{client.name}</a>
+          <p class="opening">#{opening}</p>
+          <a id="comma-return" data-auto-return="true" href="#{deep_link}" aria-label="#{open}">#{open}</a>
         </main>
         #{CommaWeb.AppReturnPage.script()}
       </body>
@@ -12919,6 +13049,7 @@ defmodule CommaWeb.Router do
 
   defp auth_request_attrs(conn) do
     (conn.body_params || %{})
+    |> Map.put("request_locale", Comma.Locale.resolve(nil, conn))
     |> Map.put("remote_ip", remote_ip_string(conn.remote_ip))
     |> Map.put("api_origin", SystemsRuntime.get_env(:salix_web, :public_base_url))
   end

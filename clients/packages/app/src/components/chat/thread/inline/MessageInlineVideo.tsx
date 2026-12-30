@@ -1,6 +1,12 @@
 import type { InlineVideoMediaType } from "@comma/core/chat";
 import { ChatPanelVideo } from "@comma/ui/components/chat-panel";
-import { useCallback, useContext, type ReactNode, type SyntheticEvent } from "react";
+import {
+  useCallback,
+  useContext,
+  useRef,
+  type ReactNode,
+  type SyntheticEvent,
+} from "react";
 import { MediaMenuContext } from "../../../file-preview/useMediaContextMenu";
 import { WHITEBOARD_MEDIA_DRAG_MIME } from "../../../whiteboard/mediaDrop";
 import { ThreadWhiteboardOpenContext } from "../threadContexts";
@@ -31,6 +37,7 @@ export function MessageInlineVideo({
 }) {
   const openMediaMenu = useContext(MediaMenuContext);
   const openInWhiteboard = useContext(ThreadWhiteboardOpenContext);
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const { download, key, link, parts, resolveBytes, save, streamUrl, url } =
     useInlineMediaFile({
       active,
@@ -52,6 +59,7 @@ export function MessageInlineVideo({
 
   return (
     <div
+      ref={frameRef}
       className="comma-chat-inline-video-frame"
       data-testid={testId}
       draggable
@@ -117,7 +125,8 @@ export function MessageInlineVideo({
               ...(source.blobUuid ? { blobUuid: source.blobUuid } : {}),
             }))
             ? {
-                onOpenWhiteboard: () =>
+                onOpenWhiteboard: () => {
+                  const videoEl = frameRef.current?.querySelector("video") ?? null;
                   openInWhiteboard({
                     kind: "video",
                     groupId: source.groupId,
@@ -128,8 +137,10 @@ export function MessageInlineVideo({
                     mimeType: mediaType,
                     ...(source.size !== undefined ? { size: source.size } : {}),
                     ...(source.blobUuid ? { blobUuid: source.blobUuid } : {}),
+                    ...(videoEl ? { video: videoEl } : {}),
                     resolve: resolveBytes,
-                  }),
+                  });
+                },
               }
             : {})}
           download={download}

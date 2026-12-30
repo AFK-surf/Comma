@@ -1,0 +1,834 @@
+// Windows `.cmd` shim unwrapper aligned with `systems/station/native/runner/src/sys/windows.rs:573-600`
+// and `systems/station/src/platform/windows.ts:105-135`.
+//
+// Why: `station_sys` intentionally rejects `"`, `%`, and newlines for `.cmd`/`.bat` launches
+// (BatBadBut / CVE-2024-24576). On Windows, when a user-installed agent CLI (e.g. `codex`,
+// `claude`, `agy`) resolves to a transparent `.cmd` shim—either a single-line forwarding `.cmd`
+// (up to 4 hops) pointing to an existing non-symlink native `.exe`/`.com`, or a strict standard
+// npm `cmd-shim` (`"%_prog%" "%dp0%\..." %*`) pointing to an existing non-symlink script and
+// native `node` binary—unwrapping it lets `station_sys` invoke the native executable directly
+// via `CreateProcessW`, bypassing `cmd.exe` while keeping `station_sys`'s fail-closed `.cmd`/`.bat`
+// guard completely intact for any non-transparent `.cmd`.
+//
+// On non-Windows hosts (Linux/macOS), the production entrypoint `resolve_win_cmd_launch` is a
+// strict no-op and never rewrites any program path, including explicit `.cmd` paths.
+
+import "fs"
+import "host_shim"
+import "station_sys"
+
+pub let WIN_UNSHIM_MAX_HOPS : Int = 4
+pub let WIN_UNSHIM_MAX_BYTES : Int = 16384
+
+pub enum WinCmdShimAction {
+  NpmScript(String)
+  Forward(String)
+}
+
+fn is_win_cmd_path(path : String) -> Bool {
+  let lower = ascii_lower(path)
+  lower.ends_with(".cmd")
+}
+
+fn is_win_batch_path(path : String) -> Bool {
+  let lower = ascii_lower(path)
+  lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+fn is_win_native_exe_path(path : String) -> Bool {
+  let lower = ascii_lower(path)
+  lower.ends_with(".exe") || lower.ends_with(".com")
+}
+
+fn has_path_sep(path : String) -> Bool {
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      return true
+    }
+  }
+  false
+}
+
+fn has_path_extension(path : String) -> Bool {
+  let mut i = path.length() - 1
+  while i >= 0 {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      return false
+    }
+    if c == 46 {
+      return i + 1 < path.length()
+    }
+    i = i - 1
+  }
+  false
+}
+
+fn path_parent_dir(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      if i == 0 {
+        return path.slice(0, 1)
+      }
+      // Preserve Windows drive root like `C:\`
+      if i == 2 && path.code_unit_at(1) == 58 {
+        return path.slice(0, 3)
+      }
+      return path.slice(0, i)
+    }
+    i = i - 1
+  }
+  ""
+}
+
+fn normalize_rel_seps(rel : String) -> String {
+  let sb = StringBuilder::new()
+  let want = if fs::is_windows() { 92 } else { 47 }
+  for i in 0..<rel.length() {
+    let c = rel.code_unit_at(i)
+    if c == 47 || c == 92 {
+      sb.write_byte(want as Byte)
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+fn join_shim_path(dir : String, rel : String) -> String {
+  let sep = if fs::is_windows() { "\\" } else { "/" }
+  let clean_dir = if dir.ends_with("/") || dir.ends_with("\\") {
+    dir.slice(0, dir.length() - 1)
+  } else {
+    dir
+  }
+  let clean_rel = normalize_rel_seps(rel)
+  if clean_dir == "" {
+    clean_rel
+  } else {
+    clean_dir + sep + clean_rel
+  }
+}
+
+fn is_abs_path(path : String) -> Bool {
+  if path.length() == 0 {
+    return false
+  }
+  let c0 = path.code_unit_at(0)
+  if c0 == 47 || c0 == 92 {
+    return true
+  }
+  if path.length() >= 3 && path.code_unit_at(1) == 58 {
+    let c2 = path.code_unit_at(2)
+    let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    return is_alpha && (c2 == 47 || c2 == 92)
+  }
+  false
+}
+
+fn has_parent_traversal_segment(path : String) -> Bool {
+  let mut seg_start = 0
+  let n = path.length()
+  for i in 0..<(n + 1) {
+    let is_sep = i == n || path.code_unit_at(i) == 47 || path.code_unit_at(i) == 92
+    if is_sep {
+      if i - seg_start == 2 && path.code_unit_at(seg_start) == 46 && path.code_unit_at(seg_start + 1) == 46 {
+        return true
+      }
+      seg_start = i + 1
+    }
+  }
+  false
+}
+
+fn is_safe_rel_shim_path(rel : String) -> Bool {
+  if rel.length() == 0 {
+    return false
+  }
+  let first = rel.code_unit_at(0)
+  let last = rel.code_unit_at(rel.length() - 1)
+  if first == 47 || first == 92 || last == 47 || last == 92 {
+    return false
+  }
+  for i in 0..<rel.length() {
+    let c = rel.code_unit_at(i)
+    if c < 32 || c == 127 || c == 34 || c == 37 || c == 58 {
+      return false
+    }
+  }
+  !has_parent_traversal_segment(rel)
+}
+
+fn strip_dp0_prefix(target : String) -> Option[String] {
+  let lower = ascii_lower(target)
+  if lower.starts_with("%~dp0\\") || lower.starts_with("%~dp0/") {
+    return Some(target.slice(6, target.length()))
+  }
+  if lower.starts_with("%~dp0") {
+    return Some(target.slice(5, target.length()))
+  }
+  if lower.starts_with("%dp0%\\") || lower.starts_with("%dp0%/") {
+    return Some(target.slice(6, target.length()))
+  }
+  None
+}
+
+fn is_safe_forward_target(target : String) -> Bool {
+  if target.length() == 0 {
+    return false
+  }
+  for i in 0..<target.length() {
+    let c = target.code_unit_at(i)
+    if c < 32 || c == 127 || c == 34 {
+      return false
+    }
+  }
+  match strip_dp0_prefix(target) {
+    Some(rel) => is_safe_rel_shim_path(rel)
+    None => {
+      if target.contains("%") {
+        return false
+      }
+      if has_parent_traversal_segment(target) {
+        return false
+      }
+      if !is_abs_path(target) {
+        return is_safe_rel_shim_path(target)
+      }
+      true
+    }
+  }
+}
+
+fn resolve_forward_target(dir : String, target : String) -> (String, Option[String]) {
+  match strip_dp0_prefix(target) {
+    Some(rel) => (join_shim_path(dir, rel), Some(rel))
+    None => {
+      if is_abs_path(target) {
+        (target, None)
+      } else {
+        (join_shim_path(dir, target), Some(target))
+      }
+    }
+  }
+}
+
+fn find_substr(haystack : String, needle : String, start : Int) -> Option[Int] {
+  let hlen = haystack.length()
+  let nlen = needle.length()
+  if nlen == 0 {
+    return Some(start)
+  }
+  if start < 0 || start + nlen > hlen {
+    return None
+  }
+  for i in start..<(hlen - nlen + 1) {
+    let mut ok = true
+    for j in 0..<nlen {
+      if haystack.code_unit_at(i + j) != needle.code_unit_at(j) {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn skip_hspace(s : String, start : Int) -> Int {
+  let mut i = start
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 9 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn collapse_hspace(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut prev_ws = false
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 9 {
+      if !prev_ws {
+        sb.write_byte(32 as Byte)
+        prev_ws = true
+      }
+    } else {
+      sb.write_byte(c as Byte)
+      prev_ws = false
+    }
+  }
+  trim_ascii(sb.to_string())
+}
+
+fn is_ascii_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn is_safe_exit_b_line(lower : String) -> Bool {
+  let norm = collapse_hspace(lower)
+  if norm == "exit /b" || norm == "exit /b %errorlevel%" {
+    return true
+  }
+  if norm.starts_with("exit /b ") {
+    return is_ascii_digits(norm.slice(8, norm.length()))
+  }
+  false
+}
+
+fn is_batch_comment_line(lower : String) -> Bool {
+  lower == "rem" || lower.starts_with("rem ") || lower.starts_with("rem\t") || lower.starts_with("::")
+}
+
+/// Strictly validates that a line (other than the single `"%_prog%"` invocation line)
+/// belongs to the standard `npm/cmd-shim` boilerplate set. Any extra initialization,
+/// environment mutation, or unknown command is rejected.
+fn is_known_npm_shim_boilerplate_line(trimmed : String) -> Bool {
+  if trimmed == "" {
+    return true
+  }
+  let lower = ascii_lower(trimmed)
+  if is_batch_comment_line(lower) || is_safe_exit_b_line(lower) {
+    return true
+  }
+  let norm = collapse_hspace(lower)
+  norm == "@echo off" ||
+  norm == "goto start" ||
+  norm == ":find_dp0" ||
+  norm == "set dp0=%~dp0" ||
+  norm == "set \"dp0=%~dp0\"" ||
+  norm == ":start" ||
+  norm == "setlocal" ||
+  norm == "call :find_dp0" ||
+  norm == "if exist \"%dp0%\\node.exe\" (" ||
+  norm == "if exist \"%~dp0\\node.exe\" (" ||
+  norm == "set \"_prog=%dp0%\\node.exe\"" ||
+  norm == "set _prog=%dp0%\\node.exe" ||
+  norm == "set \"_prog=%~dp0\\node.exe\"" ||
+  norm == "set _prog=%~dp0\\node.exe" ||
+  norm == ") else (" ||
+  norm == ")" ||
+  norm == "set \"_prog=node\"" ||
+  norm == "set _prog=node" ||
+  norm == "set pathext=%pathext:;.js;=;%" ||
+  norm == "set \"pathext=%pathext:;.js;=;%\""
+}
+
+fn is_known_npm_invocation_prefix(prefix : String) -> Bool {
+  let norm = collapse_hspace(ascii_lower(prefix))
+  norm == "" ||
+  norm == "endlocal & goto #_undefined_# 2>nul || title %comspec% &" ||
+  norm == "endlocal & goto #_undefined_# 2>nul ||"
+}
+
+/// Pure parser for transparent Windows `.cmd` shims.
+/// Recognizes:
+/// 1. Strict standard npm `cmd-shim` files: every line in the file must be a known npm
+///    `cmd-shim` boilerplate line (or empty/comment), plus exactly one `"%_prog%" "%dp0%\<rel>" %*`
+///    invocation line with an allowed cmd-shim prefix and no trailing commands or `..` traversal.
+/// 2. Single-line forwarding `.cmd` files (`"<target>" %*`, ignoring empty lines, `@echo off`,
+///    and `exit /b ...`) with no extra commands, no unsafe `%` expansion, and no `..` traversal.
+/// Rejects files > 16 KiB, NUL bytes, extra commands, or path traversal.
+pub fn parse_win_cmd_shim_text(text : String) -> Option[WinCmdShimAction] {
+  if text.length() == 0 || text.length() > WIN_UNSHIM_MAX_BYTES || text.contains("\x00") {
+    return None
+  }
+  let raw_lines = text.split("\n")
+  let lines : Array[String] = []
+  for ln in raw_lines {
+    lines.push(trim_ascii(ln))
+  }
+
+  // 1. Check for strict standard npm cmd-shim (`"%_prog%" "%dp0%\<rel>" %*`).
+  let prog_marker = "\"%_prog%\""
+  let mut prog_line_idx = -1
+  for i in 0..<lines.length() {
+    if find_substr(lines[i], prog_marker, 0) is Some(_) {
+      if prog_line_idx >= 0 {
+        return None
+      }
+      prog_line_idx = i
+    }
+  }
+  if prog_line_idx >= 0 {
+    // Validate every line before the invocation line against the strict boilerplate allowlist.
+    for i in 0..<prog_line_idx {
+      if !is_known_npm_shim_boilerplate_line(lines[i]) {
+        return None
+      }
+    }
+    // Reject any non-empty, non-comment, non-`exit /b` lines after the invocation line.
+    for i in (prog_line_idx + 1)..<lines.length() {
+      let l = lines[i]
+      if l != "" {
+        let lower = ascii_lower(l)
+        if !is_batch_comment_line(lower) && !is_safe_exit_b_line(lower) {
+          return None
+        }
+      }
+    }
+    let line = lines[prog_line_idx]
+    let prog_pos = match find_substr(line, prog_marker, 0) {
+      Some(idx) => idx
+      None => return None
+    }
+    if !is_known_npm_invocation_prefix(line.slice(0, prog_pos)) {
+      return None
+    }
+    let at = prog_pos + prog_marker.length()
+    let after_ws = skip_hspace(line, at)
+    let dp0_prefix = "\"%dp0%\\"
+    if !line.slice(after_ws, line.length()).starts_with(dp0_prefix) {
+      return None
+    }
+    let rel_start = after_ws + dp0_prefix.length()
+    let close = match find_substr(line, "\"", rel_start) {
+      Some(idx) => idx
+      None => return None
+    }
+    let tail = trim_ascii(line.slice(close + 1, line.length()))
+    if tail != "%*" {
+      return None
+    }
+    let rel = line.slice(rel_start, close)
+    if !is_safe_rel_shim_path(rel) {
+      return None
+    }
+    return Some(WinCmdShimAction::NpmScript(rel))
+  }
+
+  // 2. Single-line forwarding `.cmd`: `"<target>" %*` (ignoring empty lines, `@echo off`, `exit /b ...`).
+  let active : Array[String] = []
+  for i in 0..<lines.length() {
+    let l = lines[i]
+    if l == "" {
+      continue
+    }
+    let lower = ascii_lower(l)
+    if lower == "@echo off" || is_safe_exit_b_line(lower) {
+      continue
+    }
+    active.push(l)
+  }
+  if active.length() != 1 {
+    return None
+  }
+  let fwd = active[0]
+  if !fwd.starts_with("\"") {
+    return None
+  }
+  let close = match find_substr(fwd, "\"", 1) {
+    Some(idx) => idx
+    None => return None
+  }
+  let tail = trim_ascii(fwd.slice(close + 1, fwd.length()))
+  if tail != "%*" {
+    return None
+  }
+  let target = fwd.slice(1, close)
+  if !is_safe_forward_target(target) {
+    return None
+  }
+  Some(WinCmdShimAction::Forward(target))
+}
+
+fn is_symlink_or_surrogate(m : fs::Metadata) -> Bool {
+  (m.kind is fs::FileKind::Symlink) || fs::is_name_surrogate(m)
+}
+
+/// Checks that `path` itself is an existing regular file and NOT a symlink/reparse point.
+fn is_existing_regular_file_no_symlink(w : World, path : String) -> Bool {
+  if path == "" || path.contains("\x00") {
+    return false
+  }
+  match fs::lstat(w, path) {
+    Ok(m) => {
+      if is_symlink_or_surrogate(m) || !(m.kind is fs::FileKind::File) {
+        return false
+      }
+    }
+    Err(_) => return false
+  }
+  match fs::open_read_nofollow(w, path) {
+    Err(_) => false
+    Ok(f) => {
+      let ok = match fs::file_metadata(w, f) {
+        Ok(m) => (m.kind is fs::FileKind::File) && !is_symlink_or_surrogate(m)
+        Err(_) => false
+      }
+      let _ = fs::close(w, f)
+      ok
+    }
+  }
+}
+
+/// Checks that no component of `rel` under `base_dir` is a symlink/junction/name surrogate.
+fn has_symlink_component_under(w : World, base_dir : String, rel : String) -> Bool {
+  let mut cur = base_dir
+  let mut seg_start = 0
+  let n = rel.length()
+  for i in 0..<(n + 1) {
+    let is_sep = i == n || rel.code_unit_at(i) == 47 || rel.code_unit_at(i) == 92
+    if is_sep {
+      if i > seg_start {
+        let seg = rel.slice(seg_start, i)
+        cur = join_shim_path(cur, seg)
+        match fs::lstat(w, cur) {
+          Ok(m) => {
+            if is_symlink_or_surrogate(m) {
+              return true
+            }
+          }
+          Err(_) => return true
+        }
+      }
+      seg_start = i + 1
+    }
+  }
+  false
+}
+
+/// Reads a regular, non-symlink file up to `max_bytes` using `lstat` + `open_read_nofollow`.
+fn read_small_regular_file_no_symlink(w : World, path : String, max_bytes : Int) -> Option[String] {
+  if path == "" || path.contains("\x00") {
+    return None
+  }
+  match fs::lstat(w, path) {
+    Ok(m) => {
+      if is_symlink_or_surrogate(m) || !(m.kind is fs::FileKind::File) || m.size < 0L || m.size > max_bytes.to_int64() {
+        return None
+      }
+    }
+    Err(_) => return None
+  }
+  match fs::open_read_nofollow(w, path) {
+    Err(_) => None
+    Ok(f) => {
+      let size_ok = match fs::file_metadata(w, f) {
+        Ok(m) => (m.kind is fs::FileKind::File) && !is_symlink_or_surrogate(m) && m.size >= 0L && m.size <= max_bytes.to_int64()
+        Err(_) => false
+      }
+      if !size_ok {
+        let _ = fs::close(w, f)
+        return None
+      }
+      let sb = StringBuilder::new()
+      let mut total = 0
+      let mut exceeded = false
+      let mut read_err = false
+      while true {
+        let want = max_bytes + 1 - total
+        if want <= 0 {
+          exceeded = true
+          break
+        }
+        match fs::read(w, f, want) {
+          Ok(fs::ReadChunk::Eof) => break
+          Ok(fs::ReadChunk::Data(bytes)) => {
+            if bytes.length() == 0 {
+              break
+            }
+            total = total + bytes.length()
+            if total > max_bytes {
+              exceeded = true
+              break
+            }
+            sb.write_string(bytes.to_string())
+          }
+          Err(_) => {
+            read_err = true
+            break
+          }
+        }
+      }
+      let _ = fs::close(w, f)
+      if exceeded || read_err {
+        None
+      } else {
+        Some(sb.to_string())
+      }
+    }
+  }
+}
+
+fn env_get_ci(env : Array[(String, String)], key : String) -> Option[String] {
+  let want = ascii_lower(key)
+  for i in 0..<env.length() {
+    let (k, v) = env[i]
+    if ascii_lower(k) == want {
+      return Some(v)
+    }
+  }
+  None
+}
+
+fn strip_wrapping_quotes(s : String) -> String {
+  let t = trim_ascii(s)
+  if t.length() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+    t.slice(1, t.length() - 1)
+  } else {
+    t
+  }
+}
+
+fn split_path_list(raw : String, is_win : Bool) -> Array[String] {
+  let sep = if is_win { ";" } else { ":" }
+  let out : Array[String] = []
+  for part in raw.split(sep) {
+    let clean = strip_wrapping_quotes(part)
+    if clean != "" {
+      out.push(clean)
+    }
+  }
+  out
+}
+
+fn pathext_list(env : Array[(String, String)]) -> Array[String] {
+  let raw = env_get_ci(env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD")
+  let out : Array[String] = []
+  for part in raw.split(";") {
+    let t = trim_ascii(part)
+    if t != "" {
+      out.push(ascii_lower(t))
+    }
+  }
+  if out.length() == 0 {
+    [".com", ".exe", ".bat", ".cmd"]
+  } else {
+    out
+  }
+}
+
+/// Resolves a bare Windows command name (or extensionless path) using `PATH` + `PATHEXT`,
+/// mirroring `windows.rs:551-569` and `station_sys.c:win_resolve_program_pathext`.
+/// Rejects symlinks via `is_existing_regular_file_no_symlink`.
+fn resolve_pathext_candidate(
+  w : World,
+  is_win : Bool,
+  program : String,
+  env : Array[(String, String)],
+) -> Option[String] {
+  if program == "" || has_path_extension(program) {
+    return None
+  }
+  let exts = pathext_list(env)
+  if has_path_sep(program) {
+    for i in 0..<exts.length() {
+      let cand = program + exts[i]
+      if is_existing_regular_file_no_symlink(w, cand) {
+        return Some(cand)
+      }
+    }
+    return None
+  }
+  let path_val = match env_get_ci(env, "PATH") {
+    Some(p) => p
+    None => return None
+  }
+  let dirs = split_path_list(path_val, is_win)
+  for d_i in 0..<dirs.length() {
+    let dir = dirs[d_i]
+    for e_i in 0..<exts.length() {
+      let cand = join_shim_path(dir, program + exts[e_i])
+      if is_existing_regular_file_no_symlink(w, cand) {
+        return Some(cand)
+      }
+    }
+  }
+  None
+}
+
+/// Finds an existing non-symlink native `node` binary beside `dir` (`node.exe`) or on `env`'s `PATH`.
+/// Never returns a `.cmd`/`.bat` file or a symlink.
+fn resolve_native_node(
+  w : World,
+  is_win : Bool,
+  dir : String,
+  env : Array[(String, String)],
+) -> Option[String] {
+  let beside = join_shim_path(dir, "node.exe")
+  if is_existing_regular_file_no_symlink(w, beside) {
+    return Some(beside)
+  }
+  let path_val = match env_get_ci(env, "PATH") {
+    Some(p) => p
+    None => return None
+  }
+  let dirs = split_path_list(path_val, is_win)
+  let names : Array[String] = if is_win { ["node.exe", "node.com"] } else { ["node.exe", "node"] }
+  for d_i in 0..<dirs.length() {
+    let d = dirs[d_i]
+    for n_i in 0..<names.length() {
+      let cand = join_shim_path(d, names[n_i])
+      if !is_win_batch_path(cand) && is_existing_regular_file_no_symlink(w, cand) {
+        return Some(cand)
+      }
+    }
+  }
+  None
+}
+
+/// Unwraps a transparent Windows `.cmd` shim (up to `WIN_UNSHIM_MAX_HOPS = 4` hops)
+/// into `(native_program, prefix_args)`.
+/// Returns `None` for non-`.cmd` paths, >4 hops / cycles, files >16 KiB, symlinks
+/// (`.cmd`, intermediate relative dirs, or target binaries/scripts), path traversal,
+/// extra commands, or missing target binaries/scripts.
+pub fn unshim_win_cmd_path(
+  w : World,
+  is_win : Bool,
+  start_path : String,
+  env : Array[(String, String)],
+) -> Option[(String, Array[String])] {
+  let mut cur = start_path
+  for _ in 0..<WIN_UNSHIM_MAX_HOPS {
+    if !is_win_cmd_path(cur) {
+      return None
+    }
+    let text = match read_small_regular_file_no_symlink(w, cur, WIN_UNSHIM_MAX_BYTES) {
+      Some(t) => t
+      None => return None
+    }
+    let dir = path_parent_dir(cur)
+    if dir == "" {
+      return None
+    }
+    match parse_win_cmd_shim_text(text) {
+      None => return None
+      Some(WinCmdShimAction::NpmScript(rel)) => {
+        if has_symlink_component_under(w, dir, rel) {
+          return None
+        }
+        let script = join_shim_path(dir, rel)
+        if !is_existing_regular_file_no_symlink(w, script) {
+          return None
+        }
+        match resolve_native_node(w, is_win, dir, env) {
+          Some(node) => return Some((node, [script]))
+          None => return None
+        }
+      }
+      Some(WinCmdShimAction::Forward(raw_target)) => {
+        let (next_path, rel_opt) = resolve_forward_target(dir, raw_target)
+        match rel_opt {
+          Some(rel) => {
+            if has_symlink_component_under(w, dir, rel) {
+              return None
+            }
+          }
+          None => ()
+        }
+        if is_win_native_exe_path(next_path) {
+          if is_existing_regular_file_no_symlink(w, next_path) {
+            return Some((next_path, []))
+          }
+          return None
+        }
+        if is_win_cmd_path(next_path) {
+          cur = next_path
+          continue
+        }
+        return None
+      }
+    }
+  }
+  None
+}
+
+/// Resolves a launch `(program, args)` for Windows `.cmd` shim unwrapping.
+/// - When `!is_win`, immediately returns `(program, args)` unchanged (never rewrites on POSIX).
+/// - When `is_win`, unwraps transparent `.cmd` shims (or resolves bare names via `PATHEXT`)
+///   to existing non-symlink native executables.
+/// - If unwrapping fails for any reason, returns `(program, args)` unchanged (fail-closed:
+///   `station_sys` still routes `.cmd`/`.bat` through `sts_win_build_batch_cmdline`).
+pub fn resolve_win_cmd_launch_with_world(
+  w : World,
+  is_win : Bool,
+  program : String,
+  args : Array[String],
+  env : Array[(String, String)],
+) -> (String, Array[String]) {
+  if !is_win {
+    return (program, args)
+  }
+  let candidate = if is_win_cmd_path(program) {
+    Some(program)
+  } else {
+    match resolve_pathext_candidate(w, true, program, env) {
+      Some(found) => {
+        if is_win_native_exe_path(found) {
+          return (found, args)
+        }
+        if is_win_cmd_path(found) {
+          Some(found)
+        } else {
+          None
+        }
+      }
+      None => None
+    }
+  }
+  match candidate {
+    None => (program, args)
+    Some(cmd_path) => {
+      match unshim_win_cmd_path(w, true, cmd_path, env) {
+        None => (program, args)
+        Some((native_prog, prefix_args)) => {
+          let merged : Array[String] = []
+          for i in 0..<prefix_args.length() {
+            merged.push(prefix_args[i])
+          }
+          for i in 0..<args.length() {
+            merged.push(args[i])
+          }
+          (native_prog, merged)
+        }
+      }
+    }
+  }
+}
+
+/// Explicit Windows-mode helper for cross-platform tests verifying Windows `.cmd`
+/// resolution and unwrapping behavior on non-Windows hosts.
+pub fn resolve_win_cmd_launch_for_windows(
+  w : World,
+  program : String,
+  args : Array[String],
+  env : Array[(String, String)],
+) -> (String, Array[String]) {
+  resolve_win_cmd_launch_with_world(w, true, program, args, env)
+}
+
+/// Production launch entrypoint called by `codex.pion` / `claude.pion` / `agy.pion`.
+/// Strictly a no-op on non-Windows hosts (`os_name() != "win32"`).
+pub fn resolve_win_cmd_launch(
+  program : String,
+  args : Array[String],
+  env : Array[(String, String)],
+) -> (String, Array[String]) {
+  if station_sys::os_name() != "win32" {
+    return (program, args)
+  }
+  match host_shim::world() {
+    None => (program, args)
+    Some(w) => resolve_win_cmd_launch_with_world(w, true, program, args, env)
+  }
+}

@@ -346,24 +346,26 @@ defmodule SalixIM.Provider.Internal do
              now: SystemsClock.system_time(:millisecond),
              timezone: task_create_timezone(context, %{})
            ),
-         :ok <- request_restarted_loop(scope, id, request, at),
+         {:ok, resolved_request} <-
+           prepare_restart_loop_request(scope, id, loop, request, context),
          {:ok, conversation} <-
            SalixIM.ConversationServer.restart_task_loop(
              scope.group_id,
              id,
-             request,
+             resolved_request,
              command,
              scope.agent_id,
              SalixStore.ActingPerson.source_message_id(context) ||
                List.last(tool_context_source_message_ids(context)),
-             at
+             at,
+             request_loop_scope: %{tenant_id: scope.tenant_id, group_id: scope.group_id}
            ) do
       {:ok,
        %{
          "conversation_id" => id,
          "conversation_kind" => "agent_task",
          "status" => conversation["status"],
-         "loop" => SalixIM.TaskLoop.request_summary(request),
+         "loop" => SalixIM.TaskLoop.request_summary(resolved_request),
          "updated" => true
        }}
     else
@@ -1095,7 +1097,7 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp create_task(scope, params, delegator_agent_id, opts \\ []) do
-    with {:ok, command} <- task_create_command(scope, params),
+    with {:ok, command} <- task_create_command(scope, params, opts),
          command =
            command
            |> put_source_refs(opts[:parent], opts[:origin])
@@ -1147,7 +1149,7 @@ defmodule SalixIM.Provider.Internal do
 
   defp validate_own_work(_params), do: :ok
 
-  defp task_create_command(scope, params) do
+  defp task_create_command(scope, params, opts) do
     tool_context = SalixIM.Provider.current_tool_context()
     content = to_string_safe(params["content"])
     title = to_string_safe(params["title"])
@@ -1185,6 +1187,7 @@ defmodule SalixIM.Provider.Internal do
          {:ok, parent_refs} <- task_create_parent_refs(scope, params),
          {:ok, loop} <-
            task_create_loop(
+             scope,
              params,
              schedule,
              tool_context,
@@ -1252,7 +1255,9 @@ defmodule SalixIM.Provider.Internal do
              runs_on,
              session_model
            ),
-         {:ok, initial_attachments} <- task_create_initial_attachments(scope, params["files"]) do
+         {:ok, initial_attachments} <- task_create_initial_attachments(scope, params["files"]),
+         {:ok, {home_widget_id, home_widget_write_mode}} <-
+           task_create_home_widget_id(scope, params, schedule, loop, tool_context, opts) do
       session_id = context_value(tool_context, "session_id")
       # The callback's Task must not become the ownership parent of a fan-out.
       ownership_origin = if(reply_only_parent?, do: nil, else: trusted_origin)
@@ -1283,6 +1288,8 @@ defmodule SalixIM.Provider.Internal do
         |> Map.merge(task_origin_chat_refs(tool_context))
         |> Map.merge(execution_refs)
         |> put_present("task_request_id", params["task_request_id"])
+        |> put_present("home_widget_id", home_widget_id)
+        |> put_present("home_widget_write_mode", home_widget_write_mode)
 
       attrs =
         %{
@@ -1509,37 +1516,48 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  # A new human request after the Task's Loop ended writes the Loop it asks
-  # for. A request repeated after a failed restart finds that Loop pending.
-  defp request_restarted_loop(scope, id, request, human_at) do
+  # Pure pre-validation for restarting a Task Loop: validates placement,
+  # restricted scope policy, and explicit vs omitted `loop.target_widget_id`
+  # disambiguation without mutating `agent_loops`. The ConversationActor
+  # serializes membership/restart checks and invokes `TaskLoop.request_loop/4`
+  # so Store decides widget migration and ownership inside its workspace lock.
+  defp prepare_restart_loop_request(scope, id, raw_loop, request, context) do
     with {:ok, conversation} <- Conversations.get_group_conversation(scope.group_id, id),
-         :ok <- SalixIM.TaskLoop.restart_allowed(conversation, scope.agent_id, human_at),
-         :ok <- restart_inside_salix(scope, id, conversation),
-         {:ok, view} <- SalixIM.TaskLoop.get(scope.group_id, id) do
-      case view do
-        %{"trigger" => %{}, "status" => "pending"} ->
-          :ok
+         :ok <- restart_inside_salix(scope, id, conversation) do
+      resolve_restart_loop_widget_target(scope, id, raw_loop, request, context)
+    end
+  end
 
-        %{"trigger" => %{}, "status" => "ended", "ended_at" => ended_at}
-        when human_at > ended_at ->
-          with {:ok, _view} <-
-                 SalixIM.TaskLoop.request_loop(
-                   scope,
-                   conversation["task_worker_agent_id"],
-                   id,
-                   request
-                 ),
-               do: :ok
+  defp resolve_restart_loop_widget_target(scope, id, raw_loop, request, context) do
+    forbidden? = widget_binding_forbidden?(scope, context)
+    has_target_key? = Map.has_key?(raw_loop, "target_widget_id")
+    raw_target = raw_loop["target_widget_id"]
 
-        %{"trigger" => %{}, "status" => "ended"} ->
-          {:error, {:forbidden, "A later user message must request the new Loop"}}
+    cond do
+      forbidden? and has_target_key? and not is_nil(raw_target) ->
+        {:error, {:forbidden, "loop.target_widget_id is not allowed in this restricted scope"}}
 
-        %{"trigger" => %{}} ->
-          {:error, {:conflict, "End the current Loop before setting a new Loop"}}
+      forbidden? ->
+        {:ok, request}
 
-        _none ->
-          {:error, {:bad_request, "This Task has no Loop to restart"}}
-      end
+      has_target_key? and is_nil(raw_target) ->
+        {:ok, Map.put(request, "detach_widget", true)}
+
+      has_target_key? ->
+        {:ok, request}
+
+      true ->
+        with {:ok, candidates} <- tool_context_target_widget_candidates(scope.group_id, context),
+             {:ok, view} <- SalixIM.TaskLoop.get(scope.group_id, id) do
+          view_loop_id = present_widget_id(is_map(view) && view["loop_id"])
+
+          if candidates != [] and
+               Enum.any?(candidates, &(present_widget_id(&1["loop_id"]) != view_loop_id)) do
+            {:error, widget_disambiguation_error(candidates)}
+          else
+            {:ok, request}
+          end
+        end
     end
   end
 
@@ -1575,7 +1593,7 @@ defmodule SalixIM.Provider.Internal do
   # something, run by one Background Loop in the Task. A cron cadence without
   # a timezone takes the requester's device or source timezone, else the one
   # the Router stated for them (`requester_timezone`).
-  defp task_create_loop(params, schedule, tool_context, origin_metadata) do
+  defp task_create_loop(scope, params, schedule, tool_context, origin_metadata) do
     cond do
       is_nil(params["loop"]) ->
         {:ok, nil}
@@ -1584,11 +1602,143 @@ defmodule SalixIM.Provider.Internal do
         {:error, "give either loop or schedule, not both; a Loop Task runs on its Loop"}
 
       true ->
-        SalixIM.TaskLoop.request(params["loop"],
-          now: SystemsClock.system_time(:millisecond),
-          timezone: task_create_timezone(tool_context, origin_metadata)
-        )
+        with :ok <-
+               check_task_create_loop_widget_target(scope, params, tool_context) do
+          SalixIM.TaskLoop.request(params["loop"],
+            now: SystemsClock.system_time(:millisecond),
+            timezone: task_create_timezone(tool_context, origin_metadata)
+          )
+        end
     end
+  end
+
+  defp check_task_create_loop_widget_target(
+         scope,
+         %{"loop" => %{} = loop_params} = params,
+         tool_context
+       ) do
+    restricted? = params["own_work"] == true or widget_binding_forbidden?(scope, tool_context)
+    has_key? = Map.has_key?(loop_params, "target_widget_id")
+
+    cond do
+      restricted? and has_key? and not is_nil(loop_params["target_widget_id"]) ->
+        {:error, "loop.target_widget_id is not allowed on own_work or restricted Tasks"}
+
+      not restricted? and not has_key? ->
+        case tool_context_target_widget_candidates(scope.group_id, tool_context) do
+          {:ok, []} -> :ok
+          {:ok, candidates} -> {:error, widget_disambiguation_error(candidates)}
+          {:error, reason} -> {:error, reason}
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_task_create_loop_widget_target(_scope, _params, _tool_context), do: :ok
+
+  defp task_create_home_widget_id(scope, params, schedule, loop, tool_context, opts) do
+    parent_task? =
+      Map.has_key?(params, "parent_task_id") and not is_nil(params["parent_task_id"]) and
+        params["parent_task_id"] != ""
+
+    worker_child_task? =
+      Keyword.has_key?(opts, :origin_task) or get_in(scope, [:agent, "role"]) == "worker"
+
+    if params["own_work"] == true or widget_binding_forbidden?(scope, tool_context) or
+         not is_nil(schedule) or parent_task? or worker_child_task? do
+      {:ok, {nil, nil}}
+    else
+      cond do
+        is_map(loop) and is_binary(loop["target_widget_id"]) and loop["target_widget_id"] != "" ->
+          {:ok, {loop["target_widget_id"], nil}}
+
+        is_nil(loop) ->
+          case tool_context_target_widget_candidates(scope.group_id, tool_context) do
+            {:ok, [%{"id" => single_id}]} -> {:ok, {single_id, "content_only"}}
+            {:ok, _other} -> {:ok, {nil, nil}}
+            {:error, reason} -> {:error, reason}
+          end
+
+        true ->
+          {:ok, {nil, nil}}
+      end
+    end
+  end
+
+  defp widget_binding_forbidden?(scope, tool_context) do
+    collaboration_scope?(scope, tool_context) or
+      (is_map(tool_context) and tool_context["guest_policy"] == "restricted")
+  end
+
+  defp collaboration_scope?(scope, tool_context) do
+    purpose = get_in(scope, [:agent, "purpose"])
+    policy = is_map(tool_context) && tool_context["collaboration_policy"]
+
+    purpose in @collaboration_worker_purposes or
+      policy in ["restricted", "team_restricted", "sandbox_restricted"]
+  end
+
+  defp tool_context_target_widget_candidates(group_id, tool_context)
+       when is_binary(group_id) and group_id != "" and is_map(tool_context) do
+    ids =
+      (List.wrap(tool_context["target_widget_ids"]) ++
+         List.wrap(tool_context["target_widget_id"]))
+      |> Enum.map(&present_widget_id/1)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    Enum.reduce_while(ids, {:ok, []}, fn widget_id, {:ok, acc} ->
+      case SalixStore.HomeWidgets.get(group_id, widget_id) do
+        {:ok, %{"id" => ^widget_id, "phase" => phase, "kind" => kind} = widget}
+        when phase != "archived" and kind != "builtin" ->
+          {:cont, {:ok, [widget | acc]}}
+
+        {:ok, _other} ->
+          {:cont, {:ok, acc}}
+
+        {:error, :not_found} ->
+          {:cont, {:ok, acc}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, widgets} -> {:ok, Enum.reverse(widgets)}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp tool_context_target_widget_candidates(_group_id, _tool_context), do: {:ok, []}
+
+  defp present_widget_id(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp present_widget_id(_), do: nil
+
+  defp widget_disambiguation_error(candidates) when is_list(candidates) do
+    descriptions =
+      Enum.map_join(candidates, "; ", fn widget ->
+        title = widget["title"] || "Untitled"
+
+        loop_note =
+          if is_binary(widget["source_loop_task_id"]) and widget["source_loop_task_id"] != "" and
+               widget["source_status"] in ["pending", "active", "paused"] do
+            ", source_loop_task_id: #{widget["source_loop_task_id"]}"
+          else
+            ""
+          end
+
+        "#{widget["id"]} (title: #{inspect(title)}#{loop_note})"
+      end)
+
+    "This turn references Home widget(s): #{descriptions}. " <>
+      "Specify loop.target_widget_id explicitly: pass \"<hwg_...>\" to update/monitor that widget in place, " <>
+      "or pass null to create a standalone Loop card."
   end
 
   # The requester's timezone as the Router states it: a Feishu, Lark or Slack
@@ -6148,9 +6298,18 @@ defmodule SalixIM.Provider.Internal do
   # (`SalixAgent.WorkerTaskFailureReport`), set only by server code in the tool
   # context: `SalixIM.TaskWorkerWatch` and Task Request replies take it for no result.
   defp put_worker_task_failure(attrs) do
-    if context_value(SalixIM.Provider.current_tool_context(), "worker_task_failure") == true,
-      do: put_message_metadata(attrs, "worker_task_failure", true),
-      else: attrs
+    ctx = SalixIM.Provider.current_tool_context()
+
+    if context_value(ctx, "worker_task_failure") == true do
+      attrs = put_message_metadata(attrs, "worker_task_failure", true)
+
+      case context_value(ctx, "worker_task_failure_detail") do
+        %{} = detail -> put_message_metadata(attrs, "worker_task_failure_detail", detail)
+        _ -> attrs
+      end
+    else
+      attrs
+    end
   end
 
   # Server-sealed highest Conversation message seq this Agent activation answered

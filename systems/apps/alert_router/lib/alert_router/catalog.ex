@@ -401,6 +401,29 @@ defmodule AlertRouter.Catalog do
       ],
       runbook: @im_runbook
     },
+    ["gcp_monitoring", "comma_alerting", "group_triage_degraded"] => %{
+      source: "gcp_monitoring",
+      source_accounts: [:staging, :production],
+      environments: ~w(staging production),
+      priority: "P2",
+      team: "comma",
+      service: "group_triage",
+      family: "availability",
+      summary: "群聊分诊异常拦截或重复失败",
+      impact: "某个 IM provider 的群聊消息可能被 audience_changed 大面积静默拦截，或分诊批处理/入队持续失败。",
+      firing_latest: "近 15 分钟内该 provider 出现大面积 audience_changed 静默拦截或重复分诊/入队失败，持续 5 分钟。",
+      evidence_values: %{
+        "threshold" => "audience_changed >= 5 且占比 >= 50%，或 batch_failed / ingest_error >= 5",
+        "duration" => "5 分钟",
+        "sample_count" => "按 provider 与 signal（audience_changed / batch_failed / ingest_error）分别判定"
+      },
+      first_checks: [
+        "在 Metrics Explorer 按 provider、state、reason 看 salix_im_group_triage_batches_total",
+        "在 Metrics Explorer 按 provider、operation 看 salix_im_group_triage_ingest_errors_total",
+        "对照最近部署排查外部群受众判定或对应 provider 的分诊/入队错误日志"
+      ],
+      runbook: @im_runbook
+    },
     ["gcp_monitoring", "comma_alerting", "platform_model_account_failed"] => %{
       source: "gcp_monitoring",
       source_accounts: [:staging, :production],

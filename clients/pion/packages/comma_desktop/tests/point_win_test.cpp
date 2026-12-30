@@ -771,6 +771,38 @@ struct MockWgcPool final : public ABI::Windows::Graphics::Capture::IDirect3D11Ca
   HRESULT STDMETHODCALLTYPE get_DispatcherQueue(ABI::Windows::System::IDispatcherQueue **) override { return E_NOTIMPL; }
 };
 
+static void test_cua_cursor_occlusion(void) {
+  // The per-pixel cursor covers the screen and has no global LWA_ALPHA value.
+  PtWinVisInfo layers[2] = {};
+  PtWinVisInfo &cursor = layers[0];
+  cursor.is_visible = cursor.has_rect = 1;
+  cursor.phys_rect = RECT{0, 0, 1024, 768};
+  cursor.style = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS;
+  cursor.ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+  layers[1].is_visible = layers[1].has_rect = 1;
+  layers[1].phys_rect = RECT{234, 180, 790, 539};
+  RECT region = {311, 265, 711, 445};
+  const char *self = "C:\\Comma\\Comma.exe";
+  int protected_layer = 0;
+
+  cursor.is_trusted_cua_overlay = pt_is_trusted_cua_cursor_overlay_utf8(
+      "Cua.AgentCursorOverlay", cursor.style, cursor.ex_style, self,
+      "C:\\Comma\\resources\\native\\win32\\x64\\native\\windows\\cua-driver.exe");
+  assert(cursor.is_trusted_cua_overlay && !pt_window_visible_for_role(&cursor, 0));
+  assert(pt_eval_occlusion_layers(layers, 2, 1, region, &protected_layer) == 0 && !protected_layer);
+
+  PtWinVisInfo protected_stack[] = {cursor, layers[1], layers[1]};
+  protected_stack[1].is_password_manager = 1;
+  assert(pt_eval_occlusion_layers(protected_stack, 3, 2, region, &protected_layer) == 1 && protected_layer);
+
+  // Same class and styles from a different installation must still block the crop.
+  cursor.is_trusted_cua_overlay = pt_is_trusted_cua_cursor_overlay_utf8(
+      "Cua.AgentCursorOverlay", cursor.style, cursor.ex_style, self,
+      "C:\\Other\\resources\\native\\win32\\x64\\native\\windows\\cua-driver.exe");
+  assert(!cursor.is_trusted_cua_overlay && !pt_window_visible_for_role(&cursor, 0));
+  assert(pt_eval_occlusion_layers(layers, 2, 1, region, &protected_layer) == 1 && !protected_layer);
+}
+
 static void test_region_geometry_hdr_lut_and_wic_png(void) {
   // Region clipping & 640x480 click focus bounds.
   PtRect winB = {100, 50, 1000, 800};
@@ -790,11 +822,11 @@ static void test_region_geometry_hdr_lut_and_wic_png(void) {
   // Production visual-occlusion vs hit-testing logic (Round 1 P1-4):
   // 1) Click-through opaque WS_EX_LAYERED|WS_EX_TRANSPARENT (alpha=255) is skipped for mouse hit
   //    (for_occlusion=0) but MUST occlude visually (for_occlusion=1)!
-  PtWinVisInfo click_through_hud = {1, 0, 0, WS_POPUP, WS_EX_LAYERED | WS_EX_TRANSPARENT, 1, LWA_ALPHA, 255, 0, 0, 0, 1, {150, 100, 300, 240}, 0};
+  PtWinVisInfo click_through_hud = {1, 0, 0, WS_POPUP, WS_EX_LAYERED | WS_EX_TRANSPARENT, 1, LWA_ALPHA, 255, 0, 0, 0, 1, {150, 100, 300, 240}, 0, 0};
   assert(pt_window_visible_for_role(&click_through_hud, 0) == 0);
   assert(pt_window_visible_for_role(&click_through_hud, 1) == 1);
   // 2) Fully transparent LWA_ALPHA<=3 is skipped for both.
-  PtWinVisInfo invisible_layered = {1, 0, 0, WS_POPUP, WS_EX_LAYERED | WS_EX_TRANSPARENT, 1, LWA_ALPHA, 0, 0, 0, 0, 1, {150, 100, 300, 240}, 0};
+  PtWinVisInfo invisible_layered = {1, 0, 0, WS_POPUP, WS_EX_LAYERED | WS_EX_TRANSPARENT, 1, LWA_ALPHA, 0, 0, 0, 0, 1, {150, 100, 300, 240}, 0, 0};
   assert(pt_window_visible_for_role(&invisible_layered, 1) == 0);
   // 3) Exact slot HWND binding via mb_app_hwnd_of(wid) distinguishes two same-rect self popups (Round 2 P2-2).
   HWND ov_slot_hwnd = (HWND)(uintptr_t)0x5001;
@@ -807,12 +839,12 @@ static void test_region_geometry_hdr_lut_and_wic_png(void) {
   test_slot_hwnds[1] = NULL;
   test_slot_hwnds[2] = NULL;
   // Bound Point to Ask overlay is excluded from occlusion; same-rect Quick Chat popup on slot 2 STILL occludes!
-  PtWinVisInfo bound_overlay = {1, 0, 0, WS_POPUP, WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, 0, 0, 255, 1, (bound_ov == ov_slot_hwnd), 0, 1, {0, 0, 1920, 1080}, 0};
-  PtWinVisInfo quick_chat = {1, 0, 0, WS_POPUP, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, 0, 0, 255, 1, (bound_ov == qc_same_rect_hwnd), 0, 1, {0, 0, 1920, 1080}, 0};
-  PtWinVisInfo target_win = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 1, {100, 50, 900, 650}, 0};
-  PtWinVisInfo below_win = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 1, {120, 80, 420, 380}, 0};
-  PtWinVisInfo missing_rect_win = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 0, {0, 0, 0, 0}, 0};
-  PtWinVisInfo pw_occ = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 1, {150, 100, 300, 240}, 1};
+  PtWinVisInfo bound_overlay = {1, 0, 0, WS_POPUP, WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, 0, 0, 255, 1, (bound_ov == ov_slot_hwnd), 0, 1, {0, 0, 1920, 1080}, 0, 0};
+  PtWinVisInfo quick_chat = {1, 0, 0, WS_POPUP, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, 0, 0, 255, 1, (bound_ov == qc_same_rect_hwnd), 0, 1, {0, 0, 1920, 1080}, 0, 0};
+  PtWinVisInfo target_win = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 1, {100, 50, 900, 650}, 0, 0};
+  PtWinVisInfo below_win = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 1, {120, 80, 420, 380}, 0, 0};
+  PtWinVisInfo missing_rect_win = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 0, {0, 0, 0, 0}, 0, 0};
+  PtWinVisInfo pw_occ = {1, 0, 0, WS_OVERLAPPEDWINDOW, 0, 0, 0, 255, 0, 0, 0, 1, {150, 100, 300, 240}, 1, 0};
   int occ_prot = 0;
   PtWinVisInfo stack_hud[4] = {bound_overlay, click_through_hud, target_win, below_win};
   assert(pt_eval_occlusion_layers(stack_hud, 4, 2, RECT{160, 110, 220, 170}, &occ_prot) == 1 && occ_prot == 0);
@@ -2653,6 +2685,7 @@ int main(void) {
   test_mock_uia_safety_focus_and_truncation();
   test_climb_and_role_mapping();
   test_json_escaping_utf8_and_16k_limit();
+  test_cua_cursor_occlusion();
   test_region_geometry_hdr_lut_and_wic_png();
   test_fill_back_predicates_clipboard_and_end_to_end();
   test_live_c_abi_fail_closed_and_metadata();

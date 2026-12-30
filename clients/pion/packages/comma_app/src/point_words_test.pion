@@ -91,7 +91,7 @@ test "point words: more than the screen has room for scroll, the latest in sight
   for way in [(true, false), (true, true), (false, false)] {
     let (first, typed) = way
     let m = comma_app_state::AppModel::new(route=.Home, platform=.MacOS)
-    let place = signals::signal(Some(PointPlace::{ card: (64.0, 40.0, 420.0), overlay: (0.0, 0.0), room: (548.0, 700.0), tallest: 600.0 }))
+    let place = signals::signal(Some(PointPlace::{ card: (64.0, 40.0, 420.0), room: (548.0, 700.0), tallest: 600.0, work_y: (0.0, 0.0), moved: false, held: false }))
     let tall = signals::ref_new(0.0)
     let state = signals::signal(if first { point_ask_closed_ui } else { point_ask_closed_ui.asks("Why?").answered("ans-1", "Because.") })
     let opened = signals::signal(0)

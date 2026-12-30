@@ -632,6 +632,14 @@ pub fn router_display_name(name : String, fallback : String) -> String {
   if n == "" || same_ci(n, "router") { fallback } else { n }
 }
 
+///|
+/// What a Task Worker goes by (`workerDisplayName`): drops the generated `Default workspace ` prefix
+/// and normalizes the provisioned `Task agent` default to `fallback` while keeping custom Worker names.
+pub fn worker_display_name(name : String, fallback : String) -> String {
+  let n = router_display_name(name, "")
+  if n == "" || same_ci(n, "task agent") { fallback } else { n }
+}
+
 pub let ASSISTANT_BRAND_NAME : String = "Comma"
 
 pub fn onboarding_assistant_name(name : String) -> String {

@@ -1,0 +1,841 @@
+// Deterministic tests for `comma_mesh` server mode (`listen`, `alpns`, `mesh.accept`,
+// `is_server` QUIC stream parity, `mesh.setRelays`, and `mesh.salixIn`/`mesh.salixOut`).
+
+fn bind_with(host : Host, args : json::Json, seed : Bytes, now : Int64) -> Ep {
+  match host.bind(args, seed, now) {
+    Ok((h, _)) => match host.ep_of(h) {
+      Some(e) => e
+      None => panic("no endpoint")
+    }
+    Err(e) => panic(e)
+  }
+}
+
+fn answered_full(id : Int64) -> (String, Option[Bytes]) {
+  match the_gate.next(0) {
+    Some(a) => {
+      hold(a.id == id, "operation " + id.to_string() + " is answered, not " + a.id.to_string())
+      let bytes = match a.bytes {
+        Some(cell) => cell.replace([]).pop()
+        None => None
+      }
+      (if a.error != "" { "!" + a.error } else { a.json }, bytes)
+    }
+    None => ("", None)
+  }
+}
+
+test "mesh server: listen=false rejects inbound connections and mesh.accept; listen=true accepts with alpn and cleans up" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+    // Default (listen omitted -> false): mesh.bind omits port, mesh.accept fails, inbound is closed.
+    host.start(1L, "mesh.bind", "{\"relayUrls\":[],\"salixRelay\":false}", Some(Mutex::new([peer(1)])), 0L)
+    let client_json = json::parse(answered(1L)).unwrap_or(json::Json::Null)
+    let client_id = match client_json.get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no client endpoint id")
+    }
+    hold(client_json.get("port") is None, "listen=false keeps bind JSON unchanged (no port)")
+    let client_ep = match host.ep_of(client_id) {
+      Some(e) => e
+      None => panic("no client ep")
+    }
+    hold(!client_ep.listen && client_ep.alpns.length() == 1 && client_ep.alpns[0] == MESH_ALPN, "default listen=false and single ALPN")
+    host.ask(2L, "mesh.accept", client_id, 0L)
+    hold(answered(2L) == "!endpoint is not listening", "listen=false rejects mesh.accept")
+    host.event(client_ep, iroh_endpoint::Event::Connected(77UL, key_of(2), MESH_ALPN), 0L)
+    hold(client_ep.conns.length() == 0 && client_ep.incoming_conns.length() == 0, "listen=false drops inbound connection")
+
+    // listen=true with custom ALPNs: bind returns port, accepts inbound before/after waiter, cancels, and cleans up dead/close.
+    host.start(3L, "mesh.bind", "{\"listen\":true,\"alpns\":[\"comma/mesh/1\",\"comma/alt/1\",\"comma/alt/1\"],\"relayUrls\":[],\"salixRelay\":false}", Some(Mutex::new([peer(2)])), 0L)
+    let srv_json = json::parse(answered(3L)).unwrap_or(json::Json::Null)
+    let srv_id = match srv_json.get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no server endpoint id")
+    }
+    let srv_port = match srv_json.get("port") {
+      Some(json::Json::Int(n)) => n
+      _ => 0L
+    }
+    hold(srv_port > 0L, "listen=true returns bound UDP port")
+    let srv_ep = match host.ep_of(srv_id) {
+      Some(e) => e
+      None => panic("no server ep")
+    }
+    hold(srv_ep.listen && srv_ep.alpns.length() == 2 && srv_ep.alpns[0] == MESH_ALPN && srv_ep.alpns[1] == "comma/alt/1", "deduped custom ALPNs")
+
+    // Inbound arrives before mesh.accept -> queued and delivered immediately.
+    host.event(srv_ep, iroh_endpoint::Event::Connected(10UL, key_of(3), "comma/alt/1"), 100L)
+    hold(srv_ep.incoming_conns.length() == 1, "inbound queued")
+    host.ask(4L, "mesh.accept", srv_id, 100L)
+    let acc1 = json::parse(answered(4L)).unwrap_or(json::Json::Null)
+    let c1 = match acc1.get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no accepted conn")
+    }
+    hold(str_arg(acc1, "remote") == Some(key_of(3).to_hex()), "accepted remote")
+    hold(str_arg(acc1, "alpn") == Some("comma/alt/1"), "accepted alpn")
+    match host.conn_of(c1) {
+      Some(c) => hold(c.is_server, "accepted conn is marked is_server")
+      None => panic("missing accepted conn")
+    }
+
+    // mesh.accept arrives before inbound -> waits and wakes on Connected.
+    host.ask(5L, "mesh.accept", srv_id, 200L)
+    hold(answered(0L) == "", "accept waits")
+    host.event(srv_ep, iroh_endpoint::Event::Connected(11UL, key_of(4), MESH_ALPN), 200L)
+    let acc2 = json::parse(answered(5L)).unwrap_or(json::Json::Null)
+    hold(str_arg(acc2, "remote") == Some(key_of(4).to_hex()), "waiting accept wakes")
+
+    // Unaccepted inbound connection that closes before mesh.accept is pruned from incoming_conns.
+    host.event(srv_ep, iroh_endpoint::Event::Connected(12UL, key_of(5), MESH_ALPN), 300L)
+    hold(srv_ep.incoming_conns.length() == 1, "unaccepted inbound queued")
+    host.event(srv_ep, iroh_endpoint::Event::Closed(12UL, 0UL, "gone"), 300L)
+    hold(srv_ep.incoming_conns.length() == 0, "closed unaccepted inbound removed")
+
+    // Cancel pending mesh.accept, then close endpoint with another pending waiter.
+    host.ask(6L, "mesh.accept", srv_id, 400L)
+    host.cancel(6L, 400L)
+    hold(srv_ep.accept_waiters.length() == 0, "cancelled accept removed")
+    host.ask(7L, "mesh.accept", srv_id, 500L)
+    let _ = host.hear([asked(8L, "mesh.endpointClose", srv_id)], 500L)
+    hold(answered(7L) == "{\"end\":true}", "endpointClose ends pending mesh.accept")
+
+    the_gate.set_open(false)
+    client_ep.free()
+    srv_ep.free()
+    host.end()
+  })
+}
+
+test "mesh server: QUIC stream ID parity distinguishes server (even peer streams) from client (odd peer streams)" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+    let srv_ep = bind_with(host, json::parse("{\"listen\":true}").unwrap_or(json::Json::Null), peer(1), 0L)
+    let cli_ep = bind_with(host, json::parse("{\"listen\":false}").unwrap_or(json::Json::Null), peer(2), 0L)
+
+    // Server inbound connection: is_server = true.
+    host.event(srv_ep, iroh_endpoint::Event::Connected(20UL, key_of(2), MESH_ALPN), 0L)
+    host.ask(1L, "mesh.accept", srv_ep.handle, 0L)
+    let srv_conn_id = match json::parse(answered(1L)).unwrap_or(json::Json::Null).get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no server conn")
+    }
+    let srv_conn = match host.conn_of(srv_conn_id) {
+      Some(c) => c
+      None => panic("missing server conn")
+    }
+    hold(srv_conn.is_server, "server conn is_server")
+
+    // Own server stream (odd bidi = 1UL) not in map is ignored; client uni (2UL) is ignored; client bidi (0UL, 4UL) accepted!
+    host.event(srv_ep, iroh_endpoint::Event::StreamData(20UL, 1UL, "own".to_bytes(), false), 0L)
+    host.event(srv_ep, iroh_endpoint::Event::StreamData(20UL, 2UL, "uni".to_bytes(), false), 0L)
+    hold(srv_conn.incoming.length() == 0 && srv_conn.streams.length() == 0, "server ignores own odd stream and peer uni stream")
+    host.event(srv_ep, iroh_endpoint::Event::StreamData(20UL, 0UL, "hello".to_bytes(), true), 0L)
+    host.event(srv_ep, iroh_endpoint::Event::StreamData(20UL, 4UL, "req".to_bytes(), false), 0L)
+    hold(srv_conn.incoming.length() == 2, "server accepts client even bidi streams 0 and 4")
+    host.ask(2L, "mesh.acceptBi", srv_conn_id, 0L)
+    let st0 = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no st0")
+    }
+    host.ask(3L, "mesh.read", st0, 0L)
+    let (r0_json, r0_bytes) = answered_full(3L)
+    hold(r0_json == "{}" && r0_bytes == Some("hello".to_bytes()), "server reads stream 0 data")
+
+    // Client outbound connection: is_server = false.
+    let cli_conn_id = joined(host, cli_ep, 30UL, 0L)
+    let cli_conn = match host.conn_of(cli_conn_id) {
+      Some(c) => c
+      None => panic("missing client conn")
+    }
+    hold(!cli_conn.is_server, "client conn is not server")
+    // Own client stream (even bidi = 0UL) not in map is ignored; server uni (3UL) ignored; server bidi (1UL) accepted!
+    host.event(cli_ep, iroh_endpoint::Event::StreamData(30UL, 0UL, "own".to_bytes(), false), 0L)
+    host.event(cli_ep, iroh_endpoint::Event::StreamData(30UL, 3UL, "uni".to_bytes(), false), 0L)
+    hold(cli_conn.incoming.length() == 0 && cli_conn.streams.length() == 0, "client ignores own even stream and server uni stream")
+    host.event(cli_ep, iroh_endpoint::Event::StreamData(30UL, 1UL, "push".to_bytes(), false), 0L)
+    hold(cli_conn.incoming.length() == 1, "client accepts server odd bidi stream 1")
+
+    the_gate.set_open(false)
+    srv_ep.free()
+    cli_ep.free()
+    host.end()
+  })
+}
+
+test "mesh server: mesh.setRelays updates own relays atomically, preserves peer relays, and rejects bad URLs" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+    let srv_ep = bind_with(
+      host,
+      json::parse("{\"listen\":true,\"relayUrls\":[\"http://127.0.0.1:9101/\",\"http://127.0.0.1:9102/\",\"http://127.0.0.1:9101/\"]}").unwrap_or(json::Json::Null),
+      peer(1),
+      0L,
+    )
+    hold(srv_ep.relays.length() == 2 && srv_ep.relays[0].own && srv_ep.relays[1].own, "listen=true keeps all unique bound relays as own")
+
+    // Add a non-own peer relay.
+    let (peer_url, peer_target) = relay_test_ok(relay_name("http://127.0.0.1:9199/"), "peer relay")
+    srv_ep.relay_to(peer_url, peer_target, 0L)
+    hold(srv_ep.relays.length() == 3, "peer relay added")
+
+    // Invalid URL fails without mutating existing relays.
+    host.start(1L, "mesh.setRelays", "{\"id\":" + srv_ep.handle.to_string() + ",\"relayUrls\":[\"ftp://invalid/\"]}", None, 10L)
+    hold(answered(1L).starts_with("!"), "invalid relay URL rejected")
+    hold(srv_ep.relays.length() == 3, "relays unchanged on invalid URL")
+
+    // Replace own relays with [9102, 9103]: keeps 9102 as own, downgrades 9101 to non-own (preserving active traffic),
+    // adds 9103 as own, and keeps non-own 9199.
+    host.start(2L, "mesh.setRelays", "{\"id\":" + srv_ep.handle.to_string() + ",\"relayUrls\":[\"http://127.0.0.1:9102/\",\"http://127.0.0.1:9103/\"]}", None, 20L)
+    hold(answered(2L) == "{}", "setRelays succeeded")
+    let urls : Array[String] = []
+    let mut r9101_own = true
+    let mut r9102_own = false
+    let mut r9103_own = false
+    for r in srv_ep.relays {
+      urls.push(r.url)
+      if r.url == "http://127.0.0.1:9101/" { r9101_own = r.own }
+      if r.url == "http://127.0.0.1:9102/" { r9102_own = r.own }
+      if r.url == "http://127.0.0.1:9103/" { r9103_own = r.own }
+    }
+    hold(urls.length() == 4, "9101 downgraded (kept), 9102 kept, 9199 kept, 9103 added")
+    hold(!r9101_own && r9102_own && r9103_own, "own flags updated cleanly")
+    hold(srv_ep.relayed, "still relayed")
+
+    // Idle downgraded relays are naturally reaped after relay_unused_us.
+    let after_idle = 20L + relay_unused_us + 1L
+    let _ = host.turn(srv_ep, after_idle)
+    let urls_after : Array[String] = []
+    for r in srv_ep.relays { urls_after.push(r.url) }
+    hold(urls_after.length() == 2 && urls_after.contains("http://127.0.0.1:9102/") && urls_after.contains("http://127.0.0.1:9103/"), "idle non-own relays reaped while own relays remain")
+
+    // Clear own relays -> downgrades 9102 and 9103 to non-own, relayed=false; reaped once idle.
+    host.start(3L, "mesh.setRelays", "{\"id\":" + srv_ep.handle.to_string() + ",\"relayUrls\":[]}", None, after_idle)
+    hold(answered(3L) == "{}", "empty setRelays succeeded")
+    hold(srv_ep.relays.length() == 2 && !srv_ep.relays[0].own && !srv_ep.relays[1].own, "old own relays downgraded rather than abruptly killed")
+    hold(!srv_ep.relayed, "relayed cleared")
+    let _ = host.turn(srv_ep, after_idle + relay_unused_us + 1L)
+    hold(srv_ep.relays.length() == 0, "downgraded relays reaped after idle window")
+
+    the_gate.set_open(false)
+    srv_ep.free()
+    host.end()
+  })
+}
+test "mesh server: mesh.salixIn/salixOut validation, round-trip QUIC handshake + stream, and disconnect cleanup" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+
+    // Endpoint without salixRelay rejects salixIn and salixOut.
+    let no_salix = bind_with(host, json::parse("{\"listen\":true,\"salixRelay\":false}").unwrap_or(json::Json::Null), peer(10), 0L)
+    host.start(1L, "mesh.salixIn", "{\"id\":" + no_salix.handle.to_string() + ",\"peer\":\"" + key_of(11).to_hex() + "\"}", Some(Mutex::new(["x".to_bytes()])), 0L)
+    hold(answered(1L) == "!bound without Salix", "salixIn requires salixRelay")
+    host.ask(2L, "mesh.salixOut", no_salix.handle, 0L)
+    hold(answered(2L) == "!bound without Salix", "salixOut requires salixRelay")
+    no_salix.free()
+
+    // Bind server (listen=true, salixRelay=true) and client (listen=false, salixRelay=true).
+    let srv_ep = bind_with(host, json::parse("{\"listen\":true,\"salixRelay\":true}").unwrap_or(json::Json::Null), peer(11), 0L)
+    let cli_ep = bind_with(host, json::parse("{\"listen\":false,\"salixRelay\":true}").unwrap_or(json::Json::Null), peer(12), 0L)
+    let srv_hex = key_of(11).to_hex()
+    let cli_hex = key_of(12).to_hex()
+
+    // Invalid peer hex rejected.
+    host.start(3L, "mesh.salixIn", "{\"id\":" + srv_ep.handle.to_string() + ",\"peer\":\"deadbeef\"}", Some(Mutex::new(["x".to_bytes()])), 0L)
+    hold(answered(3L) == "!the peer is not 32 bytes", "bad peer hex rejected")
+
+    // Cancel pending salixOut cleanly.
+    host.ask(4L, "mesh.salixOut", srv_ep.handle, 0L)
+    host.cancel(4L, 0L)
+    hold(srv_ep.salix_out_waiters.length() == 0, "cancelled salixOut removed")
+
+    // Arm mesh.accept on server, and start client dial purely over Salix custom transport (no UDP ips, no relays)!
+    let mut now = 1000000L
+    host.ask(10L, "mesh.accept", srv_ep.handle, now)
+    // Pre-arm a salixOut waiter on client so client's Initial packet goes to salix_out instead of being dropped.
+    host.ask(11L, "mesh.salixOut", cli_ep.handle, now)
+    host.start(
+      12L,
+      "mesh.connect",
+      "{\"id\":" + cli_ep.handle.to_string() + ",\"addr\":{\"id\":\"" + srv_hex + "\",\"salix\":true}}",
+      Some(Mutex::new([MESH_ALPN.to_bytes()])),
+      now,
+    )
+
+    // Pump Salix custom datagrams in-memory between client and server (deterministic, no UDP traffic).
+    let mut srv_conn : Int64 = -1L
+    let mut cli_conn : Int64 = -1L
+    let mut next_op : Int64 = 100L
+    let mut cli_salix_op : Int64 = 11L
+    let mut srv_salix_op : Int64 = -1L
+    let mut cli_stream : Int64 = -1L
+    let mut srv_stream : Int64 = -1L
+    let mut srv_got_ping = false
+    let mut cli_got_pong = false
+    let mut srv_closed = false
+
+    let arm_srv_salix = fn(t : Int64) -> Unit {
+      if srv_salix_op < 0L {
+        srv_salix_op = next_op
+        next_op = next_op + 1L
+        host.ask(srv_salix_op, "mesh.salixOut", srv_ep.handle, t)
+      }
+    }
+    let arm_cli_salix = fn(t : Int64) -> Unit {
+      if cli_salix_op < 0L {
+        cli_salix_op = next_op
+        next_op = next_op + 1L
+        host.ask(cli_salix_op, "mesh.salixOut", cli_ep.handle, t)
+      }
+    }
+    arm_srv_salix(now)
+
+    let mut srv_accept_bi_op : Int64 = -1L
+    let mut srv_read_op : Int64 = -1L
+    let mut srv_closed_op : Int64 = -1L
+    let mut cli_open_op : Int64 = -1L
+    let mut cli_read_op : Int64 = -1L
+
+    for _ in 0..<400 {
+      if srv_closed { break }
+      now = now + 5000L
+      let _ = host.turn(cli_ep, now)
+      let _ = host.turn(srv_ep, now)
+      while true {
+        match the_gate.next(0) {
+          None => break
+          Some(a) => {
+            let bytes = match a.bytes {
+              Some(cell) => cell.replace([]).pop()
+              None => None
+            }
+            if a.id == cli_salix_op {
+              cli_salix_op = -1L
+              hold(a.error == "", "cli salixOut ok")
+              let pkt = match bytes { Some(b) => b; None => panic("cli salixOut bytes") }
+              let in_op = next_op
+              next_op = next_op + 1L
+              host.start(in_op, "mesh.salixIn", "{\"id\":" + srv_ep.handle.to_string() + ",\"peer\":\"" + cli_hex + "\"}", Some(Mutex::new([pkt.slice(0, pkt.length())])), now)
+              arm_cli_salix(now)
+            } else if a.id == srv_salix_op {
+              srv_salix_op = -1L
+              hold(a.error == "", "srv salixOut ok")
+              let pkt = match bytes { Some(b) => b; None => panic("srv salixOut bytes") }
+              let in_op = next_op
+              next_op = next_op + 1L
+              host.start(in_op, "mesh.salixIn", "{\"id\":" + cli_ep.handle.to_string() + ",\"peer\":\"" + srv_hex + "\"}", Some(Mutex::new([pkt.slice(0, pkt.length())])), now)
+              arm_srv_salix(now)
+            } else if a.id == 10L {
+              hold(a.error == "", "srv accept ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_conn = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv conn id") }
+              hold(str_arg(j, "remote") == Some(cli_hex), "srv accepted client remote")
+              hold(str_arg(j, "alpn") == Some(MESH_ALPN), "srv accepted alpn")
+              srv_accept_bi_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_accept_bi_op, "mesh.acceptBi", srv_conn, now)
+              srv_closed_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_closed_op, "mesh.closed", srv_conn, now)
+            } else if a.id == 12L {
+              hold(a.error == "", "cli connect ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              cli_conn = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("cli conn id") }
+              cli_open_op = next_op
+              next_op = next_op + 1L
+              host.start(cli_open_op, "mesh.openBi", "{\"id\":" + cli_conn.to_string() + ",\"finish\":true}", Some(Mutex::new(["salix-ping".to_bytes()])), now)
+            } else if a.id == cli_open_op {
+              hold(a.error == "", "cli openBi ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              cli_stream = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("cli stream id") }
+              cli_read_op = next_op
+              next_op = next_op + 1L
+              host.ask(cli_read_op, "mesh.read", cli_stream, now)
+            } else if a.id == srv_accept_bi_op {
+              hold(a.error == "", "srv acceptBi ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_stream = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv stream id") }
+              srv_read_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_read_op, "mesh.read", srv_stream, now)
+            } else if a.id == srv_read_op {
+              hold(a.error == "", "srv read ok")
+              hold(bytes == Some("salix-ping".to_bytes()), "srv received salix-ping")
+              srv_got_ping = true
+              let w_op = next_op
+              next_op = next_op + 1L
+              host.start(w_op, "mesh.finish", "{\"id\":" + srv_stream.to_string() + "}", Some(Mutex::new(["salix-pong".to_bytes()])), now)
+            } else if a.id == cli_read_op {
+              hold(a.error == "", "cli read ok")
+              hold(bytes == Some("salix-pong".to_bytes()), "cli received salix-pong")
+              cli_got_pong = true
+              let close_op = next_op
+              next_op = next_op + 1L
+              host.start(close_op, "mesh.close", "{\"id\":" + cli_conn.to_string() + ",\"code\":0,\"reason\":\"done\"}", None, now)
+            } else if a.id == srv_closed_op {
+              hold(a.error == "", "srv closed notified")
+              srv_closed = true
+            }
+          }
+        }
+      }
+    }
+    hold(srv_conn > 0L && cli_conn > 0L, "handshake completed over Salix")
+    hold(srv_got_ping && cli_got_pong, "bidirectional stream round-trip over Salix")
+    hold(srv_closed && srv_ep.conns.length() == 0, "disconnect cleanup on server")
+
+    // Closing server endpoint ends its pending salixOut waiter cleanly.
+    let close_ep_op = next_op
+    let _ = host.hear([asked(close_ep_op, "mesh.endpointClose", srv_ep.handle)], now)
+    let mut saw_salix_end = false
+    while true {
+      match the_gate.next(0) {
+        None => break
+        Some(a) => if a.id == srv_salix_op && a.json == "{\"end\":true}" { saw_salix_end = true }
+      }
+    }
+    hold(saw_salix_end, "endpointClose ends pending mesh.salixOut")
+
+    the_gate.set_open(false)
+    srv_ep.free()
+    cli_ep.free()
+    host.end()
+  })
+}
+
+test "mesh server: abandoned outbound dials on listen=true are not misclassified as inbound, alpns fails closed, and incoming_conns is bounded" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+
+    // Explicit invalid alpns fails closed (never silently falls back to default).
+    for bad in [
+      "{\"listen\":true,\"alpns\":[]}",
+      "{\"listen\":true,\"alpns\":[\"\"]}",
+      "{\"listen\":true,\"alpns\":[\"comma/mesh/1\",123]}",
+      "{\"listen\":true,\"alpns\":\"comma/mesh/1\"}",
+      "{\"listen\":true,\"alpns\":null}",
+    ] {
+      host.start(1L, "mesh.bind", bad, Some(Mutex::new([peer(20)])), 0L)
+      hold(answered(1L) == "!invalid alpns", "invalid alpns rejected: " + bad)
+    }
+
+    let srv_ep = bind_with(host, json::parse("{\"listen\":true}").unwrap_or(json::Json::Null), peer(21), 0L)
+
+    // P1-1a: Cancelled dial whose Connected(h) arrives late must not become an inbound Conn.
+    srv_ep.dials.push(Dial::{ op: 50L, peer: key_of(22), id: peer(22), alpn: MESH_ALPN, addrs: [], relays: [], salix: false, sought: false, h: 500UL, scid: 0UL, first: None, began: 0L })
+    host.waits.set(50L, Wait::Dial(srv_ep.handle))
+    host.cancel(50L, 100L)
+    hold(answered(50L) == "!cancelled", "dial cancelled")
+    hold(srv_ep.abandoned_dials.contains(500UL), "cancelled dial tombstoned")
+    host.event(srv_ep, iroh_endpoint::Event::Connected(500UL, key_of(22), MESH_ALPN), 100L)
+    hold(srv_ep.conns.length() == 0 && srv_ep.incoming_conns.length() == 0 && srv_ep.abandoned_dials.length() == 0, "late Connected for cancelled dial ignored and tombstone cleared")
+
+    // P1-1b: Timed-out dial in turn_dials whose Connected(h) arrives late must not become an inbound Conn.
+    srv_ep.dials.push(Dial::{ op: 51L, peer: key_of(23), id: peer(23), alpn: MESH_ALPN, addrs: [], relays: [], salix: false, sought: false, h: 501UL, scid: 0UL, first: None, began: 0L })
+    host.waits.set(51L, Wait::Dial(srv_ep.handle))
+    host.turn_dials(srv_ep, dial_us)
+    hold(answered(51L) == "!timed out", "dial timed out")
+    hold(srv_ep.abandoned_dials.contains(501UL), "timed-out dial tombstoned")
+    host.event(srv_ep, iroh_endpoint::Event::Connected(501UL, key_of(23), MESH_ALPN), dial_us)
+    hold(srv_ep.conns.length() == 0 && srv_ep.incoming_conns.length() == 0 && srv_ep.abandoned_dials.length() == 0, "late Connected for timed-out dial ignored and tombstone cleared")
+
+    // P2-7: incoming_conns queue caps at incoming_conns_most (64); excess inbound is dropped.
+    for i in 0..<incoming_conns_most {
+      let h = (1000 + i).to_int64().to_uint64()
+      host.event(srv_ep, iroh_endpoint::Event::Connected(h, key_of(24), MESH_ALPN), dial_us)
+    }
+    hold(srv_ep.incoming_conns.length() == incoming_conns_most && srv_ep.conns.length() == incoming_conns_most, "queued up to cap")
+    host.event(srv_ep, iroh_endpoint::Event::Connected(9999UL, key_of(24), MESH_ALPN), dial_us)
+    hold(srv_ep.incoming_conns.length() == incoming_conns_most && srv_ep.conns.length() == incoming_conns_most, "excess inbound past cap rejected")
+
+    the_gate.set_open(false)
+    srv_ep.free()
+    host.end()
+  })
+}
+
+test "mesh server: mesh.sendStopped notifies idle stream on peer STOP_SENDING without disturbing other streams" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+
+    let srv_ep = bind_with(host, json::parse("{\"listen\":true,\"salixRelay\":true}").unwrap_or(json::Json::Null), peer(31), 0L)
+    let cli_ep = bind_with(host, json::parse("{\"listen\":false,\"salixRelay\":true}").unwrap_or(json::Json::Null), peer(32), 0L)
+    let srv_hex = key_of(31).to_hex()
+    let cli_hex = key_of(32).to_hex()
+
+    let mut now = 1000000L
+    host.ask(10L, "mesh.accept", srv_ep.handle, now)
+    host.ask(11L, "mesh.salixOut", cli_ep.handle, now)
+    host.start(
+      12L,
+      "mesh.connect",
+      "{\"id\":" + cli_ep.handle.to_string() + ",\"addr\":{\"id\":\"" + srv_hex + "\",\"salix\":true}}",
+      Some(Mutex::new([MESH_ALPN.to_bytes()])),
+      now,
+    )
+
+    let mut srv_conn : Int64 = -1L
+    let mut cli_conn : Int64 = -1L
+    let mut next_op : Int64 = 100L
+    let mut cli_salix_op : Int64 = 11L
+    let mut srv_salix_op : Int64 = -1L
+
+    let arm_srv_salix = fn(t : Int64) -> Unit {
+      if srv_salix_op < 0L {
+        srv_salix_op = next_op
+        next_op = next_op + 1L
+        host.ask(srv_salix_op, "mesh.salixOut", srv_ep.handle, t)
+      }
+    }
+    let arm_cli_salix = fn(t : Int64) -> Unit {
+      if cli_salix_op < 0L {
+        cli_salix_op = next_op
+        next_op = next_op + 1L
+        host.ask(cli_salix_op, "mesh.salixOut", cli_ep.handle, t)
+      }
+    }
+    arm_srv_salix(now)
+
+    let mut srv_accept_bi_op : Int64 = -1L
+    let mut srv_read1_op : Int64 = -1L
+    let mut srv_write1_op : Int64 = -1L
+    let mut srv_send_stopped_op : Int64 = -1L
+    let mut srv_accept_bi2_op : Int64 = -1L
+    let mut srv_read2_op : Int64 = -1L
+    let mut cli_open1_op : Int64 = -1L
+    let mut cli_read1_op : Int64 = -1L
+    let mut cli_open2_op : Int64 = -1L
+    let mut cli_read2_op : Int64 = -1L
+    let mut srv_stream1 : Int64 = -1L
+    let mut srv_stream2 : Int64 = -1L
+    let mut cli_stream1 : Int64 = -1L
+    let mut send_stopped_err = ""
+    let mut stream2_ok = false
+
+    for _ in 0..<500 {
+      if send_stopped_err != "" && stream2_ok { break }
+      now = now + 5000L
+      let _ = host.turn(cli_ep, now)
+      let _ = host.turn(srv_ep, now)
+      while true {
+        match the_gate.next(0) {
+          None => break
+          Some(a) => {
+            let bytes = match a.bytes {
+              Some(cell) => cell.replace([]).pop()
+              None => None
+            }
+            if a.id == cli_salix_op {
+              cli_salix_op = -1L
+              hold(a.error == "", "cli salixOut ok")
+              let pkt = match bytes { Some(b) => b; None => panic("cli salixOut bytes") }
+              let in_op = next_op
+              next_op = next_op + 1L
+              host.start(in_op, "mesh.salixIn", "{\"id\":" + srv_ep.handle.to_string() + ",\"peer\":\"" + cli_hex + "\"}", Some(Mutex::new([pkt.slice(0, pkt.length())])), now)
+              arm_cli_salix(now)
+            } else if a.id == srv_salix_op {
+              srv_salix_op = -1L
+              hold(a.error == "", "srv salixOut ok")
+              let pkt = match bytes { Some(b) => b; None => panic("srv salixOut bytes") }
+              let in_op = next_op
+              next_op = next_op + 1L
+              host.start(in_op, "mesh.salixIn", "{\"id\":" + cli_ep.handle.to_string() + ",\"peer\":\"" + srv_hex + "\"}", Some(Mutex::new([pkt.slice(0, pkt.length())])), now)
+              arm_srv_salix(now)
+            } else if a.id == 10L {
+              hold(a.error == "", "srv accept ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_conn = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv conn id") }
+              srv_accept_bi_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_accept_bi_op, "mesh.acceptBi", srv_conn, now)
+            } else if a.id == 12L {
+              hold(a.error == "", "cli connect ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              cli_conn = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("cli conn id") }
+              cli_open1_op = next_op
+              next_op = next_op + 1L
+              host.start(cli_open1_op, "mesh.openBi", "{\"id\":" + cli_conn.to_string() + ",\"finish\":true}", Some(Mutex::new(["GET /sse".to_bytes()])), now)
+            } else if a.id == cli_open1_op {
+              hold(a.error == "", "cli openBi 1 ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              cli_stream1 = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("cli stream 1 id") }
+              cli_read1_op = next_op
+              next_op = next_op + 1L
+              host.ask(cli_read1_op, "mesh.read", cli_stream1, now)
+            } else if a.id == srv_accept_bi_op {
+              hold(a.error == "", "srv acceptBi 1 ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_stream1 = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv stream 1 id") }
+              srv_read1_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_read1_op, "mesh.read", srv_stream1, now)
+            } else if a.id == srv_read1_op {
+              hold(a.error == "" && bytes == Some("GET /sse".to_bytes()), "srv read sse request")
+              // Reply with response headers only (keep stream open and idle), and arm mesh.sendStopped.
+              srv_write1_op = next_op
+              next_op = next_op + 1L
+              host.start(srv_write1_op, "mesh.write", "{\"id\":" + srv_stream1.to_string() + "}", Some(Mutex::new(["HTTP/1.1 200 OK\r\n\r\n".to_bytes()])), now)
+              srv_send_stopped_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_send_stopped_op, "mesh.sendStopped", srv_stream1, now)
+            } else if a.id == cli_read1_op {
+              hold(a.error == "" && bytes == Some("HTTP/1.1 200 OK\r\n\r\n".to_bytes()), "cli read sse headers")
+              // Client sends STOP_SENDING only (no reset, no connection close).
+              let stop_op = next_op
+              next_op = next_op + 1L
+              host.start(stop_op, "mesh.stop", "{\"id\":" + cli_stream1.to_string() + ",\"code\":7}", None, now)
+            } else if a.id == srv_send_stopped_op {
+              send_stopped_err = a.error
+              // Open a second stream on the same connection to verify it remains healthy.
+              srv_accept_bi2_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_accept_bi2_op, "mesh.acceptBi", srv_conn, now)
+              cli_open2_op = next_op
+              next_op = next_op + 1L
+              host.start(cli_open2_op, "mesh.openBi", "{\"id\":" + cli_conn.to_string() + ",\"finish\":true}", Some(Mutex::new(["ping-2".to_bytes()])), now)
+            } else if a.id == cli_open2_op {
+              hold(a.error == "", "cli openBi 2 ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              let cli_stream2 = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("cli stream 2 id") }
+              cli_read2_op = next_op
+              next_op = next_op + 1L
+              host.ask(cli_read2_op, "mesh.read", cli_stream2, now)
+            } else if a.id == srv_accept_bi2_op {
+              hold(a.error == "", "srv acceptBi 2 ok")
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_stream2 = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv stream 2 id") }
+              srv_read2_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_read2_op, "mesh.read", srv_stream2, now)
+            } else if a.id == srv_read2_op {
+              hold(a.error == "" && bytes == Some("ping-2".to_bytes()), "srv read stream 2")
+              let w2_op = next_op
+              next_op = next_op + 1L
+              host.start(w2_op, "mesh.finish", "{\"id\":" + srv_stream2.to_string() + "}", Some(Mutex::new(["pong-2".to_bytes()])), now)
+            } else if a.id == cli_read2_op {
+              hold(a.error == "" && bytes == Some("pong-2".to_bytes()), "cli read stream 2 reply")
+              stream2_ok = true
+            }
+          }
+        }
+      }
+    }
+    hold(send_stopped_err.contains("sending stopped by peer"), "idle stream notified of peer STOP_SENDING: " + send_stopped_err)
+    hold(stream2_ok, "second stream on same connection completed normally")
+
+    the_gate.set_open(false)
+    srv_ep.free()
+    cli_ep.free()
+    host.end()
+  })
+}
+
+test "mesh server: mesh.sendStopped returns immediately when STOP_SENDING arrived earlier and reclaims late stream" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+
+    let srv_ep = bind_with(host, json::parse("{\"listen\":true}").unwrap_or(json::Json::Null), peer(33), 0L)
+    host.event(srv_ep, iroh_endpoint::Event::Connected(40UL, key_of(34), MESH_ALPN), 0L)
+    host.ask(1L, "mesh.accept", srv_ep.handle, 0L)
+    let srv_conn_id = match json::parse(answered(1L)).unwrap_or(json::Json::Null).get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no server conn")
+    }
+    let srv_conn = match host.conn_of(srv_conn_id) {
+      Some(c) => c
+      None => panic("missing server conn")
+    }
+
+    host.event(srv_ep, iroh_endpoint::Event::StreamData(40UL, 0UL, "req".to_bytes(), true), 0L)
+    host.ask(2L, "mesh.acceptBi", srv_conn_id, 0L)
+    let st_id = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no stream")
+    }
+    // Drain request and read EOF so read half is ended.
+    host.ask(3L, "mesh.read", st_id, 0L)
+    let _ = answered_full(3L)
+    host.ask(4L, "mesh.read", st_id, 0L)
+    hold(answered(4L) == "{\"end\":true}", "read half ended")
+
+    // Peer sends STOP_SENDING before server calls mesh.sendStopped.
+    host.event(srv_ep, iroh_endpoint::Event::StopSending(40UL, 0UL, 42UL), 10L)
+    hold(host.items.get(st_id) is Some(_), "late stream kept until sendStopped observes tx_error")
+
+    // Late mesh.sendStopped immediately returns the stop reason and allows stream_done to reclaim the stream.
+    host.ask(5L, "mesh.sendStopped", st_id, 10L)
+    hold(answered(5L) == "!sending stopped by peer: error 42", "late sendStopped returns stop reason immediately")
+    hold(host.items.get(st_id) is None && srv_conn.streams.length() == 0, "stream reclaimed once tx_told is set")
+
+    // Unknown/reclaimed handle matches mesh.read error shape.
+    host.ask(6L, "mesh.sendStopped", st_id, 20L)
+    hold(answered(6L) == "!no handle " + st_id.to_string(), "unknown handle matches mesh.read")
+
+    the_gate.set_open(false)
+    srv_ep.free()
+    host.end()
+  })
+}
+
+test "mesh server: mesh.sendStopped cleans up on cancel and ends cleanly on normal finish" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    the_gate.set_open(true)
+
+    let srv_ep = bind_with(host, json::parse("{\"listen\":true,\"salixRelay\":true}").unwrap_or(json::Json::Null), peer(35), 0L)
+    let cli_ep = bind_with(host, json::parse("{\"listen\":false,\"salixRelay\":true}").unwrap_or(json::Json::Null), peer(36), 0L)
+    let srv_hex = key_of(35).to_hex()
+    let cli_hex = key_of(36).to_hex()
+
+    let mut now = 1000000L
+    host.ask(10L, "mesh.accept", srv_ep.handle, now)
+    host.ask(11L, "mesh.salixOut", cli_ep.handle, now)
+    host.start(
+      12L,
+      "mesh.connect",
+      "{\"id\":" + cli_ep.handle.to_string() + ",\"addr\":{\"id\":\"" + srv_hex + "\",\"salix\":true}}",
+      Some(Mutex::new([MESH_ALPN.to_bytes()])),
+      now,
+    )
+
+    let mut srv_conn : Int64 = -1L
+    let mut cli_conn : Int64 = -1L
+    let mut next_op : Int64 = 100L
+    let mut cli_salix_op : Int64 = 11L
+    let mut srv_salix_op : Int64 = -1L
+
+    let arm_srv_salix = fn(t : Int64) -> Unit {
+      if srv_salix_op < 0L {
+        srv_salix_op = next_op
+        next_op = next_op + 1L
+        host.ask(srv_salix_op, "mesh.salixOut", srv_ep.handle, t)
+      }
+    }
+    let arm_cli_salix = fn(t : Int64) -> Unit {
+      if cli_salix_op < 0L {
+        cli_salix_op = next_op
+        next_op = next_op + 1L
+        host.ask(cli_salix_op, "mesh.salixOut", cli_ep.handle, t)
+      }
+    }
+    arm_srv_salix(now)
+
+    let mut srv_accept1_op : Int64 = -1L
+    let mut srv_accept2_op : Int64 = -1L
+    let mut srv_stream1 : Int64 = -1L
+    let mut srv_stream2 : Int64 = -1L
+    let mut cancelled_op : Int64 = -1L
+    let mut finish_watch_op : Int64 = -1L
+    let mut finish_op : Int64 = -1L
+    let mut saw_cancelled_cb = false
+    let mut saw_finish_end = false
+    let mut saw_post_finish_end = false
+    let mut post_finish_op : Int64 = -1L
+
+    for _ in 0..<500 {
+      if saw_finish_end && saw_post_finish_end { break }
+      now = now + 5000L
+      let _ = host.turn(cli_ep, now)
+      let _ = host.turn(srv_ep, now)
+      while true {
+        match the_gate.next(0) {
+          None => break
+          Some(a) => {
+            let bytes = match a.bytes {
+              Some(cell) => cell.replace([]).pop()
+              None => None
+            }
+            if a.id == cli_salix_op {
+              cli_salix_op = -1L
+              hold(a.error == "", "cli salixOut ok")
+              let pkt = match bytes { Some(b) => b; None => panic("cli salixOut bytes") }
+              let in_op = next_op
+              next_op = next_op + 1L
+              host.start(in_op, "mesh.salixIn", "{\"id\":" + srv_ep.handle.to_string() + ",\"peer\":\"" + cli_hex + "\"}", Some(Mutex::new([pkt.slice(0, pkt.length())])), now)
+              arm_cli_salix(now)
+            } else if a.id == srv_salix_op {
+              srv_salix_op = -1L
+              hold(a.error == "", "srv salixOut ok")
+              let pkt = match bytes { Some(b) => b; None => panic("srv salixOut bytes") }
+              let in_op = next_op
+              next_op = next_op + 1L
+              host.start(in_op, "mesh.salixIn", "{\"id\":" + cli_ep.handle.to_string() + ",\"peer\":\"" + srv_hex + "\"}", Some(Mutex::new([pkt.slice(0, pkt.length())])), now)
+              arm_srv_salix(now)
+            } else if a.id == 10L {
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_conn = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv conn") }
+              srv_accept1_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_accept1_op, "mesh.acceptBi", srv_conn, now)
+            } else if a.id == 12L {
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              cli_conn = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("cli conn") }
+              let open1 = next_op
+              next_op = next_op + 1L
+              host.start(open1, "mesh.openBi", "{\"id\":" + cli_conn.to_string() + "}", Some(Mutex::new(["a".to_bytes()])), now)
+              let open2 = next_op
+              next_op = next_op + 1L
+              host.start(open2, "mesh.openBi", "{\"id\":" + cli_conn.to_string() + "}", Some(Mutex::new(["b".to_bytes()])), now)
+            } else if a.id == srv_accept1_op {
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_stream1 = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv stream 1") }
+              // (a) Arm mesh.sendStopped then cancel it -> zero waiter leak and no callback.
+              cancelled_op = next_op
+              next_op = next_op + 1L
+              host.ask(cancelled_op, "mesh.sendStopped", srv_stream1, now)
+              host.cancel(cancelled_op, now)
+              match host.items.get(srv_stream1) {
+                Some(Item::S(st1)) => hold(st1.send_stop_waiters.length() == 0, "cancelled waiter removed from stream")
+                _ => panic("missing st1")
+              }
+              hold(host.waits.get(cancelled_op) is None, "cancelled waiter removed from waits")
+              let fin1 = next_op
+              next_op = next_op + 1L
+              host.start(fin1, "mesh.finish", "{\"id\":" + srv_stream1.to_string() + "}", Some(Mutex::new(["ok1".to_bytes()])), now)
+              srv_accept2_op = next_op
+              next_op = next_op + 1L
+              host.ask(srv_accept2_op, "mesh.acceptBi", srv_conn, now)
+            } else if a.id == srv_accept2_op {
+              let j = json::parse(a.json).unwrap_or(json::Json::Null)
+              srv_stream2 = match j.get("id") { Some(json::Json::Int(n)) => n; _ => panic("srv stream 2") }
+              // (b) Arm mesh.sendStopped and finish stream normally via mesh.finish -> ends with {"end":true}.
+              finish_watch_op = next_op
+              next_op = next_op + 1L
+              host.ask(finish_watch_op, "mesh.sendStopped", srv_stream2, now)
+              finish_op = next_op
+              next_op = next_op + 1L
+              host.start(finish_op, "mesh.finish", "{\"id\":" + srv_stream2.to_string() + "}", Some(Mutex::new(["ok2".to_bytes()])), now)
+            } else if a.id == cancelled_op {
+              saw_cancelled_cb = true
+            } else if a.id == finish_watch_op {
+              hold(a.error == "" && a.json == "{\"end\":true}", "normal mesh.finish resolves sendStopped with end:true")
+              saw_finish_end = true
+              // Calling mesh.sendStopped after normal finish also resolves immediately with {"end":true}.
+              post_finish_op = next_op
+              next_op = next_op + 1L
+              host.ask(post_finish_op, "mesh.sendStopped", srv_stream2, now)
+            } else if a.id == post_finish_op {
+              hold(a.error == "" && a.json == "{\"end\":true}", "post-finish sendStopped resolves with end:true")
+              saw_post_finish_end = true
+            }
+          }
+        }
+      }
+    }
+    hold(!saw_cancelled_cb, "no callback for cancelled sendStopped")
+    hold(saw_finish_end && saw_post_finish_end, "normal finish and post-finish sendStopped ended cleanly")
+
+    the_gate.set_open(false)
+    srv_ep.free()
+    cli_ep.free()
+    host.end()
+  })
+}

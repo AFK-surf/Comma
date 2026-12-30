@@ -35,7 +35,179 @@ defmodule SalixAgent.AppStoreConnect.ClientTest do
     {:ok, %{status: status, headers: headers, body: Jason.encode!(payload)}}
   end
 
+  defp rankings(extra \\ %{}) do
+    params = %{
+      "action" => "category_rankings",
+      "country" => "jp",
+      "genre_id" => "6007",
+      "app_id" => "42"
+    }
+
+    Client.public_market(Map.merge(params, extra))
+  end
+
+  defp feed(ids) do
+    entries =
+      for id <- ids do
+        %{"id" => %{"attributes" => %{"im:id" => id}}, "im:name" => %{"label" => "Same name"}}
+      end
+
+    %{"feed" => %{"entry" => entries, "updated" => %{"label" => "2025-01-02T03:00:00Z"}}}
+  end
+
   describe "public market endpoints" do
+    test "an in-flight GET stops at the deadline even without a transport timeout" do
+      SystemsClock.manual()
+      on_exit(&SystemsClock.reset/0)
+
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, packet: :line, active: false, ip: {127, 0, 0, 1}])
+
+      {:ok, port} = :inet.port(listener)
+      deadline = SystemsClock.monotonic_time(:millisecond) + 5_000
+
+      request =
+        SystemsRuntime.Task.async(fn ->
+          url = "http://127.0.0.1:#{port}/chart"
+          HTTP.http_raw(:get, url, [], nil, deadline_ms: deadline)
+        end)
+
+      {:ok, socket} = :gen_tcp.accept(listener)
+      assert {:ok, "GET /chart " <> _} = :gen_tcp.recv(socket, 0)
+      SystemsClock.advance(5_000)
+
+      assert {:ok, {:error, {:transport_error, :deadline_exceeded}}} =
+               SystemsClock.yield(request, 1_000)
+
+      :gen_tcp.close(socket)
+      :gen_tcp.close(listener)
+    end
+
+    test "category ranks use storefront, device and ID, preserving feed order and time" do
+      with_http(fn %{url: url} ->
+        case URI.parse(url).path do
+          "/jp/rss/topfreeapplications/limit=200/genre=6007/json" ->
+            json_ok(200, feed(["9", "50", "42"]))
+
+          "/jp/rss/topfreeipadapplications/limit=200/genre=6007/json" ->
+            json_ok(200, feed(["42", "50", "9"]))
+        end
+      end)
+
+      assert {:ok, result} = rankings()
+      assert %{"rank" => 3, "display_rank" => "#3", "status" => "ok"} = result["iphone"]
+      assert %{"rank" => 1, "in_top_limit" => true} = result["ipad"]
+      assert result["ipad"]["feed_updated_at"] == "2025-01-02T03:00:00Z"
+      assert {:ok, _, 0} = DateTime.from_iso8601(result["checked_at"])
+    end
+
+    test "overall charts use both device feeds without a genre or an app lookup" do
+      caller = self()
+
+      with_http(fn %{url: url} ->
+        send(caller, {:path, URI.parse(url).path})
+        json_ok(200, feed(Enum.map(18..47, &to_string/1)))
+      end)
+
+      assert {:ok, result} = rankings(%{"genre_id" => "ALL"})
+      assert result["genre_id"] == "all"
+      assert result["iphone"]["rank"] == 25
+      assert result["ipad"]["rank"] == 25
+      assert_received {:path, "/jp/rss/topfreeapplications/limit=200/json"}
+      assert_received {:path, "/jp/rss/topfreeipadapplications/limit=200/json"}
+      refute_received {:path, _}
+    end
+
+    test "a bundle lookup resolves the app ID and preserves the requested chart" do
+      with_http(fn %{url: url} ->
+        case URI.parse(url) do
+          %URI{path: "/lookup", query: query} ->
+            assert URI.decode_query(query)["bundleId"] == "com.example.focus"
+            json_ok(200, %{"results" => [%{"trackId" => 42, "primaryGenreId" => 6007}]})
+
+          %URI{path: path} ->
+            ids = if String.ends_with?(path, "/genre=6007/json"), do: ["42"], else: ["9", "42"]
+            json_ok(200, feed(ids))
+        end
+      end)
+
+      params = %{"app_id" => nil, "bundle_id" => "com.example.focus"}
+      assert {:ok, result} = rankings(Map.put(params, "genre_id", "all"))
+      assert %{"genre_id" => "all", "app_id" => "42", "iphone" => %{"rank" => 2}} = result
+      assert {:ok, result} = rankings(Map.put(params, "genre_id", " "))
+      assert %{"genre_id" => "6007", "iphone" => %{"rank" => 1}} = result
+    end
+
+    test "charts show up to two competitors on each side only below the top ten" do
+      with_http(fn _ -> json_ok(200, feed(Enum.map(101..130, &to_string/1))) end)
+
+      for {id, ranks} <- [{"125", [23, 24, 26, 27]}, {"130", [28, 29]}, {"110", []}, {"99", []}] do
+        assert {:ok, result} = rankings(%{"app_id" => id})
+        chart = result["iphone"]
+        assert length(chart["top_entries"]) == 10
+
+        assert Enum.map(chart["neighbors"], &{&1["rank"], &1["app_id"]}) ==
+                 Enum.map(ranks, &{&1, to_string(100 + &1)})
+      end
+    end
+
+    test "a short chart bounds a miss by its actual depth and requires a target" do
+      with_http(fn _ -> json_ok(200, feed(Enum.map(101..200, &to_string/1))) end)
+
+      assert {:ok, result} = rankings()
+      assert result["limit"] == 200
+
+      assert %{"chart_size" => 100, "display_rank" => ">100", "in_top_limit" => false} =
+               result["ipad"]
+
+      assert length(result["ipad"]["top_entries"]) == 10
+      assert {:ok, chart} = rankings(%{"app_id" => nil})
+      assert %{"status" => "ok", "display_rank" => nil, "in_top_limit" => nil} = chart["iphone"]
+    end
+
+    test "an unavailable phone chart does not hide the tablet rank or imply a miss" do
+      for {response, reason} <- [
+            {json_ok(404, %{}), "not_found"},
+            {json_ok(200, feed([])), "empty_feed"},
+            {json_ok(200, feed(Enum.map(1..201, &to_string/1))), "invalid_feed"},
+            {{:ok, %{status: 200, headers: [], body: "{bad JSON"}}, "request_failed"},
+            {json_ok(200, %{"feed" => "bad"}), "invalid_feed"},
+            {json_ok(200, feed([nil, "42"])), "invalid_feed"},
+            {json_ok(200, feed(["42", "42"])), "invalid_feed"},
+            {json_ok(200, %{"feed" => %{"entry" => ["bad"]}}), "invalid_feed"},
+            {{:error, :timeout}, "request_failed"}
+          ] do
+        with_http(fn %{url: url} ->
+          if String.contains?(url, "ipad"), do: json_ok(200, feed(["42"])), else: response
+        end)
+
+        assert {:ok, result} = rankings()
+
+        assert %{
+                 "status" => "unavailable",
+                 "reason" => ^reason,
+                 "display_rank" => nil,
+                 "in_top_limit" => nil
+               } = result["iphone"]
+
+        assert result["ipad"]["rank"] == 1
+      end
+    end
+
+    test "tablet errors preserve phone results even for a single entry object" do
+      with_http(fn %{url: url} ->
+        if String.contains?(url, "ipad") do
+          json_ok(503, %{})
+        else
+          json_ok(200, update_in(feed(["42"]), ["feed", "entry"], &hd/1))
+        end
+      end)
+
+      assert {:ok, result} = rankings()
+      assert %{"status" => "unavailable", "rank" => nil} = result["ipad"]
+      assert %{"rank" => 1, "chart_size" => 1} = result["iphone"]
+    end
+
     test "public_market handles search, lookup, and search_hints via Apple public APIs" do
       with_http(fn %{url: url} ->
         uri = URI.parse(url)
@@ -50,7 +222,8 @@ defmodule SalixAgent.AppStoreConnect.ClientTest do
                   "trackName" => "Focus Timer",
                   "bundleId" => "com.example.focus",
                   "averageUserRating" => 4.8,
-                  "userRatingCount" => 420
+                  "userRatingCount" => 420,
+                  "languageCodesISO2A" => ["JA", "", nil, " ", "EN"]
                 }
               ]
             })
@@ -95,11 +268,13 @@ defmodule SalixAgent.AppStoreConnect.ClientTest do
 
       assert length(search["results"]) == 1
       assert hd(search["results"])["name"] == "Focus Timer"
+      assert hd(search["results"])["language_codes"] == ["JA", "EN"]
 
       assert {:ok, lookup} =
                Client.public_market(%{"action" => "lookup", "id" => "123456", "country" => "us"})
 
       assert hd(lookup["results"])["bundle_id"] == "com.example.focus"
+      assert hd(lookup["results"])["language_codes"] == []
 
       assert {:ok, hints} =
                Client.public_market(%{
@@ -138,8 +313,8 @@ defmodule SalixAgent.AppStoreConnect.ClientTest do
       assert {:error, :invalid_gzip} = HTTP.maybe_gunzip(truncated_gz)
     end
 
-    test "public_market category_rankings rejects non-numeric genre_id" do
-      for bad_genre <- ["6007/../evil", "abc", "1234567890123"] do
+    test "public_market category_rankings rejects invalid genre IDs" do
+      for bad_genre <- ["6007/../evil", "all/6007", "abc", "1234567890123"] do
         assert {:error, :invalid_genre_id} =
                  Client.public_market(%{
                    "action" => "category_rankings",

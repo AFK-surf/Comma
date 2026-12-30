@@ -2488,7 +2488,7 @@ defmodule Comma.Conversations do
       "title" =>
         normalize_user_chat_title(
           salix_conversation["kind"],
-          salix_conversation["title"] || default_title(salix_conversation)
+          salix_conversation["title"] || default_title(salix_conversation, user)
         ),
       "status" =>
         if(salix_conversation["kind"] == "agent_task",
@@ -2988,7 +2988,7 @@ defmodule Comma.Conversations do
              snapshot_read_opts(opts)
            ),
          true <- salix_conversation["kind"] == "user_chat",
-         {:ok, refreshed} <- project_binding_from_salix(binding, salix_conversation) do
+         {:ok, refreshed} <- project_binding_from_salix(binding, salix_conversation, opts[:user]) do
       user_id =
         case Keyword.get(opts, :user) do
           %{"id" => id} when is_binary(id) -> id
@@ -3009,7 +3009,7 @@ defmodule Comma.Conversations do
        |> Map.put(
          "title",
          normalize_user_chat_title("user_chat", salix_conversation["title"] || refreshed["title"]) ||
-           "聊天"
+           default_title(binding, opts[:user])
        )
        |> Map.put("status", salix_conversation["status"] || "active")
        |> Map.put("message_count", salix_conversation["message_count"] || length(messages))
@@ -3047,7 +3047,7 @@ defmodule Comma.Conversations do
              snapshot_read_opts(opts)
            ),
          true <- salix_conversation["kind"] == "agent_task",
-         {:ok, refreshed} <- project_binding_from_salix(binding, salix_conversation),
+         {:ok, refreshed} <- project_binding_from_salix(binding, salix_conversation, opts[:user]),
          {:ok, [refreshed]} <- put_task_loops([refreshed], workspace, opts) do
       {:ok,
        refreshed
@@ -3765,7 +3765,7 @@ defmodule Comma.Conversations do
 
   def visible_reply_response_identity(_identity), do: nil
 
-  defp project_binding_from_salix(binding, salix_conversation) do
+  defp project_binding_from_salix(binding, salix_conversation, user) do
     if salix_conversation["kind"] == binding["kind"] do
       refreshed_at = now()
 
@@ -3775,7 +3775,7 @@ defmodule Comma.Conversations do
          "title",
          normalize_user_chat_title(
            binding["kind"],
-           salix_conversation["title"] || binding["title"] || default_title(binding)
+           salix_conversation["title"] || binding["title"] || default_title(binding, user)
          )
        )
        |> Map.put("status", projected_status(binding, salix_conversation))
@@ -3800,8 +3800,10 @@ defmodule Comma.Conversations do
     )
   end
 
-  defp default_title(%{"kind" => "agent_task"}), do: "Task"
-  defp default_title(_binding), do: "聊天"
+  defp default_title(%{"kind" => "agent_task"}, _), do: "Task"
+
+  defp default_title(_binding, user),
+    do: if(Comma.Locale.zh?(Comma.Locale.resolve(user, nil)), do: "聊天", else: "Chat")
 
   defp normalize_user_chat_title("user_chat", title) when is_binary(title) do
     if String.downcase(String.trim(title)) == "bridge chat", do: "Comma", else: title

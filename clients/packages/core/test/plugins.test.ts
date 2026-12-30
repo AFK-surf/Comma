@@ -297,6 +297,40 @@ describe("the plugin catalog", () => {
     );
   });
 
+  it("groups both China Services names and keeps custom categories distinct", async () => {
+    const t = setup();
+    const names = [
+      "中国服务",
+      "China Services",
+      "Design",
+      "Compute",
+      "Developer",
+      "Integrations",
+      "其他",
+      "更多",
+      "Mac",
+    ];
+    t.api.on("GET", catalogPath, {
+      data: names.map((category, i) => plugin(`example-${i}`, { category })),
+    });
+    t.core.observeSession(signedIn());
+    const shown = t.watch<PluginsValue>({ topic: "plugins", workspace: WS });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({
+      status: "ready",
+      categories: [
+        { id: "china-services", plugins: ["example-0", "example-1"] },
+        { id: "design" },
+        { id: "compute" },
+        { id: "developer" },
+        { id: "integrations", name: null },
+        { id: "custom-" + encodeURIComponent("其他"), name: "其他" },
+        { id: "custom-" + encodeURIComponent("更多"), name: "更多" },
+        { id: "mac" },
+      ],
+    });
+  });
+
   it("says why a first read failed, and reads again every 10 s until it can", async () => {
     const t = setup();
     t.api.on("GET", catalogPath, json(503, { error: "upstream_unavailable" }));

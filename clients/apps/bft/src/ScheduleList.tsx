@@ -22,6 +22,7 @@ import {
   BftApiError,
   scheduleSources,
   taskScheduleIntervalUnits,
+  type BftMissingPresetLoop,
   type BftSwarmSchedule,
 } from "./api";
 import { formatRelative, formatZonedDateTime } from "./format";
@@ -51,6 +52,7 @@ import {
 import { FormDialog, TextField, useConfirm, useWrite } from "./settingsForm";
 
 const t = messages.swarmTasks;
+const emptyMissingPresets: BftMissingPresetLoop[] = [];
 
 /** One listed schedule, with its Agent Swarm and whether the viewer manages it. */
 export type ScheduleRow = BftSwarmSchedule & {
@@ -66,6 +68,12 @@ const settle = (error: unknown) => {
     (error.code === "schedule_not_found" || error.code === "loop_not_found")
   )
     return;
+  throw error;
+};
+
+// A preset already restored elsewhere: hide the entry and refresh the list.
+const settlePresetRestore = (error: unknown) => {
+  if (error instanceof BftApiError && error.code === "preset_already_exists") return;
   throw error;
 };
 
@@ -140,12 +148,14 @@ function CreatorCell({
 export function ScheduleList({
   org,
   rows,
+  missingPresets = emptyMissingPresets,
   showSwarm = false,
   onChanged,
   footer,
 }: {
   org: string;
   rows: ScheduleRow[];
+  missingPresets?: BftMissingPresetLoop[];
   showSwarm?: boolean;
   onChanged: () => void;
   footer?: React.ReactNode;
@@ -156,7 +166,12 @@ export function ScheduleList({
   const [expanded, setExpanded] = useState<string>();
   const confirm = useConfirm();
   const [editing, setEditing] = useState<ScheduleRow>();
+  const [settledPresets, setSettledPresets] = useState<string[]>([]);
   const write = useWrite();
+
+  useEffect(() => {
+    setSettledPresets((current) => (current.length === 0 ? current : []));
+  }, [missingPresets]);
 
   const summary = useMemo(() => summarizeSchedules(rows), [rows]);
   const creators = useMemo(() => scheduleCreators(rows, unnamed), [rows]);
@@ -184,6 +199,15 @@ export function ScheduleList({
 
   const isFiltered = hasActiveScheduleFilters(filters, swarm);
   const groups = useMemo(() => groupSchedules(shown), [shown]);
+  const visibleMissingPresets = useMemo(
+    () =>
+      missingPresets.filter(
+        (preset) =>
+          (swarm === allSchedules || preset.project === swarm) &&
+          !settledPresets.includes(`${preset.project}:${preset.key}`)
+      ),
+    [missingPresets, swarm, settledPresets]
+  );
   const colCount = manage ? 5 : 4;
 
   // Status tabs embed live counts directly, ordered by operational urgency:
@@ -435,6 +459,55 @@ export function ScheduleList({
             ))}
           </table>
         )}
+
+        {visibleMissingPresets.length > 0 ? (
+          <div className="bft-sched-missing-presets">
+            {visibleMissingPresets.map((preset) => (
+              <div
+                className="bft-sched-missing-preset-row"
+                key={`${preset.project}:${preset.key}`}
+              >
+                <div className="bft-sched-missing-preset-meta">
+                  <span
+                    aria-hidden="true"
+                    className="bft-sched-dot"
+                    data-tone="muted"
+                  />
+                  <span className="bft-sched-missing-preset-name">{preset.name}</span>
+                  {preset.recurrence ? (
+                    <span className="bft-sched-sub">· {preset.recurrence}</span>
+                  ) : null}
+                  {showSwarm && preset.swarm_name ? (
+                    <span className="bft-sched-sub">· {preset.swarm_name}</span>
+                  ) : null}
+                  <span className="bft-sched-sub">· {t.presetOff}</span>
+                </div>
+                <Button
+                  hierarchy="secondary-gray"
+                  isDisabled={write.busy}
+                  onPress={() => {
+                    const presetId = `${preset.project}:${preset.key}`;
+                    return write.run(
+                      () =>
+                        api
+                          .restorePresetLoop(org, preset.project, preset.key)
+                          .then(() => undefined, settlePresetRestore),
+                      () => {
+                        setSettledPresets((current) =>
+                          current.includes(presetId) ? current : [...current, presetId]
+                        );
+                        onChanged();
+                      }
+                    );
+                  }}
+                  size="small"
+                >
+                  {t.restoreDefault}
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : null}
 
         {footer}
       </div>

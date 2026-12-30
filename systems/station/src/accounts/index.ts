@@ -731,7 +731,8 @@ export class Accounts {
     const endpoint = typeof given === "string" ? serverAddress(given, protocol) : undefined;
     if (endpoint === undefined) throw new Refusal(400, tr(lang, "station.profile.addressNeeded"), "invalid_endpoint");
     const had = this.profile(id);
-    const key = typeof givenKey === "string" ? givenKey.trim() : had ? keyOf(had) : "";
+    const sameEndpoint = had !== undefined && had.endpoint === endpoint;
+    const key = typeof givenKey === "string" ? givenKey.trim() : sameEndpoint ? keyOf(had) : "";
     const via: Via = { provider: "custom", endpoint, protocol };
     // Its models are read from the OpenAI-style list every such server has under /v1 (Ollama, LM Studio, CLIProxyAPI,
     // LiteLLM), with a bearer key: asked with Anthropic's headers, a proxy answers with a catalog of its own.
@@ -1310,6 +1311,7 @@ export class Accounts {
     }
     const views: Json[] = [];
     for (const p of list) {
+      if (installed !== null && p.id.startsWith("local-model-") && p.models.length === 0 && !p.model) continue;
       const keptRuntimes = installed !== null ? p.runtimes.filter((rt) => installed.has(rt)) : p.runtimes;
       if (installed !== null && keptRuntimes.length === 0) continue;
       const runtime = installed !== null ? (keptRuntimes.includes(p.runtime) ? p.runtime : keptRuntimes[0]!) : p.runtime;

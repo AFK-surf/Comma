@@ -265,18 +265,25 @@ export function RouterThreadPane({
     ownTurnsOnly: true,
     workspaceId: target.workspaceId,
   });
-  const [floatingBrowser, setFloatingBrowser] = useState<
-    { agentId: string; sessionId: string } | undefined
+  const [threadBrowser, setThreadBrowser] = useState<
+    { agentId: string; sessionId: string; place: "inline" | "floating" } | undefined
   >(undefined);
+  const threadBrowserKey =
+    threadBrowser && target.workspaceId
+      ? agentBrowserId(target.workspaceId, {
+          agent_id: threadBrowser.agentId,
+          session_id: threadBrowser.sessionId,
+        })
+      : undefined;
   const threadBrowserPanelId = useId();
   const browserRequestContext = useMemo<AgentBrowserRequestContextValue>(
     () => ({
-      browserOpen: floatingBrowser !== undefined,
+      browserOpen: threadBrowser !== undefined,
       onOpenBrowser: target.workspaceId
-        ? (browserTarget) => setFloatingBrowser(browserTarget)
+        ? (browserTarget) => setThreadBrowser({ ...browserTarget, place: "inline" })
         : undefined,
     }),
-    [floatingBrowser, target.workspaceId]
+    [threadBrowser, target.workspaceId]
   );
   const replyCount = Math.max(summary?.replyCount ?? 0, thread.length - (root ? 1 : 0));
 
@@ -751,6 +758,40 @@ export function RouterThreadPane({
                               {tail.node}
                             </div>
                           ))}
+                          {threadBrowser?.place === "inline" && target.workspaceId ? (
+                            <div
+                              className="comma-router-thread-row comma-agent-browser-inline"
+                              data-testid="router-thread-browser-inline"
+                            >
+                              <AgentBrowserPanel
+                                key={threadBrowserKey}
+                                binding={{
+                                  agent_id: threadBrowser.agentId,
+                                  busy: false,
+                                  control: "handoff_pending",
+                                  session_id: threadBrowser.sessionId,
+                                  status: "ready",
+                                  updated_at: "",
+                                }}
+                                canDock={false}
+                                canHide
+                                id={threadBrowserPanelId}
+                                onClosed={() => setThreadBrowser(undefined)}
+                                onPlace={(next) => {
+                                  if (next === "closed") {
+                                    setThreadBrowser(undefined);
+                                  } else if (next === "floating") {
+                                    setThreadBrowser((cur) =>
+                                      cur ? { ...cur, place: "floating" } : undefined
+                                    );
+                                  }
+                                }}
+                                onRefresh={() => undefined}
+                                place="inline"
+                                workspaceId={target.workspaceId}
+                              />
+                            </div>
+                          ) : null}
                         </div>
                       </AgentBrowserRequestContext.Provider>
                     </AgentRequestCardsContext.Provider>
@@ -777,27 +818,27 @@ export function RouterThreadPane({
           value={draft.text}
         />
       </div>
-      {floatingBrowser && target.workspaceId ? (
-        <FloatingAgentBrowser
-          area={paneRef}
-          browserKey={agentBrowserId(target.workspaceId, {
-            agent_id: floatingBrowser.agentId,
-            session_id: floatingBrowser.sessionId,
-          })}
-        >
+      {threadBrowser?.place === "floating" && target.workspaceId ? (
+        <FloatingAgentBrowser area={paneRef} browserKey={threadBrowserKey}>
           <AgentBrowserPanel
+            key={threadBrowserKey}
             binding={{
-              agent_id: floatingBrowser.agentId,
+              agent_id: threadBrowser.agentId,
               busy: false,
               control: "handoff_pending",
-              session_id: floatingBrowser.sessionId,
+              session_id: threadBrowser.sessionId,
               status: "ready",
               updated_at: "",
             }}
             canDock={false}
             id={threadBrowserPanelId}
+            onClosed={() => setThreadBrowser(undefined)}
             onPlace={(next) => {
-              if (next === "closed") setFloatingBrowser(undefined);
+              if (next === "closed") {
+                setThreadBrowser((cur) =>
+                  cur ? { ...cur, place: "inline" } : undefined
+                );
+              }
             }}
             onRefresh={() => undefined}
             place="floating"

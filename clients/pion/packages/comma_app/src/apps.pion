@@ -624,6 +624,7 @@ pub fn apps_page(parent : view::View, f : Frame) -> Unit {
         }, keeps=true, keeps_max=app_tabs_kept)
       },
       resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
+      max_width=fn() { m.max_sidebar_width() },
     )
   })
   app_link_page(parent, m)

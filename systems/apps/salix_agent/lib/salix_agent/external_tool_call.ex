@@ -445,6 +445,11 @@ defmodule SalixAgent.ExternalToolCall do
       visible_reply_phase: :clean,
       visible_reply_guard: :clean
     }
+    |> SalixAgent.RoundConfig.put_activation_target_widget_ids(
+      %{trusted_origins: origins},
+      ids,
+      role: config.role
+    )
     |> then(fn ctx ->
       if Keyword.get(opts, :source_message_ids_truncated, false),
         do: Map.put(ctx, :source_message_ids_truncated, true),

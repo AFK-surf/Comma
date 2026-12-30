@@ -11,10 +11,11 @@ defmodule BridgeForTeams.OrgCreationInvites do
 
   alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.Repo
-  alias BridgeForTeams.Schema.OrgCreationInvite
+  alias BridgeForTeams.Schema.{Organization, OrgCreationInvite, OrgMembership}
   alias BridgeForTeams.{Accounts, Memberships, Observability, Orgs}
 
   @default_ttl_seconds 30 * 24 * 60 * 60
+  @manageable_roles ["owner", "admin"]
 
   @doc """
   Create a one-time invite code for org/account bootstrap.
@@ -96,6 +97,100 @@ defmodule BridgeForTeams.OrgCreationInvites do
 
   def get_redeemable_invite(_code), do: {:error, :invalid_invite_code}
 
+  @doc """
+  Returns the current slug of the active organization created by `user_id` via
+  an org creation invite, provided `user_id` still holds an `"owner"` or `"admin"`
+  membership in that organization.
+
+  When `requested_org_slug` is a non-empty string, only the active organization
+  with that current slug is checked. Otherwise, the user's most recently redeemed
+  active manageable invite organization is returned.
+
+  Options:
+
+    * `:auth_session` - optional session map/struct. When it carries a
+      `sso_org_id`, matching is restricted to that organization.
+  """
+  @spec redeemed_org_slug_for_user(Ecto.UUID.t(), String.t() | nil, keyword()) ::
+          {:ok, String.t()} | :error
+  def redeemed_org_slug_for_user(user_id, requested_org_slug \\ nil, opts \\ [])
+
+  def redeemed_org_slug_for_user(user_id, requested_org_slug, opts)
+      when is_binary(user_id) and is_binary(requested_org_slug) do
+    case String.trim(requested_org_slug) do
+      "" ->
+        redeemed_org_slug_for_user(user_id, nil, opts)
+
+      slug ->
+        sso_org_id = session_sso_org_id(opts)
+
+        from(o in Organization,
+          as: :org,
+          join: m in OrgMembership,
+          on:
+            m.org_id == o.id and
+              m.user_id == ^user_id and
+              m.role in @manageable_roles,
+          join: i in OrgCreationInvite,
+          on:
+            i.used_org_id == o.id and
+              i.used_by_user_id == ^user_id and
+              not is_nil(i.used_at),
+          where: o.slug == ^slug and o.status == "active",
+          select: o.slug,
+          limit: 1
+        )
+        |> maybe_filter_sso_org(sso_org_id)
+        |> Repo.one()
+        |> case do
+          matched_slug when is_binary(matched_slug) -> {:ok, matched_slug}
+          nil -> :error
+        end
+    end
+  end
+
+  def redeemed_org_slug_for_user(user_id, nil, opts) when is_binary(user_id) do
+    sso_org_id = session_sso_org_id(opts)
+
+    from(m in OrgMembership,
+      join: o in Organization,
+      as: :org,
+      on: o.id == m.org_id,
+      join: i in OrgCreationInvite,
+      on:
+        i.used_org_id == o.id and
+          i.used_by_user_id == ^user_id and
+          not is_nil(i.used_at),
+      where: m.user_id == ^user_id and m.role in @manageable_roles and o.status == "active",
+      order_by: [desc: i.used_at, desc: i.id],
+      limit: 1,
+      select: o.slug
+    )
+    |> maybe_filter_sso_org(sso_org_id)
+    |> Repo.one()
+    |> case do
+      matched_slug when is_binary(matched_slug) -> {:ok, matched_slug}
+      nil -> :error
+    end
+  end
+
+  def redeemed_org_slug_for_user(_user_id, _requested_org_slug, _opts), do: :error
+
+  defp session_sso_org_id(opts) when is_list(opts) do
+    case Keyword.get(opts, :auth_session) do
+      %{sso_org_id: id} when is_binary(id) -> id
+      _ -> nil
+    end
+  end
+
+  defp session_sso_org_id(_opts), do: nil
+
+  defp maybe_filter_sso_org(query, sso_org_id) when is_binary(sso_org_id) do
+    where(query, [org: o], o.id == ^sso_org_id)
+  end
+
+  defp maybe_filter_sso_org(query, _sso_org_id), do: query
+
   defp fetch_redeemable_invite(code) do
     code
     |> code_hash()
@@ -104,8 +199,9 @@ defmodule BridgeForTeams.OrgCreationInvites do
 
   defp fetch_redeemable_invite_by_hash(hash) do
     query =
-      from i in OrgCreationInvite,
+      from(i in OrgCreationInvite,
         where: i.code_hash == ^hash
+      )
 
     case Repo.one(query) do
       nil -> {:error, :invalid_invite_code}
@@ -116,9 +212,10 @@ defmodule BridgeForTeams.OrgCreationInvites do
 
   defp fetch_redeemable_invite_by_hash_for_update(hash) do
     query =
-      from i in OrgCreationInvite,
+      from(i in OrgCreationInvite,
         where: i.code_hash == ^hash,
         lock: "FOR UPDATE"
+      )
 
     case Repo.one(query) do
       nil -> {:error, :invalid_invite_code}

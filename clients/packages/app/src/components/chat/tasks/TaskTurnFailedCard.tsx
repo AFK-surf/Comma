@@ -22,18 +22,47 @@ const SWITCHABLE_REASONS = new Set<ChatTurnFailure["reason"]>([
   "other",
 ]);
 
+const NON_SWITCHABLE_CODES = new Set<string>([
+  "worker_insufficient_credits",
+  "worker_account_inactive",
+  "worker_missing_account",
+]);
+
 type UpdatePhase =
   | { status: "idle" }
   | { status: "updating"; progress?: string | undefined; percent?: number | undefined }
   | { status: "done"; version?: string | undefined }
   | { status: "failed"; message: string };
 
-function failureTitle(
+export function turnFailureTitle(
   messages: ReturnType<typeof useCommaMessages>,
   failure: ChatTurnFailure
 ): string {
-  if (failure.code === CLAUDE_CODE_VERSION_TOO_OLD) {
-    return messages.task_turn_failed_claude_outdated_title();
+  switch (failure.code) {
+    case CLAUDE_CODE_VERSION_TOO_OLD:
+      return messages.task_turn_failed_claude_outdated_title();
+    case "worker_rate_limit":
+      return messages.task_turn_failed_rate_limit_title();
+    case "worker_model_failed":
+    case "worker_timeout":
+    case "worker_timeout_producing":
+      return messages.task_turn_failed_model_title();
+    case "worker_guard_parked":
+      return messages.task_turn_failed_no_result_title();
+    case "worker_model_unavailable":
+      return messages.chat_model_unavailable_title();
+    case "worker_quota_exhausted":
+      return messages.billing_subscription_limit_title();
+    case "worker_provider_quota_exhausted":
+      return messages.billing_provider_quota_title();
+    case "worker_subscription_auth":
+    case "worker_account_inactive":
+    case "worker_missing_account":
+      return messages.task_turn_failed_auth_title();
+    case "worker_insufficient_credits":
+      return messages.billing_out_of_credits_title();
+    default:
+      break;
   }
   switch (failure.reason) {
     case "auth":
@@ -48,6 +77,46 @@ function failureTitle(
       return messages.task_turn_failed_no_result_title();
     default:
       return messages.task_turn_failed_title();
+  }
+}
+
+export function turnFailureDetail(
+  messages: ReturnType<typeof useCommaMessages>,
+  failure: ChatTurnFailure
+): string {
+  switch (failure.code) {
+    case "worker_rate_limit":
+    case "worker_model_failed":
+      return failure.error
+        ? messages.task_turn_failed_model_detail_with_cause({ cause: failure.error })
+        : messages.task_turn_failed_model_detail();
+    case "worker_timeout":
+      return messages.task_turn_failed_timeout_detail();
+    case "worker_timeout_producing":
+      return messages.task_turn_failed_timeout_producing_detail();
+    case "worker_guard_parked":
+      return messages.task_turn_failed_guard_detail();
+    case "worker_model_unavailable":
+      return messages.chat_model_unavailable_detail();
+    case "worker_quota_exhausted":
+      return messages.billing_subscription_limit_detail();
+    case "worker_provider_quota_exhausted":
+      return messages.billing_provider_quota_detail();
+    case "worker_subscription_auth":
+      return messages.chat_issue_subscription_sign_in();
+    case "worker_insufficient_credits":
+      return messages.billing_out_of_credits_detail();
+    case "worker_account_inactive":
+      return messages.chat_billing_account_inactive();
+    case "worker_missing_account":
+      return messages.chat_billing_account_missing();
+    default:
+      return (
+        failure.error ||
+        (failure.reason === "no_result"
+          ? messages.task_turn_failed_no_result_detail()
+          : "")
+      );
   }
 }
 
@@ -99,17 +168,14 @@ export function TaskTurnFailedCard({ message }: { message: ChatMessage }) {
   const canSwitch =
     standing &&
     context?.openSwitch !== undefined &&
+    !(failure.code && NON_SWITCHABLE_CODES.has(failure.code)) &&
     (claudeOutdated || SWITCHABLE_REASONS.has(failure.reason));
   // When in-app update is unavailable (e.g. sandbox) or fails, reveal the copy fallback.
   const showCopyUpdate =
     standing && claudeOutdated && (!canUpdateInApp || updatePhase.status === "failed");
   const showUpdateButton = canUpdateInApp && updatePhase.status !== "done";
   const hasActions = showUpdateButton || showCopyUpdate || canSwitch;
-  const detail =
-    failure.error ||
-    (failure.reason === "no_result"
-      ? messages.task_turn_failed_no_result_detail()
-      : "");
+  const detail = turnFailureDetail(messages, failure);
 
   const applyUpdateItem = (
     station: string,
@@ -229,7 +295,7 @@ export function TaskTurnFailedCard({ message }: { message: ChatMessage }) {
       <CircleXIcon aria-hidden className="comma-chat-notice-card-icon" />
       <div className="comma-chat-notice-card-content">
         <span className="comma-chat-notice-card-copy">
-          {failureTitle(messages, failure)}
+          {turnFailureTitle(messages, failure)}
         </span>
         {detail ? (
           <span className="comma-chat-notice-card-detail">{detail}</span>

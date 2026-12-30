@@ -115,6 +115,8 @@ test("the repository's workflows: Station gates a station change, and station te
   assert.equal(triggers(["systems/station/test/foo.test.ts"], staging), false);
   assert.equal(triggers(["systems/station/test/fixtures/a.json", "systems/station/src/b.test.ts"], staging), false);
   assert.equal(triggers(["systems/station/test/foo.test.ts", "systems/station/src/foo.ts"], staging), true);
+  assert.deepEqual(real(["systems/station/native/qcc-driver/src/qcc_win_hooks.hpp"]), [STATION]);
+  assert.equal(triggers(["systems/station/native/qcc-driver/src/qcc_win_hooks.hpp"], staging), true);
 });
 
 test("a rename's old path counts", () => {

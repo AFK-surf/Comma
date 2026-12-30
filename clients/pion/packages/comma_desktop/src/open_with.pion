@@ -8,6 +8,9 @@ extern "C" fn comma_open_with_apps(name : Ptr, is_path : Int, out_len : Ptr) -> 
 extern "C" fn comma_open_with_start(id : Int, path : Ptr, app : Ptr) -> Int
 extern "C" fn comma_open_with_answer(id : Ptr) -> Int
 extern "C" fn comma_open_with_icon(app : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_open_with_icon_state() -> Int64
+extern "C" fn comma_open_with_icon_rev() -> Int64
+extern "C" fn comma_open_with_icon_pending() -> Int
 extern "C" fn comma_open_with_free(p : Ptr) -> Unit
 
 ///|
@@ -33,8 +36,10 @@ pub fn system_open_with_apps(name : String, saved~ : Bool = false) -> Array[Open
 }
 
 ///|
-/// Application `app`'s own icon (an id `system_open_with_apps` gave) as a PNG 48 pixels a side, as Finder shows it;
-/// empty where the system has none to give (every system but macOS). On the main thread only: empty on any other.
+/// Application `app`'s own icon (an id `system_open_with_apps` gave) as a PNG 48 pixels a side: on macOS as Finder
+/// shows it (main thread only; empty on any other); on Windows from the in-memory Shell/WIC cache warmed off the UI
+/// thread when apps are listed or on first lookup (empty while warming or when unavailable so the UI never blocks);
+/// empty elsewhere.
 pub fn system_open_with_icon(app : String) -> Bytes {
   let lb = unsafe { ptr_alloc(8L) }
   unsafe { ptr_write_i64(lb, 0L, 0L) }
@@ -47,6 +52,30 @@ pub fn system_open_with_icon(app : String) -> Bytes {
   let png = if n > 0L { unsafe { bytes_from_ptr(p, n.to_int()) } } else { Bytes::new(0) }
   unsafe { comma_open_with_free(p) }
   png
+}
+
+///|
+/// Single-lock atomic snapshot of `(rev, pending)` for Windows background icon extraction (bit 0 = pending,
+/// upper 63 bits = monotonic rev); always `(0L, false)` on macOS and Linux.
+pub fn system_open_with_icon_state() -> (Int64, Bool) {
+  let raw = unsafe { comma_open_with_icon_state() }
+  let pending = (raw & 1L) != 0L
+  let rev = (raw >> 1) & 0x7FFFFFFFFFFFFFFFL
+  (rev, pending)
+}
+
+///|
+/// Monotonic revision incremented whenever a background Windows Shell/WIC worker publishes a new or updated
+/// application icon into the in-memory cache; always 0 on macOS and Linux.
+pub fn system_open_with_icon_rev() -> Int64 {
+  unsafe { comma_open_with_icon_rev() }
+}
+
+///|
+/// Whether the Windows background icon worker still has queued or in-flight extractions; always false on macOS and
+/// Linux.
+pub fn system_open_with_icon_pending() -> Bool {
+  unsafe { comma_open_with_icon_pending() } != 0
 }
 
 ///|

@@ -1,0 +1,1059 @@
+///| AirDrop HTTP/1.1 Receiver (`/Discover`, `/Ask`, `/Upload`).
+///| Enforces:
+///| - Header validation BEFORE `100 Continue` (rejects CL+TE smuggling, 415 bad media type,
+///|   413 oversized CL, 403 unauthorized with terminal close).
+///| - Cross-connection `/Upload` authorization bound to `(peer_identity, transfer_id)`
+///|   (4-slot cap, single-use atomic consume, no 1024 history table; same-connection fallback
+///|   only when `TransferID` header is omitted).
+///| - Unified monotonic clock 25s approval timeout and 5min transfer timeout.
+///| - `dvzip` early stop ONLY for approved chunked dvzip once `cpio::StreamReader::trailer_reached()`.
+///| - Single-pass AppleDouble discard, `NSIRD_AirDrop_*` unwrap, 1:1 manifest check, `0700` staging cleanup.
+
+import "bplist"
+import "cpio"
+import "flate"
+import "http1"
+
+pub struct ReceiverConfig {
+  pub display_name : String
+  pub model_name : String
+  pub recv_dir : String
+  pub id_dir : String
+  pub max_upload_bytes : Int64
+  pub approval_timeout_ms : Int64
+  pub transfer_timeout_ms : Int64
+  pub idle_timeout_ms : Int64
+  pub dvzip_tail_idle_ms : Int64
+}
+
+pub fn ReceiverConfig::default(display_name : String, recv_dir : String, id_dir : String) -> ReceiverConfig {
+  ReceiverConfig::{
+    display_name: display_name,
+    model_name: "Comma",
+    recv_dir: recv_dir,
+    id_dir: id_dir,
+    max_upload_bytes: MAX_UPLOAD_BYTES,
+    approval_timeout_ms: APPROVAL_TIMEOUT_MS,
+    transfer_timeout_ms: TRANSFER_TIMEOUT_MS,
+    idle_timeout_ms: IDLE_READ_TIMEOUT_MS,
+    dvzip_tail_idle_ms: DVZIP_TAIL_IDLE_TIMEOUT_MS,
+  }
+}
+
+///| 4-slot single-use approved offer table keyed by peer identity and transfer ID.
+pub struct ApprovedOfferStore {
+  priv slots : Mutex[Array[Offer]]
+  priv transfer_timeout_ms : Int64
+}
+
+pub fn ApprovedOfferStore::new(transfer_timeout_ms : Int64) -> ApprovedOfferStore {
+  ApprovedOfferStore::{ slots: Mutex::new([]), transfer_timeout_ms: transfer_timeout_ms }
+}
+
+fn evict_expired_offers(slots : Array[Offer], now_ms : Int64, timeout_ms : Int64) -> Unit {
+  let mut i = 0
+  while i < slots.length() {
+    if now_ms - slots[i].created_at_ms >= timeout_ms {
+      let _ = slots.remove(i)
+    } else {
+      i = i + 1
+    }
+  }
+}
+
+pub fn ApprovedOfferStore::active_count(self : ApprovedOfferStore, now_ms : Int64) -> Int {
+  self.slots.with_lock(fn(slots) {
+    evict_expired_offers(slots, now_ms, self.transfer_timeout_ms)
+    slots.length()
+  })
+}
+
+pub fn ApprovedOfferStore::insert(
+  self : ApprovedOfferStore,
+  offer : Offer,
+  now_ms : Int64,
+) -> Result[Unit, AirDropError] {
+  self.slots.with_lock(fn(slots) -> Result[Unit, AirDropError] {
+    evict_expired_offers(slots, now_ms, self.transfer_timeout_ms)
+    if slots.length() >= MAX_APPROVED_OFFERS {
+      return Err(AirDropError::Unauthorized)
+    }
+    slots.push(offer)
+    Ok(())
+  })
+}
+
+///| Atomically consume the approved offer bound to `(peer_cert_sha256, transfer_id)`.
+pub fn ApprovedOfferStore::take(
+  self : ApprovedOfferStore,
+  peer_cert_sha256 : String,
+  transfer_id : String,
+  now_ms : Int64,
+) -> Option[Offer] {
+  self.slots.with_lock(fn(slots) -> Option[Offer] {
+    evict_expired_offers(slots, now_ms, self.transfer_timeout_ms)
+    let mut i = 0
+    while i < slots.length() {
+      let o = slots[i]
+      if o.peer_cert_sha256 == peer_cert_sha256 && o.transfer_id == transfer_id {
+        let _ = slots.remove(i)
+        return Some(o)
+      }
+      i = i + 1
+    }
+    None
+  })
+}
+
+///| Atomically consume the approved offer bound to `(peer_cert_sha256, request_id)`
+///| (used when a same-connection `/Upload` omits `TransferID` for an offer stored in the shared table).
+pub fn ApprovedOfferStore::take_by_request_id(
+  self : ApprovedOfferStore,
+  peer_cert_sha256 : String,
+  request_id : String,
+  now_ms : Int64,
+) -> Option[Offer] {
+  self.slots.with_lock(fn(slots) -> Option[Offer] {
+    evict_expired_offers(slots, now_ms, self.transfer_timeout_ms)
+    let mut i = 0
+    while i < slots.length() {
+      let o = slots[i]
+      if o.peer_cert_sha256 == peer_cert_sha256 && o.request_id == request_id {
+        let _ = slots.remove(i)
+        return Some(o)
+      }
+      i = i + 1
+    }
+    None
+  })
+}
+
+enum ConnOffer {
+  SharedRef(String)
+  LocalOnly(Offer)
+}
+
+pub struct AirDropReceiver {
+  pub config : ReceiverConfig
+  pub ports : AirDropPorts
+  pub approved : ApprovedOfferStore
+  priv pending_approvals : Mutex[Int]
+}
+
+///| Shared approval state for all connections accepted by one listener.
+pub struct ReceiverApprovals {
+  priv approved : ApprovedOfferStore
+  priv pending : Mutex[Int]
+}
+
+pub fn ReceiverApprovals::new(transfer_timeout_ms : Int64) -> ReceiverApprovals {
+  ReceiverApprovals::{ approved: ApprovedOfferStore::new(transfer_timeout_ms), pending: Mutex::new(0) }
+}
+
+pub fn AirDropReceiver::new(config : ReceiverConfig, ports : AirDropPorts) -> AirDropReceiver {
+  AirDropReceiver::with_approvals(config, ports, ReceiverApprovals::new(config.transfer_timeout_ms))
+}
+
+pub fn AirDropReceiver::with_approvals(
+  config : ReceiverConfig, ports : AirDropPorts, approvals : ReceiverApprovals,
+) -> AirDropReceiver {
+  AirDropReceiver::{ config, ports, approved: approvals.approved, pending_approvals: approvals.pending }
+}
+
+fn plist_get_string(dict : bplist::PlistValue, key : String) -> Option[String] {
+  match bplist::dict_get(dict, key) {
+    Some(bplist::PlistValue::String(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn plist_get_bool(dict : bplist::PlistValue, key : String) -> Option[Bool] {
+  match bplist::dict_get(dict, key) {
+    Some(bplist::PlistValue::Bool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn plist_get_int64(dict : bplist::PlistValue, key : String) -> Option[Int64] {
+  match bplist::dict_get(dict, key) {
+    Some(bplist::PlistValue::Int(n)) => Some(n)
+    Some(bplist::PlistValue::UInt(u)) => Some(u.to_int64())
+    _ => None
+  }
+}
+
+fn parse_transfer_id(dict : bplist::PlistValue) -> String {
+  match bplist::dict_get(dict, "TransferID") {
+    Some(bplist::PlistValue::String(s)) => s
+    Some(bplist::PlistValue::Dict(entries)) =>
+      match plist_get_string(bplist::PlistValue::Dict(entries), "id") {
+        Some(s) => s
+        None => ""
+      }
+    _ => ""
+  }
+}
+
+fn parse_ask_request(
+  body : Bytes,
+  request_id : String,
+  peer_cert_sha256 : String,
+  now_ms : Int64,
+) -> Result[Offer, AirDropError] {
+  let limits = bplist::Limits::{
+    max_input_bytes: MAX_CONTROL_BODY_BYTES,
+    max_depth: 64,
+    max_nodes: 1000000,
+    max_decoded_bytes: 64 * 1024 * 1024,
+  }
+  let root = match bplist::decode_with_limits(body, limits) {
+    Ok(v) => v
+    Err(e) => return Err(AirDropError::InvalidProtocol("invalid Ask bplist: " + e.to_string()))
+  }
+  match root {
+    bplist::PlistValue::Dict(_) => ()
+    _ => return Err(AirDropError::InvalidProtocol("Ask body must be a bplist dict"))
+  }
+  let sender_name = match plist_get_string(root, "SenderComputerName") {
+    Some(s) => s
+    None => ""
+  }
+  let sender_model = match plist_get_string(root, "SenderModelName") {
+    Some(s) => s
+    None => ""
+  }
+  let sender_id = match plist_get_string(root, "SenderID") {
+    Some(s) => s
+    None => ""
+  }
+  let bundle_id = match plist_get_string(root, "BundleID") {
+    Some(s) => s
+    None => ""
+  }
+  let transfer_id = parse_transfer_id(root)
+
+  let files : Array[AskFileItem] = []
+  match bplist::dict_get(root, "Files") {
+    Some(bplist::PlistValue::Array(arr)) => {
+      for item in arr {
+        match item {
+          bplist::PlistValue::Dict(_) => ()
+          _ => return Err(AirDropError::InvalidProtocol("Files entry must be a dict"))
+        }
+        let file_name = match plist_get_string(item, "FileName") {
+          Some(s) => {
+            if !is_safe_component(s) {
+              return Err(AirDropError::InvalidProtocol("unsafe FileName: " + s))
+            }
+            s
+          }
+          None => return Err(AirDropError::InvalidProtocol("Files entry missing FileName"))
+        }
+        let file_bom_path = match plist_get_string(item, "FileBomPath") {
+          Some(s) => normalize_safe_rel_path(s)?
+          None => file_name
+        }
+        let is_dir = match plist_get_bool(item, "FileIsDirectory") {
+          Some(b) => b
+          None => false
+        }
+        let file_size = match plist_get_int64(item, "FileSize") {
+          Some(n) => {
+            if n < 0L {
+              return Err(AirDropError::InvalidProtocol("negative FileSize"))
+            }
+            n
+          }
+          None => 0L
+        }
+        let file_type = match plist_get_string(item, "FileType") {
+          Some(s) => s
+          None => "public.data"
+        }
+        files.push(AskFileItem::{
+          file_name: file_name,
+          file_bom_path: file_bom_path,
+          is_directory: is_dir,
+          file_size: file_size,
+          file_type: file_type,
+        })
+      }
+    }
+    Some(_) => return Err(AirDropError::InvalidProtocol("Files field must be an array"))
+    None => ()
+  }
+
+  let links : Array[String] = []
+  match bplist::dict_get(root, "Items") {
+    Some(bplist::PlistValue::Array(arr)) => {
+      for item in arr {
+        match item {
+          bplist::PlistValue::String(s) => {
+            let valid = validate_http_url(s)?
+            links.push(valid)
+          }
+          _ => return Err(AirDropError::InvalidLink("Items entry must be a URL string"))
+        }
+      }
+    }
+    Some(_) => return Err(AirDropError::InvalidLink("Items field must be an array"))
+    None => ()
+  }
+
+  let total_items = files.length() + links.length()
+  if total_items == 0 || total_items > MAX_ITEMS_PER_OFFER {
+    return Err(AirDropError::InvalidProtocol("Ask item count out of range (1..50)"))
+  }
+
+  Ok(Offer::{
+    request_id: request_id,
+    transfer_id: transfer_id,
+    peer_cert_sha256: peer_cert_sha256,
+    sender_name: sender_name,
+    sender_model: sender_model,
+    sender_id: sender_id,
+    bundle_id: bundle_id,
+    files: files.to_imm(),
+    links: links.to_imm(),
+    created_at_ms: now_ms,
+  })
+}
+
+fn parse_decimal_int64(s : String) -> Option[Int64] {
+  let len = s.length()
+  if len == 0 {
+    return None
+  }
+  let mut acc = 0L
+  let mut i = 0
+  while i < len {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    let digit = (c - 48).to_int64()
+    if acc > (9223372036854775807L - digit) / 10L {
+      return None
+    }
+    acc = acc * 10L + digit
+    i = i + 1
+  }
+  Some(acc)
+}
+
+fn request_wants_close(req : http1::Request) -> Bool {
+  match req.header("connection") {
+    Some(v) => ascii_lower(v) == "close"
+    None => false
+  }
+}
+
+fn declared_regular_bytes(files : Array[AskFileItem]) -> Int64 {
+  let mut total = 0L
+  for f in files {
+    if !f.is_directory && f.file_size > 0L {
+      total = total + f.file_size
+    }
+  }
+  total
+}
+
+fn status_for_error(e : AirDropError) -> Int {
+  match e {
+    AirDropError::InvalidLink(_) => 422
+    AirDropError::Unprocessable(_) => 422
+    AirDropError::InvalidProtocol(_) => 400
+    AirDropError::SizeLimitExceeded(_) => 413
+    AirDropError::UnsupportedMediaType(_) => 415
+    AirDropError::Unauthorized => 403
+    AirDropError::Declined => 401
+    _ => 500
+  }
+}
+
+///| Validate the declared control body size before acknowledging Expect.
+fn begin_control_body(conn : ConnPort, req : http1::Request) -> Bool {
+  match req.framing {
+    http1::Framing::ContentLength(cl) =>
+      if cl > MAX_CONTROL_BODY_BYTES.to_int64() {
+        let _ = send_http_response(conn, 413, None, Bytes::new(0), true)
+        return false
+      }
+    _ => ()
+  }
+  if ascii_lower(req.header("expect").unwrap_or("")) == "100-continue" {
+    return send_http_response(conn, 100, None, Bytes::new(0), false) is Ok(_)
+  }
+  true
+}
+
+///| Handle an incoming TLS connection until EOF, error, or terminal response.
+///| `approve_fn(offer, deadline_ms)` runs on the connection's worker for each `/Ask`.
+pub fn AirDropReceiver::handle_connection(
+  self : AirDropReceiver,
+  conn : ConnPort,
+  approve_fn : (Offer, Int64) -> ApprovalDecision,
+  on_event : (ReceiverEvent) -> Unit,
+) -> Unit {
+  let bconn = BufferedConn::new(conn)
+  let mut conn_offer : Option[ConnOffer] = None
+  while true {
+    let req_opt = match bconn.read_request_head(self.config.idle_timeout_ms) {
+      Ok(r) => r
+      Err(e) => {
+        let _ = send_http_response(conn, status_for_error(e), None, Bytes::new(0), true)
+        break
+      }
+    }
+    let req = match req_opt {
+      Some(r) => r
+      None => break
+    }
+    if req.method == "GET" || req.method == "HEAD" {
+      let close = request_wants_close(req)
+      let _ = send_http_response(conn, 200, None, Bytes::new(0), close)
+      if close {
+        break
+      }
+      continue
+    }
+    if req.method != "POST" {
+      let _ = send_http_response(conn, 405, None, Bytes::new(0), true)
+      break
+    }
+    if req.path == "/Discover" {
+      if !begin_control_body(conn, req) {
+        break
+      }
+      let _ = match bconn.read_bounded_body(req.framing, MAX_CONTROL_BODY_BYTES, self.config.idle_timeout_ms) {
+        Ok(b) => b
+        Err(e) => {
+          let _ = send_http_response(conn, status_for_error(e), None, Bytes::new(0), true)
+          break
+        }
+      }
+      let resp_plist = bplist::PlistValue::Dict([
+        ("ReceiverComputerName", bplist::PlistValue::String(self.config.display_name)),
+        ("ReceiverModelName", bplist::PlistValue::String(self.config.model_name)),
+        ("ReceiverMediaCapabilities", bplist::PlistValue::Data("{\"Version\":1}".to_bytes())),
+      ])
+      let encoded = match bplist::encode(resp_plist) {
+        Ok(b) => b
+        Err(_) => {
+          let _ = send_http_response(conn, 500, None, Bytes::new(0), true)
+          break
+        }
+      }
+      let close = request_wants_close(req)
+      let _ = send_http_response(conn, 200, Some("application/x-apple-binary-plist"), encoded, close)
+      if close {
+        break
+      }
+      continue
+    }
+    if req.path == "/Ask" {
+      if !begin_control_body(conn, req) {
+        break
+      }
+      let body = match bconn.read_bounded_body(req.framing, MAX_CONTROL_BODY_BYTES, self.config.idle_timeout_ms) {
+        Ok(b) => b
+        Err(e) => {
+          let _ = send_http_response(conn, status_for_error(e), None, Bytes::new(0), true)
+          break
+        }
+      }
+      let now_ms = (self.ports.clock.now_ms)()
+      let request_id = match generate_uuid_v4(self.ports.random) {
+        Ok(id) => id
+        Err(_) => {
+          let _ = send_http_response(conn, 500, None, Bytes::new(0), true)
+          break
+        }
+      }
+      let peer_fp = (conn.peer_cert_sha256)()
+      let offer = match parse_ask_request(body, request_id, peer_fp, now_ms) {
+        Ok(o) => o
+        Err(e) => {
+          let _ = send_http_response(conn, status_for_error(e), None, Bytes::new(0), true)
+          break
+        }
+      }
+      let reserved = self.pending_approvals.replace_with(fn(count) {
+        if count >= MAX_PENDING_APPROVALS { (count, false) } else { (count + 1, true) }
+      })
+      if !reserved {
+        let _ = send_http_response(conn, 403, None, Bytes::new(0), true)
+        break
+      }
+      on_event(ReceiverEvent::ApprovalRequested(
+        offer.request_id,
+        offer.sender_name,
+        offer.files.to_array(),
+        offer.links.length(),
+        offer.links.to_array(),
+      ))
+      let deadline_ms = now_ms + self.config.approval_timeout_ms
+      let decision = approve_fn(offer, deadline_ms)
+      self.pending_approvals.replace_with(fn(count) { (count - 1, ()) })
+      let after_ms = (self.ports.clock.now_ms)()
+      let accepted = match decision {
+        ApprovalDecision::Accept => after_ms <= deadline_ms
+        ApprovalDecision::Decline => false
+        ApprovalDecision::TimedOut => false
+      }
+      if !accepted {
+        let _ = send_http_response(conn, 401, None, Bytes::new(0), true)
+        break
+      }
+      // Save any links immediately as XML `.webloc` files (never open URLs).
+      if offer.links.length() > 0 {
+        let saved_links : Array[String] = []
+        let mut idx = 0
+        let mut link_err : Option[AirDropError] = None
+        for link in offer.links.to_array() {
+          let tok = offer.request_id + "-" + idx.to_string()
+          match save_webloc_file(self.config.recv_dir, link, tok) {
+            Ok(p) => saved_links.push(p)
+            Err(e) => {
+              link_err = Some(e)
+              break
+            }
+          }
+          idx = idx + 1
+        }
+        match link_err {
+          Some(e) => {
+            on_event(ReceiverEvent::TransferFailed(offer.request_id, e.to_string()))
+            let _ = send_http_response(conn, status_for_error(e), None, Bytes::new(0), true)
+            break
+          }
+          None => on_event(ReceiverEvent::TransferSaved(offer.request_id, saved_links, offer.files.length() == 0))
+        }
+      }
+      // Store an approval under its peer identity and transfer ID (four slots).
+      if offer.files.length() > 0 {
+        let stored_offer = Offer::{
+          request_id: offer.request_id,
+          transfer_id: offer.transfer_id,
+          peer_cert_sha256: offer.peer_cert_sha256,
+          sender_name: offer.sender_name,
+          sender_model: offer.sender_model,
+          sender_id: offer.sender_id,
+          bundle_id: offer.bundle_id,
+          files: offer.files,
+          links: offer.links,
+          created_at_ms: after_ms,
+        }
+        if stored_offer.transfer_id.length() > 0 {
+          match self.approved.insert(stored_offer, after_ms) {
+            Ok(_) => ()
+            Err(_) => {
+              let _ = send_http_response(conn, 403, None, Bytes::new(0), true)
+              break
+            }
+          }
+          conn_offer = Some(ConnOffer::SharedRef(stored_offer.request_id))
+        } else {
+          conn_offer = Some(ConnOffer::LocalOnly(stored_offer))
+        }
+      }
+      let ask_resp = bplist::PlistValue::Dict([
+        ("ReceiverComputerName", bplist::PlistValue::String(self.config.display_name)),
+        ("ReceiverModelName", bplist::PlistValue::String(self.config.model_name)),
+      ])
+      let encoded = match bplist::encode(ask_resp) {
+        Ok(b) => b
+        Err(_) => {
+          let _ = send_http_response(conn, 500, None, Bytes::new(0), true)
+          break
+        }
+      }
+      let close = request_wants_close(req)
+      let _ = send_http_response(conn, 200, Some("application/x-apple-binary-plist"), encoded, close)
+      if close {
+        break
+      }
+      continue
+    }
+    if req.path == "/Upload" {
+      let (consumed_offer, status) = self.handle_upload(bconn, req, conn_offer, on_event)
+      if consumed_offer {
+        conn_offer = None
+      }
+      let _ = status
+      break
+    }
+    let _ = send_http_response(conn, 404, None, Bytes::new(0), true)
+    break
+  }
+  (conn.close)()
+}
+
+///| Validate `/Upload` headers BEFORE `100 Continue`, stream & extract into `0700` staging,
+///| support chunked `dvzip` early stop, verify manifest, publish atomically, and clean up staging.
+fn AirDropReceiver::handle_upload(
+  self : AirDropReceiver,
+  bconn : BufferedConn,
+  req : http1::Request,
+  conn_offer : Option[ConnOffer],
+  on_event : (ReceiverEvent) -> Unit,
+) -> (Bool, Int) {
+  let conn = bconn.conn
+  // 1. Validate Content-Type BEFORE 100-continue.
+  let media = match req.header("content-type") {
+    Some(ct) => strip_media_type(ct)
+    None => ""
+  }
+  let is_dvzip = media == "application/x-dvzip"
+  let is_cpio = media == "application/x-cpio"
+  if !is_dvzip && !is_cpio {
+    let _ = send_http_response(conn, 415, None, Bytes::new(0), true)
+    return (false, 415)
+  }
+
+  // 2. Validate Content-Length limit BEFORE 100-continue.
+  let content_length : Option[Int64] = match req.framing {
+    http1::Framing::ContentLength(cl) => {
+      if cl < 0L {
+        let _ = send_http_response(conn, 400, None, Bytes::new(0), true)
+        return (false, 400)
+      }
+      if cl > self.config.max_upload_bytes {
+        let _ = send_http_response(conn, 413, None, Bytes::new(0), true)
+        return (false, 413)
+      }
+      Some(cl)
+    }
+    http1::Framing::Chunked => None
+    http1::Framing::None => {
+      let _ = send_http_response(conn, 400, None, Bytes::new(0), true)
+      return (false, 400)
+    }
+  }
+  let is_chunked = match req.framing {
+    http1::Framing::Chunked => true
+    _ => false
+  }
+
+  // 3. Authorize `(peer_cert_sha256, transfer_id)` BEFORE 100-continue.
+  let now_ms = (self.ports.clock.now_ms)()
+  let peer_fp = (conn.peer_cert_sha256)()
+  let hdr_tid = match req.header("transferid") {
+    Some(s) => s
+    None => ""
+  }
+  let mut used_conn_offer = false
+  let offer_opt : Option[Offer] = if hdr_tid.length() > 0 {
+    match self.approved.take(peer_fp, hdr_tid, now_ms) {
+      Some(o) => {
+        match conn_offer {
+          Some(ConnOffer::SharedRef(rid)) => if rid == o.request_id { used_conn_offer = true }
+          _ => ()
+        }
+        Some(o)
+      }
+      None => None
+    }
+  } else {
+    // Same-connection fallback ONLY when `TransferID` header is omitted.
+    // For offers with `TransferID`, atomically take from the shared table so an already-consumed
+    // offer cannot be replayed on the original connection.
+    match conn_offer {
+      Some(ConnOffer::SharedRef(rid)) => {
+        used_conn_offer = true
+        self.approved.take_by_request_id(peer_fp, rid, now_ms)
+      }
+      Some(ConnOffer::LocalOnly(co)) => {
+        used_conn_offer = true
+        if co.peer_cert_sha256 == peer_fp &&
+        now_ms - co.created_at_ms < self.config.transfer_timeout_ms {
+          Some(co)
+        } else {
+          None
+        }
+      }
+      None => None
+    }
+  }
+
+  let offer = match offer_opt {
+    Some(o) => o
+    None => {
+      let _ = send_http_response(conn, 403, None, Bytes::new(0), true)
+      return (used_conn_offer, 403)
+    }
+  }
+
+  // 4. All header checks passed: now send `100 Continue` if requested.
+  match req.header("expect") {
+    Some(v) => {
+      if ascii_lower(v) == "100-continue" {
+        match send_http_response(conn, 100, None, Bytes::new(0), false) {
+          Ok(_) => ()
+          Err(e) => {
+            on_event(ReceiverEvent::TransferFailed(offer.request_id, e.to_string()))
+            return (used_conn_offer, 500)
+          }
+        }
+      }
+    }
+    None => ()
+  }
+
+  // 5. Compute progress total and estimation mode.
+  let declared_bytes = declared_regular_bytes(offer.files.to_array())
+  let (progress_total, estimated) = match content_length {
+    Some(cl) => (cl, false)
+    None => {
+      let header_total = match req.header("totalbytes") {
+        Some(tb) => match parse_decimal_int64(tb) {
+          Some(n) => if n > 0L { n } else { 0L }
+          None => 0L
+        }
+        None => 0L
+      }
+      let est = if header_total > 0L { header_total } else { declared_bytes }
+      (est, true)
+    }
+  }
+
+  let start_ms = (self.ports.clock.now_ms)()
+  let mut last_progress_ms = start_ms
+  on_event(ReceiverEvent::TransferProgress(
+    offer.request_id,
+    0.0,
+    0L,
+    progress_total,
+    estimated,
+    "receiving",
+  ))
+
+  let staging = match StagingExtractor::new(self.config.recv_dir, offer.request_id, self.config.max_upload_bytes) {
+    Ok(s) => s
+    Err(e) => {
+      on_event(ReceiverEvent::TransferFailed(offer.request_id, e.to_string()))
+      let _ = send_http_response(conn, 500, None, Bytes::new(0), true)
+      return (used_conn_offer, 500)
+    }
+  }
+
+  let cpio_limits = cpio::Limits::{
+    max_entries: MAX_ARCHIVE_ENTRIES,
+    max_path_bytes: 4096,
+    max_total_bytes: self.config.max_upload_bytes,
+  }
+  let cpio_reader = cpio::StreamReader::with_limits(cpio_limits)
+  let dvzip_dec = DvzipDecoder::new(self.config.max_upload_bytes)
+  let mut gzip_dec : Option[flate::GzipStreamDecoder] = None
+  let mut cpio_sniff_done = false
+  let mut cpio_sniff_buf = Bytes::new(0)
+  let mut raw_received = 0L
+
+  let emit_fn = fn(ev : cpio::Event) -> Result[Unit, String] {
+    staging.on_cpio_event(ev)
+  }
+
+  let feed_payload = fn(chunk : Bytes) -> Result[Unit, AirDropError] {
+    if chunk.length() == 0 {
+      return Ok(())
+    }
+    let n = chunk.length().to_int64()
+    if raw_received > self.config.max_upload_bytes - n {
+      return Err(AirDropError::SizeLimitExceeded("raw upload exceeds max_upload_bytes"))
+    }
+    raw_received = raw_received + n
+
+    if is_dvzip {
+      match dvzip_dec.feed(chunk, cpio_reader, emit_fn) {
+        Ok(_) => ()
+        Err(DvzipError::OutputLimitExceeded(_)) =>
+          return Err(AirDropError::SizeLimitExceeded("dvzip expanded output exceeded limit"))
+        Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+      }
+    } else {
+      // `application/x-cpio`: sniff gzip magic (1F 8B) on first 2 bytes.
+      let mut to_feed = chunk
+      if !cpio_sniff_done {
+        let combined = Bytes::new(cpio_sniff_buf.length() + chunk.length())
+        if cpio_sniff_buf.length() > 0 {
+          cpio_sniff_buf.blit_to(combined, 0, 0, cpio_sniff_buf.length())
+        }
+        chunk.blit_to(combined, 0, cpio_sniff_buf.length(), chunk.length())
+        if combined.length() < 2 {
+          cpio_sniff_buf = combined
+          return Ok(())
+        }
+        cpio_sniff_done = true
+        cpio_sniff_buf = Bytes::new(0)
+        if combined[0].to_int() == 0x1F && combined[1].to_int() == 0x8B {
+          match flate::GzipStreamDecoder::with_max_output(self.config.max_upload_bytes) {
+            Ok(g) => gzip_dec = Some(g)
+            Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+          }
+        }
+        to_feed = combined
+      }
+      match gzip_dec {
+        Some(g) => {
+          let mut out = match g.decode(to_feed, 65536, 65536) {
+            Ok(o) => o
+            Err(flate::FlateError::OutputLimitExceeded(_)) =>
+              return Err(AirDropError::SizeLimitExceeded("gzip expanded output exceeded limit"))
+            Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+          }
+          if out.data.length() > 0 {
+            match cpio_reader.feed(out.data, emit_fn) {
+              Ok(_) => ()
+              Err(cpio::Error::ByteLimit) =>
+                return Err(AirDropError::SizeLimitExceeded("cpio byte limit exceeded"))
+              Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+            }
+          }
+          let empty = Bytes::new(0)
+          while out.has_more {
+            out = match g.decode(empty, 65536, 65536) {
+              Ok(o) => o
+              Err(flate::FlateError::OutputLimitExceeded(_)) =>
+                return Err(AirDropError::SizeLimitExceeded("gzip expanded output exceeded limit"))
+              Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+            }
+            if out.data.length() > 0 {
+              match cpio_reader.feed(out.data, emit_fn) {
+                Ok(_) => ()
+                Err(cpio::Error::ByteLimit) =>
+                  return Err(AirDropError::SizeLimitExceeded("cpio byte limit exceeded"))
+                Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+              }
+            }
+          }
+        }
+        None => {
+          match cpio_reader.feed(to_feed, emit_fn) {
+            Ok(_) => ()
+            Err(cpio::Error::ByteLimit) =>
+              return Err(AirDropError::SizeLimitExceeded("cpio byte limit exceeded"))
+            Err(e) => return Err(AirDropError::InvalidProtocol(e.to_string()))
+          }
+        }
+      }
+    }
+
+    // 1s throttled progress emission.
+    let t_now = (self.ports.clock.now_ms)()
+    if t_now - start_ms > self.config.transfer_timeout_ms {
+      return Err(AirDropError::Timeout)
+    }
+    if t_now - last_progress_ms >= PROGRESS_THROTTLE_MS {
+      last_progress_ms = t_now
+      let mut frac = if progress_total > 0L {
+        raw_received.to_double() / progress_total.to_double()
+      } else {
+        0.0
+      }
+      if estimated && frac > 0.99 {
+        frac = 0.99
+      } else if frac > 1.0 {
+        frac = 1.0
+      }
+      on_event(ReceiverEvent::TransferProgress(
+        offer.request_id,
+        frac,
+        raw_received,
+        progress_total,
+        estimated,
+        "receiving",
+      ))
+    }
+    Ok(())
+  }
+
+  let allow_dvzip_early_stop = is_dvzip && is_chunked
+  let mut stream_err : Option[AirDropError] = None
+
+  match content_length {
+    Some(cl) => {
+      // Fixed Content-Length: MUST read exact `cl` bytes (never early-stop).
+      let mut remaining = cl
+      while remaining > 0L {
+        let t_now = (self.ports.clock.now_ms)()
+        if t_now - start_ms > self.config.transfer_timeout_ms {
+          stream_err = Some(AirDropError::Timeout)
+          break
+        }
+        let want = if remaining < 65536L { remaining.to_int() } else { 65536 }
+        match bconn.read_more(want, self.config.idle_timeout_ms) {
+          Ok(chunk) => {
+            if chunk.length() == 0 {
+              stream_err = Some(AirDropError::InvalidProtocol("unexpected EOF before Content-Length satisfied"))
+              break
+            }
+            remaining = remaining - chunk.length().to_int64()
+            match feed_payload(chunk) {
+              Ok(_) => ()
+              Err(e) => {
+                stream_err = Some(e)
+                break
+              }
+            }
+          }
+          Err(e) => {
+            stream_err = Some(e)
+            break
+          }
+        }
+      }
+    }
+    None => {
+      // Chunked transfer encoding.
+      let cdec = http1::ChunkedDecoder::with_limits(airdrop_http_limits())
+      let mut early_stopped = false
+      while !cdec.is_done() {
+        let t_now = (self.ports.clock.now_ms)()
+        if t_now - start_ms > self.config.transfer_timeout_ms {
+          stream_err = Some(AirDropError::Timeout)
+          break
+        }
+        match cdec.next() {
+          Ok(http1::ChunkStep::Data(d)) => {
+            match feed_payload(d) {
+              Ok(_) => ()
+              Err(e) => {
+                stream_err = Some(e)
+                break
+              }
+            }
+            // Early stop ONLY for approved chunked dvzip once CPIO trailer is reached.
+            if allow_dvzip_early_stop && cpio_reader.trailer_reached() {
+              early_stopped = true
+              break
+            }
+          }
+          Ok(http1::ChunkStep::Done(_)) => break
+          Ok(http1::ChunkStep::NeedMore) => {
+            let read_timeout = if allow_dvzip_early_stop && cpio_reader.trailer_reached() {
+              self.config.dvzip_tail_idle_ms
+            } else {
+              self.config.idle_timeout_ms
+            }
+            match bconn.read_more(65536, read_timeout) {
+              Ok(chunk) => {
+                if chunk.length() == 0 {
+                  if allow_dvzip_early_stop && cpio_reader.trailer_reached() {
+                    early_stopped = true
+                    break
+                  }
+                  stream_err = Some(AirDropError::InvalidProtocol("unexpected EOF in chunked upload"))
+                  break
+                }
+                cdec.feed(chunk)
+              }
+              Err(AirDropError::Timeout) => {
+                if allow_dvzip_early_stop && cpio_reader.trailer_reached() {
+                  early_stopped = true
+                  break
+                }
+                stream_err = Some(AirDropError::Timeout)
+                break
+              }
+              Err(e) => {
+                stream_err = Some(e)
+                break
+              }
+            }
+          }
+          Err(e) => {
+            stream_err = Some(AirDropError::InvalidProtocol(http1::http_error_string(e)))
+            break
+          }
+        }
+      }
+      let _ = early_stopped
+    }
+  }
+
+  match stream_err {
+    Some(e) => {
+      staging.cleanup()
+      on_event(ReceiverEvent::TransferFailed(offer.request_id, e.to_string()))
+      let st = status_for_error(e)
+      let _ = send_http_response(conn, st, None, Bytes::new(0), true)
+      return (used_conn_offer, st)
+    }
+    None => ()
+  }
+
+  // Finalize decoders.
+  if is_dvzip {
+    match dvzip_dec.finish(allow_dvzip_early_stop, cpio_reader) {
+      Ok(_) => ()
+      Err(e) => {
+        staging.cleanup()
+        let err = AirDropError::InvalidProtocol(e.to_string())
+        on_event(ReceiverEvent::TransferFailed(offer.request_id, err.to_string()))
+        let _ = send_http_response(conn, 400, None, Bytes::new(0), true)
+        return (used_conn_offer, 400)
+      }
+    }
+  } else {
+    match gzip_dec {
+      Some(g) => {
+        match g.finish() {
+          Ok(_) => ()
+          Err(e) => {
+            staging.cleanup()
+            let err = AirDropError::InvalidProtocol(e.to_string())
+            on_event(ReceiverEvent::TransferFailed(offer.request_id, err.to_string()))
+            let _ = send_http_response(conn, 400, None, Bytes::new(0), true)
+            return (used_conn_offer, 400)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+
+  match cpio_reader.finish() {
+    Ok(_) => ()
+    Err(e) => {
+      staging.cleanup()
+      let err = AirDropError::InvalidProtocol(e.to_string())
+      on_event(ReceiverEvent::TransferFailed(offer.request_id, err.to_string()))
+      let _ = send_http_response(conn, 400, None, Bytes::new(0), true)
+      return (used_conn_offer, 400)
+    }
+  }
+
+  on_event(ReceiverEvent::TransferProgress(
+    offer.request_id,
+    1.0,
+    raw_received,
+    progress_total,
+    false,
+    "processing",
+  ))
+
+  let pub_res = match staging.publish(offer.files.to_array()) {
+    Ok(r) => r
+    Err(e) => {
+      on_event(ReceiverEvent::TransferFailed(offer.request_id, e.to_string()))
+      let st = status_for_error(e)
+      let _ = send_http_response(conn, st, None, Bytes::new(0), true)
+      return (used_conn_offer, st)
+    }
+  }
+
+  if declared_bytes > 0L && pub_res.total_regular_bytes != declared_bytes {
+    on_event(ReceiverEvent::TransferWarning(
+      offer.request_id,
+      "saved bytes (" +
+      pub_res.total_regular_bytes.to_string() +
+      ") differed from declared bytes (" +
+      declared_bytes.to_string() +
+      ")",
+    ))
+  }
+
+  on_event(ReceiverEvent::TransferSaved(offer.request_id, pub_res.saved_paths, true))
+  let _ = send_http_response(conn, 200, None, Bytes::new(0), true)
+  (used_conn_offer, 200)
+}

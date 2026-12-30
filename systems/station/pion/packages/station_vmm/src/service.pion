@@ -1,0 +1,574 @@
+// Long-lived single-writer VmmHostService actor thread aligned with
+// `AFK-surf/agent-vmm` `origin/main` (`vmm_host` `user_version = 2`).
+//
+// Readiness gate: opens the SQLite metadata pool ONCE (supporting explicit reset
+// of legacy `0x564d4d43` or corrupt metadata DBs only; never touching unknown/newer
+// schema versions or `pool.raw`) AND runs restart reconciliation directly against
+// Guest `dom0` (`carrier.sock` `OpenVsock(8180)` or Linux `dom0` Unix socket)
+// before marking `ready = 1`.
+//
+// Lease management: holds live `AcquireWorkspace` and `AcquireBuild` connections
+// open until explicit release/close or service shutdown so `dom0` never prematurely
+// tears down active workspace mounts or build VMs.
+
+import "dial"
+import "json"
+import "thread"
+
+pub let DEFAULT_DOM0_TIMEOUT_MS : Int64 = 95000L
+pub let MAX_EXEC_DOM0_TIMEOUT_MS : Int64 = 320000L
+pub let IMAGE_IMPORT_DOM0_TIMEOUT_MS : Int64 = 760000L
+
+pub struct VmmHostConfig {
+  pub pool_dir : String
+  pub registration_id : String
+  pub endpoint_mode : String
+  pub dom0_socket : String
+  pub carrier_lock : String
+  pub oci_helper : String
+  pub reset_corrupt_or_legacy_pool : Bool
+}
+
+pub fn empty_vmm_host_config() -> VmmHostConfig {
+  VmmHostConfig::{
+    pool_dir: "",
+    registration_id: "",
+    endpoint_mode: "",
+    dom0_socket: "",
+    carrier_lock: "",
+    oci_helper: "",
+    reset_corrupt_or_legacy_pool: false,
+  }
+}
+
+struct VmmHostOp {
+  op : String
+  request_id : String
+  registration_id : String
+  arg1 : String
+  arg2 : String
+  arg3 : String
+  reply : Channel[Result[String, String]]
+}
+
+pub struct VmmHostService {
+  req_ch : Channel[VmmHostOp]
+  ready : AtomicInt
+  closing : AtomicInt
+  pub pool_dir : String
+  pub registration_id : String
+  pub endpoint : VmmEndpoint
+  pub pool_was_reset : Bool
+  workspace_leases : Mutex[Map[String, Mutex[dial::LocalConn]]]
+  build_leases : Mutex[Map[String, Mutex[dial::LocalConn]]]
+  thread_slot : Mutex[Option[thread::Thread]]
+}
+
+fn config_endpoint(cfg : VmmHostConfig) -> Result[VmmEndpoint, String] {
+  let mode = if cfg.endpoint_mode != "" {
+    cfg.endpoint_mode
+  } else if cfg.dom0_socket != "" {
+    if cfg.carrier_lock != "" { "carrier" } else { "linux" }
+  } else {
+    ""
+  }
+  if mode == "linux" {
+    if cfg.dom0_socket == "" {
+      Err("vmm linux endpoint requires dom0_socket")
+    } else {
+      Ok(VmmEndpoint::Linux(cfg.dom0_socket))
+    }
+  } else if mode == "carrier" {
+    if cfg.carrier_lock == "" || cfg.dom0_socket == "" {
+      Err("vmm carrier endpoint requires carrier_lock and dom0_socket")
+    } else {
+      Ok(VmmEndpoint::Carrier(cfg.carrier_lock, cfg.dom0_socket))
+    }
+  } else if mode == "" {
+    Err("vmm dom0 endpoint is required (endpoint_mode linux or carrier)")
+  } else {
+    Err("unsupported vmm endpoint_mode: " + mode)
+  }
+}
+
+fn handle_service_op(
+  w : World,
+  host : VmmHost,
+  cfg : VmmHostConfig,
+  endpoint : VmmEndpoint,
+  op : VmmHostOp,
+) -> Result[String, String] {
+  if op.op == "register" {
+    let phase = register(host, op.request_id, op.registration_id)?
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("registration_id", json::JsonValue::JStr(op.registration_id)),
+          json::field("phase", json::JsonValue::JStr(phase)),
+        ]),
+      ),
+    )
+  }
+  if op.op == "phase" {
+    let phase = registration_phase(host, op.registration_id)?
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("registration_id", json::JsonValue::JStr(op.registration_id)),
+          json::field("phase", json::JsonValue::JStr(phase)),
+        ]),
+      ),
+    )
+  }
+  if op.op == "record_boot" {
+    let res = record_boot(host, op.request_id, op.registration_id, op.arg1)?
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("result", json::JsonValue::JStr(res)),
+        ]),
+      ),
+    )
+  }
+  if op.op == "retire" {
+    let phase = begin_retirement(host, op.request_id, op.registration_id)?
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("registration_id", json::JsonValue::JStr(op.registration_id)),
+          json::field("phase", json::JsonValue::JStr(phase)),
+        ]),
+      ),
+    )
+  }
+  if op.op == "observations" {
+    let obs = observations(host, op.registration_id)?
+    let arr : Array[json::JsonValue] = []
+    for o in obs {
+      let fields : Array[json::JsonField] = [
+        json::field("boot_json", json::JsonValue::JStr(o.boot_json)),
+        json::field("phase", json::JsonValue::JStr(o.phase)),
+      ]
+      match o.vm_id {
+        Some(vid) => fields.push(json::field("vm_id", json::JsonValue::JStr(vid)))
+        None => ()
+      }
+      arr.push(json::JsonValue::JObj(fields))
+    }
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("observations", json::JsonValue::JArr(arr)),
+        ]),
+      ),
+    )
+  }
+  if op.op == "reconcile" {
+    let ep = if op.arg1 == "carrier" {
+      VmmEndpoint::Carrier(op.arg2, op.arg3)
+    } else if op.arg1 == "linux" {
+      VmmEndpoint::Linux(op.arg3)
+    } else {
+      endpoint
+    }
+    let report = reconcile_after_restart(w, host, ep)?
+    let blocked_arr : Array[json::JsonValue] = []
+    for i in 0..<report.blocked.length() {
+      let (reg_id, reason) = report.blocked[i]
+      blocked_arr.push(
+        json::JsonValue::JObj([
+          json::field("registration_id", json::JsonValue::JStr(reg_id)),
+          json::field("error", json::JsonValue::JStr(reason)),
+        ]),
+      )
+    }
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("adopted", json::JsonValue::JInt(report.adopted.to_int64())),
+          json::field("unverified", json::JsonValue::JInt(report.unverified.to_int64())),
+          json::field("absent", json::JsonValue::JInt(report.absent.to_int64())),
+          json::field("unowned", json::JsonValue::JInt(report.unowned.to_int64())),
+          json::field("retired", json::JsonValue::JInt(report.retired.to_int64())),
+          json::field("blocked", json::JsonValue::JArr(blocked_arr)),
+        ]),
+      ),
+    )
+  }
+  if op.op == "convert_oci" {
+    let helper = if op.arg1 != "" { op.arg1 } else { cfg.oci_helper }
+    if helper == "" {
+      return Err("vmm oci_helper path is required")
+    }
+    return convert_oci(w, helper, op.arg2, op.registration_id, op.arg3)
+  }
+  Err("unknown vmm service op: " + op.op)
+}
+
+/// Start a long-lived single-writer `VmmHostService` thread.
+/// Opens the pool directory (with explicit metadata reset when `reset_corrupt_or_legacy_pool`
+/// is enabled) and runs `reconcile_after_restart` directly against `dom0` before
+/// declaring `ready = 1`.
+pub fn start_vmm_host_service(
+  w : World,
+  cfg : VmmHostConfig,
+) -> Result[VmmHostService, String] {
+  if cfg.pool_dir == "" {
+    return Err("vmm pool_dir is required")
+  }
+  let endpoint = config_endpoint(cfg)?
+  let req_ch : Channel[VmmHostOp] = Channel::new(64)
+  let init_ch : Channel[Result[Bool, String]] = Channel::new(1)
+  let ready = AtomicInt::new(0)
+  let closing = AtomicInt::new(0)
+  let ws_leases : Mutex[Map[String, Mutex[dial::LocalConn]]] = Mutex::new(Map::new())
+  let bld_leases : Mutex[Map[String, Mutex[dial::LocalConn]]] = Mutex::new(Map::new())
+
+  let thread_req_ch = req_ch
+  let thread_init_ch = init_ch
+  let thread_ready = ready
+  let thread_cfg = cfg
+  let thread_endpoint = endpoint
+  let thread_ws_leases = ws_leases
+  let thread_bld_leases = bld_leases
+  let tw = w
+
+  let worker = fn() {
+    let (host, was_reset) = match open_with_reset(
+      tw,
+      thread_cfg.pool_dir,
+      thread_cfg.reset_corrupt_or_legacy_pool,
+    ) {
+      Ok(pair) => pair
+      Err(e) => {
+        let _ = thread_init_ch.send(Err(e))
+        return
+      }
+    }
+    match reconcile_after_restart(tw, host, thread_endpoint) {
+      Ok(_) => ()
+      Err(e) => {
+        close(tw, host)
+        let _ = thread_init_ch.send(Err("startup reconcile failed: " + e))
+        return
+      }
+    }
+    thread_ready.store(1)
+    let _ = thread_init_ch.send(Ok(was_reset))
+
+    while true {
+      match thread_req_ch.recv() {
+        Some(op) => {
+          if op.op == "shutdown" {
+            let _ = op.reply.send(Ok("stopped"))
+            break
+          }
+          let res = handle_service_op(tw, host, thread_cfg, thread_endpoint, op)
+          let _ = op.reply.send(res)
+        }
+        None => break
+      }
+    }
+    thread_ready.store(0)
+    // Close any remaining held workspace/build lease connections cleanly on shutdown.
+    thread_ws_leases.with_lock(fn(m) {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(c) => c.with_lock(fn(conn) { dial::local_close(tw, conn) })
+          None => ()
+        }
+      }
+      m.clear()
+    })
+    thread_bld_leases.with_lock(fn(m) {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(c) => {
+            let _ = close_dom0_build_lease_with_stop(tw, c, 5000L, None)
+          }
+          None => ()
+        }
+      }
+      m.clear()
+    })
+    close(tw, host)
+  }
+
+  let handle = match thread::start(move worker) {
+    Ok(h) => h
+    Err(e) => return Err("failed to spawn vmm host service thread: " + e.to_string())
+  }
+  match init_ch.recv() {
+    Some(Ok(was_reset)) => {
+      Ok(
+        VmmHostService::{
+          req_ch,
+          ready,
+          closing,
+          pool_dir: cfg.pool_dir,
+          registration_id: cfg.registration_id,
+          endpoint,
+          pool_was_reset: was_reset,
+          workspace_leases: ws_leases,
+          build_leases: bld_leases,
+          thread_slot: Mutex::new(Some(move handle)),
+        },
+      )
+    }
+    Some(Err(e)) => {
+      let _ = handle.join()
+      Err(e)
+    }
+    None => {
+      let _ = handle.join()
+      Err("vmm host service thread exited during startup")
+    }
+  }
+}
+
+pub fn VmmHostService::is_ready(self : VmmHostService) -> Bool {
+  self.ready.load() == 1 && self.closing.load() == 0
+}
+
+pub fn VmmHostService::call_op(
+  self : VmmHostService,
+  op : String,
+  request_id : String,
+  registration_id : String,
+  arg1 : String,
+  arg2 : String,
+  arg3 : String,
+) -> Result[String, String] {
+  if !self.is_ready() {
+    return Err("embedded vmm host is not ready")
+  }
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  let msg = VmmHostOp::{ op, request_id, registration_id, arg1, arg2, arg3, reply }
+  if !self.req_ch.send(msg) {
+    return Err("embedded vmm host service channel closed")
+  }
+  match reply.recv() {
+    Some(res) => res
+    None => Err("embedded vmm host service did not reply")
+  }
+}
+
+/// Issue one framed `dom0` control RPC directly over `carrier.sock` (`OpenVsock(8180)`)
+/// or the Linux `dom0` socket, with explicit timeout and stop propagation.
+pub fn VmmHostService::dom0_call_timeout_with_stop(
+  self : VmmHostService,
+  w : World,
+  request_json : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  if !self.is_ready() {
+    return Err("embedded vmm host is not ready")
+  }
+  dom0_call_timeout_with_stop(w, self.endpoint, request_json, timeout_ms, stop_opt)
+}
+
+/// Acquire a workspace mount lease on `dom0` and hold its control connection open
+/// under `lease_id` until `release_workspace_lease` or `shutdown`.
+pub fn VmmHostService::acquire_workspace_lease(
+  self : VmmHostService,
+  w : World,
+  lease_id : String,
+  request_json : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  if !self.is_ready() {
+    return Err("embedded vmm host is not ready")
+  }
+  if lease_id == "" {
+    return Err("workspace lease_id is required")
+  }
+  let already = self.workspace_leases.with_lock(fn(m) { m.get(lease_id) is Some(_) })
+  if already {
+    return Err("workspace lease_id already active: " + lease_id)
+  }
+  let (reply, conn_mu) = open_dom0_lease_with_stop(w, self.endpoint, request_json, timeout_ms, stop_opt)?
+  let stored = self.workspace_leases.with_lock(fn(m) {
+    if m.get(lease_id) is Some(_) {
+      false
+    } else {
+      m.set(lease_id, conn_mu)
+      true
+    }
+  })
+  if !stored {
+    conn_mu.with_lock(fn(c) { dial::local_close(w, c) })
+    return Err("workspace lease_id already active: " + lease_id)
+  }
+  Ok(reply)
+}
+
+pub fn VmmHostService::release_workspace_lease(
+  self : VmmHostService,
+  w : World,
+  lease_id : String,
+) -> Result[Bool, String] {
+  let conn_opt = self.workspace_leases.with_lock(fn(m) {
+    match m.get(lease_id) {
+      Some(c) => {
+        let _ = m.remove(lease_id)
+        Some(c)
+      }
+      None => None
+    }
+  })
+  match conn_opt {
+    Some(c) => {
+      c.with_lock(fn(conn) { dial::local_close(w, conn) })
+      Ok(true)
+    }
+    None => Ok(false)
+  }
+}
+
+/// Acquire a disposable build VM lease on `dom0` and hold its control connection open
+/// under `build_id` until `close_build_lease` (which writes the protocol close byte `1`
+/// and awaits confirmation) or `shutdown`.
+pub fn VmmHostService::acquire_build_lease(
+  self : VmmHostService,
+  w : World,
+  build_id : String,
+  request_json : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  if !self.is_ready() {
+    return Err("embedded vmm host is not ready")
+  }
+  if build_id == "" {
+    return Err("build_id is required")
+  }
+  let already = self.build_leases.with_lock(fn(m) { m.get(build_id) is Some(_) })
+  if already {
+    return Err("build lease already active: " + build_id)
+  }
+  let (reply, conn_mu) = open_dom0_lease_with_stop(w, self.endpoint, request_json, timeout_ms, stop_opt)?
+  let stored = self.build_leases.with_lock(fn(m) {
+    if m.get(build_id) is Some(_) {
+      false
+    } else {
+      m.set(build_id, conn_mu)
+      true
+    }
+  })
+  if !stored {
+    let _ = close_dom0_build_lease_with_stop(w, conn_mu, 10000L, stop_opt)
+    return Err("build lease already active: " + build_id)
+  }
+  Ok(reply)
+}
+
+pub fn VmmHostService::close_build_lease(
+  self : VmmHostService,
+  w : World,
+  build_id : String,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[Unit, String] {
+  let conn_opt = self.build_leases.with_lock(fn(m) {
+    match m.get(build_id) {
+      Some(c) => {
+        let _ = m.remove(build_id)
+        Some(c)
+      }
+      None => None
+    }
+  })
+  match conn_opt {
+    Some(c) => {
+      match close_dom0_build_lease_with_stop(w, c, timeout_ms, stop_opt) {
+        Ok(()) => Ok(())
+        Err(e) => {
+          let settle_req = json::stringify(
+            json::JsonValue::JObj([json::field("SettleBuild", json::JsonValue::JStr(build_id))]),
+          )
+          let _ = dom0_call_timeout_with_stop(w, self.endpoint, settle_req, 120000L, stop_opt)
+          Err(e)
+        }
+      }
+    }
+    None => Err("unknown active build lease: " + build_id)
+  }
+}
+
+/// Open a live stream connection to `dom0` (`8180`) or Guest RPC (`8183`) via `carrier.sock`,
+/// optionally performing a `StreamExec`/`StreamLogs` handshake, and return it wrapped in a `Mutex`
+/// for safe cross-thread ownership.
+pub fn VmmHostService::open_dom0_stream_mutex(
+  self : VmmHostService,
+  w : World,
+  port : Int,
+  handshake_ms : Int64,
+  stream_req_opt : Option[String],
+  stop_opt : Option[AtomicInt],
+  cancel_opt : Option[AtomicInt] = None,
+) -> Result[Dom0StreamConn, String] {
+  if !self.is_ready() {
+    return Err("embedded vmm host is not ready")
+  }
+  open_dom0_stream_mutex_with_stop(w, self.endpoint, port, handshake_ms, stream_req_opt, stop_opt, cancel_opt)
+}
+
+pub fn VmmHostService::stage_and_install_oci(
+  self : VmmHostService,
+  w : World,
+  manifest_digest : json::JsonValue,
+  tar_path : String,
+  tar_size : Int64,
+  timeout_ms : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  if !self.is_ready() {
+    return Err("embedded vmm host is not ready")
+  }
+  stage_and_install_oci_tar_file(
+    w,
+    self.endpoint,
+    manifest_digest,
+    tar_path,
+    tar_size,
+    timeout_ms,
+    stop_opt,
+  )
+}
+
+pub fn VmmHostService::shutdown(self : VmmHostService) -> Unit {
+  if self.closing.fetch_add(1) != 0 {
+    return
+  }
+  self.ready.store(0)
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  let _ = self.req_ch.send(
+    VmmHostOp::{
+      op: "shutdown",
+      request_id: "",
+      registration_id: "",
+      arg1: "",
+      arg2: "",
+      arg3: "",
+      reply,
+    },
+  )
+  let _ = reply.recv()
+  self.thread_slot.with_lock(fn(slot) {
+    match slot {
+      Some(h) => {
+        let _ = h.join()
+        ()
+      }
+      None => ()
+    }
+  })
+}

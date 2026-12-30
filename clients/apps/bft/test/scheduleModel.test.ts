@@ -343,4 +343,41 @@ describe("schedule summary, attention filter and search", () => {
     const merged = mergeOrgPages([first, second]);
     expect(merged.schedules.map((s) => s.id)).toEqual(["s1", "s2"]);
   });
+
+  it("replaces missing_presets for swarms covered by a later page", () => {
+    const first = page({
+      schedules: [row("s1", "acme", "2031-01-01T09:00:00Z")],
+      swarms: [
+        { id: "acme", name: "Acme" },
+        { id: "beta", name: "Beta" },
+      ],
+      more: [{ id: "acme", name: "Acme", cursor: "200" }],
+      missing_presets: [
+        {
+          key: "2h",
+          name: "Proactive reflection",
+          recurrence: "Every 2 hours",
+          project: "acme",
+          swarm_name: "Acme",
+        },
+        {
+          key: "2h",
+          name: "Proactive reflection",
+          recurrence: "Every 2 hours",
+          project: "beta",
+          swarm_name: "Beta",
+        },
+      ],
+    });
+    // Later page for acme reports no missing_presets (e.g., restored or loops_unavailable).
+    const acmeLater = page({
+      schedules: [row("s2", "acme", "2031-01-01T09:00:00Z")],
+      swarms: [{ id: "acme", name: "Acme" }],
+      page_of: "acme",
+      missing_presets: [],
+    });
+
+    const merged = mergeOrgPages([first, acmeLater]);
+    expect(merged.missing_presets.map((p) => p.project)).toEqual(["beta"]);
+  });
 });

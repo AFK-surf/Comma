@@ -30,6 +30,8 @@ export type ActivityFocusTaskRef = {
   title?: string | undefined;
   /** True when this Task's primary deliverable is generating or editing an image. */
   imageGeneration?: boolean | undefined;
+  /** True when this Task published a Mini App. */
+  miniApp?: boolean | undefined;
   /**
    * The turn of the person's last request to the Router before this chat
    * announced the Task, when there was one. A Quick Chat's own Task has the
@@ -185,6 +187,7 @@ export function resolveActivityFocus(
         ),
         statusBucket: task.statusBucket ?? known?.statusBucket,
         imageGeneration: task.imageGeneration ?? known?.imageGeneration,
+        miniApp: task.miniApp ?? known?.miniApp,
         title: task.title || known?.title || undefined,
         updatedAt: task.updatedAt ?? known?.updatedAt,
         worker: facts.workers.get(task.conversationId),

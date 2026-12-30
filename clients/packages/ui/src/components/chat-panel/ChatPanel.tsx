@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import type { ReactNode } from "react";
 import { AiInput, type AiInputProps } from "../ai-input";
 import { Avatar } from "../avatar";
@@ -90,35 +91,38 @@ const defaultMessages: ChatPanelMessage[] = [
   },
 ];
 
-const Header = ({ title, subtitle }: { title: string; subtitle: string }) => (
-  <header className="flex h-12 w-full shrink-0 items-center justify-between border-b-[0.5px] border-primary px-2xl py-md">
-    <div className="flex min-w-0 flex-1 items-center gap-xs py-xxs">
-      <p className="min-w-0 truncate text-sm font-medium leading-5 tracking-[-0.14px] text-ai-input-header-text-primary">
-        {title}
-      </p>
-      <div className="flex min-w-16 items-center gap-md text-sm leading-5 tracking-[-0.14px]">
-        <PanelLeftIcon className="size-3.5 shrink-0 text-ai-input-header-icon-primary" />
-        <span className="min-w-0 truncate text-ai-input-header-text-secondary">
-          {subtitle}
-        </span>
-        <button
-          aria-label="More options"
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm p-xs text-ai-input-header-icon-primary transition-colors hover:bg-sidebar-bg-item"
-          type="button"
-        >
-          <MoreHorizontalIcon className="size-3.5" />
-        </button>
+const Header = ({ title, subtitle }: { title: string; subtitle: string }) => {
+  const messages = useCommaMessages();
+  return (
+    <header className="flex h-12 w-full shrink-0 items-center justify-between border-b-[0.5px] border-primary px-2xl py-md">
+      <div className="flex min-w-0 flex-1 items-center gap-xs py-xxs">
+        <p className="min-w-0 truncate text-sm font-medium leading-5 tracking-[-0.14px] text-ai-input-header-text-primary">
+          {title}
+        </p>
+        <div className="flex min-w-16 items-center gap-md text-sm leading-5 tracking-[-0.14px]">
+          <PanelLeftIcon className="size-3.5 shrink-0 text-ai-input-header-icon-primary" />
+          <span className="min-w-0 truncate text-ai-input-header-text-secondary">
+            {subtitle}
+          </span>
+          <button
+            aria-label={messages.chat_panel_more_options()}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm p-xs text-ai-input-header-icon-primary transition-colors hover:bg-sidebar-bg-item"
+            type="button"
+          >
+            <MoreHorizontalIcon className="size-3.5" />
+          </button>
+        </div>
       </div>
-    </div>
-    <button
-      aria-label="Toggle chat panel"
-      className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm p-xs text-ai-input-header-icon-primary transition-colors hover:bg-sidebar-bg-item"
-      type="button"
-    >
-      <PanelRightIcon className="size-3.5" />
-    </button>
-  </header>
-);
+      <button
+        aria-label={messages.chat_panel_toggle()}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm p-xs text-ai-input-header-icon-primary transition-colors hover:bg-sidebar-bg-item"
+        type="button"
+      >
+        <PanelRightIcon className="size-3.5" />
+      </button>
+    </header>
+  );
+};
 
 export const ChatPanelAttachmentPill = ({
   attachment,
@@ -292,27 +296,30 @@ const AssistantMessage = ({
   </div>
 );
 
-const PermissionMessage = ({ message }: { message: ChatPanelMessage }) => (
-  <div className="flex w-full items-start gap-lg rounded-xl border-[0.5px] border-primary bg-popup-secondary p-lg shadow-xs">
-    <SparklesIcon className="size-4 shrink-0 text-markdown-icon-primary" />
-    <div className="flex min-w-0 flex-1 flex-col gap-md">
-      <div className="flex flex-col gap-xxs text-sm leading-5">
-        <p className="text-markdown-text-primary">{message.content}</p>
-        {message.description ? (
-          <p className="tracking-[-0.14px] text-ai-input-header-text-secondary">
-            {message.description}
-          </p>
-        ) : null}
-      </div>
-      <div className="flex gap-2">
-        <Button size="medium">Approve</Button>
-        <Button hierarchy="secondary-gray" size="medium">
-          Reject
-        </Button>
+const PermissionMessage = ({ message }: { message: ChatPanelMessage }) => {
+  const messages = useCommaMessages();
+  return (
+    <div className="flex w-full items-start gap-lg rounded-xl border-[0.5px] border-primary bg-popup-secondary p-lg shadow-xs">
+      <SparklesIcon className="size-4 shrink-0 text-markdown-icon-primary" />
+      <div className="flex min-w-0 flex-1 flex-col gap-md">
+        <div className="flex flex-col gap-xxs text-sm leading-5">
+          <p className="text-markdown-text-primary">{message.content}</p>
+          {message.description ? (
+            <p className="tracking-[-0.14px] text-ai-input-header-text-secondary">
+              {message.description}
+            </p>
+          ) : null}
+        </div>
+        <div className="flex gap-2">
+          <Button size="medium">{messages.settings_labels_proposal_approve()}</Button>
+          <Button hierarchy="secondary-gray" size="medium">
+            {messages.settings_labels_proposal_reject()}
+          </Button>
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+};
 
 export const ChatPanelMessageItem = ({
   message,

@@ -280,6 +280,51 @@ defmodule SalixEnv.Bridge do
     end
   end
 
+  @doc """
+  Open a bidirectional credit-flow-controlled VMM stream (`vmm.stream_open`) on
+  THIS node. Safe to invoke via `:erpc`. `relay` receives
+  `{:vmm_stream_frame, id, frame}`, `{:vmm_stream_credit, id, delta, send_credit}`,
+  and `{:vmm_stream_closed, id, reason}` and sends frames or credit grants to
+  the returned socket owner.
+  """
+  @spec open_vmm_stream(String.t(), map(), pid(), timeout()) ::
+          {:ok, %{owner: pid(), result: map()}} | {:error, term()}
+  def open_vmm_stream(env_id, message, relay, timeout)
+      when SystemsRuntime.Proc.is_process(relay) do
+    case SystemsRuntime.Registry.lookup(@registry, env_id) do
+      [{owner, _} | _] ->
+        with :ok <- provider_cutover_admission(env_id, owner, message["method"]) do
+          ref = SystemsRuntime.Proc.monitor(owner)
+
+          SystemsRuntime.Proc.send(
+            owner,
+            {:env_vmm_stream_open, ref, SystemsRuntime.Proc.self(), relay, message}
+          )
+
+          SystemsClock.vreceive do
+            {:env_rpc_reply, ^ref, {:ok, result}} ->
+              SystemsRuntime.Proc.demonitor(ref, [:flush])
+              {:ok, %{owner: owner, result: result}}
+
+            {:env_rpc_reply, ^ref, {:error, _} = error} ->
+              SystemsRuntime.Proc.demonitor(ref, [:flush])
+              error
+
+            {:DOWN, ^ref, :process, ^owner, _reason} ->
+              {:error, :disconnected}
+          after
+            timeout ->
+              SystemsRuntime.Proc.send(owner, {:env_rpc_cancel, ref, SystemsRuntime.Proc.self()})
+              SystemsRuntime.Proc.demonitor(ref, [:flush])
+              {:error, :timeout}
+          end
+        end
+
+      [] ->
+        {:error, :disconnected}
+    end
+  end
+
   @doc "Begin a frame-based connector `read_stream` on THIS node."
   @spec read_stream(String.t(), map(), timeout()) ::
           {:ok, Enumerable.t(), non_neg_integer() | nil} | {:error, term()}

@@ -40,6 +40,8 @@ export type ChatCreatedTask = TaskRef & {
   needsAttention: boolean;
   /** Set when this Task's primary deliverable is generating or editing an image. */
   imageGeneration?: boolean | undefined;
+  /** Set when this Task published a Mini App (Mini Apps never deliver inline image attachments). */
+  miniApp?: boolean | undefined;
   /**
    * The turn of the person's last request to the Router before the task was
    * announced; a Quick Chat's own task has the Quick Chat's turn. The reply
@@ -204,6 +206,7 @@ export function useChatCreatedTasks({
           before.statusBucket === candidate.statusBucket &&
           before.needsInput === candidate.needsInput &&
           before.imageGeneration === candidate.imageGeneration &&
+          before.miniApp === candidate.miniApp &&
           before.title === candidate.title &&
           before.turnKey === candidate.turnKey &&
           before.version === candidate.version
@@ -281,6 +284,7 @@ export function useChatCreatedTasks({
         messageId: ref.messageId,
         needsAttention,
         ...(imageGeneration ? { imageGeneration } : {}),
+        ...(hasMiniApp ? { miniApp: true } : {}),
         loopStop,
         ...(loopStanding === undefined ? {} : { loopStanding }),
         requestTurnKey: ref.requestTurnKey,

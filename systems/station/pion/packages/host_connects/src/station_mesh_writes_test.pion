@@ -1,0 +1,1165 @@
+// Comprehensive tests for KR3 PR 2a-1C (Real Single-Actor Integration with 1B-min + #9754 SSE):
+// - `station_mesh_idem.pion`: Monoid ring eviction (old + fresh coexist, <=32/step), 16/17 waiter cap,
+//   16 MiB waiter byte budget, 2048/2049 max entries, 5xx promotion skipping flag=1 waiters,
+//   P1-A/P1-3 pre-cancelled and mid-wait cancelled `ReplyCh` settlement, P1-7 overflow sweep.
+// - `POST /sessions` & `POST /threads/:id/messages` wire-format assertions aligned with desktop
+//   `stations.pion` (`task:<key>`, `{key, thread:{id,...}}`) & `station_chat.pion` (`first:<key>`, `{n}`),
+//   concurrent dual-send with exact DB counts (`entries`, `deliveries`, `task_index`) & ordered barrier.
+// - P0: shared session cross-thread delivery 409 (forward & realistic reverse AUTO unarchive 409 + control 200).
+// - P1-2: shutdown-window synchronization barrier proving zero dropped accepted requests on `StationTasksHubGuard::stop`.
+// - P1-4: idempotency TTL measured from completion time (599999ms hit vs 600000ms expire).
+// - P1-7: >1,000,000 B oversize body rejected with 413 before idempotency / write queue.
+// - P1-C: AUTO unarchive visibility set + 501 `attachments_not_implemented` on non-empty `files`/`attachments`.
+// - P2: failure priority (404/409 before empty-message 400 and archive preload) & `tasks_elsewhere` / `task_runs`.
+// - Production E2E: real `acquire_station_data_hub` + `start_station_tasks_hub` + `run_station_mesh_http_loop`
+//   + `poll_ms = 0` `GET /events` SSE + fake CLI (`POST /sessions` -> `POST /threads/:id/messages` ->
+//   same-process idempotency dedup -> `-stop` real interrupt & post-COMMIT cancel -> follow-up prompt ->
+//   `GET /threads/:id/entries` real assistant reply).
+
+import "base_codec"
+import "fs"
+import "json"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+import "station_sys"
+import "station_tasks_core"
+
+fn mw_make_req(
+  stream_id : Int64,
+  method : String,
+  path : String,
+  host : Option[String],
+  role : String,
+  body_str : String,
+  headers~ : Array[(String, String)] = [],
+  workspace~ : String = "ws-a",
+  email~ : String = "lin@example.com",
+) -> station_mesh::TransportRequest {
+  let (clean_path, search) = station_mesh::split_path_query(path)
+  station_mesh::TransportRequest::{
+    stream_id,
+    peer: "peer_writes_01",
+    admitted: station_mesh::Admitted::{
+      viewer: station_mesh::Viewer::{
+        sub: "u_lin",
+        email,
+        name: "Lin",
+        role,
+        workspace,
+        device: "dev_01",
+      },
+      exp: 1900000000L,
+      iat: 1700000000L,
+      sid: "sid_writes_01",
+    },
+    method,
+    path,
+    clean_path,
+    search,
+    headers: headers.to_imm(),
+    body: body_str.to_bytes().to_imm(),
+    host,
+    pre_allowlist: false,
+    budget_lease: station_mesh::InboundBudgetLease::empty(),
+    cancelled: AtomicInt::new(0),
+  }
+}
+
+fn mw_reply_status_body(r : station_mesh::TransportReply) -> (Int, String, ImmArray[(String, String)]) {
+  match r {
+    station_mesh::TransportReply::Buffered(st, hdrs, body) => (st, body.to_bytes().to_string(), hdrs)
+    _ => panic("expected Buffered reply")
+  }
+}
+
+fn mw_has_idem_headers(hdrs : ImmArray[(String, String)]) -> Bool {
+  let mut has_comma = false
+  let mut has_sf = false
+  for h in hdrs {
+    let k = ascii_lower(h.0)
+    if k == "comma-station-idempotent" && h.1 == "1" {
+      has_comma = true
+    }
+    if k == "stillfail-idempotent" && h.1 == "1" {
+      has_sf = true
+    }
+  }
+  has_comma && has_sf
+}
+
+fn mw_setup_dir(w : World, tag : String) -> String {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-writes-1c-" + tag + "-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  assert(station_sys::mkdir_p(fs::join(tmp, "connector/instances")), "mkdir instances")
+  assert(
+    fs::write_file(
+      w,
+      fs::join(tmp, "connector/instances/inst-a.json"),
+      "{\"comma\":{\"workspace_id\":\"ws-a\"}}".to_bytes(),
+    ) is Ok(_),
+    "write inst-a",
+  )
+  assert(
+    fs::write_file(
+      w,
+      fs::join(tmp, "connector/instances/inst-b.json"),
+      "{\"comma\":{\"workspace_id\":\"ws-b\"}}".to_bytes(),
+    ) is Ok(_),
+    "write inst-b",
+  )
+  let cfg = "{\"profiles\":[{\"id\":\"p-codex-a\",\"name\":\"Codex A\",\"credential\":\"machine\",\"runtime\":\"codex\",\"runtimes\":[\"codex\"],\"model\":\"gpt-5\",\"models\":[\"gpt-5\"],\"workspaces\":[\"ws-a\"]},{\"id\":\"p-claude-a\",\"name\":\"Claude A\",\"credential\":\"api_key\",\"source\":\"anthropic\",\"key\":\"sk-ant-test-e2e\",\"runtime\":\"claude\",\"runtimes\":[\"claude\"],\"model\":\"claude-sonnet\",\"models\":[\"claude-sonnet\"],\"share\":{\"borrowed\":true,\"host\":\"salix:inst-a\"}},{\"id\":\"p-codex-b\",\"name\":\"Codex B\",\"credential\":\"machine\",\"runtime\":\"codex\",\"runtimes\":[\"codex\"],\"model\":\"gpt-5\",\"models\":[\"gpt-5\"],\"workspaces\":[\"ws-b\"]}]}"
+  assert(fs::write_file(w, fs::join(tmp, "config.json"), cfg.to_bytes()) is Ok(_), "write config.json")
+  tmp
+}
+
+struct MwStationMade {
+  key : String
+  thread : Int64
+}
+
+fn mw_json_i64_field(v : json::JsonValue, key : String) -> Option[Int64] {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JInt(n)) => Some(n)
+    _ => None
+  }
+}
+
+fn mw_headers_equal(a : ImmArray[(String, String)], b : ImmArray[(String, String)]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i].0 != b[i].0 || a[i].1 != b[i].1 {
+      return false
+    }
+  }
+  true
+}
+
+/// Strict wire-format assertion matching desktop `clients/pion/packages/comma_protocol/src/stations.pion:decode_station_made`.
+fn mw_decode_made(raw : String) -> MwStationMade {
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid POST /sessions JSON: " + e + " raw=" + raw)
+  }
+  let key = match json_get_str(doc, "key") {
+    Some(k) if k != "" => k
+    _ => panic("POST /sessions missing non-empty string `key`: " + raw)
+  }
+  let thread_obj = match json_get_field(doc, "thread") {
+    Some(t) => t
+    None => panic("POST /sessions missing `thread` object: " + raw)
+  }
+  let tid = match mw_json_i64_field(thread_obj, "id") {
+    Some(id) if id > 0L => id
+    _ => panic("POST /sessions missing positive integer `thread.id`: " + raw)
+  }
+  assert(json_get_str(thread_obj, "channel") == Some("EMBER"), "POST /sessions thread.channel must be EMBER")
+  match json_get_field(thread_obj, "sessions") {
+    Some(json::JsonValue::JArr(ss)) if ss.length() == 1 => ()
+    _ => panic("POST /sessions thread.sessions must be 1-element array: " + raw)
+  }
+  MwStationMade::{ key, thread: tid }
+}
+
+/// Strict wire-format assertion matching desktop `clients/pion/packages/comma_protocol/src/stations.pion:decode_station_sent`.
+fn mw_decode_sent(raw : String) -> Int64 {
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid POST /threads/:id/messages JSON: " + e + " raw=" + raw)
+  }
+  match mw_json_i64_field(doc, "n") {
+    Some(n) if n > 0L => n
+    _ => panic("POST /threads/:id/messages missing positive integer `n`: " + raw)
+  }
+}
+
+/// Strict wire-format assertion matching desktop `GET /chats` (`decode_station_chat_rows`).
+fn mw_decode_chats(raw : String) -> Array[(String, Int64)] {
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid GET /chats JSON: " + e + " raw=" + raw)
+  }
+  let arr = match doc {
+    json::JsonValue::JArr(xs) => xs
+    _ => panic("GET /chats must be JSON array: " + raw)
+  }
+  let out : Array[(String, Int64)] = []
+  for item in arr {
+    let sess = match json_get_str(item, "session") {
+      Some(s) if s != "" => s
+      _ => panic("GET /chats row missing `session`: " + raw)
+    }
+    let tid = match mw_json_i64_field(item, "thread") {
+      Some(id) if id > 0L => id
+      _ => panic("GET /chats row missing positive `thread`: " + raw)
+    }
+    out.push((sess, tid))
+  }
+  out
+}
+
+fn mw_is_stat_missing(w : World, path : String) -> Bool {
+  match fs::try_stat(w, path) {
+    Ok(None) => true
+    _ => false
+  }
+}
+
+fn mw_is_archived_eq(res : Result[Bool, station_store::StoreError], expected : Bool) -> Bool {
+  match res {
+    Ok(v) => v == expected
+    Err(_) => false
+  }
+}
+
+fn mw_count_i64(d : sql_db::Db, sql : String, args : Array[sql_db::SqlArg]) -> Int64 {
+  let mut out = 0L
+  assert(
+    d.each_row_args(sql, args, fn(cur : sql_db::RowCursor) { out = cur.raw_i64(0) }) is Ok(_),
+    "count query failed: " + sql,
+  )
+  out
+}
+
+/// P1-2: Isolate real-hub unit tests from host `~/.codex` / real `codex` binary.
+fn mw_isolate_hub_clis(w : World, tmp : String, hub : StationDataHub) -> Unit {
+  let fake_home = fs::join(tmp, "isolated_home")
+  assert(station_sys::mkdir_p(fake_home), "mkdir isolated_home")
+  let fake_codex = sp5c_write_py_script(w, tmp, "fake_codex_noop", "import sys\nsys.exit(0)\n")[0]
+  hub.set_test_machine_home(Some(fake_home))
+  hub.set_test_codex_bin(Some(fake_codex))
+}
+
+test "station_mesh_idem: Monoid ring eviction (old+fresh coexist, <=32/step), caps (16/17, 16MiB, 2048/2049), 5xx skip flag=1, P1-3 ReplyCh settle, P1-7 sweep" (w : World) {
+  let book = mesh_idem_book_new()
+  let ok_reply = mesh_transport_to_buffered(mesh_http_json_reply(200, json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])))
+  let err500 = mesh_transport_to_buffered(mesh_http_error_reply(500, "boom"))
+
+  let v2_reply = mesh_transport_to_buffered(mesh_http_json_reply(200, json::JsonValue::JObj([json::field("v", json::JsonValue::JInt(2L))])))
+  for i in 0..<128 {
+    let ck = "old-" + i.to_string()
+    let req = mw_make_req((i + 1).to_int64(), "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+    let ch : Channel[MeshBufferedReply] = Channel::new(1)
+    assert(mesh_idem_begin(book, 1000L + i.to_int64(), ck, req, "salix:inst-a", MeshWriteSink::ReplyCh(ch)) is MeshIdemBegin::Lead, "lead old")
+    let _ = mesh_idem_finish(book, 1000L + i.to_int64(), ck, 200, ok_reply)
+  }
+  for i in 0..<10 {
+    let ck = "fresh-" + i.to_string()
+    let req = mw_make_req((200 + i).to_int64(), "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+    let ch : Channel[MeshBufferedReply] = Channel::new(1)
+    assert(mesh_idem_begin(book, 600_000L + i.to_int64(), ck, req, "salix:inst-a", MeshWriteSink::ReplyCh(ch)) is MeshIdemBegin::Lead, "lead fresh")
+    let _ = mesh_idem_finish(book, 600_000L + i.to_int64(), ck, 200, ok_reply)
+  }
+  let n_before = book.mu.with_lock(fn(st) { st.done.length() })
+  assert(n_before == 138, "expected 138 entries (128 old + 10 fresh)")
+
+  let probe1 = mw_make_req(500L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+  let ch_p1 : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book, 700_000L, "probe-1", probe1, "salix:inst-a", MeshWriteSink::ReplyCh(ch_p1)) is MeshIdemBegin::Lead, "probe-1")
+  let n_after1 = book.mu.with_lock(fn(st) { st.done.length() })
+  assert(n_after1 == 106, "ring prune step 1 must clear exactly 32 expired (138 -> 106), got " + n_after1.to_string())
+
+  let ch_tail : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(
+    mesh_idem_begin(book, 700_000L, "old-127", mw_make_req(501L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_tail)) is MeshIdemBegin::Lead,
+    "stale tail key `old-127` must miss immediately",
+  )
+  let _ = mesh_idem_finish(book, 700_000L, "old-127", 200, v2_reply)
+  for step in 0..<4 {
+    let pk = "sweep-probe-" + step.to_string()
+    let ch_sp : Channel[MeshBufferedReply] = Channel::new(1)
+    assert(
+      mesh_idem_begin(book, 700_001L, pk, mw_make_req((510 + step).to_int64(), "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_sp)) is MeshIdemBegin::Lead,
+      "sweep probe",
+    )
+    let _ = mesh_idem_fail_all(book, pk)
+  }
+  let ch_tail_check : Channel[MeshBufferedReply] = Channel::new(1)
+  match mesh_idem_begin(book, 700_002L, "old-127", mw_make_req(520L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_tail_check)) {
+    MeshIdemBegin::Hit(hit_reply, _) => {
+      assert(hit_reply.body.to_bytes().to_string() == "{\"v\":2}", "re-inserted tail key `old-127` must retain new v2 value after ring sweeps past old slot")
+    }
+    _ => panic("re-inserted tail key `old-127` was wrongly evicted by stale ring slot")
+  }
+  let ch_fresh : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(
+    mesh_idem_begin(book, 700_002L, "fresh-0", mw_make_req(502L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_fresh)) is MeshIdemBegin::Hit(_, _),
+    "fresh entry must survive ring pruning of older entries",
+  )
+  let _ = mesh_idem_fail_all(book, "probe-1")
+
+  let ck_race = "race-key"
+  let req_lead = mw_make_req(600L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+  let ch_lead : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book, 700_100L, ck_race, req_lead, "salix:inst-a", MeshWriteSink::ReplyCh(ch_lead)) is MeshIdemBegin::Lead, "race lead")
+
+  let req_precancel = mw_make_req(601L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+  req_precancel.cancelled.store(1)
+  let ch_pre : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book, 700_100L, ck_race, req_precancel, "salix:inst-a", MeshWriteSink::ReplyCh(ch_pre)) is MeshIdemBegin::Cancelled, "pre-cancelled waiter must return Cancelled")
+
+  let req_w1 = mw_make_req(602L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+  let req_w2 = mw_make_req(603L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+  let ch_w1 : Channel[MeshBufferedReply] = Channel::new(1)
+  let ch_w2 : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book, 700_100L, ck_race, req_w1, "salix:inst-a", MeshWriteSink::ReplyCh(ch_w1)) is MeshIdemBegin::Joined, "w1 join")
+  assert(mesh_idem_begin(book, 700_100L, ck_race, req_w2, "salix:inst-a", MeshWriteSink::ReplyCh(ch_w2)) is MeshIdemBegin::Joined, "w2 join")
+  req_w1.cancelled.store(1)
+  let (ws_500, retry_opt) = mesh_idem_finish(book, 700_101L, ck_race, 500, err500)
+  assert(ws_500.length() == 0, "5xx must not broadcast")
+  assert(ch_w1.recv() is None, "cancelled w1 ReplyCh must be closed by finish")
+  match retry_opt {
+    Some(promoted) => assert(promoted.req.stream_id == 603L, "5xx must skip flag=1 w1 and promote live w2 (603)")
+    None => panic("expected live w2 to be promoted on 5xx")
+  }
+  let _ = mesh_idem_finish(book, 700_102L, ck_race, 200, ok_reply)
+
+  let ck_sw = "sweep-key"
+  let ch_sw_lead : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book, 700_200L, ck_sw, mw_make_req(700L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_sw_lead)) is MeshIdemBegin::Lead, "sw lead")
+  let req_sw1 = mw_make_req(701L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+  let req_sw2 = mw_make_req(702L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}")
+  let ch_sw1 : Channel[MeshBufferedReply] = Channel::new(1)
+  let ch_sw2 : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book, 700_200L, ck_sw, req_sw1, "salix:inst-a", MeshWriteSink::ReplyCh(ch_sw1)) is MeshIdemBegin::Joined, "sw1 join")
+  assert(mesh_idem_begin(book, 700_200L, ck_sw, req_sw2, "salix:inst-a", MeshWriteSink::ReplyCh(ch_sw2)) is MeshIdemBegin::Joined, "sw2 join")
+  req_sw1.cancelled.store(1)
+  assert(mesh_idem_sweep_cancelled(book) == 1, "sweep must remove exactly 1 cancelled waiter")
+  assert(ch_sw1.recv() is None, "swept ReplyCh must be closed")
+  let (live_after_sw, _) = mesh_idem_finish(book, 700_201L, ck_sw, 200, ok_reply)
+  assert(live_after_sw.length() == 1 && live_after_sw[0].req.stream_id == 702L, "live sw2 must remain")
+
+  let book_cap = mesh_idem_book_new()
+  let ch_c0 : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book_cap, 1000L, "cap-k", mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_c0)) is MeshIdemBegin::Lead, "cap lead")
+  for i in 0..<16 {
+    let ch_i : Channel[MeshBufferedReply] = Channel::new(1)
+    assert(
+      mesh_idem_begin(book_cap, 1000L, "cap-k", mw_make_req((10 + i).to_int64(), "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_i)) is MeshIdemBegin::Joined,
+      "waiter " + i.to_string() + " must join",
+    )
+  }
+  let ch_17 : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(
+    mesh_idem_begin(book_cap, 1000L, "cap-k", mw_make_req(99L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_17)) is MeshIdemBegin::Overloaded,
+    "17th waiter must be Overloaded",
+  )
+
+  let book_bytes = mesh_idem_book_new()
+  let sb_big = StringBuilder::new()
+  for _ in 0..<1_000_000 {
+    sb_big.write_string("a")
+  }
+  let one_mb = sb_big.to_string()
+  for k in 0..<16 {
+    let ck = "mb-" + k.to_string()
+    let ch_l : Channel[MeshBufferedReply] = Channel::new(1)
+    assert(mesh_idem_begin(book_bytes, 1000L, ck, mw_make_req((1000 + k * 2).to_int64(), "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_l)) is MeshIdemBegin::Lead, "mb lead")
+    let ch_w : Channel[MeshBufferedReply] = Channel::new(1)
+    assert(mesh_idem_begin(book_bytes, 1000L, ck, mw_make_req((1001 + k * 2).to_int64(), "POST", "/sessions", Some("salix:inst-a"), "owner", one_mb), "salix:inst-a", MeshWriteSink::ReplyCh(ch_w)) is MeshIdemBegin::Joined, "mb waiter " + k.to_string())
+  }
+  let ch_over_l : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(mesh_idem_begin(book_bytes, 1000L, "mb-16", mw_make_req(2000L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_over_l)) is MeshIdemBegin::Lead, "mb-16 lead")
+  let ch_over_w : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(
+    mesh_idem_begin(book_bytes, 1000L, "mb-16", mw_make_req(2001L, "POST", "/sessions", Some("salix:inst-a"), "owner", one_mb), "salix:inst-a", MeshWriteSink::ReplyCh(ch_over_w)) is MeshIdemBegin::Overloaded,
+    "waiter exceeding 16 MiB total budget must be Overloaded",
+  )
+
+  let book_max = mesh_idem_book_new()
+  for i in 0..<2048 {
+    let ck = "m-" + i.to_string()
+    let ch_i : Channel[MeshBufferedReply] = Channel::new(1)
+    assert(mesh_idem_begin(book_max, 1000L, ck, mw_make_req((i + 1).to_int64(), "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_i)) is MeshIdemBegin::Lead, "max lead")
+    let _ = mesh_idem_finish(book_max, 1000L, ck, 200, ok_reply)
+  }
+  let ch_2049 : Channel[MeshBufferedReply] = Channel::new(1)
+  assert(
+    mesh_idem_begin(book_max, 1000L, "m-2048", mw_make_req(9999L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{}"), "salix:inst-a", MeshWriteSink::ReplyCh(ch_2049)) is MeshIdemBegin::Overloaded,
+    "2049th unexpired entry must be Overloaded",
+  )
+}
+
+test "station_mesh_writes: desktop wire format (task:<key>, first:<key>, GET /chats), concurrent dual-send, P1-7 >1MB 413, P1-4 completion TTL" (w : World) {
+  let tmp = mw_setup_dir(w, "wire_ttl")
+  let clock = AtomicInt::new(1700000000)
+  let barrier = MeshBeforeOpBarrier::{
+    armed: AtomicInt::new(0),
+    entered: Channel::new(1),
+    release: Channel::new(1),
+    advance_clock_ms: AtomicInt::new(0),
+  }
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  hub.set_test_mesh_write_clock(Some(clock))
+  hub.set_test_mesh_write_barrier(Some(barrier))
+  // Subscribe to chats_changed via real StationDataHub pub/sub.
+  let changed_ch : Channel[Option[String]] = Channel::new(8)
+  let sub_id = hub.subscribe_chats_changed(changed_ch)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  match json::parse("{\"n\":1.5}") {
+    Ok(v) => assert(mw_json_i64_field(v, "n") is None, "decimal float must not be accepted as integer")
+    Err(e) => panic("parse decimal test failed: " + e)
+  }
+
+  let sb_over = StringBuilder::new()
+  sb_over.write_string("{\"text\":\"")
+  for _ in 0..<1_000_005 {
+    sb_over.write_string("x")
+  }
+  sb_over.write_string("\"}")
+  let over_body = sb_over.to_string()
+  let (st_over, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "owner", over_body, headers=[("idempotency-key", "task:over-1")]),
+    ),
+  )
+  assert(st_over == 413, "oversize >1,000,000 B body must return 413, got " + st_over.to_string())
+
+  // Concurrent dual-send with SAME `task:<key>` while lead is paused on barrier (zero sleep!).
+  let task_key = "1700000000-01"
+  let create_body = "{\"runtime\":\"codex\",\"model\":\"gpt-5\",\"title\":\"Desktop Wire Test\"}"
+  barrier.armed.store(1)
+  let r1_ch : Channel[(Int, String, ImmArray[(String, String)])] = Channel::new(1)
+  let r2_buf_ch : Channel[MeshBufferedReply] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let req1 = mw_make_req(10L, "POST", "/sessions", Some("salix:inst-a"), "owner", create_body, headers=[("idempotency-key", "task:" + task_key)])
+      let _ = r1_ch.send(mw_reply_status_body(dispatch_station_mesh_http(w, ctx, req1)))
+    })
+    let _ = barrier.entered.recv()
+    let pre_cancel_req = mw_make_req(12L, "POST", "/sessions", Some("salix:inst-a"), "owner", create_body, headers=[("idempotency-key", "task:" + task_key)])
+    pre_cancel_req.cancelled.store(1)
+    let (st_pc, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, pre_cancel_req))
+    assert(st_pc == 499, "P1-3 pre-cancelled ReplyCh must return 499 immediately, got " + st_pc.to_string())
+    let req2 = mw_make_req(11L, "POST", "/sessions", Some("salix:inst-a"), "owner", create_body, headers=[("idempotency-key", "task:" + task_key)])
+    let _ = dispatch_station_mesh_http_async(w, ctx, req2, None, MeshWriteSink::ReplyCh(r2_buf_ch))
+    assert(hub.mesh_idem.mu.with_lock(fn(st) { st.waiter_key_by_stream.get(11L) is Some(_) }), "req2 must be registered in in_flight")
+    let _ = barrier.release.send(())
+  })
+  let (st1, body1, hdrs1) = match r1_ch.recv() { Some(v) => v; None => panic("r1 missing") }
+  let r2_buf = match r2_buf_ch.recv() { Some(v) => v; None => panic("r2 missing") }
+  let (st2, body2) = (r2_buf.status, r2_buf.body.to_bytes().to_string())
+  assert(st1 == 200 && st2 == 200, "concurrent POST /sessions must both return 200")
+  assert(body1 == body2, "concurrent dual-send must return byte-identical response")
+  assert(mw_headers_equal(hdrs1, r2_buf.headers), "concurrent dual-send must return identical headers")
+  assert(mw_has_idem_headers(hdrs1), "missing idempotent headers")
+  let made1 = mw_decode_made(body1)
+  assert(made1.key.starts_with("ember:c-"), "expected ember:c- key, got " + made1.key)
+  assert(changed_ch.recv() == Some(Some("salix:inst-a")), "chats_changed signal must fire with host after create")
+  let sess_entries = match fs::read_dir(w, fs::join(fs::join(tmp, "sessions"), "ember")) {
+    Ok(es) => es
+    Err(e) => panic("read_dir sessions/ember failed: " + e.to_string())
+  }
+  assert(sess_entries.length() == 1, "concurrent dual-send must create exactly 1 session directory, got " + sess_entries.length().to_string())
+
+  let (st_xws, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(101L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\",\"profile\":\"p-codex-b\"}"),
+    ),
+  )
+  assert(st_xws == 400, "cross-workspace profile must return 400, got " + st_xws.to_string())
+  let (st_fast_cl, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(102L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"claude\",\"fast\":true}"),
+    ),
+  )
+  assert(st_fast_cl == 400, "non-codex fast:true must return 400, got " + st_fast_cl.to_string())
+  let (st_xhost, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(103L, "POST", "/threads/" + made1.thread.to_string() + "/messages", Some("salix:inst-b"), "owner", "{\"text\":\"wrong host\"}"),
+    ),
+  )
+  assert(st_xhost == 404, "cross-host POST must return 404, got " + st_xhost.to_string())
+
+  let (st_over_dup, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(13L, "POST", "/sessions", Some("salix:inst-a"), "owner", over_body, headers=[("idempotency-key", "task:" + task_key)]),
+    ),
+  )
+  assert(st_over_dup == 413, "oversize body reusing cached idem-key must still return 413")
+
+  // Batch 2b-1: Non-empty `files` reusing a CACHED `200` idempotency-key returns the cached `200`
+  // (idempotent retries must not re-consume/fail on already-moved staged files), while a fresh key
+  // with an unstaged path outside `<data_dir>/uploads` is rejected with `400`.
+  let (st_att_dup_s, body_att_dup_s, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(113L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\",\"files\":[{\"path\":\"/tmp/b.txt\"}]}", headers=[("idempotency-key", "task:" + task_key)]),
+    ),
+  )
+  assert(st_att_dup_s == 200 && body_att_dup_s == body1, "Batch 2b-1 non-empty files reusing cached POST /sessions key must return cached 200")
+  let (st_att_bad_s, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(115L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\",\"files\":[{\"path\":\"/tmp/b.txt\"}]}", headers=[("idempotency-key", "task:bad-att-s")]),
+    ),
+  )
+  assert(st_att_bad_s == 400, "Batch 2b-1 unstaged /tmp/b.txt on fresh POST /sessions key must return 400")
+
+  // P1-4: TTL starts at completion time (`finish_ms`), NOT start time!
+  let msg_path = "/threads/" + made1.thread.to_string() + "/messages"
+  barrier.advance_clock_ms.store(50_000)
+  let (st_m1, body_m1, hdrs_m1) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(
+        14L,
+        "POST",
+        msg_path,
+        Some("salix:inst-a"),
+        "owner",
+        "{\"text\":\"hello from desktop\",\"client\":\"desktop 1.0\"}",
+        headers=[("idempotency-key", "first:" + task_key)],
+      ),
+    ),
+  )
+  assert(st_m1 == 200, "POST /threads/:id/messages expected 200, got " + st_m1.to_string() + " body=" + body_m1)
+  assert(mw_has_idem_headers(hdrs_m1), "message response missing idempotent headers")
+  let n_m1 = mw_decode_sent(body_m1)
+  assert(n_m1 >= 1L, "first message n must be >= 1")
+
+  // Batch 2b-1: Non-empty `attachments` reusing a CACHED `200` message idempotency-key returns cached `200`,
+  // while a fresh key with an unstaged path outside `<data_dir>/uploads` returns `400`.
+  let (st_att_dup_m, body_att_dup_m, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(114L, "POST", msg_path, Some("salix:inst-a"), "owner", "{\"text\":\"hi\",\"attachments\":[{\"path\":\"/tmp/c.txt\"}]}", headers=[("idempotency-key", "first:" + task_key)]),
+    ),
+  )
+  assert(st_att_dup_m == 200 && body_att_dup_m == body_m1, "Batch 2b-1 non-empty attachments reusing cached message key must return cached 200")
+  let (st_att_bad_m, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(116L, "POST", msg_path, Some("salix:inst-a"), "owner", "{\"text\":\"hi\",\"attachments\":[{\"path\":\"/tmp/c.txt\"}]}", headers=[("idempotency-key", "first:bad-att-m")]),
+    ),
+  )
+  assert(st_att_bad_m == 400, "Batch 2b-1 unstaged /tmp/c.txt on fresh message key must return 400")
+
+  clock.store(1700649999)
+  let (st_hit, body_hit, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(15L, "POST", msg_path, Some("salix:inst-a"), "owner", "{\"text\":\"hello from desktop\"}", headers=[("idempotency-key", "first:" + task_key)]),
+    ),
+  )
+  assert(st_hit == 200 && mw_decode_sent(body_hit) == n_m1, "at finish+599999ms must hit cache and return n_m1")
+
+  clock.store(1700650000)
+  let (st_exp, body_exp, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(16L, "POST", msg_path, Some("salix:inst-a"), "owner", "{\"text\":\"after expiry\"}", headers=[("idempotency-key", "first:" + task_key)]),
+    ),
+  )
+  let n_exp = mw_decode_sent(body_exp)
+  assert(st_exp == 200 && n_exp > n_m1, "at finish+600000ms must expire and create new entry with n_exp > n_m1")
+
+  let (st_chats, body_chats, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(17L, "GET", "/chats", Some("salix:inst-a"), "owner", "")),
+  )
+  assert(st_chats == 200, "GET /chats expected 200")
+  let rows = mw_decode_chats(body_chats)
+  assert(rows.length() == 1 && rows[0].0 == made1.key && rows[0].1 == made1.thread, "GET /chats row mismatch")
+
+  hub.unsubscribe_chats_changed(sub_id)
+  hub_guard.stop_and_join()
+  hub.set_test_mesh_write_barrier(None)
+  hub.set_test_mesh_write_clock(None)
+  let ro = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly: " + e.message)
+  }
+  assert(mw_count_i64(ro.db(), "SELECT COUNT(*) FROM sessions", []) == 1L, "exactly 1 session created")
+  assert(mw_count_i64(ro.db(), "SELECT COUNT(*) FROM entries WHERE thread = ? AND author_kind = 'person'", [sql_db::SqlArg::I64(made1.thread)]) == 2L, "exactly 2 person entries")
+  assert(mw_count_i64(ro.db(), "SELECT COUNT(*) FROM task_index WHERE thread = ?", [sql_db::SqlArg::I64(made1.thread)]) == 1L, "exactly 1 task_index row")
+  ro.close(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "station_mesh_writes: P0 shared session cross-thread 409 (forward & reverse AUTO) + P1-2 shutdown barrier + P1-B/P2 priority + P1-C AUTO & 501" (w : World) {
+  let tmp = mw_setup_dir(w, "p0_p12_p1c")
+  let clock = AtomicInt::new(1700001000)
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  hub.set_test_mesh_write_clock(Some(clock))
+  let guard1 = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub 1 failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  // 1. Batch 2b-1: Non-staged `/tmp/a.txt` attachment is rejected with 400 (not in uploads).
+  let (st_s400, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(100L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\",\"files\":[{\"path\":\"/tmp/a.txt\"}]}"),
+    ),
+  )
+  assert(st_s400 == 400, "POST /sessions non-staged files must return 400, got " + st_s400.to_string())
+
+  // Create S1, S2 (without history), S3 (will become unbound), S4 (for tasks_elsewhere), S5 (for AUTO unarchive).
+  let (s1, b1, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "k-att-reuse")])))
+  assert(s1 == 200, "create s1 must succeed 200")
+  let m1 = mw_decode_made(b1)
+  let (st_m400_f, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(101L, "POST", "/threads/" + m1.thread.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"hi\",\"files\":[{\"path\":\"/tmp/a.txt\"}]}")),
+  )
+  assert(st_m400_f == 400, "POST message non-staged files must return 400, got " + st_m400_f.to_string())
+  let (st_m400_a, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(102L, "POST", "/threads/" + m1.thread.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"hi\",\"attachments\":[{\"path\":\"/tmp/a.txt\"}]}")),
+  )
+  assert(st_m400_a == 400, "POST message non-staged attachments must return 400, got " + st_m400_a.to_string())
+
+  let (sm1, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(2L, "POST", "/threads/" + m1.thread.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"history on A1\"}")))
+  assert(sm1 == 200, "send history on A1")
+  let (s2, b2, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(3L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}")))
+  assert(s2 == 200, "create s2")
+  let m2 = mw_decode_made(b2)
+  let (s3, b3, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(4L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}")))
+  assert(s3 == 200, "create s3")
+  let m3 = mw_decode_made(b3)
+  let (s4, b4, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(5L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}")))
+  assert(s4 == 200, "create s4")
+  let m4 = mw_decode_made(b4)
+  let (s5, b5, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(6L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}")))
+  assert(s5 == 200, "create s5")
+  let m5 = mw_decode_made(b5)
+  guard1.stop_and_join()
+
+  // Seed cross-thread, reverse AUTO, tasks_elsewhere, task_runs, and P1-C AUTO fixtures.
+  let store = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700001200L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  for pair in [(8001L, m1.key), (8002L, m2.key), (8003L, m3.key)] {
+    let (btid, skey) = pair
+    assert(store.db().run_args("INSERT INTO threads (id, surface, channel, thread_ts, created_at) VALUES (?, 'ember', 'EMBER', ?, 1700001050)", [sql_db::SqlArg::I64(btid), sql_db::SqlArg::Str("170000" + btid.to_string() + ".000000")]) is Ok(_), "insert B")
+    assert(store.db().run_args("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, 'ember', 1700001050)", [sql_db::SqlArg::I64(btid), sql_db::SqlArg::Str(skey)]) is Ok(_), "join B")
+  }
+  assert(store.db().run_args("DELETE FROM pion_turn_sessions WHERE session_key = ?", [sql_db::SqlArg::Str(m3.key)]) is Ok(_), "make S3 unbound")
+  // Reverse AUTO on B1 (8001) + S1: real entry + undelivered row, archive both B1 and S1!
+  assert(store.db().run_args("INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (8001, 1, 'message', '1700001180.000000', 'person', 'lin@example.com', 'pending on B1', 1700001180)", []) is Ok(_), "insert B1 entry")
+  assert(store.db().run_args("INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (8001, 1, ?, NULL)", [sql_db::SqlArg::Str(m1.key)]) is Ok(_), "insert B1 undelivered")
+  assert(store.db().run_args("UPDATE sessions SET archived_at = 1700001190, archived_by = 'manual' WHERE key = ?", [sql_db::SqlArg::Str(m1.key)]) is Ok(_), "archive S1")
+  assert(store.archive_thread(w, 8001L) is Ok(_), "archive B1")
+
+  // P1-B / P2: m4 in task_runs + member-only tasks_elsewhere on 8201.
+  assert(store.db().run_args("INSERT INTO task_runs (thread, station, at) VALUES (?, 'remote-st-2', 1700002010)", [sql_db::SqlArg::I64(m4.thread)]) is Ok(_), "task_runs m4")
+  assert(store.db().run_args("INSERT INTO threads (id, surface, channel, thread_ts, created_at) VALUES (8201, 'ember', 'EMBER', '1700008201.000000', 1700008201)", []) is Ok(_), "insert 8201")
+  assert(store.db().run_args("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (8201, ?, 'ember', 1700008201)", [sql_db::SqlArg::Str(m2.key)]) is Ok(_), "join m2 to 8201")
+  assert(store.db().run_args("INSERT INTO tasks_elsewhere (thread, station, task, answered) VALUES (8201, 'remote-st-3', 'EMBER/8201', 0)", []) is Ok(_), "mark 8201 elsewhere")
+
+  // P1-C AUTO unarchive on m5: target + 8101 (non-hidden) restore; 8102 (hidden) + 8103 (cross-host) stay archived!
+  assert(store.db().run_args("INSERT INTO threads (id, surface, channel, thread_ts, created_at, home, hidden_at) VALUES (8101, 'ember', 'EMBER', '1700008101.000000', 1700008101, NULL, NULL)", []) is Ok(_), "insert 8101")
+  assert(store.db().run_args("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (8101, ?, 'ember', 1700008101)", [sql_db::SqlArg::Str(m5.key)]) is Ok(_), "join 8101")
+  assert(store.db().run_args("INSERT INTO threads (id, surface, channel, thread_ts, created_at, home, hidden_at, hidden_by) VALUES (8102, 'ember', 'EMBER', '1700008102.000000', 1700008102, NULL, 1700008102, 'manual')", []) is Ok(_), "insert 8102")
+  assert(store.db().run_args("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (8102, ?, 'ember', 1700008102)", [sql_db::SqlArg::Str(m5.key)]) is Ok(_), "join 8102")
+  assert(store.db().run_args("INSERT INTO sessions (key, connect, scope, runtime, profile, model, workspace, token, created_at, last_active_at, host) VALUES ('ember:c-hostb', 'ember', 'thread', 'codex', 'p-codex-b', 'gpt-5', ?, 'tok-hostb', 1700008103, 1700008103, 'salix:inst-b')", [sql_db::SqlArg::Str(tmp)]) is Ok(_), "insert host-b session")
+  assert(store.db().run_args("INSERT INTO threads (id, surface, channel, thread_ts, created_at, home, hidden_at) VALUES (8103, 'ember', 'EMBER', '1700008103.000000', 1700008103, 'ember:c-hostb', NULL)", []) is Ok(_), "insert 8103")
+  assert(store.db().run_args("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (8103, 'ember:c-hostb', 'ember', 1700008103)", []) is Ok(_), "join 8103 host-b")
+  assert(store.db().run_args("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (8103, ?, 'ember', 1700008103)", [sql_db::SqlArg::Str(m5.key)]) is Ok(_), "join 8103 m5")
+  assert(store.db().run_args("UPDATE sessions SET archived_at = 1700003050, archived_by = 'manual', shown_at = 1700002999 WHERE key = ?", [sql_db::SqlArg::Str(m5.key)]) is Ok(_), "archive m5")
+  assert(store.archive_thread(w, m5.thread) is Ok(_), "archive m5.thread")
+  assert(store.archive_thread(w, 8101L) is Ok(_), "archive 8101")
+  assert(store.archive_thread(w, 8102L) is Ok(_), "archive 8102")
+  assert(store.archive_thread(w, 8103L) is Ok(_), "archive 8103")
+  store.close(w)
+
+  let sd_barrier = MeshBeforeOpBarrier::{
+    armed: AtomicInt::new(0),
+    entered: Channel::new(1),
+    release: Channel::new(1),
+    advance_clock_ms: AtomicInt::new(0),
+  }
+  let gate_closed_ch : Channel[Unit] = Channel::new(1)
+  hub.set_test_mesh_write_barrier(Some(sd_barrier))
+  hub.set_test_mesh_write_gate_closed(Some(gate_closed_ch))
+  let guard2 = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub 2 failed: " + e)
+  }
+
+  // Forward P0 409 on 8001, 8002, 8003 + Reverse AUTO P0 409 on m1.thread.
+  for btid in [8001L, 8002L, 8003L] {
+    let (st, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(btid, "POST", "/threads/" + btid.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"cross\"}")))
+    assert(st == 409, "P0 forward cross-thread " + btid.to_string() + " must return 409, got " + st.to_string())
+  }
+  let (st_rev409, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(8100L, "POST", "/threads/" + m1.thread.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"reverse\"}")))
+  assert(st_rev409 == 409, "P0 reverse AUTO mixing must return 409, got " + st_rev409.to_string())
+  assert(fs::try_stat(w, station_store::thread_file(fs::join(tmp, "archive"), 8001L)) is Ok(Some(_)), "B1 archive must remain intact after reverse 409")
+
+  // P1-B/P2 guards: 404 before empty 400, task_runs 409, member-only tasks_elsewhere 409, readOnly/host 403.
+  let (st_404e, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(20L, "POST", "/threads/999999/messages", Some("salix:inst-a"), "owner", "{\"text\":\"\"}")))
+  assert(st_404e == 404, "404 before empty 400")
+  let (st_runs, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(21L, "POST", "/threads/" + m4.thread.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"hi\"}")))
+  assert(st_runs == 409, "task_runs must return 409")
+  let (st_mem, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(22L, "POST", "/threads/" + m2.thread.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"hi\"}")))
+  assert(st_mem == 409, "member-only tasks_elsewhere must return 409")
+  let (st_ro, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(23L, "POST", "/sessions", Some("salix:inst-a"), "viewer", "{\"runtime\":\"codex\"}")))
+  assert(st_ro == 403, "readOnly viewer must return 403")
+  let (st_nh, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(24L, "POST", "/sessions", None, "owner", "{\"runtime\":\"codex\"}")))
+  assert(st_nh == 403, "missing host must return 403")
+
+  // P1-C AUTO unarchive on m5.thread!
+  let (st_unarch, _, _) = mw_reply_status_body(dispatch_station_mesh_http(w, ctx, mw_make_req(25L, "POST", "/threads/" + m5.thread.to_string() + "/messages", Some("salix:inst-a"), "owner", "{\"text\":\"wake up\"}")))
+  assert(st_unarch == 200, "P1-C AUTO unarchive expected 200, got " + st_unarch.to_string())
+
+  // P1-1 open-state real 5xx waiter promotion/requeue test:
+  // Install a trigger on `sessions` so lead returns 500 while waiter 2 is queued on same key `k-5xx-retry`,
+  // drop trigger while promoted waiter 2 pauses on barrier -> waiter 2 succeeds 200 and creates exact 1 session!
+  let sessions_before_5xx = {
+    let ro_pre5 = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+      Ok(s) => s; Err(e) => panic("open_readonly pre-5xx: " + e.message)
+    }
+    let c = mw_count_i64(ro_pre5.db(), "SELECT COUNT(*) FROM sessions", [])
+    ro_pre5.close(w)
+    c
+  }
+  min_exec_sql(tmp, "CREATE TRIGGER test_abort_sess_once BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'sim_5xx_once'); END;")
+  sd_barrier.armed.store(1)
+  let r5xx_lead_ch : Channel[Int] = Channel::new(1)
+  let r5xx_w2_ch : Channel[MeshBufferedReply] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (st, _, _) = mw_reply_status_body(
+        dispatch_station_mesh_http(w, ctx, mw_make_req(26L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "k-5xx-retry")])),
+      )
+      let _ = r5xx_lead_ch.send(st)
+    })
+    let _ = sd_barrier.entered.recv()
+    let _ = dispatch_station_mesh_http_async(
+      w,
+      ctx,
+      mw_make_req(27L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "k-5xx-retry")]),
+      None,
+      MeshWriteSink::ReplyCh(r5xx_w2_ch),
+    )
+    let joined_27 = hub.mesh_idem.mu.with_lock(fn(st) {
+      match st.waiter_key_by_stream.get(27L) {
+        Some(k) => match st.in_flight.get(k) {
+          Some(ws) => ws.length() == 1
+          None => false
+        }
+        None => false
+      }
+    })
+    assert(joined_27, "P2 waiter 27L must be queued in mesh_idem in_flight before lead release")
+    sd_barrier.armed.store(1)
+    let _ = sd_barrier.release.send(())
+    let st_l5 = match r5xx_lead_ch.recv() { Some(v) => v; None => panic("r5xx lead missing") }
+    assert(st_l5 == 500, "P1-1 lead hitting SQLite abort must return 500, got " + st_l5.to_string())
+    let _ = sd_barrier.entered.recv()
+    min_exec_sql(tmp, "DROP TRIGGER test_abort_sess_once;")
+    let _ = sd_barrier.release.send(())
+  })
+  let w2_5xx_buf = match r5xx_w2_ch.recv() { Some(v) => v; None => panic("r5xx waiter2 missing") }
+  assert(w2_5xx_buf.status == 200, "P1-1 promoted waiter2 must succeed 200 after 5xx requeue, got " + w2_5xx_buf.status.to_string())
+
+  let sessions_before_sd = {
+    let ro_pre = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+      Ok(s) => s; Err(e) => panic("open_readonly pre-sd: " + e.message)
+    }
+    let c = mw_count_i64(ro_pre.db(), "SELECT COUNT(*) FROM sessions", [])
+    ro_pre.close(w)
+    c
+  }
+  assert(sessions_before_sd == sessions_before_5xx + 1L, "P2 5xx requeue must create strictly 1 net session")
+
+  // P1-1 / P1-2 shutdown barrier race on REAL `StationTasksHubGuard::stop_and_join()`:
+  // - Pre-shutdown unstaged `files` on key `"sd-att"` returns 400 (bad attachment).
+  // - op1 (`"sd-1"`) held on barrier + op2 (`"sd-2"`) queued -> `guard2.stop_and_join()` closes gate.
+  // - BEFORE `barrier.release`, submitting SAME key `"sd-1"`, valid `"sd-att"`, and `"sd-3"` ALL
+  //   immediately return 503; after `barrier.release`, op1 & op2 settle 503 and DB has ZERO new sessions!
+  let (st_sd_att_400, _, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(w, ctx, mw_make_req(29L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\",\"files\":[{\"path\":\"/tmp/z.txt\"}]}", headers=[("idempotency-key", "sd-att")])),
+  )
+  assert(st_sd_att_400 == 400, "pre-shutdown unstaged files on sd-att must return 400")
+  sd_barrier.armed.store(1)
+  let sd1_ch : Channel[Int] = Channel::new(1)
+  let sd2_buf_ch : Channel[MeshBufferedReply] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (st, _, _) = mw_reply_status_body(
+        dispatch_station_mesh_http(w, ctx, mw_make_req(30L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "sd-1")])),
+      )
+      let _ = sd1_ch.send(st)
+    })
+    let _ = sd_barrier.entered.recv()
+    let _ = dispatch_station_mesh_http_async(
+      w,
+      ctx,
+      mw_make_req(31L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "sd-2")]),
+      None,
+      MeshWriteSink::ReplyCh(sd2_buf_ch),
+    )
+    spawn(s, fn() -> Unit {
+      guard2.stop_and_join()
+    })
+    let _ = gate_closed_ch.recv()
+    // P1-1: Same key `"sd-1"`, valid `"sd-att"`, and `"sd-3"` must ALL immediately return 503 BEFORE barrier release!
+    let (st_same_k, _, _) = mw_reply_status_body(
+      dispatch_station_mesh_http(w, ctx, mw_make_req(33L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "sd-1")])),
+    )
+    assert(st_same_k == 503, "P1-1 same key sd-1 after gate closed must immediately return 503, got " + st_same_k.to_string())
+    let (st_att_closed, _, _) = mw_reply_status_body(
+      dispatch_station_mesh_http(w, ctx, mw_make_req(34L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "sd-att")])),
+    )
+    assert(st_att_closed == 503, "P1-1 valid request on sd-att after gate closed must immediately return 503, got " + st_att_closed.to_string())
+    let (st_op3, _, _) = mw_reply_status_body(
+      dispatch_station_mesh_http(w, ctx, mw_make_req(32L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "sd-3")])),
+    )
+    assert(st_op3 == 503, "op3 submitted after hub release while op1 held must immediately return 503, got " + st_op3.to_string())
+    let _ = sd_barrier.release.send(())
+  })
+  let st_sd1 = match sd1_ch.recv() { Some(v) => v; None => panic("sd1 hung") }
+  let st_sd2 = match sd2_buf_ch.recv() { Some(v) => v.status; None => panic("sd2 hung") }
+  assert(st_sd1 == 503 && st_sd2 == 503, "P1-1 held/queued ops drained after gate closed must both settle 503")
+  assert(hub.mesh_idem.mu.with_lock(fn(st) { st.in_flight.length() == 0 && st.waiter_key_by_stream.length() == 0 && st.waiter_bytes == 0 }), "P1-1 in_flight/reverse-index/waiter_bytes must be cleared on shutdown")
+
+  hub.set_test_mesh_write_barrier(None)
+  hub.set_test_mesh_write_gate_closed(None)
+  hub.set_test_mesh_write_clock(None)
+
+  let ro = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly: " + e.message)
+  }
+  assert(mw_count_i64(ro.db(), "SELECT COUNT(*) FROM sessions", []) == sessions_before_sd, "P1-1 DB must have ZERO new sessions after shutdown")
+  assert(mw_is_archived_eq(ro.is_thread_archived(m5.thread), false), "m5 target thread restored")
+  assert(mw_is_archived_eq(ro.is_thread_archived(8101L), false), "same-host non-hidden 8101 restored")
+  assert(mw_is_archived_eq(ro.is_thread_archived(8102L), true), "independently hidden 8102 stayed archived")
+  assert(mw_is_archived_eq(ro.is_thread_archived(8103L), true), "cross-host 8103 stayed archived")
+  let mut shown_at_val = 0L
+  assert(ro.db().each_row_args("SELECT COALESCE(shown_at, 0) FROM sessions WHERE key = ?", [sql_db::SqlArg::Str(m5.key)], fn(cur : sql_db::RowCursor) { shown_at_val = cur.raw_i64(0) }) is Ok(_), "query shown_at")
+  assert(shown_at_val == 1700002999L, "AUTO unarchive must never overwrite shown_at")
+  ro.close(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "station_mesh_writes: P1-1 process-level done receipt survives hub stop->restart and replays via VerifyReplay" (w : World) {
+  let tmp = mw_setup_dir(w, "p11_restart_replay")
+  let clock = AtomicInt::new(1700005000)
+  let hub = acquire_station_data_hub(tmp)
+  mw_isolate_hub_clis(w, tmp, hub)
+  hub.set_test_mesh_write_clock(Some(clock))
+  let guard1 = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub 1 failed: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+
+  let (st1, body1, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(1L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "k-survive-restart")]),
+    ),
+  )
+  assert(st1 == 200, "initial POST /sessions expected 200, got " + st1.to_string())
+  let made1 = mw_decode_made(body1)
+
+  // Release last lease, then restart hub on the same data_dir in the same process.
+  guard1.stop_and_join()
+  let guard2 = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub 2 failed: " + e)
+  }
+
+  let (st2, body2, _) = mw_reply_status_body(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(2L, "POST", "/sessions", Some("salix:inst-a"), "owner", "{\"runtime\":\"codex\"}", headers=[("idempotency-key", "k-survive-restart")]),
+    ),
+  )
+  assert(st2 == 200, "replay after hub restart expected 200, got " + st2.to_string())
+  let made2 = mw_decode_made(body2)
+  assert(made2.key == made1.key && made2.thread == made1.thread, "replay after restart must return identical key/thread")
+
+  guard2.stop_and_join()
+  hub.set_test_mesh_write_clock(None)
+
+  let ro = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly: " + e.message)
+  }
+  assert(mw_count_i64(ro.db(), "SELECT COUNT(*) FROM sessions", []) == 1L, "sessions table must have strictly 1 row after restart replay")
+  ro.close(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "station_mesh_writes: production E2E real single-actor POST /sessions + POST /threads/:id/messages + fake CLI reply + poll_ms=0 GET /events SSE + idempotency + -stop interrupt & resume" (w : World) {
+  let tmp = mw_setup_dir(w, "prod_e2e")
+  let skey = bridge_test_key(161)
+  let sign_seed = bridge_test_seed(162)
+  let cli_seed = bridge_test_seed(163)
+  let cli_key = match station_key_from_seed(cli_seed) { Ok(k) => k; Err(e) => panic("cli_key: " + e) }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k-w-e2e")) { Ok(k) => k; Err(e) => panic(e) }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some("k-w-e2e"),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str("ws-a")),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str("lin@example.com")),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str("owner")),
+      ("sid", base_codec::json_str("sid_w_e2e")),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(t) => t
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-a")),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str("k-w-e2e")),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+  let parsed_facts = match station_mesh::parse_device_mesh_facts(facts) {
+    Some(f) => f
+    None => panic("parse_device_mesh_facts failed")
+  }
+
+  let prompts_log = fs::join(tmp, "e2e_prompts.jsonl")
+  let ready1 = fs::join(tmp, "e2e_ready1")
+  let release1 = fs::join(tmp, "e2e_release1")
+  let fake_claude = min_write_gated_claude(w, tmp, "fake_mesh_e2e", "hold_first_then_complete", prompts_log, ready1, release1)
+
+  let hub = acquire_station_data_hub(tmp)
+  hub.set_test_claude_bin(Some(fake_claude))
+  // Poll disabled (`poll_ms = 0`): proves `notify_chats_changed -> notify_mesh_chats_changed` wakes SSE directly!
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub e2e failed: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // 1. Open concurrent `GET /events` SSE stream under `poll_ms = 0`.
+    let cli_ev = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_ev = match tr.loopback_open_request(cli_ev, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (ev_st, _, ev_rest, _) = match tr.loopback_read_header(sid_ev, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(ev_st == 200, "GET /events must return 200")
+    let (_, rem_ev0) = events_test_read_sse_until(tr, sid_ev, ev_rest.to_string(), 2)
+
+    // 2. `POST /sessions` (`runtime: claude`, `idempotency-key: task:e2e-1`) over real QUIC loopback.
+    let (st_c1, _, body_c1_b) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/sessions",
+      "{\"runtime\":\"claude\",\"title\":\"Prod E2E\"}".to_bytes(),
+      headers=[("idempotency-key", "task:e2e-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST /sessions loopback failed: " + e)
+    }
+    assert(st_c1 == 200, "POST /sessions expected 200, got " + st_c1.to_string() + " body=" + body_c1_b.to_string())
+    let made = mw_decode_made(body_c1_b.to_string())
+
+    // 3. `GET /events` (`poll_ms = 0`) MUST immediately receive a real `chat` SSE event for the new session!
+    let (ev_after_create, _) = events_test_read_sse_labeled(tr, sid_ev, rem_ev0, 1, "e2e-create-sse")
+    assert(
+      ev_after_create[0].event == Some("chat") && ev_after_create[0].data.unwrap_or("").index_of(made.key) >= 0,
+      "poll_ms=0 GET /events must receive real post-commit chat SSE for " + made.key,
+    )
+
+    // 4. `POST /threads/:id/messages` with `idempotency-key: first:e2e-1` AND immediate duplicate resend!
+    let msg_path = "/threads/" + made.thread.to_string() + "/messages"
+    let (st_m1, _, body_m1_b) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      msg_path,
+      "{\"text\":\"first prompt before stop\"}".to_bytes(),
+      headers=[("idempotency-key", "first:e2e-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST msg 1 failed: " + e)
+    }
+    assert(st_m1 == 200 && mw_decode_sent(body_m1_b.to_string()) == 1L, "first message expected 200 n=1")
+    let (st_m1_dup, _, body_m1_dup_b) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      msg_path,
+      "{\"text\":\"first prompt before stop\"}".to_bytes(),
+      headers=[("idempotency-key", "first:e2e-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST msg 1 dup failed: " + e)
+    }
+    assert(st_m1_dup == 200 && body_m1_dup_b.to_string() == body_m1_b.to_string(), "duplicate idempotency-key resend must return identical n=1")
+
+    // 5. Wait for fake CLI turn 1 to start and hold on `ready1`, then `-stop` via `POST /threads/:id/messages`!
+    if !min_wait_file(w, ready1, 5000L) {
+      let (dbg_st, dbg_gen) = min_read_session_state_gen(tmp, made.key)
+      let (dbg_o, dbg_d, dbg_det) = task_runner_query_last_turn(tmp, made.key)
+      panic("fake CLI turn 1 did not reach ready1; state=" + dbg_st + " gen=" + dbg_gen.to_string() + " outcome=" + dbg_o + " declared=" + dbg_d + " detail=" + dbg_det)
+    }
+    let (st_run, gen_run) = min_read_session_state_gen(tmp, made.key)
+    assert(st_run == "running", "turn 1 must be running, got " + st_run)
+    // P2-1: Capture active binding's `cancel : AtomicInt` BEFORE `-stop` and prove it transitions 0 -> 1 before `release1`!
+    let cancel_flag : AtomicInt = hub.tasks_runtime.with_lock(fn(slot) {
+      match slot.runtime {
+        Some(rt) => rt.door.runner.bindings.with_lock(fn(m) {
+          for k in m.keys() {
+            match m.get(k) {
+              Some(b) if b.launch.session == made.key && b.launch.generation == gen_run => return b.cancel
+              _ => ()
+            }
+          }
+          panic("active binding not found for " + made.key)
+        })
+        None => panic("tasks runtime missing")
+      }
+    })
+    assert(cancel_flag.load() == 0, "P2-1 binding.cancel must be 0 before -stop")
+
+    let (st_stop, _, body_stop_b) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      msg_path,
+      "{\"text\":\"-stop\"}".to_bytes(),
+      headers=[("idempotency-key", "stop:e2e-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST -stop failed: " + e)
+    }
+    assert(st_stop == 200 && mw_decode_sent(body_stop_b.to_string()) == 2L, "-stop expected 200 n=2, got " + st_stop.to_string())
+    let (st_after_stop, gen_after_stop) = min_read_session_state_gen(tmp, made.key)
+    assert(st_after_stop == "idle", "after -stop session must be idle, got " + st_after_stop)
+    assert(gen_after_stop == gen_run + 1L, "after -stop generation must bump")
+    assert(cancel_flag.load() == 1, "P2-1 binding.cancel must flip to 1 immediately on -stop before release1")
+
+    // Release old fake CLI turn 1 so it exits cleanly.
+    assert(fs::write_file(w, release1, "exit".to_bytes()) is Ok(()), "write release1")
+
+    // 6. Send follow-up message -> fake CLI turn 2 consumes ONLY new message and posts real assistant reply!
+    let (st_m2, _, body_m2_b) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      msg_path,
+      "{\"text\":\"follow up after stop\"}".to_bytes(),
+      headers=[("idempotency-key", "msg2:e2e-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST follow-up failed: " + e)
+    }
+    assert(st_m2 == 200 && mw_decode_sent(body_m2_b.to_string()) == 3L, "follow-up expected 200 n=3")
+
+    // Wait for turn 2 to invoke fake CLI and finish cleanly.
+    let wait_ch : Channel[Unit] = Channel::new(1)
+    let mut got_turn2 = false
+    for _ in 0..<200 {
+      if task_runner_read_lines(w, prompts_log).length() >= 2 {
+        got_turn2 = true
+        break
+      }
+      let _ = wait_ch.recv_timeout(50L)
+    }
+    assert(got_turn2, "fake CLI turn 2 did not start after -stop")
+    assert(min_wait_session_state(tmp, made.key, "idle", 15000L), "fake CLI turn 2 did not finish")
+    let (outcome2, declared2, detail2) = task_runner_query_last_turn(tmp, made.key)
+    assert(outcome2 == "completed" && declared2 == "all_done", "turn 2 must complete all_done, got " + outcome2 + "/" + declared2 + " " + detail2)
+
+    let lines = task_runner_read_lines(w, prompts_log)
+    assert(lines.length() == 2, "expected exact 2 fake CLI invocations (no dup from idempotency resend), got " + lines.length().to_string())
+    let p2 = match json::parse(lines[1]) { Ok(v) => json_get_str(v, "prompt").unwrap_or(""); Err(_) => "" }
+    assert(p2.contains("follow up after stop"), "turn 2 must receive follow-up prompt: " + p2)
+    assert(!p2.contains("first prompt before stop"), "turn 2 must NOT replay interrupted prompt 1: " + p2)
+
+    // 7. `GET /threads/:id/entries` over real QUIC loopback reads back the real assistant reply!
+    let (st_ent, _, body_ent_b) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "GET",
+      "/threads/" + made.thread.to_string() + "/entries",
+      Bytes::new(0),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("GET entries failed: " + e)
+    }
+    assert(st_ent == 200, "GET /threads/:id/entries expected 200, got " + st_ent.to_string())
+    let ent_raw = body_ent_b.to_string()
+    assert(ent_raw.contains("\"authorKind\":\"agent\"") && ent_raw.contains("\"text\":\"turn 2 done\""), "GET /threads/:id/entries must contain real assistant reply: " + ent_raw)
+
+    assert(tr.loopback_stop_stream(sid_ev, timeout_ms=5000L) is Ok(_), "stop sid_ev")
+    tr.loopback_close(cli_ev, timeout_ms=1000L)
+    tr.stop()
+  })
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}

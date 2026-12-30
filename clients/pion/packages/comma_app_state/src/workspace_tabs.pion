@@ -1,0 +1,3433 @@
+// Comma Desktop's Workspace Multi-Tab state machine, per-tab history & workspace isolation, JSON preference codec,
+// live reactive entity projection, and O(1) closed-form layout + viewport virtualization solver.
+//
+// Design invariants:
+// 1. Pinned-before-normal partition: all `pinned == true` tabs strictly precede all `pinned == false` tabs.
+// 2. Non-empty strip & valid active tab: while signed in, `tabs.length() >= 1` and `active_id` always names one of `tabs`.
+// 3. Per-tab history isolation: each tab owns its `(tasks, back, forward)` stack; switching tabs swaps `AppModel`'s
+//    active route and Back/Forward history atomically without cross-tab history contamination.
+// 4. Pinned identity protection: navigating to a different place or task while on a pinned tab focuses an existing
+//    matching tab or opens a new normal tab instead of overwriting the pinned tab's anchored destination (while explicit
+//    Back/Forward/Replace never fork spurious tabs).
+// 5. Strict scope & readiness isolation:
+//    - Disabled clients (`!enabled`, e.g. Web/Mobile/Android) and guest sessions (`guest_session`) perform zero copies
+//      and zero preference writes.
+//    - Direct multi-account switches (`AccountSwitched`) wipe the departing account's route, history, and open strips
+//      before publishing the next `user_id`.
+//    - Cold-boot deep links arriving before `PrefsLoaded` / `WorkspacesLoaded` hold persistence until preferences and
+//      workspace identity hydrate, replaying the deep link on top of the restored strip without clobbering other
+//      workspaces on disk.
+//    - Invalidation events (Inbox archive/delete, leaving a Task, turning off Router threads) purge matching routes
+//      across open tabs, per-tab Back/Forward stacks, the closed-tab ring (`⇧⌘T`), and persisted JSON atomically.
+// 6. O(1) closed-form geometry & virtualization: uniform flex sizing (`[112px, 200px]`, `4px` gap), drag slot offsets,
+//    hit-testing, and `[first_vis .. last_vis]` visible window slicing run in O(1) arithmetic with zero loops or heap
+//    allocations per frame.
+
+import "json"
+import "signals"
+
+///|
+/// Device preference key storing serialized per-workspace tab strips (`{"v":1,"userId":"...","workspaces":{...}}`).
+pub let workspace_tabs_pref : String = "workspaceTabs"
+
+///|
+/// Maximum closed tabs retained per workspace for `⇧⌘T` (`Reopen closed tab`).
+pub let workspace_tabs_closed_max : Int = 32
+
+///|
+/// Maximum workspaces cached in `WorkspaceTabsBook`.
+pub let workspace_tabs_workspaces_kept : Int = 32
+
+///|
+/// Maximum tabs persisted per workspace in device preferences (in-memory strips support 1,000+ tabs for O(1) virtualization).
+pub let workspace_tabs_persisted_max : Int = 64
+
+///|
+/// Maximum per-tab Back/Forward history entries persisted in device preferences.
+pub let workspace_tabs_history_persisted_max : Int = 8
+
+///|
+/// Maximum per-tab Task sequence IDs (`K`/`M` stepping context) persisted in device preferences.
+pub let workspace_tabs_tasks_persisted_max : Int = 16
+
+///|
+/// Desktop WindowBar and Workspace Multi-Tab geometry tokens (points).
+pub let workspace_window_bar_h : Double = 36.0
+
+///|
+pub let workspace_tab_h : Double = 28.0
+
+///|
+pub let workspace_tab_pin_w : Double = 28.0
+
+///|
+pub let workspace_tab_min_w : Double = 112.0
+
+///|
+pub let workspace_tab_max_w : Double = 200.0
+
+///|
+pub let workspace_tab_gap : Double = 4.0
+
+///|
+pub let workspace_tab_pager_w : Double = 54.0
+
+///|
+pub let workspace_tab_plus_w : Double = 28.0
+
+///|
+/// What a workspace tab displays: a primary shell route (`TabRoute`) or an individual Drive/System file (`TabDriveFile`).
+#derive(Eq)
+pub enum WorkspaceTabTarget {
+  TabRoute(Route)
+  TabDriveFile(String)
+}
+
+///|
+/// The shell route `target` renders on the main canvas (`TabDriveFile` renders on `Route::Place(Nav::Drive)` with preview).
+pub fn WorkspaceTabTarget::route(self : WorkspaceTabTarget) -> Route {
+  match self {
+    WorkspaceTabTarget::TabRoute(r) => if r == Route::Login { Route::Home } else { r }
+    WorkspaceTabTarget::TabDriveFile(_) => Route::Place(Nav::Drive)
+  }
+}
+
+///|
+/// One workspace tab and its independent navigation history.
+#derive(Eq)
+pub struct WorkspaceTab {
+  pub id : String
+  pub pinned : Bool
+  pub target : WorkspaceTabTarget
+  // True when opened explicitly via `+` / `⌘T` on `Home` before navigating elsewhere (renders localized `New tab`).
+  pub is_new_home : Bool
+  pub tasks : Array[String]
+  back : Array[Visit]
+  forward : Array[Visit]
+}
+
+fn route_task_seq_id(r : Route) -> Option[String] {
+  match r {
+    Route::Tasks(_, _, Some(id)) | Route::Chat(id) if id != "" => Some(id)
+    _ => None
+  }
+}
+
+///|
+/// Constructs a fresh `WorkspaceTab` with empty Back/Forward stacks.
+pub fn WorkspaceTab::new(
+  id : String,
+  target : WorkspaceTabTarget,
+  pinned~ : Bool = false,
+  is_new_home~ : Bool = false,
+  tasks~ : Array[String] = [],
+) -> WorkspaceTab {
+  let clean_target = match target {
+    WorkspaceTabTarget::TabRoute(Route::Login) => WorkspaceTabTarget::TabRoute(Route::Home)
+    WorkspaceTabTarget::TabDriveFile(fid) =>
+      if fid == "" { WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)) } else { WorkspaceTabTarget::TabDriveFile(fid) }
+    other => other
+  }
+  let clean_tasks = if route_task_seq_id(clean_target.route()) is Some(_) { tasks } else { [] }
+  WorkspaceTab::{
+    id,
+    pinned,
+    target: clean_target,
+    is_new_home: is_new_home && clean_target == WorkspaceTabTarget::TabRoute(Route::Home),
+    tasks: clean_tasks,
+    back: [],
+    forward: [],
+  }
+}
+
+///|
+/// Explicit user or programmatic operations on the workspace tab strip (`AppAction::WorkspaceTabs`).
+#derive(Eq)
+pub enum WorkspaceTabAct {
+  NewTab
+  // Opens or deduplicates `target`; when `background` is true, keeps the current active tab focused.
+  OpenTarget(WorkspaceTabTarget, Bool)
+  Select(String)
+  Close(String)
+  CloseOthers(String)
+  CloseRight(String)
+  TogglePin(String)
+  Duplicate(String)
+  ReopenClosed
+  // Reorders normal (unpinned) tabs by 0-based index within the normal-tabs slice.
+  ReorderNormal(Int, Int)
+  // Merges a background atomic item tab (`Task` conversation or `Drive` file) into `ChatSidebar` split view and closes the tab.
+  MergeToSplit(String)
+  // `1..8` selects tab index `0..7` across `[..pinned, ..normal]`; `9` selects the last tab.
+  SelectOrdinal(Int)
+  // Cycles `+1` (next) or `-1` (previous) across `[..pinned, ..normal]` with wrap-around.
+  Step(Int)
+  // Restores a Task expanded via `⤢` (`SidebarAct::ExpandTask`) back into a foreground Workspace Tab with its saved Visit.
+  ExpandSplitTask(String, Option[WorkspaceTab])
+  // Purges confirmed-deleted Drive file IDs across open tabs, closed-tab ring (`⇧⌘T`), split cache, and persisted JSON.
+  PurgeDriveFiles(Array[String])
+  // Workspace-scoped Drive file purge (handles async/partial batch deletions even if the active workspace switched meanwhile).
+  PurgeDriveFilesIn(String, Array[String])
+}
+
+///|
+/// Desktop keyboard shortcuts recognized for Workspace Tabs when no modal or `ChatSidebar` tab chord claims the key.
+#derive(Eq)
+pub enum WorkspaceTabKey {
+  TabKeyNew
+  TabKeyClose
+  TabKeyCloseOthers
+  TabKeyReopen
+  TabKeyNext
+  TabKeyPrev
+  TabKeyTogglePin
+  TabKeyOrdinal(Int)
+}
+
+///|
+/// Recognizes desktop workspace-tab shortcuts on `platform`:
+/// - `⌘T` / `Ctrl+T`: New tab
+/// - `⇧⌘T` / `Ctrl+Shift+T`: Reopen closed tab
+/// - `⌘W` / `Ctrl+W`: Close active tab
+/// - `⌥⌘W` / `Ctrl+Alt+W`: Close other tabs
+/// - `⌘1..⌘9` / `Ctrl+1..9`: Select tab 1..8 or last tab (9)
+/// - `⌃Tab` / `⌃⇧Tab` and `⇧⌘]` / `⇧⌘[` (macOS): Next / Previous tab
+/// - `⌃⇧P`: Pin / Unpin active tab
+pub fn workspace_tab_key(press : KeyPress, platform : Platform) -> Option[WorkspaceTabKey] {
+  let mac = platform == Platform::MacOS
+  let primary = if mac { press.meta && !press.control } else { press.control && !press.meta }
+  // ⌃Tab / ⌃⇧Tab cycles tabs on every desktop OS.
+  if press.code == "Tab" && press.control && !press.meta && !press.alt {
+    return Some(if press.shift { WorkspaceTabKey::TabKeyPrev } else { WorkspaceTabKey::TabKeyNext })
+  }
+  // ⌃⇧P toggles pin on the active tab (avoiding ⌘P print / ⇧⌘P command conflicts).
+  if press.code == "KeyP" && press.control && press.shift && !press.meta && !press.alt {
+    return Some(WorkspaceTabKey::TabKeyTogglePin)
+  }
+  // ⇧⌘[ and ⇧⌘] on macOS step previous / next tab (standard Safari / Chrome / Finder chord).
+  if mac && press.meta && press.shift && !press.control && !press.alt {
+    if press.code == "BracketLeft" {
+      return Some(WorkspaceTabKey::TabKeyPrev)
+    }
+    if press.code == "BracketRight" {
+      return Some(WorkspaceTabKey::TabKeyNext)
+    }
+  }
+  if primary && !press.alt {
+    if press.code == "KeyT" {
+      return Some(if press.shift { WorkspaceTabKey::TabKeyReopen } else { WorkspaceTabKey::TabKeyNew })
+    }
+    if press.code == "KeyW" && !press.shift {
+      return Some(WorkspaceTabKey::TabKeyClose)
+    }
+    if !press.shift && press.code.starts_with("Digit") && press.code.length() == 6 {
+      let d = press.code.code_unit_at(5) - 0x30
+      if d >= 1 && d <= 9 {
+        return Some(WorkspaceTabKey::TabKeyOrdinal(d))
+      }
+    }
+  }
+  if primary && press.alt && !press.shift && press.code == "KeyW" {
+    return Some(WorkspaceTabKey::TabKeyCloseOthers)
+  }
+  None
+}
+
+///|
+/// Closed-form O(1) layout & viewport virtualization result for the unpinned normal-tabs track.
+#derive(Eq)
+pub struct WorkspaceTabLayout {
+  pub count : Int
+  pub tab_w : Double
+  pub pitch : Double
+  pub content_w : Double
+  pub vp_w : Double
+  pub max_scroll : Double
+  pub overflows : Bool
+  pub first_vis : Int
+  pub last_vis : Int
+}
+
+fn clamp_f(lo : Double, v : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn clamp_i(lo : Int, v : Int, hi : Int) -> Int {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+///|
+/// Computes uniform flex width (`flex: 1 1 0; min-width: 112px; max-width: 200px; gap: 4px`), overflow state, scroll
+/// bounds, and visible index window `[first_vis .. last_vis]` in strict O(1) time and O(1) space.
+///
+/// Rapid-close width lock (`locked_w`): holds tabs at their pre-close width so consecutive clicks on `[×]` never miss,
+/// while clamping to `fit_w` if the window shrinks narrower so a stale lock never forces spurious overflow.
+pub fn workspace_tabs_solve(
+  normal_count : Int,
+  strip_avail_w : Double,
+  locked_w : Option[Double],
+  scroll_x : Double,
+  overscan~ : Int = 2,
+) -> WorkspaceTabLayout {
+  if normal_count <= 0 {
+    return WorkspaceTabLayout::{
+      count: 0,
+      tab_w: workspace_tab_max_w,
+      pitch: workspace_tab_max_w + workspace_tab_gap,
+      content_w: 0.0,
+      vp_w: 0.0,
+      max_scroll: 0.0,
+      overflows: false,
+      first_vis: 0,
+      last_vis: -1,
+    }
+  }
+  let avail = if strip_avail_w < workspace_tab_min_w { workspace_tab_min_w } else { strip_avail_w }
+  let n_f = normal_count.to_double()
+  let gaps = workspace_tab_gap * (normal_count - 1).to_double()
+  let min_total = n_f * workspace_tab_min_w + gaps
+  let overflows = min_total > avail + 0.5
+  let vp_room = if overflows {
+    let r = avail - workspace_tab_pager_w
+    if r < workspace_tab_min_w { workspace_tab_min_w } else { r }
+  } else {
+    avail
+  }
+  let fit_w = clamp_f(workspace_tab_min_w, (vp_room - gaps) / n_f, workspace_tab_max_w)
+  let tab_w = match locked_w {
+    Some(lw) => {
+      let clamped_lw = clamp_f(workspace_tab_min_w, lw, workspace_tab_max_w)
+      if clamped_lw < fit_w { clamped_lw } else { fit_w }
+    }
+    None => fit_w
+  }
+  let pitch = tab_w + workspace_tab_gap
+  let content_w = n_f * tab_w + gaps
+  let vp_w = if content_w < vp_room { content_w } else { vp_room }
+  let max_scroll = if content_w > vp_w { content_w - vp_w } else { 0.0 }
+  let sx = clamp_f(0.0, scroll_x, max_scroll)
+  let pad = if overscan < 0 { 0 } else { overscan }
+  let raw_first = (sx / pitch).floor().to_int() - pad
+  let raw_last = ((sx + vp_w) / pitch).ceil().to_int() + pad
+  let first_vis = clamp_i(0, raw_first, normal_count - 1)
+  let last_vis = clamp_i(first_vis, raw_last, normal_count - 1)
+  WorkspaceTabLayout::{
+    count: normal_count,
+    tab_w,
+    pitch,
+    content_w,
+    vp_w,
+    max_scroll,
+    overflows,
+    first_vis,
+    last_vis,
+  }
+}
+
+///|
+/// Resting X offset of normal tab `normal_idx` in track coordinates (`O(1)`).
+pub fn WorkspaceTabLayout::base_x(self : WorkspaceTabLayout, normal_idx : Int) -> Double {
+  normal_idx.to_double() * self.pitch
+}
+
+///|
+/// Clamps horizontal drag displacement `raw_dx` for normal tab `from_idx` so the dragged pill stays strictly within
+/// `[0, content_w - tab_w]` (never crossing into Pinned tabs on the left or `[‹ ›] [+]` controls on the right).
+pub fn WorkspaceTabLayout::clamp_drag_dx(self : WorkspaceTabLayout, from_idx : Int, raw_dx : Double) -> Double {
+  if self.count <= 1 || from_idx < 0 || from_idx >= self.count {
+    return 0.0
+  }
+  let min_dx = -(from_idx.to_double() * self.pitch)
+  let max_dx = (self.count - 1 - from_idx).to_double() * self.pitch
+  clamp_f(min_dx, raw_dx, max_dx)
+}
+
+///|
+/// Visual X offset of normal tab `normal_idx` during idle or active drag `(from, to, raw_dx)` in strict `O(1)` time.
+pub fn WorkspaceTabLayout::slot_x(
+  self : WorkspaceTabLayout,
+  normal_idx : Int,
+  drag : Option[(Int, Int, Double)],
+) -> Double {
+  let bx = normal_idx.to_double() * self.pitch
+  match drag {
+    Some((from, to, raw_dx)) if from >= 0 && from < self.count => {
+      let clamped_to = clamp_i(0, to, self.count - 1)
+      if normal_idx == from {
+        bx + self.clamp_drag_dx(from, raw_dx)
+      } else if normal_idx > from && normal_idx <= clamped_to {
+        bx - self.pitch
+      } else if normal_idx < from && normal_idx >= clamped_to {
+        bx + self.pitch
+      } else {
+        bx
+      }
+    }
+    _ => bx
+  }
+}
+
+///|
+/// Hit-tests a pointer press X coordinate in track space to its normal tab index in `O(1)`.
+pub fn WorkspaceTabLayout::hit_index_at(self : WorkspaceTabLayout, track_x : Double) -> Int {
+  if self.count <= 1 {
+    return 0
+  }
+  clamp_i(0, (track_x / self.pitch).floor().to_int(), self.count - 1)
+}
+
+///|
+/// Maps the dragged tab's live center X (`base_x(from) + tab_w * 0.5 + dx`) to its target drop slot index in `O(1)`,
+/// with exact `±0.5 * pitch` symmetry in both directions.
+pub fn WorkspaceTabLayout::drop_index_for_center(self : WorkspaceTabLayout, center_x : Double) -> Int {
+  if self.count <= 1 {
+    return 0
+  }
+  clamp_i(0, ((center_x + workspace_tab_gap * 0.5) / self.pitch).floor().to_int(), self.count - 1)
+}
+
+///|
+/// Computes horizontal scroll delta when dragging within `28pt` of the viewport's leading or trailing edge (`O(1)`).
+pub fn WorkspaceTabLayout::auto_scroll_delta(
+  self : WorkspaceTabLayout,
+  vp_pointer_x : Double,
+  current_scroll : Double,
+  scale~ : Double = 1.0,
+) -> Double {
+  if !self.overflows || self.max_scroll <= 0.0 || scale <= 0.0 {
+    return 0.0
+  }
+  let edge = 28.0
+  let max_step = 14.0 * clamp_f(0.1, scale, 3.0)
+  let cur = clamp_f(0.0, current_scroll, self.max_scroll)
+  if vp_pointer_x < edge {
+    let share = clamp_f(0.0, (edge - vp_pointer_x) / edge, 1.0)
+    let next = clamp_f(0.0, cur - max_step * share, self.max_scroll)
+    next - cur
+  } else if vp_pointer_x > self.vp_w - edge {
+    let share = clamp_f(0.0, (vp_pointer_x - (self.vp_w - edge)) / edge, 1.0)
+    let next = clamp_f(0.0, cur + max_step * share, self.max_scroll)
+    next - cur
+  } else {
+    0.0
+  }
+}
+
+///|
+/// Returns the target `scroll_x` needed to keep normal tab `normal_idx` fully visible inside `vp_w` (`O(1)`).
+pub fn WorkspaceTabLayout::reveal_scroll(
+  self : WorkspaceTabLayout,
+  normal_idx : Int,
+  current_scroll : Double,
+) -> Double {
+  if !self.overflows || self.max_scroll <= 0.0 || normal_idx < 0 || normal_idx >= self.count {
+    return 0.0
+  }
+  let cur = clamp_f(0.0, current_scroll, self.max_scroll)
+  let left = normal_idx.to_double() * self.pitch
+  let right = left + self.tab_w
+  if left < cur {
+    clamp_f(0.0, left, self.max_scroll)
+  } else if right > cur + self.vp_w {
+    clamp_f(0.0, right - self.vp_w, self.max_scroll)
+  } else {
+    cur
+  }
+}
+
+// --- Per-Workspace Saved Strip & State Book --------------------------------------------------------------------------
+
+#derive(Eq)
+struct WorkspaceStripSnapshot {
+  tabs : Array[WorkspaceTab]
+  active_id : String
+  closed : Array[WorkspaceTab]
+}
+
+///|
+/// Per-model book of workspace tab strips, isolated by `workspace_id` and `user_id`.
+pub struct WorkspaceTabsBook {
+  pub enabled : signals::Signal[Bool]
+  pub tabs : signals::Signal[Array[WorkspaceTab]]
+  pub active_id : signals::Signal[String]
+  pub closed : signals::Signal[Array[WorkspaceTab]]
+  pub rev : signals::Signal[Int]
+  priv mut active_idx : Int
+  priv mut current_ws : String
+  priv mut switching_ws : Bool
+  // True between `AppAction::SignedIn` and `PrefsLoaded` / `PrefsReady` so cold-boot deep links never overwrite
+  // multi-workspace JSON on disk before initial preferences arrive.
+  priv mut awaiting_initial_prefs : Bool
+  // Workspace-scoped `(target_ws, target)` navigation opened during cold boot before preferences hydrated; replayed
+  // directly onto the restored strip for `target_ws` without reverse-sampling over the saved active tab.
+  priv mut pending_boot_target : Option[(String, WorkspaceTabTarget)]
+  priv mut dirty_persist : Bool
+  priv mut next_seq : Int
+  priv mut acting : Bool
+  priv mut kept : Array[(String, WorkspaceStripSnapshot)]
+  // Preserves the source tab's `(tasks, back, forward)` history across `MergeToSplit` -> `⤢ ExpandTask`.
+  priv split_saved : Map[String, WorkspaceTab]
+  // Parsed cache of other workspaces in `workspaceTabs` JSON so tab switches never re-parse unchanged preference JSON.
+  priv mut cached_raw : String
+  priv mut cached_uid : String
+  priv mut cached_ws_entries : Array[(String, json::Json)]
+  // Ontological single-tab birth id for smooth strip-shrink entrance, and monotonic counter for epistemic strip resets.
+  priv mut last_born_id : String
+  pub mut epistemic_seq : Int
+}
+
+///|
+/// Consumes and returns true once if `id` is the tab just created by an ontological tab-open action.
+pub fn WorkspaceTabsBook::take_born(self : WorkspaceTabsBook, id : String) -> Bool {
+  if id != "" && self.last_born_id == id {
+    self.last_born_id = ""
+    true
+  } else {
+    false
+  }
+}
+
+///|
+/// Clears any unconsumed ontological birth id (e.g. when the newly appended tab spawned offscreen in overflow).
+pub fn WorkspaceTabsBook::clear_born(self : WorkspaceTabsBook) -> Unit {
+  self.last_born_id = ""
+}
+
+fn WorkspaceTabsBook::fresh_id(self : WorkspaceTabsBook) -> String {
+  self.next_seq = self.next_seq + 1
+  "wtab-" + self.next_seq.to_string()
+}
+
+fn WorkspaceTabsBook::clear_json_cache(self : WorkspaceTabsBook) -> Unit {
+  self.cached_raw = ""
+  self.cached_uid = ""
+  self.cached_ws_entries = []
+}
+
+fn sanitize_tabs_partition(tabs : Array[WorkspaceTab], fallback_id : String, threads_on~ : Bool = true) -> (Array[WorkspaceTab], String) {
+  let pins : Array[WorkspaceTab] = []
+  let norms : Array[WorkspaceTab] = []
+  let seen : Map[String, Bool] = Map::new()
+  let sanitize_route = fn(r : Route) -> Route {
+    match r {
+      Route::Login => Route::Home
+      Route::InboxOpen(id) if !threads_on && inbox_thread_of(id) is Some(_) => Route::Place(Nav::Inbox)
+      other => other
+    }
+  }
+  let sanitize_visits = fn(vs : Array[Visit]) -> Array[Visit] {
+    let out : Array[Visit] = []
+    for v in vs {
+      if !threads_on {
+        match v.route {
+          Route::InboxOpen(id) if inbox_thread_of(id) is Some(_) => continue
+          _ => ()
+        }
+      }
+      let sr = sanitize_route(v.route)
+      let v_tasks = if route_task_seq_id(sr) is Some(_) { v.tasks } else { [] }
+      if out.length() == 0 || out[out.length() - 1].route != sr {
+        out.push(Visit::{ route: sr, tasks: v_tasks })
+      }
+    }
+    out
+  }
+  for t in tabs {
+    if t.id == "" || seen.contains(t.id) {
+      continue
+    }
+    let clean_target = match t.target {
+      WorkspaceTabTarget::TabRoute(r) => WorkspaceTabTarget::TabRoute(sanitize_route(r))
+      WorkspaceTabTarget::TabDriveFile(fid) =>
+        if fid == "" { WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)) } else { WorkspaceTabTarget::TabDriveFile(fid) }
+    }
+    seen.set(t.id, true)
+    let clean_tasks = if route_task_seq_id(clean_target.route()) is Some(_) { t.tasks } else { [] }
+    let clean = WorkspaceTab::{
+      ..t,
+      target: clean_target,
+      is_new_home: t.is_new_home && clean_target == WorkspaceTabTarget::TabRoute(Route::Home),
+      tasks: clean_tasks,
+      back: sanitize_visits(t.back),
+      forward: sanitize_visits(t.forward),
+    }
+    if clean.pinned {
+      pins.push(clean)
+    } else {
+      norms.push(clean)
+    }
+  }
+  pins.extend(norms)
+  if pins.length() == 0 {
+    let home = WorkspaceTab::new(if fallback_id == "" { "wtab-1" } else { fallback_id }, WorkspaceTabTarget::TabRoute(Route::Home))
+    return ([home], home.id)
+  }
+  (pins, pins[0].id)
+}
+
+fn resolve_active_id_and_index(tabs : Array[WorkspaceTab], wanted : String, fallback : String) -> (String, Int) {
+  for i, t in tabs {
+    if t.id == wanted {
+      return (wanted, i)
+    }
+  }
+  for i, t in tabs {
+    if t.id == fallback {
+      return (fallback, i)
+    }
+  }
+  (tabs[0].id, 0)
+}
+
+fn WorkspaceTabsBook::set_strip(
+  self : WorkspaceTabsBook,
+  tabs : Array[WorkspaceTab],
+  active_id : String,
+  born_id~ : String = "",
+  epistemic~ : Bool = false,
+) -> WorkspaceTab {
+  let fallback = if tabs.length() > 0 { tabs[0].id } else { "wtab-1" }
+  let (resolved_id, resolved_idx) = resolve_active_id_and_index(tabs, active_id, fallback)
+  self.active_idx = resolved_idx
+  if signals::untracked(fn() { self.tabs.get() }) != tabs {
+    self.last_born_id = if epistemic { "" } else { born_id }
+    if epistemic {
+      self.epistemic_seq = self.epistemic_seq + 1
+    }
+    self.tabs.set(tabs)
+  } else {
+    self.last_born_id = ""
+  }
+  if signals::untracked(fn() { self.active_id.get() }) != resolved_id {
+    self.active_id.set(resolved_id)
+  }
+  tabs[resolved_idx]
+}
+
+fn WorkspaceTabsBook::active_index_in(self : WorkspaceTabsBook, tabs : Array[WorkspaceTab], act_id : String) -> Int {
+  let hint = self.active_idx
+  if hint >= 0 && hint < tabs.length() && tabs[hint].id == act_id {
+    return hint
+  }
+  for i, t in tabs {
+    if t.id == act_id {
+      self.active_idx = i
+      return i
+    }
+  }
+  self.active_idx = 0
+  0
+}
+
+fn WorkspaceTabsBook::new(initial_route : Route) -> WorkspaceTabsBook {
+  let start_route = if initial_route == Route::Login { Route::Home } else { initial_route }
+  let first = WorkspaceTab::new("wtab-1", WorkspaceTabTarget::TabRoute(start_route))
+  let active_id = signals::signal(first.id)
+  let rev = signals::signal(0)
+  // Low-frequency user navigation / tab-selection broadcasts read across shell Back/Forward, menu shortcuts, and
+  // `Role::TabList` roving focus (high-frequency 240Hz drag frames live on non-broadcast `drag_dx` with fan-out == 1).
+  active_id.set_broadcast(true)
+  rev.set_broadcast(true)
+  WorkspaceTabsBook::{
+    enabled: signals::signal(false),
+    tabs: signals::signal([first]),
+    active_id,
+    closed: signals::signal([]),
+    rev,
+    active_idx: 0,
+    current_ws: "",
+    switching_ws: false,
+    awaiting_initial_prefs: false,
+    pending_boot_target: None,
+    dirty_persist: false,
+    next_seq: 1,
+    acting: false,
+    kept: [],
+    split_saved: Map::new(),
+    cached_raw: "",
+    cached_uid: "",
+    cached_ws_entries: [],
+    last_born_id: "",
+    epistemic_seq: 0,
+  }
+}
+
+fn WorkspaceTabsBook::bump_rev(self : WorkspaceTabsBook) -> Unit {
+  self.rev.set(signals::untracked(fn() { self.rev.get() }) + 1)
+}
+
+fn WorkspaceTabsBook::push_closed(self : WorkspaceTabsBook, tab : WorkspaceTab) -> Unit {
+  let cur = signals::untracked(fn() { self.closed.get() })
+  let next : Array[WorkspaceTab] = []
+  for x in cur {
+    if x.id != tab.id {
+      next.push(x)
+    }
+  }
+  next.push(WorkspaceTab::{ ..tab, pinned: false })
+  let trimmed = if next.length() > workspace_tabs_closed_max {
+    latest(next, workspace_tabs_closed_max)
+  } else {
+    next
+  }
+  self.closed.set(trimmed)
+}
+
+///|
+/// True when desktop Workspace Multi-Tab chrome & state machine are active for a signed-in non-guest session.
+pub fn AppModel::workspace_tabs_active_here(self : AppModel) -> Bool {
+  signals::untracked(fn() {
+    self.workspace_tabs.enabled.get() &&
+      !self.more.guest_session.get() &&
+      self.login.get() == LoginStage::SignedIn
+  })
+}
+
+///|
+/// True when the strip holds only a single unpinned `Home` tab with empty Back and Forward history on both the tab and
+/// `AppModel` (in which case `[×]` is hidden, `Close tab` is disabled, and `⌘W`/`Ctrl+W` yields to OS window close).
+pub fn AppModel::is_lone_blank_home_tab(self : AppModel) -> Bool {
+  let list = self.workspace_tabs.tabs.get()
+  let _ = self.workspace_tabs.rev.get()
+  let _ = self.route.get()
+  if list.length() != 1 {
+    return false
+  }
+  let t = list[0]
+  !t.pinned &&
+    t.target == WorkspaceTabTarget::TabRoute(Route::Home) &&
+    t.back.length() == 0 &&
+    t.forward.length() == 0 &&
+    self.back_stack.length() == 0 &&
+    self.forward_stack.length() == 0
+}
+
+///|
+/// Enables or disables desktop Workspace Multi-Tab chrome & keyboard shortcuts on this model.
+pub fn AppModel::set_workspace_tabs_enabled(self : AppModel, on : Bool) -> Unit {
+  let book = self.workspace_tabs
+  if signals::untracked(fn() { book.enabled.get() }) != on {
+    book.enabled.set(on)
+    if on {
+      // Seed the initial tab from the model's current live Visit before checking saved preferences.
+      let cur_r = signals::untracked(fn() { self.route.get() })
+      if cur_r != Route::Login {
+        let cur = signals::untracked(fn() { book.tabs.get() })
+        if cur.length() == 1 && !cur[0].pinned && cur[0].back.length() == 0 && cur[0].forward.length() == 0 {
+          let seeded = self.snapshot_into_tab(cur[0], target=Some(WorkspaceTabTarget::TabRoute(cur_r)))
+          let _ = book.set_strip([seeded], seeded.id, epistemic=true)
+        }
+      }
+      let _ = self.workspace_tabs_restore_from_prefs()
+    }
+  }
+}
+
+///|
+/// Monotonic revision counter bumped whenever an action mutates the workspace tab strip.
+pub fn AppModel::workspace_tabs_rev(self : AppModel) -> Int {
+  signals::untracked(fn() { self.workspace_tabs.rev.get() })
+}
+
+///|
+/// The active `WorkspaceTab`, guaranteed to exist.
+pub fn AppModel::active_workspace_tab(self : AppModel) -> WorkspaceTab {
+  let list = self.workspace_tabs.tabs.get()
+  let act = self.workspace_tabs.active_id.get()
+  let hint = self.workspace_tabs.active_idx
+  if hint >= 0 && hint < list.length() && list[hint].id == act {
+    return list[hint]
+  }
+  for t in list {
+    if t.id == act {
+      return t
+    }
+  }
+  if list.length() > 0 {
+    list[0]
+  } else {
+    WorkspaceTab::new("wtab-1", WorkspaceTabTarget::TabRoute(Route::Home))
+  }
+}
+
+///|
+/// The pinned tabs in strip order.
+pub fn AppModel::pinned_workspace_tabs(self : AppModel) -> Array[WorkspaceTab] {
+  let out : Array[WorkspaceTab] = []
+  for t in self.workspace_tabs.tabs.get() {
+    if t.pinned {
+      out.push(t)
+    } else {
+      break
+    }
+  }
+  out
+}
+
+///|
+/// The normal (unpinned) tabs in strip order.
+pub fn AppModel::normal_workspace_tabs(self : AppModel) -> Array[WorkspaceTab] {
+  let list = self.workspace_tabs.tabs.get()
+  let mut start = 0
+  while start < list.length() && list[start].pinned {
+    start += 1
+  }
+  let out : Array[WorkspaceTab] = []
+  let mut i = start
+  while i < list.length() {
+    out.push(list[i])
+    i += 1
+  }
+  out
+}
+
+// --- Live Reactive Domain Queries (Zero Stale Copies) ---------------------------------------------------------------
+
+///|
+/// If `tab` represents an atomic Task conversation (strictly excluding pending request rows, router threads, and
+/// collaboration invitations `collaboration:...`), returns its `task_id`.
+pub fn workspace_tab_task_id(tab : WorkspaceTab) -> Option[String] {
+  match tab.target {
+    WorkspaceTabTarget::TabRoute(Route::Tasks(_, _, Some(tid))) | WorkspaceTabTarget::TabRoute(Route::Chat(tid)) =>
+      if tid != "" && tid != "home" && tid != new_task_thread &&
+        inbox_request_of(tid) is None && inbox_thread_of(tid) is None && inbox_collab_of(tid) is None {
+        Some(tid)
+      } else {
+        None
+      }
+    WorkspaceTabTarget::TabRoute(Route::InboxOpen(id)) =>
+      if id != "" && id != "home" &&
+        inbox_request_of(id) is None && inbox_thread_of(id) is None && inbox_collab_of(id) is None {
+        Some(id)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Strict `Open in split view` eligibility:
+/// True iff `tab` is NOT the active foreground tab, the session is not a guest session, AND `tab` holds an atomic item
+/// that `ChatSidebar` can host beside the foreground canvas (a real Task conversation other than the foreground
+/// conversation, or a Drive/System file other than the currently previewed file). Container/overview routes (`Home`,
+/// `Inbox` list, `Tasks` board/list, `Drive` folder, `People`, `Apps`, `Plugins`) and non-task Inbox items
+/// (requests, threads, collaboration invitations) always return `false`.
+pub fn AppModel::workspace_tab_can_split(self : AppModel, tab : WorkspaceTab, is_active : Bool) -> Bool {
+  if is_active || self.more.guest_session.get() {
+    return false
+  }
+  match tab.target {
+    WorkspaceTabTarget::TabDriveFile(fid) => {
+      if fid == "" {
+        return false
+      }
+      let cur_preview = self.drive.get().preview
+      if self.route.get() == Route::Place(Nav::Drive) && cur_preview == Some(fid) {
+        false
+      } else {
+        true
+      }
+    }
+    _ =>
+      match workspace_tab_task_id(tab) {
+        Some(tid) => tid != self.sidebar.host.get()
+        None => false
+      }
+  }
+}
+
+///|
+/// Whether `tab` has an unread indicator while inactive (reactive over `router_unread`, `inbox_tab_unread`, `inbox_unread`).
+pub fn AppModel::workspace_tab_unread(self : AppModel, tab : WorkspaceTab, is_active : Bool) -> Bool {
+  if is_active {
+    return false
+  }
+  match tab.target {
+    WorkspaceTabTarget::TabRoute(Route::Home) => !self.floating_router_on() && self.router_unread.get() > 0L
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox)) => self.inbox_tab_unread()
+    WorkspaceTabTarget::TabRoute(Route::InboxOpen(id)) => self.unread(id)
+    WorkspaceTabTarget::TabRoute(Route::Tasks(_, _, Some(id))) | WorkspaceTabTarget::TabRoute(Route::Chat(id)) => self.unread(id)
+    _ => false
+  }
+}
+
+///|
+/// Live `TaskState` for a Task-backed workspace tab (`None` for non-Task tabs or unknown tasks).
+pub fn AppModel::workspace_tab_task_state(self : AppModel, tab : WorkspaceTab) -> Option[TaskState] {
+  match workspace_tab_task_id(tab) {
+    Some(tid) =>
+      match find_task(self.tasks.get(), tid) {
+        Some(t) => Some(t.state)
+        None =>
+          match find_task(self.inbox_tasks(), tid) {
+            Some(t) => Some(t.state)
+            None => None
+          }
+      }
+    None => None
+  }
+}
+
+///|
+/// Whether two targets refer to the same canonical entity/destination for tab deduplication.
+pub fn workspace_targets_same(a : WorkspaceTabTarget, b : WorkspaceTabTarget) -> Bool {
+  match (a, b) {
+    (WorkspaceTabTarget::TabDriveFile(fa), WorkspaceTabTarget::TabDriveFile(fb)) => fa != "" && fa == fb
+    (WorkspaceTabTarget::TabRoute(ra), WorkspaceTabTarget::TabRoute(rb)) =>
+      match (ra.open_task_id(), rb.open_task_id()) {
+        (Some(ta), Some(tb)) => ta == tb
+        _ => ra.same_place(rb)
+      }
+    _ => false
+  }
+}
+
+// Whether navigating from a pinned tab's `pinned_target` to `next_route` stays inside that pinned tab's place family
+// rather than spawning/focusing a separate normal tab.
+fn same_pinned_family(pinned_target : WorkspaceTabTarget, next_route : Route) -> Bool {
+  match pinned_target {
+    WorkspaceTabTarget::TabDriveFile(_) => false
+    WorkspaceTabTarget::TabRoute(pr) =>
+      match (pr, next_route) {
+        (Route::Home, Route::Home) => true
+        (Route::Place(Nav::Inbox), Route::Place(Nav::Inbox))
+        | (Route::Place(Nav::Inbox), Route::InboxOpen(_))
+        | (Route::InboxOpen(_), Route::Place(Nav::Inbox))
+        | (Route::InboxOpen(_), Route::InboxOpen(_)) => true
+        (Route::Tasks(_, _, None), Route::Tasks(_, _, None)) => true
+        (Route::Tasks(_, _, Some(a)), Route::Tasks(_, _, Some(b))) => a == b
+        (Route::Place(a), Route::Place(b)) => a == b
+        _ => pr == next_route
+      }
+  }
+}
+
+fn filter_pinned_visits(target : WorkspaceTabTarget, vs : Array[Visit]) -> Array[Visit] {
+  let out : Array[Visit] = []
+  for v in vs {
+    if same_pinned_family(target, v.route) && (out.length() == 0 || out[out.length() - 1].route != v.route) {
+      out.push(v)
+    }
+  }
+  out
+}
+
+// Inserts `fresh` right after `after_id` if `after_id` is an unpinned normal tab, or at the tail of normal tabs when
+// `at_tail` is true or the active tab is pinned.
+fn insert_normal_tab_ordered(cur : Array[WorkspaceTab], fresh : WorkspaceTab, after_id : String, at_tail : Bool) -> Array[WorkspaceTab] {
+  if at_tail {
+    let next = cur.copy()
+    next.push(fresh)
+    let (clean, _) = sanitize_tabs_partition(next, fresh.id)
+    return clean
+  }
+  let mut inserted = false
+  let out : Array[WorkspaceTab] = []
+  for t in cur {
+    out.push(t)
+    if !t.pinned && t.id == after_id && !inserted {
+      out.push(fresh)
+      inserted = true
+    }
+  }
+  if !inserted {
+    // Active tab was pinned: place right at the end of normal tabs (preserving left-to-right opening order).
+    out.push(fresh)
+  }
+  let (clean, _) = sanitize_tabs_partition(out, fresh.id)
+  clean
+}
+
+fn split_saved_key(host : String, side_id : String) -> String {
+  host + "\n" + side_id
+}
+
+fn AppModel::workspace_tabs_forget_split(self : AppModel, side_id : String) -> Unit {
+  if side_id != "" && signals::untracked(fn() { self.workspace_tabs.enabled.get() }) {
+    let host = signals::untracked(fn() { self.sidebar.host.get() })
+    self.workspace_tabs.split_saved.remove(split_saved_key(host, side_id))
+  }
+}
+
+fn AppModel::workspace_tabs_forget_split_host(self : AppModel, host : String) -> Unit {
+  if host == "" || !signals::untracked(fn() { self.workspace_tabs.enabled.get() }) {
+    return
+  }
+  let prefix = host + "\n"
+  let drop_keys : Array[String] = []
+  for k in self.workspace_tabs.split_saved.keys() {
+    if k.starts_with(prefix) {
+      drop_keys.push(k)
+    }
+  }
+  for k in drop_keys {
+    self.workspace_tabs.split_saved.remove(k)
+  }
+}
+
+fn AppModel::workspace_tabs_take_split(self : AppModel, side_id : String) -> Option[WorkspaceTab] {
+  if side_id == "" || !signals::untracked(fn() { self.workspace_tabs.enabled.get() }) {
+    return None
+  }
+  let key = split_saved_key(signals::untracked(fn() { self.sidebar.host.get() }), side_id)
+  let got = self.workspace_tabs.split_saved.get(key)
+  self.workspace_tabs.split_saved.remove(key)
+  got
+}
+
+fn AppModel::sidebar_has_drive_tab(self : AppModel, fid : String) -> Bool {
+  if fid == "" {
+    return false
+  }
+  for t in signals::untracked(fn() { self.sidebar.tabs.get() }) {
+    match t {
+      SideTab::Drive(id) if id == fid => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn AppModel::other_tab_owns_drive_file(self : AppModel, cur : Array[WorkspaceTab], exclude_id : String, fid : String) -> Bool {
+  if fid == "" {
+    return false
+  }
+  for t in cur {
+    if t.id != exclude_id && t.target == WorkspaceTabTarget::TabDriveFile(fid) {
+      return true
+    }
+  }
+  false
+}
+
+fn same_pinned_target_family(
+  pinned_target : WorkspaceTabTarget,
+  r_now : Route,
+  explicit_preview : Option[String],
+  is_drive_folder_nav : Bool,
+  pin_file_closed : Bool,
+) -> Bool {
+  match pinned_target {
+    WorkspaceTabTarget::TabDriveFile(pin_fid) => {
+      if r_now != Route::Place(Nav::Drive) || is_drive_folder_nav {
+        return false
+      }
+      match explicit_preview {
+        Some(now_fid) => now_fid == pin_fid
+        None => !pin_file_closed
+      }
+    }
+    WorkspaceTabTarget::TabRoute(pr) =>
+      if r_now == pr {
+        true
+      } else {
+        same_pinned_family(pinned_target, r_now)
+      }
+  }
+}
+
+fn AppModel::normalize_tab_target(self : AppModel, raw_target : WorkspaceTabTarget) -> WorkspaceTabTarget {
+  match raw_target {
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::People)) if !signals::untracked(fn() { self.people_enabled() }) =>
+      WorkspaceTabTarget::TabRoute(Route::Home)
+    WorkspaceTabTarget::TabRoute(Route::Login) => WorkspaceTabTarget::TabRoute(Route::Home)
+    WorkspaceTabTarget::TabDriveFile(fid) if fid == "" => WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive))
+    other => other
+  }
+}
+
+// --- History & Route Synchronization with AppModel -------------------------------------------------------------------
+
+fn AppModel::resolve_live_tab_target(self : AppModel, prev_target : WorkspaceTabTarget, r_now : Route, closed_preview : Bool) -> WorkspaceTabTarget {
+  if r_now == Route::Place(Nav::Drive) {
+    match signals::untracked(fn() { self.drive.get() }).preview {
+      Some(fid) if fid != "" =>
+        match prev_target {
+          WorkspaceTabTarget::TabDriveFile(_) => return WorkspaceTabTarget::TabDriveFile(fid)
+          _ => ()
+        }
+      _ =>
+        if closed_preview {
+          return WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive))
+        } else {
+          match prev_target {
+            WorkspaceTabTarget::TabDriveFile(fid) if fid != "" => return WorkspaceTabTarget::TabDriveFile(fid)
+            _ => ()
+          }
+        }
+    }
+  }
+  WorkspaceTabTarget::TabRoute(r_now)
+}
+
+fn AppModel::snapshot_into_tab(
+  self : AppModel,
+  tab : WorkspaceTab,
+  target~ : Option[WorkspaceTabTarget] = None,
+  closed_preview~ : Bool = false,
+) -> WorkspaceTab {
+  let r_now = self.route.untracked()
+  let next_target = match target {
+    Some(t) => t
+    None => self.resolve_live_tab_target(tab.target, r_now, closed_preview)
+  }
+  let raw_tasks = self.task_opened.untracked()
+  let tasks_now : Array[String] = if route_task_seq_id(next_target.route()) is Some(_) { raw_tasks } else { [] }
+  let back_now = self.back_stack
+  let fwd_now = self.forward_stack
+  if tab.target == next_target &&
+    tab.is_new_home == (tab.is_new_home && next_target == WorkspaceTabTarget::TabRoute(Route::Home)) &&
+    tab.tasks == tasks_now &&
+    tab.back == back_now &&
+    tab.forward == fwd_now {
+    return tab
+  }
+  WorkspaceTab::{
+    ..tab,
+    target: next_target,
+    is_new_home: tab.is_new_home && next_target == WorkspaceTabTarget::TabRoute(Route::Home),
+    tasks: tasks_now.copy(),
+    back: back_now.copy(),
+    forward: fwd_now.copy(),
+  }
+}
+
+fn AppModel::activate_tab_state(self : AppModel, tab : WorkspaceTab) -> Array[Effect] {
+  let fx : Array[Effect] = []
+  let prev_thread = self.thread_now()
+  self.back_stack.clear()
+  for v in tab.back {
+    self.back_stack.push(v)
+  }
+  self.forward_stack.clear()
+  for v in tab.forward {
+    self.forward_stack.push(v)
+  }
+  let r = tab.target.route()
+  let tasks : Array[String] = if route_task_seq_id(r) is Some(_) { tab.tasks } else { [] }
+  self.landing = false
+  self.show_visit(Visit::{ route: r, tasks })
+  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.ui.router_open.set(false)
+  }
+  self.note_opened(r)
+  match r {
+    Route::InboxOpen(id) =>
+      match inbox_thread_of(id) {
+        Some(root) => {
+          if self.rt.inbox_section.untracked() == InboxSection::InboxTasks {
+            self.rt.inbox_section.set(InboxSection::InboxThreads)
+          }
+          self.rt.inbox_opened_in = self.rt.target.untracked()
+          match self.rt.kept_unread.untracked() {
+            Some((kept_root, _)) if kept_root != root => self.rt.kept_unread.set(None)
+            _ => ()
+          }
+          self.rt_hold()
+        }
+        None => self.mark(id, false)
+      }
+    _ => ()
+  }
+  self.refold()
+  self.note_route()
+  if self.thread_now() != prev_thread {
+    for x in self.more_thread_left() {
+      fx.push(x)
+    }
+  }
+  // Synchronize `sidebar.host` immediately for ALL tab targets so subsequent same-turn actions (`PaletteTaskFile` ->
+  // `PreviewOpen`, `SetSidebarTab`, or `workspace_tabs_persist_now` sampling `drive.preview`) operate on the new host!
+  for x in self.sidebar_follow() {
+    fx.push(x)
+  }
+  match tab.target {
+    WorkspaceTabTarget::TabDriveFile(fid) if fid != "" => {
+      match self.file_to_save(fid) {
+        Some(f) =>
+          self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: f.space, path: f.path })
+        None => ()
+      }
+      for x in self.sidebar_open_tab(SideTab::Drive(fid)) {
+        fx.push(x)
+      }
+      match find_file(signals::untracked(fn() { self.files.get() }), fid) {
+        Some(f) => if f.kind == FileKind::KindPdf || f.kind == FileKind::KindOffice { fx.push(Effect::OpenDocument(fid)) }
+        None => ()
+      }
+    }
+    _ =>
+      if r == Route::Place(Nav::Drive) && signals::untracked(fn() { self.drive.get() }).preview is Some(_) {
+        // Hide the shared `place:drive` preview when activating a directory tab without destroying or unpinning
+        // `SideTab::Drive(...)` tabs owned by background `TabDriveFile` tabs!
+        self.sidebar_opened(false)
+      }
+  }
+  for x in self.drive_follow() {
+    fx.push(x)
+  }
+  fx
+}
+
+///|
+/// Matches or inserts a deep-link route `bt` (`LinkTask` / `LinkInbox`) by exact route place (`same_place`), upgrading
+/// an unpinned cross-surface same-task tab (`Tasks(T)` <-> `InboxOpen(T)`) to `bt` while keeping pinned tabs immutable!
+fn AppModel::resolve_deep_link_on_tabs(
+  self : AppModel,
+  tabs : Array[WorkspaceTab],
+  active_id : String,
+  raw_bt : WorkspaceTabTarget,
+) -> (Array[WorkspaceTab], String) {
+  let book = self.workspace_tabs
+  let bt = self.normalize_tab_target(raw_bt)
+  let bt_route = bt.route()
+  for t in tabs {
+    if t.target == bt || t.target.route().same_place(bt_route) {
+      if t.target == bt || t.pinned {
+        return (tabs, t.id)
+      }
+      let next = tabs.copy()
+      for i, item in next {
+        if item.id == t.id {
+          next[i] = WorkspaceTab::{ ..item, target: bt, is_new_home: false }
+        }
+      }
+      return (next, t.id)
+    }
+  }
+  for i, t in tabs {
+    if !t.pinned && workspace_targets_same(t.target, bt) {
+      let next = tabs.copy()
+      next[i] = WorkspaceTab::{ ..t, target: bt, is_new_home: false }
+      return (next, t.id)
+    }
+  }
+  let fresh = WorkspaceTab::new(book.fresh_id(), bt)
+  let clean = insert_normal_tab_ordered(tabs, fresh, active_id, false)
+  (clean, fresh.id)
+}
+
+///|
+/// Opens or focuses a confirmed same-workspace `LinkTask` / `LinkInbox` route `r` without clobbering existing tabs:
+/// - Replaces an untouched single blank `Home` placeholder in-place (recording `pending_boot_target` if prefs are pending).
+/// - Preserves any pre-`PrefsLoaded` interactive edits (pinned tabs, extra opened tabs) and resolves `TabRoute(r)` by
+///   exact `same_place` so `LinkInbox` lands on `InboxOpen` and `LinkTask` lands on `Tasks` without mutating pinned tabs!
+fn AppModel::workspace_tabs_open_task_link_route(self : AppModel, r : Route) -> Array[Effect] {
+  let book = self.workspace_tabs
+  let ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  let target = self.normalize_tab_target(WorkspaceTabTarget::TabRoute(r))
+  let cur = signals::untracked(fn() { book.tabs.get() })
+  let untouched_placeholder = cur.length() == 1 &&
+    !cur[0].pinned &&
+    !cur[0].is_new_home &&
+    cur[0].target == WorkspaceTabTarget::TabRoute(Route::Home) &&
+    cur[0].back.length() == 0 &&
+    cur[0].forward.length() == 0 &&
+    self.back_stack.length() == 0 &&
+    self.forward_stack.length() == 0
+  if book.awaiting_initial_prefs {
+    book.pending_boot_target = Some((ws, target))
+    if untouched_placeholder {
+      let seeded = WorkspaceTab::new(cur[0].id, target)
+      let _ = book.set_strip([seeded], seeded.id)
+      book.bump_rev()
+      book.acting = true
+      let fx = self.activate_tab_state(seeded)
+      book.acting = false
+      return fx
+    }
+  } else if untouched_placeholder {
+    let replaced = WorkspaceTab::new(cur[0].id, target)
+    let _ = book.set_strip([replaced], replaced.id)
+    book.bump_rev()
+    book.acting = true
+    let fx = self.activate_tab_state(replaced)
+    book.acting = false
+    for e in self.workspace_tabs_persist_now() {
+      fx.push(e)
+    }
+    return fx
+  }
+  let act_id = signals::untracked(fn() { book.active_id.get() })
+  let (saved_cur, _) = self.save_active_tab_in(cur, act_id)
+  let (next_tabs, next_act_id) = self.resolve_deep_link_on_tabs(saved_cur, act_id, target)
+  let active_tab = book.set_strip(next_tabs, next_act_id)
+  book.bump_rev()
+  book.acting = true
+  let fx = self.activate_tab_state(active_tab)
+  book.acting = false
+  if !book.awaiting_initial_prefs {
+    for e in self.workspace_tabs_persist_now() {
+      fx.push(e)
+    }
+  }
+  fx
+}
+
+///|
+/// Focuses an existing matching workspace tab if one is open; otherwise navigates in the active tab (respecting pinned
+/// protection) or opens a fresh tab for `TabDriveFile`. Used by `⌘K` Command Palette (`PaletteChoose`) so choosing an
+/// already-open Task, Place, or Drive file reuses its tab instead of clobbering the current normal tab.
+pub fn AppModel::workspace_tabs_focus_or_navigate(self : AppModel, target : WorkspaceTabTarget) -> Array[Effect] {
+  if !self.workspace_tabs_active_here() {
+    return match target {
+      WorkspaceTabTarget::TabRoute(r) => self.dispatch(AppAction::Navigate(r))
+      WorkspaceTabTarget::TabDriveFile(fid) => self.apply(AppAction::PreviewFile(Some(fid)))
+    }
+  }
+  let book = self.workspace_tabs
+  let act_id = signals::untracked(fn() { book.active_id.get() })
+  let cur = signals::untracked(fn() { book.tabs.get() })
+  for t in cur {
+    if workspace_targets_same(t.target, target) {
+      if t.id == act_id {
+        return match target {
+          WorkspaceTabTarget::TabRoute(r) =>
+            if signals::untracked(fn() { self.route.get() }) != r {
+              self.dispatch(AppAction::Navigate(r))
+            } else {
+              []
+            }
+          WorkspaceTabTarget::TabDriveFile(fid) => self.apply(AppAction::PreviewFile(Some(fid)))
+        }
+      }
+      return self.apply_workspace_tab(WorkspaceTabAct::Select(t.id))
+    }
+  }
+  match target {
+    WorkspaceTabTarget::TabRoute(r) => self.dispatch(AppAction::Navigate(r))
+    WorkspaceTabTarget::TabDriveFile(_) => self.apply_workspace_tab(WorkspaceTabAct::OpenTarget(target, false))
+  }
+}
+
+fn is_lifecycle_skip_action(a : AppAction) -> Bool {
+  match a {
+    AppAction::SignedOut
+    | AppAction::AccountSwitched(_)
+    | AppAction::WorkspaceSwitched
+    | AppAction::WorkspaceTabs(_) => true
+    _ => false
+  }
+}
+
+fn is_history_step_or_replace(a : AppAction) -> Bool {
+  match a {
+    AppAction::Back | AppAction::Forward | AppAction::ReplaceRoute(_) => true
+    _ => false
+  }
+}
+
+fn is_explicit_drive_preview_close(a : AppAction) -> Bool {
+  match a {
+    AppAction::PreviewFile(None) | AppAction::OpenDriveSpace(_) | AppAction::OpenDrivePath(_) => true
+    AppAction::Sidebar(SidebarAct::CloseTab(id)) => id.starts_with("drive:")
+    AppAction::Sidebar(SidebarAct::CloseOtherTabs(_)) | AppAction::Sidebar(SidebarAct::CloseTabsRight(_)) => true
+    _ => false
+  }
+}
+
+///|
+/// Reconciles `WorkspaceTabsBook` after any `AppAction` mutates `AppModel`'s route, history, or invalidation state.
+fn AppModel::workspace_tabs_follow(
+  self : AppModel,
+  route_was : Route,
+  drive_preview_was : Option[String],
+  a : AppAction,
+  fx : Array[Effect],
+) -> Unit {
+  let book = self.workspace_tabs
+  if !signals::untracked(fn() { book.enabled.get() }) {
+    book.dirty_persist = false
+    return
+  }
+  if book.acting || book.switching_ws || is_lifecycle_skip_action(a) {
+    if book.dirty_persist {
+      book.dirty_persist = false
+      for e in self.workspace_tabs_persist_now() {
+        fx.push(e)
+      }
+    }
+    return
+  }
+  if signals::untracked(fn() { self.more.guest_session.get() }) {
+    book.dirty_persist = false
+    return
+  }
+  let r_now = signals::untracked(fn() { self.route.get() })
+  if r_now == Route::Login || signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
+    book.dirty_persist = false
+    return
+  }
+  let cur_drive_preview = signals::untracked(fn() { self.drive.get() }).preview
+  // Record explicit navigation during cold boot (while `awaiting_initial_prefs` is true) scoped to its target workspace
+  // so `PrefsLoaded` / `WorkspacesLoaded` replays it directly onto the restored strip without overwriting active tabs!
+  if book.awaiting_initial_prefs && (!self.landing || r_now != self.landing_route()) {
+    let live_target = if r_now == Route::Place(Nav::Drive) {
+      match cur_drive_preview {
+        Some(fid) if fid != "" => WorkspaceTabTarget::TabDriveFile(fid)
+        _ => WorkspaceTabTarget::TabRoute(r_now)
+      }
+    } else {
+      WorkspaceTabTarget::TabRoute(r_now)
+    }
+    let target_ws = match self.more.pending_task_link {
+      Some((AppLink::LinkTask(lws, _, _), _)) | Some((AppLink::LinkInbox(lws, _, _), _)) if lws != "" => lws
+      _ => signals::untracked(fn() { self.ui.workspace_id.get() })
+    }
+    book.pending_boot_target = Some((target_ws, live_target))
+  }
+
+  let cur = signals::untracked(fn() { book.tabs.get() })
+  if cur.length() == 0 {
+    let fresh = WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(r_now))
+    let _ = book.set_strip([fresh], fresh.id)
+    book.bump_rev()
+    for e in self.workspace_tabs_persist_now() {
+      fx.push(e)
+    }
+    return
+  }
+  let act_id = signals::untracked(fn() { book.active_id.get() })
+  let act_idx = book.active_index_in(cur, act_id)
+  let act_tab = cur[act_idx]
+  let explicit_preview : Option[String] = match a {
+    AppAction::PreviewFile(Some(fid)) if fid != "" => Some(fid)
+    _ => None
+  }
+  let is_drive_folder_nav = match a {
+    AppAction::OpenDriveSpace(_) | AppAction::OpenDrivePath(_) => true
+    _ => false
+  }
+  let own_drive_file_closed = match act_tab.target {
+    WorkspaceTabTarget::TabDriveFile(fid) if fid != "" =>
+      r_now == Route::Place(Nav::Drive) &&
+        explicit_preview is None &&
+        (is_drive_folder_nav ||
+          is_explicit_drive_preview_close(a) ||
+          (route_was == Route::Place(Nav::Drive) && drive_preview_was is Some(_) && !self.sidebar_has_drive_tab(fid))) &&
+        !self.sidebar_has_drive_tab(fid)
+    _ => false
+  }
+
+  // Pinned-tab identity protection: when the active tab is pinned and an explicit navigation moved outside the pinned
+  // tab's target family (including opening another Drive file `G` while on pinned `TabDriveFile(F)`), preserve the
+  // pinned tab and focus an existing matching tab or spawn an adjacent normal tab.
+  if act_tab.pinned &&
+    !is_history_step_or_replace(a) &&
+    !same_pinned_target_family(act_tab.target, r_now, explicit_preview, is_drive_folder_nav, own_drive_file_closed) {
+    let restored_pinned = WorkspaceTab::{
+      ..act_tab,
+      back: act_tab.back.copy(),
+      forward: act_tab.forward.copy(),
+    }
+    let want_target = if r_now == Route::Place(Nav::Drive) {
+      match explicit_preview {
+        Some(fid) => WorkspaceTabTarget::TabDriveFile(fid)
+        None => WorkspaceTabTarget::TabRoute(r_now)
+      }
+    } else {
+      WorkspaceTabTarget::TabRoute(r_now)
+    }
+    let mut match_idx = -1
+    for i, t in cur {
+      if i != act_idx && workspace_targets_same(t.target, want_target) {
+        match_idx = i
+        break
+      }
+    }
+    let next_tabs = cur.copy()
+    next_tabs[act_idx] = restored_pinned
+    if match_idx >= 0 {
+      let existing = next_tabs[match_idx]
+      let matched = if existing.pinned {
+        existing
+      } else {
+        WorkspaceTab::{ ..existing, target: want_target, is_new_home: false }
+      }
+      next_tabs[match_idx] = matched
+      let _ = book.set_strip(next_tabs, matched.id)
+      book.bump_rev()
+      book.acting = true
+      for e in self.activate_tab_state(matched) {
+        fx.push(e)
+      }
+      book.acting = false
+      book.dirty_persist = false
+      for e in self.workspace_tabs_persist_now() {
+        fx.push(e)
+      }
+      return
+    }
+    let fresh = WorkspaceTab::new(
+      book.fresh_id(),
+      want_target,
+      tasks=self.task_opened.untracked().copy(),
+    )
+    self.back_stack.clear()
+    self.forward_stack.clear()
+    let clean_tabs = insert_normal_tab_ordered(next_tabs, fresh, act_id, true)
+    let _ = book.set_strip(clean_tabs, fresh.id, born_id=fresh.id)
+    book.bump_rev()
+    book.dirty_persist = false
+    for e in self.workspace_tabs_persist_now() {
+      fx.push(e)
+    }
+    return
+  }
+
+  // Normal in-place sync of active tab's route, explicit Drive file navigation/close, and Back/Forward stacks.
+  // Never overwrite `act_tab`'s file identity from a transient Split View preview opened beside `act_tab`!
+  let next_target = match act_tab.target {
+    WorkspaceTabTarget::TabDriveFile(fid) if fid != "" =>
+      if r_now != Route::Place(Nav::Drive) || is_drive_folder_nav {
+        WorkspaceTabTarget::TabRoute(r_now)
+      } else {
+        match explicit_preview {
+          Some(next_fid) => WorkspaceTabTarget::TabDriveFile(next_fid)
+          None =>
+            if self.sidebar_has_drive_tab(fid) {
+              WorkspaceTabTarget::TabDriveFile(fid)
+            } else {
+              match cur_drive_preview {
+                Some(rem_fid) if rem_fid != "" && !self.other_tab_owns_drive_file(cur, act_id, rem_fid) =>
+                  WorkspaceTabTarget::TabDriveFile(rem_fid)
+                Some(_) => {
+                  // `rem_fid` belongs to another Workspace Tab (`other_tab_owns_drive_file`): hide the shared sidebar
+                  // without closing or unpinning `rem_fid`'s `SideTab::Drive`!
+                  if signals::untracked(fn() { self.right_sidebar_open.get() }) {
+                    self.sidebar_opened(false)
+                    for x in self.drive_follow() {
+                      fx.push(x)
+                    }
+                  }
+                  WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive))
+                }
+                None => WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive))
+              }
+            }
+        }
+      }
+    _ => WorkspaceTabTarget::TabRoute(r_now)
+  }
+  let updated = self.snapshot_into_tab(act_tab, target=Some(next_target))
+  if updated != act_tab {
+    let history_changed = updated.back.length() != act_tab.back.length() || updated.forward.length() != act_tab.forward.length()
+    let target_changed = updated.target != act_tab.target || updated.is_new_home != act_tab.is_new_home
+    let tasks_changed = updated.tasks != act_tab.tasks
+    let next_tabs = cur.copy()
+    next_tabs[act_idx] = updated
+    let _ = book.set_strip(next_tabs, act_id)
+    if history_changed || target_changed {
+      book.bump_rev()
+    }
+    if target_changed || history_changed || tasks_changed || book.dirty_persist {
+      book.dirty_persist = false
+      for e in self.workspace_tabs_persist_now() {
+        fx.push(e)
+      }
+    }
+  } else if book.dirty_persist {
+    book.dirty_persist = false
+    for e in self.workspace_tabs_persist_now() {
+      fx.push(e)
+    }
+  }
+}
+
+///|
+/// Unified invalidation sweep across open tabs, per-tab Back/Forward stacks, `AppModel`'s active Back/Forward stacks,
+/// the closed-tab ring (`⇧⌘T`), and persisted preferences.
+///
+/// `fallback_of(route)` returns `Some(replacement_route)` when `route` is invalidated (archived/deleted Inbox row,
+/// left Task, disabled Router thread), or `None` when `route` remains valid.
+pub fn AppModel::workspace_tabs_purge_routes(
+  self : AppModel,
+  fallback_of : (Route) -> Option[Route],
+  drop_task_id~ : String = "",
+  drop_drive_files~ : Array[String] = [],
+  defer_persist~ : Bool = false,
+) -> Array[Effect] {
+  let book = self.workspace_tabs
+  // Strict zero side-effect on disabled clients (`!enabled`, Web/Mobile/Android) and guest sessions!
+  if !signals::untracked(fn() { book.enabled.get() }) || signals::untracked(fn() { self.more.guest_session.get() }) {
+    return []
+  }
+  let fx : Array[Effect] = []
+  let filter_task_seq = fn(ts : Array[String]) -> (Array[String], Bool) {
+    if drop_task_id == "" || !ts.contains(drop_task_id) {
+      return (ts, false)
+    }
+    let out : Array[String] = []
+    for id in ts {
+      if id != drop_task_id {
+        out.push(id)
+      }
+    }
+    (out, true)
+  }
+  let mut live_ts_mod = false
+  if drop_task_id != "" {
+    let side_task_id = "task:" + drop_task_id
+    book.split_saved.remove(side_task_id)
+    for x in self.sidebar_close([side_task_id]) {
+      fx.push(x)
+    }
+    self.sidebar_close_kept_tab(side_task_id)
+    let (live_ts, ts_mod) = filter_task_seq(self.task_opened.untracked())
+    if ts_mod {
+      self.task_opened.set(live_ts)
+      live_ts_mod = true
+    }
+  }
+  if drop_drive_files.length() > 0 {
+    let close_side_ids : Array[String] = []
+    for fid in drop_drive_files {
+      if fid != "" {
+        let side_fid = SideTab::Drive(fid).id()
+        book.split_saved.remove(side_fid)
+        self.sidebar_close_kept_tab(side_fid)
+        close_side_ids.push(side_fid)
+      }
+    }
+    if close_side_ids.length() > 0 {
+      for x in self.sidebar_close(close_side_ids) {
+        fx.push(x)
+      }
+      for x in self.drive_follow() {
+        fx.push(x)
+      }
+    }
+  }
+  // Ensure live `self.route` is replaced before any tab persistence snapshot so `save_active_tab_in` never resurrects it!
+  let mut route_mod = false
+  match fallback_of(self.route.untracked()) {
+    Some(rep) => {
+      route_mod = true
+      self.route.set(rep)
+      if route_task_seq_id(rep) is None && self.task_opened.untracked().length() > 0 {
+        self.task_opened.set([])
+      }
+      self.refold()
+      self.note_route()
+      for x in self.sidebar_follow() {
+        fx.push(x)
+      }
+    }
+    None => ()
+  }
+  let scrub_visits = fn(vs : Array[Visit]) -> (Array[Visit], Bool) {
+    let out : Array[Visit] = []
+    let mut touched = false
+    for v in vs {
+      match fallback_of(v.route) {
+        Some(_) => touched = true
+        None => {
+          let (vt_filtered, vt_mod) = filter_task_seq(v.tasks)
+          let vt_clean = if route_task_seq_id(v.route) is Some(_) { vt_filtered } else { [] }
+          if vt_mod || vt_clean != v.tasks {
+            touched = true
+          }
+          if out.length() == 0 || out[out.length() - 1].route != v.route {
+            out.push(Visit::{ route: v.route, tasks: vt_clean })
+          } else {
+            touched = true
+          }
+        }
+      }
+    }
+    (out, touched)
+  }
+  let (clean_back, back_mod) = scrub_visits(self.back_stack)
+  if back_mod {
+    self.back_stack.clear()
+    for v in clean_back {
+      self.back_stack.push(v)
+    }
+  }
+  let (clean_fwd, fwd_mod) = scrub_visits(self.forward_stack)
+  if fwd_mod {
+    self.forward_stack.clear()
+    for v in clean_fwd {
+      self.forward_stack.push(v)
+    }
+  }
+
+  let cur = signals::untracked(fn() { book.tabs.get() })
+  let mut changed = back_mod || fwd_mod || live_ts_mod || route_mod
+  let next_tabs : Array[WorkspaceTab] = []
+  for t in cur {
+    let (tb, b_ch) = scrub_visits(t.back)
+    let (tf, f_ch) = scrub_visits(t.forward)
+    let next_target = match t.target {
+      WorkspaceTabTarget::TabRoute(r) =>
+        match fallback_of(r) {
+          Some(rep) => {
+            changed = true
+            WorkspaceTabTarget::TabRoute(rep)
+          }
+          None => t.target
+        }
+      WorkspaceTabTarget::TabDriveFile(fid) =>
+        if drop_drive_files.contains(fid) {
+          changed = true
+          WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive))
+        } else {
+          t.target
+        }
+    }
+    let (tt_filtered, tt_ch) = filter_task_seq(t.tasks)
+    let next_tasks = if route_task_seq_id(next_target.route()) is Some(_) { tt_filtered } else { [] }
+    if b_ch || f_ch || tt_ch || next_tasks != t.tasks {
+      changed = true
+    }
+    next_tabs.push(WorkspaceTab::{
+      ..t,
+      target: next_target,
+      is_new_home: t.is_new_home && next_target == WorkspaceTabTarget::TabRoute(Route::Home),
+      tasks: next_tasks,
+      back: tb,
+      forward: tf,
+    })
+  }
+
+  // Scrub closed-tab ring (`⇧⌘T`): drop closed tabs whose primary destination was invalidated, and scrub history of kept ones.
+  let cur_closed = signals::untracked(fn() { book.closed.get() })
+  let next_closed : Array[WorkspaceTab] = []
+  let mut closed_changed = false
+  for c in cur_closed {
+    let drop_closed = match c.target {
+      WorkspaceTabTarget::TabRoute(r) => fallback_of(r) is Some(_)
+      WorkspaceTabTarget::TabDriveFile(fid) => drop_drive_files.contains(fid)
+    }
+    if drop_closed {
+      closed_changed = true
+      continue
+    }
+    let (cb, cb_ch) = scrub_visits(c.back)
+    let (cf, cf_ch) = scrub_visits(c.forward)
+    let (ct_filtered, ct_ch) = filter_task_seq(c.tasks)
+    let c_tasks = if route_task_seq_id(c.target.route()) is Some(_) { ct_filtered } else { [] }
+    if cb_ch || cf_ch || ct_ch || c_tasks != c.tasks {
+      closed_changed = true
+    }
+    next_closed.push(WorkspaceTab::{ ..c, tasks: c_tasks, back: cb, forward: cf })
+  }
+  if closed_changed {
+    book.closed.set(next_closed)
+    changed = true
+  }
+
+  // Scrub every remaining `split_saved` Visit/sequence so expanding a split tab `U` after leaving `T` or archiving an
+  // Inbox row can NEVER reintroduce `T` or invalidated history into `task_opened`, `back_stack`, or persisted JSON!
+  let split_keys : Array[String] = []
+  for k in book.split_saved.keys() {
+    split_keys.push(k)
+  }
+  for k in split_keys {
+    match book.split_saved.get(k) {
+      Some(sv) => {
+        let drop_sv = match sv.target {
+          WorkspaceTabTarget::TabRoute(r) => fallback_of(r) is Some(_)
+          WorkspaceTabTarget::TabDriveFile(fid) => drop_drive_files.contains(fid)
+        }
+        if drop_sv {
+          book.split_saved.remove(k)
+        } else {
+          let (sb, sb_ch) = scrub_visits(sv.back)
+          let (sf, sf_ch) = scrub_visits(sv.forward)
+          let (st_filtered, st_ch) = filter_task_seq(sv.tasks)
+          let s_tasks = if route_task_seq_id(sv.target.route()) is Some(_) { st_filtered } else { [] }
+          if sb_ch || sf_ch || st_ch || s_tasks != sv.tasks {
+            book.split_saved.set(k, WorkspaceTab::{ ..sv, tasks: s_tasks, back: sb, forward: sf })
+          }
+        }
+      }
+      None => ()
+    }
+  }
+
+  if changed {
+    let act_id = signals::untracked(fn() { book.active_id.get() })
+    let _ = book.set_strip(next_tabs, act_id)
+    book.bump_rev()
+    if defer_persist {
+      book.dirty_persist = true
+      return fx
+    }
+    book.dirty_persist = false
+    for e in self.workspace_tabs_persist_now() {
+      fx.push(e)
+    }
+  }
+  fx
+}
+
+///|
+/// Sanitizes open tabs, per-tab histories, closed-tab ring (`⇧⌘T`), and persisted preferences when Inbox rows `ids`
+/// are archived or deleted (`Route::InboxOpen(id)` -> `Route::Place(Nav::Inbox)`).
+fn AppModel::workspace_tabs_drop_inbox_rows(self : AppModel, ids : Array[String]) -> Array[Effect] {
+  if ids.length() == 0 {
+    return []
+  }
+  self.workspace_tabs_purge_routes(fn(r : Route) -> Option[Route] {
+    match r {
+      Route::InboxOpen(open_id) if ids.contains(open_id) => Some(Route::Place(Nav::Inbox))
+      _ => None
+    }
+  })
+}
+
+///|
+/// Sanitizes open tabs, per-tab histories, closed-tab ring (`⇧⌘T`), and persisted preferences when the account leaves
+/// or loses access to Task `task_id` (`Route::Tasks(v, f, Some(task_id))` -> `Route::Tasks(v, f, None)`,
+/// `Route::Chat(task_id)` -> `Route::Tasks(Board, None, None)`, `Route::InboxOpen(task_id)` -> `Route::Place(Nav::Inbox)`).
+fn AppModel::workspace_tabs_drop_task(self : AppModel, task_id : String) -> Array[Effect] {
+  if task_id == "" {
+    return []
+  }
+  self.workspace_tabs_purge_routes(
+    fn(r : Route) -> Option[Route] {
+      match r {
+        Route::Tasks(v, f, Some(id)) if id == task_id => Some(Route::Tasks(v, f, None))
+        Route::Chat(id) if id == task_id => Some(Route::Tasks(TasksView::Board, None, None))
+        Route::InboxOpen(id) if id == task_id => Some(Route::Place(Nav::Inbox))
+        _ => None
+      }
+    },
+    drop_task_id=task_id,
+  )
+}
+
+///|
+/// Sanitizes open tabs, closed-tab ring (`⇧⌘T`), split cache, and persisted preferences when Drive files `file_ids`
+/// are confirmed deleted (`TabDriveFile(fid)` -> `TabRoute(Route::Place(Nav::Drive))`).
+pub fn AppModel::workspace_tabs_drop_drive_files(self : AppModel, file_ids : Array[String]) -> Array[Effect] {
+  if file_ids.length() == 0 {
+    return []
+  }
+  self.workspace_tabs_purge_routes(fn(_r : Route) -> Option[Route] { None }, drop_drive_files=file_ids)
+}
+
+///|
+/// Workspace-scoped Drive file purge: purges `file_ids` in `ws` whether `ws` is currently active or stored in `kept`/prefs.
+pub fn AppModel::workspace_tabs_drop_drive_files_in(self : AppModel, ws : String, file_ids : Array[String]) -> Array[Effect] {
+  if file_ids.length() == 0 {
+    return []
+  }
+  let book = self.workspace_tabs
+  if !signals::untracked(fn() { book.enabled.get() }) || signals::untracked(fn() { self.more.guest_session.get() }) {
+    return []
+  }
+  let cur_ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  if ws == "" || ws == cur_ws {
+    return self.workspace_tabs_drop_drive_files(file_ids)
+  }
+  for fid in file_ids {
+    if fid != "" {
+      book.split_saved.remove(SideTab::Drive(fid).id())
+    }
+  }
+  let scrub_snap = fn(snap : WorkspaceStripSnapshot) -> (WorkspaceStripSnapshot, Bool) {
+    let mut mod_any = false
+    let next_tabs : Array[WorkspaceTab] = []
+    for t in snap.tabs {
+      match t.target {
+        WorkspaceTabTarget::TabDriveFile(fid) if file_ids.contains(fid) => {
+          mod_any = true
+          next_tabs.push(WorkspaceTab::{
+            ..t,
+            target: WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)),
+            is_new_home: false,
+          })
+        }
+        _ => next_tabs.push(t)
+      }
+    }
+    let next_closed : Array[WorkspaceTab] = []
+    for c in snap.closed {
+      match c.target {
+        WorkspaceTabTarget::TabDriveFile(fid) if file_ids.contains(fid) => mod_any = true
+        _ => next_closed.push(c)
+      }
+    }
+    (WorkspaceStripSnapshot::{ tabs: next_tabs, active_id: snap.active_id, closed: next_closed }, mod_any)
+  }
+  for pair in book.kept {
+    if pair.0 == ws {
+      let (clean_snap, changed) = scrub_snap(pair.1)
+      if changed {
+        book.store_snapshot(ws, clean_snap)
+        return self.workspace_tabs_write_pref_for(ws, clean_snap)
+      }
+      return []
+    }
+  }
+  let raw = signals::untracked(fn() { self.pref(workspace_tabs_pref, "") })
+  if raw != "" {
+    let uid = self.user_id.untracked()
+    let threads_on = signals::untracked(fn() { self.rt_enabled() })
+    match decode_workspace_strip_for(raw, ws, fn() { book.fresh_id() }, expected_uid=uid, threads_on~) {
+      Some(snap) => {
+        let (clean_snap, changed) = scrub_snap(snap)
+        if changed {
+          return self.workspace_tabs_write_pref_for(ws, clean_snap)
+        }
+      }
+      None => ()
+    }
+  }
+  []
+}
+
+///|
+/// Sanitizes open tabs, per-tab histories, and closed-tab ring when Router threads are turned off.
+fn AppModel::workspace_tabs_drop_router_threads(self : AppModel) -> Unit {
+  let _ = self.workspace_tabs_purge_routes(
+    fn(r : Route) -> Option[Route] {
+      match r {
+        Route::InboxOpen(id) if inbox_thread_of(id) is Some(_) => Some(Route::Place(Nav::Inbox))
+        _ => None
+      }
+    },
+    defer_persist=true,
+  )
+}
+
+// --- Explicit Tab Strip Actions --------------------------------------------------------------------------------------
+
+fn AppModel::apply_workspace_tab(self : AppModel, act : WorkspaceTabAct) -> Array[Effect] {
+  if !self.workspace_tabs_active_here() {
+    return []
+  }
+  let book = self.workspace_tabs
+  let rev_before = signals::untracked(fn() { book.rev.get() })
+  book.acting = true
+  let fx = self.apply_workspace_tab_inner(act)
+  book.acting = false
+  let rev_after = signals::untracked(fn() { book.rev.get() })
+  if rev_after != rev_before || book.dirty_persist {
+    book.dirty_persist = false
+    for e in self.workspace_tabs_persist_now() {
+      fx.push(e)
+    }
+  }
+  fx
+}
+
+fn AppModel::save_active_tab_in(self : AppModel, tabs : Array[WorkspaceTab], act_id : String) -> (Array[WorkspaceTab], Bool) {
+  let idx = self.workspace_tabs.active_index_in(tabs, act_id)
+  if idx >= 0 && idx < tabs.length() && tabs[idx].id == act_id {
+    let cur_t = tabs[idx]
+    // Committed `cur_t.target` is authoritative: never overwrite a tab's file/route identity from a transient Split View
+    // preview during tab switch, NewTab, or preference snapshot encoding!
+    let snapped = self.snapshot_into_tab(cur_t, target=Some(cur_t.target))
+    if snapped == cur_t {
+      return (tabs, false)
+    }
+    let out = tabs.copy()
+    out[idx] = snapped
+    return (out, true)
+  }
+  (tabs, false)
+}
+
+fn AppModel::apply_workspace_tab_inner(self : AppModel, act : WorkspaceTabAct) -> Array[Effect] {
+  let book = self.workspace_tabs
+  let act_id = signals::untracked(fn() { book.active_id.get() })
+  let (cur, active_dirty) = self.save_active_tab_in(signals::untracked(fn() { book.tabs.get() }), act_id)
+  if cur.length() == 0 {
+    let home = WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(Route::Home))
+    let _ = book.set_strip([home], home.id)
+    book.bump_rev()
+    return self.activate_tab_state(home)
+  }
+
+  match act {
+    WorkspaceTabAct::NewTab => {
+      let fresh = WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(Route::Home), is_new_home=true)
+      let clean = insert_normal_tab_ordered(cur, fresh, act_id, true)
+      let _ = book.set_strip(clean, fresh.id, born_id=fresh.id)
+      book.bump_rev()
+      self.activate_tab_state(fresh)
+    }
+    WorkspaceTabAct::OpenTarget(raw_target, background) => {
+      let target = self.normalize_tab_target(raw_target)
+      for t in cur {
+        if workspace_targets_same(t.target, target) {
+          if background || t.id == act_id {
+            return []
+          }
+          let _ = book.set_strip(if active_dirty { cur } else { signals::untracked(fn() { book.tabs.get() }) }, t.id)
+          book.bump_rev()
+          return self.activate_tab_state(t)
+        }
+      }
+      let fresh = WorkspaceTab::new(book.fresh_id(), target)
+      // Foreground spawned tabs (`Open in new tab`) insert adjacent to the active normal tab for spatial continuity;
+      // background spawns append in opening order so multi-item middle-click stays ordered.
+      let clean = insert_normal_tab_ordered(cur, fresh, act_id, background)
+      if background {
+        let _ = book.set_strip(clean, act_id, born_id=fresh.id)
+        book.bump_rev()
+        []
+      } else {
+        let _ = book.set_strip(clean, fresh.id, born_id=fresh.id)
+        book.bump_rev()
+        self.activate_tab_state(fresh)
+      }
+    }
+    WorkspaceTabAct::ExpandSplitTask(id, saved_opt) => {
+      let target = self.normalize_tab_target(WorkspaceTabTarget::TabRoute(self.task_detail_route(id)))
+      for t in cur {
+        if workspace_targets_same(t.target, target) {
+          if t.id == act_id {
+            return []
+          }
+          let _ = book.set_strip(if active_dirty { cur } else { signals::untracked(fn() { book.tabs.get() }) }, t.id)
+          book.bump_rev()
+          return self.activate_tab_state(t)
+        }
+      }
+      let fresh = match saved_opt {
+        Some(saved) =>
+          WorkspaceTab::{
+            id: book.fresh_id(),
+            pinned: false,
+            target,
+            is_new_home: false,
+            tasks: if route_task_seq_id(target.route()) is Some(_) { saved.tasks.copy() } else { [] },
+            back: saved.back.copy(),
+            forward: saved.forward.copy(),
+          }
+        None => WorkspaceTab::new(book.fresh_id(), target)
+      }
+      let clean = insert_normal_tab_ordered(cur, fresh, act_id, false)
+      let _ = book.set_strip(clean, fresh.id, born_id=fresh.id)
+      book.bump_rev()
+      self.activate_tab_state(fresh)
+    }
+    WorkspaceTabAct::Select(id) => {
+      if id == act_id {
+        return []
+      }
+      for t in cur {
+        if t.id == id {
+          let _ = book.set_strip(if active_dirty { cur } else { signals::untracked(fn() { book.tabs.get() }) }, id)
+          book.bump_rev()
+          return self.activate_tab_state(t)
+        }
+      }
+      []
+    }
+    WorkspaceTabAct::Close(id) => {
+      let mut idx = -1
+      for i, t in cur {
+        if t.id == id {
+          idx = i
+          break
+        }
+      }
+      if idx < 0 {
+        return []
+      }
+      let closing = cur[idx]
+      if cur.length() <= 1 {
+        // Lone blank unpinned Home with zero Back & zero Forward history is already at the empty state: no-op.
+        if !closing.pinned &&
+          closing.target == WorkspaceTabTarget::TabRoute(Route::Home) &&
+          closing.back.length() == 0 &&
+          closing.forward.length() == 0 {
+          return []
+        }
+        // Closing the final non-blank tab pushes it to closed history (preserving Back AND Forward!) and resets to Home.
+        book.push_closed(closing)
+        let reset = WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(Route::Home))
+        let _ = book.set_strip([reset], reset.id)
+        book.bump_rev()
+        return self.activate_tab_state(reset)
+      }
+      book.push_closed(closing)
+      let kept : Array[WorkspaceTab] = []
+      for i, t in cur {
+        if i != idx {
+          kept.push(t)
+        }
+      }
+      if id != act_id {
+        let _ = book.set_strip(kept, act_id)
+        book.bump_rev()
+        return []
+      }
+      // Prefer adjacent right neighbor, falling back to left neighbor.
+      let pick = if idx < kept.length() { idx } else { kept.length() - 1 }
+      let next_tab = kept[pick]
+      let _ = book.set_strip(kept, next_tab.id)
+      book.bump_rev()
+      self.activate_tab_state(next_tab)
+    }
+    WorkspaceTabAct::CloseOthers(keep_id) => {
+      let mut has_target = false
+      for t in cur {
+        if t.id == keep_id {
+          has_target = true
+          break
+        }
+      }
+      if !has_target {
+        return []
+      }
+      let kept : Array[WorkspaceTab] = []
+      let mut removed = false
+      for t in cur {
+        if t.pinned || t.id == keep_id {
+          kept.push(t)
+        } else {
+          removed = true
+          book.push_closed(t)
+        }
+      }
+      if !removed && act_id == keep_id {
+        return []
+      }
+      if act_id == keep_id {
+        let _ = book.set_strip(kept, keep_id)
+        book.bump_rev()
+        return []
+      }
+      let picked = book.set_strip(kept, keep_id)
+      book.bump_rev()
+      self.activate_tab_state(picked)
+    }
+    WorkspaceTabAct::CloseRight(after_id) => {
+      let mut found = false
+      let kept : Array[WorkspaceTab] = []
+      let mut removed = false
+      let mut act_kept = false
+      for t in cur {
+        if t.id == after_id {
+          found = true
+          kept.push(t)
+          if t.id == act_id { act_kept = true }
+        } else if found && !t.pinned {
+          removed = true
+          book.push_closed(t)
+        } else {
+          kept.push(t)
+          if t.id == act_id { act_kept = true }
+        }
+      }
+      if !found || !removed {
+        return []
+      }
+      if act_kept {
+        let _ = book.set_strip(kept, act_id)
+        book.bump_rev()
+        return []
+      }
+      let picked = book.set_strip(kept, after_id)
+      book.bump_rev()
+      self.activate_tab_state(picked)
+    }
+    WorkspaceTabAct::TogglePin(id) => {
+      let pins : Array[WorkspaceTab] = []
+      let norms : Array[WorkspaceTab] = []
+      let mut changed = false
+      let mut pinned_active_now = false
+      for t in cur {
+        let next_t = if t.id == id {
+          changed = true
+          let now_pinned = !t.pinned
+          if now_pinned {
+            if id == act_id { pinned_active_now = true }
+            // Prune cross-family history when pinning so Back/Forward inside a pinned tab stays strictly within its family.
+            WorkspaceTab::{
+              ..t,
+              pinned: true,
+              is_new_home: false,
+              back: filter_pinned_visits(t.target, t.back),
+              forward: filter_pinned_visits(t.target, t.forward),
+            }
+          } else {
+            WorkspaceTab::{ ..t, pinned: false, is_new_home: false }
+          }
+        } else {
+          t
+        }
+        if next_t.pinned {
+          pins.push(next_t)
+        } else {
+          norms.push(next_t)
+        }
+      }
+      if !changed {
+        return []
+      }
+      pins.extend(norms)
+      let active_after = book.set_strip(pins, act_id)
+      if pinned_active_now {
+        self.back_stack.clear()
+        for v in active_after.back { self.back_stack.push(v) }
+        self.forward_stack.clear()
+        for v in active_after.forward { self.forward_stack.push(v) }
+      }
+      book.bump_rev()
+      []
+    }
+    WorkspaceTabAct::Duplicate(id) => {
+      let next : Array[WorkspaceTab] = []
+      let mut dup : Option[WorkspaceTab] = None
+      for t in cur {
+        next.push(t)
+        if t.id == id && dup is None {
+          let copy = WorkspaceTab::{
+            id: book.fresh_id(),
+            pinned: false,
+            target: t.target,
+            is_new_home: false,
+            tasks: t.tasks.copy(),
+            back: t.back.copy(),
+            forward: t.forward.copy(),
+          }
+          dup = Some(copy)
+          if !t.pinned {
+            next.push(copy)
+          }
+        }
+      }
+      match dup {
+        Some(copy) => {
+          let mut placed = false
+          for x in next {
+            if x.id == copy.id {
+              placed = true
+              break
+            }
+          }
+          let ordered = if !placed {
+            let arr : Array[WorkspaceTab] = []
+            let mut inserted = false
+            for x in next {
+              if !x.pinned && !inserted {
+                arr.push(copy)
+                inserted = true
+              }
+              arr.push(x)
+            }
+            if !inserted {
+              arr.push(copy)
+            }
+            arr
+          } else {
+            next
+          }
+          let _ = book.set_strip(ordered, copy.id, born_id=copy.id)
+          book.bump_rev()
+          self.activate_tab_state(copy)
+        }
+        None => []
+      }
+    }
+    WorkspaceTabAct::ReopenClosed => {
+      let st = signals::untracked(fn() { book.closed.get() })
+      if st.length() == 0 {
+        return []
+      }
+      let threads_on = signals::untracked(fn() { self.rt_enabled() })
+      let mut idx = st.length() - 1
+      let mut picked_opt : Option[WorkspaceTab] = None
+      while idx >= 0 {
+        let cand = st[idx]
+        let valid = match cand.target {
+          WorkspaceTabTarget::TabRoute(Route::InboxOpen(id)) if !threads_on && inbox_thread_of(id) is Some(_) => false
+          _ => true
+        }
+        if valid {
+          picked_opt = Some(cand)
+          break
+        }
+        idx -= 1
+      }
+      let rest : Array[WorkspaceTab] = []
+      for i in 0..<idx {
+        rest.push(st[i])
+      }
+      book.closed.set(rest)
+      guard picked_opt is Some(last) else {
+        book.bump_rev()
+        return []
+      }
+      let reopened = WorkspaceTab::{
+        ..last,
+        id: book.fresh_id(),
+        pinned: false,
+      }
+      let next = cur.copy()
+      next.push(reopened)
+      let (clean, _) = sanitize_tabs_partition(next, reopened.id, threads_on~)
+      let active_reopened = book.set_strip(clean, reopened.id, born_id=reopened.id)
+      book.bump_rev()
+      self.activate_tab_state(active_reopened)
+    }
+    WorkspaceTabAct::ReorderNormal(from_idx, to_idx) => {
+      let pins : Array[WorkspaceTab] = []
+      let norms : Array[WorkspaceTab] = []
+      for t in cur {
+        if t.pinned { pins.push(t) } else { norms.push(t) }
+      }
+      if norms.length() <= 1 || from_idx < 0 || from_idx >= norms.length() {
+        return []
+      }
+      let clamped_to = clamp_i(0, to_idx, norms.length() - 1)
+      if from_idx == clamped_to {
+        return []
+      }
+      let moved = norms[from_idx]
+      let without : Array[WorkspaceTab] = []
+      for i, t in norms {
+        if i != from_idx {
+          without.push(t)
+        }
+      }
+      let reordered : Array[WorkspaceTab] = []
+      for i, t in without {
+        if i == clamped_to {
+          reordered.push(moved)
+        }
+        reordered.push(t)
+      }
+      if clamped_to >= without.length() {
+        reordered.push(moved)
+      }
+      pins.extend(reordered)
+      let _ = book.set_strip(pins, act_id)
+      book.bump_rev()
+      []
+    }
+    WorkspaceTabAct::MergeToSplit(id) => {
+      if id == act_id {
+        return []
+      }
+      let mut target_tab : Option[WorkspaceTab] = None
+      for t in cur {
+        if t.id == id {
+          target_tab = Some(t)
+          break
+        }
+      }
+      guard target_tab is Some(tab) else { return [] }
+      if !signals::untracked(fn() { self.workspace_tab_can_split(tab, false) }) {
+        return []
+      }
+      let fx : Array[Effect] = []
+      let mut expected_side_id = ""
+      match tab.target {
+        WorkspaceTabTarget::TabDriveFile(fid) => {
+          expected_side_id = SideTab::Drive(fid).id()
+          for x in self.sidebar_open_tab(SideTab::Drive(fid)) {
+            fx.push(x)
+          }
+          match find_file(signals::untracked(fn() { self.files.get() }), fid) {
+            Some(f) => if f.kind == FileKind::KindPdf || f.kind == FileKind::KindOffice { fx.push(Effect::OpenDocument(fid)) }
+            None => ()
+          }
+        }
+        _ =>
+          match workspace_tab_task_id(tab) {
+            Some(tid) => {
+              expected_side_id = "task:" + tid
+              for x in self.sidebar_acted(SidebarAct::OpenTask(tid)) {
+                fx.push(x)
+              }
+            }
+            None => return []
+          }
+      }
+      // Verify `ChatSidebar` accepted the item before removing the source background tab!
+      let accepted = signals::untracked(fn() { self.right_sidebar_open.get() }) &&
+        (expected_side_id == "" || signals::untracked(fn() { self.sidebar_view().active() }) == expected_side_id)
+      if !accepted {
+        return fx
+      }
+      if expected_side_id.starts_with("task:") {
+        let host = signals::untracked(fn() { self.sidebar.host.get() })
+        book.split_saved.set(split_saved_key(host, expected_side_id), WorkspaceTab::{
+          ..tab,
+          pinned: false,
+          is_new_home: false,
+          tasks: tab.tasks.copy(),
+          back: tab.back.copy(),
+          forward: tab.forward.copy(),
+        })
+      }
+      let kept : Array[WorkspaceTab] = []
+      for t in cur {
+        if t.id != id {
+          kept.push(t)
+        }
+      }
+      if kept.length() > 0 {
+        let _ = book.set_strip(kept, act_id)
+        book.bump_rev()
+      }
+      fx
+    }
+    WorkspaceTabAct::SelectOrdinal(ord) => {
+      if ord < 1 || ord > 9 || cur.length() == 0 {
+        return []
+      }
+      let idx = if ord == 9 { cur.length() - 1 } else { ord - 1 }
+      if idx < 0 || idx >= cur.length() {
+        return []
+      }
+      let picked = cur[idx]
+      if picked.id == act_id {
+        return []
+      }
+      let _ = book.set_strip(if active_dirty { cur } else { signals::untracked(fn() { book.tabs.get() }) }, picked.id)
+      book.bump_rev()
+      self.activate_tab_state(picked)
+    }
+    WorkspaceTabAct::Step(delta) => {
+      if cur.length() <= 1 || delta == 0 {
+        return []
+      }
+      let at = book.active_index_in(cur, act_id)
+      let next_idx = palette_move(at, if delta > 0 { 1 } else { -1 }, cur.length())
+      let picked = cur[next_idx]
+      if picked.id == act_id {
+        return []
+      }
+      let _ = book.set_strip(if active_dirty { cur } else { signals::untracked(fn() { book.tabs.get() }) }, picked.id)
+      book.bump_rev()
+      self.activate_tab_state(picked)
+    }
+    WorkspaceTabAct::PurgeDriveFiles(ids) => self.workspace_tabs_drop_drive_files(ids)
+    WorkspaceTabAct::PurgeDriveFilesIn(ws, ids) => self.workspace_tabs_drop_drive_files_in(ws, ids)
+  }
+}
+
+///|
+/// Keyboard shortcut interception for Workspace Tabs when enabled and no modal, `ChatSidebar` chord, or user-configured
+/// active `shortcut_table()` chord claims `press`.
+pub fn AppModel::workspace_tab_takes(self : AppModel, press : KeyPress) -> Option[WorkspaceTabKey] {
+  if !self.workspace_tabs_active_here() {
+    return None
+  }
+  signals::untracked(fn() {
+    for e in self.shortcut_table() {
+      if e.1 == Binding::Chord(press) && self.shortcut_on(e.0) {
+        return None
+      }
+    }
+    match workspace_tab_key(press, self.platform) {
+      Some(WorkspaceTabKey::TabKeyClose) =>
+        if self.is_lone_blank_home_tab() {
+          None
+        } else {
+          Some(WorkspaceTabKey::TabKeyClose)
+        }
+      other => other
+    }
+  })
+}
+
+fn AppModel::workspace_tab_keyed(self : AppModel, k : WorkspaceTabKey) -> Array[Effect] {
+  let act_id = signals::untracked(fn() { self.workspace_tabs.active_id.get() })
+  let act = match k {
+    WorkspaceTabKey::TabKeyNew => WorkspaceTabAct::NewTab
+    WorkspaceTabKey::TabKeyClose => WorkspaceTabAct::Close(act_id)
+    WorkspaceTabKey::TabKeyCloseOthers => WorkspaceTabAct::CloseOthers(act_id)
+    WorkspaceTabKey::TabKeyReopen => WorkspaceTabAct::ReopenClosed
+    WorkspaceTabKey::TabKeyNext => WorkspaceTabAct::Step(1)
+    WorkspaceTabKey::TabKeyPrev => WorkspaceTabAct::Step(-1)
+    WorkspaceTabKey::TabKeyTogglePin => WorkspaceTabAct::TogglePin(act_id)
+    WorkspaceTabKey::TabKeyOrdinal(n) => WorkspaceTabAct::SelectOrdinal(n)
+  }
+  self.apply_workspace_tab(act)
+}
+
+// --- Per-Workspace Switch, Account Reset, Cold-Boot Hydration & JSON Persistence -------------------------------------
+
+fn WorkspaceTabsBook::current_snapshot(self : WorkspaceTabsBook, m : AppModel) -> WorkspaceStripSnapshot {
+  let act_id = signals::untracked(fn() { self.active_id.get() })
+  let (tabs, _) = m.save_active_tab_in(signals::untracked(fn() { self.tabs.get() }), act_id)
+  WorkspaceStripSnapshot::{
+    tabs,
+    active_id: act_id,
+    closed: signals::untracked(fn() { self.closed.get() }),
+  }
+}
+
+fn WorkspaceTabsBook::store_snapshot(self : WorkspaceTabsBook, ws : String, snap : WorkspaceStripSnapshot) -> Unit {
+  if ws == "" {
+    return
+  }
+  let next : Array[(String, WorkspaceStripSnapshot)] = []
+  for e in self.kept {
+    if e.0 != ws {
+      next.push(e)
+    }
+  }
+  next.push((ws, snap))
+  self.kept = if next.length() > workspace_tabs_workspaces_kept {
+    latest(next, workspace_tabs_workspaces_kept)
+  } else {
+    next
+  }
+}
+
+///|
+/// Clears all workspace tab strips and closed-tab history on sign-out, sign-in boundary, or cross-user account switch.
+fn AppModel::workspace_tabs_reset_all(
+  self : AppModel,
+  initial_route : Route,
+  wipe_persisted~ : Bool = false,
+  awaiting_prefs~ : Bool = false,
+) -> Array[Effect] {
+  let book = self.workspace_tabs
+  let enabled = signals::untracked(fn() { book.enabled.get() })
+  let is_guest = signals::untracked(fn() { self.more.guest_session.get() })
+  let was_active = signals::untracked(fn() { enabled || book.rev.get() > 0 })
+  book.kept.clear()
+  book.split_saved.clear()
+  book.clear_json_cache()
+  book.current_ws = ""
+  book.switching_ws = false
+  book.awaiting_initial_prefs = awaiting_prefs
+  book.pending_boot_target = None
+  book.dirty_persist = false
+  let r = if initial_route == Route::Login { Route::Home } else { initial_route }
+  let first = WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(r))
+  let _ = book.set_strip([first], first.id, epistemic=true)
+  if signals::untracked(fn() { book.closed.get() }).length() > 0 {
+    book.closed.set([])
+  }
+  if was_active {
+    book.bump_rev()
+  }
+  if enabled && !is_guest && wipe_persisted && signals::untracked(fn() { self.pref(workspace_tabs_pref, "") }) != "" {
+    self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(workspace_tabs_pref, "")))
+  } else {
+    []
+  }
+}
+
+fn AppModel::workspace_tabs_drop_unmatched_boot_link(self : AppModel, rejected_ws : String) -> Unit {
+  if rejected_ws == "" {
+    return
+  }
+  let book = self.workspace_tabs
+  match book.pending_boot_target {
+    Some((bws, bt)) if bws == rejected_ws => {
+      book.pending_boot_target = None
+      if signals::untracked(fn() { self.route.get() }) == bt.route() {
+        let lr = self.landing_route()
+        self.back_stack.clear()
+        self.forward_stack.clear()
+        self.landing = true
+        self.show_visit(Visit::{ route: lr, tasks: [] })
+        let cur = signals::untracked(fn() { book.tabs.get() })
+        let keep_id = if cur.length() > 0 { cur[0].id } else { book.fresh_id() }
+        let clean_first = WorkspaceTab::new(keep_id, WorkspaceTabTarget::TabRoute(lr))
+        let _ = book.set_strip([clean_first], clean_first.id, epistemic=true)
+        self.refold()
+        self.note_route()
+      }
+    }
+    _ => ()
+  }
+}
+
+fn AppModel::apply_boot_target_on_snapshot(
+  self : AppModel,
+  snap : WorkspaceStripSnapshot,
+  raw_bt : WorkspaceTabTarget,
+) -> (Array[WorkspaceTab], String) {
+  self.resolve_deep_link_on_tabs(snap.tabs, snap.active_id, raw_bt)
+}
+
+fn AppModel::boot_target_for_workspace(self : AppModel, ws : String) -> Option[WorkspaceTabTarget] {
+  if ws == "" {
+    return None
+  }
+  let foreign_link = match self.more.pending_task_link {
+    Some((AppLink::LinkTask(lws, _, _), _)) | Some((AppLink::LinkInbox(lws, _, _), _)) => lws != "" && lws != ws
+    _ => false
+  }
+  if foreign_link {
+    return None
+  }
+  match self.workspace_tabs.pending_boot_target {
+    Some((bws, bt)) if bws == "" || bws == ws => Some(bt)
+    _ => None
+  }
+}
+
+///|
+/// Snapshots and detaches the current workspace's tab strip right BEFORE `AppAction::WorkspaceSwitched` clears
+/// `back_stack`, `forward_stack`, and open task routes, returning any `SetPref` effects so Core persists immediately.
+fn AppModel::workspace_tabs_leave_current_workspace(self : AppModel) -> Array[Effect] {
+  let book = self.workspace_tabs
+  if !signals::untracked(fn() { book.enabled.get() }) || signals::untracked(fn() { self.more.guest_session.get() }) {
+    return []
+  }
+  let fx : Array[Effect] = []
+  let ws = if book.current_ws != "" {
+    book.current_ws
+  } else {
+    signals::untracked(fn() { self.ui.workspace_id.get() })
+  }
+  book.split_saved.clear()
+  if ws != "" {
+    let snap = book.current_snapshot(self)
+    book.store_snapshot(ws, snap)
+    if !book.awaiting_initial_prefs {
+      for e in self.workspace_tabs_write_pref_for(ws, snap) {
+        fx.push(e)
+      }
+    }
+  }
+  book.current_ws = ""
+  book.switching_ws = true
+  fx
+}
+
+///|
+/// Switches the active workspace tab strip when `ui.workspace_id` changes (`WorkspacesLoaded` / `WorkspaceSwitched`),
+/// returning all activation / persistence `Effect`s without suppressing subsequent explicit navigations in the same turn.
+fn AppModel::workspace_tabs_switch_workspace(self : AppModel, next_ws : String) -> Array[Effect] {
+  let book = self.workspace_tabs
+  if !signals::untracked(fn() { book.enabled.get() }) || signals::untracked(fn() { self.more.guest_session.get() }) {
+    return []
+  }
+  let prev_ws = book.current_ws
+  let was_switching = book.switching_ws
+  if next_ws == prev_ws && !was_switching {
+    return []
+  }
+  book.switching_ws = false
+  let fx : Array[Effect] = []
+  // Initial boot hydration (`prev_ws == ""` and no `WorkspaceSwitched` occurred): adopt `next_ws` without clobbering
+  // tabs opened before `WorkspacesLoaded` arrived, while restoring saved preferences for `next_ws` if available.
+  if prev_ws == "" && !was_switching {
+    book.current_ws = next_ws
+    if next_ws != "" {
+      for e in self.workspace_tabs_restore_from_prefs() {
+        fx.push(e)
+      }
+    }
+    return fx
+  }
+  if prev_ws != "" {
+    let prev_snap = book.current_snapshot(self)
+    book.store_snapshot(prev_ws, prev_snap)
+  }
+  book.split_saved.clear()
+  book.current_ws = next_ws
+  if next_ws == "" {
+    return fx
+  }
+  let boot_for_next = if !book.awaiting_initial_prefs { self.boot_target_for_workspace(next_ws) } else { None }
+  let threads_on = signals::untracked(fn() { self.rt_enabled() })
+  // 1. Check in-memory kept workspaces first.
+  for e in book.kept {
+    if e.0 == next_ws {
+      let (clean_tabs, fallback) = sanitize_tabs_partition(e.1.tabs, book.fresh_id(), threads_on~)
+      let base_snap = WorkspaceStripSnapshot::{
+        tabs: clean_tabs,
+        active_id: resolve_active_id_and_index(clean_tabs, e.1.active_id, fallback).0,
+        closed: e.1.closed,
+      }
+      let (final_tabs, final_act_id, consumed_boot) = match boot_for_next {
+        Some(bt) => {
+          book.pending_boot_target = None
+          let (ts, aid) = self.apply_boot_target_on_snapshot(base_snap, bt)
+          (ts, aid, true)
+        }
+        None => (base_snap.tabs, base_snap.active_id, false)
+      }
+      let active_tab = book.set_strip(final_tabs, final_act_id, epistemic=true)
+      book.closed.set(e.1.closed)
+      book.bump_rev()
+      book.acting = true
+      for x in self.activate_tab_state(active_tab) {
+        fx.push(x)
+      }
+      book.acting = false
+      if consumed_boot {
+        for x in self.workspace_tabs_persist_now() {
+          fx.push(x)
+        }
+      }
+      return fx
+    }
+  }
+  // 2. Check persisted device preference JSON for `next_ws`.
+  let raw = signals::untracked(fn() { self.pref(workspace_tabs_pref, "") })
+  let uid = self.user_id.untracked()
+  match decode_workspace_strip_for(raw, next_ws, fn() { book.fresh_id() }, expected_uid=uid, threads_on~, bump_seq=fn(n : Int) {
+    let safe_n = if n > 1000000 { 1000000 } else { n }
+    if safe_n > book.next_seq { book.next_seq = safe_n }
+  }) {
+    Some(snap) => {
+      let (final_tabs, final_act_id, consumed_boot) = match boot_for_next {
+        Some(bt) => {
+          book.pending_boot_target = None
+          let (ts, aid) = self.apply_boot_target_on_snapshot(snap, bt)
+          (ts, aid, true)
+        }
+        None => (snap.tabs, snap.active_id, false)
+      }
+      let active_tab = book.set_strip(final_tabs, final_act_id, epistemic=true)
+      book.closed.set(snap.closed)
+      book.bump_rev()
+      book.acting = true
+      for x in self.activate_tab_state(active_tab) {
+        fx.push(x)
+      }
+      book.acting = false
+      if consumed_boot {
+        for x in self.workspace_tabs_persist_now() {
+          fx.push(x)
+        }
+      }
+      return fx
+    }
+    None => ()
+  }
+  // 3. Fresh strip for `next_ws` seeded from pending boot target or current route.
+  let first = match boot_for_next {
+    Some(bt) => {
+      book.pending_boot_target = None
+      WorkspaceTab::new(book.fresh_id(), self.normalize_tab_target(bt))
+    }
+    None => {
+      let cur_route = signals::untracked(fn() { self.route.get() })
+      let start_r = if cur_route == Route::Login { Route::Home } else { cur_route }
+      WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(start_r))
+    }
+  }
+  let active_tab = book.set_strip([first], first.id, epistemic=true)
+  book.closed.set([])
+  book.bump_rev()
+  if boot_for_next is Some(_) {
+    book.acting = true
+    for x in self.activate_tab_state(active_tab) {
+      fx.push(x)
+    }
+    book.acting = false
+    for x in self.workspace_tabs_persist_now() {
+      fx.push(x)
+    }
+  }
+  fx
+}
+
+///|
+/// Marks initial device preferences as loaded (`PrefsLoaded` / `PrefsReady`) and restores the active workspace's saved
+/// tab strip, replaying any cold-boot deep link (`pending_boot_target`) on top without overwriting other workspaces.
+fn AppModel::workspace_tabs_on_prefs_loaded(self : AppModel) -> Array[Effect] {
+  let book = self.workspace_tabs
+  book.awaiting_initial_prefs = false
+  self.workspace_tabs_restore_from_prefs()
+}
+
+fn AppModel::workspace_tabs_restore_from_prefs(self : AppModel) -> Array[Effect] {
+  let book = self.workspace_tabs
+  if !signals::untracked(fn() { book.enabled.get() }) || signals::untracked(fn() { self.more.guest_session.get() }) {
+    return []
+  }
+  if book.awaiting_initial_prefs {
+    return []
+  }
+  let ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  if ws == "" {
+    return []
+  }
+  if book.current_ws == "" {
+    book.current_ws = ws
+  }
+  let has_any_boot = book.pending_boot_target is Some(_)
+  let boot_for_ws = self.boot_target_for_workspace(ws)
+  // Only auto-restore over an untouched single-tab strip (OR a single-tab strip holding only a cold-boot `pending_boot_target`!)
+  // so interactive user edits made before prefs arrive are never clobbered.
+  let cur = signals::untracked(fn() { book.tabs.get() })
+  let untouched_or_boot_only = if cur.length() == 1 && !cur[0].pinned {
+    cur[0].back.length() == 0 || has_any_boot
+  } else {
+    false
+  }
+  if !untouched_or_boot_only {
+    if boot_for_ws is Some(_) {
+      book.pending_boot_target = None
+    }
+    return self.workspace_tabs_persist_now()
+  }
+  let raw = signals::untracked(fn() { self.pref(workspace_tabs_pref, "") })
+  let fx : Array[Effect] = []
+  if raw != "" {
+    let uid = self.user_id.untracked()
+    let threads_on = signals::untracked(fn() { self.rt_enabled() })
+    match decode_workspace_strip_for(raw, ws, fn() { book.fresh_id() }, expected_uid=uid, threads_on~, bump_seq=fn(n : Int) {
+      let safe_n = if n > 1000000 { 1000000 } else { n }
+      if safe_n > book.next_seq { book.next_seq = safe_n }
+    }) {
+      Some(snap) => {
+        let (final_tabs, final_act_id, consumed_boot) = match boot_for_ws {
+          Some(bt) => {
+            book.pending_boot_target = None
+            let (ts, aid) = self.apply_boot_target_on_snapshot(snap, bt)
+            (ts, aid, true)
+          }
+          None => (snap.tabs, snap.active_id, false)
+        }
+        let active_tab = book.set_strip(final_tabs, final_act_id, epistemic=true)
+        book.closed.set(snap.closed)
+        book.bump_rev()
+        if signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
+          book.acting = true
+          for x in self.activate_tab_state(active_tab) {
+            fx.push(x)
+          }
+          book.acting = false
+          if consumed_boot {
+            for x in self.workspace_tabs_persist_now() {
+              fx.push(x)
+            }
+          }
+        }
+        return fx
+      }
+      None => ()
+    }
+  }
+  if boot_for_ws is Some(_) {
+    book.pending_boot_target = None
+    for x in self.workspace_tabs_persist_now() {
+      fx.push(x)
+    }
+  }
+  fx
+}
+
+fn WorkspaceTabsBook::other_workspaces_for_encode(
+  self : WorkspaceTabsBook,
+  existing_raw : String,
+  ws_key : String,
+  uid : String,
+) -> Array[(String, json::Json)] {
+  if existing_raw == "" {
+    self.clear_json_cache()
+    return []
+  }
+  if existing_raw != self.cached_raw || uid != self.cached_uid {
+    let entries : Array[(String, json::Json)] = []
+    match json::parse(existing_raw) {
+      Ok(json::Json::Object(root)) => {
+        let same_owner = match root.get("userId") {
+          Some(json::Json::Str(prev_uid)) =>
+            if prev_uid == "" {
+              true
+            } else {
+              uid != "" && prev_uid == uid
+            }
+          _ => true
+        }
+        if same_owner {
+          match root.get("workspaces") {
+            Some(json::Json::Object(ws_map)) => {
+              for k in ws_map.keys() {
+                if k != "" && k != "__default__" {
+                  match ws_map.get(k) {
+                    Some(v) => entries.push((k, v))
+                    None => ()
+                  }
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    self.cached_raw = existing_raw
+    self.cached_uid = uid
+    self.cached_ws_entries = entries
+  }
+  let out : Array[(String, json::Json)] = []
+  for pair in self.cached_ws_entries {
+    if pair.0 != ws_key {
+      out.push(pair)
+    }
+  }
+  out
+}
+
+fn AppModel::workspace_tabs_write_pref_for(
+  self : AppModel,
+  ws_key : String,
+  snap : WorkspaceStripSnapshot,
+) -> Array[Effect] {
+  if ws_key == "" || ws_key == "__default__" {
+    return []
+  }
+  let book = self.workspace_tabs
+  let uid = self.user_id.untracked()
+  let existing = signals::untracked(fn() { self.pref(workspace_tabs_pref, "") })
+  let others = book.other_workspaces_for_encode(existing, ws_key, uid)
+  let kept_pairs = if others.length() >= workspace_tabs_workspaces_kept {
+    latest(others, workspace_tabs_workspaces_kept - 1)
+  } else {
+    others
+  }
+  let strip_json = encode_strip_json(snap)
+  kept_pairs.push((ws_key, strip_json))
+  let root_fields : Array[(String, json::Json)] = [
+    ("v", json::Json::Int(1L)),
+  ]
+  if uid != "" {
+    root_fields.push(("userId", json::Json::Str(uid)))
+  }
+  root_fields.push(("workspaces", json::Json::Object(json::JsonObject::from_pairs(kept_pairs))))
+  let encoded = match json::stringify(json::Json::Object(json::JsonObject::from_pairs(root_fields))) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+  if encoded == "" || encoded == existing {
+    []
+  } else {
+    book.cached_raw = encoded
+    book.cached_uid = uid
+    book.cached_ws_entries = kept_pairs
+    self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(workspace_tabs_pref, encoded)))
+  }
+}
+
+fn AppModel::workspace_tabs_persist_now(self : AppModel) -> Array[Effect] {
+  let book = self.workspace_tabs
+  if !self.workspace_tabs_active_here() || book.awaiting_initial_prefs {
+    return []
+  }
+  let ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  if ws == "" {
+    return []
+  }
+  let snap = book.current_snapshot(self)
+  book.current_ws = ws
+  book.store_snapshot(ws, snap)
+  self.workspace_tabs_write_pref_for(ws, snap)
+}
+
+// --- Pure JSON Codec (`encode_workspace_tabs_pref` / `decode_workspace_tabs_pref`) ------------------------------------
+
+fn encode_route_json(r : Route) -> json::Json {
+  let pairs : Array[(String, json::Json)] = match r {
+    Route::Home | Route::Login => [("k", json::Json::Str("home"))]
+    Route::Place(n) => [("k", json::Json::Str("place")), ("nav", json::Json::Str(n.message_key()))]
+    Route::InboxOpen(id) => [("k", json::Json::Str("inbox_open")), ("id", json::Json::Str(id))]
+    Route::Chat(id) => [("k", json::Json::Str("tasks")), ("view", json::Json::Str("board")), ("task", json::Json::Str(id))]
+    Route::Tasks(view, filter, open_id) => {
+      let ps : Array[(String, json::Json)] = [
+        ("k", json::Json::Str("tasks")),
+        ("view", json::Json::Str(tasks_view_name(view))),
+      ]
+      match filter {
+        Some(st) => ps.push(("filter", json::Json::Str(st.id())))
+        None => ()
+      }
+      match open_id {
+        Some(id) if id != "" => ps.push(("task", json::Json::Str(id)))
+        _ => ()
+      }
+      ps
+    }
+  }
+  json::Json::Object(json::JsonObject::from_pairs(pairs))
+}
+
+fn decode_nav_key(s : String) -> Option[Nav] {
+  match s {
+    "nav_home" => Some(Nav::Home)
+    "nav_inbox" => Some(Nav::Inbox)
+    "nav_people" => Some(Nav::People)
+    "nav_drive" => Some(Nav::Drive)
+    "nav_tasks" => Some(Nav::Tasks)
+    "nav_apps" => Some(Nav::Apps)
+    "nav_plugins" => Some(Nav::Plugins)
+    _ => None
+  }
+}
+
+fn decode_tasks_view_word(s : String) -> TasksView {
+  match s {
+    "feed" => TasksView::Feed
+    "list" => TasksView::List
+    _ => TasksView::Board
+  }
+}
+
+fn decode_route_json(j : json::Json) -> Option[Route] {
+  guard j is json::Json::Object(obj) else { return None }
+  guard obj.get("k") is Some(json::Json::Str(k)) else { return None }
+  match k {
+    "home" => Some(Route::Home)
+    "place" =>
+      match obj.get("nav") {
+        Some(json::Json::Str(nk)) =>
+          match decode_nav_key(nk) {
+            Some(Nav::Home) => Some(Route::Home)
+            Some(Nav::Tasks) => Some(Route::Tasks(TasksView::Board, None, None))
+            Some(n) => Some(Route::Place(n))
+            None => None
+          }
+        _ => None
+      }
+    "inbox_open" =>
+      match obj.get("id") {
+        Some(json::Json::Str(id)) if id != "" => Some(Route::InboxOpen(id))
+        _ => Some(Route::Place(Nav::Inbox))
+      }
+    "tasks" => {
+      let view = match obj.get("view") {
+        Some(json::Json::Str(vw)) => decode_tasks_view_word(vw)
+        _ => TasksView::Board
+      }
+      let filter = match obj.get("filter") {
+        Some(json::Json::Str(fw)) => task_state_of(fw)
+        _ => None
+      }
+      let open_id = match obj.get("task") {
+        Some(json::Json::Str(tid)) if tid != "" => Some(tid)
+        _ => None
+      }
+      Some(Route::Tasks(view, filter, open_id))
+    }
+    _ => None
+  }
+}
+
+fn encode_target_json(t : WorkspaceTabTarget) -> json::Json {
+  match t {
+    WorkspaceTabTarget::TabRoute(r) =>
+      json::Json::Object(json::JsonObject::from_pairs([
+        ("t", json::Json::Str("route")),
+        ("r", encode_route_json(r)),
+      ]))
+    WorkspaceTabTarget::TabDriveFile(fid) =>
+      json::Json::Object(json::JsonObject::from_pairs([
+        ("t", json::Json::Str("drive_file")),
+        ("id", json::Json::Str(fid)),
+      ]))
+  }
+}
+
+fn decode_target_json(j : json::Json) -> Option[WorkspaceTabTarget] {
+  guard j is json::Json::Object(obj) else { return None }
+  guard obj.get("t") is Some(json::Json::Str(kind)) else { return None }
+  match kind {
+    "route" =>
+      match obj.get("r") {
+        Some(rj) =>
+          match decode_route_json(rj) {
+            Some(r) => Some(WorkspaceTabTarget::TabRoute(r))
+            None => None
+          }
+        None => None
+      }
+    "drive_file" =>
+      match obj.get("id") {
+        Some(json::Json::Str(fid)) if fid != "" => Some(WorkspaceTabTarget::TabDriveFile(fid))
+        _ => None
+      }
+    _ => None
+  }
+}
+
+fn slice_tasks_seq_around(ts : Array[String], center_id : String) -> Array[String] {
+  let clean : Array[String] = []
+  for id in ts {
+    if id != "" {
+      clean.push(id)
+    }
+  }
+  let max_n = workspace_tabs_tasks_persisted_max
+  if clean.length() <= max_n {
+    return clean
+  }
+  let mut center_idx = -1
+  if center_id != "" {
+    for i, id in clean {
+      if id == center_id {
+        center_idx = i
+        break
+      }
+    }
+  }
+  if center_idx < 0 {
+    return latest(clean, max_n)
+  }
+  let half = max_n / 2
+  let start = clamp_i(0, center_idx - half, clean.length() - max_n)
+  let out : Array[String] = []
+  let mut i = start
+  while i < start + max_n {
+    out.push(clean[i])
+    i += 1
+  }
+  out
+}
+
+fn encode_tasks_seq_json(ts : Array[String], center_id~ : String = "") -> json::Json {
+  let kept = slice_tasks_seq_around(ts, center_id)
+  let arr : Array[json::Json] = []
+  for id in kept {
+    arr.push(json::Json::Str(id))
+  }
+  json::Json::Array(arr)
+}
+
+fn decode_tasks_seq_json(j : Option[json::Json]) -> Array[String] {
+  let out : Array[String] = []
+  match j {
+    Some(json::Json::Array(items)) => {
+      for it in items {
+        if out.length() >= workspace_tabs_tasks_persisted_max {
+          break
+        }
+        match it {
+          json::Json::Str(id) if id != "" => out.push(id)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn encode_visits_json(vs : Array[Visit]) -> json::Json {
+  let kept = if vs.length() > workspace_tabs_history_persisted_max {
+    latest(vs, workspace_tabs_history_persisted_max)
+  } else {
+    vs
+  }
+  let arr : Array[json::Json] = []
+  for v in kept {
+    let pairs : Array[(String, json::Json)] = [("r", encode_route_json(v.route))]
+    match route_task_seq_id(v.route) {
+      Some(cid) if v.tasks.length() > 0 => pairs.push(("tasks", encode_tasks_seq_json(v.tasks, center_id=cid)))
+      _ => ()
+    }
+    arr.push(json::Json::Object(json::JsonObject::from_pairs(pairs)))
+  }
+  json::Json::Array(arr)
+}
+
+fn decode_visits_json(j : Option[json::Json]) -> Array[Visit] {
+  let out : Array[Visit] = []
+  match j {
+    Some(json::Json::Array(items)) => {
+      for it in items {
+        if out.length() >= workspace_tabs_history_persisted_max {
+          break
+        }
+        // Accept both wrapped `{"r": ..., "tasks": [...]}` and flat legacy route objects.
+        match it {
+          json::Json::Object(vobj) =>
+            match vobj.get("r") {
+              Some(rj) =>
+                match decode_route_json(rj) {
+                  Some(r) => out.push(Visit::{ route: r, tasks: decode_tasks_seq_json(vobj.get("tasks")) })
+                  None => ()
+                }
+              None =>
+                match decode_route_json(it) {
+                  Some(r) => out.push(Visit::{ route: r, tasks: [] })
+                  None => ()
+                }
+            }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn encode_tab_json(t : WorkspaceTab) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [
+    ("id", json::Json::Str(t.id)),
+    ("pinned", json::Json::Bool(t.pinned)),
+    ("newHome", json::Json::Bool(t.is_new_home)),
+    ("target", encode_target_json(t.target)),
+    ("back", encode_visits_json(t.back)),
+    ("forward", encode_visits_json(t.forward)),
+  ]
+  match route_task_seq_id(t.target.route()) {
+    Some(cid) if t.tasks.length() > 0 => pairs.push(("tasks", encode_tasks_seq_json(t.tasks, center_id=cid)))
+    _ => ()
+  }
+  json::Json::Object(json::JsonObject::from_pairs(pairs))
+}
+
+fn decode_tab_json(j : json::Json, fresh_id : () -> String) -> Option[WorkspaceTab] {
+  guard j is json::Json::Object(obj) else { return None }
+  guard obj.get("target") is Some(tj) else { return None }
+  guard decode_target_json(tj) is Some(target) else { return None }
+  let raw_id = match obj.get("id") {
+    Some(json::Json::Str(s)) if s != "" => s
+    _ => ""
+  }
+  let id = if raw_id == "" { fresh_id() } else { raw_id }
+  let pinned = match obj.get("pinned") {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+  let is_new_home = match obj.get("newHome") {
+    Some(json::Json::Bool(b)) => b && target == WorkspaceTabTarget::TabRoute(Route::Home)
+    _ => false
+  }
+  let tasks = decode_tasks_seq_json(obj.get("tasks"))
+  let back = decode_visits_json(obj.get("back"))
+  let forward = decode_visits_json(obj.get("forward"))
+  Some(WorkspaceTab::{
+    id,
+    pinned,
+    target,
+    is_new_home,
+    tasks,
+    back,
+    forward,
+  })
+}
+
+// Bounded 64-tab persistence that ALWAYS retains the active tab (`snap.active_id`) and preserves relative strip order
+// (pinned tabs first, then the trailing normal tabs including `active_id`), so `activeId` never dangles past index 63.
+fn cap_persisted_tabs_preserving_active(tabs : Array[WorkspaceTab], active_id : String) -> Array[WorkspaceTab] {
+  if tabs.length() <= workspace_tabs_persisted_max {
+    return tabs
+  }
+  let max_n = workspace_tabs_persisted_max
+  let keep : Map[String, Bool] = Map::new()
+  let mut kept_count = 0
+  // 1. Always reserve the active tab first if present.
+  for t in tabs {
+    if t.id == active_id && kept_count < max_n {
+      keep.set(t.id, true)
+      kept_count += 1
+      break
+    }
+  }
+  // 2. Keep pinned tabs in order up to budget.
+  for t in tabs {
+    if kept_count >= max_n {
+      break
+    }
+    if t.pinned && !keep.contains(t.id) {
+      keep.set(t.id, true)
+      kept_count += 1
+    }
+  }
+  // 3. Fill remaining budget from the most recent (trailing) normal tabs so active/recent work survives restart.
+  let mut i = tabs.length() - 1
+  while i >= 0 && kept_count < max_n {
+    let t = tabs[i]
+    if !t.pinned && !keep.contains(t.id) {
+      keep.set(t.id, true)
+      kept_count += 1
+    }
+    i -= 1
+  }
+  // 4. Emit selected tabs in their exact original strip order.
+  let out : Array[WorkspaceTab] = []
+  for t in tabs {
+    if keep.contains(t.id) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+fn encode_strip_json(snap : WorkspaceStripSnapshot) -> json::Json {
+  let capped = cap_persisted_tabs_preserving_active(snap.tabs, snap.active_id)
+  let fallback = if capped.length() > 0 { capped[0].id } else { "" }
+  let (valid_active_id, _) = if capped.length() > 0 {
+    resolve_active_id_and_index(capped, snap.active_id, fallback)
+  } else {
+    ("", 0)
+  }
+  let tabs_arr : Array[json::Json] = []
+  for t in capped {
+    tabs_arr.push(encode_tab_json(t))
+  }
+  let closed_arr : Array[json::Json] = []
+  let capped_closed = if snap.closed.length() > workspace_tabs_closed_max {
+    latest(snap.closed, workspace_tabs_closed_max)
+  } else {
+    snap.closed
+  }
+  for c in capped_closed {
+    closed_arr.push(encode_tab_json(c))
+  }
+  json::Json::Object(json::JsonObject::from_pairs([
+    ("activeId", json::Json::Str(valid_active_id)),
+    ("tabs", json::Json::Array(tabs_arr)),
+    ("closed", json::Json::Array(closed_arr)),
+  ]))
+}
+
+fn decode_workspace_strip_for(
+  raw : String,
+  ws_key : String,
+  fresh_id : () -> String,
+  expected_uid~ : String = "",
+  threads_on~ : Bool = true,
+  bump_seq~ : (Int) -> Unit = fn(_n : Int) { () },
+) -> Option[WorkspaceStripSnapshot] {
+  if raw == "" || ws_key == "" {
+    return None
+  }
+  guard json::parse(raw) is Ok(json::Json::Object(root)) else { return None }
+  // Strict owner check: when the stored snapshot is bound to a non-empty `userId`, refuse decoding until `expected_uid`
+  // matches that exact `userId` (never treat an unknown empty `expected_uid` as matching another user's snapshot!).
+  match root.get("userId") {
+    Some(json::Json::Str(stored_uid)) if stored_uid != "" && stored_uid != expected_uid =>
+      return None
+    _ => ()
+  }
+  guard root.get("workspaces") is Some(json::Json::Object(ws_map)) else { return None }
+  guard ws_map.get(ws_key) is Some(json::Json::Object(strip_obj)) else { return None }
+  guard strip_obj.get("tabs") is Some(json::Json::Array(tab_items)) else { return None }
+  let parsed_tabs : Array[WorkspaceTab] = []
+  let parsed_ids : Map[String, Bool] = Map::new()
+  for it in tab_items {
+    if parsed_tabs.length() >= workspace_tabs_persisted_max {
+      break
+    }
+    match decode_tab_json(it, fresh_id) {
+      Some(t) => {
+        let placed = if parsed_ids.contains(t.id) { WorkspaceTab::{ ..t, id: fresh_id() } } else { t }
+        parsed_ids.set(placed.id, true)
+        parsed_tabs.push(placed)
+      }
+      None => ()
+    }
+  }
+  if parsed_tabs.length() == 0 {
+    return None
+  }
+  let (clean_tabs, fallback) = sanitize_tabs_partition(parsed_tabs, fresh_id(), threads_on~)
+  for t in clean_tabs {
+    if t.id.starts_with("wtab-") {
+      match t.id.slice(5, t.id.length()).to_int() {
+        Some(n) if n > 0 && n <= 1000000 => bump_seq(n)
+        _ => ()
+      }
+    }
+  }
+  let wanted_act = match strip_obj.get("activeId") {
+    Some(json::Json::Str(a)) => a
+    _ => fallback
+  }
+  let (act, _) = resolve_active_id_and_index(clean_tabs, wanted_act, fallback)
+  let closed : Array[WorkspaceTab] = []
+  match strip_obj.get("closed") {
+    Some(json::Json::Array(c_items)) => {
+      for it in c_items {
+        if closed.length() >= workspace_tabs_closed_max {
+          break
+        }
+        match decode_tab_json(it, fresh_id) {
+          Some(c) => {
+            let skip = match c.target {
+              WorkspaceTabTarget::TabRoute(Route::InboxOpen(id)) if !threads_on && inbox_thread_of(id) is Some(_) => true
+              _ => false
+            }
+            if !skip {
+              closed.push(WorkspaceTab::{ ..c, pinned: false })
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Some(WorkspaceStripSnapshot::{ tabs: clean_tabs, active_id: act, closed })
+}
+
+fn encode_workspace_tabs_pref(existing_raw : String, ws_key : String, snap : WorkspaceStripSnapshot, uid~ : String = "") -> String {
+  let pairs : Array[(String, json::Json)] = []
+  match json::parse(existing_raw) {
+    Ok(json::Json::Object(root)) => {
+      let same_owner = match root.get("userId") {
+        Some(json::Json::Str(prev_uid)) => if prev_uid == "" { true } else { uid != "" && prev_uid == uid }
+        _ => true
+      }
+      if same_owner {
+        match root.get("workspaces") {
+          Some(json::Json::Object(ws_map)) => {
+            for k in ws_map.keys() {
+              if k != ws_key && k != "__default__" {
+                match ws_map.get(k) {
+                  Some(v) => pairs.push((k, v))
+                  None => ()
+                }
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let kept_pairs = if pairs.length() >= workspace_tabs_workspaces_kept {
+    latest(pairs, workspace_tabs_workspaces_kept - 1)
+  } else {
+    pairs
+  }
+  kept_pairs.push((ws_key, encode_strip_json(snap)))
+  let root_fields : Array[(String, json::Json)] = [
+    ("v", json::Json::Int(1L)),
+  ]
+  if uid != "" {
+    root_fields.push(("userId", json::Json::Str(uid)))
+  }
+  root_fields.push(("workspaces", json::Json::Object(json::JsonObject::from_pairs(kept_pairs))))
+  let root_obj = json::Json::Object(json::JsonObject::from_pairs(root_fields))
+  match json::stringify(root_obj) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}
+
+///|
+/// Public pure round-trip serializer for testing `WorkspaceTabs` JSON schema & fail-open recovery.
+pub fn encode_workspace_tabs_for_test(
+  ws_key : String,
+  tabs : Array[WorkspaceTab],
+  active_id : String,
+  closed~ : Array[WorkspaceTab] = [],
+  uid~ : String = "",
+) -> String {
+  encode_workspace_tabs_pref("", ws_key, WorkspaceStripSnapshot::{ tabs, active_id, closed }, uid~)
+}
+
+///|
+/// Public pure decoder for testing `WorkspaceTabs` JSON schema & fail-open recovery.
+pub fn decode_workspace_tabs_for_test(
+  raw : String,
+  ws_key : String,
+  expected_uid~ : String = "",
+) -> Option[(Array[WorkspaceTab], String, Array[WorkspaceTab])] {
+  let seq = [0]
+  let fresh = fn() { seq[0] = seq[0] + 1; "wtab-r-" + seq[0].to_string() }
+  match decode_workspace_strip_for(raw, ws_key, fresh, expected_uid~) {
+    Some(s) => Some((s.tabs, s.active_id, s.closed))
+    None => None
+  }
+}

@@ -1182,6 +1182,143 @@
   color: var(--to-ok);
 }
 
+/* ---- Monoid takeover status line (S4 / S5 alt slot) ---- */
+.to-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.to-run {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--to-s8);
+  color: var(--to-ink-2);
+}
+
+.to-run:focus {
+  outline: none;
+}
+
+.to-run > :is(.to-logo, .to-i, .to-spin) {
+  flex-shrink: 0;
+  margin-top: calc((var(--to-l-body) - var(--to-icon)) / 2);
+  color: var(--to-ink-3);
+}
+
+.to-run > span {
+  min-width: 0;
+  text-wrap: pretty;
+}
+
+.to-run .to-link {
+  display: inline;
+  margin-left: var(--to-s8);
+}
+
+.to-run .to-link-muted {
+  color: var(--to-ink-3);
+  font-weight: 450;
+}
+
+.to-run .to-link-inline {
+  margin-left: 0;
+}
+
+.to-run > .to-link {
+  margin-left: 0;
+}
+
+.to-run[data-s="ok"] {
+  font-weight: 500;
+}
+
+.to-run[data-s="ok"][data-just-connected="true"],
+.to-run[data-s="ok"][data-just-connected="true"] > .to-i {
+  transition: color 200ms var(--to-out);
+}
+
+.to-run[data-s="ok"] > .to-i {
+  color: var(--to-ok);
+}
+
+.to-run[data-s="bad"],
+.to-run[data-s="bad"] > .to-i {
+  color: var(--to-bad);
+}
+
+.to-run[data-s="bad"] .to-link {
+  color: inherit;
+  text-decoration-color: currentColor;
+}
+
+.to-run-cmd {
+  width: 100%;
+  padding-left: calc(var(--to-icon) + var(--to-s8));
+  display: flex;
+  flex-direction: column;
+  gap: var(--to-s8);
+  animation: to-cmd-in 200ms var(--to-out);
+}
+
+@keyframes to-cmd-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.to-run-cmd-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--to-s8);
+}
+
+.to-run-cmd-row .to-well {
+  flex: 1;
+  min-width: 0;
+}
+
+.to-run-cmd-row .to-well input {
+  font-family: var(--to-mono);
+  font-size: var(--to-t-note);
+}
+
+.to-run-cmd-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--to-s8);
+  color: var(--to-ink-3);
+  font-size: var(--to-t-note);
+}
+
+.to-run-cmd-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--to-s6);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .to-run-cmd {
+    animation: none;
+  }
+  .to-run[data-s="ok"][data-just-connected="true"],
+  .to-run[data-s="ok"][data-just-connected="true"] > .to-i {
+    transition: none;
+  }
+}
+
 /* ---- Hover, where a pointer can hover ---- */
 @media (hover: hover) {
   .to-pri:hover:not(:disabled) {
@@ -1233,6 +1370,20 @@
     margin-top: var(--to-s24);
   }
   .to-alt {
+    margin-top: var(--to-s20);
+  }
+  .to-root[data-stage="s4"] .to-stage {
+    grid-template:
+      "rail" auto
+      "head" auto
+      "alt" auto
+      "work" auto / minmax(0, 1fr);
+  }
+  .to-root[data-stage="s4"] .to-alt {
+    min-height: var(--to-l-body);
+    margin-top: var(--to-s12);
+  }
+  .to-root[data-stage="s4"] .to-work {
     margin-top: var(--to-s20);
   }
 }
@@ -1582,6 +1733,41 @@
 
   .to-tools > li + li::before {
     inset-inline: var(--to-s12);
+  }
+
+  .to-root[data-stage="s4"] .to-work {
+    order: 1;
+    margin-top: var(--to-s8);
+  }
+
+  .to-root[data-stage="s4"] .to-alt {
+    min-height: 44px;
+    align-items: flex-start;
+    justify-content: center;
+    margin-top: var(--to-s4);
+  }
+
+  .to-root[data-stage="s5"] .to-alt {
+    position: relative;
+    z-index: 11;
+    margin-top: var(--to-s16);
+  }
+
+  .to-run {
+    font-size: var(--to-t-note);
+    line-height: var(--to-l-body);
+  }
+
+  .to-run .to-link {
+    position: relative;
+    min-height: 0;
+    text-decoration: underline;
+  }
+
+  .to-run .to-link::after {
+    position: absolute;
+    content: "";
+    inset: calc(-1 * var(--to-s12));
   }
 }
 

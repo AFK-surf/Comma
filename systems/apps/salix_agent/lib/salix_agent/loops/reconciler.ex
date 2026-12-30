@@ -44,11 +44,14 @@ defmodule SalixAgent.Loops.Reconciler do
   Adoption runs in a bounded task per Agent; a request that arrives while an
   adoption is in flight runs once more after it, never concurrently. A
   `release/1` or `release_loop/2` call that arrives while one is in flight
-  waits for it and then unloads what it loaded. The release when a Server
-  goes down and the sweep's release act at once: the adoption in flight may
-  already be the next Server's. An adoption loads nothing for an Agent
-  without a live Server here, and one that ends after the Server went down
-  unloads what it loaded: no Server is left to release it.
+  waits for it and then unloads what it loaded. When a monitored Server goes
+  down, a live replacing Server is monitored in its place without releasing
+  its objects; if no replacement is live and an adoption is still in flight,
+  `finish_adoption` releases what it loaded once the adoption returns so an
+  unload cannot race between `object_load` and `object_start`. The sweep's
+  fenced/absent release still acts at once. An adoption loads nothing for an
+  Agent without a live Server here, and one that ends after the Server went
+  down unloads what it loaded: no Server is left to release it.
   """
 
   use SystemsRuntime.Server
@@ -262,15 +265,30 @@ defmodule SalixAgent.Loops.Reconciler do
     {:noreply, finish_adoption(state, ref)}
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+  def handle_info({:DOWN, ref, :process, down_pid, _reason}, state) do
     cond do
       Map.has_key?(state.inflight, ref) ->
         {:noreply, finish_adoption(state, ref)}
 
       Map.has_key?(state.monitors, ref) ->
         {agent_id, monitors} = Map.pop(state.monitors, ref)
-        do_release(agent_id, nil)
-        {:noreply, %{state | monitors: monitors}}
+        state = monitor_server(%{state | monitors: monitors}, agent_id, down_pid)
+
+        cond do
+          # A different, live replacing Server is already registered under
+          # this Agent; keep its objects and monitor the new owner instead.
+          Enum.any?(state.monitors, fn {_r, id} -> id == agent_id end) ->
+            {:noreply, state}
+
+          # Let finish_adoption release once the in-flight load returns so
+          # object_unload cannot race object_load/attach_object/object_start.
+          Enum.any?(state.inflight, fn {_r, id} -> id == agent_id end) ->
+            {:noreply, state}
+
+          true ->
+            do_release(agent_id, nil)
+            {:noreply, state}
+        end
 
       true ->
         {:noreply, state}
@@ -333,8 +351,19 @@ defmodule SalixAgent.Loops.Reconciler do
     end
 
     # The Server went down while the adoption ran: its release found nothing
-    # loaded yet.
-    if agent_id && not served?(agent_id), do: do_release(agent_id, nil)
+    # loaded yet. If a replacement Server is already live, monitor it instead.
+    state =
+      cond do
+        is_nil(agent_id) ->
+          state
+
+        served?(agent_id) ->
+          monitor_server(state, agent_id)
+
+        true ->
+          do_release(agent_id, nil)
+          state
+      end
 
     if agent_id && MapSet.member?(state.pending, agent_id),
       do: start_adoption(%{state | pending: MapSet.delete(state.pending, agent_id)}, agent_id),
@@ -359,13 +388,19 @@ defmodule SalixAgent.Loops.Reconciler do
 
   # Release when the Agent's Server on this node goes away, whatever the
   # reason: a passivated, fenced or crashed Server no longer holds the lease.
-  defp monitor_server(state, agent_id) do
+  # Exclude a PID that just went down and require `alive?/1` so a stale
+  # Registry entry cannot be re-monitored in a `:DOWN`/`:noproc` spin loop.
+  defp monitor_server(state, agent_id, exclude_pid \\ nil) do
     already = Enum.any?(state.monitors, fn {_ref, id} -> id == agent_id end)
 
     case {already, SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id)} do
-      {false, [{pid, _}]} ->
-        ref = SystemsRuntime.Proc.monitor(pid)
-        %{state | monitors: Map.put(state.monitors, ref, agent_id)}
+      {false, [{pid, _}]} when pid != exclude_pid ->
+        if SystemsRuntime.Proc.alive?(pid) do
+          ref = SystemsRuntime.Proc.monitor(pid)
+          %{state | monitors: Map.put(state.monitors, ref, agent_id)}
+        else
+          state
+        end
 
       _ ->
         state

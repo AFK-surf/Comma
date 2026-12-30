@@ -160,6 +160,11 @@ pub fn mobile_model_label(m : comma_app_state::AppModel) -> String {
         return runs[0].1
       }
     }
+    comma_app_state::NewTaskTarget::TargetComputer(station) if !m.workspace_team.get() =>
+      return match m.new_task_computer_run_shown(station) {
+        Some(r) => if r.model != "" { r.model } else { comma_app::msg("station_task_default_model") }
+        None => comma_app::msg("station_task_model")
+      }
     _ => ()
   }
   let models = m.new_task_models.get()

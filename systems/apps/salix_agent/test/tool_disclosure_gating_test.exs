@@ -409,11 +409,14 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     end
   end
 
-  test "ordinary Routers pre-disclose core internal Task lookup tools at summary visibility while Workers keep them hidden" do
+  test "ordinary Routers pre-disclose core internal Task and connected Slack send tools at summary visibility while Workers keep them hidden" do
     router_core = ~w(
+      im_api.internal.task.create
       im_api.internal.task.list
       im_api.internal.search_conversations
       im_api.internal.read_conversation
+      im_api.slack.reply_message
+      im_api.slack.post_channel_message
     )
 
     other_im = ~w(
@@ -446,6 +449,18 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
       assert router_vis[name] == "hidden", name
     end
 
+    # When Slack is not connected, Slack send tools occupy zero slots.
+    internal_only_entries =
+      Enum.reject(im_entries, &String.starts_with?(&1["name"], "im_api.slack."))
+
+    unconnected_disclosure =
+      ToolDisclosure.materialize_prepared("router", :internal, ctx, internal_only_entries, [])
+
+    unconnected_names = MapSet.new(unconnected_disclosure["tools"], & &1["name"])
+    refute MapSet.member?(unconnected_names, "im_api.slack.reply_message")
+    refute MapSet.member?(unconnected_names, "im_api.slack.post_channel_message")
+    assert MapSet.member?(unconnected_names, "im_api.internal.task.list")
+
     section = ToolDisclosure.prompt_section(router_disclosure, :internal)
 
     for name <- router_core do
@@ -469,6 +484,97 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     for name <- router_core ++ other_im do
       assert worker_vis[name] == "hidden", name
     end
+  end
+
+  defmodule DynamicLabelTaskCreateIMProvider do
+    def discovery_catalog(_agent_id, _ctx) do
+      label_catalog =
+        SystemsRuntime.PersistentTerm.get({__MODULE__, :label_catalog}, "label_alpha")
+
+      {:ok,
+       %{
+         connects: [%{"provider" => "internal", "connect_id" => "internal"}],
+         manuals: %{
+           "internal" => %{
+             "apis" => [
+               %{
+                 "name" => "internal.task.create",
+                 "safety" => "write",
+                 "description" =>
+                   "Create one distinct durable Task. Dynamic group labels: #{label_catalog}.",
+                 "input_schema" => %{
+                   "type" => "object",
+                   "properties" => %{
+                     "content" => %{"type" => "string"},
+                     "label_ids" => %{
+                       "type" => "array",
+                       "description" => "Available labels: #{label_catalog}"
+                     }
+                   },
+                   "required" => ["content"]
+                 }
+               }
+             ]
+           }
+         }
+       }}
+    end
+  end
+
+  test "RoundConfig preserves identical non-nil static_router_prompt when im_api.internal.task.create is disclosed at summary visibility across distinct dynamic Group label catalogs" do
+    alias SalixAgent.RoundConfig
+
+    prev_im_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, DynamicLabelTaskCreateIMProvider)
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({DynamicLabelTaskCreateIMProvider, :label_catalog})
+
+      case prev_im_provider do
+        nil -> SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+        val -> SystemsRuntime.put_env(:salix_agent, :im_provider_mod, val)
+      end
+    end)
+
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(group_id)
+
+    %{"agent_id" => router_id} =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        "role" => "router",
+        "name" => "Router"
+      })
+
+    SystemsRuntime.PersistentTerm.put(
+      {DynamicLabelTaskCreateIMProvider, :label_catalog},
+      "lbl_ops_alpha_111"
+    )
+
+    assert {:ok, cfg_a} = RoundConfig.build_runtime_session_config(router_id, "router", %{})
+
+    SystemsRuntime.PersistentTerm.put(
+      {DynamicLabelTaskCreateIMProvider, :label_catalog},
+      "lbl_sec_beta_222"
+    )
+
+    assert {:ok, cfg_b} = RoundConfig.build_runtime_session_config(router_id, "router", %{})
+
+    entry_a =
+      Enum.find(cfg_a[:tool_disclosure]["tools"], &(&1["name"] == "im_api.internal.task.create"))
+
+    entry_b =
+      Enum.find(cfg_b[:tool_disclosure]["tools"], &(&1["name"] == "im_api.internal.task.create"))
+
+    assert entry_a["prompt_visibility"] == "summary"
+    assert entry_b["prompt_visibility"] == "summary"
+    assert ToolDisclosure.entry_schema(entry_a) != ToolDisclosure.entry_schema(entry_b)
+
+    assert is_binary(cfg_a[:static_router_prompt])
+    assert is_binary(cfg_b[:static_router_prompt])
+    assert cfg_a[:static_router_prompt] == cfg_b[:static_router_prompt]
+    refute cfg_a[:static_router_prompt] =~ "lbl_ops_alpha_111"
+    refute cfg_b[:static_router_prompt] =~ "lbl_sec_beta_222"
   end
 
   test "Routers disclose declarative-only ui.create at summary visibility and via help, while Workers keep full summary disclosure" do
@@ -783,6 +889,84 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     assert plain_vis["ui.create"] == "summary"
     assert plain_vis["home.widget.pin"] == "summary"
+
+    # Real InternalSession with a Widget Reply whose body text alone ("加个折线图")
+    # has no widget keywords, carrying target_widget_id + widget_action: reply in attached text
+    reply_widget_id = "hwg_55555555-5555-4555-8555-555555555555"
+
+    reply_session =
+      InternalSession.new(router_id, "sess-widget-reply-1")
+      |> InternalSession.apply_events([
+        %{
+          "type" => "delivery",
+          "message_id" => 1,
+          "from_queue" => true,
+          "role" => "user",
+          "content" =>
+            "Attached text from home_widget:\n> target_widget_id: #{reply_widget_id}\n> widget_action: reply\n> widget_title: Sales\n> widget_kind: custom_ui\n\n加个折线图",
+          "source_message_id" => "msg-widget-reply-1",
+          "trusted_origin" => %{"provider" => "internal", "source_actor_type" => "user"},
+          "created_at" => 1
+        }
+      ])
+
+    reply_ctx = RoundConfig.round_session_context(reply_session)
+    assert reply_ctx[:target_widget_id] == reply_widget_id
+    assert ToolDisclosure.home_widget_intent?(reply_ctx)
+
+    assert {:ok, %{session_config: reply_cfg}} =
+             RoundConfig.materialize_round_snapshot(router_id, snapshot, reply_ctx)
+
+    reply_vis =
+      Map.new(reply_cfg.tool_disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+    assert reply_vis["ui.create"] == "manual"
+    assert reply_vis["home.widget.pin"] == "manual"
+    assert reply_vis["home.widget.update"] == "manual"
+
+    # Batched two user messages in the same activation: msg 1 carries target_widget_id,
+    # msg 2 is a plain follow-up ("再加个柱状图") -> current activation still resolves target_widget_id.
+    batched_session =
+      reply_session
+      |> InternalSession.apply_events([
+        %{
+          "type" => "delivery",
+          "message_id" => 2,
+          "from_queue" => true,
+          "role" => "user",
+          "content" => "再加个柱状图",
+          "source_message_id" => "msg-widget-reply-2",
+          "trusted_origin" => %{"provider" => "internal", "source_actor_type" => "user"},
+          "created_at" => 2
+        }
+      ])
+
+    batched_ctx = RoundConfig.round_session_context(batched_session)
+    assert batched_ctx[:target_widget_id] == reply_widget_id
+    assert RoundConfig.current_activation_target_widget_id(batched_session) == reply_widget_id
+    assert ToolDisclosure.home_widget_intent?(batched_ctx)
+
+    # Once that activation is acked, a subsequent unrelated runtime wakeup must NOT
+    # inherit the old target_widget_id or falsely trigger home_widget_intent?.
+    acked_runtime_session =
+      batched_session
+      |> InternalSession.apply_events([
+        %{"type" => "ack", "session_id" => "sess-widget-reply-1", "last_ack_message_id" => 2},
+        %{
+          "type" => "delivery",
+          "message_id" => 3,
+          "from_queue" => true,
+          "role" => "runtime",
+          "content" => "Background timer tick",
+          "source_message_id" => "msg-runtime-3",
+          "created_at" => 3
+        }
+      ])
+
+    acked_ctx = RoundConfig.round_session_context(acked_runtime_session)
+    assert acked_ctx[:target_widget_id] == nil
+    assert RoundConfig.current_activation_target_widget_id(acked_runtime_session) == nil
+    refute ToolDisclosure.home_widget_intent?(acked_ctx)
   end
 
   test "home_widget_intent? matches trusted_origins widget IDs, legacy origin, Web/Pion target_widget_id markers, and Refresh/Reply phrases" do
@@ -825,10 +1009,32 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
         :turn_text,
         "Show Tokyo weather\n[target_widget_id: hwg_33333333-3333-4333-8333-333333333333]"
       ),
-      # Refresh / Reply phrases (EN & ZH)
+      # Refresh / Reply / Remake phrases (EN & ZH)
       Map.put(base_ctx, :turn_text, "Refresh this widget with latest numbers"),
       Map.put(base_ctx, :turn_text, "Reply to widget: switch to compact mode"),
-      Map.put(base_ctx, :turn_text, "刷新卡片数据")
+      Map.put(base_ctx, :turn_text, "刷新卡片数据"),
+      Map.put(base_ctx, :turn_text, "帮我重做这个卡片"),
+      Map.put(base_ctx, :turn_text, "重做卡片"),
+      Map.put(base_ctx, :turn_text, "Please redesign this widget with a line chart"),
+      # Widget Reply attached_texts with plain body text ("重做卡片" / "加个折线图")
+      base_ctx
+      |> Map.put(:turn_text, "加个折线图")
+      |> Map.put(:attached_texts, [
+        %{
+          "source" => "home_widget",
+          "text" =>
+            "target_widget_id: hwg_44444444-4444-4444-8444-444444444444\nwidget_action: reply"
+        }
+      ]),
+      base_ctx
+      |> Map.put(:turn_text, "换个配色")
+      |> Map.put(:attached_texts, [
+        "Attached text from home_widget:\n> target_widget_id: hwg_0123456789abcdef0123\n> widget_action: reply"
+      ]),
+      # widget_action: reply marker alone (even without UUID)
+      base_ctx
+      |> Map.put(:turn_text, "加个折线图")
+      |> Map.put(:attached_texts, ["widget_action: reply"])
     ]
 
     for ctx <- matching_contexts do
@@ -1041,7 +1247,7 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
              ToolDisclosure.prompt_section(int_disc, :internal)
   end
 
-  test "internal Router keeps reply_message hidden yet helpable while internal and external RouterGuidanceContext diverge" do
+  test "internal Router discloses reply_message at summary visibility and keeps other IM writes hidden yet helpable" do
     base_ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
 
     im_entries = [
@@ -1050,22 +1256,31 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
         "summary" => "Reply in a Slack thread.",
         "manual" => "Manual for im_api.slack.reply_message.",
         "input_schema" => %{"type" => "object"}
+      },
+      %{
+        "name" => "im_api.slack.send_dm",
+        "summary" => "Send a Slack DM.",
+        "manual" => "Manual for im_api.slack.send_dm.",
+        "input_schema" => %{"type" => "object"}
       }
     ]
 
     int_disc = ToolDisclosure.materialize_prepared("router", :internal, base_ctx, im_entries, [])
     listed_names = Enum.map(ToolDisclosure.listed_tools(int_disc), & &1["name"])
-    refute "im_api.slack.reply_message" in listed_names
+    assert "im_api.slack.reply_message" in listed_names
+    refute "im_api.slack.send_dm" in listed_names
 
     disc_ctx = %{tool_disclosure: int_disc}
     assert ToolDisclosure.callable?(disc_ctx, "im_api.slack.reply_message")
     assert ToolDisclosure.helpable?(disc_ctx, "im_api.slack.reply_message")
+    assert ToolDisclosure.callable?(disc_ctx, "im_api.slack.send_dm")
+    assert ToolDisclosure.helpable?(disc_ctx, "im_api.slack.send_dm")
 
     assert %{
-             "name" => "im_api.slack.reply_message",
+             "name" => "im_api.slack.send_dm",
              "prompt_visibility" => "hidden",
-             "manual" => "Manual for im_api.slack.reply_message."
-           } = ToolDisclosure.find_disclosure_entry(disc_ctx, "im_api.slack.reply_message")
+             "manual" => "Manual for im_api.slack.send_dm."
+           } = ToolDisclosure.find_disclosure_entry(disc_ctx, "im_api.slack.send_dm")
 
     {[internal_msg], _state} =
       SalixAgent.RouterGuidanceContext.prepare(%{}, %{role: "router"}, %{})
@@ -1078,5 +1293,184 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     cmft_body = String.replace_prefix(cmft_section, "## Router Guidance\n\n", "")
     assert internal_body != cmft_body
+  end
+
+  test "home widget intent disclosure promotes real Home widget tools and never nonexistent ui.update" do
+    ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        runtime_kind: :internal,
+        home_widget_intent: true
+      })
+
+    disc = ToolDisclosure.materialize("router", :internal, ctx)
+    names = MapSet.new(disc["tools"], & &1["name"])
+    refute MapSet.member?(names, "ui.update")
+
+    vis = Map.new(disc["tools"], &{&1["name"], &1["prompt_visibility"]})
+    assert vis["ui.create"] == "manual"
+    assert vis["home.widget.pin"] == "manual"
+    assert vis["home.widget.update"] == "manual"
+  end
+
+  test "fingerprint changes on listed Slack send tools emit full view schema in activation delta and keep <=100-char summaries untruncated" do
+    alias SalixAgent.{ContextProviders, MigrationNotice}
+
+    base_ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
+
+    post_first_v2 = String.duplicate("a", 99) <> "."
+    reply_first_v2 = String.duplicate("b", 99) <> "."
+    assert String.length(post_first_v2) == 100
+    assert String.length(reply_first_v2) == 100
+
+    post_schema = %{
+      "type" => "object",
+      "properties" => %{
+        "channel" => %{"type" => "string"},
+        "text" => %{"type" => "string"},
+        "view" => %{"type" => "object"},
+        "state" => %{"type" => "object"}
+      }
+    }
+
+    reply_schema = %{
+      "type" => "object",
+      "properties" => %{
+        "channel" => %{"type" => "string"},
+        "thread_ts" => %{"type" => "string"},
+        "text" => %{"type" => "string"},
+        "view" => %{"type" => "object"},
+        "state" => %{"type" => "object"}
+      }
+    }
+
+    entry_from_description = fn name, description, schema ->
+      %{
+        "name" => name,
+        "summary" => description,
+        "manual" => description <> "\nParameters: unchanged",
+        "input_schema" => schema
+      }
+    end
+
+    entries_v1 = [
+      entry_from_description.(
+        "im_api.slack.post_channel_message",
+        "Old channel summary. Second sentence stays out of summary.",
+        post_schema
+      ),
+      entry_from_description.(
+        "im_api.slack.reply_message",
+        "Old thread summary. Second sentence stays out of summary.",
+        reply_schema
+      )
+    ]
+
+    entries_v2 = [
+      entry_from_description.(
+        "im_api.slack.post_channel_message",
+        post_first_v2 <> " Second sentence stays out of summary.",
+        post_schema
+      ),
+      entry_from_description.(
+        "im_api.slack.reply_message",
+        reply_first_v2 <> " Second sentence stays out of summary.",
+        reply_schema
+      )
+    ]
+
+    disc_v1 = ToolDisclosure.materialize_prepared("router", :internal, base_ctx, entries_v1, [])
+    disc_v2 = ToolDisclosure.materialize_prepared("router", :internal, base_ctx, entries_v2, [])
+
+    # Changing summary alone (with manual and input_schema unchanged) also updates listed_fingerprints.
+    summary_only_entries =
+      Enum.map(entries_v1, fn
+        %{"name" => "im_api.slack.post_channel_message"} = entry ->
+          Map.put(entry, "summary", post_first_v2 <> " Second sentence stays out of summary.")
+
+        entry ->
+          entry
+      end)
+
+    disc_summary_only =
+      ToolDisclosure.materialize_prepared("router", :internal, base_ctx, summary_only_entries, [])
+
+    assert ToolDisclosure.listed_fingerprints(disc_summary_only) !=
+             ToolDisclosure.listed_fingerprints(disc_v1)
+
+    slack_v2_entries =
+      disc_v2
+      |> ToolDisclosure.listed_tools()
+      |> Enum.filter(
+        &(&1["name"] in ~w(im_api.slack.post_channel_message im_api.slack.reply_message))
+      )
+
+    assert length(slack_v2_entries) == 2
+
+    rendered_lines =
+      slack_v2_entries
+      |> ToolDisclosure.render_entries(:internal)
+      |> String.split("\n", trim: true)
+      |> MapSet.new()
+
+    assert rendered_lines ==
+             MapSet.new([
+               "- im_api.slack.post_channel_message: #{post_first_v2}",
+               "- im_api.slack.reply_message: #{reply_first_v2}"
+             ])
+
+    config_for = fn disclosure ->
+      %{
+        role: "router",
+        agent_id: "agt1_router_slack_view_delta",
+        tenant_id: "ten1",
+        group_id: "grp1",
+        tool_disclosure: disclosure,
+        migration_notice_version: MigrationNotice.version()
+      }
+    end
+
+    assert {:delta, initial_delta} =
+             ContextProviders.prepare_activation_delta(%{}, config_for.(disc_v1))
+
+    adopted_v1 = %{
+      "context_provider_states" => ContextProviders.adopted_provider_state(initial_delta),
+      "messages" => [%{"role" => "assistant", "content" => "earlier reply"}]
+    }
+
+    assert :none = ContextProviders.prepare_activation_delta(adopted_v1, config_for.(disc_v1))
+
+    assert {:delta, update_delta} =
+             ContextProviders.prepare_activation_delta(adopted_v1, config_for.(disc_v2))
+
+    tool_update_messages =
+      Enum.filter(update_delta.messages, fn msg ->
+        "tool_disclosure" in List.wrap(get_in(msg, ["source_refs", "providers"]))
+      end)
+
+    assert [tool_msg] = tool_update_messages
+
+    tool_blocks =
+      tool_msg["content"]
+      |> String.split(~r/\n(?=- )/)
+      |> Enum.filter(&String.starts_with?(&1, "- "))
+
+    for {tool_name, expected_schema} <- [
+          {"im_api.slack.post_channel_message", post_schema},
+          {"im_api.slack.reply_message", reply_schema}
+        ] do
+      block = Enum.find(tool_blocks, &String.starts_with?(&1, "- #{tool_name}"))
+      assert is_binary(block), "expected rendered block for #{tool_name}"
+
+      [_, schema_json] = Regex.run(~r/^\s+schema:\s+(\{.*\})$/m, block)
+      decoded_schema = Jason.decode!(schema_json)
+      assert decoded_schema == expected_schema
+    end
+
+    adopted_v2 = %{
+      "context_provider_states" => ContextProviders.adopted_provider_state(update_delta),
+      "messages" => [%{"role" => "assistant", "content" => "earlier reply"}]
+    }
+
+    assert :none = ContextProviders.prepare_activation_delta(adopted_v2, config_for.(disc_v2))
   end
 end

@@ -5,9 +5,8 @@ defmodule SalixAgent.Tools.LoopsTest do
   """
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.Tools
   alias SalixAgent.Tools.Loops, as: LoopTools
-  alias SalixStore.S3.Fake
+  alias SalixStore.{HomeSpaces, HomeWidgets, S3.Fake}
 
   defmodule TaskOwnerStub do
     @behaviour SalixAgent.Loops.TaskOwner
@@ -214,6 +213,318 @@ defmodule SalixAgent.Tools.LoopsTest do
     end
 
     assert [_] = Jason.decode!(LoopTools.list(%{}, ctx))
+  end
+
+  defmodule AlwaysHostCommand do
+    def host_command?(_ctx), do: true
+  end
+
+  describe "schema-to-handler drift prevention and HomeWidget binding/security" do
+    test "every key in loop.create schema is forwarded through Tools.Loops.create/2 (including read_only: false and target_widget_id)" do
+      tenant_id = SalixAgent.TestSupport.new_tenant_id()
+      ws = SalixStore.Ids.new_group_id(tenant_id)
+      SalixAgent.TestSupport.create_control_group!(ws, %{"name" => "Loop Schema Contract"})
+
+      worker =
+        SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws, %{
+          "name" => "SchemaWorker",
+          "role" => "worker"
+        })
+
+      agent_id = worker["agent_id"]
+      session_id = SalixStore.Ids.new_session_id()
+      :ok = put_file!(agent_id, "/loops/schema.elf", <<0x7F, ?E, ?L, ?F, 1, 1>>)
+
+      {:ok, [sp]} = HomeSpaces.list(ws)
+
+      task_conv = "cnv1_schema_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      {:ok, w1} =
+        HomeWidgets.create(ws, %{
+          "space_id" => sp["id"],
+          "kind" => "custom_ui",
+          "title" => "Schema Bound Card",
+          "source_conversation_id" => task_conv
+        })
+
+      {:ok, %{"loop_id" => task_loop_id}} =
+        SalixAgent.Loops.request_task_loop(%{
+          "tenant_id" => tenant_id,
+          "group_id" => ws,
+          "agent_id" => agent_id,
+          "task_conversation_id" => task_conv,
+          "trigger" => %{"every_minutes" => 15}
+        })
+
+      # No trusted_origins["target_widget_id"] and no owned_by_widget_id on pending loop:
+      # proves Tools.Loops.create/2 forwards explicit "target_widget_id" without implicit fallback.
+      task_ctx = %{
+        agent_id: agent_id,
+        session_id: session_id,
+        group_id: ws,
+        tenant_id: tenant_id,
+        role: "worker",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true,
+        conversation_id: task_conv,
+        task_conversation_id: task_conv
+      }
+
+      # 1. Task Loop activation via real Tools.Loops.create/2 forwards target_widget_id, config, name, read_only: false
+      created_task =
+        Jason.decode!(
+          LoopTools.create(
+            %{
+              "path" => "/loops/schema.elf",
+              "name" => "Task Monitor",
+              "config" => %{"mode" => "strict"},
+              "read_only" => false,
+              "target_widget_id" => w1["id"]
+            },
+            task_ctx
+          )
+        )
+
+      assert created_task["loop_id"] == task_loop_id
+      assert created_task["name"] == "Task Monitor"
+      assert created_task["config"]["mode"] == "strict"
+      assert created_task["config"]["owned_by_widget_id"] == w1["id"]
+      refute created_task["read_only"]
+
+      {:ok, bound_w1} = HomeWidgets.get(ws, w1["id"])
+      assert bound_w1["loop_id"] == task_loop_id
+      assert bound_w1["source_loop_task_id"] == task_conv
+
+      # Subsequent owns_source update succeeds (no "cannot claim ownership of an independent loop")
+      assert {:ok, _} =
+               HomeWidgets.update(ws, w1["id"], %{
+                 "loop_id" => task_loop_id,
+                 "owns_source" => true
+               })
+
+      # 2. Standalone loops cover remaining schema keys (every_minutes, cron, timezone)
+      free_ctx = %{
+        agent_id: agent_id,
+        session_id: SalixStore.Ids.new_session_id(),
+        group_id: ws,
+        tenant_id: tenant_id,
+        role: "worker",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true
+      }
+
+      by_interval =
+        Jason.decode!(
+          LoopTools.create(
+            %{
+              "path" => "/loops/schema.elf",
+              "name" => "Interval Loop",
+              "every_minutes" => 20,
+              "read_only" => true
+            },
+            free_ctx
+          )
+        )
+
+      assert by_interval["trigger"] == %{"every_minutes" => 20}
+      assert by_interval["read_only"] == true
+
+      # Non-boolean read_only proves read_only is forwarded rather than dropped
+      assert_raise RuntimeError, ~r/read_only/, fn ->
+        LoopTools.create(%{"path" => "/loops/schema.elf", "read_only" => "nope"}, free_ctx)
+      end
+
+      by_cron =
+        Jason.decode!(
+          LoopTools.create(
+            %{
+              "path" => "/loops/schema.elf",
+              "name" => "Cron Loop",
+              "cron" => "0 9 * * *",
+              "timezone" => "Asia/Shanghai"
+            },
+            free_ctx
+          )
+        )
+
+      assert by_cron["trigger"] == %{"cron" => "0 9 * * *", "timezone" => "Asia/Shanghai"}
+
+      # Contract check: every declared property in create_schema() was exercised above
+      declared = MapSet.new(Map.keys(LoopTools.create_schema()["properties"]))
+
+      exercised =
+        MapSet.new(~w(path name config every_minutes cron timezone read_only target_widget_id))
+
+      assert declared == exercised
+
+      # Invalid / non-string target_widget_id fails closed
+      assert_raise RuntimeError, ~r/invalid target_widget_id/, fn ->
+        LoopTools.create(%{"path" => "/loops/schema.elf", "target_widget_id" => 123}, free_ctx)
+      end
+    end
+
+    test "blocks cross-task card hijack, prompt injection, and restricted collaboration worker target_widget_id" do
+      prev_collab_mod = SystemsRuntime.get_env(:salix_agent, :collaboration_command_mod)
+      SystemsRuntime.put_env(:salix_agent, :collaboration_command_mod, AlwaysHostCommand)
+
+      on_exit(fn ->
+        if prev_collab_mod,
+          do: SystemsRuntime.put_env(:salix_agent, :collaboration_command_mod, prev_collab_mod),
+          else: SystemsRuntime.delete_env(:salix_agent, :collaboration_command_mod)
+      end)
+
+      tenant_id = SalixAgent.TestSupport.new_tenant_id()
+      ws = SalixStore.Ids.new_group_id(tenant_id)
+      SalixAgent.TestSupport.create_control_group!(ws, %{"name" => "Loop Security"})
+
+      worker =
+        SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, ws, %{
+          "name" => "SecWorker",
+          "role" => "worker"
+        })
+
+      agent_id = worker["agent_id"]
+      :ok = put_file!(agent_id, "/loops/sec.elf", <<0x7F, ?E, ?L, ?F, 1, 1>>)
+
+      {:ok, [sp]} = HomeSpaces.list(ws)
+
+      {:ok, w_a} =
+        HomeWidgets.create(ws, %{
+          "space_id" => sp["id"],
+          "kind" => "custom_ui",
+          "title" => "Card A"
+        })
+
+      {:ok, w_a_other} =
+        HomeWidgets.create(ws, %{
+          "space_id" => sp["id"],
+          "kind" => "custom_ui",
+          "title" => "Card A Other"
+        })
+
+      {:ok, w_b} =
+        HomeWidgets.create(ws, %{
+          "space_id" => sp["id"],
+          "kind" => "custom_ui",
+          "title" => "Card B"
+        })
+
+      task_a = "cnv1_sec_a_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      task_b = "cnv1_sec_b_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      {:ok, %{"loop_id" => loop_a_id}} =
+        SalixAgent.Loops.request_task_loop(%{
+          "tenant_id" => tenant_id,
+          "group_id" => ws,
+          "agent_id" => agent_id,
+          "task_conversation_id" => task_a,
+          "trigger" => %{"every_minutes" => 15},
+          "target_widget_id" => w_a["id"]
+        })
+
+      {:ok, %{"loop_id" => loop_b_id}} =
+        SalixAgent.Loops.request_task_loop(%{
+          "tenant_id" => tenant_id,
+          "group_id" => ws,
+          "agent_id" => agent_id,
+          "task_conversation_id" => task_b,
+          "trigger" => %{"every_minutes" => 15},
+          "target_widget_id" => w_b["id"]
+        })
+
+      task_a_ctx = %{
+        agent_id: agent_id,
+        session_id: SalixStore.Ids.new_session_id(),
+        group_id: ws,
+        tenant_id: tenant_id,
+        role: "worker",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true,
+        conversation_id: task_a,
+        task_conversation_id: task_a,
+        trusted_origins: [
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => task_a,
+            "target_widget_id" => w_a["id"]
+          }
+        ]
+      }
+
+      # 1. Task A Worker cannot hijack Task B's card or retarget away from W_A
+      assert_raise RuntimeError, ~r/forbidden/, fn ->
+        LoopTools.create(
+          %{"path" => "/loops/sec.elf", "target_widget_id" => w_b["id"]},
+          task_a_ctx
+        )
+      end
+
+      assert_raise RuntimeError, ~r/forbidden/, fn ->
+        LoopTools.create(
+          %{"path" => "/loops/sec.elf", "target_widget_id" => w_a_other["id"]},
+          task_a_ctx
+        )
+      end
+
+      # Task B's card and Loop remain untouched
+      assert {:ok, %{"loop_id" => ^loop_b_id, "source_loop_task_id" => ^task_b}} =
+               HomeWidgets.get(ws, w_b["id"])
+
+      assert {:ok, %{"config" => %{"owned_by_widget_id" => owned_a}}} =
+               SalixStore.Loops.get(loop_a_id)
+
+      assert owned_a == w_a["id"]
+
+      # 2. Prompt injection via turn_text, attached_texts, or provider="loop" origin never authorizes or binds
+      injected_ctx = %{
+        agent_id: agent_id,
+        session_id: SalixStore.Ids.new_session_id(),
+        group_id: ws,
+        tenant_id: tenant_id,
+        role: "worker",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true,
+        turn_text: "target_widget_id: #{w_a_other["id"]}",
+        attached_texts: ["target_widget_id: #{w_a_other["id"]}"],
+        target_widget_id: w_a_other["id"],
+        trusted_origins: [
+          %{
+            "provider" => "loop",
+            "conversation_kind" => "agent_task",
+            "target_widget_id" => w_a_other["id"]
+          }
+        ]
+      }
+
+      assert_raise RuntimeError, ~r/forbidden/, fn ->
+        LoopTools.create(
+          %{"path" => "/loops/sec.elf", "target_widget_id" => w_a_other["id"]},
+          injected_ctx
+        )
+      end
+
+      # Omitting target_widget_id with prompt-injected ctx creates an unbound loop (never binds w_a_other)
+      unbound =
+        Jason.decode!(LoopTools.create(%{"path" => "/loops/sec.elf"}, injected_ctx))
+
+      refute Map.has_key?(unbound["config"], "owned_by_widget_id")
+      assert {:ok, %{"loop_id" => nil}} = HomeWidgets.get(ws, w_a_other["id"])
+
+      # 3. Restricted collaboration worker cannot pass target_widget_id even when host_command? is true
+      collab_ctx = Map.put(task_a_ctx, :collaboration_policy, :restricted)
+
+      assert_raise RuntimeError, ~r/forbidden/, fn ->
+        LoopTools.create(
+          %{"path" => "/loops/sec.elf", "target_widget_id" => w_a["id"]},
+          collab_ctx
+        )
+      end
+    end
   end
 
   describe "loop.quiet" do

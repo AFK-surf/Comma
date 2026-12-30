@@ -1,0 +1,641 @@
+// Domain-isolated SSE event log with global shared quota (KR3 Batch 2b-2).
+// Algorithm ported from Monoid `pion/station-host/host_http/src/event_log.pion` (without handover/`next_seq`),
+// with Cue quotas (1h / 20,000 events / 8 MiB) shared globally across all `(viewer, workspace, lang, host)` buckets.
+
+/// Retention window for SSE replay (1 hour, matching Cue `station/src/api/event-log.ts`).
+pub let MESH_EVENTS_KEPT_MS : Int64 = 3600000L
+/// Maximum total retained events across all domain buckets.
+pub let MESH_EVENTS_KEPT_MOST : Int = 20000
+/// Maximum total retained payload bytes across all domain buckets (8 MiB).
+pub let MESH_EVENTS_KEPT_BYTES : Int = 8388608
+/// Compact dead overwritten slots out of `kept` once at least this many accumulate.
+let MESH_EVENTS_DEAD_COMPACT_MOST : Int = 256
+
+/// One logged SSE event frame inside a domain bucket.
+pub struct MeshLoggedEvent {
+  pub n : Int64
+  pub gseq : Int64
+  pub mut text : String
+  pub at : Int64
+  pub mut of : Option[String]
+}
+
+/// Per-domain monotonic event log (`<run>.<seq>`), using Monoid's `kept` + `gone` compaction algorithm.
+pub struct MeshEventLog {
+  pub run : String
+  mut seq : Int64
+  mut forgotten : Int64
+  mut kept : Array[MeshLoggedEvent]
+  mut head : Int
+  mut bytes : Int
+  mut dead : Int
+  mut gone_n : Array[Int64]
+  mut gone_at : Array[Int64]
+  mut gone_gseq : Array[Int64]
+  mut gone_head : Int
+  latest : Map[String, MeshLoggedEvent]
+}
+
+pub fn MeshEventLog::new(run : String) -> MeshEventLog {
+  MeshEventLog::{
+    run,
+    seq: 0L,
+    forgotten: 0L,
+    kept: [],
+    head: 0,
+    bytes: 0,
+    dead: 0,
+    gone_n: [],
+    gone_at: [],
+    gone_gseq: [],
+    gone_head: 0,
+    latest: Map::new(),
+  }
+}
+
+/// Total retained entries (live + overwritten tombstones in `kept` and `gone`).
+pub fn MeshEventLog::kept_count(self : MeshEventLog) -> Int {
+  self.kept.length() - self.head + self.gone_n.length() - self.gone_head
+}
+
+/// Current live payload bytes held in this bucket.
+pub fn MeshEventLog::kept_bytes(self : MeshEventLog) -> Int {
+  self.bytes
+}
+
+/// Current cursor `<run>.<seq>`.
+pub fn MeshEventLog::at(self : MeshEventLog) -> String {
+  self.run + "." + self.seq.to_string()
+}
+
+/// Validate and parse `<run>.<n>` where `run` matches this bucket and `forgotten <= n <= seq`.
+pub fn MeshEventLog::seq_of(self : MeshEventLog, since : String) -> Option[Int64] {
+  let dot = since.index_of(".")
+  if dot <= 0 || since.slice(0, dot) != self.run {
+    return None
+  }
+  let digits = since.slice(dot + 1, since.length())
+  if digits == "" || digits.length() > 18 {
+    return None
+  }
+  let mut n = 0L
+  for i in 0..<digits.length() {
+    let c = digits.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    n = n * 10L + (c - 48).to_int64()
+  }
+  if n >= self.forgotten && n <= self.seq {
+    Some(n)
+  } else {
+    None
+  }
+}
+
+/// Whether `since` can be resumed from this bucket without missing any event.
+pub fn MeshEventLog::has(self : MeshEventLog, since : String) -> Bool {
+  self.seq_of(since) is Some(_)
+}
+
+/// Return all live events strictly after `since` in append order, or empty if `since` is invalid/expired/future.
+pub fn MeshEventLog::after(self : MeshEventLog, since : String) -> Array[MeshLoggedEvent] {
+  let out : Array[MeshLoggedEvent] = []
+  match self.seq_of(since) {
+    Some(from) => {
+      for i in self.head..<self.kept.length() {
+        let e = self.kept[i]
+        if e.n > from && e.text != "" {
+          out.push(e)
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+/// Append one SSE event to this bucket, overwriting any previous frame with the same `of` key.
+/// Returns `(logged_event, replaced_bytes)` so the global store can maintain exact totals.
+fn MeshEventLog::append_raw(
+  self : MeshEventLog,
+  gseq : Int64,
+  name : String,
+  data : String,
+  now : Int64,
+  of : Option[String],
+) -> (MeshLoggedEvent, Int) {
+  self.seq = self.seq + 1L
+  let text = "id: " +
+  self.run +
+  "." +
+  self.seq.to_string() +
+  "\nevent: " +
+  name +
+  "\ndata: " +
+  data +
+  "\n\n"
+  let logged = MeshLoggedEvent::{ n: self.seq, gseq, text, at: now, of }
+  let mut replaced_bytes = 0
+  match of {
+    Some(o) => {
+      match self.latest.get(o) {
+        Some(before) => {
+          if before.text != "" {
+            self.dead = self.dead + 1
+            replaced_bytes = before.text.length()
+            self.bytes = self.bytes - replaced_bytes
+            before.text = ""
+          }
+          before.of = None
+        }
+        None => ()
+      }
+      self.latest.set(o, logged)
+    }
+    None => ()
+  }
+  self.kept.push(logged)
+  self.bytes = self.bytes + logged.text.length()
+  self.compact_dead()
+  (logged, replaced_bytes)
+}
+
+/// Move overwritten tombstones from `kept` into `gone_n`/`gone_at`/`gone_gseq` in sorted `n` order.
+fn MeshEventLog::compact_dead(self : MeshEventLog) -> Unit {
+  if self.dead < MESH_EVENTS_DEAD_COMPACT_MOST || self.dead * 2 < self.kept.length() - self.head {
+    return
+  }
+  let rest : Array[MeshLoggedEvent] = []
+  let mut first = -1L
+  for i in self.head..<self.kept.length() {
+    if self.kept[i].text == "" {
+      first = self.kept[i].n
+      break
+    }
+  }
+  if self.gone_head == self.gone_n.length() || first > self.gone_n[self.gone_n.length() - 1] {
+    if self.gone_head == self.gone_n.length() && self.gone_head > 0 {
+      self.gone_n = []
+      self.gone_at = []
+      self.gone_gseq = []
+      self.gone_head = 0
+    }
+    for i in self.head..<self.kept.length() {
+      let e = self.kept[i]
+      if e.text != "" {
+        rest.push(e)
+        continue
+      }
+      self.gone_n.push(e.n)
+      self.gone_at.push(e.at)
+      self.gone_gseq.push(e.gseq)
+    }
+    self.kept = rest
+    self.head = 0
+    self.dead = 0
+    return
+  }
+  let gn : Array[Int64] = []
+  let ga : Array[Int64] = []
+  let gg : Array[Int64] = []
+  let mut g = self.gone_head
+  for i in self.head..<self.kept.length() {
+    let e = self.kept[i]
+    if e.text != "" {
+      rest.push(e)
+      continue
+    }
+    while g < self.gone_n.length() && self.gone_n[g] < e.n {
+      gn.push(self.gone_n[g])
+      ga.push(self.gone_at[g])
+      gg.push(self.gone_gseq[g])
+      g = g + 1
+    }
+    gn.push(e.n)
+    ga.push(e.at)
+    gg.push(e.gseq)
+  }
+  while g < self.gone_n.length() {
+    gn.push(self.gone_n[g])
+    ga.push(self.gone_at[g])
+    gg.push(self.gone_gseq[g])
+    g = g + 1
+  }
+  self.kept = rest
+  self.head = 0
+  self.gone_n = gn
+  self.gone_at = ga
+  self.gone_gseq = gg
+  self.gone_head = 0
+  self.dead = 0
+}
+
+/// Oldest retained entry's `(at, gseq)` across `gone` and `kept`, or `None` when empty.
+fn MeshEventLog::oldest_info(self : MeshEventLog) -> Option[(Int64, Int64)] {
+  if self.kept_count() == 0 {
+    return None
+  }
+  let from_gone = self.gone_head < self.gone_n.length() &&
+  (self.head >= self.kept.length() || self.gone_n[self.gone_head] < self.kept[self.head].n)
+  if from_gone {
+    Some((self.gone_at[self.gone_head], self.gone_gseq[self.gone_head]))
+  } else {
+    let e = self.kept[self.head]
+    Some((e.at, e.gseq))
+  }
+}
+
+/// Evict the single oldest slot from this bucket, advancing `forgotten`. Returns freed payload bytes.
+fn MeshEventLog::evict_one_oldest(self : MeshEventLog) -> Int {
+  if self.kept_count() == 0 {
+    return 0
+  }
+  let from_gone = self.gone_head < self.gone_n.length() &&
+  (self.head >= self.kept.length() || self.gone_n[self.gone_head] < self.kept[self.head].n)
+  let mut freed = 0
+  if from_gone {
+    self.forgotten = self.gone_n[self.gone_head]
+    self.gone_head = self.gone_head + 1
+    if self.gone_head >= 16 && self.gone_head * 2 >= self.gone_n.length() {
+      let gn : Array[Int64] = []
+      let ga : Array[Int64] = []
+      let gg : Array[Int64] = []
+      for i in self.gone_head..<self.gone_n.length() {
+        gn.push(self.gone_n[i])
+        ga.push(self.gone_at[i])
+        gg.push(self.gone_gseq[i])
+      }
+      self.gone_n = gn
+      self.gone_at = ga
+      self.gone_gseq = gg
+      self.gone_head = 0
+    }
+    return 0
+  }
+  let e = self.kept[self.head]
+  if e.text == "" && self.dead > 0 {
+    self.dead = self.dead - 1
+  }
+  freed = e.text.length()
+  self.bytes = self.bytes - freed
+  match e.of {
+    Some(o) =>
+    match self.latest.get(o) {
+      Some(l) if l.n == e.n => {
+        let _ = self.latest.remove(o)
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  self.forgotten = e.n
+  self.kept[self.head] = MeshLoggedEvent::{ n: 0L, gseq: 0L, text: "", at: 0L, of: None }
+  self.head = self.head + 1
+  if self.head >= 16 && self.head * 2 >= self.kept.length() {
+    let rest : Array[MeshLoggedEvent] = []
+    for i in self.head..<self.kept.length() {
+      rest.push(self.kept[i])
+    }
+    self.kept = rest
+    self.head = 0
+  }
+  freed
+}
+
+/// Clear all retained events in this bucket and advance `forgotten = ++seq`.
+/// Returns `(freed_count, freed_bytes)`.
+pub fn MeshEventLog::clear(self : MeshEventLog) -> (Int, Int) {
+  let freed_count = self.kept_count()
+  let freed_bytes = self.bytes
+  self.kept = []
+  self.head = 0
+  self.bytes = 0
+  self.dead = 0
+  self.gone_n = []
+  self.gone_at = []
+  self.gone_gseq = []
+  self.gone_head = 0
+  self.latest.clear()
+  self.seq = self.seq + 1L
+  self.forgotten = self.seq
+  (freed_count, freed_bytes)
+}
+
+struct GlobalEventRef {
+  bucket_key : String
+  gseq : Int64
+}
+
+/// Multi-bucket event log coordinator enforcing one shared global `(keep_ms, keep_most, keep_bytes)` quota
+/// across all `(viewer.email, viewer.workspace, lang, scopeHost)` domains, with monotonic clock protection.
+pub struct MeshEventLogStore {
+  buckets : Map[String, MeshEventLog]
+  mut global_seq : Int64
+  mut global_fifo : Array[GlobalEventRef]
+  mut global_head : Int
+  mut total_kept : Int
+  mut total_bytes : Int
+  mut max_seen_now : Option[Int64]
+  keep_ms : Int64
+  keep_most : Int
+  keep_bytes : Int
+}
+
+pub fn MeshEventLogStore::new() -> MeshEventLogStore {
+  MeshEventLogStore::new_with_keeps(MESH_EVENTS_KEPT_MS, MESH_EVENTS_KEPT_MOST, MESH_EVENTS_KEPT_BYTES)
+}
+
+pub fn MeshEventLogStore::new_with_keeps(
+  keep_ms : Int64,
+  keep_most : Int,
+  keep_bytes : Int,
+) -> MeshEventLogStore {
+  MeshEventLogStore::{
+    buckets: Map::new(),
+    global_seq: 0L,
+    global_fifo: [],
+    global_head: 0,
+    total_kept: 0,
+    total_bytes: 0,
+    max_seen_now: None,
+    keep_ms,
+    keep_most,
+    keep_bytes,
+  }
+}
+
+/// Clamp `now` to be non-decreasing so wall-clock regressions never break FIFO expiry.
+fn MeshEventLogStore::monotonic_now(self : MeshEventLogStore, raw_now : Int64) -> Int64 {
+  match self.max_seen_now {
+    Some(prev) =>
+    if raw_now < prev {
+      prev
+    } else {
+      self.max_seen_now = Some(raw_now)
+      raw_now
+    }
+    None => {
+      self.max_seen_now = Some(raw_now)
+      raw_now
+    }
+  }
+}
+
+/// True if any active bucket currently uses `run_id`.
+pub fn MeshEventLogStore::has_run(self : MeshEventLogStore, run_id : String) -> Bool {
+  for k in self.buckets.keys() {
+    match self.buckets.get(k) {
+      Some(b) if b.run == run_id => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+/// Return the next sequence number and run id for `bucket_key` (if it exists), for pre-append size checks.
+pub fn MeshEventLogStore::peek_next_header(
+  self : MeshEventLogStore,
+  bucket_key : String,
+) -> Option[(String, Int64)] {
+  match self.buckets.get(bucket_key) {
+    Some(b) => Some((b.run, b.seq + 1L))
+    None => None
+  }
+}
+
+fn MeshEventLogStore::ensure_bucket(
+  self : MeshEventLogStore,
+  bucket_key : String,
+  make_run : () -> String,
+) -> MeshEventLog {
+  match self.buckets.get(bucket_key) {
+    Some(b) => b
+    None => {
+      let b = MeshEventLog::new(make_run())
+      self.buckets.set(bucket_key, b)
+      b
+    }
+  }
+}
+
+/// Enforce global retention (`keep_ms`, `keep_most`, `keep_bytes`) across all buckets in O(1) amortized time.
+fn MeshEventLogStore::let_go(self : MeshEventLogStore, now : Int64) -> Unit {
+  while self.global_head < self.global_fifo.length() {
+    let gref = self.global_fifo[self.global_head]
+    match self.buckets.get(gref.bucket_key) {
+      None => {
+        self.global_head = self.global_head + 1
+        continue
+      }
+      Some(b) =>
+      match b.oldest_info() {
+        None => {
+          self.global_head = self.global_head + 1
+          continue
+        }
+        Some((at, oldest_gseq)) => {
+          if oldest_gseq > gref.gseq {
+            self.global_head = self.global_head + 1
+            continue
+          }
+          if !(self.total_kept > self.keep_most || self.total_bytes > self.keep_bytes || now - at > self.keep_ms) {
+            break
+          }
+          let freed = b.evict_one_oldest()
+          self.total_kept = self.total_kept - 1
+          self.total_bytes = self.total_bytes - freed
+          self.global_head = self.global_head + 1
+        }
+      }
+    }
+  }
+  if self.total_kept == 0 {
+    self.global_fifo = []
+    self.global_head = 0
+  } else if self.global_head >= 16 && self.global_head * 2 >= self.global_fifo.length() {
+    let rest : Array[GlobalEventRef] = []
+    for i in self.global_head..<self.global_fifo.length() {
+      rest.push(self.global_fifo[i])
+    }
+    self.global_fifo = rest
+    self.global_head = 0
+  }
+}
+
+/// Append an event into `bucket_key`'s isolated log and enforce the shared global quota.
+pub fn MeshEventLogStore::append(
+  self : MeshEventLogStore,
+  bucket_key : String,
+  make_run : () -> String,
+  name : String,
+  data : String,
+  now : Int64,
+  of : Option[String],
+) -> MeshLoggedEvent {
+  let mono_now = self.monotonic_now(now)
+  let b = self.ensure_bucket(bucket_key, make_run)
+  self.global_seq = self.global_seq + 1L
+  let (logged, replaced_bytes) = b.append_raw(self.global_seq, name, data, mono_now, of)
+  self.total_kept = self.total_kept + 1
+  self.total_bytes = self.total_bytes - replaced_bytes + logged.text.length()
+  self.global_fifo.push(GlobalEventRef::{ bucket_key, gseq: self.global_seq })
+  self.let_go(mono_now)
+  logged
+}
+
+/// Check whether `since` is resumable in `bucket_key` at `now`.
+pub fn MeshEventLogStore::has(
+  self : MeshEventLogStore,
+  bucket_key : String,
+  since : String,
+  now : Int64,
+) -> Bool {
+  let mono_now = self.monotonic_now(now)
+  self.let_go(mono_now)
+  match self.buckets.get(bucket_key) {
+    Some(b) => b.has(since)
+    None => false
+  }
+}
+
+/// Return all live events strictly after `since` in `bucket_key` at `now`.
+pub fn MeshEventLogStore::after(
+  self : MeshEventLogStore,
+  bucket_key : String,
+  since : String,
+  now : Int64,
+) -> Array[MeshLoggedEvent] {
+  let mono_now = self.monotonic_now(now)
+  self.let_go(mono_now)
+  match self.buckets.get(bucket_key) {
+    Some(b) => b.after(since)
+    None => []
+  }
+}
+
+/// Collect live SSE frames strictly after `since` with immediate `(max_frames, max_bytes)` budget
+/// bailout: returns `None` immediately (releasing collected frames) if budget is exceeded.
+pub fn MeshEventLogStore::after_bounded(
+  self : MeshEventLogStore,
+  bucket_key : String,
+  since : String,
+  now : Int64,
+  max_frames : Int,
+  max_bytes : Int,
+) -> Option[(Array[String], Int)] {
+  let mono_now = self.monotonic_now(now)
+  self.let_go(mono_now)
+  let out : Array[String] = []
+  let mut total_bytes = 0
+  match self.buckets.get(bucket_key) {
+    Some(b) =>
+    match b.seq_of(since) {
+      Some(from) => {
+        for i in b.head..<b.kept.length() {
+          let e = b.kept[i]
+          if e.n > from && e.text != "" {
+            let next_bytes = total_bytes + e.text.length()
+            if out.length() + 1 > max_frames || next_bytes > max_bytes {
+              return None
+            }
+            out.push(e.text)
+            total_bytes = next_bytes
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  Some((out, total_bytes))
+}
+
+/// Compact tombstoned entries out of `global_fifo` once dead refs exceed threshold
+/// (or immediately reset to empty when `total_kept == 0`).
+fn MeshEventLogStore::compact_global_fifo_if_needed(self : MeshEventLogStore) -> Unit {
+  if self.total_kept == 0 {
+    self.global_fifo = []
+    self.global_head = 0
+    return
+  }
+  let physical = self.global_fifo.length() - self.global_head
+  let tombstoned = physical - self.total_kept
+  if tombstoned < 256 && !(physical >= 64 && physical > self.total_kept * 2) {
+    return
+  }
+  let rest : Array[GlobalEventRef] = []
+  for i in self.global_head..<self.global_fifo.length() {
+    let gref = self.global_fifo[i]
+    match self.buckets.get(gref.bucket_key) {
+      Some(b) =>
+      match b.oldest_info() {
+        Some((_, oldest_gseq)) if gref.gseq >= oldest_gseq => rest.push(gref)
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  self.global_fifo = rest
+  self.global_head = 0
+}
+
+/// Return `bucket_key`'s current cursor `<run>.<seq>`, creating the bucket if needed.
+pub fn MeshEventLogStore::at_or_create(
+  self : MeshEventLogStore,
+  bucket_key : String,
+  make_run : () -> String,
+) -> String {
+  self.ensure_bucket(bucket_key, make_run).at()
+}
+
+/// Clear all retained events in `bucket_key` and advance `forgotten = ++seq` (used on oversize frame downgrade).
+pub fn MeshEventLogStore::clear_bucket(self : MeshEventLogStore, bucket_key : String) -> Unit {
+  match self.buckets.get(bucket_key) {
+    Some(b) => {
+      let (freed_count, freed_bytes) = b.clear()
+      self.total_kept = self.total_kept - freed_count
+      self.total_bytes = self.total_bytes - freed_bytes
+      self.compact_global_fifo_if_needed()
+    }
+    None => ()
+  }
+}
+
+/// Remove `bucket_key` completely (used on per-domain 1h linger expiration).
+pub fn MeshEventLogStore::remove_bucket(self : MeshEventLogStore, bucket_key : String) -> Unit {
+  match self.buckets.get(bucket_key) {
+    Some(b) => {
+      let (freed_count, freed_bytes) = b.clear()
+      self.total_kept = self.total_kept - freed_count
+      self.total_bytes = self.total_bytes - freed_bytes
+      let _ = self.buckets.remove(bucket_key)
+      self.compact_global_fifo_if_needed()
+    }
+    None => ()
+  }
+}
+
+/// Clear all buckets and reset global totals.
+pub fn MeshEventLogStore::clear_all(self : MeshEventLogStore) -> Unit {
+  self.buckets.clear()
+  self.global_fifo = []
+  self.global_head = 0
+  self.total_kept = 0
+  self.total_bytes = 0
+}
+
+/// Physical length of the active `global_fifo` window (for tombstone compaction tests).
+pub fn MeshEventLogStore::physical_fifo_len(self : MeshEventLogStore) -> Int {
+  self.global_fifo.length() - self.global_head
+}
+
+/// Raw underlying array length of `global_fifo` (asserts full empty reset when `total_kept == 0`).
+pub fn MeshEventLogStore::debug_fifo_len(self : MeshEventLogStore) -> Int {
+  self.global_fifo.length()
+}
+
+/// Inspect `(total_kept, total_bytes, bucket_count)` for tests and diagnostics.
+pub fn MeshEventLogStore::stats(self : MeshEventLogStore) -> (Int, Int, Int) {
+  (self.total_kept, self.total_bytes, self.buckets.length())
+}

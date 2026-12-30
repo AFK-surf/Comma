@@ -1229,10 +1229,14 @@ defmodule SalixIM.GroupTriage.Slack do
     end
   end
 
-  # The audience reads are `ConversationAudience`'s own, but each member is
-  # read live (`users.info`), never from its one-minute cache: a member made
-  # a guest a moment ago already makes the channel external. `:provider_call`
-  # replaces the reads in tests.
+  # The audience reads are `ConversationAudience`'s own: `conversations.info`
+  # and `conversations.members` are read live on every check, while both the
+  # `users.list` workspace directory cache (TTL measured from fetch start) and
+  # the single-user `users.info` fallback cache have up to a 60-second TTL
+  # (uncached external guests or already-external members are blocked
+  # immediately; role changes for cached members take up to 60s to reflect,
+  # avoiding N+1 `users.info` rate limits on large channels).
+  # `:provider_call` replaces the reads in tests.
   defp audience_reads(batch, connect, opts) do
     if is_function(Keyword.get(opts, :provider_call), 5) do
       [
@@ -1247,20 +1251,14 @@ defmodule SalixIM.GroupTriage.Slack do
         end,
         lookup_user: fn user_id ->
           case call(batch, connect, "users.info", %{"user" => user_id}, opts) do
-            {:ok, %{} = user} -> AudiencePlacement.classify_user(connect, user)
+            {:ok, %{} = user} -> AudiencePlacement.classify_channel_member(connect, user)
             _unreadable -> nil
           end
         end
       ]
     else
-      [lookup_user: &live_placement(connect, &1)]
+      []
     end
-  end
-
-  defp live_placement(connect, user_id) do
-    AudiencePlacement.read_user(connect, user_id)
-  rescue
-    _exception -> nil
   end
 
   ## Effects

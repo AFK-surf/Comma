@@ -32,6 +32,7 @@ fn browser_rig(bridge? : comma_bridge::Bridge,
   saved~ : (String, String) -> Unit = fn(_, _) { () },
   downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv],
   shell~ : Bool = false,
+  platform~ : Int = 0,
 ) -> BrowserRig {
   let shown = signals::signal(0)
   let b = match bridge { Some(b) => b; None => signed_in_bridge() }
@@ -62,7 +63,7 @@ fn browser_rig(bridge? : comma_bridge::Bridge,
         }
       }
     })
-  }, w=900.0, h=700.0)
+  }, w=900.0, h=700.0, platform~)
   match exists {
     Some(f) => install_surfaces(b, [], download_dir~, exists=f, browser_saved=saved, browser_downloads?=downloads)
     None => install_surfaces(b, [], download_dir~, browser_saved=saved, browser_downloads?=downloads)

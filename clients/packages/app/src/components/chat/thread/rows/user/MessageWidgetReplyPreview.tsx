@@ -163,7 +163,7 @@ const WidgetReplyThumbItem = memo(function WidgetReplyThumbItem({
     ? (live?.size ?? sizeSnap)
     : isPending
       ? sizeSnap
-      : "regular";
+      : "small";
   const interactive = isLive && canFocus;
 
   const handleClick = useCallback(() => {
@@ -213,10 +213,10 @@ const WidgetReplyThumbItem = memo(function WidgetReplyThumbItem({
             <span className="comma-chat-widget-thumb-fallback-icon">
               <WidgetKindGlyph
                 kind={kind}
-                sizeClass={boxSize === "large" ? "size-3" : "size-3.5"}
+                sizeClass={boxSize !== "small" ? "size-3" : "size-3.5"}
               />
             </span>
-            {boxSize === "large" ? (
+            {boxSize !== "small" ? (
               <span className="comma-chat-widget-thumb-fallback-title">{title}</span>
             ) : null}
           </div>
@@ -384,7 +384,7 @@ function MessageWidgetReplyPreviewInner({
             loaded={loaded}
             onOpenWidget={handleOpenWidget}
             remindersModel={remindersModel}
-            sizeSnap={reply.size ?? "regular"}
+            sizeSnap={reply.size ?? "small"}
             snapshotNowMs={snapshotNowMs}
             title={title}
             widgetId={reply.widgetId}
@@ -399,8 +399,8 @@ function MessageWidgetReplyPreviewInner({
 /**
  * Real widget card thumbnail preview above a user message that replied to a Home widget.
  * Reads from the thread-scoped `ThreadHomeWidgetsContext` (1 subscription per thread)
- * and renders real Home card primitives at 0.72x scale inside a deterministic fixed-size
- * box (114x114 Regular, 236x114 Large), with pre-hydration size lock and O(1) React.memo.
+ * and renders real Home card primitives inside a deterministic fixed-size
+ * box (40x40 Regular, 82x40 Large), with pre-hydration size lock and O(1) React.memo.
  */
 export function MessageWidgetReplyPreview(props: MessageWidgetReplyPreviewProps) {
   const shared = useContext(ThreadHomeWidgetsContext);

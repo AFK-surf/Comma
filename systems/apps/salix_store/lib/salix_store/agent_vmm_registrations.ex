@@ -237,7 +237,7 @@ defmodule SalixStore.AgentVMMRegistrations do
   end
 
   def configure_registration(id, enabled, opts \\ []) do
-    Repo.transaction(fn ->
+    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
       r = lock_owned_registration!(id)
       require_expected!(r, opts)
 

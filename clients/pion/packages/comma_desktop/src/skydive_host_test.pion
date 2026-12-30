@@ -41,3 +41,84 @@ test "signed-out recovery follows the platform and ends with the listening" {
   debug_assert(sh.overlay.get().actions.length() == 0, "no stale choice on restart")
   sh.stop()
 }
+
+test "signed-out recovery follows live_control_host on Windows while keeping macOS and Linux unchanged" {
+  let win_no_lc = skydive_signed_out(DesktopOs::Windows, live_control_host=false)
+  let win_lc = skydive_signed_out(DesktopOs::Windows, live_control_host=true)
+  let mac_no_lc = skydive_signed_out(DesktopOs::MacOS, live_control_host=false)
+  let mac_lc = skydive_signed_out(DesktopOs::MacOS, live_control_host=true)
+  let linux_no_lc = skydive_signed_out(DesktopOs::Linux, live_control_host=false)
+  let linux_lc = skydive_signed_out(DesktopOs::Linux, live_control_host=true)
+  debug_assert(win_no_lc.actions.length() == 1 && win_no_lc.actions[0].id == "open_debug_settings", "Windows without live_control_host hides switch")
+  debug_assert(win_no_lc.steps[0].said == "quick_control_computer_skydive_signed_out", "Windows without live_control_host uses default copy")
+  debug_assert(win_lc.actions.length() == 2 && win_lc.actions[1].id == "switch_live_control", "Windows with live_control_host shows switch")
+  debug_assert(win_lc.steps[0].said == "quick_control_computer_skydive_signed_out_macos", "Windows with live_control_host uses alternative copy")
+  debug_assert(mac_no_lc.actions.length() == 2 && mac_no_lc.actions[1].id == "switch_live_control", "macOS without live_control_host still shows switch")
+  debug_assert(mac_lc.actions.length() == 2 && mac_lc.actions[1].id == "switch_live_control", "macOS with live_control_host shows switch")
+  debug_assert(linux_no_lc.actions.length() == 1 && linux_lc.actions.length() == 1, "Linux never shows switch even if ability set")
+
+  // SkydiveHost::start reads bridge.model.can(live_control_host) and responds to async auth changes.
+  let emit_ref : Array[(skydive_client::SkydiveEv) -> Unit] = []
+  let worker : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(_cmd, emit) {
+    if emit_ref.length() == 0 { emit_ref.push(emit) }
+  })
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::Windows)
+  let sh = SkydiveHost::new(true, b, worker)
+  sh.auth_loaded = true
+  sh.auth = comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }
+  sh.start(false)
+  debug_assert(sh.overlay.get().actions.length() == 1, "Windows start without live_control_host omits switch")
+  sh.stop()
+
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::live_control_host]))))
+  sh.start(false)
+  debug_assert(sh.overlay.get().actions.length() == 2 && sh.overlay.get().actions[1].id == "switch_live_control", "Windows start with live_control_host shows switch")
+
+  // Async auth_state -> signed_in clears the active signed-out overlay actions so stale clicks cannot fire.
+  sh.events.push(skydive_client::SkydiveEv::Line("{\"type\":\"auth_state\",\"status\":\"signed_in\",\"email\":\"lin@example.com\"}"))
+  sh.drain()
+  debug_assert(sh.auth.status == "signed_in" && !sh.active && sh.overlay.get().actions.length() == 0, "async sign-in clears signed-out overlay")
+
+  // Async StoredAuthEmpty after start populates Windows switch button when live_control_host is present.
+  sh.auth_loaded = false
+  sh.auth = comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }
+  sh.start(false)
+  debug_assert(sh.overlay.get().actions.length() == 0, "connecting before auth_loaded has no actions")
+  sh.events.push(skydive_client::SkydiveEv::StoredAuthEmpty)
+  sh.drain()
+  debug_assert(sh.active && sh.overlay.get().actions.length() == 2 && sh.overlay.get().actions[1].id == "switch_live_control", "StoredAuthEmpty populates Windows switch action")
+  sh.stop()
+}
+
+test "Windows signed-out overlay requires live_control_ready and macOS keeps prior auth_state behavior" {
+  // P2-1: Windows with live_control_host ability but live_control_ready() == false hides switch_live_control (no false button).
+  let win_not_ready = skydive_signed_out(DesktopOs::Windows, live_control_host=true, live_control_ready=false)
+  debug_assert(win_not_ready.actions.length() == 1 && win_not_ready.actions[0].id == "open_debug_settings", "Windows hides switch when live_control_ready is false")
+  let w_win : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(_, _) { () })
+  let b_win = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::Windows)
+  b_win.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::live_control_host]))))
+  let mut ready = false
+  let sh_win = SkydiveHost::new(true, b_win, w_win, live_control_ready=fn() { ready })
+  sh_win.auth_loaded = true
+  sh_win.auth = comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }
+  sh_win.start(false)
+  debug_assert(sh_win.overlay.get().actions.length() == 1, "Windows start omits switch while live_control_ready is false")
+  sh_win.stop()
+  ready = true
+  sh_win.start(false)
+  debug_assert(sh_win.overlay.get().actions.length() == 2 && sh_win.overlay.get().actions[1].id == "switch_live_control", "Windows start shows switch once live_control_ready is true")
+  sh_win.stop()
+
+  // P1-1: macOS keeps prior behavior unchanged on async auth_state -> signed_in while signed-out overlay is active.
+  let w_mac : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(_, _) { () })
+  let b_mac = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::MacOS)
+  let sh_mac = SkydiveHost::new(true, b_mac, w_mac, live_control_ready=fn() { false })
+  sh_mac.auth_loaded = true
+  sh_mac.auth = comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }
+  sh_mac.start(false)
+  debug_assert(sh_mac.active && sh_mac.overlay.get().actions.length() == 2, "macOS signed-out overlay shows switch even with live_control_ready=false")
+  sh_mac.events.push(skydive_client::SkydiveEv::Line("{\"type\":\"auth_state\",\"status\":\"signed_in\",\"email\":\"lin@example.com\"}"))
+  sh_mac.drain()
+  debug_assert(sh_mac.auth.status == "signed_in" && sh_mac.active && sh_mac.overlay.get().actions.length() == 2, "macOS does not auto-clear signed-out overlay on auth_state")
+  sh_mac.stop()
+}

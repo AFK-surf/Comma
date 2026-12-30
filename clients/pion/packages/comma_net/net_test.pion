@@ -902,3 +902,11 @@ test "P-539 vault: with the revocation queue full a credential to quarantine is 
   let kept = match secrets.get(VAULT_KEY) { Ok(Some(t)) => comma_core::VaultBook::from_document(t); _ => None }
   debug_assert(kept is Some(b) && b.active is None && b.pending.length() == 32, "written without it")
 }
+
+test "a visit delivered after listener close retains its localized response exactly once" {
+  let host = NetHost::new(Channel::new(1), MemorySecretStore::new(), comma_store::MemoryStore::new())
+  let pages = authorization_pages("subscription", "comma", "zh-CN")
+  let _ = host.receive(NetEvent::LoopbackVisit(4, 1, "/callback", 27, pages))
+  debug_assert(host.take_loop_reply(4, 1, "invalid") == Some((27, pages.invalid)), "write the original invalid page before closing")
+  debug_assert(host.take_loop_reply(4, 1, "invalid") is None, "connection released")
+}

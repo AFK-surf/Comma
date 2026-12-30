@@ -3,6 +3,39 @@ defmodule SalixAgent.ModelsTest do
 
   alias SalixAgent.Models
 
+  test "Helium gateway requests share the Google model identity" do
+    for request <- ~w(google-ai-studio/gemini-4-helium google-vertex-ai/google/gemini-helium) do
+      assert {:ok, "gemini-helium"} = Models.catalog_id("cloudflare-ai-gateway", request)
+
+      usage = %{
+        "prompt_tokens" => 2000,
+        "cache_read_input_tokens" => 1000,
+        "completion_tokens" => 1000
+      }
+
+      assert_in_delta SalixAgent.ModelReferencePrices.estimate_calls(request, usage, 0),
+                      0.009075,
+                      1.0e-10
+    end
+
+    assert {:ok, "gemini-helium"} = Models.catalog_id("gemini", "gemini-helium")
+  end
+
+  test "Vertex aliases resolve only for known Gemini requests at the Cloudflare gateway" do
+    for id <- ~w(gemini-4-hydrogen gemini-4-neon gemini-3.8-flash) do
+      assert {:ok, ^id} =
+               Models.catalog_id("cloudflare-ai-gateway", "google-vertex-ai/google/" <> id)
+
+      assert {:ok, %{"model" => request}} = Models.route(id, "cloudflare-ai-gateway")
+      assert request == "google-ai-studio/" <> id
+    end
+
+    assert :error =
+             Models.catalog_id("cloudflare-ai-gateway", "google-vertex-ai/google/gemini-unknown")
+
+    assert :error = Models.catalog_id("openrouter", "google-vertex-ai/google/gemini-helium")
+  end
+
   test "one catalog model carries each source's own request id" do
     assert {:ok, %{"model" => "gpt-5.6-sol", "protocol" => "responses"}} =
              Models.route("gpt-5.6-sol", "openai")

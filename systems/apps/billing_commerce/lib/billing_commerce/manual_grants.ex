@@ -169,6 +169,11 @@ defmodule BillingCommerce.ManualGrants do
     source_event_id = required(attrs, :source_event_id)
     idempotency_key = required(attrs, :idempotency_key)
 
+    policy =
+      if source_type == "manual_adjustment",
+        do: put_in(policy, ["usage_credits", "external_api"], false),
+        else: policy
+
     {:ok, grant} =
       BillingCore.Credits.issue_grant(%{
         repo: repo,

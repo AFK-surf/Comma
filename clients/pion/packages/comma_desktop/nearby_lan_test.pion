@@ -396,13 +396,6 @@ test "nearby lan: an address on one of this computer's networks is tried before 
   let own = [(0xC0A80114L, 24), (0x0A010203L, 8)]
   debug_assert(lan_address_order(["172.17.0.1", "fe80::1", "2001:db8::2", "192.168.2.9", "192.168.1.30", "10.9.9.9", "192.168.1.30"], own~) == ["192.168.1.30", "10.9.9.9", "172.17.0.1", "192.168.2.9", "2001:db8::2"], "near, then far, then IPv6")
   debug_assert(lan_address_order(["lin.local.", "10.0.0.1"], own~) == ["10.0.0.1", "lin.local."], "a name as it is")
-  let to = fn(os : DesktopOs) {
-    let argv = lan_post_argv("curl", "http://x/", 30, os~)
-    let mut at = 0
-    for i, a in argv { if a == "-o" { at = i + 1 } }
-    argv[at]
-  }
-  debug_assert(to(DesktopOs::Windows) == "NUL" && to(DesktopOs::MacOS) == "/dev/null" && to(DesktopOs::Linux) == "/dev/null", "the answer's body goes nowhere")
 }
 
 test "nearby lan: two real sockets of one port hear each other over this computer's own loop, until closed" {

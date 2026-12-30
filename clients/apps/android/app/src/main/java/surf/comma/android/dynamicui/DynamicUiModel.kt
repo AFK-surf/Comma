@@ -1,5 +1,6 @@
 package surf.comma.android.dynamicui
 
+import androidx.annotation.StringRes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -11,6 +12,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import surf.comma.android.R
 import surf.comma.android.core.CoreApi
 import surf.comma.android.core.TopicValue
 
@@ -34,7 +36,7 @@ class DynamicUiModel(
         /** The widget's JSON once the core read it. */
         val ui: Any? = null,
         /** Why the widget cannot show; null while it loads or shows. */
-        val unavailable: String? = null,
+        @StringRes val unavailable: Int? = null,
         /** False until the saved state was read: the runtime starts only after. */
         val stateLoaded: Boolean = false,
         val savedState: Any? = JSONObject.NULL,
@@ -42,9 +44,7 @@ class DynamicUiModel(
         val runtimeReady: Boolean = false,
         val proposal: String? = null,
         val link: String? = null,
-        /** A failure to show; [failed] with no reason uses the screen's own words. */
-        val failed: Boolean = false,
-        val failure: String? = null,
+        @StringRes val failure: Int? = null,
     )
 
     private val mutableState = MutableStateFlow(State())
@@ -63,18 +63,21 @@ class DynamicUiModel(
                     if (!current()) return@collect
                     when (update) {
                         is TopicValue.Value -> update.value?.let(::feed)
-                        is TopicValue.Failed -> mutableState.update { it.copy(unavailable = update.error.message.orEmpty()) }
+                        is TopicValue.Failed -> mutableState.update { it.copy(unavailable = R.string.dynamic_ui_load_failed) }
                     }
                 }
             },
             scope.launch {
+                val store = DynamicUiInlineStore.get()
+                store.flushPendingSave(stateKey)
                 val saved = runCatching {
                     core.subscribe(JSONObject().put("topic", "dynamicUiState").put("key", stateKey)) { it as? JSONObject }.first()
                 }.getOrNull()
                 if (!current()) return@launch
                 val value = (saved as? TopicValue.Value)?.value
+                val preferredState = store.latestSavedStateJson(stateKey) ?: decode(value, "state")
                 mutableState.update {
-                    it.copy(stateLoaded = true, savedState = decode(value, "state"), savedCards = decode(value, "cards"))
+                    it.copy(stateLoaded = true, savedState = preferredState, savedCards = decode(value, "cards"))
                 }
             },
         )
@@ -88,7 +91,7 @@ class DynamicUiModel(
     private fun feed(value: JSONObject) {
         when (value.optString("status")) {
             "ready" -> if (value.has("ui")) mutableState.update { it.copy(ui = value.get("ui"), unavailable = null) }
-            "failed" -> mutableState.update { it.copy(unavailable = value.optString("reason")) }
+            "failed" -> mutableState.update { it.copy(unavailable = R.string.dynamic_ui_load_failed) }
         }
     }
 
@@ -107,7 +110,7 @@ class DynamicUiModel(
             DynamicUiEvent.Ready -> mutableState.update { it.copy(runtimeReady = true) }
             is DynamicUiEvent.Request -> mutableState.update { it.copy(proposal = event.text) }
             is DynamicUiEvent.OpenLink -> mutableState.update { it.copy(link = event.url) }
-            is DynamicUiEvent.Error -> fail(event.reason)
+            is DynamicUiEvent.Error -> fail()
             is DynamicUiEvent.Height, DynamicUiEvent.Settled -> Unit
             is DynamicUiEvent.Save -> {
                 pending.remove(event.kind)
@@ -117,7 +120,7 @@ class DynamicUiModel(
         }
     }
 
-    fun fail(reason: String?) = mutableState.update { it.copy(failed = true, failure = reason?.take(DynamicUiEvent.MAX_REASON)) }
+    fun fail(@StringRes reason: Int = R.string.dynamic_ui_failed) = mutableState.update { it.copy(failure = reason) }
 
     /** The proposal, once: the screen adds it to the draft. */
     fun takeProposal(): String? = state.value.proposal?.takeIf { current() }.also { dismissProposal() }
@@ -141,7 +144,7 @@ class DynamicUiModel(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                fail(error.message)
+                fail()
                 return
             }
         }

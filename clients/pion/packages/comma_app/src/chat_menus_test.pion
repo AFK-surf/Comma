@@ -95,10 +95,15 @@ test "chat menus: a right press on a web link opens the link's menu, on the word
   debug_assert(m.ui.browser_tabs.get().length() == 0, "in no tab of Comma's")
   debug_assert(cmn_right(t, "for the build.") == msg("chat_reply") + " | " + msg("common_copy") + " | " + msg("chat_forward_collaboration"), "beside it the message's: \{cmn_menu(t)}")
   cmn_shut(t)
+  debug_assert(!m.right_sidebar_open.get(), "sidebar closed before open-in-comma")
   let _ = cmn_right(t, "release notes")
   cmn_choose(t, msg("chat_open_in_comma"))
   let tabs = m.ui.browser_tabs.get()
-  debug_assert(tabs.length() == 1 && tabs[0].url == "https://example.com/notes", "a tab of Comma's")
+  debug_assert(tabs.length() == 1 && tabs[0].url == "https://example.com/notes" && m.right_sidebar_open.get(), "a tab of Comma's with sidebar expanded")
+  // Mail/still.fail links opened via link menu route through OpenInComma into a SideTab::Link and expand the sidebar.
+  let m_mail = comma_app_state::AppModel::new(tasks=[])
+  link_menu_act(m_mail, "https://mail.google.com/mail/u/0/#inbox/m1", "open-in-comma")
+  debug_assert(m_mail.right_sidebar_open.get() && m_mail.ui.browser_tabs.get().length() == 0 && m_mail.sidebar.tabs.get().length() == 1, "mail link opens SideTab::Link and expands sidebar")
   set_browser_view(None)
   t.dispose()
 }

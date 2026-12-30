@@ -229,7 +229,7 @@ pub fn skill_detail(parent : view::View, m : comma_app_state::AppModel, s : comm
   })
 }
 
-// (the `⋯` menu, `w-44`: the desktop app's Open and Show in Finder (a browser can open or show no file of its own), then
+// (the `⋯` menu, `w-44`: the desktop app's Open and reveal (a browser can open or show no file of its own), then
 // Copy Markdown; each `h-8`)
 fn skill_menu_items(m : comma_app_state::AppModel, s : comma_app_state::SkillCatalogRow) -> Array[comma_ui::MenuRow] {
   let words = fn() {
@@ -247,8 +247,7 @@ fn skill_menu_items(m : comma_app_state::AppModel, s : comma_app_state::SkillCat
       }
     }
     rows.push(comma_ui::menu_item(msg("plugins_skills_open"), fn() { show(false) }))
-    // (fileDownloads.ts `revealLabel`: Finder's words on macOS, the folder's elsewhere)
-    rows.push(comma_ui::menu_item(if m.platform == comma_app_state::Platform::MacOS { msg("file_download_reveal_in_finder") } else { msg("file_download_show_in_folder") }, fn() { show(true) }))
+    rows.push(comma_ui::menu_item(file_reveal_label(m), fn() { show(true) }))
   }
   rows.push(comma_ui::menu_item(msg("plugins_skills_copy_markdown"), fn() {
     match words() {

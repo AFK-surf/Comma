@@ -47,22 +47,49 @@ defmodule BillingCore.PriceCatalog do
     DateTime.after?(until, at)
   end
 
-  @insert """
+  @chunk_size 2_000
+
+  @insert_batch """
   INSERT INTO meter_pricing_catalog (
     id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
     credits_per_usd, effective_at, expires_at, version
-  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+  )
+  SELECT
+    v.id, v.resource_kind, v.provider, v.sku, v.component, v.meter_unit,
+    v.usd_micros_per_unit, v.credits_per_usd, v.effective_at, v.expires_at, v.version
+  FROM unnest(
+    $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+    $7::numeric[], $8::bigint[], $9::timestamptz[], $10::timestamptz[], $11::text[]
+  ) WITH ORDINALITY AS v(
+    id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
+    credits_per_usd, effective_at, expires_at, version, ord
+  )
+  ORDER BY v.ord
   ON CONFLICT (id) DO NOTHING
   """
 
-  @matches """
-  SELECT ROW(resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
-             credits_per_usd, effective_at, expires_at, version)
-         IS NOT DISTINCT FROM ROW($2::text, $3::text, $4::text, $5::text, $6::text,
-                                  $7::numeric, $8::bigint, $9::timestamptz, $10::timestamptz,
-                                  $11::text)
-  FROM meter_pricing_catalog
-  WHERE id = $1
+  @batch_mismatch """
+  SELECT EXISTS (
+    SELECT 1
+    FROM unnest(
+      $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+      $7::numeric[], $8::bigint[], $9::timestamptz[], $10::timestamptz[], $11::text[]
+    ) AS v(
+      id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
+      credits_per_usd, effective_at, expires_at, version
+    )
+    LEFT JOIN meter_pricing_catalog c ON c.id = v.id
+    WHERE c.id IS NULL
+       OR NOT (
+         ROW(c.resource_kind, c.provider, c.sku, c.component, c.meter_unit,
+             c.usd_micros_per_unit, c.credits_per_usd, c.effective_at,
+             c.expires_at, c.version)
+         IS NOT DISTINCT FROM
+         ROW(v.resource_kind, v.provider, v.sku, v.component, v.meter_unit,
+             v.usd_micros_per_unit, v.credits_per_usd, v.effective_at,
+             v.expires_at, v.version)
+       )
+  )
   """
 
   @doc "Read the exact bytes shipped in the billing application."
@@ -71,13 +98,14 @@ defmodule BillingCore.PriceCatalog do
 
   @doc "Apply one catalog batch atomically, accepting identical rows on retry."
   def project(repo, contents \\ contents!()) do
-    rows = rows!(contents)
+    chunks = rows!(contents) |> Enum.chunk_every(@chunk_size)
 
     result =
       repo.transaction(fn ->
-        Enum.each(rows, fn row ->
-          SQL.query!(repo, @insert, row)
-          unless matches?(repo, row), do: repo.rollback(:price_catalog_conflict)
+        Enum.each(chunks, fn chunk ->
+          params = transpose_rows(chunk)
+          SQL.query!(repo, @insert_batch, params)
+          if batch_mismatch?(repo, params), do: repo.rollback(:price_catalog_conflict)
         end)
       end)
 
@@ -100,7 +128,9 @@ defmodule BillingCore.PriceCatalog do
 
   @doc "Whether all immutable rows from the shipped batch are present and identical."
   def current?(repo, contents \\ contents!()) do
-    Enum.all?(rows!(contents), &matches?(repo, &1))
+    rows!(contents)
+    |> Enum.chunk_every(@chunk_size)
+    |> Enum.all?(fn chunk -> not batch_mismatch?(repo, transpose_rows(chunk)) end)
   rescue
     error in Postgrex.Error ->
       case error.postgres do
@@ -109,7 +139,36 @@ defmodule BillingCore.PriceCatalog do
       end
   end
 
-  defp matches?(repo, row), do: SQL.query!(repo, @matches, row).rows == [[true]]
+  defp batch_mismatch?(repo, params),
+    do: SQL.query!(repo, @batch_mismatch, params).rows == [[true]]
+
+  defp transpose_rows(rows) do
+    rows
+    |> Enum.reduce(
+      {[], [], [], [], [], [], [], [], [], [], []},
+      fn [
+           id,
+           kind,
+           provider,
+           sku,
+           component,
+           unit,
+           price,
+           credits,
+           effective_at,
+           expires_at,
+           version
+         ],
+         {ids, kinds, providers, skus, components, units, prices, credits_list, effective_ats,
+          expires_ats, versions} ->
+        {[id | ids], [kind | kinds], [provider | providers], [sku | skus],
+         [component | components], [unit | units], [price | prices], [credits | credits_list],
+         [effective_at | effective_ats], [expires_at | expires_ats], [version | versions]}
+      end
+    )
+    |> Tuple.to_list()
+    |> Enum.map(&Enum.reverse/1)
+  end
 
   defp rows!(contents) do
     case JSON.decode!(contents) do

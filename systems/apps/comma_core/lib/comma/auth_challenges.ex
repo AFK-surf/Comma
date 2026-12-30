@@ -353,8 +353,8 @@ defmodule Comma.AuthChallenges do
           {:ok, Map.merge(%{"challenge_id" => id}, challenge_timing("email_login", started_at))}
         end
 
-      {:ok, _user} ->
-        request_challenge(email, "email_login", %{}, attrs)
+      {:ok, user} ->
+        request_challenge(email, "email_login", %{}, Map.put(attrs, :account_locale, user.locale))
 
       {:error, :not_found} ->
         request_challenge(email, "email_login", %{}, attrs)
@@ -375,6 +375,30 @@ defmodule Comma.AuthChallenges do
 
   defp login_user(challenge, attrs), do: user_for_email(challenge["email"], attrs)
 
+  defp delivery_locale(email, purpose, extra, attrs) do
+    account =
+      cond do
+        extra["user_id"] ->
+          Accounts.Repository.get_user(extra["user_id"])
+
+        purpose in ["ssh_enrollment", "collaboration_guest"] ->
+          Accounts.Repository.get_user_by_email(email)
+
+        true ->
+          nil
+      end
+
+    preference =
+      case account do
+        {:ok, user} -> Comma.Locale.normalize(user.locale)
+        _ -> nil
+      end
+
+    preference || Comma.Locale.normalize(attrs[:account_locale]) ||
+      Comma.Locale.normalize(attrs["request_locale"]) || Comma.Locale.normalize(attrs["locale"]) ||
+      Comma.Locale.normalize(attrs[:locale]) || "en"
+  end
+
   defp request_challenge(email, purpose, extra, attrs) do
     started_at = SystemsClock.monotonic_time(:millisecond)
 
@@ -385,7 +409,8 @@ defmodule Comma.AuthChallenges do
          {:ok, challenge} <-
            challenge(id, email, email_fingerprint, code, purpose, extra),
          :ok <- store_reserve(challenge, ip_fingerprint) do
-      deliver_challenge(email, code, id, purpose, started_at)
+      locale = delivery_locale(email, purpose, extra, attrs)
+      deliver_challenge(email, code, id, purpose, started_at, locale)
     end
   end
 
@@ -506,10 +531,11 @@ defmodule Comma.AuthChallenges do
     end
   end
 
-  defp send_login_code(email, code, id, purpose) do
+  defp send_login_code(email, code, id, purpose, locale) do
     observe(email_delivery_operation(), fn ->
       email_delivery().send_login_code(email, code, %{
         challenge_id: id,
+        locale: locale,
         purpose: purpose,
         ttl_seconds: ttl_seconds()
       })
@@ -525,8 +551,8 @@ defmodule Comma.AuthChallenges do
     end
   end
 
-  defp deliver_challenge(email, code, id, purpose, started_at) do
-    case send_login_code(email, code, id, purpose) do
+  defp deliver_challenge(email, code, id, purpose, started_at, locale) do
+    case send_login_code(email, code, id, purpose, locale) do
       :ok ->
         record_delivery(:ok)
         {:ok, challenge_response(id, code, purpose, started_at)}

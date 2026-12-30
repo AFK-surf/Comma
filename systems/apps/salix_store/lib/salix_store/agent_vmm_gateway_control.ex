@@ -2,7 +2,7 @@ defmodule SalixStore.AgentVMMGatewayControl do
   @moduledoc """
   The control decisions Salix makes for an Agent VMM gateway: authenticate a
   Host credential, settle its hello and observations, hand out and commit
-  commands, observe sessions, and serve the Personal Mesh registry.
+  commands, and observe sessions.
 
   `call/3` takes the gateway instance that asks, one operation and its JSON
   body, and answers `{status, body}`: an HTTP-style status and a JSON-encodable
@@ -11,11 +11,10 @@ defmodule SalixStore.AgentVMMGatewayControl do
   (`SalixWeb.Router`, `/v1/compute/*`) both answer from here, so one gateway
   sees one contract over either path.
 
-  This module owns no state. Durable facts stay with `SalixStore.AgentVMM`
-  and `SalixStore.PersonalMeshRegistry`.
+  This module owns no state. Durable facts stay with `SalixStore.AgentVMM`.
   """
 
-  alias SalixStore.{AgentVMM, PersonalMeshProto, PersonalMeshRegistry, Repo}
+  alias SalixStore.AgentVMM
 
   @operations %{
     "authenticate" => :authenticate,
@@ -24,13 +23,7 @@ defmodule SalixStore.AgentVMMGatewayControl do
     "claim_command" => :claim_command,
     "commit_result" => :commit_result,
     "disconnected" => :disconnected,
-    "observe_session" => :observe_session,
-    "registry_create" => :registry_create,
-    "registry_join" => :registry_join,
-    "registry_revoke" => :registry_revoke,
-    "registry_snapshot" => :registry_snapshot,
-    "registry_endpoint" => :registry_endpoint,
-    "registry_endpoints" => :registry_endpoints
+    "observe_session" => :observe_session
   }
 
   @type operation ::
@@ -41,12 +34,6 @@ defmodule SalixStore.AgentVMMGatewayControl do
           | :commit_result
           | :disconnected
           | :observe_session
-          | :registry_create
-          | :registry_join
-          | :registry_revoke
-          | :registry_snapshot
-          | :registry_endpoint
-          | :registry_endpoints
 
   @doc "The operation a worker names, or `:error` for a name this Salix does not serve."
   @spec operation(term()) :: {:ok, operation()} | :error
@@ -193,131 +180,6 @@ defmodule SalixStore.AgentVMMGatewayControl do
     end
   end
 
-  defp dispatch(:registry_create, _gateway, body) do
-    with {:ok, request} <- registry_request(body),
-         descriptor when is_map(descriptor) <- request["meshDescriptor"],
-         operation when is_map(operation) <- request["genesis"],
-         membership when is_map(membership) <- operation["membership"],
-         {:ok, root_key} <- decode_bytes(membership["rootPublicKey"]),
-         {:ok, descriptor_signature} <- decode_bytes(descriptor["genesisSignature"]),
-         {:ok, descriptor_created_at} <- parse_proto_time(descriptor["createdAt"]),
-         true <- descriptor["meshId"] == operation["meshId"],
-         true <- descriptor["genesisDeviceId"] == operation["issuerDeviceId"],
-         true <- descriptor["genesisRootPublicKey"] == membership["rootPublicKey"],
-         true <-
-           PersonalMeshRegistry.verify_p256_signature(
-             PersonalMeshProto.personal_mesh_descriptor_signing_input(%{
-               mesh_id: descriptor["meshId"],
-               genesis_device_id: descriptor["genesisDeviceId"],
-               genesis_root_public_key: root_key,
-               registry_audience: descriptor["registryAudience"],
-               policy_epoch: proto_uint(descriptor["policyEpoch"]),
-               created_at: descriptor_created_at
-             }),
-             descriptor_signature,
-             root_key
-           ),
-         {:ok, attrs} <- registry_operation_attrs(operation, membership, "genesis"),
-         {:ok, snapshot} <-
-           PersonalMeshRegistry.genesis(
-             Map.merge(attrs, %{
-               descriptor: Jason.encode!(descriptor),
-               registry_audience: descriptor["registryAudience"]
-             })
-           ) do
-      registry_snapshot_response(snapshot, :create)
-    else
-      reason -> registry_error(reason)
-    end
-  end
-
-  defp dispatch(:registry_join, _gateway, body) do
-    with {:ok, request} <- registry_request(body),
-         operation when is_map(operation) <- request["operation"],
-         membership when is_map(membership) <- operation["membership"],
-         {:ok, attrs} <- registry_operation_attrs(operation, membership, "join"),
-         {:ok, snapshot} <- PersonalMeshRegistry.join(attrs) do
-      registry_snapshot_response(snapshot, :join)
-    else
-      reason -> registry_error(reason)
-    end
-  end
-
-  defp dispatch(:registry_revoke, _gateway, body) do
-    with {:ok, request} <- registry_request(body),
-         operation when is_map(operation) <- request["operation"],
-         membership when is_map(membership) <- operation["membership"],
-         {:ok, attrs} <- registry_operation_attrs(operation, membership, "revoke"),
-         {:ok, snapshot} <- PersonalMeshRegistry.revoke(attrs) do
-      registry_snapshot_response(snapshot, :revoke)
-    else
-      reason -> registry_error(reason)
-    end
-  end
-
-  defp dispatch(:registry_snapshot, _gateway, body) do
-    with {:ok, request} <- registry_request(body),
-         mesh_id when is_binary(mesh_id) <- request["meshId"],
-         {:ok, snapshot} <- PersonalMeshRegistry.snapshot(mesh_id) do
-      registry_snapshot_response(snapshot, :snapshot)
-    else
-      reason -> registry_error(reason)
-    end
-  end
-
-  defp dispatch(:registry_endpoint, _gateway, body) do
-    with {:ok, request} <- registry_request(body),
-         observation when is_map(observation) <- request["observation"],
-         {:ok, root_key} <- registry_member_root(request["meshId"], observation["deviceId"]),
-         {:ok, signature} <- decode_bytes(observation["deviceSignature"]),
-         {:ok, endpoint_node_id} <- decode_bytes(observation["endpointNodeId"]),
-         {:ok, observed_addresses_digest} <-
-           optional_decode_bytes(observation["observedAddressesDigest"]),
-         {:ok, expires_at} <- parse_proto_time(observation["expiresAt"]),
-         attrs0 <- %{
-           mesh_id: request["meshId"],
-           expected_revision: integer_value(request["expectedRevision"]),
-           device_id: observation["deviceId"],
-           root_key_revision: integer_value(observation["rootKeyRevision"]),
-           generation: integer_value(observation["endpointGeneration"]),
-           observation: Jason.encode!(observation),
-           endpoint_node_id: endpoint_node_id,
-           supported_alpns: observation["supportedAlpns"] || [],
-           feature_set: observation["featureSet"] || [],
-           observed_addresses_digest: observed_addresses_digest,
-           signature: signature,
-           root_public_key: root_key,
-           expires_at: expires_at
-         },
-         attrs <-
-           Map.put(
-             attrs0,
-             :canonical_payload,
-             PersonalMeshProto.endpoint_observation_signing_input(attrs0)
-           ),
-         :ok <- PersonalMeshRegistry.publish_endpoint(attrs),
-         {:ok, snapshot} <- PersonalMeshRegistry.snapshot(request["meshId"]) do
-      registry_snapshot_response(snapshot, :endpoint)
-    else
-      reason -> registry_error(reason)
-    end
-  end
-
-  defp dispatch(:registry_endpoints, _gateway, body) do
-    with {:ok, request} <- registry_request(body),
-         mesh_id when is_binary(mesh_id) <- request["meshId"],
-         expected_revision when is_integer(expected_revision) and expected_revision > 0 <-
-           integer_value(request["expectedRevision"]),
-         {:ok, snapshot} <- PersonalMeshRegistry.snapshot(mesh_id),
-         true <- snapshot.mesh.revision == expected_revision,
-         {:ok, observations} <- decode_endpoint_observations(snapshot.endpoints) do
-      response = %{"observations" => observations, "meshRevision" => snapshot.mesh.revision}
-      {200, %{response_b64: Base.encode64(Jason.encode!(response))}}
-    else
-      reason -> registry_error(reason)
-    end
-  end
-
   # Wakes the exact Workload once its Host session is committed. The reconciler
   # belongs to an app above this one, which names it in the configuration; its
   # sweep covers a lost wake.
@@ -358,165 +220,6 @@ defmodule SalixStore.AgentVMMGatewayControl do
 
   defp decode_b64_json(_), do: {:error, :invalid_encoding}
 
-  # A gateway may still send its own canonical inputs. They are not used, and
-  # an undecodable one is still a malformed request.
-  defp registry_request(params) do
-    with {:ok, request} <- decode_b64_json(params["request_json_b64"]),
-         {:ok, _canonical} <- optional_decode_bytes(params["canonical_b64"]),
-         {:ok, _descriptor} <- optional_decode_bytes(params["descriptor_canonical_b64"]) do
-      {:ok, request}
-    end
-  end
-
-  defp registry_operation_attrs(operation, membership, expected_kind) do
-    expected_enum = "REGISTRY_OPERATION_KIND_" <> String.upcase(expected_kind)
-
-    with true <- operation["kind"] == expected_enum,
-         {:ok, signature} <- decode_bytes(operation["signature"]),
-         {:ok, root_key} <- optional_decode_bytes(membership["rootPublicKey"]),
-         {:ok, nonce} <- optional_decode_bytes(operation["nonce"]),
-         {:ok, pairing_proof} <- optional_decode_bytes(operation["pairingProof"]),
-         {:ok, operation_digest} <- optional_decode_bytes(membership["operationDigest"]),
-         {:ok, membership_signatures} <- decode_bytes_list(membership["signatures"] || []),
-         {:ok, expires_at} <- parse_proto_time(operation["expiresAt"]) do
-      attrs = %{
-        operation_id: operation["operationId"],
-        mesh_id: operation["meshId"],
-        kind: expected_kind,
-        issuer_device_id: operation["issuerDeviceId"],
-        expected_revision: proto_uint(operation["expectedRevision"]),
-        policy_epoch: proto_uint(operation["policyEpoch"]),
-        issuer_root_key_revision: proto_uint(operation["issuerRootKeyRevision"]),
-        device_id: membership["deviceId"],
-        root_public_key: root_key,
-        root_key_revision: integer_value(membership["rootKeyRevision"]),
-        permissions: Enum.map(membership["permissions"] || [], &registry_permission/1),
-        invite_id: operation["inviteId"],
-        nonce: nonce,
-        pairing_proof: pairing_proof,
-        invite_digest: :crypto.hash(:sha256, nonce),
-        expires_at: expires_at,
-        signature: signature,
-        canonical_membership: %{
-          mesh_id: membership["meshId"] || operation["meshId"],
-          device_id: membership["deviceId"],
-          root_public_key: root_key,
-          root_key_revision: integer_value(membership["rootKeyRevision"]),
-          permissions: Enum.map(membership["permissions"] || [], &registry_permission_number/1),
-          state: registry_membership_state(membership["state"]),
-          joined_at_revision: proto_uint(membership["joinedAtRevision"]),
-          revoked_at_revision: optional_proto_uint(membership["revokedAtRevision"]),
-          operation_digest: operation_digest,
-          signatures: membership_signatures
-        }
-      }
-
-      {:ok,
-       Map.put(
-         attrs,
-         :canonical_payload,
-         PersonalMeshProto.registry_operation_signing_input(attrs)
-       )}
-    else
-      _ -> {:error, :invalid_operation}
-    end
-  end
-
-  defp registry_snapshot_response(snapshot, kind) do
-    encoded =
-      case kind do
-        :endpoint -> PersonalMeshProto.encode_endpoint_response(snapshot)
-        kind -> PersonalMeshProto.encode_registry_response(snapshot, kind)
-      end
-
-    {200, %{response_b64: Base.encode64(encoded)}}
-  rescue
-    _ -> {503, %{error: "registry_signer_unavailable"}}
-  end
-
-  defp registry_error({:error, reason})
-       when reason in [:revision_conflict, :stale_generation, :remove_wins, :operation_conflict],
-       do: {409, %{error: to_string(reason)}}
-
-  defp registry_error({:error, :unavailable}), do: {503, %{error: "registry_unavailable"}}
-  defp registry_error(_), do: {422, %{error: "invalid_registry_request"}}
-
-  defp registry_member_root(mesh_id, device_id) do
-    case Repo.get_by(PersonalMeshRegistry.Member, mesh_id: mesh_id, device_id: device_id) do
-      nil -> {:error, :not_found}
-      member -> {:ok, member.root_public_key}
-    end
-  end
-
-  defp decode_endpoint_observations(endpoints)
-       when is_list(endpoints) and length(endpoints) <= 32 do
-    Enum.reduce_while(endpoints, {:ok, []}, fn endpoint, {:ok, values} ->
-      case Jason.decode(endpoint.observation) do
-        {:ok, observation} when is_map(observation) -> {:cont, {:ok, [observation | values]}}
-        _ -> {:halt, {:error, :invalid_endpoint_projection}}
-      end
-    end)
-    |> case do
-      {:ok, values} -> {:ok, Enum.reverse(values)}
-      other -> other
-    end
-  end
-
-  defp decode_endpoint_observations(_), do: {:error, :invalid_endpoint_projection}
-
-  defp registry_permission("MESH_PERMISSION_USE_SERVICES"), do: "use_services"
-  defp registry_permission("MESH_PERMISSION_MANAGE_MEMBERS"), do: "manage_members"
-  defp registry_permission(_), do: ""
-
-  defp registry_permission_number("MESH_PERMISSION_USE_SERVICES"), do: 1
-  defp registry_permission_number("MESH_PERMISSION_MANAGE_MEMBERS"), do: 2
-  defp registry_permission_number(_), do: 0
-
-  defp registry_membership_state("MESH_MEMBERSHIP_STATE_PENDING_JOIN"), do: 1
-  defp registry_membership_state("MESH_MEMBERSHIP_STATE_ACTIVE"), do: 2
-  defp registry_membership_state("MESH_MEMBERSHIP_STATE_REVOKED"), do: 3
-  defp registry_membership_state(_), do: 0
-
-  defp decode_bytes_list(values) when is_list(values) do
-    Enum.reduce_while(values, {:ok, []}, fn value, {:ok, decoded} ->
-      case decode_bytes(value) do
-        {:ok, bytes} -> {:cont, {:ok, [bytes | decoded]}}
-        _ -> {:halt, {:error, :invalid_encoding}}
-      end
-    end)
-    |> case do
-      {:ok, decoded} -> {:ok, Enum.reverse(decoded)}
-      error -> error
-    end
-  end
-
-  defp decode_bytes_list(_), do: {:error, :invalid_encoding}
-
-  defp decode_bytes(value) when is_binary(value), do: Base.decode64(value)
-  defp decode_bytes(_), do: {:error, :invalid_encoding}
-  defp optional_decode_bytes(nil), do: {:ok, <<>>}
-  defp optional_decode_bytes(value), do: decode_bytes(value)
-
-  defp parse_proto_time(value) when is_binary(value) do
-    case DateTime.from_iso8601(value) do
-      {:ok, datetime, _offset} -> {:ok, datetime}
-      _ -> {:error, :invalid_time}
-    end
-  end
-
-  defp parse_proto_time(_), do: {:error, :invalid_time}
-
-  defp integer_value(value) when is_integer(value), do: value
-
-  defp integer_value(value) when is_binary(value) do
-    case Integer.parse(value) do
-      {parsed, ""} -> parsed
-      _ -> -1
-    end
-  end
-
-  defp integer_value(_), do: -1
-
   defp uint64_decimal_value(value) when is_binary(value) do
     case Integer.parse(value) do
       {parsed, ""} when parsed in 1..18_446_744_073_709_551_615 ->
@@ -530,10 +233,4 @@ defmodule SalixStore.AgentVMMGatewayControl do
   end
 
   defp uint64_decimal_value(_), do: {:error, :invalid_uint64}
-
-  defp proto_uint(nil), do: 0
-  defp proto_uint(value), do: integer_value(value)
-
-  defp optional_proto_uint(nil), do: nil
-  defp optional_proto_uint(value), do: integer_value(value)
 end

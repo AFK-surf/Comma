@@ -447,6 +447,16 @@ export function StatusText({
 
 const statusLabels: Record<string, () => string> = {
   active: messages.admin_state_active,
+  on_sale: messages.admin_state_on_sale,
+  off_sale: messages.admin_state_off_sale,
+  allowed: messages.admin_models_allowed,
+  restricted: messages.admin_models_restricted,
+  admitted: messages.admin_models_admitted,
+  unavailable: messages.admin_models_unavailable,
+  serving: messages.admin_state_serving,
+  unserved: messages.admin_state_unserved,
+  profile_disabled: messages.admin_state_profile_disabled,
+  model_disabled: messages.admin_state_model_disabled,
   applied: messages.admin_state_applied,
   disabled: messages.admin_state_disabled,
   expired: messages.admin_state_expired,
@@ -522,21 +532,34 @@ export function displayText(value?: string | null) {
 function statusColor(status: string): BadgeColor {
   switch (status.toLowerCase()) {
     case "active":
+    case "admitted":
+    case "allowed":
     case "applied":
+    case "on_sale":
     case "ready":
+    case "serving":
     case "succeeded":
       return "success";
     case "disabled":
     case "expired":
+    case "model_disabled":
+    case "off_sale":
+    case "profile_disabled":
     case "revoked":
+    case "unserved":
       return "gray";
+    case "not_synced":
     case "pending":
     case "started":
     case "suspended":
+    case "unavailable":
+    case "unpriced":
+    case "unrouted":
       return "warning";
     case "failed":
     case "invalid":
     case "rejected":
+    case "restricted":
       return "error";
     default:
       return "blue";

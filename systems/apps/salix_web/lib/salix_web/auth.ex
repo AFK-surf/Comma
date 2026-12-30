@@ -39,6 +39,11 @@ defmodule SalixWeb.Auth do
       conn.method == "POST" and SalixWeb.StationLLM.path?(path) ->
         SalixWeb.StationLLM.admit(conn, token)
 
+      # The external model API opens only to an `api` key (`salix_ak_`), and
+      # that key opens nothing else.
+      SalixWeb.ExternalAPI.path?(path) ->
+        SalixWeb.ExternalAPI.admit(conn)
+
       public_path?(path) ->
         conn
 

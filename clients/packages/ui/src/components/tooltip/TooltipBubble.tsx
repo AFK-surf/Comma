@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import type { ReactNode } from "react";
 
 export type TooltipShortcutKey = string | ReactNode;
@@ -44,6 +45,7 @@ const TooltipShortcutKeys = ({
   shortcut?: TooltipShortcutKey | readonly TooltipShortcutKey[];
   shortcutLabel?: string;
 }) => {
+  const messages = useCommaMessages();
   const keys = toShortcutKeys(shortcut);
   if (!keys?.length) return null;
 
@@ -53,9 +55,9 @@ const TooltipShortcutKeys = ({
     <span
       className="inline-flex shrink-0 items-center gap-xxs"
       data-slot="tooltip-shortcut"
-      {...(accessibleName
-        ? { "aria-label": `Keyboard shortcut: ${accessibleName}` }
-        : {})}
+      aria-label={
+        accessibleName ? messages.media_shortcut({ keys: accessibleName }) : undefined
+      }
     >
       {keys.map((key, index) => (
         <kbd

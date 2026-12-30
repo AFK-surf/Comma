@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -8,11 +8,18 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   analyzeProcessSnapshots,
+  resolveNonNodeEchoCommand,
+  verifyEnrollment,
+  checkCodeAct,
+  assertExpectedCommit,
   assertInstalledPionSmoke,
   assertPhaseAPureStartup,
+  assertPurePionPackageLayout,
   buildInstalledLauncherStationCmd,
   buildPwshExtractInvocation,
   buildPwshMonitorInvocation,
+  buildSmokeChildEnv,
+  createShadowPurePionArchive,
   DEFAULT_STAGING_FEED_URL,
   downloadAndVerifyPackage,
   evaluatePhaseARecheck,
@@ -26,11 +33,14 @@ import {
   isNodeExecutableName,
   isPionRunCommandLine,
   isSnapshotDegraded,
+  LEGACY_NODE_ARTIFACT_PATHS_WIN32,
   locateInstalledPackageLayout,
   parseCliArgs,
   parseFeedAsset,
   runPhaseAPureStartup,
+  sha256File,
   validateLiveStationJson,
+  verifyStagingArtifactSha256Sums,
 } from "./verify-installed-pion-smoke.mjs";
 
 const UNPACKED_DIR = "C:\\Temp\\smoke\\unpacked";
@@ -57,13 +67,16 @@ function makeZip(zipPath, entries) {
   const py = [
     "import json, sys, zipfile",
     "zip_path = sys.argv[1]",
-    "entries = json.loads(sys.argv[2])",
+    "entries = json.load(sys.stdin)",
     "with zipfile.ZipFile(zip_path, 'w') as zf:",
     "    for name, content in entries.items():",
     "        zf.writestr(name, content)",
   ].join("\n");
   const bin = process.platform === "win32" ? "python" : "python3";
-  const res = spawnSync(bin, ["-I", "-c", py, zipPath, JSON.stringify(entries)], { encoding: "utf8" });
+  const res = spawnSync(bin, ["-I", "-c", py, zipPath], {
+    input: JSON.stringify(entries),
+    encoding: "utf8",
+  });
   assert.equal(res.status, 0, res.stderr || res.stdout);
 }
 
@@ -396,7 +409,7 @@ test("pwsh invocations pass parameters via env vars (never broken -Command $args
   }
 });
 
-test("P1-1: Phase B exempts ONLY blackbox process_start host node.exe -e echo, while Phase A & packaged/arbitrary Node fail closed", () => {
+test("Legacy echo classification never exempts a Node child from strict installed smoke", () => {
   const processStartProc = {
     pid: 4500,
     ppid: 3001,
@@ -519,9 +532,17 @@ test("P1-1: Phase B exempts ONLY blackbox process_start host node.exe -e echo, w
       processProof: phaseBAllowed,
       caseInsensitive: true,
     }).ok,
-    true,
+    false,
   );
 
+  const shell = { ...processStartProc, executablePath: "", commandLine: "" };
+  const proof = analyzeProcessSnapshots(makeSnap([shell]), {
+    ...baseOpts, launcherPath: LAUNCHER_PATH, pionBinaryPath: PION_PATH,
+    spawnedStations, postExitSnapshot: cleanPostExit, allowBlackboxProcessStart: true,
+  });
+  assert.equal(proof.expected_blackbox_process_start_node_count, 0);
+  assert.deepEqual(proof.unauthorized_system_node_processes.map(p => [p.pid, p.ppid, p.root_launcher_pid]),
+    [[4500, 3001, 2001]]);
   // Phase B: extra same-command echo PID under workload OR extra PID under desktop_instance MUST FAIL
   const rogueWorkloadEcho = { ...processStartProc, pid: 4510, ppid: 3002 };
   const rogueDesktopExtraEcho = { ...processStartProc, pid: 4511, ppid: 3001 };
@@ -1271,6 +1292,10 @@ setInterval(() => {}, 1000);
       monitorFactory: fakeMonitorFactory,
     });
     assert.equal(phaseA.station_json_ready, true);
+    assert.equal(typeof phaseA.cold_start_version_ms, "number");
+    assert.ok(phaseA.cold_start_version_ms >= 0);
+    assert.equal(typeof phaseA.phase_a_ready_ms, "number");
+    assert.ok(phaseA.phase_a_ready_ms >= 0);
     assert.equal(phaseA.ok, false);
     assert.equal(phaseA.live_after_recheck, false);
     assert.ok(phaseA.process_proof.degraded_snapshot_count >= 1);
@@ -1426,4 +1451,343 @@ test("re-attributes reused descendant PID across launchers to the current parent
   assert.deepEqual(proof.pion_children_by_launcher["2002"], [3200]);
   assert.deepEqual(proof.launcher_evidence.find((e) => e.pid === 2001).observed_pion_child_pids, []);
   assert.deepEqual(proof.launcher_evidence.find((e) => e.pid === 2002).observed_pion_child_pids, [3200]);
+});
+
+test("installed echo responds to multiple lines without Node", () => {
+  const { command, args } = resolveNonNodeEchoCommand();
+  assert.doesNotMatch(command, /(?:^|[\\/])node(?:\.exe)?$/i);
+  const child = spawnSync(command, args, { input: "one\ntwo\n", encoding: "utf8" });
+  assert.equal(child.status, 0);
+  assert.equal(child.stdout.replaceAll("\r", ""), "ready-line\necho:one\necho:two\n");
+});
+
+test("Phase C requires a station signature for the loopback origin", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const station = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("hex");
+  const origin = "https://cloud.example";
+  const message = Buffer.from(`stillfail-station-enroll-v1:${origin}:smoke:${station}`);
+  const body = { station, token: "smoke", signature: sign(null, message, privateKey).toString("hex") };
+  verifyEnrollment(body, origin, station);
+  assert.throws(() => verifyEnrollment(body, origin + "5", station), /Invalid enrollment/);
+});
+
+test("Phase C checks both the client result and sandbox globals", () => {
+  checkCodeAct('{"ok":true,"result":42}');
+  assert.throws(() => checkCodeAct('{"ok":false,"result":42}'));
+  checkCodeAct('{"type":"done","ok":true,"result":["undefined","undefined",42]}', true);
+  assert.throws(() => checkCodeAct('{"type":"done","ok":true,"result":["object","undefined",42]}', true));
+});
+
+test("parseCliArgs and assertExpectedCommit validate --mode and --expected-commit", () => {
+  const def = parseCliArgs([]);
+  assert.equal(def.mode, "strict");
+  assert.equal(def.expectedCommit, "");
+
+  const modeDefault = parseCliArgs(["--mode", "default", "--expected-commit", "ABCDEF1234567"]);
+  assert.equal(modeDefault.mode, "default");
+  assert.equal(modeDefault.expectedCommit, "abcdef1234567");
+
+  const modePure = parseCliArgs(["--mode=pure", "--expected-commit=8ab84bd9130b8ac2deca57dfa92351525dc6e459"]);
+  assert.equal(modePure.mode, "pure");
+  assert.equal(modePure.expectedCommit, "8ab84bd9130b8ac2deca57dfa92351525dc6e459");
+
+  assert.throws(() => parseCliArgs(["--mode", "bogus"]), /--mode must be one of/);
+  assert.throws(() => parseCliArgs(["--expected-commit="]), /non-empty value/);
+  assert.throws(() => parseCliArgs(["--expected-commit", "   "]), /requires a value/);
+  assert.throws(() => parseCliArgs(["--expected-commit", "123"]), /7\.\.40 hex/);
+  assert.throws(() => parseCliArgs(["--expected-commit", "not-a-hex-sha"]), /7\.\.40 hex/);
+
+  const fullCommit = "8ab84bd9130b8ac2deca57dfa92351525dc6e459";
+  assert.equal(assertExpectedCommit(fullCommit, "").verified, false);
+  assert.equal(assertExpectedCommit(fullCommit, fullCommit).verified, true);
+  assert.equal(assertExpectedCommit(fullCommit, "8ab84bd9").verified, true);
+  assert.throws(() => assertExpectedCommit(fullCommit, "deadbeef"), /commit mismatch/);
+});
+
+test("buildSmokeChildEnv enforces strict, default, and pure engine environment contracts", () => {
+  const baseEnv = {
+    PATH: "/usr/bin",
+    COMMA_STATION_ENGINE: "node",
+    COMMA_STATION_ENGINE_STRICT: "1",
+    COMMA_STATION_PION: "/override/pion",
+    COMMA_STATION_NODE: "/override/node",
+    COMMA_DESKTOP_CHANNEL: "prod",
+  };
+  const layout = {
+    build: { channel: "staging" },
+    packaged_runner_path: "/pkg/station/comma-runner.exe",
+  };
+
+  const strictRes = buildSmokeChildEnv({ mode: "strict", baseEnv, layout });
+  assert.equal(strictRes.childEnv.COMMA_STATION_ENGINE, "pion");
+  assert.equal(strictRes.childEnv.COMMA_STATION_ENGINE_STRICT, "1");
+  assert.equal(strictRes.childEnv.COMMA_STATION_PION, undefined);
+  assert.equal(strictRes.childEnv.COMMA_STATION_NODE, undefined);
+  assert.equal(strictRes.childEnv.COMMA_STATION_RUNNER, layout.packaged_runner_path);
+
+  const defaultRes = buildSmokeChildEnv({ mode: "default", baseEnv, layout });
+  assert.equal(defaultRes.childEnv.COMMA_STATION_ENGINE, undefined);
+  assert.equal(defaultRes.childEnv.COMMA_STATION_ENGINE_STRICT, undefined);
+  assert.equal(defaultRes.childEnv.COMMA_DESKTOP_CHANNEL, "staging");
+  assert.equal(defaultRes.childEnv.COMMA_STATION_PION, undefined);
+  assert.equal(defaultRes.childEnv.COMMA_STATION_NODE, undefined);
+
+  const pureRes = buildSmokeChildEnv({ mode: "pure", baseEnv, layout });
+  assert.equal(pureRes.childEnv.COMMA_STATION_ENGINE, undefined);
+  assert.equal(pureRes.childEnv.COMMA_STATION_ENGINE_STRICT, undefined);
+  assert.equal(pureRes.childEnv.COMMA_DESKTOP_CHANNEL, undefined);
+  assert.equal(pureRes.childEnv.COMMA_STATION_PION, undefined);
+  assert.equal(pureRes.childEnv.COMMA_STATION_NODE, undefined);
+
+  // Mixed-case Windows environment keys must be scrubbed case-insensitively.
+  const mixedCaseBase = {
+    Path: "C:\\Windows\\System32",
+    Comma_Station_Engine: "pion",
+    COMMA_station_ENGINE_strict: "1",
+    Comma_Station_Pion: "C:\\bad\\pion.exe",
+    comma_station_node: "C:\\bad\\node.exe",
+    Comma_Desktop_Channel: "prod",
+  };
+  const mixedDefault = buildSmokeChildEnv({ mode: "default", baseEnv: mixedCaseBase, layout });
+  for (const k of Object.keys(mixedDefault.childEnv)) {
+    const lower = k.toLowerCase();
+    assert.notEqual(lower, "comma_station_engine");
+    assert.notEqual(lower, "comma_station_engine_strict");
+    assert.notEqual(lower, "comma_station_pion");
+    assert.notEqual(lower, "comma_station_node");
+  }
+  assert.equal(mixedDefault.childEnv.Comma_Desktop_Channel, undefined);
+  assert.equal(mixedDefault.childEnv.COMMA_DESKTOP_CHANNEL, "staging");
+
+  const mixedPure = buildSmokeChildEnv({ mode: "pure", baseEnv: mixedCaseBase, layout });
+  for (const k of Object.keys(mixedPure.childEnv)) {
+    assert.equal(
+      ["comma_station_engine", "comma_station_engine_strict", "comma_station_pion", "comma_station_node", "comma_desktop_channel"].includes(
+        k.toLowerCase(),
+      ),
+      false,
+    );
+  }
+});
+
+test("assertPurePionPackageLayout rejects any of the 5 legacy Node artifacts and passes when all are absent", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pure-pion-layout-"));
+  try {
+    const stationDir = join(dir, "station-app");
+    mkdirSync(join(stationDir, "node"), { recursive: true });
+    mkdirSync(join(stationDir, "station", "read"), { recursive: true });
+
+    const clean = assertPurePionPackageLayout(stationDir, { platform: "win32" });
+    assert.equal(clean.ok, true);
+    assert.deepEqual(clean.present_legacy_files, []);
+    assert.deepEqual(clean.checked_legacy_files, [...LEGACY_NODE_ARTIFACT_PATHS_WIN32]);
+
+    for (const rel of LEGACY_NODE_ARTIFACT_PATHS_WIN32) {
+      const target = join(stationDir, ...rel.split("/"));
+      writeFileSync(target, "legacy-payload", "utf8");
+      const check = assertPurePionPackageLayout(stationDir, { platform: "win32" });
+      assert.equal(check.ok, false, `expected ${rel} to fail pure layout check`);
+      assert.deepEqual(check.present_legacy_files, [rel]);
+      rmSync(target, { force: true });
+    }
+
+    // Path-drifted legacy artifact inside station/ or node/ must also fail closed.
+    const driftedDir = join(stationDir, "station", "drifted");
+    mkdirSync(driftedDir, { recursive: true });
+    const driftedMain = join(driftedDir, "main.js");
+    writeFileSync(driftedMain, "console.log('drifted');", "utf8");
+    const driftedCheck = assertPurePionPackageLayout(stationDir, { platform: "win32" });
+    assert.equal(driftedCheck.ok, false);
+    assert.deepEqual(driftedCheck.present_legacy_files, ["station/drifted/main.js"]);
+    rmSync(driftedMain, { force: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("verifyStagingArtifactSha256Sums handles LF, CRLF, binary * prefix, and rejects missing/duplicate/mismatch/traversal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "staging-sha256sums-"));
+  try {
+    const unifiedDir = join(dir, "unified");
+    const releaseDir = join(dir, "release");
+    mkdirSync(unifiedDir, { recursive: true });
+    mkdirSync(releaseDir, { recursive: true });
+    const zipName = "Comma-Staging-1234-x64-win.zip";
+    const zipPath = join(unifiedDir, zipName);
+    const nupkgPath = join(releaseDir, "surf.comma.desktop.staging-2.0.0-pion.1234-staging-full.nupkg");
+    writeFileSync(zipPath, "fake-unified-zip-bytes", "utf8");
+    writeFileSync(nupkgPath, "fake-nupkg-bytes", "utf8");
+    const zipSha = sha256File(zipPath);
+    const nupkgSha = sha256File(nupkgPath);
+
+    // 1. Standard LF
+    writeFileSync(
+      join(dir, "SHA256SUMS"),
+      `${nupkgSha}  release/surf.comma.desktop.staging-2.0.0-pion.1234-staging-full.nupkg\n${zipSha}  unified/${zipName}\n`,
+      "utf8",
+    );
+    const okLf = verifyStagingArtifactSha256Sums(dir);
+    assert.equal(okLf.packagePath, zipPath);
+    assert.equal(okLf.zipRel, `unified/${zipName}`);
+    assert.equal(okLf.expectedSha256, zipSha);
+    assert.equal(okLf.verifiedCount, 2);
+
+    // 2. CRLF + binary '*' prefix
+    writeFileSync(
+      join(dir, "SHA256SUMS"),
+      `${nupkgSha.toUpperCase()} *release/surf.comma.desktop.staging-2.0.0-pion.1234-staging-full.nupkg\r\n${zipSha.toUpperCase()} *unified/${zipName}\r\n`,
+      "utf8",
+    );
+    const okCrlf = verifyStagingArtifactSha256Sums(dir);
+    assert.equal(okCrlf.expectedSha256, zipSha);
+
+    // 3. Missing unified zip line
+    writeFileSync(
+      join(dir, "SHA256SUMS"),
+      `${nupkgSha}  release/surf.comma.desktop.staging-2.0.0-pion.1234-staging-full.nupkg\n`,
+      "utf8",
+    );
+    assert.throws(() => verifyStagingArtifactSha256Sums(dir), /expected exactly 1 SHA256SUMS entry/);
+
+    // 4. Duplicate unified zip line (exact + Windows case-insensitive)
+    writeFileSync(
+      join(dir, "SHA256SUMS"),
+      `${zipSha}  unified/${zipName}\n${zipSha} *unified/${zipName}\n`,
+      "utf8",
+    );
+    assert.throws(() => verifyStagingArtifactSha256Sums(dir), /duplicate SHA256SUMS entry/);
+
+    writeFileSync(
+      join(dir, "SHA256SUMS"),
+      `${zipSha}  unified/${zipName}\n${zipSha}  UNIFIED/${zipName.toUpperCase()}\n`,
+      "utf8",
+    );
+    assert.throws(
+      () => verifyStagingArtifactSha256Sums(dir, { platform: "win32" }),
+      /duplicate SHA256SUMS entry/,
+    );
+
+    // 5. Digest mismatch
+    writeFileSync(
+      join(dir, "SHA256SUMS"),
+      `${"0".repeat(64)}  unified/${zipName}\n`,
+      "utf8",
+    );
+    assert.throws(() => verifyStagingArtifactSha256Sums(dir), /digest mismatch/);
+
+    // 6. Path traversal refused
+    writeFileSync(
+      join(dir, "SHA256SUMS"),
+      `${zipSha}  ../escape.zip\n`,
+      "utf8",
+    );
+    assert.throws(() => verifyStagingArtifactSha256Sums(dir), /unsafe path segment/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("createShadowPurePionArchive strips 5 legacy Node artifacts, repacks valid pure zip, and reports byte savings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "shadow-pure-pion-"));
+  try {
+    const srcZip = join(dir, "Comma-Staging-1234-x64-win.zip");
+    const shadowZip = join(dir, "shadow-pure-pion.zip");
+    const billPath = join(dir, "bill.json");
+    const commit = "8ab84bd9130b8ac2deca57dfa92351525dc6e459";
+    // Use high-entropy pseudo-random text so deflate compression reflects real size reduction.
+    let seed = 0x12345678;
+    const pseudoRandomText = (len) => {
+      let s = "";
+      for (let i = 0; i < len; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        s += String.fromCharCode(33 + (seed % 90));
+      }
+      return s;
+    };
+    const fakeNodeBytes = pseudoRandomText(65536);
+    const fakeMeshBytes = pseudoRandomText(16384);
+    const fakeMainJs = pseudoRandomText(8192);
+    const fakeWorkerJs = pseudoRandomText(4096);
+    const fakePkgJson = '{"type":"module"}\n';
+    const expectedRemovedUncompressed =
+      Buffer.byteLength(fakeNodeBytes) +
+      Buffer.byteLength(fakeMeshBytes) +
+      Buffer.byteLength(fakeMainJs) +
+      Buffer.byteLength(fakeWorkerJs) +
+      Buffer.byteLength(fakePkgJson);
+
+    makeZip(srcZip, {
+      "comma-staging.exe": "app-binary",
+      "resources/build.json": JSON.stringify({
+        version: "2.0.0-pion.1234",
+        versionCode: 1334,
+        channel: "staging",
+        identity: "inherit",
+        buildSha: commit,
+      }),
+      "resources/native/station/mesh/target/release/comma-station.exe": "launcher-bin",
+      "resources/native/station/station/comma-station-pion.exe": "pion-bin",
+      "resources/native/station/station/comma-runner.exe": "runner-bin",
+      "resources/native/station/node/node.exe": fakeNodeBytes,
+      "resources/native/station/station/mesh.node": fakeMeshBytes,
+      "resources/native/station/station/main.js": fakeMainJs,
+      "resources/native/station/station/read/worker.js": fakeWorkerJs,
+      "resources/native/station/station/package.json": fakePkgJson,
+    });
+
+    const bill = createShadowPurePionArchive(srcZip, shadowZip, {
+      platform: "win32",
+      outBillPath: billPath,
+      expectedSha256: sha256File(srcZip),
+    });
+
+    assert.throws(
+      () =>
+        createShadowPurePionArchive(srcZip, join(dir, "bad-sha.zip"), {
+          platform: "win32",
+          expectedSha256: "0".repeat(64),
+        }),
+      /source archive SHA-256 mismatch/,
+    );
+
+    // Drifted legacy artifact in unexpected location must fail closed rather than be silently ignored.
+    const driftedSrcZip = join(dir, "drifted-src.zip");
+    makeZip(driftedSrcZip, {
+      "comma-staging.exe": "app-binary",
+      "resources/build.json": JSON.stringify({
+        version: "2.0.0-pion.1234",
+        versionCode: 1334,
+        channel: "staging",
+        identity: "inherit",
+        buildSha: commit,
+      }),
+      "resources/native/station/mesh/target/release/comma-station.exe": "launcher-bin",
+      "resources/native/station/station/comma-station-pion.exe": "pion-bin",
+      "resources/native/station/station/node.exe": "drifted-node",
+    });
+    assert.throws(
+      () => createShadowPurePionArchive(driftedSrcZip, join(dir, "drifted-out.zip"), { platform: "win32" }),
+      /still has legacy Node artifacts: station\/node\.exe/,
+    );
+
+    assert.equal(bill.pure_layout_verified, true);
+    assert.equal(bill.build_commit, commit);
+    assert.equal(bill.build_version, "2.0.0-pion.1234");
+    assert.equal(bill.removed_count, 5);
+    assert.deepEqual(bill.missing_legacy_files, []);
+    assert.equal(bill.removed_uncompressed_bytes, expectedRemovedUncompressed);
+    assert.ok(bill.original_bytes > bill.pure_bytes);
+    assert.equal(bill.saved_bytes, bill.original_bytes - bill.pure_bytes);
+    assert.ok(bill.saved_percent > 0);
+    assert.equal(bill.shadow_sha256, sha256File(shadowZip));
+    assert.equal(JSON.parse(readFileSync(billPath, "utf8")).shadow_sha256, bill.shadow_sha256);
+
+    const unpackedShadow = join(dir, "unpacked-shadow");
+    extractArchiveSafely(shadowZip, unpackedShadow);
+    const layout = locateInstalledPackageLayout(unpackedShadow, { platform: "win32" });
+    assert.equal(layout.build.commit, commit);
+    assert.equal(assertPurePionPackageLayout(layout.station_app_dir, { platform: "win32" }).ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

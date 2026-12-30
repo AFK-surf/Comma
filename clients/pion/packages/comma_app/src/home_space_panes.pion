@@ -215,6 +215,7 @@ fn HomeColumn::new_space(self : HomeColumn, slot : view::View, ink : SpaceInk, b
           edited=fn(s : String) { comma_ui::cause(fn() { named.set(comma_app_state::clean_space_name(s) != "") }) },
           submitted=fn(_s : String) { create() },
           size_by=fn() { comma_tokens::type_scale_text_sm.size },
+          weight=comma_tokens::weight_regular,
           line=comma_tokens::type_scale_text_sm.line,
           colors_by=fn() { (ink.primary(), ink.tertiary(), ink.primary()) },
         )
@@ -444,6 +445,7 @@ fn HomeColumn::space_icon_picker_popup(self : HomeColumn, anchor : view::View, o
             })
           },
           size_by=fn() { comma_tokens::type_scale_text_sm.size },
+          weight=comma_tokens::weight_regular,
           line=comma_tokens::type_scale_text_sm.line,
           colors_by=fn() { let k = comma_ui::colors(); (k.text_primary, k.text_placeholder, k.text_primary) },
         )

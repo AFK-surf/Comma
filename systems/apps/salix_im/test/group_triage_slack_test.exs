@@ -1259,36 +1259,70 @@ defmodule SalixIM.GroupTriageSlackTest do
     refute_received :handed_off
   end
 
-  # Slack's Web API for the audience reads alone; whether the one member is a
-  # guest changes between calls.
+  # Slack's Web API for the audience reads: 30-member channel (20 humans + 10 bots)
+  # served via `users.list` (no N+1 `users.info`), plus guest toggle and live
+  # member addition for testing 60s directory TTL vs 0s live member checks.
   defmodule AudienceApi do
     @moduledoc false
     use Agent
     import Plug.Conn
 
-    def start_link(_ \\ []), do: Agent.start_link(fn -> false end, name: __MODULE__)
-    def guest(guest?), do: Agent.update(__MODULE__, fn _ -> guest? end)
+    def start_link(_ \\ []),
+      do:
+        Agent.start_link(
+          fn -> %{guest?: false, extra_members: [], users_info_calls: 0, users_list_calls: 0} end,
+          name: __MODULE__
+        )
+
+    def guest(guest?), do: Agent.update(__MODULE__, &%{&1 | guest?: guest?})
+    def extra_members(ids), do: Agent.update(__MODULE__, &%{&1 | extra_members: ids})
+    def users_info_calls, do: Agent.get(__MODULE__, & &1.users_info_calls)
+    def users_list_calls, do: Agent.get(__MODULE__, & &1.users_list_calls)
 
     def init(opts), do: opts
 
     def call(conn, _opts) do
+      state = Agent.get(__MODULE__, & &1)
+
       body =
         case conn.request_path do
           "/api/conversations.info" ->
             %{"ok" => true, "channel" => %{"id" => "C0SLACKRD", "is_shared" => false}}
 
           "/api/conversations.members" ->
-            %{"ok" => true, "members" => ["U0LIN"], "response_metadata" => %{"next_cursor" => ""}}
+            members =
+              ["U0LIN"] ++
+                Enum.map(1..19, &"U0M#{&1}") ++
+                Enum.map(1..10, &"U0BOT#{&1}") ++
+                state.extra_members
+
+            %{"ok" => true, "members" => members, "response_metadata" => %{"next_cursor" => ""}}
+
+          "/api/users.list" ->
+            Agent.update(__MODULE__, &%{&1 | users_list_calls: &1.users_list_calls + 1})
+
+            members =
+              [%{"id" => "U0LIN", "team_id" => "T0RD", "is_restricted" => state.guest?}] ++
+                Enum.map(1..19, &%{"id" => "U0M#{&1}", "team_id" => "T0RD"}) ++
+                Enum.map(1..10, &%{"id" => "U0BOT#{&1}", "team_id" => "T0RD", "is_bot" => true})
+
+            %{"ok" => true, "members" => members, "response_metadata" => %{"next_cursor" => ""}}
 
           "/api/users.info" ->
-            %{
-              "ok" => true,
-              "user" => %{
-                "id" => "U0LIN",
-                "team_id" => "T0RD",
-                "is_restricted" => Agent.get(__MODULE__, & &1)
-              }
-            }
+            Agent.update(__MODULE__, &%{&1 | users_info_calls: &1.users_info_calls + 1})
+            {:ok, raw, _} = read_body(conn)
+            user_id = URI.decode_query(raw)["user"] || "U0LIN"
+
+            user =
+              case user_id do
+                "U0NEWGUEST" ->
+                  %{"id" => "U0NEWGUEST", "team_id" => "T0RD", "is_restricted" => true}
+
+                _ ->
+                  %{"id" => "U0LIN", "team_id" => "T0RD", "is_restricted" => state.guest?}
+              end
+
+            %{"ok" => true, "user" => user}
 
           _other ->
             %{"ok" => false, "error" => "unknown_method"}
@@ -1298,9 +1332,13 @@ defmodule SalixIM.GroupTriageSlackTest do
     end
   end
 
-  test "a member made a guest a moment ago makes the channel external, cache or not", %{
-    connect: connect
-  } do
+  test "30-member channel with bots uses 60s users.list cache, blocks newly added guests immediately, and refreshes after 60s TTL",
+       %{
+         connect: connect
+       } do
+    SystemsClock.manual()
+    SystemsRuntime.ETS.delete_all_objects(:salix_im_conversation_audience_slack_users)
+    SystemsRuntime.ETS.delete_all_objects(:salix_im_conversation_audience_slack_directory)
     start_supervised!(AudienceApi)
     previous = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
 
@@ -1310,6 +1348,8 @@ defmodule SalixIM.GroupTriageSlackTest do
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
     on_exit(fn ->
+      SystemsClock.reset()
+
       if previous,
         do: SystemsRuntime.put_env(:salix_im, :slack_api_base_url, previous),
         else: SystemsRuntime.delete_env(:salix_im, :slack_api_base_url)
@@ -1317,13 +1357,40 @@ defmodule SalixIM.GroupTriageSlackTest do
 
     batch = %{id: "sgb_1", chat_id: @channel, router_agent_id: "agt_router"}
     refute GroupTriage.Slack.external_chat?(batch, connect, [])
+    assert AudienceApi.users_list_calls() == 1
+    assert AudienceApi.users_info_calls() == 0
 
-    # The placement cache still holds the member as internal for a minute.
-    assert SalixIM.Provider.Slack.AudiencePlacement.lookup_user(connect, "U0LIN") == :internal
-    AudienceApi.guest(true)
-    assert SalixIM.Provider.Slack.AudiencePlacement.lookup_user(connect, "U0LIN") == :internal
-
+    # Within the 60s directory TTL, a newly added guest is blocked immediately (0s)
+    # because conversations.members is read live and misses fall back to users.info.
+    AudienceApi.extra_members(["U0NEWGUEST"])
     assert GroupTriage.Slack.external_chat?(batch, connect, [])
+    assert AudienceApi.users_list_calls() == 1
+    assert AudienceApi.users_info_calls() == 1
+    AudienceApi.extra_members([])
+
+    # An existing internal member demoted to guest stays cached within 60s...
+    AudienceApi.guest(true)
+    SystemsClock.advance(30_000)
+    refute GroupTriage.Slack.external_chat?(batch, connect, [])
+    assert AudienceApi.users_list_calls() == 1
+
+    # ...and is detected automatically once the 60s TTL elapses.
+    SystemsClock.advance(31_000)
+    assert GroupTriage.Slack.external_chat?(batch, connect, [])
+    assert AudienceApi.users_list_calls() == 2
+
+    # Explicitly trusting the guest or the channel allows it again.
+    refute GroupTriage.Slack.external_chat?(
+             batch,
+             Map.put(connect, "trusted_external_user_ids", ["U0LIN"]),
+             []
+           )
+
+    refute GroupTriage.Slack.external_chat?(
+             batch,
+             Map.put(connect, "trusted_internal_chat_ids", [@channel]),
+             []
+           )
   end
 
   describe "Stage-1 intake pre-gate and Slack context speaker_role" do

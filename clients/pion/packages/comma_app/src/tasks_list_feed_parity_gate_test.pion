@@ -287,6 +287,12 @@ test "Tasks P2-253: four pictures make a sideways strip a drag of 200 moves with
     media.push(comma_app_state::FeedMedia::{ attachment_id: "a-\{i}", mime_type: "image/png", width: 800, height: 600, filename: "shot-\{i}.png" })
   }
   let (m, fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, words="Shipped", media~, files=[comma_app_state::FeedFile::{ name: "report.pdf", mime_type: "application/pdf" }], pull=comma_app_state::TaskPull::{ number: 12, state: "merged", url: "https://github.com/example/repo/pull/12" })])
+  debug_assert(t.query(view::Role::Group, label="Media") is Some(_), "English media group")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="媒体") is Some(_), "Chinese media group")
+  set_locale(comma_i18n::Locale::En)
+  t.run_for(300.0)
   let before = tlf_at(t, "shot-0.png")
   debug_assert(before.0 > 0.0 && shows(t, "shot-1.png"), "the strip's cells: \{tlf_said(t)}")
   t.drag(before.0 + 20.0, before.1, before.0 - 180.0, before.1, steps=8)
@@ -348,7 +354,12 @@ test "Tasks P2-255: only an entry after the watermark wears the unread dot; Mark
     tlf_entry("new", comma_app_state::TaskState::NeedsReview, 5L, words="Newer"),
     tlf_entry("old", comma_app_state::TaskState::NeedsReview, 60L, words="Older"),
   ], last_seen=seen)
-  debug_assert(t.all(view::Role::Status, label="unread").length() == 1, "one unread dot")
+  debug_assert(t.all(view::Role::Status, label="Unread").length() == 1, "one unread dot")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Status, label="未读").length() == 1, "one localized unread dot")
+  set_locale(comma_i18n::Locale::En)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("task_feed_column_needs_review") + " " + msg("task_feed_column_options"))
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("task_feed_mark_caught_up"))

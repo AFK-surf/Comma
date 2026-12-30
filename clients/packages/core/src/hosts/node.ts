@@ -1054,6 +1054,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
 /** Runs the core in this utility process once Main says where its data goes. */
 export function startCoreUtility(parent: ParentPort): void {
   let host: UtilityHost | null = null;
+  let desktop: UtilityDesktopStart | undefined;
   let core: Core | null = null;
   /** The clock an Electron e2e moves (`testClock`); none otherwise. */
   let time: TestTime | null = null;
@@ -1064,12 +1065,13 @@ export function startCoreUtility(parent: ParentPort): void {
     const message = event.data as MainToCore;
     if (message.type === CORE_START) {
       if (host) return;
+      desktop = message.desktop;
       host = new UtilityHost(
         parent,
         message.dataDir,
         message.legacyTasksPath,
         message.session,
-        message.desktop,
+        desktop,
         message.localDrive === true,
         message.legacyMeetingTasksPath,
         message.stationPeers,
@@ -1102,6 +1104,9 @@ export function startCoreUtility(parent: ParentPort): void {
         return;
       case "update-progress":
         host.updateProgress(message.percent);
+        return;
+      case "loopback-pages":
+        if (desktop) desktop.pages = message.pages;
         return;
       case "meeting-event":
         host.meetingEvent(message.event);

@@ -1,12 +1,42 @@
 #pragma once
 
+#include <cstdint>
+
+namespace comma::qcc::win {
+
+// 32-bit synthetic input marker ("SYNT") attached to SendInput dwExtraInfo.
+// Windows NT truncates INPUT_MOUSE dwExtraInfo to its low 32 bits before delivering
+// MSLLHOOKSTRUCT::dwExtraInfo to WH_MOUSE_LL, so the tag MUST fit in uint32_t with
+// zero upper 32 bits and stay outside Windows touch/pen MI_WP_SIGNATURE (0xFF515700..0xFF5157FF).
+inline constexpr uint32_t kSyntheticInputTag32 = 0x53594E54U;
+static_assert(
+    kSyntheticInputTag32 != 0 &&
+        (kSyntheticInputTag32 < 0xFF515700U || kSyntheticInputTag32 > 0xFF5157FFU),
+    "kSyntheticInputTag32 must be non-zero and outside Windows MI_WP_SIGNATURE range");
+
+// Win32 LLMHF_INJECTED / LLKHF_INJECTED bitmasks, mirrored here so protocol tests on
+// non-Windows hosts validate the exact same hook filter logic as the Win32 daemon.
+inline constexpr uint32_t kLowLevelMouseInjectedFlag = 0x00000001U;
+inline constexpr uint32_t kLowLevelKeyboardInjectedFlag = 0x00000010U;
+
+inline constexpr bool is_our_synthetic_mouse_input(uint32_t flags, uint64_t extra_info) noexcept {
+  return (flags & kLowLevelMouseInjectedFlag) != 0 &&
+         extra_info == static_cast<uint64_t>(kSyntheticInputTag32);
+}
+
+inline constexpr bool is_our_synthetic_keyboard_input(uint32_t flags, uint64_t extra_info) noexcept {
+  return (flags & kLowLevelKeyboardInjectedFlag) != 0 &&
+         extra_info == static_cast<uint64_t>(kSyntheticInputTag32);
+}
+
+}  // namespace comma::qcc::win
+
 #ifdef _WIN32
 
 #include <windows.h>
 
 #include <atomic>
 #include <condition_variable>
-#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -15,7 +45,16 @@ namespace comma::qcc::win {
 
 // Synthetic input marker attached to SendInput dwExtraInfo so our WH_KEYBOARD_LL / WH_MOUSE_LL
 // hooks ignore our own injected events while immediately detecting physical user input.
-inline constexpr ULONG_PTR kSyntheticInputTag = static_cast<ULONG_PTR>(0x4351434353594E54ULL);
+inline constexpr ULONG_PTR kSyntheticInputTag = static_cast<ULONG_PTR>(kSyntheticInputTag32);
+static_assert(
+    static_cast<uint64_t>(kSyntheticInputTag) == static_cast<uint64_t>(kSyntheticInputTag32) &&
+        static_cast<uint64_t>(static_cast<uint32_t>(kSyntheticInputTag)) ==
+            static_cast<uint64_t>(kSyntheticInputTag),
+    "kSyntheticInputTag must survive 32-bit dwExtraInfo truncation without loss");
+static_assert(
+    kLowLevelMouseInjectedFlag == static_cast<uint32_t>(LLMHF_INJECTED) &&
+        kLowLevelKeyboardInjectedFlag == static_cast<uint32_t>(LLKHF_INJECTED),
+    "Injected hook flag constants must match Win32 LLMHF_INJECTED and LLKHF_INJECTED");
 
 struct HookCallbacks {
   std::function<void()> on_escape;
@@ -114,7 +153,7 @@ class LowLevelInputHooks {
   static LRESULT CALLBACK keyboard_proc(int code, WPARAM wparam, LPARAM lparam) {
     if (code == HC_ACTION && lparam != 0) {
       const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
-      if (kb->dwExtraInfo != kSyntheticInputTag &&
+      if (!is_our_synthetic_keyboard_input(kb->flags, static_cast<uint64_t>(kb->dwExtraInfo)) &&
           (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN)) {
         if (auto* self = active_instance().load()) {
           self->dispatch_key(kb->vkCode == VK_ESCAPE);
@@ -127,7 +166,7 @@ class LowLevelInputHooks {
   static LRESULT CALLBACK mouse_proc(int code, WPARAM wparam, LPARAM lparam) {
     if (code == HC_ACTION && lparam != 0) {
       const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
-      if (ms->dwExtraInfo != kSyntheticInputTag &&
+      if (!is_our_synthetic_mouse_input(ms->flags, static_cast<uint64_t>(ms->dwExtraInfo)) &&
           (wparam == WM_LBUTTONDOWN || wparam == WM_RBUTTONDOWN ||
            wparam == WM_MBUTTONDOWN || wparam == WM_XBUTTONDOWN ||
            wparam == WM_MOUSEWHEEL || wparam == WM_MOUSEHWHEEL)) {

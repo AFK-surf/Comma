@@ -7,6 +7,9 @@
 // `pion/station/packages/parse_acp/src/acp.pion`).
 
 import "base_codec"
+import "fs"
+import "host_shim"
+import "station_sys"
 
 pub let AGY_MCP_TOKEN_VAR : String = "COMMA_STATION_MCP_TOKEN"
 pub let AGY_MCP_URL_VAR : String = "COMMA_STATION_MCP_URL"
@@ -91,11 +94,12 @@ pub fn build_agy_launch(opts : OpenOptions, inherited_env : Array[String]) -> Re
   env = env_set(env, "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
   env = env_set(env, AGY_MCP_TOKEN_VAR, opts.mcp_token)
   env = env_set(env, AGY_MCP_URL_VAR, opts.mcp_url)
+  let (resolved_program, resolved_args) = resolve_win_cmd_launch(opts.program, args, env)
 
   Ok(LaunchSpec::{
     runtime: RuntimeKind::Agy,
-    program: opts.program,
-    args: args,
+    program: resolved_program,
+    args: resolved_args,
     env: env_to_pairs(env),
     cwd: opts.cwd,
     session_id: opts.resume,
@@ -522,11 +526,23 @@ pub fn agy_notice_failure(said : String) -> Option[FailureReason] {
     return None
   }
   let last = last_line_trimmed(text)
-  let lower = ascii_lower(last)
-  if !lower.starts_with("\xe2\x9a\xa0") {
+  let raw_lower = ascii_lower(last)
+  if !raw_lower.starts_with("\xe2\x9a\xa0") {
     return None
   }
+  // Normalize optional UTF-8 VS16 (`\xef\xb8\x8f`) immediately following `⚠`.
+  let lower = if raw_lower.starts_with("\xe2\x9a\xa0\xef\xb8\x8f") {
+    "\xe2\x9a\xa0" + raw_lower.slice(6, raw_lower.length())
+  } else {
+    raw_lower
+  }
   if lower == "\xe2\x9a\xa0 agent execution terminated due to error." {
+    return Some(FailureReason::Other)
+  }
+  if lower == "\xe2\x9a\xa0 there was a network issue connecting to the server, please try again." {
+    return Some(FailureReason::Other)
+  }
+  if lower == "\xe2\x9a\xa0 invalid_argument (code 400): request contains an invalid argument." {
     return Some(FailureReason::Other)
   }
   if lower.starts_with("\xe2\x9a\xa0 agent executor error:") {
@@ -679,7 +695,153 @@ struct AgySaidState {
 struct AgyCallState {
   name : String
   mut input : Option[String]
+  mut raw_input : base_codec::Json
   mut output : String
+}
+
+fn agy_pad_int(n : Int64, width : Int) -> String {
+  let neg = n < 0L
+  let abs_s = (if neg { -n } else { n }).to_string()
+  let target = if neg { width - 1 } else { width }
+  let mut out = abs_s
+  while out.length() < target {
+    out = "0" + out
+  }
+  if neg { "-" + out } else { out }
+}
+
+fn agy_div_euclid(a : Int64, b : Int64) -> Int64 {
+  let q = a / b
+  let r = a % b
+  if r < 0L { q - 1L } else { q }
+}
+
+/// Formats epoch milliseconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`),
+/// aligned with `systems/station/src/read/transcript.ts:iso`.
+pub fn agy_iso_ms(ms : Int64) -> String {
+  let days = agy_div_euclid(ms, 86400000L)
+  let rest = ms - days * 86400000L
+  let z = days + 719468L
+  let era = agy_div_euclid(z, 146097L)
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let y = yoe + era * 400L + (if m <= 2L { 1L } else { 0L })
+  let h = rest / 3600000L
+  let mi = (rest / 60000L) % 60L
+  let s = (rest / 1000L) % 60L
+  let milli = rest % 1000L
+  agy_pad_int(y, 4) + "-" + agy_pad_int(m, 2) + "-" + agy_pad_int(d, 2) + "T" + agy_pad_int(h, 2) + ":" + agy_pad_int(mi, 2) + ":" + agy_pad_int(s, 2) + "." + agy_pad_int(milli, 3) + "Z"
+}
+
+/// Transcript path `<profile_home>/agy-sessions/<session_id>.jsonl`,
+/// aligned with `systems/station/src/agents/agy.ts:218-220`.
+pub fn agy_transcript_path(profile_home : String, session_id : String) -> Option[String] {
+  if profile_home == "" || !is_valid_agy_session_id(session_id) {
+    return None
+  }
+  Some(fs::join(fs::join(profile_home, "agy-sessions"), session_id + ".jsonl"))
+}
+
+pub fn agy_kept_session_line(id : String, cwd : String, at : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("type", base_codec::json_str("session")),
+      ("id", base_codec::json_str(id)),
+      ("cwd", base_codec::json_str(cwd)),
+      ("at", base_codec::json_str(at)),
+    ]),
+  )
+}
+
+pub fn agy_kept_user_line(text : String, at : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("type", base_codec::json_str("user")),
+      ("text", base_codec::json_str(text)),
+      ("at", base_codec::json_str(at)),
+    ]),
+  )
+}
+
+pub fn agy_kept_end_line(outcome : String, at : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("type", base_codec::json_str("end")),
+      ("outcome", base_codec::json_str(outcome)),
+      ("at", base_codec::json_str(at)),
+    ]),
+  )
+}
+
+fn agy_kept_text_line(kind : String, text : String, at : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("type", base_codec::json_str(kind)),
+      ("text", base_codec::json_str(text)),
+      ("at", base_codec::json_str(at)),
+    ]),
+  )
+}
+
+fn agy_kept_tool_line(
+  id : String,
+  name : String,
+  input : base_codec::Json,
+  output : String,
+  ok : Bool,
+  at : String,
+) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("type", base_codec::json_str("tool")),
+      ("id", base_codec::json_str(id)),
+      ("name", base_codec::json_str(name)),
+      ("input", input),
+      ("output", base_codec::json_str(truncate_bytes_utf8(output, 4000))),
+      ("ok", base_codec::json_bool(ok)),
+      ("at", base_codec::json_str(at)),
+    ]),
+  )
+}
+
+/// Appends `KeptLine` JSONL records to `<profile_home>/agy-sessions/<session_id>.jsonl`,
+/// aligned with `systems/station/src/agents/agy.ts:594-600`.
+pub fn agy_append_kept_lines(
+  profile_home : String,
+  session_id : Option[String],
+  lines : Array[String],
+) -> Unit {
+  if lines.length() == 0 {
+    return
+  }
+  if host_shim::world().is_none() || profile_home == "" {
+    lines.clear()
+    return
+  }
+  match session_id {
+    Some(sid) => {
+      match agy_transcript_path(profile_home, sid) {
+        Some(path) => {
+          let dir = fs::join(profile_home, "agy-sessions")
+          let dir_ok = station_sys::mkdir_p(dir)
+          let payload = join_sep(lines, "\n") + "\n"
+          let wrote = dir_ok && station_sys::write_file_mode(path, payload.to_bytes(), mode = 384, append = true)
+          if !wrote {
+            let _ = host_shim::write_stderr_line(
+              "[agents::agy] transcript line not kept for session " + sid + ": failed to append " + path,
+            )
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  lines.clear()
 }
 
 /// Stateful `session/update` -> `LiveEvent` translator (aligned with `AgyLive` in `agy.ts`).
@@ -688,10 +850,20 @@ pub struct AgyLive {
   calls : Map[String, AgyCallState]
   call_order : Array[String]
   mut seq : Int
+  kept : Array[String]
 }
 
 pub fn AgyLive::new() -> AgyLive {
-  AgyLive::{ said: None, calls: Map::new(), call_order: [], seq: 0 }
+  AgyLive::{ said: None, calls: Map::new(), call_order: [], seq: 0, kept: [] }
+}
+
+pub fn AgyLive::take_kept(self : AgyLive) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<self.kept.length() {
+    out.push(self.kept[i])
+  }
+  self.kept.clear()
+  out
 }
 
 pub fn AgyLive::call_open(self : AgyLive) -> Bool {
@@ -709,6 +881,10 @@ fn AgyLive::end_said(self : AgyLive, out : Array[LiveEvent]) -> Unit {
   match self.said {
     Some(s) => {
       out.push(LiveEvent::End(s.id))
+      if trim_ascii(s.text) != "" {
+        let kind = if s.step == "text" { "assistant" } else { "thinking" }
+        self.kept.push(agy_kept_text_line(kind, s.text, agy_iso_ms(host_shim::wall_ms())))
+      }
       self.said = None
     }
     None => ()
@@ -762,8 +938,13 @@ pub fn AgyLive::feed(self : AgyLive, update : base_codec::Json) -> Array[LiveEve
     let mut call_opt = self.calls.get(id)
     if (call_opt is None) && kind == "tool_call" {
       let name = agy_tool_name(update)
-      let inp = raw_input_string(base_codec::json_get(update, "rawInput"))
-      let st = AgyCallState::{ name: name, input: inp, output: "" }
+      let raw_inp_opt = base_codec::json_get(update, "rawInput")
+      let raw_inp = match raw_inp_opt {
+        Some(v) => v
+        None => base_codec::json_null()
+      }
+      let inp = raw_input_string(raw_inp_opt)
+      let st = AgyCallState::{ name: name, input: inp, raw_input: raw_inp, output: "" }
       self.calls.set(id, st)
       self.call_order.push(id)
       out.push(LiveEvent::Phase("working"))
@@ -774,7 +955,14 @@ pub fn AgyLive::feed(self : AgyLive, update : base_codec::Json) -> Array[LiveEve
       None => return out
       Some(call) => {
         if call.input is None {
-          call.input = raw_input_string(base_codec::json_get(update, "rawInput"))
+          let raw_inp_opt = base_codec::json_get(update, "rawInput")
+          match raw_inp_opt {
+            Some(v) if !(v is base_codec::Json::Null) => {
+              call.raw_input = v
+              call.input = raw_input_string(raw_inp_opt)
+            }
+            _ => ()
+          }
         }
         let output = agy_tool_output(update)
         if output != "" && output != call.output {
@@ -792,6 +980,16 @@ pub fn AgyLive::feed(self : AgyLive, update : base_codec::Json) -> Array[LiveEve
         if status == "completed" || status == "failed" {
           let _ = self.calls.remove(id)
           out.push(LiveEvent::End(id))
+          self.kept.push(
+            agy_kept_tool_line(
+              call_id,
+              call.name,
+              call.raw_input,
+              call.output,
+              status == "completed",
+              agy_iso_ms(host_shim::wall_ms()),
+            ),
+          )
         }
       }
     }
@@ -804,9 +1002,23 @@ pub fn AgyLive::end(self : AgyLive) -> Array[LiveEvent] {
   self.end_said(out)
   for i in 0..<self.call_order.length() {
     let id = self.call_order[i]
-    if self.calls.get(id).is_some() {
-      let _ = self.calls.remove(id)
-      out.push(LiveEvent::End(id))
+    match self.calls.get(id) {
+      Some(call) => {
+        let _ = self.calls.remove(id)
+        out.push(LiveEvent::End(id))
+        let call_id = if id.starts_with("call:") { id.slice(5, id.length()) } else { id }
+        self.kept.push(
+          agy_kept_tool_line(
+            call_id,
+            call.name,
+            call.raw_input,
+            call.output,
+            false,
+            agy_iso_ms(host_shim::wall_ms()),
+          ),
+        )
+      }
+      None => ()
     }
   }
   self.call_order.clear()
@@ -824,6 +1036,7 @@ pub enum AgyStage {
 /// ACP JSON-RPC 2.0 session protocol state machine for `agy acp`.
 pub struct AgyParser {
   pub cwd : String
+  pub profile_home : String
   pub mcp_url : String
   pub mcp_token : String
   pub instructions : String
@@ -851,12 +1064,14 @@ pub struct AgyParser {
   pub superseded : Array[String]
   pub live : AgyLive
   pub pending_writes : Array[String]
+  pub pending_kept : Array[String]
   pub mut open_error : Option[(FailureReason, String)]
 }
 
 pub fn AgyParser::new(opts : OpenOptions) -> AgyParser {
   AgyParser::{
     cwd: opts.cwd,
+    profile_home: opts.profile_home,
     mcp_url: opts.mcp_url,
     mcp_token: opts.mcp_token,
     instructions: opts.instructions,
@@ -884,6 +1099,7 @@ pub fn AgyParser::new(opts : OpenOptions) -> AgyParser {
     superseded: [],
     live: AgyLive::new(),
     pending_writes: [],
+    pending_kept: [],
     open_error: None,
   }
 }
@@ -981,6 +1197,10 @@ pub fn AgyParser::feed_line(self : AgyParser, line : String) -> Array[RuntimeEve
             let live_evs = self.live.feed(upd)
             for i in 0..<live_evs.length() {
               out.push(RuntimeEvent::Live(live_evs[i]))
+            }
+            let kept = self.live.take_kept()
+            for i in 0..<kept.length() {
+              self.pending_kept.push(kept[i])
             }
           }
           None => ()
@@ -1085,6 +1305,9 @@ pub fn AgyParser::feed_line(self : AgyParser, line : String) -> Array[RuntimeEve
       self.open_deadline_ms = 0L
       return out
     }
+    if self.resume is None {
+      self.pending_kept.push(agy_kept_session_line(sid, self.cwd, agy_iso_ms(host_shim::wall_ms())))
+    }
     match self.requested_model {
       Some(m) => {
         match agy_variant(m, self.requested_effort, available) {
@@ -1143,20 +1366,38 @@ pub fn AgyParser::feed_line(self : AgyParser, line : String) -> Array[RuntimeEve
     Some(cur) if cur == resp_id => ()
     _ => return out
   }
+  let has_err = match base_codec::json_get(msg, "error") {
+    Some(e) if !(e is base_codec::Json::Null) => true
+    _ => false
+  }
+  // Out-of-order steer reply race (aligned with `monoid` `parse_acp/src/acp.pion:1343-1364`):
+  // if the current owner answers without a JSON-RPC error while not aborting and older
+  // superseded prompts remain in flight, promote the most recent remaining in-flight prompt
+  // to owner and keep the turn open.
+  if !has_err && !self.aborting && self.superseded.length() > 0 {
+    self.owner = self.superseded.pop()
+    return out
+  }
   let said = self.live.last_text()
   let ended = self.live.end()
   for i in 0..<ended.length() {
     out.push(RuntimeEvent::Live(ended[i]))
   }
-  let has_err = match base_codec::json_get(msg, "error") {
-    Some(e) if !(e is base_codec::Json::Null) => true
-    _ => false
+  let kept = self.live.take_kept()
+  for i in 0..<kept.length() {
+    self.pending_kept.push(kept[i])
   }
   let outcome = if self.aborting && has_err {
     TurnOutcome::Aborted
   } else {
     agy_outcome(msg, said)
   }
+  let outcome_kind = match outcome {
+    TurnOutcome::Completed => "completed"
+    TurnOutcome::Aborted => "aborted"
+    TurnOutcome::Failed(_, _) => "failed"
+  }
+  self.pending_kept.push(agy_kept_end_line(outcome_kind, agy_iso_ms(host_shim::wall_ms())))
   self.busy = false
   self.aborting = false
   self.owner = None

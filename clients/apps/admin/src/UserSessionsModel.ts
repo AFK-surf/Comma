@@ -71,13 +71,13 @@ export function sessionDeviceLabel(session: AdminSession) {
     case "web":
       return messages.admin_device_web();
     case "electron":
-      return "Comma Desktop";
+      return messages.admin_device_desktop();
     case "android":
-      return "Comma Android app";
+      return messages.admin_device_android();
     case "ios":
-      return "Comma on iPhone";
+      return messages.admin_device_ios();
     case "watch":
-      return "Comma on Apple Watch";
+      return messages.admin_device_watch();
     case "api":
       return messages.admin_device_api();
     case "ssh":

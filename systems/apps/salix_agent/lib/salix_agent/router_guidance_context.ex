@@ -28,6 +28,15 @@ defmodule SalixAgent.RouterGuidanceContext do
 
   @slack_source_guidance_suffix " For manual_required on that threaded Slack source, follow task_card.next_action once without starting a new root. When people in this thread tell you to stop following it or to be quiet (stop watching, shut up, 别跟了, 闭嘴), staying silent is not enough: reply there in one short line that a mention brings you back, then call im_api.slack.leave_thread as your last action in this thread; the runtime then marks your reply as left. Images staged from the current Slack trigger are included as native image input. Every other attachment is announced with its VFS path only; read it with fs.read_file, or stage it on a connected runner with env.copy and convert it with env.exec. Report an explicit read or conversion failure instead of pretending you read the file."
 
+  @handoff_and_slack_view_prefix "When delegating research, synthesis, or multi-item drafts to a Worker Task, ask the Worker to return format-neutral structured facts, links, and draft content rather than channel-specific markup, while keeping unauthorized external posting prohibited; the Router chooses the target channel's native presentation when delivering. " <>
+                                   "When posting structured multi-item updates, briefings, alerts, tables, or metric comparisons to Slack via im_api.slack.post_channel_message, im_api.slack.reply_message, or im_api.slack.send_dm, "
+
+  @slack_view_guidance_internal "read help for the tool first if its view schema is not already visible, then pass a declarative view with a short notification text summary. "
+
+  @slack_view_guidance_external "pass a declarative view with a short notification text summary. "
+
+  @slack_view_guidance_suffix "Keep routine short notices and one-line replies as plain Markdown text, and never pass raw Block Kit JSON."
+
   @doc "The provider state key."
   def provider, do: @provider
 
@@ -71,7 +80,11 @@ defmodule SalixAgent.RouterGuidanceContext do
       "\n\n" <>
       @slack_source_guidance_prefix <>
       @slack_source_reply_guidance_internal <>
-      @slack_source_guidance_suffix
+      @slack_source_guidance_suffix <>
+      "\n\n" <>
+      @handoff_and_slack_view_prefix <>
+      @slack_view_guidance_internal <>
+      @slack_view_guidance_suffix
   end
 
   defp render_content(:external) do
@@ -79,7 +92,11 @@ defmodule SalixAgent.RouterGuidanceContext do
       "\n\n" <>
       @slack_source_guidance_prefix <>
       @slack_source_reply_guidance_external <>
-      @slack_source_guidance_suffix
+      @slack_source_guidance_suffix <>
+      "\n\n" <>
+      @handoff_and_slack_view_prefix <>
+      @slack_view_guidance_external <>
+      @slack_view_guidance_suffix
   end
 
   defp payload(content) do

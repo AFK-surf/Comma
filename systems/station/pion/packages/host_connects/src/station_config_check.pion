@@ -1,11 +1,18 @@
 import "fs"
 import "host_runtime"
 import "json"
+import "station_tasks_core"
 
 // ---------------------------------------------------------------------------
 // 1:1 `config.json` validation mirroring `systems/station/src/accounts/check.ts`
 // and `systems/profiles/sources.json`, plus `task_models` computation mirroring
 // `systems/station/src/tasks/tasks.ts:420-434` and `accounts/sources.ts:154-184`.
+
+/// Runtimes currently implemented by the Pion Station task runner.
+/// Delegates to `station_tasks_core::is_supported_task_runtime` as the single source of truth.
+pub fn is_supported_task_runtime(rt : String) -> Bool {
+  station_tasks_core::is_supported_task_runtime(rt)
+}
 
 fn is_local_only_runtime(rt : String) -> Bool {
   rt == "agy" ||
@@ -339,6 +346,25 @@ fn profile_needs_key(kind : String, provider : String) -> Bool {
   true
 }
 
+/// True iff a profile has `share.borrowed == true` or a non-empty `share.lend` config.
+pub fn profile_is_shared_doc(p : json::JsonValue) -> Bool {
+  match json_get_field(p, "share") {
+    Some(sh) => {
+      if json_get_field(sh, "borrowed") is Some(json::JsonValue::JBool(true)) {
+        return true
+      }
+      match json_get_field(sh, "lend") {
+        None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JBool(false)) => false
+        Some(json::JsonValue::JStr(s)) => s.trim() != ""
+        Some(json::JsonValue::JArr(items)) => items.length() > 0
+        Some(json::JsonValue::JObj(entries)) => entries.length() > 0
+        Some(_) => true
+      }
+    }
+    None => false
+  }
+}
+
 /// Mirror `systems/station/src/agents/profiles.ts:profileRuntimes`.
 pub fn profile_runtimes_for_doc(p : json::JsonValue) -> Array[String] {
   match json_get_field(p, "id") {
@@ -354,7 +380,7 @@ pub fn profile_runtimes_for_doc(p : json::JsonValue) -> Array[String] {
     _ => ""
   }
   if rt == "agy" {
-    return if cred == "machine" { ["agy"] } else { [] }
+    return if cred == "machine" && !profile_is_shared_doc(p) { ["agy"] } else { [] }
   }
   if is_local_only_runtime(rt) {
     return if cred == "machine" || cred == "subscription" || cred == "env" { [rt] } else { [] }
@@ -455,9 +481,7 @@ pub fn check_station_config(raw : json::JsonValue) -> Result[Unit, String] {
     }
   }
 
-  let runtimes_list : Array[String] = [
-    "claude", "codex", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot",
-  ]
+  let runtimes_list = account_runtimes()
   let credentials_list : Array[String] = ["subscription", "api_key", "machine", "env"]
 
   // `profiles`
@@ -800,6 +824,9 @@ pub fn compute_task_models_from_doc(
   let distinct_runtimes = task_runtimes(profiles)
   let fields : Array[json::JsonField] = []
   for rt in distinct_runtimes {
+    if !is_supported_task_runtime(rt) {
+      continue
+    }
     let known : Array[String] = []
     for p in eligible_task_profiles(doc,profiles,managed_workload,is_desktop_instance,host,workspace,rt) {
       collect_profile_models(p,known)
@@ -902,4 +929,10 @@ fn eligible_task_profiles(doc : json::JsonValue, profiles : Array[json::JsonValu
     }
   }
   candidates
+}
+
+fn account_runtimes() -> Array[String] {
+  [
+    "claude", "codex", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot",
+  ]
 }

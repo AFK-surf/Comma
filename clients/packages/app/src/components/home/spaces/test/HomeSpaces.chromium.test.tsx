@@ -72,7 +72,7 @@ const kept = (id: string, spaceId = homeDefaultSpaceId): HomeWidgetRecord => ({
   id,
   spaceId,
   kind: "custom_ui",
-  size: "regular",
+  size: "small",
   kept: true,
   title: id,
   ui: { part: {} as never, groupId: "group" },
@@ -233,6 +233,7 @@ it("gives a widget the whole row and back, from a right click on it", async () =
   const sizes = within(menu).getAllByRole("menuitemradio");
   expect(sizes.map((row) => [row.textContent, row.ariaChecked])).toEqual([
     ["Small", "false"],
+    ["Medium", "false"],
     ["Large", "true"],
   ]);
   await act(() => userEvent.click(sizes[0]!));
@@ -311,7 +312,7 @@ it("draws the widget replied to over the composer too, and says when it was new"
   expect(within(menu).getByText("Updated just now")).toBeVisible();
   await act(() => userEvent.click(within(menu).getByText("Reply")));
   await frames(60);
-  expect(within(slot).getByText("Weather regular")).toBeVisible();
+  expect(within(slot).getByText("Weather small")).toBeVisible();
   expect(card("Weather")).toBeVisible();
   // As on Home, however wide the chat is.
   const docked = within(slot).getByTestId("home-widget-docked");
@@ -349,7 +350,7 @@ it("keeps what is written about in sight when Home has no more of it", async () 
   );
   await frames(2);
   expect(screen.queryByRole("listitem", { name: "Weather" })).toBeNull();
-  expect(within(slot).getByText("Weather regular")).toBeVisible();
+  expect(within(slot).getByText("Weather small")).toBeVisible();
   await act(async () => {
     writeWidgetFocus("test", undefined);
     writeWidgetDock("test", undefined);
@@ -410,7 +411,7 @@ it("puts back only the widget taken off: one sent to another Space since stays t
     layout.dispatch({
       type: "widgets.arrange",
       spaceId: "work",
-      places: [{ id: "Checks", size: "regular" }],
+      places: [{ id: "Checks", size: "small" }],
     })
   );
   await frames(20);
@@ -570,7 +571,7 @@ it("holds the place of a page being made, and shows the page in it", async () =>
         id: "Rates",
         spaceId: homeDefaultSpaceId,
         kind: "custom_ui",
-        size: "regular",
+        size: "small",
         kept: true,
         asked: { text: "Rates", sent: "Rates", at: 1, request: "request-1" },
       },
@@ -585,7 +586,7 @@ it("holds the place of a page being made, and shows the page in it", async () =>
     layout.dispatch({ type: "widget.made", id: "Rates", ui: kept("Rates").ui! })
   );
   await frames(60);
-  expect(screen.getByText("Rates regular")).toBeVisible();
+  expect(screen.getByText("Rates small")).toBeVisible();
   expect(within(card("Rates")).queryByTestId("home-widget-skeleton")).toBeNull();
   expect(box(card("Rates"))).toMatchObject({ left: place.left, top: place.top });
 
@@ -678,7 +679,7 @@ it.each([
         id: "Rates",
         spaceId: homeDefaultSpaceId,
         kind: "custom_ui",
-        size: "regular",
+        size: "small",
         kept: true,
         asked: { text: "Rates", sent: "Rates", at: 1, request: "request-1" },
       },
@@ -822,7 +823,7 @@ it("leaves the Space under the form in its own colors when no new one is made", 
     id: homeDefaultSpaceId,
     theme: { mode: "light", points: [{ x: 0.8, y: 0.5 }], intensity: 0.8, grain: 0 },
   });
-  const before = wornBy("Weather regular");
+  const before = wornBy("Weather small");
   await openCreate();
   await frames(60);
   await act(() => userEvent.click(screen.getByTestId("home-space-theme")));
@@ -842,7 +843,7 @@ it("leaves the Space under the form in its own colors when no new one is made", 
     (document.activeElement as HTMLElement | null)?.blur();
   }
   expect(screen.queryByTestId("home-pane-create")).toBeNull();
-  expect(wornBy("Weather regular")).toBe(before);
+  expect(wornBy("Weather small")).toBe(before);
 });
 
 it("wears the plain look until a theme is chosen, whatever scheme the app is in", async () => {
@@ -857,11 +858,11 @@ it("wears the plain look until a theme is chosen, whatever scheme the app is in"
   );
   const view = render(inScheme("light"));
   await frames(60);
-  const unset = wornBy("Weather regular");
+  const unset = wornBy("Weather small");
   view.rerender(inScheme("dark"));
   await frames(2);
   expect(document.documentElement.dataset.theme).toBe("Dark mode");
-  expect(wornBy("Weather regular")).toBe(unset);
+  expect(wornBy("Weather small")).toBe(unset);
   // Chosen, it is the same look.
   await act(async () =>
     layout.dispatch({
@@ -871,7 +872,7 @@ it("wears the plain look until a theme is chosen, whatever scheme the app is in"
     })
   );
   await frames(2);
-  expect(wornBy("Weather regular")).toBe(unset);
+  expect(wornBy("Weather small")).toBe(unset);
 });
 
 it("has the introduction step aside while a Space is made where it lies", async () => {
@@ -1015,10 +1016,10 @@ it("drags a Large card by its right half cleanly past a lone Regular card and an
   const gy1 = pr1.top + 32;
   await fire(card("PRs"), "pointerdown", gx1, gy1);
   for (let i = 1; i <= 10; i += 1) {
-    await fire(window, "pointermove", gx1, gy1 + (160 * i) / 10);
+    await fire(window, "pointermove", gx1, gy1 + (210 * i) / 10);
     await frames(2);
   }
-  await fire(window, "pointerup", gx1, gy1 + 160);
+  await fire(window, "pointerup", gx1, gy1 + 210);
   await frames(80);
   expect(order()).toEqual(["Meetings", "Briefing", "PRs"]);
 
@@ -1236,4 +1237,391 @@ it("keeps ChatTaskPanel popover visible and hit-testable when open, and collapse
   expect(popoverAfter.contains(hitAfter)).toBe(true);
 
   writeWidgetFocus(focusKey, undefined);
+});
+
+function responsiveWidgetBody(widget: HomeWidgetRecord, rich: boolean) {
+  if (widget.id === "Gmail") {
+    return rich ? (
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {Array.from({ length: 5 }, (_, i) => (
+          <div key={i} style={{ height: 36 }}>
+            {`Inbox item ${i + 1}`}
+          </div>
+        ))}
+      </div>
+    ) : (
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <p style={{ margin: 0, lineHeight: "18px" }}>
+          Refresh to check unread messages.
+        </p>
+        <button type="button" style={{ height: 28 }}>
+          Update now
+        </button>
+      </div>
+    );
+  }
+  if (widget.id === "Overflow") {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {Array.from({ length: 14 }, (_, i) => (
+          <div key={i} style={{ height: 36 }}>
+            {`Row ${i + 1}`}
+          </div>
+        ))}
+      </div>
+    );
+  }
+  if (widget.id === "Metric") {
+    return (
+      <div
+        style={{
+          display: "flex",
+          minHeight: 88,
+          alignItems: "stretch",
+          gap: 12,
+        }}
+      >
+        <div style={{ width: "45%" }}>98.4%</div>
+        <div data-testid="metric-sparkline" style={{ flex: 1, minHeight: 88 }} />
+      </div>
+    );
+  }
+  return <p style={{ margin: 0 }}>{widget.id}</p>;
+}
+
+it("sizes responsive Medium/Large cards to natural bounded height, caps Small at 176px on wide rails, and keeps Edit layout clear of titles", async () => {
+  const base = createMemoryHomeLayout(emptyHomeLayout);
+  const actions: HomeLayoutAction[] = [
+    { type: "widget.add", widget: { ...kept("Gmail"), size: "large" } },
+    { type: "widget.add", widget: { ...kept("Overflow"), size: "large" } },
+    { type: "widget.add", widget: { ...kept("Metric"), size: "medium" } },
+    { type: "widget.add", widget: { ...kept("Alpha"), size: "small" } },
+    { type: "widget.add", widget: { ...kept("Beta"), size: "small" } },
+  ];
+  for (const action of actions) base.dispatch(action);
+  base.dispatch({ type: "space.activate", id: homeDefaultSpaceId });
+
+  function Harness({ railWidth, rich }: { railWidth: number; rich: boolean }) {
+    return (
+      <CommaI18nProvider locale="en">
+        <SpaceChromeFrame>
+          <SpaceChrome
+            style={{
+              boxSizing: "border-box",
+              display: "flex",
+              height: 900,
+              paddingInline: `${inset.start}px ${inset.end}px`,
+              width: railWidth,
+            }}
+          >
+            <HomeSpaces
+              active
+              date="Tuesday, December 8"
+              decide={{
+                label: "2 to decide",
+                title: "To decide",
+                open: false,
+                view: null,
+                onOpen: () => {},
+                onClose: () => {},
+              }}
+              draftKey="responsive-geo"
+              greeting="Good morning"
+              layout={base}
+              loops={[]}
+              onAsk={asked}
+              strip={null}
+              viewOf={(widget) => ({
+                title: widget.title ?? widget.id,
+                making: false,
+                updatedAt: clock.now(),
+                renderBody: () => responsiveWidgetBody(widget, rich),
+              })}
+            />
+          </SpaceChrome>
+        </SpaceChromeFrame>
+        <Toaster />
+      </CommaI18nProvider>
+    );
+  }
+
+  const { rerender } = render(<Harness railWidth={width} rich={false} />);
+  await frames(60);
+
+  // 1. Sparse Large guide card stays compact (< 150px, >= 104px) with no dead whitespace.
+  const sparseGmailH = box(card("Gmail")).height;
+  expect(sparseGmailH).toBeGreaterThanOrEqual(103);
+  expect(sparseGmailH).toBeLessThan(150);
+
+  // 2. Overflowing Large card clamps at grid width (~316px at 332px rail) and clips cleanly.
+  const overflowCard = card("Overflow");
+  const overflowH = box(overflowCard).height;
+  expect(overflowH).toBeGreaterThanOrEqual(280);
+  expect(overflowH).toBeLessThanOrEqual(320);
+  const overflowBody = overflowCard.querySelector(".comma-widget-body") as HTMLElement;
+  expect(getComputedStyle(overflowBody).overflowY).toBe("clip");
+
+  // 3. Medium metric + sparkline never collapses.
+  const sparkRect = box(screen.getByTestId("metric-sparkline"));
+  expect(sparkRect.height).toBeGreaterThanOrEqual(84);
+  expect(box(card("Metric")).height).toBeGreaterThanOrEqual(104);
+
+  // 4. Small 1x1 pair share identical height at standard width.
+  expect(box(card("Alpha")).height).toBeCloseTo(box(card("Beta")).height, 0);
+
+  // 5. Expanding sparse Gmail to 5 items grows the card naturally.
+  rerender(<Harness railWidth={width} rich={true} />);
+  await frames(60);
+  const richGmailH = box(card("Gmail")).height;
+  expect(richGmailH).toBeGreaterThan(sparseGmailH + 70);
+  expect(richGmailH).toBeLessThanOrEqual(320);
+
+  // 6. Widening the rail to 440px caps Small at 176px and Large at 380px.
+  rerender(<Harness railWidth={440} rich={true} />);
+  await frames(60);
+  expect(box(card("Alpha")).height).toBeLessThanOrEqual(176.5);
+  expect(box(card("Alpha")).height).toBeCloseTo(box(card("Beta")).height, 0);
+  expect(box(card("Overflow")).height).toBeLessThanOrEqual(380.5);
+  expect(box(card("Overflow")).height).toBeGreaterThanOrEqual(360);
+
+  // 7. Edit layout size pill on a compact Large card never overlaps its title.
+  rerender(<Harness railWidth={width} rich={false} />);
+  await frames(60);
+  await act(() => userEvent.click(card("Gmail"), { button: "right" }));
+  await frames(2);
+  await act(() =>
+    userEvent.click(screen.getByRole("menuitem", { name: "Edit layout" }))
+  );
+  await frames(20);
+  const gmailCard = card("Gmail");
+  const titleEl = within(gmailCard).getByText("Gmail");
+  const sizeGroup = within(gmailCard).getByRole("group", { name: "Size" });
+  expect(box(sizeGroup).top).toBeGreaterThanOrEqual(box(titleEl).bottom - 1);
+});
+
+function anchorWidgetBody(widget: HomeWidgetRecord, expanded: boolean) {
+  return widget.id === "Row 0" && expanded ? (
+    <div style={{ height: 260 }}>Expanded row 0</div>
+  ) : (
+    <p style={{ margin: 0 }}>{widget.id}</p>
+  );
+}
+
+it("scroll-anchors visible cards and trailing New widget button across mid-scroll and bottom-scroll grow/shrink", async () => {
+  const base = createMemoryHomeLayout(emptyHomeLayout);
+  // Reverse-insert so Row 0 stands at the very top of the grid (homeLayoutModel prepends).
+  for (let i = 7; i >= 0; i--) {
+    base.dispatch({
+      type: "widget.add",
+      widget: { ...kept(`Row ${i}`), size: "large" },
+    });
+  }
+  base.dispatch({ type: "space.activate", id: homeDefaultSpaceId });
+
+  function AnchorHarness({ expanded }: { expanded: boolean }) {
+    return (
+      <CommaI18nProvider locale="en">
+        <SpaceChromeFrame>
+          <SpaceChrome
+            style={{
+              boxSizing: "border-box",
+              display: "flex",
+              height: 520,
+              paddingInline: `${inset.start}px ${inset.end}px`,
+              width,
+            }}
+          >
+            <HomeSpaces
+              active
+              date="Tuesday, December 8"
+              decide={{
+                label: "2 to decide",
+                title: "To decide",
+                open: false,
+                view: null,
+                onOpen: () => {},
+                onClose: () => {},
+              }}
+              draftKey="anchor-geo"
+              greeting="Good morning"
+              layout={base}
+              loops={[]}
+              onAsk={asked}
+              strip={null}
+              viewOf={(widget) => ({
+                title: widget.title ?? widget.id,
+                making: false,
+                updatedAt: clock.now(),
+                renderBody: () => anchorWidgetBody(widget, expanded),
+              })}
+            />
+          </SpaceChrome>
+        </SpaceChromeFrame>
+        <Toaster />
+      </CommaI18nProvider>
+    );
+  }
+
+  const { rerender } = render(<AnchorHarness expanded={false} />);
+  await frames(60);
+
+  const scroller = card("Row 0").closest("[data-space-scroll]") as HTMLElement;
+  const row0BeforeH = box(card("Row 0")).height;
+
+  // 1. Mid-scroll: Row 0 is completely above viewport, Row 3 is visible.
+  await act(async () => {
+    scroller.scrollTop = 260;
+  });
+  await frames(4);
+  expect(box(card("Row 0")).bottom).toBeLessThanOrEqual(box(scroller).top);
+  expect(box(card("Row 3")).top).toBeGreaterThanOrEqual(box(scroller).top);
+  const topBefore = box(card("Row 3")).top;
+
+  rerender(<AnchorHarness expanded={true} />);
+  await frames(6);
+  expect(box(card("Row 0")).height).toBeGreaterThan(row0BeforeH + 100);
+  const topMid = box(card("Row 3")).top;
+  await frames(60);
+  const topAfter = box(card("Row 3")).top;
+  expect(Math.abs(topMid - topBefore)).toBeLessThan(1.5);
+  expect(Math.abs(topAfter - topBefore)).toBeLessThan(1.5);
+
+  // Shrink Row 0 back while mid-scrolled: Row 3 stays anchored.
+  rerender(<AnchorHarness expanded={false} />);
+  await frames(6);
+  const topShrinkMid = box(card("Row 3")).top;
+  await frames(60);
+  const topShrinkAfter = box(card("Row 3")).top;
+  expect(Math.abs(topShrinkMid - topBefore)).toBeLessThan(1.5);
+  expect(Math.abs(topShrinkAfter - topBefore)).toBeLessThan(1.5);
+
+  // 2. Bottom-scroll (pinned at max scrollTop): growing Row 0 must expand DOM height BEFORE
+  // updating scrollTop so scrollTop is never clamped, and both Row 7 and trailing "+ New widget" stay locked.
+  await act(async () => {
+    scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  });
+  await frames(4);
+  const row7BottomBefore = box(card("Row 7")).top;
+  const newBtn = screen.getByRole("button", { name: /new widget/i });
+  const newBtnBefore = box(newBtn).top;
+
+  rerender(<AnchorHarness expanded={true} />);
+  await frames(6);
+  const row7GrowMid = box(card("Row 7")).top;
+  const newBtnGrowMid = box(newBtn).top;
+  await frames(60);
+  const row7GrowAfter = box(card("Row 7")).top;
+  const newBtnGrowAfter = box(newBtn).top;
+
+  expect(Math.abs(row7GrowMid - row7BottomBefore)).toBeLessThan(1.5);
+  expect(Math.abs(row7GrowAfter - row7BottomBefore)).toBeLessThan(1.5);
+  expect(Math.abs(newBtnGrowMid - newBtnBefore)).toBeLessThan(1.5);
+  expect(Math.abs(newBtnGrowAfter - newBtnBefore)).toBeLessThan(1.5);
+});
+
+function crossSpaceBody(widget: HomeWidgetRecord) {
+  return widget.id === "TallSource" ? (
+    <div style={{ height: 270 }}>Tall carried card</div>
+  ) : (
+    <p style={{ margin: 0 }}>{widget.id}</p>
+  );
+}
+
+it("preserves carried Large card height and existing cards when dragging into an unmounted non-empty Space", async () => {
+  const base = createMemoryHomeLayout(emptyHomeLayout);
+  base.dispatch({
+    type: "widget.add",
+    widget: { ...kept("TallSource"), size: "large" },
+  });
+  base.dispatch(work);
+  base.dispatch({
+    type: "widget.add",
+    widget: { ...kept("WorkExisting", "work"), size: "small" },
+  });
+  base.dispatch({ type: "space.activate", id: homeDefaultSpaceId });
+
+  render(
+    <CommaI18nProvider locale="en">
+      <SpaceChromeFrame>
+        <SpaceChrome
+          style={{
+            boxSizing: "border-box",
+            display: "flex",
+            height: 700,
+            paddingInline: `${inset.start}px ${inset.end}px`,
+            width,
+          }}
+        >
+          <HomeSpaces
+            active
+            date="Tuesday, December 8"
+            decide={{
+              label: "2 to decide",
+              title: "To decide",
+              open: false,
+              view: null,
+              onOpen: () => {},
+              onClose: () => {},
+            }}
+            draftKey="cross-space-drag"
+            greeting="Good morning"
+            layout={base}
+            loops={[]}
+            onAsk={asked}
+            strip={null}
+            viewOf={(widget) => ({
+              title: widget.title ?? widget.id,
+              making: false,
+              updatedAt: clock.now(),
+              renderBody: () => crossSpaceBody(widget),
+            })}
+          />
+        </SpaceChrome>
+      </SpaceChromeFrame>
+      <Toaster />
+    </CommaI18nProvider>
+  );
+  await frames(60);
+
+  const tallRect = box(card("TallSource"));
+  expect(tallRect.height).toBeGreaterThanOrEqual(280);
+  const [, workDot] = screen.getAllByTestId("home-space-dot");
+  const dotBox = box(workDot!);
+  const startX = tallRect.left + tallRect.width / 2;
+  const startY = tallRect.top + 30;
+  const dotX = dotBox.left + dotBox.width / 2;
+  const dotY = dotBox.top + dotBox.height / 2;
+
+  // Drag TallSource over unmounted Space "Work" dot and dwell > 500ms so turnTo mounts Space B.
+  await fire(card("TallSource"), "pointerdown", startX, startY);
+  await fire(window, "pointermove", startX + 10, startY + 10);
+  await frames(2);
+  await fire(window, "pointermove", dotX, dotY);
+  await frames(80); // > 500ms dwell at 60fps + spring settle for WorkExisting
+
+  // Space B mounted with its existing card preserved AND shifted down by TallSource's ~300px height (+ 12px gap).
+  const workExisting = card("WorkExisting");
+  const targetGrid = workExisting.closest(".comma-widget-grid") as HTMLElement;
+  const existingRelTop = box(workExisting).top - box(targetGrid).top;
+  expect(existingRelTop).toBeGreaterThanOrEqual(tallRect.height + 8);
+
+  // Escape cancels cleanly and restores both Space A and Space B.
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+    );
+  });
+  await frames(60);
+  expect(
+    base
+      .state()
+      .widgets.filter((w) => w.spaceId === homeDefaultSpaceId)
+      .map((w) => w.id)
+  ).toContain("TallSource");
+  expect(
+    base
+      .state()
+      .widgets.filter((w) => w.spaceId === "work")
+      .map((w) => w.id)
+  ).toEqual(["WorkExisting"]);
 });

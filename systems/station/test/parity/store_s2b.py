@@ -25,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -801,16 +802,26 @@ def _run_dual_memory_isolation_check(
 
 
 def run_suite(probe_bin: str, seed: int, no_node: bool) -> dict[str, Any]:
+    suite_t0 = time.monotonic()
     sc = build_scenario(seed)
-    results: dict[str, Any] = {"seed": seed, "no_node": no_node, "checks": {}, "errors": []}
+    results: dict[str, Any] = {
+        "seed": seed,
+        "no_node": no_node,
+        "checks": {},
+        "check_durations_ms": {},
+        "errors": [],
+    }
 
     def run_check(name: str, fn: Any) -> None:
+        t0 = time.monotonic()
         try:
             fn()
             results["checks"][name] = "ok"
         except Exception as exc:
             results["checks"][name] = "failed"
             results["errors"].append({"check": name, "error": str(exc)})
+        finally:
+            results["check_durations_ms"][name] = round((time.monotonic() - t0) * 1000.0, 1)
 
     with tempfile.TemporaryDirectory(prefix="s2b-parity-") as tmp:
         root = Path(tmp)
@@ -1052,6 +1063,7 @@ def run_suite(probe_bin: str, seed: int, no_node: bool) -> dict[str, Any]:
             run_check("dual_memory_isolation", check_dual_memory_isolation_no_node)
             run_check("fault_injection", check_fault_injection_no_node)
 
+    results["duration_ms"] = round((time.monotonic() - suite_t0) * 1000.0, 1)
     results["ok"] = len(results["errors"]) == 0
     return results
 

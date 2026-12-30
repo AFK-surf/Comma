@@ -6,6 +6,7 @@
     "prepare": "node scripts/prepare.mjs && (sh ../scripts/git-hooks/install.sh 2>/dev/null || true)",
     "i18n:compile": "pnpm --filter @comma/i18n compile",
     "i18n:check": "pnpm --filter @comma/i18n check",
+    "i18n:mobile-check": "node ./scripts/check-mobile-i18n.mjs",
     "dev:admin": "pnpm --filter @comma/admin dev",
     "dev:bft": "pnpm --filter @comma/bft dev",
     "dev:web": "pnpm --filter @comma/web dev",

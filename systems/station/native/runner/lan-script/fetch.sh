@@ -30,14 +30,19 @@ digest() {
 
 verify_dir() {
   local dir="$1"
+  local verbose="${2:-0}"
   local expected rel actual
   while read -r expected rel; do
+    expected="${expected%$'\r'}"
+    rel="${rel%$'\r'}"
     [ -z "$expected" ] && continue
     if [ ! -f "$dir/$rel" ]; then
+      [ "$verbose" = "1" ] && echo "lan-script: missing $rel in $dir" >&2
       return 1
     fi
     actual="$(digest "$dir/$rel")"
     if [ "$actual" != "$expected" ]; then
+      [ "$verbose" = "1" ] && echo "lan-script: sha256 mismatch for $rel (got $actual, expected $expected)" >&2
       return 1
     fi
   done < "$here/SHA256SUMS"
@@ -64,7 +69,7 @@ else
     url="https://github.com/AFK-surf/Hardware/archive/$commit.tar.gz"
     curl -fsSL --retry 3 -o "$tmp/hardware.tar.gz" "$url"
     tar -xzf "$tmp/hardware.tar.gz" -C "$tmp" "$prefix"
-    if ! verify_dir "$tmp/$prefix"; then
+    if ! verify_dir "$tmp/$prefix" 1; then
       echo "lan-script: extracted files from $url do not match SHA256SUMS" >&2
       exit 1
     fi
@@ -75,7 +80,7 @@ else
   fi
 fi
 
-if ! verify_dir "$src_dir"; then
+if ! verify_dir "$src_dir" 1; then
   echo "lan-script: source files in $src_dir do not match SHA256SUMS" >&2
   exit 1
 fi
@@ -83,6 +88,8 @@ fi
 stage="$tmp/stage"
 mkdir -p "$stage"
 while read -r expected rel; do
+  expected="${expected%$'\r'}"
+  rel="${rel%$'\r'}"
   [ -z "$expected" ] && continue
   mkdir -p "$stage/$(dirname "$rel")"
   cp "$src_dir/$rel" "$stage/$rel"
@@ -90,12 +97,14 @@ done < "$here/SHA256SUMS"
 
 mkdir -p "$out"
 while read -r expected rel; do
+  expected="${expected%$'\r'}"
+  rel="${rel%$'\r'}"
   [ -z "$expected" ] && continue
   mkdir -p "$out/$(dirname "$rel")"
   cp "$stage/$rel" "$out/$rel"
 done < "$here/SHA256SUMS"
 
-if ! verify_dir "$out"; then
+if ! verify_dir "$out" 1; then
   echo "lan-script: verification failed after installing into $out" >&2
   exit 1
 fi

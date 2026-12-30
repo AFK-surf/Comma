@@ -6,7 +6,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, openSync, closeSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { realMainClock, type MainClock } from "./clock";
 import type { ConnectorStation } from "./connector";
 import type { StationHost } from "./modules/connector-runtime";
@@ -22,6 +22,8 @@ export interface LocalStationOptions {
   dir: string;
   /** Its data directory: the app's own, `<userData>/station`. */
   data: string;
+  /** Managed local sandbox directory (`<userData>/vmm`) injected on macOS arm64. */
+  vmmDir?: string | undefined;
   log?: { warn(message: string): void };
   clock?: MainClock;
 }
@@ -83,10 +85,24 @@ export class LocalStation implements StationHost, ConnectorStation {
     const path = Object.entries(process.env).find(
       ([key]) => key.toUpperCase() === "PATH"
     )?.[1];
+    const vmmEnv: NodeJS.ProcessEnv =
+      process.platform === "darwin" && process.arch === "arm64"
+        ? (() => {
+            const vmmDir =
+              this.#options.vmmDir ?? join(dirname(this.#options.data), "vmm");
+            return {
+              COMMA_VMM_POOL_DIR: join(vmmDir, "pool"),
+              COMMA_VMM_DOM0_SOCKET: join(vmmDir, "carrier.sock"),
+              COMMA_VMM_CARRIER_LOCK: join(vmmDir, "instance", "carrier.lock"),
+              COMMA_VMM_RESET_LEGACY_POOL: "1",
+            };
+          })()
+        : {};
     // COMMA_APP_PID: this app's process, whose tree's sound a Windows screen view leaves out (comma-desktop-screen's
     // audio.rs), so a computer's sound that this app plays back is not sent to it again.
     return {
       ...env,
+      ...vmmEnv,
       COMMA_STATION_DATA: this.#options.data,
       COMMA_APP_PID: String(process.pid),
       PATH: stationPath(path),

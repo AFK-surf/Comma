@@ -1,0 +1,486 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "proc"
+import "station_fs_ops"
+
+// Desktop owns the pairing. Use a single verified file handle and verify the connected
+// pipe server's PID before releasing the token, even if the desktop restarted meanwhile.
+extern "C" fn lc_point_read_pairing(path : Ptr, buf : Ptr, cap : Int) -> Int
+extern "C" fn lc_point_pid_alive(pid : Int) -> Int
+extern "C" fn lc_point_peer_matches(handle : Int64, pid : Int) -> Int
+extern "C" fn lc_point_monitor_scale(x : Double, y : Double) -> Double
+
+let CU_POINT_MISSING : String = "Point to Ask bridge pairing file was not found (ensure Point to Ask is enabled in Comma)."
+let CU_POINT_MALFORMED : String = "Point to Ask bridge pairing file is malformed."
+let CU_POINT_INVALID_REPLY : String = "Failed to decode Point to Ask bridge response."
+let CU_POINT_SUBMIT_TIMEOUT : String = "submit timed out after sending; check Point-to-Ask state before retrying"
+
+struct CuPointPairing {
+  path : String
+  token : String
+  pid : Int
+  physical_coords : Bool
+}
+
+fn cu_point_hex(s : String, n : Int) -> Bool {
+  if s.length() != n {
+    return false
+  }
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+fn cu_point_decode(raw : String, msg : String) -> Result[json::JsonValue, String] {
+  if station_fs_ops::lossy(raw.to_bytes()) != raw {
+    return Err(msg)
+  }
+  match json::parse(raw) {
+    Ok(v) => Ok(v)
+    // Do not expose input snippets in errors, particularly the pairing token.
+    Err(_) => Err(msg)
+  }
+}
+
+fn cu_point_parse_pairing(raw : String) -> Result[CuPointPairing, String] {
+  let doc = cu_point_decode(raw, CU_POINT_MALFORMED)?
+  let path = cu_text(json_get_field(doc, "socketPath"))
+  let token = cu_text(json_get_field(doc, "token"))
+  let prefix = "\\\\.\\pipe\\comma-pta-"
+  if !path.starts_with(prefix) || !cu_point_hex(path.slice(prefix.length(), path.length()), 24) || !cu_point_hex(token, 64) {
+    return Err(CU_POINT_MALFORMED)
+  }
+  let pid = match cu_extract_strict_json_i64(json_get_field(doc, "pid")) {
+    Some(n) if n > 0L && n <= 2147483647L => n.to_int()
+    _ => return Err("Point to Ask bridge pairing file has an invalid pid.")
+  }
+  let physical_coords = match json_get_field(doc, "physicalCoords") {
+    None => false
+    Some(json::JsonValue::JBool(b)) => b
+    _ => return Err(CU_POINT_MALFORMED)
+  }
+  if (unsafe { lc_point_pid_alive(pid) }) == 0 {
+    return Err("Point to Ask host process (pid " + pid.to_string() + ") is not running.")
+  }
+  Ok(CuPointPairing::{ path, token, pid, physical_coords })
+}
+
+fn cu_point_pairing(runtime_dir : String) -> Result[CuPointPairing, String] {
+  if runtime_dir.trim() == "" || runtime_dir.contains("\u{0}") {
+    return Err(CU_POINT_MISSING)
+  }
+  let path = fs::join(runtime_dir, "point-to-ask-bridge.json")
+  let buf = Bytes::new(4096)
+  let n = unsafe { lc_point_read_pairing(path.as_cstr(), bytes_data_ptr(buf), buf.length()) }
+  let _ = path.length()
+  if n == -1 {
+    return Err(CU_POINT_MISSING)
+  }
+  if n == -2 {
+    return Err("Point to Ask bridge pairing file must be a regular file owned by the current user.")
+  }
+  if n <= 0 || n > buf.length() {
+    return Err(CU_POINT_MALFORMED)
+  }
+  cu_point_parse_pairing(buf.slice(0, n).to_string())
+}
+
+struct WinScreenshotTransform {
+  x : Double
+  y : Double
+  scale_x : Double
+  scale_y : Double
+}
+
+// Only this snapshot's screenshot dimensions are valid for its window bounds.
+// A capture_id inherited by a later tree-only snapshot does not provide geometry.
+fn cu_screenshot_transform(s : json::JsonValue) -> Option[WinScreenshotTransform] {
+  let b = match json_get_field(s, "window_bounds") {
+    Some(v) => v
+    None => return None
+  }
+  let x = cu_win_extract_f64(json_get_field(b, "x"))
+  let y = cu_win_extract_f64(json_get_field(b, "y"))
+  let bw = cu_win_extract_f64(json_get_field(b, "width"))
+  let bh = cu_win_extract_f64(json_get_field(b, "height"))
+  let sw = cu_win_extract_f64(json_get_field(s, "screenshot_width"))
+  let sh = cu_win_extract_f64(json_get_field(s, "screenshot_height"))
+  match (x, y, bw, bh, sw, sh) {
+    (Some(ox), Some(oy), Some(w), Some(h), Some(iw), Some(ih)) if w > 0.0 && h > 0.0 && iw > 0.0 && ih > 0.0 =>
+    Some(WinScreenshotTransform::{ x: ox, y: oy, scale_x: w / iw, scale_y: h / ih })
+    _ => None
+  }
+}
+
+// A finite screenshot coordinate can overflow when scaled. Never send null for
+// a failed conversion. A select without coordinates accepts the current target.
+fn cu_point_coordinate(key : String, n : Double) -> Result[json::JsonField, String] {
+  if n - n != 0.0 {
+    return Err("Point to Ask requires finite screen coordinates.")
+  }
+  Ok(json::field(key, json::JsonValue::JFloat(n)))
+}
+
+fn ComputerUseHandle::win_point_request(self : ComputerUseHandle, args : json::JsonValue) -> Result[json::JsonValue, String] {
+  let validated = cu_point_to_ask_payload(args)?
+  let op = cu_text(json_get_field(validated, "op"))
+  let fields : Array[json::JsonField] = [json::field("op", json::JsonValue::JStr(op))]
+  match json_get_field(validated, "text") {
+    Some(txt) => fields.push(json::field("text", txt))
+    None => ()
+  }
+  let mut x = cu_win_extract_f64(json_get_field(validated, "x"))
+  let mut y = cu_win_extract_f64(json_get_field(validated, "y"))
+  let mut width = cu_win_extract_f64(json_get_field(validated, "w")).unwrap_or(0.0)
+  let mut height = cu_win_extract_f64(json_get_field(validated, "h")).unwrap_or(0.0)
+  if (op == "hover" || op == "select" || op == "select_region") && json_has_field(validated, "snapshot_id") {
+    let snap = self.win_snapshot_of(validated)?
+    if snap.window_id <= 0L || snap.window_id > 4294967295L {
+      return Err("Invalid snapshot window; call get_app_state again")
+    }
+    fields.push(json::field("expectedWindowId", json::JsonValue::JInt(snap.window_id)))
+    if op != "select_region" {
+      match cu_win_element_of(snap, validated, false)? {
+        Some(elem) => {
+          // Cua Driver's UIA frame is already in physical desktop coordinates.
+          match elem.screen_frame {
+            Some(r) if r.w > 0.0 && r.h > 0.0 => {
+              fields.push(cu_point_coordinate("x", r.x + r.w / 2.0)?)
+              fields.push(cu_point_coordinate("y", r.y + r.h / 2.0)?)
+              return Ok(json::JsonValue::JObj(fields))
+            }
+            _ => ()
+          }
+          match elem.frame {
+            Some(r) if r.w > 0.0 && r.h > 0.0 => {
+              x = Some(r.x + r.w / 2.0)
+              y = Some(r.y + r.h / 2.0)
+            }
+            _ => return Err("element " + cu_win_text(json_get_field(validated, "element_index")) + " has no usable frame; call get_app_state again")
+          }
+        }
+        None => ()
+      }
+    }
+    match (x, y) {
+      (Some(px), Some(py)) => {
+        let t = match snap.screen {
+          Some(v) => v
+          None => return Err("Snapshot has no screenshot geometry; call get_app_state with screenshot=true")
+        }
+        x = Some(t.x + px * t.scale_x)
+        y = Some(t.y + py * t.scale_y)
+        if op == "select_region" {
+          width = width * t.scale_x
+          height = height * t.scale_y
+          if width < 1.0 { width = 1.0 }
+          if height < 1.0 { height = 1.0 }
+        }
+      }
+      _ => ()
+    }
+  }
+  match (x, y) {
+    (Some(px), Some(py)) => {
+      fields.push(cu_point_coordinate("x", px)?)
+      fields.push(cu_point_coordinate("y", py)?)
+    }
+    _ => ()
+  }
+  if op == "select_region" {
+    fields.push(cu_point_coordinate("w", width)?)
+    fields.push(cu_point_coordinate("h", height)?)
+  }
+  Ok(json::JsonValue::JObj(fields))
+}
+
+// Only win_point_request may set expectedWindowId. Its coordinates, if any, came
+// from that snapshot. A select of the last hover has only the window guard.
+fn cu_point_wire_coordinates(
+  request : json::JsonValue,
+  physical_coords : Bool,
+  scale_at : (Double, Double) -> Double,
+) -> Result[json::JsonValue, String] {
+  if !json_has_field(request, "expectedWindowId") || !json_has_field(request, "x") {
+    return Ok(request)
+  }
+  if physical_coords {
+    return Ok(cu_merge_obj(request, [json::field("coordinateSpace", json::JsonValue::JStr("physical"))]))
+  }
+  // Legacy desktops only accept DIP. Use the same monitor for all four
+  // coordinates, including the absolute origin on a negative desktop.
+  let coord = fn(key : String) { cu_win_extract_f64(json_get_field(request, key)).unwrap_or(0.0) }
+  let scale = scale_at(coord("x") + coord("w") / 2.0, coord("y") + coord("h") / 2.0)
+  if scale <= 0.0 || scale - scale != 0.0 {
+    return Err("Cannot determine the display scale for this snapshot. Update Comma Desktop or use logical coordinates without snapshot_id.")
+  }
+  let fields : Array[json::JsonField] = []
+  for key in ["x", "y", "w", "h"] {
+    if json_has_field(request, key) {
+      fields.push(cu_point_coordinate(key, coord(key) / scale)?)
+    }
+  }
+  Ok(cu_merge_obj(request, fields))
+}
+
+// Mirror ComputerUseActions.formatPointToAskOutput and keep the structured desktop state.
+fn cu_point_decimal(value : Double) -> String {
+  let d = if value < 0.0 { -value } else { value }
+  if d > 900719925474099.0 {
+    return value.to_string()
+  }
+  let tenths = (d * 10.0 + 0.5).to_int64()
+  (if value < 0.0 { "-" } else { "" }) + (tenths / 10L).to_string() + "." + (tenths % 10L).to_string()
+}
+
+fn cu_point_format_state(state : json::JsonValue, lines : Array[String]) -> Result[Unit, String] {
+  if json_get_bool(state, "active") is None || json_get_bool(state, "enabled") is None {
+    return Err(CU_POINT_INVALID_REPLY)
+  }
+  for key in ["mode", "appName", "bundleId", "summary", "status", "regionNotice"] {
+    match json_get_field(state, key) {
+      None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JStr(_)) => ()
+      _ => return Err(CU_POINT_INVALID_REPLY)
+    }
+  }
+  let add = fn(label : String, value : String) {
+    if value != "" {
+      lines.push("  " + label + ": " + value)
+    }
+  }
+  let flag = fn(key : String, label : String) -> Result[Unit, String] {
+    match json_get_field(state, key) {
+      None | Some(json::JsonValue::JNull) => ()
+      Some(json::JsonValue::JBool(true)) => add(label, "yes")
+      Some(json::JsonValue::JBool(false)) => if key != "protectedTarget" { add(label, "no") }
+      _ => return Err(CU_POINT_INVALID_REPLY)
+    }
+    Ok(())
+  }
+  flag("active", "Active")?
+  add("Mode", cu_text(json_get_field(state, "mode")))
+  flag("found", "Found")?
+  let app = cu_text(json_get_field(state, "appName"))
+  let bundle = cu_text(json_get_field(state, "bundleId"))
+  if app != "" {
+    add("App", if bundle == "" { app } else { app + " (" + bundle + ")" })
+  }
+  add("Summary", cu_text(json_get_field(state, "summary")))
+  match json_get_field(state, "bounds") {
+    None | Some(json::JsonValue::JNull) => ()
+    Some(b) => {
+      let values : Array[String] = []
+      for key in ["x", "y", "w", "h"] {
+        let d = match json_get_field(b, key) {
+          Some(json::JsonValue::JInt(n)) => n.to_double()
+          Some(json::JsonValue::JFloat(n)) if n - n == 0.0 => n
+          _ => return Err(CU_POINT_INVALID_REPLY)
+        }
+        values.push(key + "=" + cu_point_decimal(d))
+      }
+      add("Bounds", cu_join_non_empty(values, ", "))
+    }
+  }
+  flag("protectedTarget", "Protected")?
+  match json_get_field(state, "editableTarget") {
+    None | Some(json::JsonValue::JNull) => ()
+    Some(editable) =>
+    match json_get_field(editable, "mode") {
+      Some(json::JsonValue::JStr(m)) => add("Editable", m)
+      _ => return Err(CU_POINT_INVALID_REPLY)
+    }
+  }
+  add("Status", cu_text(json_get_field(state, "status")))
+  match json_get_field(state, "messagesCount") {
+    None | Some(json::JsonValue::JNull) => ()
+    Some(count) =>
+    match cu_extract_strict_json_i64(Some(count)) {
+      Some(n) if n >= LC_MIN_SAFE_INT && n <= LC_MAX_SAFE_INT => add("Messages", n.to_string())
+      _ => return Err(CU_POINT_INVALID_REPLY)
+    }
+  }
+  add("RegionNotice", cu_text(json_get_field(state, "regionNotice")))
+  Ok(())
+}
+
+fn cu_point_reply(op : String, line : String) -> Result[json::JsonValue, String] {
+  if line == "" {
+    return Err("Point to Ask bridge closed the connection without a response.")
+  }
+  let reply = cu_point_decode(line, CU_POINT_INVALID_REPLY)?
+  let ok = match json_get_bool(reply, "ok") {
+    Some(b) => b
+    None => return Err(CU_POINT_INVALID_REPLY)
+  }
+  for key in ["error", "message"] {
+    match json_get_field(reply, key) {
+      None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JStr(_)) => ()
+      _ => return Err(CU_POINT_INVALID_REPLY)
+    }
+  }
+  let fields : Array[json::JsonField] = [json::field("ok", json::JsonValue::JBool(ok))]
+  let lines = ["Point to Ask (" + op + ")"]
+  match json_get_field(reply, "state") {
+    None | Some(json::JsonValue::JNull) => ()
+    Some(state) => {
+      cu_point_format_state(state, lines)?
+      fields.push(json::field("state", state))
+    }
+  }
+  if ok {
+    fields.push(json::field("text", json::JsonValue::JStr(cu_join_non_empty(lines, "\n"))))
+  } else {
+    let error = cu_text(json_get_field(reply, "error")).trim()
+    let code = if error == "" { "point_to_ask_failed" } else { error }
+    let detail = cu_text(json_get_field(reply, "message")).trim()
+    let message = if op == "submit" && code == "timeout_in_flight" {
+      CU_POINT_SUBMIT_TIMEOUT
+    } else if detail != "" {
+      code + ": " + detail
+    } else {
+      code
+    }
+    fields.push(json::field("error", json::JsonValue::JStr(message)))
+    fields.push(json::field("interrupted", json::JsonValue::JBool(false)))
+  }
+  Ok(json::JsonValue::JObj(fields))
+}
+
+// One 15s budget across connect, write and read. Only connect and read can be
+// resumed in slices. Replaying a partial write could submit a question twice.
+fn ComputerUseHandle::win_point_to_ask(
+  self : ComputerUseHandle,
+  w : World,
+  runtime_dir : String,
+  args : json::JsonValue,
+  owner_gen : Int64,
+  outer_deadline : Option[Int64],
+  stop : AtomicInt,
+  cancel : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+) -> Result[json::JsonValue, String] {
+  let hold_gen = self.win_hold_gen.load()
+  let check = fn() -> Result[Unit, String] {
+    if self.is_user_held() || self.win_hold_gen.load() != hold_gen {
+      return Err(COMPUTER_USE_USER_TOOK_CONTROL_ERROR)
+    }
+    if self.win_session_gen.load().to_int64() != owner_gen {
+      return Err("Computer Use session ended")
+    }
+    if cu_is_cancelled(stop, cancel, req_cancels) {
+      return Err("computer_use connection closed")
+    }
+    Ok(())
+  }
+  check()?
+  let request = self.win_point_request(args)?
+  let op = cu_text(json_get_field(request, "op"))
+  let pairing = cu_point_pairing(runtime_dir)?
+  let wire = cu_point_wire_coordinates(request, pairing.physical_coords, fn(x, y) { unsafe { lc_point_monitor_scale(x, y) } })?
+  let payload = cu_merge_obj(wire, [json::field("token", json::JsonValue::JStr(pairing.token))])
+  let bytes = (host_runtime::stringify_ecma_json(payload) + "\n").to_bytes()
+  if bytes.length() > 65537 {
+    return Err("Point to Ask bridge request exceeded maximum line length.")
+  }
+  let path = match self.test_cfg {
+    Some(tc) if !fs::is_windows() && tc.socket_path != "" => tc.socket_path
+    _ => pairing.path
+  }
+  let deadline = proc::monotonic_ms(w) + self.clock_offset_ms() + 15000L
+  let remaining = fn(timeout : String) -> Result[Int64, String] {
+    check()?
+    let now = proc::monotonic_ms(w)
+    let left = cu_min_deadline(deadline - self.clock_offset_ms(), outer_deadline) - now
+    if left <= 0L {
+      if timeout != CU_POINT_SUBMIT_TIMEOUT && cu_outer_deadline_expired(w, outer_deadline) {
+        return Err(CU_OUTER_TIMEOUT_ERR)
+      }
+      return Err(timeout)
+    }
+    Ok(left)
+  }
+  let mut fd = -2L
+  while fd == -2L {
+    let rem = remaining("Timed out connecting to Point to Ask bridge.")?
+    fd = lc_ipc_connect_path(path, lc_clamp_slice_i32(rem, 50))
+  }
+  if fd <= 0L {
+    return Err("Failed to connect to Point to Ask bridge.")
+  }
+  let result = self.point_exchange(fd, pairing.pid, op, bytes, remaining)
+  check()?
+  result
+}
+
+// Keep the handle alive until it is no longer reachable by hold or teardown.
+// remaining() rechecks both generations after registration and before writing.
+fn ComputerUseHandle::point_exchange(
+  self : ComputerUseHandle,
+  fd : Int64,
+  pid : Int,
+  op : String,
+  bytes : Bytes,
+  remaining : (String) -> Result[Int64, String],
+) -> Result[json::JsonValue, String] {
+  self.state.with_lock(fn(st) { st.point_fds.set(fd, true) })
+  let result = cu_point_exchange(fd, pid, op, bytes, remaining)
+  self.state.with_lock(fn(st) { let _ = st.point_fds.remove(fd) })
+  lc_ipc_shutdown_handle(fd)
+  lc_ipc_release_handle(fd)
+  result
+}
+
+fn CuHandleState::interrupt_points(self : CuHandleState) -> Unit {
+  for fd in self.point_fds.keys() {
+    lc_ipc_shutdown_handle(fd)
+  }
+}
+
+fn cu_point_exchange(
+  fd : Int64,
+  pid : Int,
+  op : String,
+  bytes : Bytes,
+  remaining : (String) -> Result[Int64, String],
+) -> Result[json::JsonValue, String] {
+  if (unsafe { lc_point_peer_matches(fd, pid) }) == 0 {
+    return Err("Point to Ask bridge process does not match the pairing file.")
+  }
+  let write_timeout = "Timed out writing to Point to Ask bridge."
+  let budget = remaining(write_timeout)?
+  let written = lc_ipc_write_bytes_timeout(fd, bytes, budget.to_int())
+  if written != 0 {
+    return Err(if written == -2 { write_timeout } else { "Failed to write to Point to Ask bridge." })
+  }
+  let read_timeout = if op == "submit" { CU_POINT_SUBMIT_TIMEOUT } else { "Timed out waiting for Point to Ask bridge response." }
+  let buf = StringBuilder::new()
+  let mut used = 0
+  while true {
+    let rem = remaining(read_timeout)?
+    match lc_ipc_read_some(fd, 16384, lc_clamp_slice_i32(rem, 50)) {
+      IpcReadResult::Timeout => continue
+      IpcReadResult::Error => return Err("Failed to read from Point to Ask bridge.")
+      IpcReadResult::Eof => break
+      IpcReadResult::Data(chunk) => {
+        let mut n = 0
+        while n < chunk.length() && chunk[n].to_int() != 10 {
+          n = n + 1
+        }
+        used = used + n
+        if used > 262144 {
+          return Err("Point to Ask bridge response exceeded maximum line length.")
+        }
+        buf.write_bytes(chunk.slice(0, n))
+        if n < chunk.length() {
+          break
+        }
+      }
+    }
+  }
+  cu_point_reply(op, buf.to_string())
+}

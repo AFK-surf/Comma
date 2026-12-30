@@ -13,6 +13,113 @@ fn hl_open() -> FakeHost {
   h
 }
 
+test "Home follows the page language once per change at the same revision" {
+  let h = hl_open()
+  let mut previous = -1
+  for tag in ["en", "zh-CN", "en"] {
+    h.cmd(CoreCmd::SetPageLocale(tag))
+    let id = h.stream_id(hl_events).unwrap_or(-1)
+    debug_assert(id != -1 && id != previous, "new reader")
+    if previous != -1 {
+      debug_assert(h.closed_streams.contains(previous), "old reader retired")
+      if h.core.home_layout().rows is Some(old) {
+        debug_assert(old.widgets.length() == 1, "keep the mounted card until the snapshot")
+      }
+      debug_assert(h.stream_accept(hl_events, 200, ""), "open")
+    }
+    let mut localized = false
+    for s in h.sent {
+      if s.id == id && s.req.headers.contains(("accept-language", tag)) { localized = true }
+    }
+    debug_assert(localized, "reader language")
+    let title = if tag == "en" { "Inbox" } else { "收件箱" }
+    let label = if tag == "en" { "Update now" } else { "立即更新" }
+    let draft = if tag == "en" { "Read mail" } else { "阅读邮件" }
+    hl_card(h, tag)
+    match h.core.home_layout().rows {
+      Some(rows) => {
+        let w = rows.widgets[0]
+        debug_assert(w.title == title && w.ui.contains(label) && w.ui.contains(draft), "card and button request")
+      }
+      None => debug_assert(false, "missing snapshot")
+    }
+    h.cmd(CoreCmd::SetPageLocale(tag))
+    debug_assert(h.stream_id(hl_events) == Some(id), "same language keeps the stream")
+    previous = id
+  }
+}
+
+fn hl_card(h : FakeHost, locale : String) -> Unit {
+  let title = if locale == "en" { "Inbox" } else { "收件箱" }
+  let label = if locale == "en" { "Update now" } else { "立即更新" }
+  let draft = if locale == "en" { "Read mail" } else { "阅读邮件" }
+  let button = "{\"type\":\"button\",\"label\":\"\{label}\",\"action\":{\"request\":\"\{draft}\"}}"
+  let widget = "{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"\{title}\",\"ui_payload\":{\"version\":5,\"view\":{\"children\":[\{button}]}},\"revision\":1}"
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"revision\":1}],\"widgets\":[\{widget}]}\n\n")
+}
+
+test "Home waits for the saved profile language before replacing the reader" {
+  let h = hl_open()
+  hl_card(h, "en")
+  let old = h.stream_id(hl_events)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SaveProfileLocale("zh-CN")))
+  h.cmd(CoreCmd::SetPageLocale("zh-CN"))
+  debug_assert(h.stream_id(hl_events) == old, "optimistic language must not reconnect")
+  debug_assert(h.core.snapshot(home_layout_key("ws_1", "zh-CN")) is None, "no premature cache")
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"zh-CN\"}"), "saved")
+  debug_assert(h.stream_id(hl_events) != old && h.stream_accept(hl_events, 200, ""), "new reader after confirmation")
+  debug_assert(h.core.snapshot(home_layout_key("ws_1", "zh-CN")) is None, "old card not cached as Chinese")
+  match h.core.profile() {
+    Some(p) => hl_card(h, p.locale.unwrap_or("en"))
+    None => debug_assert(false, "missing saved profile")
+  }
+  match h.core.home_layout().rows {
+    Some(rows) => {
+      let w = rows.widgets[0]
+      debug_assert(w.title == "收件箱" && w.ui.contains("立即更新") && w.ui.contains("阅读邮件"), "saved card and request")
+    }
+    None => debug_assert(false, "missing rows")
+  }
+  debug_assert(h.core.snapshot(home_layout_key("ws_1", "zh-CN")) is Some(_), "new cache")
+}
+
+test "Home resumes a disconnected reader after a refused language save" {
+  let h = hl_open()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SaveProfileLocale("en")))
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"locale\":\"en\"}"), "saved English")
+  debug_assert(h.stream_accept(hl_events, 200, ""), "confirmed reader")
+  hl_card(h, "en")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SaveProfileLocale("zh-CN")))
+  h.cmd(CoreCmd::SetPageLocale("zh-CN"))
+  let _ = h.stream_end(hl_events, None)
+  h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[0])
+  debug_assert(!h.stream_open(hl_events), "wait for the pending save")
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 422, "{}"), "refused")
+  debug_assert(h.stream_accept(hl_events, 200, ""), "reconnected")
+  let id = h.stream_id(hl_events)
+  h.cmd(CoreCmd::SetPageLocale("en"))
+  debug_assert(h.stream_id(hl_events) == id && h.core.home_rows.locale == "en", "kept the confirmed language")
+}
+
+test "a write ahead of the localized snapshot keeps the card and the newer space" {
+  let h = hl_open()
+  hl_card(h, "en")
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_space("sp_2", "Launch")]))))
+  h.cmd(CoreCmd::SetPageLocale("zh-CN"))
+  debug_assert(h.stream_accept(hl_events, 200, ""), "new reader")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 201, "{\"revision\":2,\"space\":{\"id\":\"sp_2\",\"name\":\"Launch\",\"sort_order\":9,\"revision\":2}}"), "write ahead")
+  match h.core.home_layout().rows {
+    Some(rows) => debug_assert(rows.revision == 2L && rows.widgets[0].title == "Inbox", "no empty frame")
+    None => debug_assert(false, "lost old card")
+  }
+  debug_assert(h.core.snapshot(home_layout_key("ws_1", "zh-CN")) is None, "no mixed cache")
+  hl_card(h, "zh-CN")
+  match h.core.home_layout().rows {
+    Some(rows) => debug_assert(rows.widgets[0].title == "收件箱" && hl_names(h) == "Home Launch", "localized card and newer write")
+    None => debug_assert(false, "lost layout")
+  }
+}
+
 fn hl_waiting(h : FakeHost) -> String {
   let out : Array[String] = []
   for r in h.waiting() {
@@ -101,11 +208,11 @@ test "home layout: changes of one thing waiting one after the other go as one, n
 test "home layout: an account it is not for keeps none of it on this device" {
   for status in [401, 403, 404] {
     let h = hl_open()
-    debug_assert(h.core.snapshot(home_layout_key("ws_1")) is Some(_), "kept")
+    debug_assert(h.core.snapshot(home_layout_key("ws_1", h.core.page_language())) is Some(_), "kept")
     let _ = h.stream_end(hl_events, None)
     h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[0])
     debug_assert(h.stream_accept(hl_events, status, "{\"error\":\"not_found\"}"), "asked again")
-    debug_assert(h.core.home_layout().rows is None && h.core.snapshot(home_layout_key("ws_1")) is None, "\{status}: gone")
+    debug_assert(h.core.home_layout().rows is None && h.core.snapshot(home_layout_key("ws_1", h.core.page_language())) is None, "\{status}: gone")
     h.advance(60000L)
     debug_assert(!h.stream_open(hl_events), "\{status}: not asked again")
   }

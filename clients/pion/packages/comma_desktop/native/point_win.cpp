@@ -28,6 +28,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "point_cua_overlay_win.h"
+
+static_assert(PT_WS_POPUP == WS_POPUP && PT_WS_CAPTION == WS_CAPTION && PT_WS_THICKFRAME == WS_THICKFRAME &&
+              PT_WS_EX_LAYERED == WS_EX_LAYERED && PT_WS_EX_TRANSPARENT == WS_EX_TRANSPARENT &&
+              PT_WS_EX_NOACTIVATE == WS_EX_NOACTIVATE && PT_WS_EX_TOOLWINDOW == WS_EX_TOOLWINDOW,
+              "Point to Ask cursor styles must match the Windows SDK");
+static_assert(PT_CUA_EXE_BYTES >= 3 * MAX_PATH * 2, "CUA path buffer must hold the full UTF-8 path");
 
 #ifndef DWMWA_EXTENDED_FRAME_BOUNDS
 #define DWMWA_EXTENDED_FRAME_BOUNDS 9
@@ -99,7 +106,7 @@ static int pt_is_visible_window(PtRect b, double alpha) {
   return pt_rect_valid(b) && alpha > 0.01;
 }
 
-static int pt_pick_top_window(const PtWinLayer *wins, size_t n, PtPoint pt) {
+[[maybe_unused]] static int pt_pick_top_window(const PtWinLayer *wins, size_t n, PtPoint pt) {
   for (size_t i = 0; i < n; ++i) {
     if (wins[i].is_self_overlay) continue;
     if (pt_is_visible_window(wins[i].bounds, wins[i].alpha) && pt_rect_contains(wins[i].bounds, pt)) {
@@ -153,12 +160,13 @@ typedef struct {
   int has_rect;
   RECT phys_rect;
   int is_password_manager;
+  int is_trusted_cua_overlay;
 } PtWinVisInfo;
 
 // Separates mouse hit-testing (`for_occlusion == 0`) from visual occlusion (`for_occlusion == 1`).
-// Visual occlusion NEVER ignores WS_EX_TRANSPARENT (a click-through opaque overlay still occludes),
-// only excludes the bound Point to Ask overlay/panel (never Quick Chat or main window), and treats
-// missing bounds on a visible higher window as occluding (fail-closed).
+// Click-through alone does not rule out visual occlusion. Exclude the bound Point to Ask
+// overlay/panel and the bundled driver's cursor. Other visible windows still fail closed
+// when their bounds are unknown.
 static int pt_window_visible_for_role(const PtWinVisInfo *v, int for_occlusion) {
   if (!v || !v->is_visible || v->is_iconic || v->is_cloaked || v->is_desktop_bg) return 0;
   if ((v->ex_style & WS_EX_LAYERED) != 0 && v->lwa_ok && (v->lwa_flags & LWA_ALPHA) != 0 && v->lwa_alpha <= 3) {
@@ -174,6 +182,7 @@ static int pt_window_visible_for_role(const PtWinVisInfo *v, int for_occlusion) 
     return v->has_rect ? 1 : 0;
   }
   if (v->is_self_pid && v->is_bound_point_ask) return 0;
+  if (v->is_trusted_cua_overlay) return 0;
   return 1;
 }
 
@@ -219,7 +228,7 @@ static int pt_occlusion_step(const PtWinVisInfo *vis, int has_pid, RECT clip_phy
 // Evaluates visual occlusion across Z-ordered layers [0..target_idx] using the exact same
 // per-layer step as production `pt_enum_occlusion`.
 // Returns 1 if occluded (or target itself is not visibly present), 0 if exposed.
-static int pt_eval_occlusion_layers(const PtWinVisInfo *layers, size_t count, size_t target_idx,
+[[maybe_unused]] static int pt_eval_occlusion_layers(const PtWinVisInfo *layers, size_t count, size_t target_idx,
                                     RECT clip_phys, int *out_occ_protected) {
   if (out_occ_protected) *out_occ_protected = 0;
   if (!layers || target_idx >= count) return 1;
@@ -271,11 +280,9 @@ static int pt_compute_exact_pixel_crop_rect(RECT win_phys, RECT crop_phys,
   return 1;
 }
 
-typedef struct {
-  HMONITOR mon;
-  RECT rc_phys;
-  double scale;
-} PtMonInfo;
+static double pt_monitor_scale(HMONITOR mon);
+#include "point_physical_win.h"
+#include "point_app_name_win.h"
 
 static int pt_mon_matches_overlay_dip(PtMonInfo m, PtRect ov_dip) {
   if (!m.mon || m.scale <= 0.0 || !pt_rect_valid(ov_dip)) return 0;
@@ -867,14 +874,6 @@ static void pt_buf_putc(PtBuf *b, char c) {
   pt_buf_put(b, &c, 1);
 }
 
-static size_t pt_utf8_truncate_len(const char *s, size_t len, size_t cap) {
-  if (!s || len == 0 || cap == 0) return 0;
-  if (len <= cap) return len;
-  size_t k = cap;
-  while (k > 0 && (((unsigned char)s[k]) & 0xC0) == 0x80) --k;
-  return k;
-}
-
 static char *pt_wide_to_utf8_checked(const wchar_t *w, int wlen, size_t max_bytes,
                                      int *out_lossless) {
   if (out_lossless) *out_lossless = 1;
@@ -1173,7 +1172,7 @@ static char *pt_encode_pick_limited_ex(PtPickPayload *p, int editable, int has_s
   return pt_encode_pick_limited_checked(p, &editable, &has_sel, screenshot_b64, out_len);
 }
 
-static char *pt_encode_pick_limited(PtPickPayload *p, int editable, int has_sel, long long *out_len) {
+[[maybe_unused]] static char *pt_encode_pick_limited(PtPickPayload *p, int editable, int has_sel, long long *out_len) {
   return pt_encode_pick_limited_ex(p, editable, has_sel, NULL, out_len);
 }
 
@@ -2645,8 +2644,6 @@ struct PtMonListCtx {
   size_t count;
 };
 
-static double pt_monitor_scale(HMONITOR mon);
-
 static BOOL CALLBACK pt_enum_all_monitors(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
   PtMonListCtx *c = (PtMonListCtx *)lp;
   if (c->count >= 32) return FALSE;
@@ -2675,14 +2672,22 @@ static size_t pt_snapshot_monitors(PtMonInfo out[32]) {
 
 typedef HRESULT (WINAPI *PtGetDpiForMonitorFn)(HMONITOR, int, UINT *, UINT *);
 
+// Display selection and capture may be the first callers on different threads.
+static BOOL CALLBACK pt_load_monitor_dpi(PINIT_ONCE, PVOID param, PVOID *) {
+  HMODULE shcore = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (shcore) {
+    FARPROC symbol = GetProcAddress(shcore, "GetDpiForMonitor");
+    static_assert(sizeof(symbol) == sizeof(PtGetDpiForMonitorFn), "unexpected Win32 function pointer size");
+    memcpy(param, &symbol, sizeof(symbol));
+  }
+  return TRUE;
+}
+
 static double pt_monitor_scale(HMONITOR mon) {
   if (!mon) return 1.0;
-  static volatile LONG loaded = 0;
+  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
   static PtGetDpiForMonitorFn fn = NULL;
-  if (InterlockedCompareExchange(&loaded, 1, 0) == 0) {
-    HMODULE shcore = LoadLibraryW(L"shcore.dll");
-    if (shcore) fn = (PtGetDpiForMonitorFn)GetProcAddress(shcore, "GetDpiForMonitor");
-  }
+  InitOnceExecuteOnce(&once, pt_load_monitor_dpi, &fn, NULL);
   if (fn) {
     UINT dx = 96, dy = 96;
     if (SUCCEEDED(fn(mon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx > 0) {
@@ -2933,62 +2938,38 @@ static int pt_query_process_exe(DWORD pid, wchar_t *out, DWORD cap) {
   return ok;
 }
 
-static char *pt_read_exe_friendly_name(const wchar_t *exe_path, const char *fallback_stem) {
-  if (exe_path && *exe_path) {
-    DWORD dummy = 0;
-    DWORD sz = GetFileVersionInfoSizeW(exe_path, &dummy);
-    if (sz > 0 && sz <= 2 * 1024 * 1024) {
-      void *buf = malloc(sz);
-      if (buf) {
-        if (GetFileVersionInfoW(exe_path, 0, sz, buf)) {
-          struct LangCodePage { WORD lang; WORD cp; };
-          LangCodePage *lcp = NULL;
-          UINT lcp_len = 0;
-          wchar_t sub[96];
-          const wchar_t *keys[2] = {L"FileDescription", L"ProductName"};
-          if (VerQueryValueW(buf, L"\\VarFileInfo\\Translation", (LPVOID *)&lcp, &lcp_len) &&
-              lcp && lcp_len >= sizeof(LangCodePage)) {
-            for (int k = 0; k < 2; ++k) {
-              swprintf(sub, 96, L"\\StringFileInfo\\%04x%04x\\%ls", lcp[0].lang, lcp[0].cp, keys[k]);
-              wchar_t *val = NULL;
-              UINT vlen = 0;
-              if (VerQueryValueW(buf, sub, (LPVOID *)&val, &vlen) && val && vlen > 1 && *val) {
-                char *u = pt_wide_to_utf8_cap(val, -1, 128);
-                if (u && *u) {
-                  free(buf);
-                  return u;
-                }
-                free(u);
-              }
-            }
-          }
-          for (int k = 0; k < 2; ++k) {
-            swprintf(sub, 96, L"\\StringFileInfo\\040904b0\\%ls", keys[k]);
-            wchar_t *val = NULL;
-            UINT vlen = 0;
-            if (VerQueryValueW(buf, sub, (LPVOID *)&val, &vlen) && val && vlen > 1 && *val) {
-              char *u = pt_wide_to_utf8_cap(val, -1, 128);
-              if (u && *u) {
-                free(buf);
-                return u;
-              }
-              free(u);
-            }
-          }
-        }
-        free(buf);
+static void pt_read_exe_friendly_name(const wchar_t *exe_path, const char *fallback_stem,
+                                      char out[PT_APP_NAME_BYTES + 1]) {
+  DWORD dummy = 0;
+  DWORD sz = exe_path && *exe_path ? GetFileVersionInfoSizeW(exe_path, &dummy) : 0;
+  void *buf = sz && sz <= 2 * 1024 * 1024 ? malloc(sz) : NULL;
+  char *names[4] = {};
+  if (buf && GetFileVersionInfoW(exe_path, 0, sz, buf)) {
+    struct LangCodePage { WORD lang; WORD cp; };
+    LangCodePage *lcp = NULL;
+    UINT lcp_len = 0;
+    LangCodePage table = {0x0409, 0x04b0};
+    if (VerQueryValueW(buf, L"\\VarFileInfo\\Translation", (LPVOID *)&lcp, &lcp_len) &&
+        lcp && lcp_len >= sizeof(*lcp)) table = lcp[0];
+    const wchar_t *keys[] = {L"FileDescription", L"ProductName"};
+    for (int i = 0; i < 4; ++i) {
+      if (i == 2) {
+        if (table.lang == 0x0409 && table.cp == 0x04b0) break;
+        table = {0x0409, 0x04b0};
+      }
+      wchar_t sub[96];
+      swprintf(sub, 96, L"\\StringFileInfo\\%04x%04x\\%ls", table.lang, table.cp, keys[i % 2]);
+      wchar_t *val = NULL;
+      UINT vlen = 0;
+      if (VerQueryValueW(buf, sub, (LPVOID *)&val, &vlen) && val && vlen > 1 && vlen <= sz / sizeof(*val)) {
+        names[i] = pt_wide_to_utf8_cap(val, (int)vlen - 1, SIZE_MAX);
+        if (pt_app_name_start(names[i])) break;
       }
     }
   }
-  const char *fb = (fallback_stem && *fallback_stem) ? fallback_stem : "App";
-  size_t n = strlen(fb);
-  if (n > 128) n = 128;
-  char *out = (char *)malloc(n + 1);
-  if (!out) return NULL;
-  memcpy(out, fb, n);
-  out[n] = '\0';
-  if (n > 0 && islower((unsigned char)out[0])) out[0] = (char)toupper((unsigned char)out[0]);
-  return out;
+  free(buf);
+  pt_pick_app_name(out, names[0], names[1], names[2], names[3], fallback_stem);
+  for (char *name : names) free(name);
 }
 
 // Copies exact logical stream bytes using IStream::Stat rather than GlobalSize allocation capacity.
@@ -3378,16 +3359,43 @@ static BOOL CALLBACK pt_enum_uwp_child(HWND child, LPARAM lp) {
   return TRUE;
 }
 
-static int pt_is_desktop_background_window(HWND h) {
-  wchar_t cls[64];
-  int n = GetClassNameW(h, cls, 64);
-  if (n <= 0) return 0;
+static int pt_is_desktop_background_window(HWND h, const wchar_t *cls) {
   if (wcscmp(cls, L"Progman") == 0) return 1;
   if (wcscmp(cls, L"WorkerW") == 0) {
     if (FindWindowExW(h, NULL, L"SHELLDLL_DefView", NULL) != NULL) return 1;
     if (GetWindowTextLengthW(h) == 0 && GetWindow(h, GW_OWNER) == NULL) return 1;
   }
   return 0;
+}
+
+static BOOL CALLBACK pt_load_self_exe_utf8(PINIT_ONCE, PVOID param, PVOID *) {
+  wchar_t path[MAX_PATH * 2];
+  DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH * 2);
+  if (n > 0 && n < MAX_PATH * 2 &&
+      WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, (int)n, NULL, 0, NULL, NULL) > 0) {
+    *static_cast<char **>(param) = pt_wide_to_utf8_cap(path, (int)n, SIZE_MAX);
+  }
+  return TRUE;
+}
+
+// UpdateLayeredWindow cursors may have no readable global alpha. Verify the actual
+// owner on each inspection. A missing or unreadable path keeps the layer occluding.
+static int pt_is_cua_cursor_window(const wchar_t *cls, DWORD pid, const PtWinVisInfo *vis) {
+  char name[sizeof(PT_CUA_CURSOR_CLASS)];
+  if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, cls, -1, name, (int)sizeof(name), NULL, NULL) ||
+      strcmp(name, PT_CUA_CURSOR_CLASS) != 0) return 0;
+
+  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+  static char *self_exe = NULL;
+  if (!InitOnceExecuteOnce(&once, pt_load_self_exe_utf8, &self_exe, NULL) || !self_exe || !*self_exe) return 0;
+  wchar_t path[MAX_PATH * 2];
+  if (!pt_query_process_exe(pid, path, MAX_PATH * 2)) return 0;
+  int lossless = 0;
+  char *owner_exe = pt_wide_to_utf8_checked(path, -1, SIZE_MAX, &lossless);
+  int trusted = lossless && pt_is_trusted_cua_cursor_overlay_utf8(name, vis->style, vis->ex_style,
+                                                                 self_exe, owner_exe);
+  free(owner_exe);
+  return trusted;
 }
 
 static int pt_inspect_window_vis(HWND h, PtWinVisInfo *out, DWORD *out_pid) {
@@ -3416,7 +3424,15 @@ static int pt_inspect_window_vis(HWND h, PtWinVisInfo *out, DWORD *out_pid) {
   if (out_pid) *out_pid = pid;
   out->is_self_pid = (pid != 0 && pid == GetCurrentProcessId()) ? 1 : 0;
   out->is_bound_point_ask = out->is_self_pid && pt_is_bound_point_ask_hwnd(h);
-  out->is_desktop_bg = pt_is_desktop_background_window(h);
+  // Reuse the desktop background check's class lookup for cursor candidates.
+  wchar_t cls[64];
+  if (GetClassNameW(h, cls, 64) > 0) {
+    out->is_desktop_bg = pt_is_desktop_background_window(h, cls);
+    if (!out->is_self_pid && pid != 0 && out->is_visible && !out->is_iconic && !out->is_cloaked &&
+        pt_is_cua_cursor_style(out->style, out->ex_style)) {
+      out->is_trusted_cua_overlay = pt_is_cua_cursor_window(cls, pid, out);
+    }
+  }
   out->has_rect = pt_get_window_phys_rect(h, &out->phys_rect);
   return pid != 0;
 }
@@ -3490,9 +3506,7 @@ static void pt_resolve_window_identity(HWND h, RECT r, DWORD pid, POINT probe_pt
   char *exe_base_utf8 = pt_wide_to_utf8_cap(exe_base_w, -1, 256);
   pt_make_win_bundle_id(exe_base_utf8, w->bundle_id, sizeof(w->bundle_id));
   const char *stem = (strncmp(w->bundle_id, "win.", 4) == 0) ? (w->bundle_id + 4) : w->bundle_id;
-  char *friendly = identity_ok ? pt_read_exe_friendly_name(w->exe_path, stem) : _strdup("App");
-  snprintf(w->app_name, sizeof(w->app_name), "%s", (friendly && *friendly) ? friendly : "App");
-  free(friendly);
+  pt_read_exe_friendly_name(identity_ok ? w->exe_path : NULL, identity_ok ? stem : NULL, w->app_name);
 
   wchar_t wtitle[256];
   int tlen = GetWindowTextW(h, wtitle, 255);
@@ -6333,8 +6347,8 @@ int comma_point_cursor(double *out_x, double *out_y) {
   return 1;
 }
 
-char *comma_point_read(int gen, double x, double y, int mode, int ep, unsigned int ew,
-                       double bx, double by, double bw, double bh, long long *len) {
+static char *pt_read_at(int gen, double x, double y, int mode, int ep, unsigned int ew,
+                        double bx, double by, double bw, double bh, long long *len, bool physical) {
   if (len) *len = 0;
   if (!pt_read_entry_allowed(mode, pt_current(gen), pt_session_active())) return NULL;
   if (mode != 0) pt_clear_fill_target();
@@ -6342,7 +6356,8 @@ char *comma_point_read(int gen, double x, double y, int mode, int ep, unsigned i
   POINT phys_pt = {0, 0};
   HMONITOR mon = NULL;
   double scale = 1.0;
-  if (!pt_resolve_point(x, y, &phys_pt, &mon, &scale) || scale <= 0.0) return NULL;
+  auto resolve = physical ? pt_resolve_physical_point : pt_resolve_point;
+  if (!resolve(x, y, &phys_pt, &mon, &scale) || scale <= 0.0) return NULL;
 
   PtTopWin win;
   if (!pt_find_top_window_at(phys_pt, &win)) return NULL;
@@ -6712,16 +6727,18 @@ char *comma_point_read(int gen, double x, double y, int mode, int ep, unsigned i
   return out_json;
 }
 
-char *comma_point_read_region(int gen, unsigned int expected, double rx, double ry, double rw, double rh, long long *len) {
-  if (len) *len = 0;
-  pt_clear_fill_target();
-  if (comma_point_revoked()) return pt_encode_region_abort_json(0, "locked", len);
-  if (!pt_current(gen)) return NULL;
-  if (!pt_session_active()) return pt_encode_region_abort_json(0, "session_closed", len);
-  if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) || rw < 12.0 || rh < 12.0) {
-    return pt_encode_region_abort_json(0, "bounds_invalid", len);
-  }
+char *comma_point_read(int gen, double x, double y, int mode, int ep, unsigned int ew,
+                       double bx, double by, double bw, double bh, long long *len) {
+  return pt_read_at(gen, x, y, mode, ep, ew, bx, by, bw, bh, len, false);
+}
 
+char *comma_point_read_physical(int gen, double x, double y, int mode, int ep, unsigned int ew,
+                                double bx, double by, double bw, double bh, long long *len) {
+  return pt_read_at(gen, x, y, mode, ep, ew, bx, by, bw, bh, len, true);
+}
+
+// Only local and logical selections use the DIP overlay binding.
+static const char *pt_resolve_logical_region(int gen, PtRect drag_dip, PtMonInfo *resolved_mon, RECT *drag_phys) {
   PtMonInfo mons[32];
   size_t mon_count = pt_snapshot_monitors(mons);
   int use_prepared = 0;
@@ -6750,28 +6767,49 @@ char *comma_point_read_region(int gen, unsigned int expected, double rx, double 
   ReleaseSRWLockShared(&pt_screen_lock);
 
   if (use_prepared && !prepared_valid) {
-    return pt_encode_region_abort_json(0, prepared_reason ? prepared_reason : "bounds_invalid", len);
+    return prepared_reason ? prepared_reason : "bounds_invalid";
   }
   if (!use_prepared) {
     pt_revalidate_overlay_bind(&session_bind, session_ov_hwnd);
   }
 
-  PtRect drag_dip = {rx, ry, rw, rh};
-  PtMonInfo resolved_mon;
-  memset(&resolved_mon, 0, sizeof(resolved_mon));
-  RECT drag_phys = {0, 0, 0, 0};
   const char *res_err = NULL;
   const PtOverlayBind *active_bind = use_prepared ? &prepared_bind : &session_bind;
   if (!pt_resolve_region_on_monitors(mons, mon_count, active_bind, drag_dip,
-                                     &resolved_mon, &drag_phys, &res_err)) {
-    return pt_encode_region_abort_json(0, res_err ? res_err : "bounds_invalid", len);
+                                     resolved_mon, drag_phys, &res_err)) {
+    return res_err ? res_err : "bounds_invalid";
   }
-  if (use_prepared && !pt_rects_close_phys(prepared_phys, drag_phys, 0)) {
-    return pt_encode_region_abort_json(0, "target_changed", len);
+  if (use_prepared && !pt_rects_close_phys(prepared_phys, *drag_phys, 0)) {
+    return "target_changed";
+  }
+  return NULL;
+}
+
+static char *pt_read_region(int gen, unsigned int expected, double rx, double ry, double rw, double rh,
+                            long long *len, bool physical) {
+  if (len) *len = 0;
+  pt_clear_fill_target();
+  if (comma_point_revoked()) return pt_encode_region_abort_json(0, "locked", len);
+  if (!pt_current(gen)) return NULL;
+  if (!pt_session_active()) return pt_encode_region_abort_json(0, "session_closed", len);
+  if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) || rw < 12.0 || rh < 12.0) {
+    return pt_encode_region_abort_json(0, "bounds_invalid", len);
+  }
+
+  PtMonInfo resolved_mon = {};
+  RECT drag_phys = {};
+  POINT phys_center = {};
+  if (physical) {
+    if (!pt_resolve_physical_region(rx, ry, rw, rh, &resolved_mon, &drag_phys, &phys_center)) {
+      return pt_encode_region_abort_json(0, "bounds_invalid", len);
+    }
+  } else {
+    const char *err = pt_resolve_logical_region(gen, PtRect{rx, ry, rw, rh}, &resolved_mon, &drag_phys);
+    if (err) return pt_encode_region_abort_json(0, err, len);
+    phys_center = POINT{(drag_phys.left + drag_phys.right) / 2, (drag_phys.top + drag_phys.bottom) / 2};
   }
   HMONITOR mon = resolved_mon.mon;
   double scale = resolved_mon.scale;
-  POINT phys_center = {(drag_phys.left + drag_phys.right) / 2, (drag_phys.top + drag_phys.bottom) / 2};
 
   PtTopWin win;
   if (!pt_find_top_window_at(phys_center, &win)) {
@@ -6900,6 +6938,14 @@ char *comma_point_read_region(int gen, unsigned int expected, double rx, double 
     return NULL;
   }
   return out;
+}
+
+char *comma_point_read_region(int gen, unsigned int expected, double rx, double ry, double rw, double rh, long long *len) {
+  return pt_read_region(gen, expected, rx, ry, rw, rh, len, false);
+}
+
+char *comma_point_read_region_physical(int gen, unsigned int expected, double rx, double ry, double rw, double rh, long long *len) {
+  return pt_read_region(gen, expected, rx, ry, rw, rh, len, true);
 }
 
 // ---- Production Win32 PtFillOps implementation (clipboard, UIA validation/refocus, SendInput Ctrl+V) ----
@@ -7691,24 +7737,27 @@ void comma_point_release_key(void) {
 }
 
 int comma_point_display(double x, double y, double *out) {
-  if (!out) return 0;
-  POINT phys = {0, 0};
-  HMONITOR mon = NULL;
-  double k = 1.0;
-  if (!pt_resolve_point(x, y, &phys, &mon, &k) || !mon || k <= 0.0) return 0;
-  MONITORINFO mi;
-  memset(&mi, 0, sizeof(mi));
-  mi.cbSize = sizeof(mi);
-  if (!GetMonitorInfoW(mon, &mi)) return 0;
-  out[0] = (double)mi.rcMonitor.left / k;
-  out[1] = (double)mi.rcMonitor.top / k;
-  out[2] = (double)(mi.rcMonitor.right - mi.rcMonitor.left) / k;
-  out[3] = (double)(mi.rcMonitor.bottom - mi.rcMonitor.top) / k;
-  out[4] = (double)mi.rcWork.left / k;
-  out[5] = (double)mi.rcWork.top / k;
-  out[6] = (double)(mi.rcWork.right - mi.rcWork.left) / k;
-  out[7] = (double)(mi.rcWork.bottom - mi.rcWork.top) / k;
-  return 1;
+  POINT phys;
+  HMONITOR mon;
+  double k;
+  return pt_resolve_point(x, y, &phys, &mon, &k) && pt_display_for_monitor(mon, k, out);
+}
+
+double comma_point_display_physical(double x, double y, double *out) {
+  POINT phys;
+  HMONITOR mon;
+  double k;
+  if (!pt_resolve_physical_point(x, y, &phys, &mon, &k) || !pt_display_for_monitor(mon, k, out)) return 0.0;
+  return k;
+}
+
+double comma_point_window_scale(int wid) {
+  HWND h = pt_resolve_slot_hwnd(wid);
+  return h ? GetDpiForWindow(h) / 96.0 : 0.0;
+}
+
+double comma_point_physical_to_dip(double x, double y, double *dx, double *dy) {
+  return pt_physical_to_dip(x, y, dx, dy);
 }
 
 struct PtSelfWinFind {

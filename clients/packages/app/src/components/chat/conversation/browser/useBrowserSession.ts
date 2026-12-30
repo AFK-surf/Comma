@@ -23,7 +23,8 @@ export function useBrowserSession(
 ) {
   const call = useCall();
   const [browser] = useState(binding);
-  const viewerId = agentBrowserViewerId(agentBrowserId(workspaceId, browser));
+  const browserId = agentBrowserId(workspaceId, browser);
+  const viewerId = agentBrowserViewerId(browserId);
   const view = {
     workspace: workspaceId,
     agent: browser.agent_id,
@@ -59,7 +60,10 @@ export function useBrowserSession(
       notifiedClosed.current = false;
     }
   }, [closed]);
-  const { canvas, viewport } = useBrowserStream(value?.frame ?? null);
+  const { canvas, viewport, presented, decodeError } = useBrowserStream(
+    value?.frame ?? null,
+    value?.tab ?? ""
+  );
   const controlling = value?.controlling ?? false;
 
   const command = (
@@ -75,29 +79,78 @@ export function useBrowserSession(
     );
   };
 
+  const resolveDialog = (
+    action: "accept" | "dismiss",
+    promptText?: string,
+    expectedTab = value?.tab ?? "",
+    expectedDialogId = value?.dialog?.id
+  ) => {
+    if (!expectedTab) return;
+    const normalizedDialogId =
+      expectedDialogId !== undefined && String(expectedDialogId) !== ""
+        ? String(expectedDialogId)
+        : undefined;
+    void call("browserView.dialog", {
+      ...view,
+      tab: expectedTab,
+      ...(normalizedDialogId !== undefined ? { dialogId: normalizedDialogId } : {}),
+      action,
+      ...(promptText !== undefined ? { promptText } : {}),
+    }).then(({ closed: done }) => {
+      if (done) notifyClosed();
+    }, ignore);
+  };
+
+  const sendInput = (
+    input: BrowserInput,
+    targetTab = value?.tab ?? ""
+  ): Promise<boolean> => {
+    if (!controlling) return Promise.resolve(false);
+    return call("browserView.input", {
+      ...view,
+      tab: targetTab,
+      input,
+    }).then(
+      (accepted) => accepted === true,
+      () => false
+    );
+  };
+
   return {
+    ackRestoredText: (seq: number) => {
+      void call("browserView.ackRestoredText", { ...view, seq }).catch(ignore);
+    },
     browser,
     canvas,
     clearStorage: () => command("clear_storage"),
     closeBrowser: () => command("close"),
     controlling,
+    decodeError,
+    dialog: value?.dialog ?? null,
+    dialogPending: value?.dialogPending ?? false,
+    restoredText: value?.restoredText ?? "",
+    restoredTab: value?.restoredTab ?? "",
+    restoredTextSeq: value?.restoredTextSeq ?? 0,
     error: value?.error ?? undefined,
     // The screen shows the tab once its first frame has come.
     hasFrame: value?.frame != null,
+    frameReady: presented,
     pending: value?.pending ?? false,
+    switchingTab: value?.switchingTab ?? false,
     reconnect: () => {
       void call("browserView.reconnect", view).catch(ignore);
       onRefresh();
     },
+    resolveDialog,
     selectTab: (tabId: string) => {
       void call("browserView.selectTab", { ...view, tab: tabId }).catch(ignore);
     },
     // Input reaches the tab one command at a time, in order, while this reader
     // still controls the same tab.
-    send: (input: BrowserInput) => {
-      if (!controlling) return;
-      void call("browserView.input", { ...view, input }).catch(ignore);
+    send: (input: BrowserInput, targetTab = value?.tab ?? "") => {
+      void sendInput(input, targetTab);
     },
+    sendInput,
     // Logins and site storage are shared across the Workspace's tasks unless
     // this browser runs with temporary storage.
     sharedStorage: browser.shared_storage !== false,

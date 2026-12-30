@@ -8,12 +8,13 @@ defmodule Comma.Billing do
   def personal_summary(account_id, lookup_plan, now \\ SystemsClock.utc_now()) do
     # `current_credits` and `active_grants` hold what pays for hosted models.
     # Grants that pay only for listed resource kinds are the separate non-LLM balance.
-    %{rows: [[credits, non_llm_credits, non_llm_expires_at]]} =
+    %{rows: [[credits, held_credits, non_llm_credits, non_llm_expires_at]]} =
       SQL.query!(
         Repo,
         """
         SELECT
           COALESCE(SUM(remaining_credits) FILTER (WHERE #{Credits.pays_for_sql("'llm'")}), 0)::bigint,
+          COALESCE(SUM(held_credits) FILTER (WHERE #{Credits.pays_for_sql("'llm'")}), 0)::bigint,
           COALESCE(SUM(remaining_credits) FILTER (WHERE NOT #{Credits.pays_for_sql("'llm'")}), 0)::bigint,
           MIN(expires_at) FILTER (WHERE NOT #{Credits.pays_for_sql("'llm'")})
         FROM credit_grants
@@ -75,6 +76,8 @@ defmodule Comma.Billing do
 
     %{
       current_credits: credits,
+      held_credits: held_credits,
+      available_credits: max(0, credits - held_credits),
       non_llm_credits: non_llm_credits,
       non_llm_credits_expires_at: non_llm_expires_at,
       active_subscription: subscription,

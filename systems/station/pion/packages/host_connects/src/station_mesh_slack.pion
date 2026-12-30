@@ -1,0 +1,165 @@
+// Slack config & names book lookup for device-mesh read views (`read/slack-known.ts:32-77`,
+// `read/views.ts:106-110,196-205`).
+
+import "base_codec"
+import "fs"
+import "json"
+import "station_store"
+
+struct MeshReadConfig {
+  connects : Array[(String, String)]
+  slack_teams : Map[String, (String, String)]
+  slack_people : Map[String, (String, String)]
+  slack_channels : Map[String, String]
+  reviews : Bool
+}
+
+fn load_mesh_read_config(w : World, ctx : StationMeshHttpContext) -> MeshReadConfig {
+  let connects : Array[(String, String)] = []
+  let slack_teams : Map[String, (String, String)] = Map::new()
+  let slack_people : Map[String, (String, String)] = Map::new()
+  let slack_channels : Map[String, String] = Map::new()
+  let mut reviews = false
+  if ctx.data_dir == "" {
+    return MeshReadConfig::{ connects, slack_teams, slack_people, slack_channels, reviews }
+  }
+  let config_path = fs::join(ctx.data_dir, "config.json")
+  match ctx.config_lock.with_lock(fn(_) { read_config_doc(w, config_path) }) {
+    Ok(doc) => {
+      match json_get_field(doc, "automaticDecisions") {
+        Some(ad) =>
+        match json_get_field(ad, "completion") {
+          Some(comp) => reviews = json_get_bool(comp, "enabled") == Some(true)
+          None => ()
+        }
+        None => ()
+      }
+      match json_get_field(doc, "connects") {
+        Some(json::JsonValue::JArr(items)) => {
+          for item in items {
+            match json_get_str(item, "id") {
+              Some(cid) => {
+                let bot = match json_get_field(item, "slack") {
+                  Some(sl) => {
+                    match json_get_field(sl, "team") {
+                      Some(tm) =>
+                      match json_get_str(tm, "id") {
+                        Some(tid) if tid.length() > 0 => {
+                          let tname = json_get_str(tm, "name").unwrap_or("")
+                          slack_teams.set(cid, (tid, tname))
+                        }
+                        _ => ()
+                      }
+                      None => ()
+                    }
+                    match json_get_str(sl, "botName") {
+                      Some(b) if b.length() > 0 => b
+                      _ => cid
+                    }
+                  }
+                  None => cid
+                }
+                connects.push((cid, bot))
+              }
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    Err(_) => ()
+  }
+  // Load `<data_dir>/slack-names.json` (`read/slack-known.ts:39-67`) best-effort.
+  let names_path = fs::join(ctx.data_dir, "slack-names.json")
+  match fs::read_file(w, names_path) {
+    Ok(raw) =>
+    match base_codec::json_parse(raw.to_string()) {
+      Ok(base_codec::Json::Obj(entries)) => {
+        for pair in entries {
+          if pair.0.starts_with("u:") {
+            match base_codec::json_get(pair.1, "person") {
+              Some(pobj) =>
+              match base_codec::json_get(pobj, "name") {
+                Some(base_codec::Json::Str(pname)) => {
+                  let pemail = match base_codec::json_get(pobj, "email") {
+                    Some(base_codec::Json::Str(em)) => em
+                    _ => ""
+                  }
+                  slack_people.set(pair.0, (pname, pemail))
+                }
+                _ => ()
+              }
+              None => ()
+            }
+          } else if pair.0.starts_with("c:") {
+            match base_codec::json_get(pair.1, "channel") {
+              Some(base_codec::Json::Str(cname)) => slack_channels.set(pair.0, cname)
+              _ => ()
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  MeshReadConfig::{ connects, slack_teams, slack_people, slack_channels, reviews }
+}
+
+fn mesh_slack_team_id(cfg : MeshReadConfig, connect : String) -> String {
+  match cfg.slack_teams.get(connect) {
+    Some((tid, _)) => tid
+    None => "?"
+  }
+}
+
+fn mesh_slack_team_name(cfg : MeshReadConfig, connect : String) -> Option[String] {
+  match cfg.slack_teams.get(connect) {
+    Some((_, tname)) if tname.length() > 0 => Some(tname)
+    _ => None
+  }
+}
+
+fn mesh_known_person(cfg : MeshReadConfig, connect : String, user : String) -> Option[(String, String)] {
+  let team = mesh_slack_team_id(cfg, connect)
+  cfg.slack_people.get("u:" + team + ":" + user)
+}
+
+fn mesh_known_channel(cfg : MeshReadConfig, connect : Option[String], channel : String) -> Option[String] {
+  let conn = match connect {
+    Some(c) => c
+    None => return None
+  }
+  let team = mesh_slack_team_id(cfg, conn)
+  cfg.slack_channels.get("c:" + team + ":" + channel)
+}
+
+fn mesh_slack_connect_of(members : Array[station_store::Membership]) -> Option[String] {
+  for m in members {
+    if m.connect != MESH_INTERNAL_CONNECT {
+      return Some(m.connect)
+    }
+  }
+  None
+}
+
+fn mesh_slack_origin_json(
+  cfg : MeshReadConfig,
+  t : station_store::ThreadRow,
+  members : Array[station_store::Membership],
+) -> (Option[String], Option[String], base_codec::Json) {
+  let connect = mesh_slack_connect_of(members)
+  let team_name = match connect {
+    Some(c) => mesh_slack_team_name(cfg, c)
+    None => None
+  }
+  let channel_name = mesh_known_channel(cfg, connect, t.channel)
+  let obj = base_codec::json_obj([
+    ("teamName", mesh_opt_str_json(team_name)),
+    ("channel", base_codec::json_str(t.channel)),
+    ("channelName", mesh_opt_str_json(channel_name)),
+    ("threadTs", base_codec::json_str(t.thread_ts)),
+  ])
+  (connect, channel_name, obj)
+}

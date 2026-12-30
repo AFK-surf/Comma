@@ -188,7 +188,7 @@ pub fn file_transfer_look(card : view::View, said : () -> TransferSaid, actions 
 // (ToastActions.tsx ToastCloseButton: `size-3xl rounded-sm text-toast-icon-primary hover:bg-quaternary
 // hover:text-primary`, XIcon `size-4`)
 fn toast_close_button(parent : view::View, close : () -> Unit, holds : (view::View) -> Unit) -> Unit {
-  let _ = headless::button(parent, fn() { "Dismiss notification" }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
+  let _ = headless::button(parent, fn() { ui_message("ui_dismiss_notification") }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
     holds(x)
     let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = x
@@ -249,7 +249,7 @@ fn transfer_files(fr : view::View, files : Array[TransferFile]) -> Unit {
   // (one horizontal strip, `gap-md`, its edges masked 24px, no scrollbar: images `size-6xl` tiles, others `h-6xl
   // w-11xl` chips `gap-sm rounded-md border-0-5 border-primary bg-popup-primary p-sm`)
   let _ = fr.box(fn(viewport : view::View) -> Unit {
-    let _ = viewport.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=comma_i18n_files_label()))))
+    let _ = viewport.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).says(view::Live::By(fn() { Some(view::said(view::Role::ScrollArea, label=ui_message("ui_file_transfer_files"))) }))
     let scroll = view::Scroll::across()
     let _ = viewport.fades(view::Live::By(fn() {
       let at = scroll.drawn(viewport.tree)
@@ -327,12 +327,3 @@ fn kind_chip(parent : view::View, kind : String, side : Double, corner : Double,
     let _ = icon_node(chip, transfer_kind_glyph(kind), glyph, fn() { colors().toast_icon_primary })
   })
 }
-
-// (`ui_file_transfer_files`: the strip's name, read out)
-fn comma_i18n_files_label() -> String {
-  transfer_files_label.v
-}
-
-///|
-/// What the strip of several files is read out as (`ui_file_transfer_files`), set by the app in its language.
-pub let transfer_files_label : signals::Ref[String] = signals::ref_new("Files")

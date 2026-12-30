@@ -132,6 +132,66 @@ describe("useUsageBillingCategory", () => {
     expect(screen.queryByText("No credit packs available.")).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["default", { "llm:*": "0.8" }, "0.8"],
+    ["override", { "llm:*": "1" }, "1"],
+    ["empty policy", {}, "1"],
+    ["older server", undefined, "0.8"],
+  ] as const)(
+    "shows the %s sale multiplier on the Pro plan",
+    async (_, multipliers, multiplier) => {
+      const plan = {
+        ...proPlan,
+        package_version: "2027-01-monthly",
+        amount_minor: 10_000,
+        grant_credits: 100_000_000,
+        credit_multipliers: multipliers,
+      };
+      renderUsageBilling(ready(billingSummary(), [plan]));
+      expect(
+        await screen.findByText(
+          `$100.00 / month + tax · 100,000 credits / month · Flagship models at ${multiplier}×`
+        )
+      ).toBeVisible();
+    }
+  );
+
+  it.each([80_000, 0, undefined])(
+    "shows held and available credits only in the balance dialog when held is %s",
+    async (held) => {
+      const current = 100_000;
+      renderUsageBilling(
+        ready(
+          billingSummary({
+            current_credits: current,
+            held_credits: held,
+            available_credits: current - (held ?? 0),
+          })
+        )
+      );
+      expect(await screen.findByText("100")).toBeVisible();
+      expect(
+        screen.queryByText("Credits held for tasks in progress")
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText("Available balance")).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "View details" }));
+      const details = within(
+        await screen.findByRole("dialog", { name: "Credit balance details" })
+      );
+      if (held) {
+        expect(details.getByText("Credits held for tasks in progress")).toBeVisible();
+        expect(details.getByText("80 credits")).toBeVisible();
+        expect(details.getByText("Available balance")).toBeVisible();
+        expect(details.getByText("20 credits")).toBeVisible();
+      } else {
+        expect(
+          details.queryByText("Credits held for tasks in progress")
+        ).not.toBeInTheDocument();
+        expect(details.queryByText("Available balance")).not.toBeInTheDocument();
+      }
+    }
+  );
+
   it("shows credits that pay only for sandboxes and storage apart from the balance", async () => {
     const page = renderUsageBilling(
       ready(
@@ -629,6 +689,8 @@ describe("useUsageBillingCategory", () => {
 function billingSummary(
   overrides: Partial<{
     current_credits: number;
+    held_credits: number | undefined;
+    available_credits: number;
     non_llm_credits: number;
     non_llm_credits_expires_at: string;
     active_subscription: {

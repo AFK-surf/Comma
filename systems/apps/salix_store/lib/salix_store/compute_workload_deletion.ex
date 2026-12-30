@@ -1,7 +1,7 @@
 defmodule SalixStore.ComputeWorkloadDeletion do
   @moduledoc false
   import Ecto.Query
-  alias SalixStore.{Compute, ComputeWorkloadUpdate, Repo, ServiceRoutes}
+  alias SalixStore.{Compute, ComputeWorkloadUpdate, Repo}
 
   # external_worker: stored Workloads of the retired External Worker templates.
   @deletable_kinds ["shell", "external_worker"]
@@ -122,14 +122,8 @@ defmodule SalixStore.ComputeWorkloadDeletion do
 
   # A retired External Worker's leftover binding does not own its Workload.
   defp business_reference?(workload) do
-    (workload.kind != "external_worker" and
-       Repo.exists?(
-         from(b in Compute.ExternalWorkerBinding, where: b.workload_id == ^workload.id)
-       )) or
-      Repo.exists?(from(e in ServiceRoutes.Export, where: e.workload_id == ^workload.id)) or
-      Repo.exists?(
-        from(i in ServiceRoutes.Import, where: i.destination_workload_id == ^workload.id)
-      )
+    workload.kind != "external_worker" and
+      Repo.exists?(from(b in Compute.ExternalWorkerBinding, where: b.workload_id == ^workload.id))
   end
 
   # Revocation ends cloud authority. It is not a receipt for local disk disposal.
@@ -513,6 +507,9 @@ defmodule SalixStore.ComputeWorkloadDeletion do
                  }
                }
              }) do
+        if command.status == "pending",
+          do: SalixStore.AgentVMMCommandWakeups.pending(binding.provider_ref)
+
         save(
           workload,
           Map.merge(deletion, %{

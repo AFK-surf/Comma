@@ -4,7 +4,7 @@ defmodule Comma.EmailDelivery.SMTP do
 
   @impl true
   def send_login_code(email, code, opts) do
-    rendered = Comma.EmailDelivery.render(opts[:purpose], code, opts)
+    rendered = Comma.EmailDelivery.render(opts[:purpose] || opts["purpose"], code, opts)
     deliver(email, rendered)
   end
 

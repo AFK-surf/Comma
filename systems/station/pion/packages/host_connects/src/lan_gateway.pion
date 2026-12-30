@@ -3,6 +3,7 @@ import "comma_tls"
 import "ioerr"
 import "json"
 import "net"
+import "netaddr"
 import "proc"
 import "station_fs_ops"
 import "thread"
@@ -1971,6 +1972,32 @@ pub fn execute_udp_request_pinned_with_cancel(
   res
 }
 
+fn lan_parse_udp_addr(address : String, port : Int) -> Option[udp::SocketAddr] {
+  let s = if address.contains(":") { "[" + address + "]:" + port.to_string() } else { address + ":" + port.to_string() }
+  match netaddr::SocketAddr::parse(s) {
+    Some(sa) => {
+      let ip = match sa.ip() {
+        netaddr::IpAddr::V4(v) => udp::IpAddr::V4(v.bits.to_int64())
+        netaddr::IpAddr::V6(v) => udp::IpAddr::V6(v.high.to_int64(), v.low.to_int64())
+      }
+      Some(udp::SocketAddr::new(ip, sa.port().to_int()))
+    }
+    None => None
+  }
+}
+
+fn lan_udp_addr_to_ip_port(a : udp::SocketAddr) -> (String, Int) {
+  let ip = match a.ip.to_ipv4_mapped() {
+    Some(v4) => v4
+    None => a.ip
+  }
+  let na_ip = match ip {
+    udp::IpAddr::V4(v) => netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: v.to_int().to_uint() })
+    udp::IpAddr::V6(hi, lo) => netaddr::IpAddr::V6(netaddr::Ipv6Addr::{ high: hi.to_uint64(), low: lo.to_uint64() })
+  }
+  (na_ip.to_string(), a.port)
+}
+
 fn execute_udp_request_inner(
   w : World,
   params : json::JsonValue,
@@ -2055,53 +2082,51 @@ fn execute_udp_request_inner(
   }
 
   let is_v6 = is_ip_family(address) == 6
-  let bind_addr = if is_v6 { "::" } else { "0.0.0.0" }
+  let bind_sa = if is_v6 {
+    udp::SocketAddr::new(udp::IpAddr::V6(0L, 0L), 0)
+  } else {
+    udp::SocketAddr::new(udp::IpAddr::v4(0, 0, 0, 0), 0)
+  }
+  let dst_sa = match lan_parse_udp_addr(address, port) {
+    Some(sa) => sa
+    None => return Err("invalid UDP destination address")
+  }
 
-  let sock = match udp::UdpSocket::bind(w, bind_addr, 0) {
-    Ok(s) => s
-    Err(e) => return Err(e.to_string())
-  }
-  match sock.set_nonblocking(w, true) {
-    Ok(()) => ()
-    Err(e) => {
-      sock.close(w)
-      return Err(e.to_string())
+  let sock = if is_v6 {
+    match udp::UdpSocket::bind(bind_sa, v6only=false) {
+      Ok(s) => s
+      Err(e) => return Err(e.message())
     }
-  }
-  let poller = match net::poller_new(w) {
-    Ok(p) => p
-    Err(e) => {
-      sock.close(w)
-      return Err(e)
+  } else {
+    match udp::UdpSocket::bind(bind_sa) {
+      Ok(s) => s
+      Err(e) => return Err(e.message())
     }
-  }
-  let fd = sock.raw_fd()
-  if !net::poller_add(w, poller, fd, net::EV_READ) {
-    net::poller_close(w, poller)
-    sock.close(w)
-    return Err("failed to register UDP socket on poller")
   }
 
   if stop.load() != 0 || intr.fired() {
-    let _ = net::poller_del(w, poller, fd)
-    net::poller_close(w, poller)
-    sock.close(w)
+    let _ = sock.close()
     return Err("the script was stopped")
   }
   if remaining_ms_mon(w, deadline_ms) <= 0 {
-    let _ = net::poller_del(w, poller, fd)
-    net::poller_close(w, poller)
-    sock.close(w)
+    let _ = sock.close()
     return Err("UDP request timed out")
   }
 
-  match sock.send_to(w, payload, address, port) {
+  let tx = udp::Transmit::{
+    destination: dst_sa,
+    ecn: None,
+    contents: payload,
+    offset: 0,
+    length: payload.length(),
+    segment_size: None,
+    src_ip: None,
+  }
+  match sock.try_send(tx) {
     Ok(_) => ()
     Err(e) => {
-      let _ = net::poller_del(w, poller, fd)
-      net::poller_close(w, poller)
-      sock.close(w)
-      return Err(e.to_string())
+      let _ = sock.close()
+      return Err(e.message())
     }
   }
 
@@ -2110,7 +2135,7 @@ fn execute_udp_request_inner(
   let mut full = false
   let mut aborted = false
   let mut recv_err : Option[String] = None
-  let buf = Bytes::new(65536)
+  let rbufs = udp::RecvBuffers::new(8, 65536)
 
   while !full {
     if stop.load() != 0 || intr.fired() {
@@ -2129,39 +2154,76 @@ fn execute_udp_request_inner(
       if remaining_ms_mon(w, deadline_ms) <= 0 {
         break
       }
-      match sock.recv_from(w, buf) {
-        Ok((n, from_addr, from_port)) => {
+      match sock.recv(rbufs) {
+        Ok(cnt) => {
+          if cnt <= 0 {
+            break
+          }
           got_any = true
-          if !ip_equal(from_addr, address) {
-            continue
-          }
-          if total_bytes + n > LAN_UDP_MAX_RESPONSE_BYTES {
-            full = true
-            break
-          }
-          total_bytes = total_bytes + n
-          let from_text = if is_ip_family(from_addr) == 6 {
-            "[" + from_addr + "]:" + from_port.to_string()
-          } else {
-            from_addr + ":" + from_port.to_string()
-          }
-          let pkt = buf.slice(0, n)
-          responses.push(
-            json::JsonValue::JObj([
-              json::field("from", json::JsonValue::JStr(from_text)),
-              json::field("payload_b64", json::JsonValue::JStr(base64::encode(pkt))),
-            ]),
-          )
-          if responses.length() >= max_responses {
-            full = true
-            break
+          let all = rbufs.data()
+          let slot = rbufs.slot_size()
+          for i in 0..<cnt {
+            let m = rbufs.meta(i)
+            let n = m.len
+            if n < 0 {
+              continue
+            }
+            let (from_addr, from_port) = lan_udp_addr_to_ip_port(m.addr)
+            if !ip_equal(from_addr, address) {
+              continue
+            }
+            let from_text = if is_ip_family(from_addr) == 6 {
+              "[" + from_addr + "]:" + from_port.to_string()
+            } else {
+              from_addr + ":" + from_port.to_string()
+            }
+            if n == 0 {
+              responses.push(
+                json::JsonValue::JObj([
+                  json::field("from", json::JsonValue::JStr(from_text)),
+                  json::field("payload_b64", json::JsonValue::JStr("")),
+                ]),
+              )
+              if responses.length() >= max_responses {
+                full = true
+                break
+              }
+              continue
+            }
+            let base = i * slot
+            let step = if m.stride > 0 { m.stride } else { n }
+            let mut at = 0
+            while at < n {
+              let end = if at + step < n { at + step } else { n }
+              let seg_len = end - at
+              if total_bytes + seg_len > LAN_UDP_MAX_RESPONSE_BYTES {
+                full = true
+                break
+              }
+              total_bytes = total_bytes + seg_len
+              let pkt = all.slice(base + at, base + end)
+              responses.push(
+                json::JsonValue::JObj([
+                  json::field("from", json::JsonValue::JStr(from_text)),
+                  json::field("payload_b64", json::JsonValue::JStr(base64::encode(pkt))),
+                ]),
+              )
+              if responses.length() >= max_responses {
+                full = true
+                break
+              }
+              at = end
+            }
+            if full {
+              break
+            }
           }
         }
         Err(e) => {
-          if e.kind == ioerr::ErrorKind::WouldBlock {
+          if e.is_would_block() {
             break
           }
-          recv_err = Some(e.to_string())
+          recv_err = Some(e.message())
           full = true
           break
         }
@@ -2176,13 +2238,11 @@ fn execute_udp_request_inner(
     }
     if !got_any {
       let slice = if rem > 50 { 50 } else { rem }
-      let _ = net::poller_wait_result(w, poller, slice)
+      let _ = sock.poll_readable(slice)
     }
   }
 
-  let _ = net::poller_del(w, poller, fd)
-  net::poller_close(w, poller)
-  sock.close(w)
+  let _ = sock.close()
 
   if aborted {
     return Err("the script was stopped")

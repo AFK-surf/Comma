@@ -22,6 +22,13 @@ defmodule SalixVoice.LiveControl.SessionTest do
   @handoff %{"type" => "handoff", "reason" => "complex", "summary" => "Review"}
   @done %{"type" => "done", "say" => "Finished"}
   @posted %{"outcome" => "posted", "post_action_ts_ms" => 99}
+  @windows %{
+    platform: "windows",
+    capabilities: %{
+      "actions" => ~w(click double_click right_click drag scroll type key wait),
+      "zoom_rect" => false
+    }
+  }
 
   defmodule FakeDevicePort do
     require SystemsRuntime.Proc
@@ -203,6 +210,9 @@ defmodule SalixVoice.LiveControl.SessionTest do
       end
 
       if s[:trace_ctx], do: Proc.send(s.test, {:ctx, s[:ax_empty?], f[:recent_commands], s.step})
+
+      if s[:trace_device],
+        do: Proc.send(s.test, {:device, f[:platform], f[:capabilities], s.rejected, s.history})
 
       if s[:trace_effect],
         do: Proc.send(s.test, {:effect, s[:no_effect?], s.stuck, List.last(history)})
@@ -889,6 +899,108 @@ defmodule SalixVoice.LiveControl.SessionTest do
     refute_received {:frame, _}
   end
 
+  test "Windows retries unsupported actions before projection, aiming or device dispatch" do
+    for action <- [
+          %{"type" => "open_app", "name" => "Notes", "done" => true},
+          %{"type" => "open_url", "url" => "https://example.com/private"},
+          %{"type" => "system", "action" => "mute"},
+          %{"type" => "batch", "steps" => [@click]},
+          %{"type" => "zoom", "x" => 0, "y" => 0, "x2" => 1200, "y2" => 400},
+          %{"type" => "point", "x" => 20, "y" => 40},
+          %{"type" => "wait", "until" => "screen_changed"}
+        ] do
+      pid =
+        run_command(
+          Map.merge(@windows, %{trace_device: true, actions: [action, @terminal_click]})
+        )
+
+      settle_receive({:device, "windows", caps, 0, []})
+      assert caps == @windows.capabilities
+      settle_receive({:device, "windows", ^caps, 1, [entry]})
+
+      assert entry == %{
+               step: 1,
+               action: action["type"],
+               outcome: "rejected",
+               reason: "unsupported_action"
+             }
+
+      settle_receive({:model, _, "Open", [summary]})
+      assert summary == Map.delete(entry, :step)
+      settle_receive({:act, %{action: %{"type" => "click"}}})
+      settle_receive({:event, ^pid, %{type: "done"}})
+      stop(pid)
+      refute_received {:act, _}
+      refute_received {:point, _}
+      refute_received {:frame, %{zoom_rect: _}}
+    end
+  end
+
+  test "device refusal and local zoom rejection share the limit, a posted action resets it" do
+    zoom = %{"type" => "zoom", "x" => 0, "y" => 0, "x2" => 200, "y2" => 300}
+    refusal = %{"outcome" => "rejected", "reason" => "unsupported_action"}
+
+    pid =
+      run_command(
+        Map.merge(@windows, %{
+          actions: [@terminal_click, zoom, @click, zoom, @done],
+          receipts: [refusal, @posted]
+        })
+      )
+
+    settle_receive(
+      {:model, _, _, [%{action: "click", outcome: "rejected", reason: "unsupported_action"}]}
+    )
+
+    settle_receive({:model, _, _, [_, %{action: "zoom", outcome: "rejected"}]})
+    settle_receive({:model, _, _, [_, _, %{outcome: "posted"}]})
+
+    settle_receive(
+      {:model, _, _, [_, _, %{outcome: "posted"}, %{action: "zoom", outcome: "rejected"}]}
+    )
+
+    settle_receive({:event, ^pid, %{type: "done"}})
+    stop(pid)
+    refute_received {:frame, %{zoom_rect: _}}
+
+    pid =
+      run_command(
+        Map.merge(@windows, %{actions: [zoom, @click, zoom, @done], receipts: [refusal]})
+      )
+
+    settle_receive({:event, ^pid, %{code: "too_many_rejections"}})
+    stop(pid)
+    refute_received {:model, _, _, [_, _, _]}
+    refute_received {:frame, %{zoom_rect: _}}
+  end
+
+  test "a Windows draft can be confirmed without speculative pointer movement" do
+    pid = start(Map.put(@windows, :actions, [@terminal_click]))
+    settle_receive({:frame, _})
+    settle()
+    Session.prefetch(pid, "Open")
+    settle_receive({:model, _, "Open", []})
+    settle()
+    refute_received {:point, _}
+    Session.command(pid, "c", "Open")
+    settle_receive({:act, %{action: %{"type" => "click"}}})
+    settle_receive({:event, ^pid, %{type: "done"}})
+    stop(pid)
+    refute_received {:model, _, _, _}
+  end
+
+  test "zoom and handoff use independent permissions and batch steps respect the action list" do
+    caps = %{"actions" => ["batch"], "zoom_rect" => true}
+    batch = %{"type" => "batch", "steps" => [@click]}
+    zoom = %{"type" => "zoom", "x" => 0, "y" => 0, "x2" => 200, "y2" => 300}
+    pid = run_command(%{capabilities: caps, actions: [batch, zoom, @handoff]})
+    settle_receive({:model, _, _, [%{action: "batch", reason: "unsupported_action"}]})
+    settle_receive({:frame, %{zoom_rect: %{width: 320.0, height: 270.0}}})
+    settle_receive({:delegate, _, 1, %{confirmed_steps: [], step: 3}})
+    settle_receive({:event, ^pid, %{type: "handoff"}})
+    refute_received {:act, _}
+  end
+
   test "a receipt with secure input cannot reach another model call" do
     frame =
       Map.merge(@frame, %{
@@ -1460,8 +1572,8 @@ defmodule SalixVoice.LiveControl.SessionTest do
   end
 
   test "an ambiguous dispatch is never replayed" do
-    for r <- [%{"outcome" => "unknown"}, :lost] do
-      pid = run_command(%{receipts: [r]})
+    for target <- [%{}, @windows], r <- [%{"outcome" => "unknown"}, :lost] do
+      pid = run_command(Map.put(target, :receipts, [r]))
       settle_receive({:frame, _})
       settle_receive({:event, ^pid, %{type: "step", receipt: receipt}})
 

@@ -9,8 +9,10 @@ import { formatCompact, formatInteger, formatRelative } from "./format";
 import { messages } from "./messages";
 import { projectHref } from "./navSpec";
 import { useApi, useLastReady, type Resource } from "./resource";
+import { navigate, useSearch } from "./router";
 import { FormSection, SettingsPage, useConfirm } from "./settingsForm";
 import { StaleNotice } from "./states";
+import { useMonoidConnect } from "./useMonoidConnect";
 
 const t = messages.swarmStillfail;
 
@@ -76,12 +78,23 @@ export function SwarmStillfailPage({
   onRetry: () => void;
 }) {
   const api = useApi();
+  const search = useSearch();
+  const fromOnboarding = new URLSearchParams(search).get("from") === "onboarding";
   const { resource, stale } = useLastReady(first);
   const confirm = useConfirm();
   const [busy, setBusy] = useState(false);
   // The line made last, shown until the page is left: it is not given again.
   const [line, setLine] = useState<string | null>(null);
   const path = projectHref(org, project, "/stillfail");
+  const readyPage = resource.state === "ready" ? resource.data : null;
+  const monoidConnect = useMonoidConnect({
+    org,
+    projectId: project,
+    teamName: readyPage?.project.name ?? org,
+    stillfailData: readyPage,
+    canAct: readyPage?.project.role === "admin",
+    onRefresh: onRetry,
+  });
 
   const run = (write: () => Promise<unknown>) => {
     setBusy(true);
@@ -98,21 +111,32 @@ export function SwarmStillfailPage({
     );
   };
 
-  const makeLine = () =>
-    run(() => api.stillfailLine(org, project).then((made) => setLine(made.line)));
+  const makeLine = () => {
+    run(() =>
+      api.stillfailLine(org, project).then((made) => {
+        setLine(made.line);
+        monoidConnect.markCommandFlowStarted(made.device_id);
+      })
+    );
+  };
 
   // A station that never connected goes without asking: nothing of it is lost.
   const cancel = (station: Station) =>
     run(() =>
-      api.removeStillfailStation(org, project, station.id).then(() => setLine(null))
+      api
+        .removeStillfailStation(org, project, station.id, { pendingOnly: true })
+        .then(() => setLine(null))
     );
 
   const remakeLine = (station: Station) =>
     run(() =>
       api
-        .removeStillfailStation(org, project, station.id)
+        .removeStillfailStation(org, project, station.id, { pendingOnly: true })
         .then(() => api.stillfailLine(org, project))
-        .then((made) => setLine(made.line))
+        .then((made) => {
+          setLine(made.line);
+          monoidConnect.markCommandFlowStarted(made.device_id);
+        })
     );
 
   const removeAll = () =>
@@ -161,6 +185,9 @@ export function SwarmStillfailPage({
         const connected = page.stations.some(
           (station) => station.connected_at !== null
         );
+        const singleState =
+          page.stations.length === 1 ? cardState(only ?? null, page.takeover) : null;
+        const onboardingHref = `/onboarding/team?org=${encodeURIComponent(org)}`;
         return (
           <div className="bft-stillfail-page">
             {stale ? <StaleNotice onRetry={onRetry} /> : null}
@@ -182,12 +209,28 @@ export function SwarmStillfailPage({
                 onDisconnect={disconnect}
                 onRefresh={onRetry}
                 onRemakeLine={remakeLine}
+                onRetryTakeover={(deviceId) =>
+                  void monoidConnect.turnOnTakeover(deviceId)
+                }
                 onRouter={setRouter}
                 station={only ?? null}
                 takeover={page.takeover}
+                takeoverError={monoidConnect.takeoverError}
+                takingOver={monoidConnect.takingOver}
               />
             )}
-            {connected ? (
+            {fromOnboarding ? (
+              <div className="bft-inline-actions">
+                <Button
+                  hierarchy={singleState === "router" ? "primary" : "tertiary-gray"}
+                  onPress={() => navigate(onboardingHref)}
+                  size="medium"
+                >
+                  {t.backToOnboarding}
+                </Button>
+              </div>
+            ) : null}
+            {!fromOnboarding && connected ? (
               <>
                 <Tasks org={org} page={page} project={project} />
                 <Usage org={org} page={page} project={project} />
@@ -223,9 +266,9 @@ function useWaitPoll(waiting: boolean, refresh: () => void) {
   }, [waiting]);
 }
 
-type CardState = "none" | "waiting" | "offline" | "update" | "online" | "router";
+export type CardState = "none" | "waiting" | "offline" | "update" | "online" | "router";
 
-function cardState(
+export function cardState(
   station: Station | null,
   takeover: BftSwarmStillfail["takeover"]
 ): CardState {
@@ -258,11 +301,14 @@ function MonoidCard({
   manage,
   busy,
   line,
+  takingOver,
+  takeoverError,
   onConnect,
   onCancel,
   onRemakeLine,
   onDisconnect,
   onRouter,
+  onRetryTakeover,
   onRefresh,
 }: {
   station: Station | null;
@@ -270,11 +316,14 @@ function MonoidCard({
   manage: boolean;
   busy: boolean;
   line: string | null;
+  takingOver: boolean;
+  takeoverError: string | null;
   onConnect: () => void;
   onCancel: (station: Station) => void;
   onRemakeLine: (station: Station) => void;
   onDisconnect: (station: Station, router: boolean) => void;
   onRouter: (station: Station, on: boolean) => void;
+  onRetryTakeover: (deviceId: string) => void;
   onRefresh: () => void;
 }) {
   const state = cardState(station, takeover);
@@ -389,11 +438,26 @@ function MonoidCard({
         <Toggle
           aria-label={t.routerLabel}
           checked={router}
-          disabled={!manage || busy || blocked}
+          disabled={!manage || busy || blocked || takingOver}
           onChange={() => onRouter(station, !router)}
           size="sm"
         />
       </div>
+      {manage && !router && takeoverError ? (
+        <div className="bft-monoid-row">
+          <span className="bft-status" data-tone="error">
+            {takeoverError}
+          </span>
+          <Button
+            hierarchy="secondary-gray"
+            isDisabled={busy || takingOver}
+            onPress={() => onRetryTakeover(station.id)}
+            size="small"
+          >
+            {t.retry}
+          </Button>
+        </div>
+      ) : null}
     </section>
   );
 }

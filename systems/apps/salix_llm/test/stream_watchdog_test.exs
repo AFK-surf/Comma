@@ -411,6 +411,27 @@ defmodule SalixLlm.StreamWatchdogTest do
     refute_received {_ref, :chunk, _initial, _data}
   end
 
+  test "the interrupt message ends a stream with what it has read", %{base: base} do
+    StallServer.stall_after("/v1/messages", "one\n", 5_000)
+    owner = SystemsRuntime.Proc.self()
+
+    into = fn {:data, data}, {req, resp} ->
+      SystemsRuntime.Proc.send(owner, :stop_reading)
+      {:cont, {req, Req.Response.put_private(resp, :seen, data)}}
+    end
+
+    assert {:error, :interrupted, %Req.Response{status: 200} = resp} =
+             StreamWatchdog.post(base <> "/v1/messages",
+               json: %{},
+               into: into,
+               interrupt: :stop_reading
+             )
+
+    assert Req.Response.get_private(resp, :seen) == "one\n"
+    refute_received :stop_reading
+    refute_received {_ref, :chunk, _initial, _data}
+  end
+
   test "per-call timeouts override the configured defaults", %{base: base} do
     StallServer.stall_before_first("/v1/messages", 5_000, [])
     into = fn {:data, _data}, acc -> {:cont, acc} end

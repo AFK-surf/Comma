@@ -467,4 +467,216 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
     assert {:ok, []} = StillfailDevices.list(third_group)
     assert {:error, :not_found} = SalixEnv.Registry.get_device(tenant, owner_group, device_id)
   end
+
+  test "ConnectorTokens.register_group_connector_token_hash validates format, rejects duplicates, and enforces 5m registration deadline",
+       %{tenant_id: tenant, group_id: group} do
+    alias SalixEnv.ConnectorTokens
+
+    assert {:error, :invalid_token_hash} =
+             ConnectorTokens.register_group_connector_token_hash(group, tenant, "not-hex")
+
+    assert {:error, :invalid_token_hash} =
+             ConnectorTokens.register_group_connector_token_hash(
+               group,
+               tenant,
+               String.duplicate("A", 64)
+             )
+
+    raw = "salix_conn_ext_" <> Base.encode16(SystemsRuntime.Proc.random_bytes(16), case: :lower)
+    hash = :crypto.hash(:sha256, raw) |> Base.encode16(case: :lower)
+
+    assert {:ok,
+            %{"device_id" => device_id, "server" => server, "registration_expires_at" => exp} =
+              resp} =
+             ConnectorTokens.register_group_connector_token_hash(group, tenant, hash)
+
+    assert is_binary(device_id) and device_id != ""
+    assert is_binary(server) and server != ""
+    assert is_integer(exp)
+    refute Map.has_key?(resp, "token")
+    refute Map.has_key?(resp, "env")
+
+    # Duplicate hash is rejected by put_new without overwriting the existing credential.
+    assert {:error, :exists} =
+             ConnectorTokens.register_group_connector_token_hash(group, tenant, hash)
+
+    # Valid before deadline; validate_connector_token resolves the client's raw token.
+    assert {:ok, ^tenant, %{"device_id" => ^device_id, "registration_expires_at" => ^exp}} =
+             ConnectorTokens.validate_connector_token(raw)
+
+    # Past the 5-minute registration deadline, first connection is rejected.
+    now_s = SystemsClock.system_time(:second)
+    assert (exp - now_s) in 1..300
+    SystemsClock.advance((exp - now_s + 2) * 1_000)
+
+    assert {:error, :unauthorized} = ConnectorTokens.validate_connector_token(raw)
+    assert {:error, :unauthorized} = ConnectorTokens.admit_registration(hash)
+  end
+
+  test "StillfailDevices.attach_swarm_token_hash registers hash, replaces never-connected registration, and refuses overwriting connected or shared stations",
+       %{tenant_id: tenant, group_id: group} do
+    raw1 =
+      "salix_conn_attach_1_" <> Base.encode16(SystemsRuntime.Proc.random_bytes(12), case: :lower)
+
+    hash1 = :crypto.hash(:sha256, raw1) |> Base.encode16(case: :lower)
+
+    raw2 =
+      "salix_conn_attach_2_" <> Base.encode16(SystemsRuntime.Proc.random_bytes(12), case: :lower)
+
+    hash2 = :crypto.hash(:sha256, raw2) |> Base.encode16(case: :lower)
+
+    raw3 =
+      "salix_conn_attach_3_" <> Base.encode16(SystemsRuntime.Proc.random_bytes(12), case: :lower)
+
+    hash3 = :crypto.hash(:sha256, raw3) |> Base.encode16(case: :lower)
+
+    assert {:error, :invalid_token_hash} =
+             StillfailDevices.attach_swarm_token_hash(group, tenant, "bad")
+
+    # Initial registration succeeds without plaintext token.
+    assert {:ok, %{"server" => server, "device_id" => dev1}} =
+             StillfailDevices.attach_swarm_token_hash(group, tenant, hash1, %{"product" => "cft"})
+
+    assert is_binary(server) and is_binary(dev1)
+
+    # Invalid hash (including trailing newline) does not wipe the existing pending registration.
+    assert {:error, :invalid_token_hash} =
+             StillfailDevices.attach_swarm_token_hash(
+               group,
+               tenant,
+               "UPPER" <> String.duplicate("0", 59)
+             )
+
+    assert {:error, :invalid_token_hash} =
+             StillfailDevices.attach_swarm_token_hash(group, tenant, hash2 <> "\n")
+
+    assert {:ok, [%{"id" => ^dev1, "connected" => false, "connected_at" => nil}]} =
+             StillfailDevices.list(group)
+
+    # Duplicate hash (:exists) fails without deleting the existing pending registration.
+    assert {:error, :exists} =
+             StillfailDevices.attach_swarm_token_hash(
+               group,
+               tenant,
+               hash1,
+               %{"product" => "cft"},
+               dev1
+             )
+
+    assert {:ok, [%{"id" => ^dev1, "connected" => false, "connected_at" => nil}]} =
+             StillfailDevices.list(group)
+
+    # CAS guard (P1-B): when a pending device (dev1) already exists, a late/stale offer
+    # with replace_device_id: nil or a mismatched device_id MUST NOT overwrite dev1.
+    assert {:error, :too_many_stillfail_stations} =
+             StillfailDevices.attach_swarm_token_hash(
+               group,
+               tenant,
+               hash2,
+               %{"product" => "cft"},
+               nil
+             )
+
+    assert {:error, :too_many_stillfail_stations} =
+             StillfailDevices.attach_swarm_token_hash(
+               group,
+               tenant,
+               hash2,
+               %{"product" => "cft"},
+               "dev_other"
+             )
+
+    assert {:ok, [%{"id" => ^dev1, "connected" => false, "connected_at" => nil}]} =
+             StillfailDevices.list(group)
+
+    # Re-entry with exact replace_device_id atomically replaces the never-connected registration.
+    assert {:ok, %{"server" => ^server, "device_id" => dev2}} =
+             StillfailDevices.attach_swarm_token_hash(
+               group,
+               tenant,
+               hash2,
+               %{"product" => "cft"},
+               dev1
+             )
+
+    assert dev2 != dev1
+    assert {:ok, [%{"id" => ^dev2, "connected" => false}]} = StillfailDevices.list(group)
+
+    # P1-C: replaced dev1 cannot recreate a ghost row via claim_workspace or ensure_registered
+    # when require_registered: true (CFT flow).
+    assert {:error, :not_registered} =
+             StillfailDevices.ensure_registered(tenant, group, dev1, require_registered: true)
+
+    assert {:error, :not_registered} =
+             StillfailDevices.claim_workspace(tenant, group, dev1, "ws_ghost_1",
+               require_registered: true
+             )
+
+    assert {:ok, [%{"id" => ^dev2, "connected" => false}]} = StillfailDevices.list(group)
+
+    # cancel_pending removes a never-connected registration cleanly.
+    assert :ok = StillfailDevices.cancel_pending(group, dev2)
+    assert {:ok, []} = StillfailDevices.list(group)
+
+    # P1-C: cancelled dev2 cannot recreate a ghost row via claim_workspace(require_registered: true),
+    # leaving room_for(max: 1) unblocked.
+    assert {:error, :not_registered} =
+             StillfailDevices.claim_workspace(tenant, group, dev2, "ws_ghost_2",
+               require_registered: true
+             )
+
+    assert {:ok, []} = StillfailDevices.list(group)
+    assert :ok = SalixStore.StillfailStations.room_for(tenant, group, max: 1)
+
+    # Re-register and claim workspace (simulating a station mid-handshake):
+    # neither attach replacement nor cancel_pending may delete a claimed device.
+    raw4 =
+      "salix_conn_attach_4_" <> Base.encode16(SystemsRuntime.Proc.random_bytes(12), case: :lower)
+
+    hash4 = :crypto.hash(:sha256, raw4) |> Base.encode16(case: :lower)
+
+    assert {:ok, %{"device_id" => dev4}} =
+             StillfailDevices.attach_swarm_token_hash(group, tenant, hash4, %{"product" => "cft"})
+
+    assert {:ok, %{newly_claimed: true}} =
+             StillfailDevices.claim_workspace(tenant, group, dev4, "ws_claimed_race",
+               require_registered: true
+             )
+
+    assert {:error, :too_many_stillfail_stations} =
+             StillfailDevices.attach_swarm_token_hash(
+               group,
+               tenant,
+               hash3,
+               %{"product" => "cft"},
+               dev4
+             )
+
+    assert {:error, :already_connected} = StillfailDevices.cancel_pending(group, dev4)
+    assert {:ok, [%{"id" => ^dev4}]} = StillfailDevices.list(group)
+
+    # The station completes connection using the client's raw token matching hash4.
+    assert {:ok, %{"device_id" => ^dev4}} = connect(raw4, "ws_claimed_race")
+
+    # Once connected, attach refuses to overwrite and cancel_pending refuses to delete.
+    assert {:error, :too_many_stillfail_stations} =
+             StillfailDevices.attach_swarm_token_hash(group, tenant, hash3, %{"product" => "cft"})
+
+    assert {:error, :already_connected} = StillfailDevices.cancel_pending(group, dev4)
+
+    # A shared station in another Group is also never overwritten or cancelled.
+    borrower_group = SalixStore.Ids.new_group_id(tenant)
+    SalixAgent.TestSupport.create_control_group!(borrower_group)
+    assert {:ok, _} = StillfailDevices.link_swarm_station(tenant, borrower_group, group, dev4)
+
+    assert {:error, :too_many_stillfail_stations} =
+             StillfailDevices.attach_swarm_token_hash(
+               borrower_group,
+               tenant,
+               hash3,
+               %{"product" => "cft"}
+             )
+
+    assert {:error, :already_connected} = StillfailDevices.cancel_pending(borrower_group, dev4)
+  end
 end

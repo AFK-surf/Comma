@@ -68,6 +68,7 @@ defmodule SalixIM.PrivacyCftRouter do
   require Logger
 
   alias SalixIM.{
+    ConversationAudience,
     ConversationServer,
     GroupDirectory,
     LarkAudience,
@@ -164,19 +165,29 @@ defmodule SalixIM.PrivacyCftRouter do
     do: connect["owner_only"] == true or connect["managed_by"] == "comma_product"
 
   defp internal_input?("telegram", connect, metadata, _opts) do
+    chat_id = text(metadata["chat_id"])
     allowed = connect["allowed_chat_ids"]
 
-    text(metadata["chat_type"]) == "private" and is_list(allowed) and
-      text(metadata["chat_id"]) in allowed
+    ConversationAudience.trusted_internal_chat?(connect, chat_id) or
+      (text(metadata["chat_type"]) == "private" and is_list(allowed) and chat_id in allowed)
   end
 
   defp internal_input?(_provider, connect, metadata, opts) do
     chat_id = text(metadata["chat_id"])
+    sender_open_id = text(metadata["sender_open_id"])
     home = text(metadata["tenant_key"])
 
     cond do
       chat_id == "" ->
-        LarkAudience.reader().person_external(connect, text(metadata["sender_open_id"])) == false
+        ConversationAudience.trusted_external_user?(connect, sender_open_id) or
+          LarkAudience.reader().person_external(connect, sender_open_id) == false
+
+      ConversationAudience.trusted_internal_chat?(connect, chat_id) ->
+        true
+
+      text(metadata["chat_type"]) == "p2p" and
+          ConversationAudience.trusted_external_user?(connect, sender_open_id) ->
+        true
 
       text(metadata["chat_type"]) == "p2p" and home != "" and
           text(opts[:sender_tenant_key]) == home ->
@@ -338,10 +349,19 @@ defmodule SalixIM.PrivacyCftRouter do
       :ok
     else
       case GroupDirectory.get_group(connect["group_id"]) do
-        {:ok, %{"operator" => true}} -> :ok
-        {:ok, %{"project_kind" => kind}} when kind not in [nil, "standard"] -> :ok
-        {:ok, _standard} -> inside(LarkAudience.reader().chat_external(connect, chat_id))
-        {:error, _reason} = error -> error
+        {:ok, %{"operator" => true}} ->
+          :ok
+
+        {:ok, %{"project_kind" => kind}} when kind not in [nil, "standard"] ->
+          :ok
+
+        {:ok, _standard} ->
+          if ConversationAudience.trusted_internal_chat?(connect, chat_id),
+            do: :ok,
+            else: inside(LarkAudience.reader().chat_external(connect, chat_id))
+
+        {:error, _reason} = error ->
+          error
       end
     end
   end
@@ -818,15 +838,26 @@ defmodule SalixIM.PrivacyCftRouter do
     not (app_tenant != "" and sender_tenant == app_tenant)
   end
 
-  defp external?(_provider, connect, _envelope, message, _sender),
-    do: LarkAudience.reader().chat_external(connect, text(message["chat_id"])) != false
+  defp external?(_provider, connect, _envelope, message, _sender) do
+    LarkAudience.reader().chat_external(
+      strip_audience_exemptions(connect),
+      text(message["chat_id"])
+    ) != false
+  end
 
   # Read again for each taken message of an internal group. A read that fails
   # keeps the last answer: a passing error never downgrades a group for good.
-  defp turned_external?(connect, %{"chat_type" => "group", "external" => false} = binding),
-    do: LarkAudience.reader().chat_external(connect, binding["chat_id"]) == true
+  defp turned_external?(connect, %{"chat_type" => "group", "external" => false} = binding) do
+    LarkAudience.reader().chat_external(
+      strip_audience_exemptions(connect),
+      binding["chat_id"]
+    ) == true
+  end
 
   defp turned_external?(_connect, _binding), do: false
+
+  defp strip_audience_exemptions(connect) when is_map(connect),
+    do: Map.drop(connect, ["trusted_internal_chat_ids", "trusted_external_user_ids"])
 
   # ---- leaving ----
 

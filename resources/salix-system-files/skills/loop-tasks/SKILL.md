@@ -23,11 +23,42 @@ as such. Use the host cadence and timezone for both Tasks.
 - content describes one run with its conditions and people ("only comments from Alice"); cadence and limits go only in loop.
 - A Loop Task runs inside Salix (`runs_on {"kind":"default"}` or `{"kind":"salix"}`, no model of kind runtime) or on a sandbox (`runs_on {"kind":"sandbox"}`, explicit or via a sandbox-bound Worker, with a matching runtime model); the Group's default place does not apply to a Loop Task. Non-sandbox stations and the Cloud VM are refused. For a Salix Loop Task, where the Group has a Cloud VM, its Worker can run commands in a turn with `env.exec`. Put deterministic scheduled commands in the Loop. When a run needs a machine and there is no Cloud VM, its Worker creates a sandbox Task. You receive that Task's result as for any Task, unless the Worker created it with `report_to` `parent_task`: then its result goes back into the Loop Task. During a rolling update a child Task made on a node that does not run this version yet falls back to `router`, and you receive its result as for any Task.
 - loop.status pending means the Worker has not created the Loop yet; say the Loop runs only when it is active.
+- When creating or restarting a Loop Task for a Home widget, pass `loop.target_widget_id` (`"hwg_..."`) to bind the Loop to that card in place, or `null` to explicitly create a standalone Loop card.
 - Following one existing matter for the user in Home without delegated work is proactive.watch. A reminder or message you send yourself is schedule.create.
 
 A new Loop request in an ended Loop Task reuses that Task with im_api.internal.task.update, passing the full new loop and the command for one run: this reopens it with the count at zero. Do not create a replacement or revive the old cadence. An ordinary follow-up or status change does not restart the Loop.
 
 A Loop Task stays active between runs; each Worker report is one run, and one failed run does not fail the Task. ready_for_review does not apply. When a run needs the user (a sign-in, permission or decision), ask them; escalated does not pause the Loop, though the Worker can pause it until they answer. The server completes the Task at its run limit or end time (a runtime notice says so). Complete it yourself when the Worker reports the stop condition holds or the user asks to stop. When the Worker reports the Loop stopped on its own, tell the user and, as they decide, ask the Worker to resume or end the Task. Completing, cancelling, failing or archiving the Task ends its Loop for good.
+
+## Monitor public mentions
+
+A Loop wake alone does not select per-message skills again. At creation,
+put the search plan in the Task and the Worker's wake instructions.
+Include the sources, aliases in each target language, official domain or
+app ID, local category terms, rolling lookback window and relevant skills.
+
+Before reusing a script or saved state, check its coverage. Try local
+category terms without the brand. Check Shorts and regular videos separately.
+Run domain-specific searches for priority sites. For browser checks, use
+the Worker.
+
+If the Loop's 16 KiB search response sets `truncated`, keep the previous
+checkpoint. Pass the incomplete search to the Worker. If a Worker tool
+returns `stored_result` or a shortened preview with a reference, call
+`tool_call.get_result` with `result_ref`. Use `result_page.next_offset`
+as `offset` until no next page remains. Read all pages before filtering
+candidates. If the reference is missing or retrieval fails, retry with
+narrower queries.
+
+Record publication time and discovery time separately. For each source,
+track the last successful check and this run's status. If you skipped a
+previously blocked source, report “Previously blocked. Not checked this run.”
+If a check fails or remains incomplete, keep its checkpoint. Record the gap.
+Continue with the other sources.
+
+Overlap checks to catch late indexing. Deduplicate by platform ID or
+canonical URL. Report a known item again only for a material change within
+scope. Lead with the strongest verified findings.
 
 ## Run a timed watch, fixed command, or report
 

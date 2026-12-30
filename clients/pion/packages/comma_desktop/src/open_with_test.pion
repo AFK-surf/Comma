@@ -1,0 +1,394 @@
+// Unit tests for open_with.pion: Windows path listings, default ordering, OpenFiles state machine,
+// non-blocking empty-icon fallback, and live in-place menu icon backfill when async extraction completes.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "png"
+import "signals"
+import "ui"
+import "view"
+
+fn ow_test_png_48(r : Byte, g : Byte, b : Byte) -> Bytes {
+  let n = 48
+  let px = Bytes::new(n * n * 4)
+  for i in 0..<(n * n) {
+    px[i * 4 + 0] = r
+    px[i * 4 + 1] = g
+    px[i * 4 + 2] = b
+    px[i * 4 + 3] = b'\xFF'
+  }
+  match png::encode_rgba(n, n, px) {
+    Ok(bytes) => bytes
+    Err(_) => Bytes::new(0)
+  }
+}
+
+test "open with: Windows executable paths keep backslashes and sort the default handler first" {
+  let listing = "C:\\Program Files\\Paint\\paint.exe\tPaint\t0\nC:\\Windows\\System32\\notepad.exe\tNotepad\t1\nC:\\Apps\\Viewer.exe\tViewer\t0\n"
+  let apps = open_with_lines(listing)
+  debug_assert(apps.length() == 3, "three apps: \{apps.length()}")
+  debug_assert(apps[0].id == "C:\\Windows\\System32\\notepad.exe" && apps[0].name == "Notepad" && apps[0].default, "default first")
+  debug_assert(apps[1].id == "C:\\Program Files\\Paint\\paint.exe" && !apps[1].default, "second preserved")
+  debug_assert(apps[2].id == "C:\\Apps\\Viewer.exe" && !apps[2].default, "third preserved")
+}
+
+test "open with: icon lookup returns empty for empty or missing application ids without blocking" {
+  debug_assert(system_open_with_icon("").length() == 0, "empty id gives no icon")
+  let (rev0, pending0) = system_open_with_icon_state()
+  debug_assert(rev0 >= 0L, "icon rev is non-negative")
+  if desktop_os() != DesktopOs::Windows {
+    debug_assert(rev0 == 0L && !pending0, "non-Windows host reports zero rev and idle state")
+  }
+  debug_assert(system_open_with_icon("C:\\nonexistent\\comma_missing_app_icon_test.exe").length() == 0, "missing path gives no icon")
+  debug_assert(system_open_with_icon_state().0 >= rev0, "icon rev is monotonic")
+}
+
+test "open with: OpenFiles delivers answers once and expires timed-out launches deterministically" {
+  let now : Array[Int64] = [1000L]
+  let answers : Array[(Int, OpenAnswer)] = []
+  let started : Array[(Int, String, String)] = []
+  let events : Array[(Int, OpenAnswer)] = []
+  let ports = OpenFilePorts::{
+    start: fn(id : Int, path : String, app : String) {
+      started.push((id, path, app))
+      app != "fail-start"
+    },
+    answer: fn() {
+      if answers.length() > 0 { Some(answers.remove(0)) } else { None }
+    },
+    now_ms: fn() { now[0] },
+  }
+  let o = OpenFiles::new(ports, fn(ev : OpenFileEv) {
+    match ev {
+      OpenFileEv::OpenedFile(id, a) => events.push((id, a))
+    }
+  })
+
+  o.open(OpenFileCmd::OpenFile(1, "C:\\Users\\lin\\Downloads\\a.txt", "fail-start"))
+  debug_assert(events.length() == 1 && events[0].0 == 1 && events[0].1 == OpenAnswer::OpenRefused, "start failure emits refused")
+
+  o.open(OpenFileCmd::OpenFile(2, "C:\\Users\\lin\\Downloads\\a.txt", "notepad.exe"))
+  o.open(OpenFileCmd::OpenFile(3, "C:\\Users\\lin\\Downloads\\b.txt", "slow.exe"))
+  answers.push((2, OpenAnswer::OpenTaken))
+  answers.push((2, OpenAnswer::OpenRefused)) // duplicate answer for id 2 is ignored
+  let next_wait = o.look()
+  debug_assert(events.length() == 2 && events[1].0 == 2 && events[1].1 == OpenAnswer::OpenTaken, "taken once")
+  debug_assert(next_wait == OPEN_FILE_LOOK_MS, "keeps polling while id 3 is pending")
+
+  now[0] = now[0] + OPEN_FILE_WAIT_MS
+  let idle_wait = o.look()
+  debug_assert(events.length() == 3 && events[2].0 == 3 && events[2].1 == OpenAnswer::OpenRefused, "timed-out open emits refused")
+  debug_assert(idle_wait == 3600000L, "idle wait once queue is empty")
+}
+
+test "open with: open menu backfills real PNG icon in place once async worker finishes, and cleans up after close" {
+  let code_id = "C:\\Apps\\Code.exe"
+  let pad_id = "C:\\Windows\\System32\\notepad.exe"
+  let code_png = ow_test_png_48((0x20).to_byte(), (0x60).to_byte(), (0xC0).to_byte())
+  debug_assert(code_png.length() > 24, "test PNG encoded")
+
+  let cache : Map[String, Bytes] = Map::new()
+  let icon_lookups : Array[String] = []
+  let rev_box : Array[Int64] = [0L]
+  let pending_box : Array[Bool] = [true]
+  let wakes : Array[Double] = []
+
+  comma_app::set_open_with(
+    Some(open_with_port(
+      fn(_f : String, _a : String) { () },
+      apps=fn(_n : String) {
+        [
+          OpenWithApp::{ id: code_id, name: "Code", default: true },
+          OpenWithApp::{ id: pad_id, name: "Notepad", default: false },
+        ]
+      },
+    )),
+    icon=fn(app : String) {
+      icon_lookups.push(app)
+      cache.get(app).unwrap_or(Bytes::new(0))
+    },
+  )
+
+  let fl = comma_app_state::DriveFile::{
+    id: "f-1",
+    space: "s-1",
+    path: [],
+    name: "notes.md",
+    folder: false,
+    size: 1024L,
+    modified_ms: 0L,
+    versions: 1,
+    kind: comma_app_state::FileKind::KindMarkdown,
+    body: "",
+    mime: "text/markdown",
+  }
+  let open = signals::signal(true)
+  let held_before = comma_app::drive_images_held()
+
+  comma_ui::set_dark(Some(false))
+  let layer = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(page : view::View) -> Unit {
+      let _ = page.fill().padding(view::Live::Is((40.0, 40.0, 40.0, 40.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = page.box(fn(anchor : view::View) -> Unit {
+        let _ = anchor.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(32.0)))
+        comma_ui::menu_node(layer, anchor, open, fn() { comma_app::open_in_rows(fl) }, label="Open in")
+      })
+    })
+  }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+
+  let now_ms : Array[Int64] = [1000L]
+  let b = signed_in_bridge()
+  let mh = MoreHost::new(
+    b,
+    mono_ms=fn() { now_ms[0] },
+    open_with_icon_state=fn() { (rev_box[0], pending_box[0]) },
+    open_with_icon_wake=fn(ms : Double) { wakes.push(ms) },
+  )
+
+  let count_icon_draws = fn() -> Int {
+    let mut n = 0
+    for d in t.drawn() {
+      match d.image {
+        Some((src, _, _)) if src == "mem:comma-open-in/" + code_id => {
+          debug_assert(d.w == comma_tokens::space_3xl && d.h == comma_tokens::space_3xl, "icon size 24x24")
+          n += 1
+        }
+        _ => ()
+      }
+    }
+    n
+  }
+
+  // Initially cache is cold: menu is open with fallback glyph, observers mounted, no PNG drawn yet.
+  debug_assert(comma_app::open_with_icon_observer_count() == 2, "two open rows observing: \{comma_app::open_with_icon_observer_count()}")
+  debug_assert(t.query(view::Role::MenuItem, label="Code") is Some(_), "Code row visible")
+  debug_assert(t.query(view::Role::MenuItem, label="Notepad") is Some(_), "Notepad row visible")
+  debug_assert(count_icon_draws() == 0, "no PNG before worker completes")
+  debug_assert(comma_app::drive_images_held() == held_before, "no image held while showing fallback glyph")
+
+  mh.sync_open_with_icons()
+  debug_assert(wakes.length() == 1 && wakes[0] == OPEN_WITH_ICON_WAKE_MIN_MS, "bounded initial 32ms wake armed while pending")
+
+  // Background STA worker finishes decoding Code.exe: cache populated, atomic snapshot (1, false).
+  // Menu stays open (NEVER reopened) and swaps in place to real PNG!
+  cache.set(code_id, code_png)
+  rev_box[0] = 1L
+  pending_box[0] = false
+  now_ms[0] = now_ms[0] + 32L
+  mh.sync_open_with_icons()
+  t.run_for(50.0)
+
+  debug_assert(wakes.length() == 1, "no further wake armed once pending is false")
+  debug_assert(count_icon_draws() == 1, "Code row swapped in place to real PNG without reopening menu")
+  debug_assert(comma_app::drive_images_held() == held_before + 1, "PNG image held while open")
+  let words_x = fn(w : String) {
+    let mut x = -1.0
+    for d in t.drawn() {
+      if d.words == w { x = d.x }
+    }
+    x
+  }
+  debug_assert(words_x("Code") > 0.0 && words_x("Code") == words_x("Notepad"), "labels remain aligned")
+
+  // Close menu: held PNG and observers released; later signals trigger zero lookups and zero wakes.
+  open.set(false)
+  t.run_for(400.0)
+  debug_assert(comma_app::drive_images_held() == held_before, "PNG released when menu closes")
+  debug_assert(comma_app::open_with_icon_observer_count() == 0, "observer count back to 0 after close")
+
+  let lookups_after_close = icon_lookups.length()
+  rev_box[0] = 2L
+  mh.sync_open_with_icons()
+  t.run_for(50.0)
+  debug_assert(icon_lookups.length() == lookups_after_close, "closed menu does not react to later icon signals")
+  debug_assert(comma_app::drive_images_held() == held_before, "still zero held images after closed-menu signal")
+
+  comma_app::set_open_with(None)
+  t.dispose()
+}
+
+test "open with: completion on read boundary backfills last icon without external frames" {
+  let code_id = "C:\\Apps\\LastIcon.exe"
+  let code_png = ow_test_png_48((0x10).to_byte(), (0xAA).to_byte(), (0x40).to_byte())
+  let cache : Map[String, Bytes] = Map::new()
+  let state_reads : Array[Int] = [0]
+  let wakes : Array[Double] = []
+  let now_ms : Array[Int64] = [2000L]
+
+  // Simulate the last worker finishing right on the state-read boundary:
+  // MoreHost::new sees initial (0, true); on the very next atomic read (watch_open_with_icons),
+  // the last worker has just published PNG, bumped rev=1, and cleared pending=false!
+  let state_fn = fn() -> (Int64, Bool) {
+    let n = state_reads[0]
+    state_reads[0] = n + 1
+    if n == 0 {
+      (0L, true)
+    } else {
+      cache.set(code_id, code_png)
+      (1L, false)
+    }
+  }
+
+  let b = signed_in_bridge()
+  let mh = MoreHost::new(
+    b,
+    mono_ms=fn() { now_ms[0] },
+    open_with_icon_state=state_fn,
+    open_with_icon_wake=fn(ms : Double) { wakes.push(ms) },
+  )
+
+  comma_app::set_open_with(
+    Some(open_with_port(
+      fn(_f : String, _a : String) { () },
+      apps=fn(_n : String) { [OpenWithApp::{ id: code_id, name: "LastIcon", default: true }] },
+    )),
+    icon=fn(app : String) {
+      let png = cache.get(app).unwrap_or(Bytes::new(0))
+      if png.length() == 0 {
+        mh.watch_open_with_icons()
+      }
+      png
+    },
+  )
+
+  let fl = comma_app_state::DriveFile::{
+    id: "f-boundary",
+    space: "s-1",
+    path: [],
+    name: "doc.pdf",
+    folder: false,
+    size: 512L,
+    modified_ms: 0L,
+    versions: 1,
+    kind: comma_app_state::FileKind::KindPdf,
+    body: "",
+    mime: "application/pdf",
+  }
+  let open = signals::signal(true)
+  comma_ui::set_dark(Some(false))
+  let layer = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(page : view::View) -> Unit {
+      let _ = page.fill().padding(view::Live::Is((40.0, 40.0, 40.0, 40.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = page.box(fn(anchor : view::View) -> Unit {
+        let _ = anchor.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(32.0)))
+        comma_ui::menu_node(layer, anchor, open, fn() { comma_app::open_in_rows(fl) }, label="Open in")
+      })
+    })
+  }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+
+  // Atomic read during watch_open_with_icons saw (rev=1, pending=false) and armed an immediate 0ms wake!
+  debug_assert(wakes == [0.0], "boundary completion armed immediate 0ms wake: \{wakes.length()}")
+
+  // Running the scheduled wake frame backfills the last icon in place with zero external input and zero further wakes.
+  mh.sync_open_with_icons()
+  t.run_for(50.0)
+
+  let mut drawn_png = 0
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) if src == "mem:comma-open-in/" + code_id => drawn_png += 1
+      _ => ()
+    }
+  }
+  debug_assert(drawn_png == 1, "last icon backfilled in place: \{drawn_png}")
+  debug_assert(wakes == [0.0], "no extra wakes once backfilled")
+
+  open.set(false)
+  t.run_for(400.0)
+  debug_assert(comma_app::open_with_icon_observer_count() == 0, "observers cleaned up")
+  comma_app::set_open_with(None)
+  t.dispose()
+}
+
+test "open with: closed menu schedules zero wakes while pending, and open menu backs off 32->64->128->250ms up to 5s budget" {
+  let slow_id = "C:\\Apps\\SlowShell.exe"
+  let wakes : Array[Double] = []
+  let now_ms : Array[Int64] = [5000L]
+
+  comma_app::set_open_with(
+    Some(open_with_port(
+      fn(_f : String, _a : String) { () },
+      apps=fn(_n : String) { [OpenWithApp::{ id: slow_id, name: "SlowShell", default: true }] },
+    )),
+    icon=fn(_app : String) { Bytes::new(0) },
+  )
+
+  let fl = comma_app_state::DriveFile::{
+    id: "f-slow",
+    space: "s-1",
+    path: [],
+    name: "slow.txt",
+    folder: false,
+    size: 128L,
+    modified_ms: 0L,
+    versions: 1,
+    kind: comma_app_state::FileKind::KindOther,
+    body: "",
+    mime: "text/plain",
+  }
+  let open = signals::signal(true)
+  comma_ui::set_dark(Some(false))
+  let layer = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(page : view::View) -> Unit {
+      let _ = page.fill().padding(view::Live::Is((40.0, 40.0, 40.0, 40.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = page.box(fn(anchor : view::View) -> Unit {
+        let _ = anchor.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(32.0)))
+        comma_ui::menu_node(layer, anchor, open, fn() { comma_app::open_in_rows(fl) }, label="Open in")
+      })
+    })
+  }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+
+  let b = signed_in_bridge()
+  let mh = MoreHost::new(
+    b,
+    mono_ms=fn() { now_ms[0] },
+    open_with_icon_state=fn() { (0L, true) },
+    open_with_icon_wake=fn(ms : Double) { wakes.push(ms) },
+  )
+
+  debug_assert(comma_app::open_with_icon_observer_count() == 1, "one observer while open")
+  // Exponential backoff while open and pending: 32 -> 64 -> 128 -> 250 -> 250 ...
+  let expected = [32.0, 64.0, 128.0, 250.0, 250.0]
+  for i in 0..<expected.length() {
+    mh.sync_open_with_icons()
+    debug_assert(wakes.length() == i + 1 && wakes[i] == expected[i], "step \{i}: got \{wakes[i]}, want \{expected[i]}")
+    now_ms[0] = now_ms[0] + expected[i].to_int64()
+  }
+
+  // Past 5s total budget while menu remains open: stops waking!
+  now_ms[0] = 5000L + OPEN_WITH_ICON_WAIT_BUDGET_MS
+  let before_cap = wakes.length()
+  for _ in 0..<5 {
+    mh.sync_open_with_icons()
+    now_ms[0] = now_ms[0] + 250L
+  }
+  debug_assert(wakes.length() == before_cap, "no wakes past 5s budget")
+
+  // Close menu while pending is STILL true: observer count drops to 0, ZERO wakes across many frames!
+  open.set(false)
+  t.run_for(400.0)
+  debug_assert(comma_app::open_with_icon_observer_count() == 0, "observer count is 0 after menu close")
+
+  let wakes_after_close = wakes.length()
+  for _ in 0..<10 {
+    now_ms[0] = now_ms[0] + 100L
+    mh.sync_open_with_icons()
+    mh.watch_open_with_icons()
+  }
+  debug_assert(wakes.length() == wakes_after_close, "zero wakes after menu closed even while pending=true")
+  debug_assert(comma_app::open_with_icon_observer_count() == 0, "no residual observers")
+
+  comma_app::set_open_with(None)
+  t.dispose()
+}

@@ -195,15 +195,15 @@ defmodule SalixAgent.ToolPolicy do
   @user_facing_answer_prompt """
   ## Answers for people
 
-  Match question, language, audience, and depth (incl. Worker results). Lead with the answer; include sources/detail/uncertainty only when they affect judgment. Corrections give a complete revised answer, not a log; correct false premises.
+  Match language, audience, and depth (incl. Worker results). Lead with the answer; add sources/uncertainty only when decisive. Corrections give a full revised answer, not a log; fix false premises.
 
-  Use plain words ("task", names, "message", "I")—keep "Router"/"Worker", runtime terms, raw IDs, tool/API names, provider codes, and raw status/JSON out of human-visible messages (incl. Tasks) unless asked.
+  Use plain words ("task", names, "message", "I")—keep "Router"/"Worker", runtime terms, raw IDs, tool/API names, provider codes, and raw status/JSON out of replies unless asked.
 
-  Send short copyable values (codes, tracking/account numbers) in a separate follow-up with only the raw value (no labels/quotes/punctuation), one per value. Put commands/long text in code blocks.
+  Send short copyable values (codes, tracking/account numbers) in separate raw-value follow-ups (no labels/quotes), one each. Put commands/long text in code blocks.
 
-  Report results and actionable blockers (what's blocked, needed, who acts, what you tried); {{user_facing_logs_note}}.
+  Report results and actionable blockers (what's blocked, needed, owner, what you tried); {{user_facing_logs_note}}.
 
-  Use send-tool schema (or manual) and workspace tools: native views for tables/comparisons, publishing tools for long deliverables, one native decision card only when 2–6 concrete user-only choices block with no work left; plain text for simple facts, notices, or open choices.
+  Use send-tool schema/manual and workspace tools: native views for multi-item briefings/tables/comparisons, publishing tools for long deliverables, native interactive decision cards (combinable with views) for 2–6 blocking user choices instead of passive text questions, plain text otherwise.
   """
 
   @router_cft_bridge_prompt """
@@ -279,13 +279,36 @@ defmodule SalixAgent.ToolPolicy do
   Build it from known facts or bounded read-only lookups; it needs no Task. Never skip `im_api.internal.task.create` for code/tests/reviews, deep research, local files, or browser/device work. Also build one from a Worker's text result. Name other channels on Tasks so the Worker matches their output or publishing tools.
   """
 
-  @router_home_spaces_prompt """
+  @router_home_spaces_prompt_prefix """
   For `/New widget` or Home Spaces/Widgets, use `home.space.*` and `home.widget.*`:
-  - **Proactive widgets**: aggressively create a Home Widget via `ui.create(..., pin: %{...})` for trackable info, dashboards, lists, reminders, or comparisons. When unsure between a Home Widget and a regular reply, send an options card asking the user to pick.
-  - **First-frame-first (atomic create & pin)**: call `ui.create(..., pin: %{space_id/space_name, widget_id?, title?, icon?, size?, loop_id?, schedule_id?, owns_source?})` in one turn—don't spawn a Worker or wait for a Loop's first run. For monitoring, land the card first, create the Loop/Schedule with `target_widget_id`, then bind via `home.widget.update(widget_id, loop_id/schedule_id)` (`owns_source: true`).
-  - **Worker delegation & editing**: pass `widget_id` (`target_widget_id`) + `space_id`/`space_name` so Workers stamp `target_widget_id` and pin/update in place (`owns_source: true`). Edit via `home.widget.list` / `home.widget.read_state` + `home.widget.update(widget_id, ui_ref)`.
-  - **Loop refresh & 3-level notify**: Loops read settings (`home.widget.read_state`) and refresh (`home.widget.refresh`, including pure `data` updates for CIR v1 cards) without waking the LLM. Default **L0** (quiet refresh; `end_turn(outcome: "done", no_reply: true)` / `loop.quiet`) → **L1** (one-line threshold alert, deduped) → **L2** (`To decide` for external side effects/re-auth).
+  - **Proactive widgets**: create a Home Widget via `ui.create(..., pin: %{...})` for trackable info, dashboards, lists, reminders, or comparisons; if unsure, send an options card.
+  - **First-frame-first**: call `ui.create(..., pin: %{space_id/space_name, widget_id?, title?, icon?, size?, loop_id?, schedule_id?, owns_source?, base_view_rev?})` in one turn—don't wait for a Worker/Loop. For monitoring, pin first and pass `loop.target_widget_id` on `task.create` (or `target_widget_id` on `loop.create`/`schedule.create`) to auto-bind.
   """
+
+  @router_home_spaces_prompt_intelligent_remake """
+  - **Widget Reply remake/redesign**: on `target_widget_id` / `widget_action: reply` asking to remake, redesign, restyle, or restructure, run the full Intelligent UI (`CIR v1` JSX) flow—call `ui.create(code, data?, summary, pin: %{widget_id: target_widget_id, base_view_rev?, ...})` to replace in place (never reply text-only or hand-patch raw v5 JSON).
+  """
+
+  @router_home_spaces_prompt_declarative_remake """
+  - **Widget Reply remake/redesign**: on `target_widget_id` / `widget_action: reply` asking to remake, redesign, restyle, or restructure, call `ui.create(view, state?, summary, pin: %{widget_id: target_widget_id, base_view_rev?, ...})` to replace in place (never reply text-only).
+  """
+
+  @router_home_spaces_prompt_suffix """
+  - **Worker delegation & editing**: pass `target_widget_id` + `space_id`/`space_name` so Workers update in place (`owns_source: true`); edit via `home.widget.list`/`read_state` + `ui.create(..., pin: %{widget_id, base_view_rev?})` or `home.widget.update(widget_id, ui_ref)`.
+  - **Loop refresh & notify**: bound Loops read state (`home.widget.read_state`) and refresh via the Loop capability `home.widget.refresh` (incl. CIR v1 `data` when Intelligent UI is enabled) without waking the LLM. **L0** quiet (`end_turn(outcome: "done", no_reply: true)`/`loop.quiet`) → **L1** one-line alert → **L2** `To decide`.
+  """
+
+  defp router_home_spaces_prompt(true) do
+    @router_home_spaces_prompt_prefix <>
+      @router_home_spaces_prompt_intelligent_remake <>
+      @router_home_spaces_prompt_suffix
+  end
+
+  defp router_home_spaces_prompt(false) do
+    @router_home_spaces_prompt_prefix <>
+      @router_home_spaces_prompt_declarative_remake <>
+      @router_home_spaces_prompt_suffix
+  end
 
   # The workspace's choice in Settings › General (`reply_style` on the
   # Router's control record; unset uses `"chat"`). This applies to the
@@ -388,7 +411,7 @@ defmodule SalixAgent.ToolPolicy do
 
   Whether to speak: mentions, replies, or direct asks are requests. Otherwise decide privately: act when help is sought, coordination lacks an owner, a handoff stalled, or a sourced fact helps (answer briefly if known, else create a Task without posting first; skip jokes/casual remarks); react/reply briefly to casual talk inviting it; stay silent for repetition or nothing new. Read referenced images/docs/forwards before asking.
 
-  Writing: colleague tone in channel's language—point first, short sentences, no greetings/praise/headings/offers of help; keep facts/sources/limits. Standard Markdown (no Block Kit JSON): `<@USER_ID>`, `<#CHANNEL_ID>`, `[keyword](URL)` on first mention, sparse emphasis, no emoji piles, bold paragraphs, or Markdown images.
+  Writing: colleague tone in channel's language—point first, short sentences, no greetings/praise/headings/offers of help; keep facts/sources/limits. Standard Markdown (no Block Kit JSON): `<@USER_ID>`, `<#CHANNEL_ID>`, `[keyword](URL)` on first mention, sparse emphasis, no emoji piles, bold paragraphs, or Markdown images. For multi-item status/alert briefings, metric comparisons, tables, or numbered multi-item summaries, prefer passing a declarative `view` (with short notification `text`) in Slack send tools instead of a plain-text wall; keep short replies and routine single-item notices in plain `text`.
   """
 
   # Shared with restricted guest Routers, which retain `history.*`, `memory.*`,
@@ -422,7 +445,7 @@ defmodule SalixAgent.ToolPolicy do
   - one short non-code text file write with exact user path/contents;
   - coordination: locating threads/Tasks, Task lifecycle, result delivery, authorized meeting joins.
 
-  Further work goes to a Task with context, completed actions, pending ops, and artifacts (no duplicate side effects).
+  Further work goes to a Task with context, completed actions, pending ops, and artifacts (no duplicate side effects). Push unclaimed no-approval gaps to 90%-ready deliverables via a Task; skip duplicates if a teammate already claimed or answered.
 
   For app requests (tool, tracker, whiteboard, game, dashboard, etc.), default to a Comma app via `mini-app-builder` (`im_api.internal.apps.create` + `im_api.internal.task.create` with `mini_app`)—not `preview.publish_html` or a plain coding Task unless asked for a public site or other platform.
 
@@ -964,8 +987,10 @@ defmodule SalixAgent.ToolPolicy do
     tools = disclosure["tools"] || []
 
     if callable_tool?(tools, "ui.create") do
+      intelligent_ui? = SalixStore.IntelligentUI.enabled?(disclosure)
+
       template =
-        if SalixStore.IntelligentUI.enabled?(disclosure),
+        if intelligent_ui?,
           do: @router_intelligent_ui_presentation_prompt,
           else: @router_ui_presentation_prompt
 
@@ -982,7 +1007,10 @@ defmodule SalixAgent.ToolPolicy do
 
         callable_tool?(tools, "home.widget.pin") ->
           "## Generative UI & Home Spaces\n\n" <>
-            body <> "\n" <> @router_ui_delegation_prompt <> "\n" <> @router_home_spaces_prompt
+            body <>
+            "\n" <>
+            @router_ui_delegation_prompt <>
+            "\n" <> router_home_spaces_prompt(intelligent_ui?)
 
         true ->
           "## Generative UI\n\n" <> body <> "\n" <> @router_ui_delegation_prompt

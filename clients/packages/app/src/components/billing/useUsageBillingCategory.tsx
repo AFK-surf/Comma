@@ -427,6 +427,9 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     0
   );
   const total = summary?.current_credits ?? 0;
+  const heldCredits = summary?.held_credits ?? 0;
+  const availableCredits =
+    summary?.available_credits ?? Math.max(0, total - heldCredits);
   const balanceRows: SettingsPanelItem[] = [
     {
       id: "billing.credits.balance",
@@ -846,6 +849,18 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                   credits
                 </dd>
               </div>
+            )}
+            {heldCredits > 0 && (
+              <>
+                <div>
+                  <dt>{m.settings_billing_balance_held()}</dt>
+                  <dd>{formatDisplayCredits(heldCredits, locale)} credits</dd>
+                </div>
+                <div>
+                  <dt>{m.settings_billing_balance_available()}</dt>
+                  <dd>{formatDisplayCredits(availableCredits, locale)} credits</dd>
+                </div>
+              </>
             )}
             {paidPackExpiries.length > 0 && (
               <div>

@@ -34,7 +34,6 @@ import kotlinx.coroutines.withContext
 import surf.comma.android.R
 import surf.comma.android.auth.AuthGraph
 import surf.comma.android.auth.AuthState
-import surf.comma.android.core.CoreError
 import surf.comma.android.settings.color
 import surf.comma.android.settings.dp
 import surf.comma.android.settings.text
@@ -247,7 +246,7 @@ class MiniAppActivity : ComponentActivity() {
         val runtime = existing ?: try {
             MiniAppWebHost(this, session, dark()).also { session.runtime = it }
         } catch (error: Exception) {
-            session.failed(CoreError("unavailable", getString(R.string.mini_app_webview_missing)))
+            session.failed(R.string.mini_app_webview_missing)
             return
         }
         runtime.detach()
@@ -263,7 +262,7 @@ class MiniAppActivity : ComponentActivity() {
         subtitle.text = state.version?.let { "v$it" }.orEmpty()
         subtitle.isVisible = state.version != null
         status.text = when {
-            state.failure != null -> getString(R.string.mini_app_unavailable) + "\n" + state.failure
+            state.failure != null -> getString(R.string.mini_app_unavailable) + "\n" + getString(state.failure)
             !state.ready && !state.needsConsent -> getString(R.string.mini_app_loading)
             else -> null
         }

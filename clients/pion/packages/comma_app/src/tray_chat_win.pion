@@ -1,0 +1,781 @@
+// Windows system tray floating chat panel tree (pure `comma_app` package):
+// - Thin platform tree reusing `tray_chat_column`, keeping macOS's `tray_chat.pion` flight tree untouched;
+// - Pairs visually with Windows `tray_menu.pion`: 8 pt corner radius (`TRAY_CARD_RADIUS_WINDOWS`), 12 pt shadow gutter
+//   (`TRAY_SHADOW_PAD`), Win11 Acrylic via `tray_card_backdrop` + `tray_acrylic_skin` when the host accepts it, and
+//   solid `main_panel_bg` + border + elevation shadow fallback otherwise;
+// - Frame-0 stationary shell (no scale/translate) with 120 ms `ease_smooth_out` content fade-in, 80 ms `ease_sharp_in`
+//   fade-out, fixed-edge compact <-> expanded spring (`TRAY_CHAT_EXPAND_STIFFNESS` / `TRAY_CHAT_EXPAND_RATIO`), and
+//   0 ms reduced-motion transitions (`ui::reduced_motion()`).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Windows Tray Chat content group fade-in duration in milliseconds (Design §2 ②: 120 ms `ease_smooth_out`).
+pub let TRAY_CHAT_WIN_OPEN_MS : Double = 120.0
+
+///|
+/// Windows Tray Chat content group fade-out duration in milliseconds (Design §2 ②: 80 ms `ease_sharp_in`).
+pub let TRAY_CHAT_WIN_CLOSE_MS : Double = 80.0
+
+///|
+/// Window-level and window-local geometry for the Windows Tray Chat floating panel, computed by `comma_desktop`'s
+/// pure `tray_chat_placement_win(ev)`. The native window stays fixed at expanded size + shadow gutter while open;
+/// `anchor_bottom` fixes either the bottom edge (grows up, e.g. bottom taskbar) or the top edge (grows down).
+#derive(Eq)
+pub struct TrayChatWinPlacement {
+  pub win_x : Double
+  pub win_y : Double
+  pub win_w : Double
+  pub win_h : Double
+  pub panel_x : Double
+  pub panel_y : Double
+  pub panel_w : Double
+  pub expanded_h : Double
+  pub anchor_bottom : Bool
+  pub scale : Double
+}
+
+///|
+/// Default Windows placement for offscreen shots and unit tests (bottom taskbar anchor, 340×640 expanded card + 12 pt pad).
+pub let tray_chat_win_placement_default : TrayChatWinPlacement = TrayChatWinPlacement::{
+  win_x: 0.0,
+  win_y: 0.0,
+  win_w: TRAY_CHAT_WIDTH + TRAY_SHADOW_PAD * 2.0,
+  win_h: TRAY_CHAT_EXPANDED_HEIGHT + TRAY_SHADOW_PAD * 2.0,
+  panel_x: TRAY_SHADOW_PAD,
+  panel_y: TRAY_SHADOW_PAD,
+  panel_w: TRAY_CHAT_WIDTH,
+  expanded_h: TRAY_CHAT_EXPANDED_HEIGHT,
+  anchor_bottom: true,
+  scale: 1.0,
+}
+
+///|
+/// Host callbacks invoked by `tray_chat_win_tree`.
+pub struct TrayChatWinCallbacks {
+  pub on_hit_rects : (Array[(Double, Double, Double, Double)]) -> Unit
+  pub on_close_finished : () -> Unit
+  pub on_dismiss : () -> Unit
+  pub on_to_main : () -> Unit
+  pub on_pointer_entered : () -> Unit
+  pub on_pointer_left : () -> Unit
+  pub on_scale : (Double) -> Unit
+  pub on_env_changed : () -> Unit
+}
+
+///|
+/// No-op callbacks for pure tests and offscreen screenshot renders.
+pub let tray_chat_win_callbacks_noop : TrayChatWinCallbacks = TrayChatWinCallbacks::{
+  on_hit_rects: fn(_rects) { () },
+  on_close_finished: fn() { () },
+  on_dismiss: fn() { () },
+  on_to_main: fn() { () },
+  on_pointer_entered: fn() { () },
+  on_pointer_left: fn() { () },
+  on_scale: fn(_scale) { () },
+  on_env_changed: fn() { () },
+}
+
+///|
+/// Computes the visible card's top offset inside the fixed-size window for a live `panel_h`:
+/// - `anchor_bottom == true`: bottom edge stays fixed at `panel_y + expanded_h`, panel grows upward.
+/// - `anchor_bottom == false`: top edge stays fixed at `panel_y`, panel grows downward.
+pub fn tray_chat_win_shell_top(panel_y : Double, expanded_h : Double, panel_h : Double, anchor_bottom : Bool) -> Double {
+  let clamped_h = if panel_h > expanded_h { expanded_h } else if panel_h < 0.0 { 0.0 } else { panel_h }
+  if anchor_bottom {
+    panel_y + (expanded_h - clamped_h)
+  } else {
+    panel_y
+  }
+}
+
+///|
+/// Builds the Windows system tray floating chat panel tree inside a fixed-size borderless clear panel.
+pub fn tray_chat_win_tree(
+  root : view::View,
+  m : comma_app_state::AppModel,
+  open : () -> Bool,
+  open_rev : () -> Int,
+  placement : () -> TrayChatWinPlacement,
+  focused : () -> Bool,
+  callbacks : TrayChatWinCallbacks,
+  backdrop~ : Bool = true,
+) -> Unit {
+  m.tray_chat_mounted(true)
+  let layer = own_layer(root, None)
+  let f = Frame::{ layer, model: m }
+
+  // Esc dismisses the panel only when unhandled by inner IME / menus / dictation controls.
+  let _ = root.on_key(fn(k : view::Key) -> Bool {
+    if k.code == ui::key_escape && signals::untracked(open) {
+      (callbacks.on_dismiss)()
+      true
+    } else {
+      false
+    }
+  })
+
+  // Latch `on_to_main` to at most once per open so explicit handoff and `main_display` watch never fire twice.
+  let handed_to_main = signals::ref_new(false)
+  let handoff_to_main = fn() {
+    if signals::untracked(open) && !handed_to_main.v {
+      handed_to_main.v = true
+      (callbacks.on_to_main)()
+    }
+  }
+
+  let main_display = fn() {
+    let side_at = if m.right_sidebar_open.get() {
+      Some((m.sidebar_tab.get(), m.sidebar.tab_at.get(), m.sidebar.history_at.get()))
+    } else {
+      None
+    }
+    (m.route.get(), m.settings.get(), side_at, m.rt.open.get())
+  }
+  let prev_main = signals::ref_new(signals::untracked(main_display))
+  root.reacts(main_display, fn(now) {
+    let prev = prev_main.v
+    prev_main.v = now
+    if !signals::untracked(open) {
+      return
+    }
+    let changed = now.0 != prev.0
+      || now.1 != prev.1
+      || (now.2 is Some(_) && now.2 != prev.2)
+      || (now.3 is Some(_) && now.3 != prev.3)
+    if changed {
+      handoff_to_main()
+    }
+  }, at_start=false)
+
+  // Persistent draft field and in-flight direct-send rollback table (cleared on workspace/account switch or sign-out).
+  let draft_field = ui::Field::new()
+  let panel_reveal : signals::Signal[(String, Int)] = signals::signal(("", 0))
+  let reveal_takers = signals::ref_new(0)
+  let reveal_done = signals::ref_new(0)
+  let pending_sends : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let record_pending_send = fn(key : String, words : String) {
+    let next = signals::untracked(fn() { pending_sends.get() }).copy()
+    next.push((key, words))
+    pending_sends.set(next)
+  }
+  root.reacts(fn() { (m.ui.workspace_gen.get(), m.account.get().email, m.route.get() == comma_app_state::Route::Login) }, fn(_now) {
+    draft_field.set("")
+    pending_sends.set([])
+  }, at_start=false)
+  root.reacts(fn() {
+    let entries = pending_sends.get()
+    let out : Array[(String, Option[(Int, String)], Bool)] = []
+    for entry in entries {
+      out.push((entry.0, m.direct_send_state(entry.0), m.direct_send_made_nothing(entry.0)))
+    }
+    out
+  }, fn(now : Array[(String, Option[(Int, String)], Bool)]) {
+    if now.length() == 0 {
+      return
+    }
+    let cur = signals::untracked(fn() { pending_sends.get() })
+    let kept : Array[(String, String)] = []
+    let mut changed = false
+    for entry in cur {
+      let mut resolved = false
+      for item in now {
+        if item.0 == entry.0 {
+          match item.1 {
+            Some((0, _)) => ()
+            Some((2, _)) if item.2 => {
+              resolved = true
+              changed = true
+              if draft_field.text() == "" {
+                draft_field.set(entry.1)
+              }
+            }
+            _ => {
+              resolved = true
+              changed = true
+            }
+          }
+          break
+        }
+      }
+      if !resolved {
+        kept.push(entry)
+      }
+    }
+    if changed {
+      pending_sends.set(kept)
+    }
+  }, at_start=false)
+
+  let init_open = signals::untracked(open)
+  let content_e = comma_ui::Eased::new(if init_open && ui::reduced_motion() { 1.0 } else { 0.0 })
+  let expand_e = comma_ui::Eased::new(0.0)
+  let peek_e = comma_ui::Eased::new(0.0)
+
+  let expanded = signals::signal(false)
+  let open_settled = signals::signal(init_open && ui::reduced_motion())
+  let closing_vis = signals::signal(init_open)
+  let col_on = signals::signal(init_open)
+  let end_rev = signals::signal(0)
+  let composer_h = signals::signal(composer_toolbar_height + 2.0 * signals::untracked(fn() { comma_ui::default_border_width(root) }))
+  let backdrop_on = signals::signal(false)
+  backdrop_on.set_broadcast(true)
+
+  let seq_ref = signals::ref_new(0)
+  // Establish DPI baseline on the secondary window's first real frame after each open (never at tree construction,
+  // where Invar initializes new beside windows to default scale `2.0` before publishing real 100%/125%/150% OS DPI).
+  let opened_scale = signals::ref_new(0.0)
+  let window_framed = signals::ref_new(false)
+  let was_pointed = signals::ref_new(false)
+  let popover_open = signals::ref_new(false)
+  let open_end_cancel : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let close_end_cancel : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let shell_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let shell_layout_rect : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
+  let stop_shell_layout : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let last_hit_rects : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+
+  let cancel_timers = fn() {
+    match open_end_cancel.v { Some(c) => { c(); open_end_cancel.v = None }; None => () }
+    match close_end_cancel.v { Some(c) => { c(); close_end_cancel.v = None }; None => () }
+  }
+
+  let emit_hit_rects = fn(rects : Array[(Double, Double, Double, Double)]) {
+    if last_hit_rects.v != rects {
+      last_hit_rects.v = rects
+      (callbacks.on_hit_rects)(rects)
+    }
+  }
+
+  let latch_or_check_scale = fn(s : Double) {
+    if s <= 0.0 {
+      return
+    }
+    (callbacks.on_scale)(s)
+    if !signals::untracked(open) {
+      return
+    }
+    if opened_scale.v <= 0.0 {
+      opened_scale.v = s
+    } else if (s - opened_scale.v).abs() > 0.01 {
+      (callbacks.on_env_changed)()
+    }
+  }
+
+  let compact_h = fn() -> Double {
+    let raw = TRAY_CHAT_HEADER_HEIGHT + composer_h.get() + TRAY_CHAT_COMPOSER_PAD
+    let e_h = placement().expanded_h
+    if raw > e_h { e_h } else { raw }
+  }
+
+  let expand_now = fn() -> Double {
+    match shell_ref.v {
+      Some(sh) => {
+        let ep = expand_e.shown(sh)
+        if ep < 0.0 { 0.0 } else { ep }
+      }
+      None => 0.0
+    }
+  }
+
+  let panel_h_for = fn(sh : view::View) -> Double {
+    let c_h = compact_h()
+    let e_h = placement().expanded_h
+    let ep = expand_e.shown(sh)
+    let ep_clamped = if ep < 0.0 { 0.0 } else { ep }
+    let h = c_h + (e_h - c_h) * ep_clamped
+    if h > e_h { e_h } else if h < c_h { c_h } else { h }
+  }
+
+  let set_expanded = fn(want : Bool) {
+    if signals::untracked(fn() { expanded.get() }) == want {
+      return
+    }
+    expanded.set(want)
+    if !want {
+      end_rev.set(signals::untracked(fn() { end_rev.get() }) + 1)
+    }
+    match shell_ref.v {
+      Some(shell) => {
+        let target = if want { 1.0 } else { 0.0 }
+        if ui::reduced_motion() {
+          expand_e.go(shell, target, 0.0, comma_tokens::ease_smooth_out)
+        } else {
+          expand_e.spring(shell, target, TRAY_CHAT_EXPAND_STIFFNESS, TRAY_CHAT_EXPAND_RATIO, threshold=0.001)
+        }
+      }
+      None => ()
+    }
+  }
+
+  let compute_open_hit_rect = fn() -> Array[(Double, Double, Double, Double)] {
+    let p = signals::untracked(placement)
+    let c_h = signals::untracked(compact_h)
+    let ep = match shell_ref.v {
+      Some(sh) => signals::untracked(fn() { expand_e.shown(sh) })
+      None => 0.0
+    }
+    let hit_h = if signals::untracked(fn() { expanded.get() }) || ep > 0.001 {
+      let cur_h = c_h + (p.expanded_h - c_h) * (if ep < 0.0 { 0.0 } else if ep > 1.0 { 1.0 } else { ep })
+      if cur_h > p.expanded_h { p.expanded_h } else if cur_h < c_h { c_h } else { cur_h }
+    } else {
+      c_h
+    }
+    let top = tray_chat_win_shell_top(p.panel_y, p.expanded_h, hit_h, p.anchor_bottom)
+    [(p.panel_x, top, p.panel_w, hit_h)]
+  }
+
+  let emit_card_hit_rect = fn() {
+    let is_open = signals::untracked(open)
+    let is_vis = is_open || signals::untracked(fn() { closing_vis.get() })
+    if !is_vis {
+      return
+    }
+    if is_open && popover_open.v {
+      let p = signals::untracked(placement)
+      emit_hit_rects([(0.0, 0.0, p.win_w, p.win_h)])
+    } else {
+      match shell_layout_rect.v {
+        Some(r) if r.2 > 0.0 && r.3 > 0.0 => emit_hit_rects([r])
+        _ => emit_hit_rects(compute_open_hit_rect())
+      }
+    }
+  }
+
+  // Only detect inner popover backdrop transitions in `on_before_frame`; live card bounds are driven by
+  // `shell.on_layout` on the exact laid-out frame (0-frame lag during expand/collapse springs).
+  let hit_hook = ui::on_before_frame(fn() {
+    if !signals::untracked(open) {
+      return
+    }
+    let has_popover = match root.tree.target_at(1.0, 1.0) {
+      view::Target::Nothing => false
+      _ => true
+    }
+    if has_popover != popover_open.v {
+      popover_open.v = has_popover
+      emit_card_hit_rect()
+    }
+  })
+
+  // While open, expanded, and focused, Router Chat is in front so replies count as read.
+  root.reacts(fn() { open() && expanded.get() && focused() }, fn(front : Bool) {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TrayChatFront(front)))
+  })
+
+  // Real DPI updates: first real scale after open latches baseline; subsequent real DPI changes close immediately.
+  root.reacts(fn() { root.pixel_scale() }, fn(s : Double) {
+    latch_or_check_scale(s)
+  }, at_start=false)
+
+  let _ = root.owns(fn() {
+    cancel_timers()
+    match stop_shell_layout.v { Some(stop) => { stop(); stop_shell_layout.v = None }; None => () }
+    ui::remove_before_frame(hit_hook)
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TrayChatFront(false)))
+    m.tray_chat_mounted(false)
+  })
+
+  let _ = root.fill()
+
+  // Stationary frame-0 shell pinned to the fixed edge inside `(panel_x, panel_y, panel_w, expanded_h)`:
+  // `anchor_bottom == true` aligns the shell to the bottom (`Lies::End`, growing upward); `false` aligns to the top
+  // (`Lies::Start`, growing downward). Doing alignment via flex `slot` ensures `panel_h` is always tracked on `shell`
+  // itself with zero parent-before-child ref ordering hazards.
+  let _ = root.box(fn(shell_host : view::View) -> Unit {
+    let _ = shell_host
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .padding(view::Live::By(fn() {
+        let p = placement()
+        (p.panel_x, p.panel_y, 0.0, 0.0)
+      }))
+      .points(view::Live::By(fn() { open() || closing_vis.get() }))
+    let _ = shell_host.box(fn(slot : view::View) -> Unit {
+      let _ = slot
+        .width(view::Live::By(fn() { Some(placement().panel_w) }))
+        .height(view::Live::By(fn() { Some(placement().expanded_h) }))
+        .lies_along(view::Live::By(fn() { if placement().anchor_bottom { view::Lies::End } else { view::Lies::Start } }))
+        .points(view::Live::By(fn() { open() || closing_vis.get() }))
+      let _ = slot.box(fn(shell : view::View) -> Unit {
+        shell_ref.v = Some(shell)
+        let content_alpha = fn() -> Double { tray_clamp01(content_e.shown(shell)) }
+        let _ = shell
+          .width(view::Live::By(fn() { Some(placement().panel_w) }))
+          .height(view::Live::By(fn() { Some(panel_h_for(shell)) }))
+          .shrink(view::Live::Is(0.0))
+          .alpha(view::Live::By(content_alpha))
+          .points(view::Live::By(fn() { open() || closing_vis.get() }))
+          .presses(view::Live::By(open))
+          .hides(view::Live::By(fn() { !open() && !closing_vis.get() }))
+          .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("router_floating_title"))) }))
+
+      // Same-frame hit-rect emission directly from `shell`'s post-layout window-local bounds, plus first-frame DPI latch.
+      stop_shell_layout.v = Some(shell.on_layout(fn(x : Double, y : Double, w : Double, h : Double) {
+        window_framed.v = true
+        if w > 0.0 && h > 0.0 {
+          shell_layout_rect.v = Some((x, y, w, h))
+        }
+        if signals::untracked(open) && opened_scale.v <= 0.0 {
+          let s = signals::untracked(fn() { root.pixel_scale() })
+          if s > 0.0 {
+            opened_scale.v = s
+            (callbacks.on_scale)(s)
+          }
+        }
+        if signals::untracked(open) || signals::untracked(fn() { closing_vis.get() }) {
+          emit_card_hit_rect()
+        }
+      }))
+
+      // Notify host on pointer enter and pointer leave while open (pauses / resumes the 10 s no-foreground watchdog).
+      shell.reacts(fn() { open() && (shell.pointed() || shell.pointed_in()) }, fn(on : Bool) {
+        if on && !was_pointed.v {
+          was_pointed.v = true
+          (callbacks.on_pointer_entered)()
+        } else if !on && was_pointed.v {
+          was_pointed.v = false
+          if signals::untracked(open) {
+            (callbacks.on_pointer_left)()
+          }
+        }
+      })
+
+      // Plate: frame-0 Win11 Acrylic (when host accepts backdrop) or solid `main_panel_bg` fallback.
+      let _ = shell.box(fn(plate : view::View) -> Unit {
+        let _ = plate
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+          .shadow_outside(view::Live::By(fn() { backdrop && backdrop_on.get() }))
+          .points(view::Live::Is(false))
+        let win_skin = fn() -> TraySkin {
+          let base = tray_menu_skin(comma_app_state::Platform::Windows, comma_ui::is_dark())
+          if backdrop && backdrop_on.get() { tray_acrylic_skin(base) } else { base }
+        }
+        comma_ui::face(
+          plate,
+          fn() { TRAY_CARD_RADIUS_WINDOWS },
+          fn() {
+            if backdrop && backdrop_on.get() {
+              win_skin().card_bg
+            } else {
+              comma_ui::colors().main_panel_bg
+            }
+          },
+          edge=fn() {
+            if backdrop && backdrop_on.get() {
+              let s = win_skin()
+              (s.card_border_width, s.card_border)
+            } else {
+              (comma_tokens::border_width_default, comma_ui::colors().border_primary)
+            }
+          },
+          shadow=fn() { tray_card_shadow(win_skin()) },
+        )
+        if backdrop {
+          tray_card_backdrop(
+            plate,
+            backdrop_on,
+            fn() { TRAY_CARD_RADIUS_WINDOWS },
+            fn() { open() || closing_vis.get() },
+            open_rev,
+          )
+        }
+      })
+
+      // Content group clipped to 8 pt Windows radius (shell carries the cohesive 120 ms open / 80 ms close fade).
+      let _ = shell.box(fn(group : view::View) -> Unit {
+        let _ = group
+          .fill()
+          .radius(view::Live::Is(TRAY_CARD_RADIUS_WINDOWS))
+          .clips(view::Live::Is(true))
+          .points(view::Live::By(open))
+          .presses(view::Live::By(open))
+
+        let moving = group.memo_by(fn() {
+          let ep = expand_now()
+          let target = if expanded.get() { 1.0 } else { 0.0 }
+          let exp_diff = if ep > target { ep - target } else { target - ep }
+          exp_diff > 0.001
+        }, fn(a, b) { a == b })
+
+        // Chat stage with soft top fade under header.
+        let _ = group.box(fn(stage : view::View) -> Unit {
+          let _ = stage
+            .fill()
+            .fades(view::Live::Is((0.0, TRAY_CHAT_HEADER_HEIGHT, 0.0, 0.0)))
+            .points(view::Live::By(open))
+          let _ = stage.box(fn(content_wrap : view::View) -> Unit {
+            // Bottom-anchored at full expanded height so compact <-> expand never reflows chat text.
+            let _ = content_wrap
+              .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+              .height(view::Live::By(fn() { Some(placement().expanded_h) }))
+            chat_floating.provide_by(content_wrap, fn() { true })
+            chat_in_motion.provide_by(content_wrap, moving)
+            // Windows keeps main-window default composer & solid bubble surfaces (no macOS floating glass capsules).
+            chat_on_glass.provide_is(content_wrap, false)
+            let front = fn() { open() && expanded.get() && focused() }
+            let hand = fn() {
+              if m.ui.router_read_due.v && signals::untracked(front) {
+                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
+              }
+            }
+            let ctx = ChatTrayContext::{
+              model: m,
+              above_alpha: fn() {
+                let ea = tray_clamp01(expand_e.shown(shell))
+                let pa = tray_clamp01(peek_e.shown(shell))
+                if ea > pa { ea } else { pa }
+              },
+              above_blur: fn() { TRAY_CHAT_PEEK_BLUR * (1.0 - tray_clamp01(expand_now())) },
+              above_points: fn() { open() && expanded.get() },
+              unfolded: fn() { tray_clamp01(expand_now()) },
+              on_composer_height: fn(h : Double) {
+                if signals::untracked(fn() { composer_h.get() }) != h {
+                  composer_h.set(h)
+                }
+              },
+              on_send: fn() {
+                if signals::untracked(open) && !signals::untracked(fn() { expanded.get() }) {
+                  comma_ui::cause(fn() { set_expanded(true) })
+                }
+              },
+              open: open,
+              end_rev: fn() { end_rev.get() },
+              to_main: handoff_to_main,
+              reveal: panel_reveal,
+              voice_on: fn() { true },
+              cancel_dictation: fn() { 0 },
+              chip: fn(thread : String, s : comma_app_state::ChatSuggestion) {
+                match m.suggestion_prompt(thread, s.id) {
+                  Some(prompt) => {
+                    let key = next_tray_direct_key()
+                    m.act(comma_app_state::AppAction::ChooseSuggestionDirect(thread, s.id, key))
+                    record_pending_send(key, prompt)
+                  }
+                  None => m.act(comma_app_state::AppAction::ChooseSuggestionDirect(thread, s.id, ""))
+                }
+              },
+              reveal_takers: reveal_takers,
+              reveal_done: reveal_done,
+              key_down: hand,
+              layer: fn(_use : TrayLayerUse) { None },
+            }
+            chat_tray.provide_is(content_wrap, Some(ctx))
+            content_wrap.show(fn() { col_on.get() }, contents=true, at_once=true, fn(slot : view::View) -> Unit {
+              tray_chat_column(
+                slot,
+                f,
+                draft_field,
+                open,
+                fn() { open() && focused() },
+                record_pending_send,
+              )
+            })
+            tray_attended_node(content_wrap, m, hand)
+          })
+        })
+
+        // Solid Windows header inside `TRAY_CHAT_HEADER_HEIGHT`: Router avatar + expand/collapse name button (no glass capsules).
+        let _ = group.box(fn(hdr : view::View) -> Unit {
+          let _ = hdr
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+            .height(view::Live::Is(Some(TRAY_CHAT_HEADER_HEIGHT)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::Is((0.0, TRAY_CHAT_AVATAR_TOP, 0.0, 0.0)))
+            .points(view::Live::Is(false))
+          // Router avatar circle (36 pt, solid popup surface + 1 px border + subtle elevation).
+          let _ = hdr.box(fn(av : view::View) -> Unit {
+            let _ = av
+              .size(TRAY_CHAT_AVATAR_SIZE, TRAY_CHAT_AVATAR_SIZE)
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .points(view::Live::Is(false))
+            comma_ui::face(
+              av,
+              fn() { TRAY_CHAT_AVATAR_SIZE * 0.5 },
+              fn() {
+                let c = comma_ui::colors()
+                if comma_ui::is_dark() { c.bg_popup_secondary } else { c.bg_popup_primary }
+              },
+              edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
+              shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+            )
+            let _ = comma_ui::product_mark_node(
+              av,
+              side=18.0,
+              ink=fn() { comma_ui::colors().text_primary },
+              label="",
+            )
+          })
+          // Expand / collapse name pill overlapping avatar foot by 4 pt.
+          let _ = hdr.box(fn(pill_wrap : view::View) -> Unit {
+            let _ = pill_wrap
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(TRAY_CHAT_AVATAR_TOP + TRAY_CHAT_AVATAR_SIZE - TRAY_CHAT_PILL_OVERLAP), Some(0.0), None))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .points(view::Live::Is(false))
+            let pill_label = fn() -> String {
+              if expanded.get() { msg("router_chat_restore") } else { msg("router_chat_expand") }
+            }
+            let _ = plain_button(
+              pill_wrap,
+              pill_label,
+              fn() {
+                if signals::untracked(open) {
+                  comma_ui::cause(fn() { set_expanded(!signals::untracked(fn() { expanded.get() })) })
+                }
+              },
+              fn(pill : view::View) -> Unit {
+                let hovered = comma_ui::eased_by(pill, fn() { comma_ui::lit(pill, fn() { true }) }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+                let _ = pill
+                  .height(view::Live::Is(Some(TRAY_CHAT_PILL_HEIGHT)))
+                  .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .lies_along(view::Live::Is(view::Lies::Middle))
+                  .points(view::Live::By(open))
+                  .presses(view::Live::By(open))
+                comma_ui::face(
+                  pill,
+                  fn() { comma_tokens::radius_full },
+                  fn() {
+                    let c = comma_ui::colors()
+                    let base = if comma_ui::is_dark() { c.bg_popup_secondary } else { c.bg_popup_primary }
+                    comma_ui::mix(c.bg_quaternary, hovered.shown(pill), base)
+                  },
+                  edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
+                  shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+                )
+                let _ = words_node(
+                  pill,
+                  fn() { m.assistant_name.get() },
+                  comma_tokens::type_small,
+                  fn() { comma_ui::colors().text_primary },
+                  weight=comma_tokens::weight_semibold,
+                  max_lines=1,
+                )
+              },
+              hover_ground=false,
+            )
+          })
+        })
+        })
+      })
+    })
+  })
+
+  // Hover peek (compact -> peek): same product trigger as macOS once open animation settles.
+  match shell_ref.v {
+    Some(shell) => {
+      shell.reacts(fn() {
+        open() && open_settled.get() && (expanded.get() || shell.pointed() || shell.pointed_in())
+      }, fn(on : Bool) {
+        let target = if on { 1.0 } else { 0.0 }
+        if ui::reduced_motion() {
+          peek_e.go(shell, target, 0.0, comma_tokens::ease_smooth_out)
+        } else {
+          peek_e.spring(shell, target, TRAY_CHAT_PEEK_STIFFNESS, 1.0, threshold=0.001)
+        }
+      }, at_start=false)
+    }
+    None => ()
+  }
+
+  // Sample and latch this beside window's real OS DPI baseline on its first drawn frame after every open, even on
+  // same-monitor full-close -> in-place reopens where neither shell layout bounds nor `pixel_scale` change.
+  let schedule_scale_baseline = fn(seq : Int) -> Unit {
+    ui::after_drawn_frame(fn() {
+      if seq_ref.v == seq && signals::untracked(open) && opened_scale.v <= 0.0 {
+        let s = signals::untracked(fn() { root.pixel_scale() })
+        if s > 0.0 {
+          opened_scale.v = s
+          (callbacks.on_scale)(s)
+        }
+      }
+    })
+  }
+
+  // Open / close content fade & lifecycle completion.
+  let run_transition = fn(now_open : Bool) -> Unit {
+    guard shell_ref.v is Some(shell) else { return }
+    cancel_timers()
+    seq_ref.v += 1
+    let seq = seq_ref.v
+    if now_open {
+      handed_to_main.v = false
+      was_pointed.v = false
+      popover_open.v = false
+      opened_scale.v = 0.0
+      // Reset any prior session's expand/peek state on open (not during close, so closing never jumps shell height).
+      expanded.set(false)
+      expand_e.go(shell, 0.0, 0.0, comma_tokens::ease_smooth_out)
+      peek_e.go(shell, 0.0, 0.0, comma_tokens::ease_smooth_out)
+      closing_vis.set(true)
+      if !signals::untracked(fn() { col_on.get() }) {
+        col_on.set(true)
+      }
+      end_rev.set(signals::untracked(fn() { end_rev.get() }) + 1)
+      if shell_layout_rect.v is None {
+        emit_card_hit_rect()
+      }
+      schedule_scale_baseline(seq)
+      if ui::reduced_motion() {
+        content_e.go(shell, 1.0, 0.0, comma_tokens::ease_smooth_out)
+        open_settled.set(true)
+      } else {
+        open_settled.set(false)
+        content_e.go(shell, 1.0, TRAY_CHAT_WIN_OPEN_MS, comma_tokens::ease_smooth_out)
+        open_end_cancel.v = Some(shell.at_moment(content_e.end(), fn() {
+          if seq_ref.v == seq && signals::untracked(open) {
+            open_end_cancel.v = None
+            open_settled.set(true)
+          }
+        }))
+      }
+    } else {
+      open_settled.set(false)
+      was_pointed.v = false
+      popover_open.v = false
+      opened_scale.v = 0.0
+      // Close tail frame 0: clear keyboard focus and disable internal actions (`open() == false`), while keeping the
+      // card hit rect active during the 80 ms fade-out so clicks are swallowed (zero click-through to underlying apps).
+      let _ = root.tree.focus_to(None)
+      emit_card_hit_rect()
+      let finish_close = fn() {
+        shell_layout_rect.v = None
+        emit_hit_rects([(0.0, 0.0, 0.0, 0.0)])
+        expanded.set(false)
+        peek_e.go(shell, 0.0, 0.0, comma_tokens::ease_smooth_out)
+        content_e.go(shell, 0.0, 0.0, comma_tokens::ease_smooth_out)
+        col_on.set(false)
+        closing_vis.set(false)
+        (callbacks.on_close_finished)()
+      }
+      if ui::reduced_motion() || !signals::untracked(fn() { closing_vis.get() }) {
+        finish_close()
+      } else {
+        peek_e.go(shell, 0.0, TRAY_CHAT_WIN_CLOSE_MS, comma_tokens::ease_sharp_in)
+        content_e.go(shell, 0.0, TRAY_CHAT_WIN_CLOSE_MS, comma_tokens::ease_sharp_in)
+        close_end_cancel.v = Some(shell.at_moment(content_e.end(), fn() {
+          if seq_ref.v == seq && !signals::untracked(open) {
+            close_end_cancel.v = None
+            finish_close()
+          }
+        }))
+      }
+    }
+  }
+
+  root.reacts(open, fn(now_open : Bool) -> Unit { run_transition(now_open) }, at_start=false)
+  if init_open {
+    if ui::reduced_motion() {
+      emit_card_hit_rect()
+      schedule_scale_baseline(seq_ref.v)
+    } else {
+      comma_ui::cause(fn() { run_transition(true) })
+    }
+  }
+}

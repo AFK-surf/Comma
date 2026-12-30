@@ -1,0 +1,1696 @@
+// In-process AirDrop transport & worker adapter over `apple_network` + `comma_airdrop` (0 lines of new C).
+//
+// - Non-macOS targets compile cleanly against `apple_network`'s `Unsupported` stub (0 diagnostics on Linux/Windows).
+// - `ConnPort::write` strictly chunks `<= apple_network::MAX_CHUNK` (256 KiB) and awaits `EventKind::Written`
+//   (write-all semantics, buffering any interleaved `Read` events on the connection).
+// - Uses the leaf certificate digest for outbound peer matching. The listener
+//   accepts clients without certificates and uses the reported remote IP for
+//   their cross-connection approval key.
+// - Maps Apple Security TLS error domain 3, code -9825 (`errSSLPeerBadCert`) to `AirDropError::PeerBadCertificate`,
+//   retrying once with `MinimumTls::Tls12Only` before propagating `PeerBadCertificate`.
+// - Uses `peer_to_peer: true` (AWDL + infrastructure) for Bonjour browse/SRV/listen/connect, keeping SRV queries
+//   active until an endpoint resolves and cancelling them immediately once resolved or stopped.
+
+import "apple_network"
+import "comma_airdrop"
+import "fs_ops"
+import "netwatch"
+import "thread"
+
+let APPLE_TLS_ERROR_DOMAIN : Int = 3
+let APPLE_ERR_SSL_PEER_BAD_CERT : Int = -9825
+let WRITE_CHUNK_TIMEOUT_MS : Int64 = 30000L
+let HANDSHAKE_TIMEOUT_MS : Int64 = 10000L
+
+///| Whether the current platform supports native in-process AirDrop via `apple_network`.
+pub fn airdrop_supported() -> Bool {
+  apple_network::supported()
+}
+
+///| Map an `apple_network` error `(domain, code)` to `comma_airdrop::AirDropError`.
+///| Apple Security TLS domain `3`, code `-9825` (`errSSLPeerBadCert`) maps to `PeerBadCertificate`.
+pub fn map_apple_network_error(domain : Int, code : Int, context : String) -> comma_airdrop::AirDropError {
+  if domain == APPLE_TLS_ERROR_DOMAIN && code == APPLE_ERR_SSL_PEER_BAD_CERT {
+    comma_airdrop::AirDropError::PeerBadCertificate(context + ": errSSLPeerBadCert (-9825)")
+  } else {
+    comma_airdrop::AirDropError::Io(context + ": domain=" + domain.to_string() + " code=" + code.to_string())
+  }
+}
+
+///| Map `apple_network::NetworkError` to `comma_airdrop::AirDropError`.
+pub fn map_apple_net_err(err : apple_network::NetworkError, context : String) -> comma_airdrop::AirDropError {
+  match err {
+    apple_network::NetworkError::Unsupported => comma_airdrop::AirDropError::Unsupported
+    apple_network::NetworkError::TimedOut => comma_airdrop::AirDropError::Timeout
+    apple_network::NetworkError::Closed => comma_airdrop::AirDropError::Io(context + ": connection closed")
+    apple_network::NetworkError::InvalidInput => comma_airdrop::AirDropError::InvalidProtocol(context + ": invalid input")
+    apple_network::NetworkError::BadHandle => comma_airdrop::AirDropError::Io(context + ": bad handle")
+    apple_network::NetworkError::Busy => comma_airdrop::AirDropError::Io(context + ": busy")
+    apple_network::NetworkError::Limit => comma_airdrop::AirDropError::Io(context + ": resource limit")
+    apple_network::NetworkError::NativeFailure => comma_airdrop::AirDropError::Io(context + ": native failure")
+    apple_network::NetworkError::BufferTooSmall(n) => comma_airdrop::AirDropError::Io(context + ": buffer too small (" + n.to_string() + ")")
+    apple_network::NetworkError::Woken => comma_airdrop::AirDropError::Cancelled
+    apple_network::NetworkError::Unknown(rc) => comma_airdrop::AirDropError::Io(context + ": unknown error " + rc.to_string())
+  }
+}
+
+fn hex_nibble(v : Int) -> Byte {
+  (if v < 10 { 48 + v } else { 87 + v }).to_byte()
+}
+
+///| Convert `b[start .. start + len]` to a lowercase hex string.
+pub fn bytes_to_hex_lower(b : Bytes, start : Int, len : Int) -> String {
+  if start < 0 || len <= 0 || start + len > b.length() {
+    return ""
+  }
+  let out = Bytes::new(len * 2)
+  let mut i = 0
+  while i < len {
+    let byte = b[start + i].to_int() & 255
+    out[i * 2] = hex_nibble((byte >> 4) & 15)
+    out[i * 2 + 1] = hex_nibble(byte & 15)
+    i = i + 1
+  }
+  out.to_string()
+}
+
+///| Extract the 32-byte leaf certificate SHA-256 hex digest from a `Ready` event payload.
+///| `apple_network` emits exactly 36 bytes (32B SHA-256 + 4B IPv4) or 48 bytes (32B SHA-256 + 16B IPv6).
+///| Any other payload length is rejected as malformed (returns `""`).
+pub fn peer_cert_hex_from_ready(buf : Bytes, size : Int) -> String {
+  if (size == 36 || size == 48) && buf.length() >= size {
+    bytes_to_hex_lower(buf, 0, 32)
+  } else {
+    ""
+  }
+}
+
+///| Bind an offer to a certificate digest when present, or to the remote IP.
+pub fn peer_identity_from_ready(buf : Bytes, size : Int) -> String {
+  if size > buf.length() {
+    return ""
+  }
+  match size {
+    36 | 48 => "cert:" + bytes_to_hex_lower(buf, 0, 32)
+    4 | 16 => "ip:" + bytes_to_hex_lower(buf, 0, size)
+    _ => ""
+  }
+}
+
+
+///| Decide whether a newly discovered interface `new_ifindex` should replace `existing_ifindex`
+///| for the same AirDrop peer ID, explicitly preferring `awdl_ifindex` when available (`> 0`).
+pub fn prefer_airdrop_route(existing_ifindex : Int64, new_ifindex : Int64, awdl_ifindex : Int64) -> Bool {
+  if awdl_ifindex > 0L {
+    let existing_is_awdl = existing_ifindex == awdl_ifindex
+    let new_is_awdl = new_ifindex == awdl_ifindex
+    if new_is_awdl && !existing_is_awdl {
+      return true
+    }
+    if existing_is_awdl && !new_is_awdl {
+      return false
+    }
+  }
+  existing_ifindex == 0L && new_ifindex > 0L
+}
+
+fn detect_awdl_ifindex() -> Int64 {
+  match netwatch::snapshot() {
+    Ok(st) => {
+      match st.interface("awdl0") {
+        Some(iface) => if iface.index > 0 { return iface.index.to_int64() }
+        None => ()
+      }
+      for iface in st.interfaces {
+        if iface.name.starts_with("awdl") && iface.index > 0 {
+          return iface.index.to_int64()
+        }
+      }
+      0L
+    }
+    Err(_) => 0L
+  }
+}
+
+///| Live Bonjour endpoint table with AWDL-preferred replacement, SRV/removal eviction,
+///| and fail-closed browser termination (prevents dialing stale or closed endpoint handles).
+pub struct LiveEpEntry[H] {
+  pub id : String
+  pub handle : H
+  pub ifindex : Int64
+  pub flags : UInt
+}
+
+pub struct LiveEndpointBook[H] {
+  pub entries : Array[LiveEpEntry[H]]
+  pub mut browser_dead : Bool
+  pub awdl_ifindex : Int64
+}
+
+pub fn LiveEndpointBook::new[H](awdl_ifindex : Int64) -> LiveEndpointBook[H] {
+  LiveEndpointBook::{ entries: [], browser_dead: false, awdl_ifindex }
+}
+
+///| Insert or replace a live endpoint. Returns `(kept_new, replaced_old_ifindex)`.
+///| Closes the discarded handle (old or new) immediately via `on_close`.
+pub fn LiveEndpointBook::upsert[H](
+  self : LiveEndpointBook[H],
+  id : String,
+  handle : H,
+  ifindex : Int64,
+  flags : UInt,
+  on_close : (H) -> Unit,
+) -> (Bool, Option[Int64]) {
+  if self.browser_dead || id == "" {
+    on_close(handle)
+    return (false, None)
+  }
+  let mut i = 0
+  while i < self.entries.length() {
+    if self.entries[i].id == id {
+      if prefer_airdrop_route(self.entries[i].ifindex, ifindex, self.awdl_ifindex) {
+        let old = self.entries[i]
+        on_close(old.handle)
+        self.entries[i] = LiveEpEntry::{ id, handle, ifindex, flags }
+        return (true, Some(old.ifindex))
+      } else {
+        on_close(handle)
+        return (false, None)
+      }
+    }
+    i = i + 1
+  }
+  self.entries.push(LiveEpEntry::{ id, handle, ifindex, flags })
+  (true, None)
+}
+
+///| Evict and close any live endpoint matching `(id, ifindex)` (`ifindex == 0L` matches any interface).
+pub fn LiveEndpointBook::remove[H](
+  self : LiveEndpointBook[H],
+  id : String,
+  ifindex : Int64,
+  on_close : (H) -> Unit,
+) -> Unit {
+  let mut i = self.entries.length() - 1
+  while i >= 0 {
+    if self.entries[i].id == id && (ifindex == 0L || self.entries[i].ifindex == ifindex) {
+      let old = self.entries.remove(i)
+      on_close(old.handle)
+    }
+    i = i - 1
+  }
+}
+
+///| Mark the browser terminated, closing and clearing all live endpoints so none can be reused.
+pub fn LiveEndpointBook::mark_browser_dead[H](self : LiveEndpointBook[H], on_close : (H) -> Unit) -> Unit {
+  self.browser_dead = true
+  for e in self.entries {
+    on_close(e.handle)
+  }
+  self.entries.clear()
+}
+
+///| Look up the currently live endpoint for `id`, returning `None` if evicted or if the browser died.
+pub fn LiveEndpointBook::lookup[H](self : LiveEndpointBook[H], id : String) -> Option[LiveEpEntry[H]] {
+  if self.browser_dead {
+    return None
+  }
+  for e in self.entries {
+    if e.id == id {
+      return Some(e)
+    }
+  }
+  None
+}
+
+///| Retain resolved `discovered` entries across a normal `stop_browse` (so the caller's
+///| post-scan cache keeps TXT `flags` such as 137 for direct URL sharing), while clearing
+///| them on abnormal browser termination (`Error` / `Cancelled`).
+pub fn apply_browse_stop_to_discovered(
+  discovered : Array[comma_airdrop::DiscoveredService],
+  abnormal : Bool,
+) -> Unit {
+  if abnormal {
+    discovered.clear()
+  }
+}
+
+///| Compute `[start, end)` chunk ranges for write-all chunking (`<= max_chunk`).
+pub fn chunk_write_bounds(total_len : Int, max_chunk : Int) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  if total_len <= 0 || max_chunk <= 0 {
+    return out
+  }
+  let mut off = 0
+  while off < total_len {
+    let end = if off + max_chunk < total_len { off + max_chunk } else { total_len }
+    out.push((off, end))
+    off = end
+  }
+  out
+}
+
+///| Encode AirDrop Bonjour TXT record `flags=<decimal>` in DNS TXT wire format.
+pub fn encode_dns_txt_flags(flags : UInt) -> Bytes {
+  let entry = ("flags=" + flags.to_string()).to_bytes()
+  let n = entry.length()
+  if n > 255 {
+    return Bytes::new(0)
+  }
+  let out = Bytes::new(n + 1)
+  out[0] = n.to_byte()
+  let mut i = 0
+  while i < n {
+    out[i + 1] = entry[i]
+    i = i + 1
+  }
+  out
+}
+
+///| Parse `flags=<decimal>` from raw DNS TXT record bytes. Returns `0U` if absent or malformed.
+pub fn parse_dns_txt_flags(buf : Bytes, size : Int) -> UInt {
+  let limit = if size < buf.length() { size } else { buf.length() }
+  let mut i = 0
+  while i < limit {
+    let n = buf[i].to_int() & 255
+    i = i + 1
+    if i + n > limit {
+      break
+    }
+    if n > 6 {
+      let s = buf.slice(i, i + n).to_string()
+      if s.starts_with("flags=") {
+        let raw_val = s.slice(6, s.length())
+        let mut acc = 0U
+        let mut ok = raw_val.length() > 0
+        let mut j = 0
+        while j < raw_val.length() {
+          let c = raw_val.code_unit_at(j)
+          if c >= 48 && c <= 57 {
+            acc = acc * 10U + (c - 48).to_uint()
+          } else {
+            ok = false
+            break
+          }
+          j = j + 1
+        }
+        if ok {
+          return acc
+        }
+      }
+    }
+    i = i + n
+  }
+  0U
+}
+
+///| Decode the target hostname from raw DNS SRV RDATA (`priority(2) weight(2) port(2) target`).
+pub fn parse_dns_srv_target(buf : Bytes, size : Int) -> String {
+  let limit = if size < buf.length() { size } else { buf.length() }
+  if limit <= 6 {
+    return ""
+  }
+  let labels : Array[String] = []
+  let mut i = 6
+  while i < limit {
+    let llen = buf[i].to_int() & 255
+    i = i + 1
+    if llen == 0 {
+      break
+    }
+    if llen >= 192 || i + llen > limit {
+      break
+    }
+    labels.push(buf.slice(i, i + llen).to_string())
+    i = i + llen
+  }
+  labels.join(".")
+}
+
+///| Encode an `apple_network` interface index into `DiscoveredService.interface_name`.
+pub fn format_airdrop_ifindex(ifindex : Int64) -> String {
+  if ifindex > 0L { "if:" + ifindex.to_string() } else { "" }
+}
+
+///| Decode an `apple_network` interface index from `DiscoveredService.interface_name`.
+pub fn parse_airdrop_ifindex(iface : String) -> Int64 {
+  if !iface.starts_with("if:") {
+    return 0L
+  }
+  iface.slice(3, iface.length()).to_int64().unwrap_or(0L)
+}
+
+///| Control link between the render thread and the in-process AirDrop receiver worker.
+pub struct AirDropRxLink {
+  decisions : Mutex[Array[(String, Bool)]]
+  stop : AtomicInt
+}
+
+pub fn AirDropRxLink::new() -> AirDropRxLink {
+  let empty : Array[(String, Bool)] = []
+  AirDropRxLink::{ decisions: Mutex::new(move empty), stop: AtomicInt::new(0) }
+}
+
+pub fn AirDropRxLink::respond(self : AirDropRxLink, request_id : String, accept : Bool) -> Unit {
+  self.decisions.with_lock(fn(xs : Array[(String, Bool)]) -> Unit {
+    xs.push((request_id, accept))
+  })
+}
+
+pub fn AirDropRxLink::end(self : AirDropRxLink) -> Unit {
+  self.stop.store(1)
+}
+
+fn AirDropRxLink::take_decision(self : AirDropRxLink, request_id : String) -> Option[Bool] {
+  self.decisions.with_lock(fn(xs : Array[(String, Bool)]) -> Option[Bool] {
+    let mut i = 0
+    while i < xs.length() {
+      if xs[i].0 == request_id {
+        let dec = xs[i].1
+        let _ = xs.remove(i)
+        return Some(dec)
+      }
+      i = i + 1
+    }
+    None
+  })
+}
+
+// Cache of discovered AirDrop services from the latest scan so `send_url` / `send_files`
+// can dial by `peer_id` with the exact resolved host, port, interface_index, and flags.
+struct CachedAirDropService {
+  id : String
+  host : String
+  port : Int
+  interface_name : String
+  flags : UInt
+}
+
+let airdrop_service_cache : Mutex[Array[CachedAirDropService]] = Mutex::new([])
+
+fn cache_airdrop_services(svcs : Array[comma_airdrop::DiscoveredService]) -> Unit {
+  let awdl_idx = detect_awdl_ifindex()
+  airdrop_service_cache.with_lock(fn(xs : Array[CachedAirDropService]) -> Unit {
+    xs.clear()
+    for s in svcs {
+      let new_if = parse_airdrop_ifindex(s.interface_name)
+      let mut found = false
+      let mut i = 0
+      while i < xs.length() {
+        if xs[i].id == s.id {
+          found = true
+          let old_if = parse_airdrop_ifindex(xs[i].interface_name)
+          if prefer_airdrop_route(old_if, new_if, awdl_idx) {
+            xs[i] = CachedAirDropService::{
+              id: s.id,
+              host: s.host,
+              port: s.port,
+              interface_name: s.interface_name,
+              flags: s.flags,
+            }
+          }
+          break
+        }
+        i = i + 1
+      }
+      if !found {
+        xs.push(CachedAirDropService::{
+          id: s.id,
+          host: s.host,
+          port: s.port,
+          interface_name: s.interface_name,
+          flags: s.flags,
+        })
+      }
+    }
+  })
+}
+
+fn lookup_cached_airdrop_service(peer_id : String) -> Option[comma_airdrop::DiscoveredService] {
+  airdrop_service_cache.with_lock(fn(xs : Array[CachedAirDropService]) -> Option[comma_airdrop::DiscoveredService] {
+    for s in xs {
+      if s.id == peer_id {
+        return Some(comma_airdrop::DiscoveredService::{
+          id: s.id,
+          host: s.host,
+          port: s.port,
+          interface_name: s.interface_name,
+          flags: s.flags,
+        })
+      }
+    }
+    None
+  })
+}
+
+fn airdrop_hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else { 0 }
+}
+
+fn apple_clock_port(w : World) -> comma_airdrop::ClockPort {
+  comma_airdrop::ClockPort::{
+    now_ms: fn() -> Int64 { lan_mono_ms() },
+    unix_sec: fn() -> Int64 { clock_now_ms(w) / 1000L },
+  }
+}
+
+fn apple_random_port() -> comma_airdrop::RandomPort {
+  comma_airdrop::RandomPort::{
+    random_bytes: fn(n : Int) -> Result[Bytes, comma_airdrop::AirDropError] {
+      if n <= 0 {
+        return Ok(Bytes::new(0))
+      }
+      let hex = os_random_hex(n)
+      if hex.length() < n * 2 {
+        return Err(comma_airdrop::AirDropError::Io("OS CSPRNG returned insufficient bytes"))
+      }
+      let out = Bytes::new(n)
+      let mut i = 0
+      while i < n {
+        let hi = airdrop_hex_val(hex.code_unit_at(i * 2))
+        let lo = airdrop_hex_val(hex.code_unit_at(i * 2 + 1))
+        out[i] = ((hi << 4) | lo).to_byte()
+        i = i + 1
+      }
+      Ok(out)
+    },
+  }
+}
+
+fn make_apple_conn_port(
+  pump : apple_network::Pump,
+  conn : apple_network::Object,
+  peer_fp : String,
+  stop : AtomicInt,
+  on_close_extra : () -> Unit,
+  on_other_event : (apple_network::Event, Bytes) -> Unit,
+) -> comma_airdrop::ConnPort {
+  let pending_reads : Array[Bytes] = []
+  let mut eof = false
+  let mut closed = false
+  let mut read_in_flight = false
+  let mut buf = Bytes::new(apple_network::MAX_CHUNK)
+
+  let close_fn = fn() -> Unit {
+    if !closed {
+      closed = true
+      let _ = conn.cancel(false)
+      let _ = conn.close()
+      on_close_extra()
+    }
+  }
+
+  let write_fn = fn(data : Bytes) -> Result[Unit, comma_airdrop::AirDropError] {
+    if closed {
+      return Err(comma_airdrop::AirDropError::Cancelled)
+    }
+    let bounds = chunk_write_bounds(data.length(), apple_network::MAX_CHUNK)
+    for pair in bounds {
+      let (start, end) = pair
+      if stop.load() != 0 {
+        return Err(comma_airdrop::AirDropError::Cancelled)
+      }
+      let chunk = data.slice(start, end)
+      match conn.write(chunk, false) {
+        Ok(_) => ()
+        Err(e) => return Err(map_apple_net_err(e, "write"))
+      }
+      let deadline = lan_mono_ms() + WRITE_CHUNK_TIMEOUT_MS
+      let mut acked = false
+      while !acked {
+        if stop.load() != 0 {
+          return Err(comma_airdrop::AirDropError::Cancelled)
+        }
+        let rem = deadline - lan_mono_ms()
+        if rem <= 0L {
+          return Err(comma_airdrop::AirDropError::Timeout)
+        }
+        let slice_ms = if rem < 200L { rem } else { 200L }
+        match pump.next(mut buf, slice_ms) {
+          Ok(ev) =>
+            if ev.source == conn {
+              match ev.kind {
+                apple_network::EventKind::Written => acked = true
+                apple_network::EventKind::Read => {
+                  read_in_flight = false
+                  if ev.size > 0 {
+                    pending_reads.push(buf.slice(0, ev.size))
+                  }
+                  if (ev.flags & 1) != 0 {
+                    eof = true
+                  }
+                }
+                apple_network::EventKind::Error =>
+                  return Err(map_apple_network_error(ev.error_domain, ev.error_code, "write"))
+                apple_network::EventKind::Cancelled =>
+                  return Err(comma_airdrop::AirDropError::Cancelled)
+                _ => ()
+              }
+            } else {
+              on_other_event(ev, buf)
+            }
+          Err(apple_network::NetworkError::TimedOut) => ()
+          Err(e) => return Err(map_apple_net_err(e, "write wait"))
+        }
+      }
+    }
+    Ok(())
+  }
+
+  let read_fn = fn(max_bytes : Int, timeout_ms : Int64) -> Result[Bytes, comma_airdrop::AirDropError] {
+    if closed {
+      return Err(comma_airdrop::AirDropError::Cancelled)
+    }
+    if pending_reads.length() > 0 {
+      let head = pending_reads[0]
+      if head.length() <= max_bytes {
+        let _ = pending_reads.remove(0)
+        return Ok(head)
+      }
+      pending_reads[0] = head.slice(max_bytes, head.length())
+      return Ok(head.slice(0, max_bytes))
+    }
+    if eof {
+      return Ok(Bytes::new(0))
+    }
+    let want = if max_bytes <= 0 {
+      1
+    } else if max_bytes > apple_network::MAX_CHUNK {
+      apple_network::MAX_CHUNK
+    } else {
+      max_bytes
+    }
+    if !read_in_flight {
+      match conn.read(want) {
+        Ok(_) => read_in_flight = true
+        Err(e) => return Err(map_apple_net_err(e, "read"))
+      }
+    }
+    let deadline = lan_mono_ms() + (if timeout_ms > 0L { timeout_ms } else { 1L })
+    while true {
+      if stop.load() != 0 {
+        return Err(comma_airdrop::AirDropError::Cancelled)
+      }
+      let rem = deadline - lan_mono_ms()
+      if rem <= 0L {
+        return Err(comma_airdrop::AirDropError::Timeout)
+      }
+      let slice_ms = if rem < 200L { rem } else { 200L }
+      match pump.next(mut buf, slice_ms) {
+        Ok(ev) =>
+          if ev.source == conn {
+            match ev.kind {
+              apple_network::EventKind::Read => {
+                read_in_flight = false
+                if (ev.flags & 1) != 0 {
+                  eof = true
+                }
+                return Ok(buf.slice(0, ev.size))
+              }
+              apple_network::EventKind::Error => {
+                read_in_flight = false
+                return Err(map_apple_network_error(ev.error_domain, ev.error_code, "read"))
+              }
+              apple_network::EventKind::Cancelled => {
+                read_in_flight = false
+                return Err(comma_airdrop::AirDropError::Cancelled)
+              }
+              _ => ()
+            }
+          } else {
+            on_other_event(ev, buf)
+          }
+        Err(apple_network::NetworkError::TimedOut) => ()
+        Err(e) => return Err(map_apple_net_err(e, "read wait"))
+      }
+    }
+    Err(comma_airdrop::AirDropError::Timeout)
+  }
+
+  comma_airdrop::ConnPort::{
+    peer_cert_sha256: fn() -> String { peer_fp },
+    read: read_fn,
+    write: write_fn,
+    close: close_fn,
+  }
+}
+
+fn dial_endpoint_with_min_tls(
+  pump : apple_network::Pump,
+  endpoint : apple_network::Object,
+  ifindex : Int64,
+  identity : comma_airdrop::PeerIdentity,
+  min_tls : apple_network::MinimumTls,
+  timeout_ms : Int64,
+  stop : AtomicInt,
+  on_other_event : (apple_network::Event, Bytes) -> Unit,
+) -> Result[comma_airdrop::ConnPort, comma_airdrop::AirDropError] {
+  let id_obj = match pump.identity(identity.cert_der, identity.x963_private_key, apple_network::KeyFormat::P256X963) {
+    Ok(o) => o
+    Err(e) => return Err(map_apple_net_err(e, "load dial identity"))
+  }
+  let conn = match pump.connect(
+    apple_network::Destination::Endpoint(endpoint),
+    id_obj,
+    apple_network::Trust::AnyPresentedCertificate,
+    min_tls,
+    ifindex,
+    true,
+  ) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = id_obj.close()
+      return Err(map_apple_net_err(e, "connect endpoint"))
+    }
+  }
+  let mut buf = Bytes::new(apple_network::MAX_CHUNK)
+  let deadline = lan_mono_ms() + (if timeout_ms > 0L { timeout_ms } else { HANDSHAKE_TIMEOUT_MS })
+  while true {
+    if stop.load() != 0 {
+      let _ = conn.cancel(true)
+      let _ = conn.close()
+      let _ = id_obj.close()
+      return Err(comma_airdrop::AirDropError::Cancelled)
+    }
+    let rem = deadline - lan_mono_ms()
+    if rem <= 0L {
+      let _ = conn.cancel(true)
+      let _ = conn.close()
+      let _ = id_obj.close()
+      return Err(comma_airdrop::AirDropError::Timeout)
+    }
+    let slice_ms = if rem < 200L { rem } else { 200L }
+    match pump.next(mut buf, slice_ms) {
+      Ok(ev) =>
+        if ev.source == conn {
+          match ev.kind {
+            apple_network::EventKind::Ready => {
+              let fp = peer_cert_hex_from_ready(buf, ev.size)
+              if fp == "" {
+                let _ = conn.cancel(true)
+                let _ = conn.close()
+                let _ = id_obj.close()
+                return Err(comma_airdrop::AirDropError::InvalidProtocol("invalid Ready payload length: " + ev.size.to_string()))
+              }
+              let cleanup = fn() -> Unit {
+                let _ = id_obj.close()
+              }
+              return Ok(make_apple_conn_port(pump, conn, fp, stop, cleanup, on_other_event))
+            }
+            apple_network::EventKind::Error => {
+              let _ = conn.cancel(true)
+              let _ = conn.close()
+              let _ = id_obj.close()
+              return Err(map_apple_network_error(ev.error_domain, ev.error_code, "tls handshake"))
+            }
+            apple_network::EventKind::Cancelled => {
+              let _ = conn.close()
+              let _ = id_obj.close()
+              return Err(comma_airdrop::AirDropError::Cancelled)
+            }
+            _ => ()
+          }
+        } else {
+          on_other_event(ev, buf)
+        }
+      Err(apple_network::NetworkError::TimedOut) => ()
+      Err(e) => {
+        let _ = conn.cancel(true)
+        let _ = conn.close()
+        let _ = id_obj.close()
+        return Err(map_apple_net_err(e, "handshake wait"))
+      }
+    }
+  }
+  Err(comma_airdrop::AirDropError::Timeout)
+}
+
+struct PendingSrv {
+  srv_obj : apple_network::Object
+  id : String
+  flags : UInt
+  browse_ifindex : Int64
+}
+
+fn make_apple_sender_ports(
+  w : World,
+  stop : AtomicInt,
+  discovered_out : Array[comma_airdrop::DiscoveredService],
+) -> comma_airdrop::AirDropPorts {
+  let awdl_idx = detect_awdl_ifindex()
+  let mut browse_pump : Option[apple_network::Pump] = None
+  let mut browser : Option[apple_network::Object] = None
+  let ep_book : LiveEndpointBook[apple_network::Object] = LiveEndpointBook::new(awdl_idx)
+  let pending_srvs : Array[PendingSrv] = []
+  let mut buf = Bytes::new(apple_network::MAX_CHUNK)
+
+  let close_ep = fn(ep : apple_network::Object) -> Unit {
+    let _ = ep.close()
+  }
+
+  let remove_discovered_for = fn(id : String, ifindex : Int64) -> Unit {
+    let mut j = discovered_out.length() - 1
+    while j >= 0 {
+      let d_if = parse_airdrop_ifindex(discovered_out[j].interface_name)
+      if discovered_out[j].id == id && (ifindex == 0L || d_if == ifindex) {
+        let _ = discovered_out.remove(j)
+      }
+      j = j - 1
+    }
+  }
+
+  let remove_pending_srv_for = fn(id : String, ifindex : Int64) -> Unit {
+    let mut i = pending_srvs.length() - 1
+    while i >= 0 {
+      if pending_srvs[i].id == id && (ifindex == 0L || pending_srvs[i].browse_ifindex == ifindex) {
+        let p = pending_srvs.remove(i)
+        let _ = p.srv_obj.cancel(false)
+        let _ = p.srv_obj.close()
+      }
+      i = i - 1
+    }
+  }
+
+  let abort_browser_state = fn() -> Unit {
+    for p in pending_srvs {
+      let _ = p.srv_obj.cancel(false)
+      let _ = p.srv_obj.close()
+    }
+    pending_srvs.clear()
+    ep_book.mark_browser_dead(close_ep)
+  }
+
+  let handle_browse_event = fn(ev : apple_network::Event, ev_buf : Bytes, emit_srv : Bool) -> Option[comma_airdrop::DiscoveredService] {
+    let is_browser_dead = match browser {
+      Some(b) => ev.source == b && (ev.kind == apple_network::EventKind::Error || ev.kind == apple_network::EventKind::Cancelled)
+      None => false
+    }
+    if is_browser_dead {
+      abort_browser_state()
+      apply_browse_stop_to_discovered(discovered_out, true)
+      return None
+    }
+    match ev.kind {
+      apple_network::EventKind::BrowseAdded => {
+        match ev.related {
+          Some(ep) => {
+            let flags = parse_dns_txt_flags(ev_buf, ev.size)
+            match ep.service() {
+              Ok(svc) => {
+                let id = svc.name
+                let (kept, replaced_if) = ep_book.upsert(id, ep, ev.interface_index, flags, close_ep)
+                if kept {
+                  match replaced_if {
+                    Some(old_if) => remove_pending_srv_for(id, old_if)
+                    None => ()
+                  }
+                  if emit_srv {
+                    match browse_pump {
+                      Some(p) =>
+                        match p.query_srv(svc, ev.interface_index, true) {
+                          Ok(srv_obj) =>
+                            pending_srvs.push(PendingSrv::{
+                              srv_obj,
+                              id,
+                              flags,
+                              browse_ifindex: ev.interface_index,
+                            })
+                          Err(_) => ()
+                        }
+                      None => ()
+                    }
+                  }
+                }
+              }
+              Err(_) => close_ep(ep)
+            }
+          }
+          None => ()
+        }
+        None
+      }
+      apple_network::EventKind::BrowseRemoved => {
+        match ev.related {
+          Some(ep) => {
+            let rem_id = match ep.service() {
+              Ok(svc) => svc.name
+              Err(_) => ""
+            }
+            close_ep(ep)
+            if rem_id != "" {
+              ep_book.remove(rem_id, ev.interface_index, close_ep)
+              remove_pending_srv_for(rem_id, ev.interface_index)
+              remove_discovered_for(rem_id, ev.interface_index)
+            }
+          }
+          None => ()
+        }
+        None
+      }
+      apple_network::EventKind::SrvAdded => {
+        let mut idx = -1
+        let mut i = 0
+        while i < pending_srvs.length() {
+          if pending_srvs[i].srv_obj == ev.source {
+            idx = i
+            break
+          }
+          i = i + 1
+        }
+        if idx >= 0 {
+          let target = parse_dns_srv_target(ev_buf, ev.size)
+          if target != "" && ev.port > 0 {
+            let item = pending_srvs.remove(idx)
+            // Cancel and close SRV query once complete endpoint is received.
+            let _ = item.srv_obj.cancel(false)
+            let _ = item.srv_obj.close()
+            let ifindex = if ev.interface_index != 0L { ev.interface_index } else { item.browse_ifindex }
+            let svc = comma_airdrop::DiscoveredService::{
+              id: item.id,
+              host: target,
+              port: ev.port,
+              interface_name: format_airdrop_ifindex(ifindex),
+              flags: item.flags,
+            }
+            let mut found = false
+            let mut j = 0
+            while j < discovered_out.length() {
+              if discovered_out[j].id == svc.id {
+                found = true
+                let old_if = parse_airdrop_ifindex(discovered_out[j].interface_name)
+                if prefer_airdrop_route(old_if, ifindex, awdl_idx) {
+                  discovered_out[j] = svc
+                }
+                break
+              }
+              j = j + 1
+            }
+            if !found {
+              discovered_out.push(svc)
+            }
+            return Some(svc)
+          }
+        }
+        None
+      }
+      apple_network::EventKind::SrvRemoved | apple_network::EventKind::Error | apple_network::EventKind::Cancelled => {
+        let mut i = pending_srvs.length() - 1
+        while i >= 0 {
+          if pending_srvs[i].srv_obj == ev.source {
+            let item = pending_srvs.remove(i)
+            let _ = item.srv_obj.cancel(false)
+            let _ = item.srv_obj.close()
+            // Evict the failed/removed SRV's endpoint and candidate for (id, ifindex).
+            let ev_if = if ev.interface_index != 0L { ev.interface_index } else { item.browse_ifindex }
+            ep_book.remove(item.id, ev_if, close_ep)
+            remove_discovered_for(item.id, ev_if)
+          }
+          i = i - 1
+        }
+        None
+      }
+      _ => None
+    }
+  }
+
+  let ensure_browse_started = fn() -> Result[apple_network::Pump, comma_airdrop::AirDropError] {
+    if ep_book.browser_dead {
+      return Err(comma_airdrop::AirDropError::Io("AirDrop browser stopped"))
+    }
+    match browse_pump {
+      Some(p) => Ok(p)
+      None => {
+        let p = match apple_network::Pump::open() {
+          Ok(x) => x
+          Err(e) => return Err(map_apple_net_err(e, "open browse pump"))
+        }
+        let b = match p.browse(comma_airdrop::AIRDROP_SERVICE_TYPE, comma_airdrop::AIRDROP_DOMAIN, true) {
+          Ok(x) => x
+          Err(e) => {
+            let _ = p.close()
+            return Err(map_apple_net_err(e, "browse _airdrop._tcp"))
+          }
+        }
+        browse_pump = Some(p)
+        browser = Some(b)
+        Ok(p)
+      }
+    }
+  }
+
+  let resolve_live_endpoint = fn(peer_id : String, timeout_ms : Int64) -> Result[(apple_network::Pump, LiveEpEntry[apple_network::Object]), comma_airdrop::AirDropError] {
+    if ep_book.browser_dead {
+      return Err(comma_airdrop::AirDropError::Io("AirDrop browser stopped"))
+    }
+    let pump = match ensure_browse_started() {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    match ep_book.lookup(peer_id) {
+      Some(ep) => return Ok((pump, ep))
+      None => ()
+    }
+    let deadline = lan_mono_ms() + (if timeout_ms > 0L { timeout_ms } else { 5000L })
+    let mut non_awdl_grace_deadline = 0L
+    while true {
+      if stop.load() != 0 {
+        return Err(comma_airdrop::AirDropError::Cancelled)
+      }
+      if ep_book.browser_dead {
+        return Err(comma_airdrop::AirDropError::Io("AirDrop browser stopped"))
+      }
+      match ep_book.lookup(peer_id) {
+        Some(ep) => {
+          if awdl_idx <= 0L || ep.ifindex == awdl_idx {
+            return Ok((pump, ep))
+          }
+          if non_awdl_grace_deadline == 0L {
+            non_awdl_grace_deadline = lan_mono_ms() + 300L
+          } else if lan_mono_ms() >= non_awdl_grace_deadline {
+            return Ok((pump, ep))
+          }
+        }
+        None => ()
+      }
+      let now = lan_mono_ms()
+      let target_dl = if non_awdl_grace_deadline > 0L && non_awdl_grace_deadline < deadline {
+        non_awdl_grace_deadline
+      } else {
+        deadline
+      }
+      let rem = target_dl - now
+      if rem <= 0L {
+        match ep_book.lookup(peer_id) {
+          Some(ep) => return Ok((pump, ep))
+          None => return Err(comma_airdrop::AirDropError::Io("AirDrop peer endpoint not found: " + peer_id))
+        }
+      }
+      let slice_ms = if rem < 100L { rem } else { 100L }
+      match pump.next(mut buf, slice_ms) {
+        Ok(ev) => {
+          let _ = handle_browse_event(ev, buf, false)
+          if ep_book.browser_dead {
+            return Err(map_apple_network_error(ev.error_domain, ev.error_code, "browse resolve"))
+          }
+        }
+        Err(apple_network::NetworkError::TimedOut) => ()
+        Err(e) => return Err(map_apple_net_err(e, "browse resolve wait"))
+      }
+    }
+    Err(comma_airdrop::AirDropError::Timeout)
+  }
+
+  let stop_browse_fn = fn() -> Unit {
+    abort_browser_state()
+    apply_browse_stop_to_discovered(discovered_out, false)
+    match browser {
+      Some(b) => {
+        let _ = b.cancel(false)
+        let _ = b.close()
+        browser = None
+      }
+      None => ()
+    }
+    match browse_pump {
+      Some(p) => {
+        let _ = p.close()
+        browse_pump = None
+      }
+      None => ()
+    }
+  }
+
+  let browse_next_fn = fn(deadline_ms : Int64) -> Result[Option[comma_airdrop::DiscoveredService], comma_airdrop::AirDropError] {
+    if !apple_network::supported() {
+      return Err(comma_airdrop::AirDropError::Unsupported)
+    }
+    if ep_book.browser_dead {
+      return Ok(None)
+    }
+    let pump = match ensure_browse_started() {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    while true {
+      if stop.load() != 0 {
+        return Err(comma_airdrop::AirDropError::Cancelled)
+      }
+      if ep_book.browser_dead {
+        return Ok(None)
+      }
+      let rem = deadline_ms - lan_mono_ms()
+      if rem <= 0L {
+        return Ok(None)
+      }
+      let slice_ms = if rem < 200L { rem } else { 200L }
+      match pump.next(mut buf, slice_ms) {
+        Ok(ev) => {
+          match handle_browse_event(ev, buf, true) {
+            Some(svc) => return Ok(Some(svc))
+            None =>
+              if ep_book.browser_dead {
+                return Ok(None)
+              }
+          }
+        }
+        Err(apple_network::NetworkError::TimedOut) => ()
+        Err(e) => return Err(map_apple_net_err(e, "browse next"))
+      }
+    }
+    Ok(None)
+  }
+
+  let transport = comma_airdrop::TransportPort::{
+    dial: fn(svc, id, to_ms) {
+      if !apple_network::supported() {
+        return Err(comma_airdrop::AirDropError::Unsupported)
+      }
+      let (pump, live_ep) = match resolve_live_endpoint(svc.id, to_ms) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      let on_other = fn(ev : apple_network::Event, ev_buf : Bytes) -> Unit {
+        let _ = handle_browse_event(ev, ev_buf, false)
+      }
+      match dial_endpoint_with_min_tls(pump, live_ep.handle, live_ep.ifindex, id, apple_network::MinimumTls::Tls12, to_ms, stop, on_other) {
+        Ok(c) => Ok(c)
+        Err(comma_airdrop::AirDropError::PeerBadCertificate(_)) => {
+          // Re-select the currently live endpoint directly from `ep_book` before Tls12Only retry:
+          // fail immediately if the browser died or the endpoint was evicted (never redial closed
+          // handles and never block waiting for rediscovery).
+          if ep_book.browser_dead {
+            return Err(comma_airdrop::AirDropError::Io("AirDrop browser stopped before TLS 1.2 retry"))
+          }
+          let retry_pump = match browse_pump {
+            Some(p) => p
+            None =>
+              return Err(comma_airdrop::AirDropError::Io("AirDrop browse pump closed before TLS 1.2 retry"))
+          }
+          let retry_ep = match ep_book.lookup(svc.id) {
+            Some(ep) => ep
+            None =>
+              return Err(comma_airdrop::AirDropError::Io("AirDrop peer endpoint unavailable for TLS 1.2 retry"))
+          }
+          dial_endpoint_with_min_tls(retry_pump, retry_ep.handle, retry_ep.ifindex, id, apple_network::MinimumTls::Tls12Only, to_ms, stop, on_other)
+        }
+        Err(e) => Err(e)
+      }
+    },
+    advertise: fn(_id, _p, _f) { Err(comma_airdrop::AirDropError::Unsupported) },
+    unadvertise: fn() { () },
+    browse_next: browse_next_fn,
+    stop_browse: stop_browse_fn,
+  }
+  comma_airdrop::AirDropPorts::{
+    clock: apple_clock_port(w),
+    random: apple_random_port(),
+    transport,
+  }
+}
+
+// Only the listener thread calls Pump::next. Workers consume snapshots of its
+// scratch buffer and issue at most one outstanding read or write per connection.
+struct ConnMailbox {
+  events : Mutex[Array[(apple_network::Event, ImmBytes)]]
+  wake : Channel[Unit]
+  stopped : AtomicInt
+  finished : AtomicInt
+}
+
+fn ConnMailbox::new() -> ConnMailbox {
+  ConnMailbox::{
+    events: Mutex::new([]),
+    wake: Channel::new(1),
+    stopped: AtomicInt::new(0),
+    finished: AtomicInt::new(0),
+  }
+}
+
+fn ConnMailbox::post(self : ConnMailbox, ev : apple_network::Event, buf : Bytes) -> Unit {
+  match ev.kind {
+    apple_network::EventKind::Ready | apple_network::EventKind::Read |
+    apple_network::EventKind::Written | apple_network::EventKind::Error |
+    apple_network::EventKind::Cancelled => {
+      let payload = buf.slice(0, ev.size).to_imm()
+      self.events.with_lock(fn(events) { events.push((ev, payload)) })
+      let _ = self.wake.try_send(())
+    }
+    _ => ()
+  }
+}
+
+fn ConnMailbox::wait(
+  self : ConnMailbox, wanted : apple_network::EventKind, deadline : Int64,
+) -> Result[(apple_network::Event, ImmBytes), comma_airdrop::AirDropError] {
+  while self.stopped.load() == 0 {
+    let rem = deadline - lan_mono_ms()
+    if rem <= 0L {
+      return Err(comma_airdrop::AirDropError::Timeout)
+    }
+    let item = self.events.with_lock(fn(events) {
+      let mut i = 0
+      while i < events.length() {
+        let kind = events[i].0.kind
+        if kind == wanted || kind == apple_network::EventKind::Error ||
+            kind == apple_network::EventKind::Cancelled {
+          return Some(events.remove(i))
+        }
+        i = i + 1
+      }
+      None
+    })
+    match item {
+      Some((ev, payload)) =>
+        match ev.kind {
+          apple_network::EventKind::Error =>
+            return Err(map_apple_network_error(ev.error_domain, ev.error_code, "receive"))
+          apple_network::EventKind::Cancelled => return Err(comma_airdrop::AirDropError::Cancelled)
+          _ =>
+            if ev.kind == wanted {
+              return Ok((ev, payload))
+            }
+        }
+      None => { let _ = self.wake.recv_timeout(rem) }
+    }
+  }
+  Err(comma_airdrop::AirDropError::Cancelled)
+}
+
+fn make_receiver_conn_port(
+  conn : apple_network::Object, mailbox : ConnMailbox, peer : String,
+) -> comma_airdrop::ConnPort {
+  let mut eof = false
+  let mut read_in_flight = false
+  comma_airdrop::ConnPort::{
+    peer_cert_sha256: fn() { peer },
+    read: fn(max_bytes, timeout_ms) {
+      if eof {
+        return Ok(Bytes::new(0))
+      }
+      if !read_in_flight {
+        let want = if max_bytes <= 0 { 1 } else if max_bytes > apple_network::MAX_CHUNK {
+          apple_network::MAX_CHUNK
+        } else { max_bytes }
+        match conn.read(want) {
+          Ok(_) => read_in_flight = true
+          Err(e) => return Err(map_apple_net_err(e, "read"))
+        }
+      }
+      let deadline = lan_mono_ms() + (if timeout_ms > 0L { timeout_ms } else { 1L })
+      match mailbox.wait(apple_network::EventKind::Read, deadline) {
+        Ok((ev, payload)) => {
+          read_in_flight = false
+          eof = (ev.flags & 1) != 0
+          Ok(payload.to_bytes())
+        }
+        Err(e) => Err(e)
+      }
+    },
+    write: fn(data) {
+      for pair in chunk_write_bounds(data.length(), apple_network::MAX_CHUNK) {
+        let (start, end) = pair
+        if mailbox.stopped.load() != 0 {
+          return Err(comma_airdrop::AirDropError::Cancelled)
+        }
+        match conn.write(data.slice(start, end), false) {
+          Ok(_) => ()
+          Err(e) => return Err(map_apple_net_err(e, "write"))
+        }
+        match mailbox.wait(apple_network::EventKind::Written, lan_mono_ms() + WRITE_CHUNK_TIMEOUT_MS) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    },
+    close: fn() { () }, // The worker closes the native handle before it signals completion.
+  }
+}
+
+struct RxWorker {
+  conn : apple_network::Object
+  mailbox : ConnMailbox
+  thread : thread::Thread
+}
+
+fn close_receiver_connection(conn : apple_network::Object, force : Bool) -> Unit {
+  let _ = conn.cancel(force)
+  let _ = conn.close()
+}
+
+fn receive_approval(
+  link : AirDropRxLink, mailbox : ConnMailbox, offer : comma_airdrop::Offer, deadline_ms : Int64,
+) -> comma_airdrop::ApprovalDecision {
+  while link.stop.load() == 0 && mailbox.stopped.load() == 0 {
+    match link.take_decision(offer.request_id) {
+      Some(true) => return comma_airdrop::ApprovalDecision::Accept
+      Some(false) => return comma_airdrop::ApprovalDecision::Decline
+      None => ()
+    }
+    let rem = deadline_ms - lan_mono_ms()
+    if rem <= 0L {
+      return comma_airdrop::ApprovalDecision::TimedOut
+    }
+    let _ = mailbox.wake.recv_timeout(if rem < 20L { rem } else { 20L })
+  }
+  comma_airdrop::ApprovalDecision::Decline
+}
+
+fn receiver_event(tag : Int, ev : comma_airdrop::ReceiverEvent) -> NearbyEv {
+  match ev {
+    comma_airdrop::ReceiverEvent::Listening(p, svc_id) =>
+      NearbyEv::AirDropListening(tag, p, svc_id)
+    comma_airdrop::ReceiverEvent::ApprovalRequested(req_id, sender, files, link_count, links) =>
+      NearbyEv::AirDropApprovalRequested(tag, req_id, sender, files.to_imm(), link_count, links.to_imm())
+    comma_airdrop::ReceiverEvent::TransferProgress(req_id, frac, _tx, _tot, _is_send, _phase) =>
+      NearbyEv::AirDropRxProgress(tag, req_id, frac)
+    comma_airdrop::ReceiverEvent::TransferSaved(req_id, paths, complete) =>
+      NearbyEv::AirDropTransferSaved(tag, req_id, paths.to_imm(), complete)
+    comma_airdrop::ReceiverEvent::TransferWarning(req_id, msg) =>
+      NearbyEv::AirDropTransferWarning(tag, req_id, msg)
+    comma_airdrop::ReceiverEvent::TransferFailed(req_id, msg) =>
+      NearbyEv::AirDropTransferFailed(tag, req_id, msg)
+    comma_airdrop::ReceiverEvent::Error(msg) =>
+      NearbyEv::AirDropRxError(tag, msg)
+  }
+}
+
+fn drain_receiver_events(
+  events : Mutex[Array[NearbyEv]],
+  emit : (NearbyEv) -> Unit,
+) -> Unit {
+  let pending = events.replace_with(fn(xs) { ([], xs) })
+  for ev in pending {
+    emit(ev)
+  }
+}
+
+fn make_receiver(
+  config : comma_airdrop::ReceiverConfig, approvals : comma_airdrop::ReceiverApprovals,
+  bound_port : Int, epoch_offset_ms : Int64,
+) -> comma_airdrop::AirDropReceiver {
+  let ports = comma_airdrop::AirDropPorts::{
+    clock: comma_airdrop::ClockPort::{
+      now_ms: fn() { lan_mono_ms() },
+      unix_sec: fn() { (epoch_offset_ms + lan_mono_ms()) / 1000L },
+    },
+    random: apple_random_port(),
+    transport: comma_airdrop::TransportPort::{
+      dial: fn(_s, _id, _to) { Err(comma_airdrop::AirDropError::Unsupported) },
+      advertise: fn(_id, _p, _f) { Ok(bound_port) },
+      unadvertise: fn() { () },
+      browse_next: fn(_dl) { Ok(None) },
+      stop_browse: fn() { () },
+    },
+  }
+  comma_airdrop::AirDropReceiver::with_approvals(config, ports, approvals)
+}
+
+///| Run the in-process AirDrop receiver on `NearbyLane::Receive` until `link.stop` is set or fatal error.
+pub fn run_airdrop_receive(
+  w : World,
+  tag : Int,
+  name : String,
+  recv_dir : String,
+  id_dir : String,
+  link : AirDropRxLink,
+  emit : (NearbyEv) -> Unit,
+) -> Unit {
+  if !apple_network::supported() {
+    emit(NearbyEv::AirDropRxEnded(tag, false, "AirDrop requires macOS."))
+    return
+  }
+  let _ = fs_ops::mkdir_p(recv_dir, 448)
+  let _ = fs_ops::mkdir_p(id_dir, 448)
+  let clk = apple_clock_port(w)
+  let rnd = apple_random_port()
+  let identity = match comma_airdrop::load_or_create_identity(id_dir, name, clk, rnd) {
+    Ok(id) => id
+    Err(e) => {
+      emit(NearbyEv::AirDropRxEnded(tag, false, e.to_string()))
+      return
+    }
+  }
+  let service_id = if identity.cert_sha256.length() >= 12 {
+    identity.cert_sha256.slice(0, 12)
+  } else {
+    os_random_hex(6)
+  }
+  let pump = match apple_network::Pump::open() {
+    Ok(p) => p
+    Err(e) => {
+      emit(NearbyEv::AirDropRxEnded(tag, false, map_apple_net_err(e, "open receiver pump").to_string()))
+      return
+    }
+  }
+  let id_obj = match pump.identity(identity.cert_der, identity.x963_private_key, apple_network::KeyFormat::P256X963) {
+    Ok(o) => o
+    Err(e) => {
+      let _ = pump.close()
+      emit(NearbyEv::AirDropRxEnded(tag, false, map_apple_net_err(e, "load receiver identity").to_string()))
+      return
+    }
+  }
+  let svc = apple_network::Service::{
+    name: service_id,
+    service_type: comma_airdrop::AIRDROP_SERVICE_TYPE,
+    domain: comma_airdrop::AIRDROP_DOMAIN,
+  }
+  let txt = encode_dns_txt_flags(comma_airdrop::AIRDROP_FLAGS_DEFAULT)
+  let listener = match pump.listen(
+    id_obj,
+    apple_network::Trust::NoClientAuth,
+    apple_network::MinimumTls::Tls12,
+    0,
+    true,
+    Some(svc),
+    txt,
+  ) {
+    Ok(l) => l
+    Err(e) => {
+      let _ = id_obj.close()
+      let _ = pump.close()
+      emit(NearbyEv::AirDropRxEnded(tag, false, map_apple_net_err(e, "listen _airdrop._tcp").to_string()))
+      return
+    }
+  }
+
+  let mut buf = Bytes::new(apple_network::MAX_CHUNK)
+  let mut bound_port = 0
+  let mut start_err = ""
+  let ready_deadline = lan_mono_ms() + 8000L
+  while bound_port == 0 && start_err == "" {
+    if link.stop.load() != 0 {
+      break
+    }
+    let rem = ready_deadline - lan_mono_ms()
+    if rem <= 0L {
+      start_err = "AirDrop listener did not become ready within 8 seconds."
+      break
+    }
+    let slice_ms = if rem < 200L { rem } else { 200L }
+    match pump.next(mut buf, slice_ms) {
+      Ok(ev) =>
+        if ev.source == listener {
+          match ev.kind {
+            apple_network::EventKind::Ready => bound_port = ev.port
+            apple_network::EventKind::Accepted =>
+              match ev.related {
+                Some(conn) => close_receiver_connection(conn, true)
+                None => ()
+              }
+            apple_network::EventKind::Error =>
+              start_err = map_apple_network_error(ev.error_domain, ev.error_code, "listener").to_string()
+            apple_network::EventKind::Cancelled =>
+              start_err = "AirDrop listener cancelled."
+            _ => ()
+          }
+        }
+      Err(apple_network::NetworkError::TimedOut) | Err(apple_network::NetworkError::Woken) => ()
+      Err(e) => start_err = map_apple_net_err(e, "listener ready").to_string()
+    }
+  }
+  if bound_port <= 0 || link.stop.load() != 0 {
+    let _ = listener.cancel(true)
+    let _ = listener.close()
+    let _ = id_obj.close()
+    let _ = pump.close()
+    emit(NearbyEv::AirDropRxEnded(tag, link.stop.load() != 0, start_err))
+    return
+  }
+
+  emit(NearbyEv::AirDropListening(tag, bound_port, service_id))
+
+  let bound = bound_port
+  let config = comma_airdrop::ReceiverConfig::default(name, recv_dir, id_dir)
+  let approvals = comma_airdrop::ReceiverApprovals::new(config.transfer_timeout_ms)
+  let events : Mutex[Array[NearbyEv]] = Mutex::new([])
+  let epoch_offset_ms = clock_now_ms(w) - lan_mono_ms()
+
+  let workers : Array[RxWorker] = []
+  let mut fatal_err = ""
+  while link.stop.load() == 0 {
+    let mut i = workers.length() - 1
+    while i >= 0 {
+      let worker = workers[i]
+      if worker.mailbox.finished.load() != 0 {
+        worker.thread.join()
+        let _ = workers.remove(i)
+      }
+      i = i - 1
+    }
+    drain_receiver_events(events, emit)
+
+    let wait_ms = if workers.length() == 0 { 200L } else { 20L }
+    match pump.next(mut buf, wait_ms) {
+      Ok(ev) =>
+        if ev.source == listener {
+          match ev.kind {
+            apple_network::EventKind::Accepted =>
+              match ev.related {
+                None => ()
+                Some(conn) => {
+                  if workers.length() >= 4 {
+                    close_receiver_connection(conn, true)
+                    continue
+                  }
+                  let mailbox = ConnMailbox::new()
+                  let deadline = lan_mono_ms() + HANDSHAKE_TIMEOUT_MS
+                  match thread::start(fn() {
+                    match mailbox.wait(apple_network::EventKind::Ready, deadline) {
+                      Ok((ready, payload)) => {
+                        let peer = peer_identity_from_ready(payload.to_bytes(), ready.size)
+                        if peer != "" {
+                          let rx = make_receiver(config, approvals, bound, epoch_offset_ms)
+                          rx.handle_connection(
+                            make_receiver_conn_port(conn, mailbox, peer),
+                            fn(offer, deadline_ms) { receive_approval(link, mailbox, offer, deadline_ms) },
+                            fn(ev) { events.with_lock(fn(xs) { xs.push(receiver_event(tag, ev)) }) },
+                          )
+                        }
+                        close_receiver_connection(conn, peer == "" || mailbox.stopped.load() != 0)
+                      }
+                      Err(_) => close_receiver_connection(conn, true)
+                    }
+                    mailbox.finished.store(1)
+                  }) {
+                    Ok(worker) => workers.push(RxWorker::{ conn, mailbox, thread: worker })
+                    Err(e) => {
+                      close_receiver_connection(conn, true)
+                      emit(NearbyEv::AirDropRxError(tag, "Start AirDrop connection worker: " + e.to_string()))
+                    }
+                  }
+                }
+              }
+            apple_network::EventKind::Error => {
+              fatal_err = map_apple_network_error(ev.error_domain, ev.error_code, "listener").to_string()
+              break
+            }
+            apple_network::EventKind::Cancelled => {
+              fatal_err = "AirDrop listener cancelled."
+              break
+            }
+            _ => ()
+          }
+        } else {
+          for worker in workers {
+            if worker.conn == ev.source {
+              worker.mailbox.post(ev, buf)
+              break
+            }
+          }
+        }
+      Err(apple_network::NetworkError::TimedOut) | Err(apple_network::NetworkError::Woken) => ()
+      Err(e) => {
+        fatal_err = map_apple_net_err(e, "accept").to_string()
+        break
+      }
+    }
+  }
+
+  for worker in workers {
+    worker.mailbox.stopped.store(1)
+    worker.mailbox.wake.close()
+  }
+  for worker in workers {
+    worker.thread.join()
+  }
+  drain_receiver_events(events, emit)
+  let _ = listener.cancel(true)
+  let _ = listener.close()
+  let _ = id_obj.close()
+  let _ = pump.close()
+  emit(NearbyEv::AirDropRxEnded(tag, link.stop.load() != 0, fatal_err))
+}
+
+///| Run an in-process AirDrop scan on `NearbyLane::Send`.
+pub fn run_airdrop_find(
+  w : World,
+  tag : Int,
+  sender_name : String,
+  link : ChildLink,
+  emit : (NearbyEv) -> Unit,
+) -> Unit {
+  if !apple_network::supported() {
+    emit(NearbyEv::AirDropTxEnded(tag, false, "AirDrop requires macOS."))
+    return
+  }
+  let discovered : Array[comma_airdrop::DiscoveredService] = []
+  let ports = make_apple_sender_ports(w, link.stop, discovered)
+  let identity = match comma_airdrop::generate_ephemeral_identity(sender_name, ports.clock, ports.random) {
+    Ok(id) => id
+    Err(e) => {
+      emit(NearbyEv::AirDropTxEnded(tag, false, e.to_string()))
+      return
+    }
+  }
+  let sender_id = if identity.cert_sha256.length() >= 12 {
+    identity.cert_sha256.slice(0, 12)
+  } else {
+    os_random_hex(6)
+  }
+  let sender = comma_airdrop::AirDropSender::new(
+    comma_airdrop::SenderConfig::default(sender_name, sender_id),
+    ports,
+    identity,
+  )
+  let (peers, truncated) = sender.find(fn(ev : comma_airdrop::SenderEvent) -> Unit {
+    match ev {
+      comma_airdrop::SenderEvent::Peer(p) => emit(NearbyEv::AirDropPeer(tag, p))
+      comma_airdrop::SenderEvent::ScanCompleted(count, trunc) => emit(NearbyEv::AirDropScanCompleted(tag, count, trunc))
+      comma_airdrop::SenderEvent::Progress(msg) => emit(NearbyEv::AirDropTxProgress(tag, msg))
+      _ => ()
+    }
+  })
+  let _ = peers
+  let _ = truncated
+  cache_airdrop_services(discovered)
+  emit(NearbyEv::AirDropTxEnded(tag, link.stop.load() == 0, if link.stop.load() != 0 { "cancelled" } else { "" }))
+}
+
+///| Run an in-process AirDrop URL send on `NearbyLane::Send`.
+pub fn run_airdrop_send_url(
+  w : World,
+  tag : Int,
+  sender_name : String,
+  peer_id : String,
+  url : String,
+  temp_dir : String,
+  link : ChildLink,
+  emit : (NearbyEv) -> Unit,
+) -> Unit {
+  if !apple_network::supported() {
+    emit(NearbyEv::AirDropTxEnded(tag, false, "AirDrop requires macOS."))
+    return
+  }
+  let svc = match lookup_cached_airdrop_service(peer_id) {
+    Some(s) => s
+    None =>
+      comma_airdrop::DiscoveredService::{
+        id: peer_id,
+        host: "",
+        port: 0,
+        interface_name: "",
+        flags: 0U,
+      }
+  }
+  let discovered : Array[comma_airdrop::DiscoveredService] = []
+  let ports = make_apple_sender_ports(w, link.stop, discovered)
+  let identity = match comma_airdrop::generate_ephemeral_identity(sender_name, ports.clock, ports.random) {
+    Ok(id) => id
+    Err(e) => {
+      emit(NearbyEv::AirDropTxEnded(tag, false, e.to_string()))
+      return
+    }
+  }
+  let sender_id = if identity.cert_sha256.length() >= 12 {
+    identity.cert_sha256.slice(0, 12)
+  } else {
+    os_random_hex(6)
+  }
+  let sender = comma_airdrop::AirDropSender::new(
+    comma_airdrop::SenderConfig::default(sender_name, sender_id),
+    ports,
+    identity,
+  )
+  let res = sender.send_url(svc, url, temp_dir, fn(ev : comma_airdrop::SenderEvent) -> Unit {
+    match ev {
+      comma_airdrop::SenderEvent::Progress(msg) => emit(NearbyEv::AirDropTxProgress(tag, msg))
+      comma_airdrop::SenderEvent::TransferProgress(frac, sent, total) =>
+        emit(NearbyEv::AirDropTxTransfer(tag, peer_id, "uploading", sent, total, frac))
+      comma_airdrop::SenderEvent::SendCompleted(pid) => emit(NearbyEv::AirDropSendCompleted(tag, pid))
+      comma_airdrop::SenderEvent::OperationFailed(msg) => emit(NearbyEv::AirDropTxProgress(tag, msg))
+      _ => ()
+    }
+  })
+  (ports.transport.stop_browse)()
+  match res {
+    Ok(_) => emit(NearbyEv::AirDropTxEnded(tag, true, ""))
+    Err(e) => emit(NearbyEv::AirDropTxEnded(tag, false, e.to_string()))
+  }
+}
+
+///| Run an in-process AirDrop file send on `NearbyLane::Send`.
+pub fn run_airdrop_send_files(
+  w : World,
+  tag : Int,
+  sender_name : String,
+  peer_id : String,
+  files : Array[String],
+  temp_dir : String,
+  link : ChildLink,
+  emit : (NearbyEv) -> Unit,
+) -> Unit {
+  if !apple_network::supported() {
+    emit(NearbyEv::AirDropTxEnded(tag, false, "AirDrop requires macOS."))
+    return
+  }
+  let svc = match lookup_cached_airdrop_service(peer_id) {
+    Some(s) => s
+    None =>
+      comma_airdrop::DiscoveredService::{
+        id: peer_id,
+        host: "",
+        port: 0,
+        interface_name: "",
+        flags: 0U,
+      }
+  }
+  let discovered : Array[comma_airdrop::DiscoveredService] = []
+  let ports = make_apple_sender_ports(w, link.stop, discovered)
+  let identity = match comma_airdrop::generate_ephemeral_identity(sender_name, ports.clock, ports.random) {
+    Ok(id) => id
+    Err(e) => {
+      emit(NearbyEv::AirDropTxEnded(tag, false, e.to_string()))
+      return
+    }
+  }
+  let sender_id = if identity.cert_sha256.length() >= 12 {
+    identity.cert_sha256.slice(0, 12)
+  } else {
+    os_random_hex(6)
+  }
+  let sender = comma_airdrop::AirDropSender::new(
+    comma_airdrop::SenderConfig::default(sender_name, sender_id),
+    ports,
+    identity,
+  )
+  let res = sender.send_files(svc, files, temp_dir, fn(ev : comma_airdrop::SenderEvent) -> Unit {
+    match ev {
+      comma_airdrop::SenderEvent::Progress(msg) => emit(NearbyEv::AirDropTxProgress(tag, msg))
+      comma_airdrop::SenderEvent::TransferProgress(frac, sent, total) =>
+        emit(NearbyEv::AirDropTxTransfer(tag, peer_id, "uploading", sent, total, frac))
+      comma_airdrop::SenderEvent::SendCompleted(pid) => emit(NearbyEv::AirDropSendCompleted(tag, pid))
+      comma_airdrop::SenderEvent::OperationFailed(msg) => emit(NearbyEv::AirDropTxProgress(tag, msg))
+      _ => ()
+    }
+  })
+  (ports.transport.stop_browse)()
+  match res {
+    Ok(_) => emit(NearbyEv::AirDropTxEnded(tag, true, ""))
+    Err(e) => emit(NearbyEv::AirDropTxEnded(tag, false, e.to_string()))
+  }
+}

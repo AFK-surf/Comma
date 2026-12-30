@@ -1,0 +1,502 @@
+// Thin bridge between Salix WebSocket connections (`instances.pion`) and `StationMeshTransport` + `SalixRelayHub`.
+// Invariants: single Mutex guards hub+senders (no blocking I/O under lock); unique `active_gen` per connection;
+// lazy transport start only on first valid facts with `allow_start`; 128 KiB unwritten budget drop on slow links;
+// idle auto-stop (500ms default) releases UDP + transport owner while keeping active WS routes intact.
+
+import "base_codec"
+import "host_runtime"
+import "json"
+import "station_mesh"
+import "thread"
+
+pub let RELAY_UNWRITTEN_BYTES : Int = 128 * 1024
+pub let BRIDGE_IDLE_STOP_MS : Int64 = 500L
+let SALIX_OUT_CH_CAP : Int = 64
+
+/// Send-safe outbound queue handle for one attached Salix WebSocket connection (`via_id = active_gen`).
+/// Connection loop drains `out_q` and decrements `unwritten` by `frame.length()` after each write.
+pub struct SalixRelaySender {
+  pub unwritten : AtomicInt
+  pub out_q : Mutex[Array[ImmBytes]]
+  pub waker : Option[Mutex[Option[WsWaker]]]
+}
+
+pub fn salix_relay_sender_new(
+  unwritten : AtomicInt,
+  out_q : Mutex[Array[ImmBytes]],
+  waker : Option[Mutex[Option[WsWaker]]],
+) -> SalixRelaySender {
+  SalixRelaySender::{ unwritten, out_q, waker }
+}
+
+/// Send-safe atomic facts replacement entry (`None` revokes `via_gen`).
+pub struct BridgeFactsOpEntry {
+  pub via_gen : Int64
+  pub raw_facts_json : Option[String]
+}
+
+struct SalixBridgeState {
+  hub : station_mesh::SalixRelayHub
+  senders : Map[Int64, SalixRelaySender]
+  mut transport : Option[station_mesh::StationMeshTransport]
+  mut salix_out_ch : Option[Channel[(String, ImmBytes)]]
+  mut pump_thread : Option[thread::Thread]
+  mut transport_gen : Int64
+  retiring_threads : Array[thread::Thread]
+  mut starting : Bool
+  pending_drops : Array[Int64]
+  mut closed : Bool
+}
+
+pub struct SalixMeshBridge {
+  mu : Mutex[SalixBridgeState]
+  start_mu : Mutex[Unit]
+  dropped_budget : AtomicInt
+  drop_run_calls : AtomicInt
+  looks : Bool
+  idle_stop_ms : Int64
+  http_ctx : StationMeshHttpContext
+}
+
+pub fn salix_mesh_bridge_new_with_context(
+  endpoint_id : String,
+  looks : Bool,
+  idle_stop_ms : Int64,
+  http_ctx : StationMeshHttpContext,
+) -> SalixMeshBridge {
+  SalixMeshBridge::{
+    mu: Mutex::new(SalixBridgeState::{
+      hub: station_mesh::SalixRelayHub::new(endpoint_id),
+      senders: Map::new(),
+      transport: None,
+      salix_out_ch: None,
+      pump_thread: None,
+      transport_gen: 0L,
+      retiring_threads: [],
+      starting: false,
+      pending_drops: [],
+      closed: false,
+    }),
+    start_mu: Mutex::new(()),
+    dropped_budget: AtomicInt::new(0),
+    drop_run_calls: AtomicInt::new(0),
+    looks,
+    idle_stop_ms: if idle_stop_ms >= 0L { idle_stop_ms } else { BRIDGE_IDLE_STOP_MS },
+    http_ctx,
+  }
+}
+
+pub fn salix_mesh_bridge_new_with_idle(endpoint_id : String, looks : Bool, idle_stop_ms : Int64) -> SalixMeshBridge {
+  salix_mesh_bridge_new_with_context(endpoint_id, looks, idle_stop_ms, station_mesh_http_context_empty())
+}
+
+pub fn salix_mesh_bridge_new(endpoint_id : String, looks : Bool) -> SalixMeshBridge {
+  salix_mesh_bridge_new_with_idle(endpoint_id, looks, BRIDGE_IDLE_STOP_MS)
+}
+
+pub fn json_value_to_base_codec(v : json::JsonValue) -> base_codec::Json {
+  match base_codec::json_parse(host_runtime::stringify_ecma_json(v)) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+  }
+}
+
+fn hex_nibble_lower(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { -1 }
+}
+
+fn decode_hex_32(hex : String) -> Option[Bytes] {
+  if hex.length() != 64 { return None }
+  let out = Bytes::new(32)
+  let mut i = 0
+  while i < 32 {
+    let hi = hex_nibble_lower(hex.code_unit_at(i * 2))
+    let lo = hex_nibble_lower(hex.code_unit_at(i * 2 + 1))
+    if hi < 0 || lo < 0 { return None }
+    out[i] = ((hi << 4) | lo).to_byte()
+    i = i + 1
+  }
+  Some(out)
+}
+
+fn parse_bridge_entries(entries : ImmArray[BridgeFactsOpEntry], host : Option[String]) -> (Array[station_mesh::TransportFactsEntry], Bool) {
+  let out : Array[station_mesh::TransportFactsEntry] = []
+  let mut has_valid = false
+  for e in entries {
+    let parsed = match e.raw_facts_json {
+      Some(txt) =>
+      match base_codec::json_parse(txt) {
+        base_codec::JsonParseResult::Ok(j) => station_mesh::parse_device_mesh_facts(j)
+        base_codec::JsonParseResult::Err(_) => None
+      }
+      None => None
+    }
+    if parsed.is_some() { has_valid = true }
+    out.push(station_mesh::TransportFactsEntry::{ run_id: e.via_gen, facts: parsed, host })
+  }
+  (out, has_valid)
+}
+
+pub fn SalixMeshBridge::attach(self : SalixMeshBridge, via_id : Int64, sender : SalixRelaySender) -> Unit {
+  self.mu.with_lock(fn(st) {
+    if !st.closed {
+      st.hub.attach(via_id)
+      st.senders.set(via_id, sender)
+    }
+  })
+}
+
+/// Pure route detachment: removes `via_id` from `SalixRelayHub` and `senders` without touching transport.
+pub fn SalixMeshBridge::detach_route(self : SalixMeshBridge, via_id : Int64) -> Unit {
+  self.mu.with_lock(fn(st) {
+    st.hub.detach(via_id)
+    let _ = st.senders.remove(via_id)
+  })
+}
+
+/// Transition `via_id`'s admission run into `GRACE_MS` on the running transport (or defer if `starting`).
+pub fn SalixMeshBridge::drop_run(self : SalixMeshBridge, via_id : Int64) -> Unit {
+  let tr = self.mu.with_lock(fn(st) {
+    match st.transport {
+      Some(t) => Some(t)
+      None => {
+        if st.starting && !st.pending_drops.contains(via_id) {
+          st.pending_drops.push(via_id)
+        }
+        None
+      }
+    }
+  })
+  match tr {
+    Some(t) => {
+      if t.drop_run(via_id, station_mesh::GRACE_MS) {
+        let _ = self.drop_run_calls.fetch_add(1)
+      }
+    }
+    None => ()
+  }
+}
+
+pub fn SalixMeshBridge::detach(self : SalixMeshBridge, via_id : Int64) -> Unit {
+  self.detach_route(via_id)
+  self.drop_run(via_id)
+}
+
+pub fn SalixMeshBridge::incoming(self : SalixMeshBridge, from_peer : String, data : Bytes, via_id : Int64) -> Bool {
+  let (closed, tr) = self.mu.with_lock(fn(st) {
+    if st.closed {
+      (true, None)
+    } else {
+      let _ = st.hub.incoming(from_peer, data, via_id)
+      (false, st.transport)
+    }
+  })
+  if closed { return false }
+  match tr {
+    Some(t) => t.salix_in(from_peer, data)
+    None => false
+  }
+}
+
+pub fn SalixMeshBridge::incoming_raw_peer(self : SalixMeshBridge, peer_bytes : Bytes, data : Bytes, via_id : Int64) -> Bool {
+  if peer_bytes.length() != host_runtime::RELAY_PEER_LEN { return false }
+  self.incoming(bytes_to_hex_lower(peer_bytes), data, via_id)
+}
+
+pub fn SalixMeshBridge::dispatch_outbound(self : SalixMeshBridge, peer_hex : String, data : Bytes) -> Unit {
+  let peer_bytes = match decode_hex_32(peer_hex) { Some(b) => b; None => return }
+  let frame = match host_runtime::encode_relay(peer_bytes, data) { Ok(f) => f; Err(_) => return }
+  let targets : ImmArray[SalixRelaySender] = self.mu.with_lock(fn(st) {
+    let out : Array[SalixRelaySender] = []
+    if st.closed { return out.to_imm() }
+    for msg in st.hub.outgoing(peer_hex, Bytes::new(0)) {
+      match st.senders.get(msg.via_id) { Some(s) => out.push(s); None => () }
+    }
+    out.to_imm()
+  })
+  if targets.length() == 0 { return }
+  let frame_imm = frame.to_imm()
+  let size = frame.length()
+  for sender in targets {
+    let prev = sender.unwritten.fetch_add(size)
+    if prev + size > RELAY_UNWRITTEN_BYTES {
+      let _ = sender.unwritten.fetch_add(-size)
+      let _ = self.dropped_budget.fetch_add(1)
+    } else {
+      sender.out_q.with_lock(fn(q) { q.push(frame_imm) })
+      match sender.waker { Some(wk) => wake_outbound_queue(wk); None => () }
+    }
+  }
+}
+
+/// Atomically apply a batch of facts updates/removals via `StationMeshTransport::replace_facts`.
+/// If the previous transport idle-stopped, reaps its retiring thread and restarts cleanly.
+pub fn SalixMeshBridge::mesh_replace(
+  self : SalixMeshBridge,
+  w : World,
+  skey : StationKey,
+  entries : ImmArray[BridgeFactsOpEntry],
+  host : Option[String],
+  allow_start : Bool,
+) -> Result[Bool, String] {
+  let (parsed_entries, has_valid) = parse_bridge_entries(entries, host)
+  let (closed, existing_tr) = self.mu.with_lock(fn(st) { (st.closed, st.transport) })
+  if closed { return Ok(false) }
+  match existing_tr {
+    Some(tr) => if tr.replace_facts_sync(parsed_entries, remove_others=false) { return Ok(true) }
+    None => ()
+  }
+  if !allow_start || !has_valid { return Ok(false) }
+  self.start_mu.with_lock(fn(_) {
+    let (closed2, live_tr, stale_tr, stale_ch, stale_th, retiring) = self.mu.with_lock(fn(st) {
+      let ret = st.retiring_threads.to_imm()
+      st.retiring_threads.clear()
+      if st.closed {
+        (true, None, None, None, None, ret)
+      } else {
+        match st.transport {
+          Some(t) if !t.is_stopped() => (false, Some(t), None, None, None, ret)
+          Some(t) => {
+            let c = st.salix_out_ch
+            let p = st.pump_thread
+            st.transport = None
+            st.salix_out_ch = None
+            st.pump_thread = None
+            (false, None, Some(t), c, p, ret)
+          }
+          None => (false, None, None, None, None, ret)
+        }
+      }
+    })
+    match stale_ch { Some(c) => c.close(); None => () }
+    match stale_tr { Some(t) => t.stop(); None => () }
+    match stale_th { Some(p) => p.join(); None => () }
+    for rth in retiring { rth.join() }
+    if closed2 { return Ok(false) }
+    match live_tr {
+      Some(tr) => {
+        if tr.replace_facts_sync(parsed_entries, remove_others=false) {
+          return Ok(true)
+        }
+        // `live_tr` idle-stopped concurrently before applying `parsed_entries`: reap it completely before starting a fresh generation.
+        let (closed3, old_tr, old_ch, old_th, ret3) = self.mu.with_lock(fn(st) {
+          let r = st.retiring_threads.to_imm()
+          st.retiring_threads.clear()
+          let t = st.transport
+          let c = st.salix_out_ch
+          let p = st.pump_thread
+          st.transport = None
+          st.salix_out_ch = None
+          st.pump_thread = None
+          (st.closed, t, c, p, r)
+        })
+        match old_ch { Some(c) => c.close(); None => () }
+        match old_tr { Some(t) => t.stop(); None => () }
+        match old_th { Some(p) => p.join(); None => () }
+        for rth in ret3 { rth.join() }
+        if closed3 { return Ok(false) }
+      }
+      None => ()
+    }
+    let my_gen = self.mu.with_lock(fn(st) {
+      st.starting = true
+      st.pending_drops.clear()
+      st.transport_gen = st.transport_gen + 1L
+      st.transport_gen
+    })
+    let salix_out_ch : Channel[(String, ImmBytes)] = Channel::new(SALIX_OUT_CH_CAP)
+    let ready_ch : Channel[Result[station_mesh::StationMeshTransport, String]] = Channel::new(1)
+    let published_ch : Channel[Unit] = Channel::new(1)
+    let (seed_imm, looks, idle_ms, bridge_ref, w_bg, host_bg, http_ctx_bg) = (
+      skey.seed,
+      self.looks,
+      self.idle_stop_ms,
+      self,
+      w,
+      host,
+      self.http_ctx,
+    )
+    let pump_job = fn() {
+      let mut started_ok = false
+      scope(w_bg, fn(s : Scope) -> Unit {
+        let (init_entries, _) = parse_bridge_entries(entries, host_bg)
+        let relays : Array[String] = []
+        let mut rpol = ""
+        let mut all_relay_first = true
+        let mut valid_count = 0
+        for e in init_entries {
+          match e.facts {
+            Some(f) => {
+              valid_count = valid_count + 1
+              for u in f.relay_urls {
+                if !relays.contains(u) { relays.push(u) }
+              }
+              if f.route_policy != Some("relay-first") { all_relay_first = false }
+            }
+            None => ()
+          }
+        }
+        if valid_count > 0 && all_relay_first { rpol = "relay-first" }
+        let cfg = station_mesh::TransportConfig::{
+          ..station_mesh::TransportConfig::for_device_mesh(seed_imm.to_bytes()),
+          relay_urls: relays,
+          salix_relay: true,
+          route_policy: rpol,
+          looks,
+          initial_facts: init_entries,
+          pre_allowlist_prefixes: ["/screens"],
+          salix_out_ch: Some(salix_out_ch),
+          idle_stop_ms: idle_ms,
+        }
+        match station_mesh::StationMeshTransport::start(w_bg, s, cfg) {
+          Ok(tr) => {
+            started_ok = true
+            spawn(s, fn() -> Unit {
+              run_station_mesh_http_loop(w_bg, tr, http_ctx_bg)
+            })
+            let _ = ready_ch.try_send(Ok(tr))
+            ready_ch.close()
+            while true {
+              match salix_out_ch.recv() {
+                Some((peer_hex, data_imm)) => bridge_ref.dispatch_outbound(peer_hex, data_imm.to_bytes())
+                None => break
+              }
+            }
+          }
+          Err(e) => { let _ = ready_ch.try_send(Err(e.message)); ready_ch.close() }
+        }
+      })
+      if started_ok {
+        let _ = published_ch.recv()
+        bridge_ref.mu.with_lock(fn(st) {
+          if st.transport_gen == my_gen {
+            st.transport = None
+            st.salix_out_ch = None
+            match st.pump_thread {
+              Some(th) => {
+                st.retiring_threads.push(th)
+                st.pump_thread = None
+              }
+              None => ()
+            }
+          }
+        })
+      }
+    }
+    let th = match thread::start(move pump_job) {
+      Ok(t) => t
+      Err(e) => {
+        self.mu.with_lock(fn(st) { st.starting = false; st.pending_drops.clear() })
+        published_ch.close()
+        salix_out_ch.close()
+        return Err("spawn salix relay pump failed: " + e.to_string())
+      }
+    }
+    match ready_ch.recv() {
+      Some(Ok(tr)) => {
+        let (raced, drops) = self.mu.with_lock(fn(st) {
+          st.starting = false
+          let pending = st.pending_drops.to_imm()
+          st.pending_drops.clear()
+          if st.closed { (true, pending) } else {
+            st.transport = Some(tr)
+            st.salix_out_ch = Some(salix_out_ch)
+            st.pump_thread = Some(th)
+            (false, pending)
+          }
+        })
+        published_ch.close()
+        if raced { salix_out_ch.close(); tr.stop(); th.join(); return Ok(false) }
+        for drop_id in drops {
+          if tr.drop_run(drop_id, station_mesh::GRACE_MS) {
+            let _ = self.drop_run_calls.fetch_add(1)
+          }
+        }
+        Ok(true)
+      }
+      Some(Err(msg)) => {
+        self.mu.with_lock(fn(st) { st.starting = false; st.pending_drops.clear() })
+        published_ch.close()
+        salix_out_ch.close()
+        th.join()
+        Err(msg)
+      }
+      None => {
+        self.mu.with_lock(fn(st) { st.starting = false; st.pending_drops.clear() })
+        published_ch.close()
+        salix_out_ch.close()
+        th.join()
+        Err("salix relay transport exited before ready")
+      }
+    }
+  })
+}
+
+pub fn SalixMeshBridge::mesh_told(
+  self : SalixMeshBridge,
+  w : World,
+  skey : StationKey,
+  via_id : Int64,
+  raw_facts : base_codec::Json,
+  host : Option[String],
+  allow_start : Bool,
+) -> Result[Bool, String] {
+  let raw_opt = match raw_facts { base_codec::Json::Null => None; _ => Some(base_codec::json_stringify(raw_facts)) }
+  self.mesh_replace(w, skey, [BridgeFactsOpEntry::{ via_gen: via_id, raw_facts_json: raw_opt }].to_imm(), host, allow_start)
+}
+
+pub fn SalixMeshBridge::is_transport_started(self : SalixMeshBridge) -> Bool {
+  self.mu.with_lock(fn(st) {
+    match st.transport { Some(t) => !t.is_stopped(); None => false }
+  })
+}
+
+pub fn SalixMeshBridge::snapshot(self : SalixMeshBridge) -> Option[station_mesh::TransportSnapshot] {
+  match self.mu.with_lock(fn(st) { st.transport }) { Some(t) => t.snapshot(); None => None }
+}
+
+fn SalixMeshBridge::active_transport_for_test(self : SalixMeshBridge) -> Option[station_mesh::StationMeshTransport] {
+  self.mu.with_lock(fn(st) { st.transport })
+}
+
+pub fn SalixMeshBridge::route_for(self : SalixMeshBridge, peer : String) -> Option[Int64] {
+  self.mu.with_lock(fn(st) { st.hub.route_for(peer) })
+}
+
+pub fn SalixMeshBridge::attached_count(self : SalixMeshBridge) -> Int {
+  self.mu.with_lock(fn(st) { st.hub.attached_count() })
+}
+
+pub fn SalixMeshBridge::dropped_budget_count(self : SalixMeshBridge) -> Int { self.dropped_budget.load() }
+
+pub fn SalixMeshBridge::drop_run_count(self : SalixMeshBridge) -> Int { self.drop_run_calls.load() }
+
+/// Stop the active transport and join its pump + retiring threads while keeping `hub` and `senders` intact.
+pub fn SalixMeshBridge::stop_transport(self : SalixMeshBridge) -> Unit {
+  let (tr, out_ch, th, retiring) = self.start_mu.with_lock(fn(_) {
+    self.mu.with_lock(fn(st) {
+      let ret = st.retiring_threads.to_imm()
+      st.retiring_threads.clear()
+      st.pending_drops.clear()
+      let res = (st.transport, st.salix_out_ch, st.pump_thread, ret)
+      st.transport = None
+      st.salix_out_ch = None
+      st.pump_thread = None
+      res
+    })
+  })
+  match out_ch { Some(c) => c.close(); None => () }
+  match tr { Some(t) => t.stop(); None => () }
+  match th { Some(p) => p.join(); None => () }
+  for rth in retiring { rth.join() }
+}
+
+/// Synchronously wait for any in-flight lazy start, then stop pump + transport and join retiring threads.
+pub fn SalixMeshBridge::close(self : SalixMeshBridge) -> Unit {
+  self.mu.with_lock(fn(st) {
+    st.closed = true
+    st.senders.clear()
+    st.pending_drops.clear()
+  })
+  self.stop_transport()
+}

@@ -30,7 +30,7 @@ export const dynamicUiFeatureLevels = {
   placeMap: 3,
   // Declarative native view tree (`payload.view`) with reactive state.
   viewTree: 4,
-  // A view with a level 5 part: `inset`, `list`, `$size` conditions, `expand`,
+  // A view with a level 5 part: `inset`, `list`, `$size` conditions, `expand`, `refresh`,
   // or `{$state}` in a request. An older runtime would hide or drop it.
   viewWidget: 5,
 } as const;

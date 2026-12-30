@@ -16,7 +16,7 @@ defmodule SalixStore.AgentVMMSettlementSweeper do
 
   require Logger
 
-  alias SalixStore.{AgentVMM, AgentVMMRegistrations}
+  alias SalixStore.{AgentVMM, AgentVMMRegistrations, StationVMMLease}
 
   @batch_size 32
   @default_interval_ms 5_000
@@ -55,6 +55,7 @@ defmodule SalixStore.AgentVMMSettlementSweeper do
 
     settlement = AgentVMM.settle_expired_commands(@batch_size)
     disconnected = AgentVMM.settle_disconnected_commands(@batch_size, command_cursor)
+    expired_leases = StationVMMLease.reap_expired_leases(@batch_size)
 
     next_command_cursor =
       case disconnected do
@@ -66,7 +67,7 @@ defmodule SalixStore.AgentVMMSettlementSweeper do
       if Enum.any?(
            [tickets, settlement, disconnected],
            &match?({:ok, %{more?: true}}, &1)
-         ),
+         ) or match?({:ok, n} when is_integer(n) and n >= @batch_size, expired_leases),
          do: 0,
          else: interval_ms
 

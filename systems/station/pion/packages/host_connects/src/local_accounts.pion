@@ -1,0 +1,483 @@
+import "fs"
+import "proc"
+import "thread"
+import "json"
+import "station_tasks_core"
+
+struct AccountWorkspace {
+  id : String
+  host : String
+  mut name : String
+}
+
+fn account_workspaces(w : World, data : String, doc : json::JsonValue) -> Array[AccountWorkspace] {
+  let result : Array[AccountWorkspace] = []
+  let seen : Map[String,AccountWorkspace] = Map::new()
+  for file in scan_regular_instance_files(w,fs::join(data,"connector/instances")).unwrap_or([]) {
+    match json::parse(file.raw) {
+      Ok(instance) => {
+        let id = extract_workspace_id_from_instance_doc(instance)
+        if id == "" { continue }
+        let name = json_get_str(json_get_obj(instance,"comma").unwrap_or(json::JsonValue::JNull),"workspace_name").unwrap_or("").trim()
+        match seen.get(id) {
+          Some(ws) => { if ws.name == "" { ws.name = name } }
+          None => {
+            let ws = AccountWorkspace::{id,host:"salix:"+file.id,name}
+            result.push(ws)
+            seen.set(id,ws)
+          }
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  match json_get_field(doc,"accountSources") {
+    Some(json::JsonValue::JObj(entries)) => {
+      for f in entries {
+        if f.key != "" && seen.get(f.key) is None {
+          result.push(AccountWorkspace::{id:f.key,host:"",name:f.key})
+        }
+      }
+    }
+    _ => ()
+  }
+  result
+}
+
+fn account_lent(doc : json::JsonValue,host : String,rt : String) -> Array[json::JsonValue] {
+  let names : Array[json::JsonValue] = []
+  if host != "" {
+    for p in task_profiles(doc) {
+      if profile_borrowed_host_doc(p) == host && arr_contains_str(profile_runtimes_for_doc(p),rt) {
+        names.push(json::JsonValue::JObj([json::field("name",json::JsonValue::JStr(json_get_str(p,"name").unwrap_or(profile_id_doc(p))))]))
+      }
+    }
+  }
+  names
+}
+
+fn account_error(status : Int,code : String) -> station_tasks_core::LocalAdminResponse {
+  station_tasks_core::LocalAdminResponse::{status,body:json::stringify(json::JsonValue::JObj([json::field("error",json::JsonValue::JStr(code))]))}
+}
+
+fn account_local_selected(doc : json::JsonValue,rt : String) -> Bool {
+  match json_get_field(doc,"accountSources") {
+    Some(json::JsonValue::JObj(entries)) => {
+      for f in entries {
+        if account_source_for_ws_doc(doc,f.key,rt) == "local" { return true }
+      }
+    }
+    _ => ()
+  }
+  false
+}
+
+struct LocalAccounts {
+  w : World
+  cfg : ConnectorConfig
+  hub : StationDataHub
+  path : String
+  checks : Map[String,String]
+  requested : Map[String,String]
+  cache : Mutex[Map[String,CachedLocalProbe]]
+  workers : Map[String,(AtomicInt,thread::Thread)]
+}
+
+struct CachedLocalProbe {
+  installed : Bool
+  signed_in : Bool
+  email : Option[String]
+  checked_at_ms : Int64
+  refreshing : Bool
+  generation : Int
+}
+
+fn runtime_command(rt : String) -> String {
+  if rt == "kiro" { "kiro-cli" } else { rt }
+}
+
+fn LocalAccounts::machine(self : LocalAccounts,rt : String) -> MachineLoginCompletion {
+  MachineLoginCompletion::{hub:self.hub,cfg:self.cfg,rt,cache:self.cache}
+}
+
+fn MachineLoginCompletion::refresh(self : MachineLoginCompletion,w : World,generation : Int) -> Result[Unit,String] {
+  let installed = resolve_command_in_env(w,runtime_command(self.rt),build_merged_cfg_env(w,self.cfg)) is Some(_)
+  let probe = probe_local_runtime_login(w,self.cfg,self.rt,AtomicInt::new(0))
+  let checked_at_ms = proc::monotonic_ms(w)
+  let accepted = self.cache.with_lock(fn(m) {
+    match m.get(self.rt) {
+      Some(current) if current.generation != generation => false
+      _ => {
+        m.set(self.rt,CachedLocalProbe::{installed,signed_in:probe.signed_in,email:probe.email,checked_at_ms,refreshing:false,generation:if generation == 0 { 1 } else { generation }})
+        true
+      }
+    }
+  })
+  if accepted {
+    self.take_up(w,probe)?
+    self.hub.notify_config_changed()
+  }
+  Ok(())
+}
+
+// Explicit choices and completed logins supersede an older background read.
+fn MachineLoginCompletion::refresh_now(self : MachineLoginCompletion,w : World) -> Result[Unit,String] {
+  let generation = self.cache.with_lock(fn(m) {
+    let old = m.get(self.rt).unwrap_or(empty_local_probe())
+    let next = old.generation + 1
+    m.set(self.rt,CachedLocalProbe::{..old,generation:next,refreshing:true})
+    next
+  })
+  self.refresh(w,generation)
+}
+
+fn empty_local_probe() -> CachedLocalProbe {
+  CachedLocalProbe::{installed:false,signed_in:false,email:None,checked_at_ms:0L,refreshing:false,generation:0}
+}
+
+fn LocalAccounts::cached_probe(self : LocalAccounts,rt : String,cold_read : Bool) -> Result[CachedLocalProbe,String] {
+  let machine = self.machine(rt)
+  let now = proc::monotonic_ms(self.w)
+  let (old,start) = self.cache.with_lock(fn(m) {
+    let old = m.get(rt).unwrap_or(empty_local_probe())
+    let start = !old.refreshing && (old.generation == 0 || now-old.checked_at_ms >= 120000L)
+    if start { m.set(rt,CachedLocalProbe::{..old,refreshing:true}) }
+    (old,start)
+  })
+  if start && old.generation == 0 && cold_read {
+    machine.refresh_now(self.w)?
+    return Ok(self.cache.with_lock(fn(m) { m.get(rt).unwrap_or(old) }))
+  }
+  if start {
+    let generation = old.generation
+    let w = self.w
+    let done = AtomicInt::new(0)
+    let finished = done
+    let job = fn() {
+      let _ = machine.refresh(w,generation)
+      finished.store(1)
+    }
+    match self.workers.get(rt) {
+      Some((flag,worker)) if flag.load() == 0 => {
+        self.cache.with_lock(fn(m) { if m.get(rt).unwrap_or(old).generation == generation { m.set(rt,old) } })
+        return Ok(old)
+      }
+      Some((_,worker)) => {
+        worker.join()
+        let _ = self.workers.remove(rt)
+      }
+      None => ()
+    }
+    match thread::start(move job) {
+      Ok(worker) => self.workers.set(rt,(done,worker))
+      Err(_) => self.cache.with_lock(fn(m) { if m.get(rt).unwrap_or(old).generation == generation { m.set(rt,old) } })
+    }
+  }
+  Ok(old)
+}
+
+fn LocalAccounts::join_workers(self : LocalAccounts) -> Unit {
+  for rt in self.workers.keys() {
+    match self.workers.get(rt) { Some((_,worker)) => worker.join() None => () }
+  }
+  self.workers.clear()
+}
+
+fn MachineLoginCompletion::take_up(self : MachineLoginCompletion,w : World,probe : LocalLoginProbe) -> Result[Unit,String] {
+  if !probe.signed_in { return Ok(()) }
+  let rt = self.rt
+  let path = fs::join(self.hub.data_dir,"config.json")
+  self.hub.config_lock.with_lock(fn(_) -> Result[Unit,String] {
+    let doc = read_config_doc(w,path)?
+    if !account_local_selected(doc,rt) { return Ok(()) }
+    let updated = match with_machine_profile(w,self.cfg,self.hub.data_dir,doc,rt,probe)? {
+      Some(value) => value
+      None => return Ok(())
+    }
+    check_station_config(updated)?
+    write_station_config_doc_atomic(w,path,updated)
+  })
+}
+
+fn LocalAccounts::sign_in_view(self : LocalAccounts,rt : String,usable : Bool) -> json::JsonValue {
+  match self.requested.get(rt) {
+    None => return json::JsonValue::JNull
+    Some(msg) if msg != "" => return json::JsonValue::JObj([
+      json::field("state",json::JsonValue::JStr("failed")),
+      json::field("url",json::JsonValue::JNull),
+      json::field("error",json::JsonValue::JStr(msg)),
+    ])
+    _ => ()
+  }
+  match self.hub.logins.snapshot("machine-login-"+rt) {
+    None => json::JsonValue::JNull
+    Some(job) => {
+      let state = if job.active { "running" } else if !job.cancelled && job.exit_code is Some(0) && usable { "done" } else { "failed" }
+      json::JsonValue::JObj([
+        json::field("state",json::JsonValue::JStr(state)),
+        json::field("url",json::JsonValue::JNull),
+        json::field("error",if state == "failed" { json::JsonValue::JStr("Sign-in failed") } else { json::JsonValue::JNull }),
+      ])
+    }
+  }
+}
+
+fn LocalAccounts::local_view(self : LocalAccounts,rt : String,cold_read : Bool) -> Result[json::JsonValue,String] {
+  let probe = self.cached_probe(rt,cold_read)?
+  let email = match probe.email { Some(s) if probe.signed_in => json::JsonValue::JStr(s) _ => json::JsonValue::JNull }
+  Ok(json::JsonValue::JObj([
+    json::field("installed",json::JsonValue::JBool(probe.installed)),
+    json::field("loggedIn",json::JsonValue::JBool(probe.signed_in)),
+    json::field("usable",json::JsonValue::JBool(probe.signed_in)),
+    json::field("email",email),
+    json::field("signIn",self.sign_in_view(rt,probe.signed_in)),
+  ]))
+}
+
+fn LocalAccounts::view(self : LocalAccounts,cold_read : Bool = false) -> Result[station_tasks_core::LocalAdminResponse,String] {
+  let doc = self.hub.config_lock.with_lock(fn(_) { read_config_doc(self.w,self.path) })?
+  let out : Array[json::JsonValue] = []
+  let locals : Map[String,json::JsonValue] = Map::new()
+  let sources = json_get_obj(doc,"accountSources").unwrap_or(json::JsonValue::JNull)
+  for ws in account_workspaces(self.w,self.hub.data_dir,doc) {
+    let choices = json_get_obj(sources,ws.id).unwrap_or(json::JsonValue::JNull)
+    let fields : Array[json::JsonField] = []
+    for rt in account_runtimes() {
+      let source = account_source_for_ws_doc(doc,ws.id,rt)
+      let lent = account_lent(doc,ws.host,rt)
+      if source == "local" && locals.get(rt) is None {
+        locals.set(rt,self.local_view(rt,cold_read)?)
+      }
+      let local = if source == "local" { locals.get(rt).unwrap_or(json::JsonValue::JNull) } else { json::JsonValue::JNull }
+      let endpoint = match task_profile_by_id(task_profiles(doc),"local-model-"+rt) {
+        None => json::JsonValue::JNull
+        Some(p) => json::JsonValue::JObj([
+          json::field("address",json::JsonValue::JStr(json_get_str(p,"endpoint").unwrap_or(""))),
+          json::field("keyed",json::JsonValue::JBool(json_get_str(p,"key").unwrap_or("") != "")),
+          json::field("state",json::JsonValue::JStr(self.checks.get(rt).unwrap_or("unknown"))),
+          json::field("detail",json::JsonValue::JStr("")),
+          json::field("models",match json_get_field(p,"models") { Some(json::JsonValue::JArr(items)) => json::JsonValue::JArr(items) _ => json::JsonValue::JArr([]) }),
+        ])
+      }
+      fields.push(json::field(rt,json::JsonValue::JObj([
+        json::field("source",json::JsonValue::JStr(source)),
+        json::field("chosen",json::JsonValue::JBool(json_get_obj(choices,rt) is Some(_))),
+        json::field("workspaceAvailable",json::JsonValue::JBool(lent.length()>0)),
+        json::field("workspaceAccounts",json::JsonValue::JArr(lent)),
+        json::field("local",local),
+        json::field("endpoint",endpoint),
+      ])))
+    }
+    out.push(json::JsonValue::JObj([
+      json::field("workspaceId",json::JsonValue::JStr(ws.id)),
+      json::field("name",json::JsonValue::JStr(if ws.name == "" { ws.id } else { ws.name })),
+      json::field("runtimes",json::JsonValue::JObj(fields)),
+    ]))
+  }
+  Ok(station_tasks_core::LocalAdminResponse::{status:200,body:json::stringify(json::JsonValue::JObj([json::field("workspaces",json::JsonValue::JArr(out))]))})
+}
+
+fn account_list_models(w : World,url : String,key : String) -> Option[Array[String]] {
+  let headers : Array[json::JsonField] = []
+  if key != "" { headers.push(json::field("Authorization",json::JsonValue::JStr("Bearer "+key))) }
+  let params = json::JsonValue::JObj([
+    json::field("method",json::JsonValue::JStr("GET")),
+    json::field("url",json::JsonValue::JStr(url+"/models")),
+    json::field("headers",json::JsonValue::JObj(headers)),
+  ])
+  let limits = HttpLimits::{default_timeout_seconds:8,max_timeout_seconds:8,max_bytes:1048576,lan_only:false}
+  let response = match perform_http_request_impl(w,params,limits,AtomicInt::new(0),0L,None,true) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  if json_get_bool(response,"truncated").unwrap_or(false) || json_get_int(response,"status").unwrap_or(0) != 200 { return None }
+  let body = match json::parse(json_get_str(response,"body").unwrap_or("")) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let models : Array[String] = []
+  match json_get_field(body,"data") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        let id = json_get_str(item,"id").unwrap_or("")
+        if id != "" && id.length() <= 256 && (key == "" || !id.contains(key)) && !arr_contains_str(models,id) {
+          models.push(id)
+          if models.length() == 200 { break }
+        }
+      }
+    }
+    _ => return None
+  }
+  Some(models)
+}
+
+fn LocalAccounts::model_profile(self : LocalAccounts,rt : String,input : json::JsonValue,doc : json::JsonValue) -> Result[Option[json::JsonValue],String] {
+  let id = "local-model-"+rt
+  let old = task_profile_by_id(task_profiles(doc),id)
+  let raw = match json_get_field(input,"endpoint") {
+    None | Some(json::JsonValue::JNull) => {
+      if old is Some(_) { return Ok(None) }
+      return Err("endpoint_missing")
+    }
+    Some(json::JsonValue::JStr(s)) => s
+    _ => return Err("invalid_endpoint")
+  }
+  let clean = clean_http_endpoint(raw).unwrap_or("")
+  if clean.contains("@") || clean.contains("?") || clean.contains("#") || clean.contains("\\") { return Err("invalid_endpoint") }
+  let parsed = match parse_http_url(clean) { Ok(p) => p Err(_) => return Err("invalid_endpoint") }
+  if parsed.hostname_unbracketed == "v1" && clean.ends_with("/v1") && parsed.path_and_query == "/" { return Err("invalid_endpoint") }
+  let listed = if parsed.path_and_query == "/" || parsed.path_and_query == "" { clean+"/v1" } else { clean }
+  let address = if rt == "claude" {
+    if parsed.path_and_query.ends_with("/v1") { clean.slice(0,clean.length()-3) } else { clean }
+  } else { listed }
+  let previous = old.unwrap_or(json::JsonValue::JNull)
+  let same = json_get_str(previous,"endpoint").unwrap_or("") == address
+  let key = json_get_str(input,"key").unwrap_or(if same { json_get_str(previous,"key").unwrap_or("") } else { "" }).trim()
+  if key != "" && address.contains(key) { return Err("invalid_endpoint") }
+  let result = account_list_models(self.w,listed,key)
+  self.checks.set(rt,if result is Some(_) { "ok" } else { "failed" })
+  let models = result.unwrap_or([])
+  if models.length() == 0 && same { collect_profile_models(previous,models) }
+  let fields : Array[json::JsonField] = [
+    json::field("id",json::JsonValue::JStr(id)),
+    json::field("name",json::JsonValue::JStr(address)),
+    json::field("runtime",json::JsonValue::JStr(rt)),
+    json::field("credential",json::JsonValue::JStr("api_key")),
+    json::field("source",json::JsonValue::JStr("custom")),
+    json::field("protocol",json::JsonValue::JStr(if rt == "claude" { "anthropic" } else { "responses" })),
+    json::field("endpoint",json::JsonValue::JStr(address)),
+    json::field("key",json::JsonValue::JStr(key)),
+    json::field("home",json::JsonValue::JStr("homes/"+id)),
+    json::field("env",json::JsonValue::JObj([])),
+  ]
+  if models.length() > 0 {
+    let values : Array[json::JsonValue] = []
+    for model in models { values.push(json::JsonValue::JStr(model)) }
+    let selected = json_get_str(previous,"model").unwrap_or("")
+    fields.push(json::field("models",json::JsonValue::JArr(values)))
+    fields.push(json::field("model",json::JsonValue::JStr(if arr_contains_str(models,selected) { selected } else { models[0] })))
+  }
+  Ok(Some(json::JsonValue::JObj(fields)))
+}
+
+fn LocalAccounts::cancel(self : LocalAccounts,rt : String) -> Unit {
+  let _ = self.requested.remove(rt)
+  match self.hub.logins.entries.with_lock(fn(m) { m.get("machine-login-"+rt) }) {
+    Some(entry) => {
+      entry.cancel(self.w)
+      self.hub.logins.remove_entry_if_same(entry)
+    }
+    None => ()
+  }
+}
+
+fn LocalAccounts::change(self : LocalAccounts,ws : String,host : String,rt : String,input : json::JsonValue,doc : json::JsonValue) -> Result[Unit,String] {
+  let source = json_get_str(input,"source").unwrap_or("")
+  if source != "local" && source != "none" && source != "endpoint" && source != "workspace" { return Err("unknown_source") }
+  if is_local_only_runtime(rt) && source != "local" && source != "none" { return Err("unsupported_source") }
+  let profile = if source == "endpoint" { self.model_profile(rt,input,doc)? } else { None }
+  let active = self.hub.config_lock.with_lock(fn(_) -> Result[Bool,String] {
+    let current = read_config_doc(self.w,self.path)?
+    if source == "workspace" && account_lent(current,host,rt).length() == 0 { return Err("workspace_accounts_unavailable") }
+    if source == "endpoint" && profile is None && task_profile_by_id(task_profiles(current),"local-model-"+rt) is None {
+      return Err("endpoint_missing")
+    }
+    let mut updated = account_choice_doc(self.w,current,ws,rt,source,"local-admin")
+    match profile {
+      Some(p) => {
+        let profiles : Array[json::JsonValue] = []
+        for existing in task_profiles(current) {
+          if profile_id_doc(existing) != profile_id_doc(p) { profiles.push(existing) }
+        }
+        profiles.push(p)
+        let fields = match updated { json::JsonValue::JObj(es) => es _ => [] }
+        updated = json::JsonValue::JObj(upsert_json_fields(fields,[json::field("profiles",json::JsonValue::JArr(profiles))]))
+        match fs::create_dir_all(self.w,fs::join(self.hub.data_dir,"homes/"+profile_id_doc(p))) {
+          Ok(()) => ()
+          Err(_) => return Err("storage")
+        }
+      }
+      None => ()
+    }
+    check_station_config(updated)?
+    write_station_config_doc_atomic(self.w,self.path,updated)?
+    Ok(account_local_selected(updated,rt))
+  })?
+  if !active { self.cancel(rt) }
+  if source == "local" { self.machine(rt).refresh_now(self.w)? }
+  Ok(())
+}
+
+fn LocalAccounts::handle(self : LocalAccounts,req : station_tasks_core::LocalAdminRequest,ws : String,rt : String) -> Result[station_tasks_core::LocalAdminResponse,String] {
+  if req.method == "GET" { return self.view(cold_read=true) }
+  let doc = self.hub.config_lock.with_lock(fn(_) { read_config_doc(self.w,self.path) })?
+  let mut host : Option[String] = None
+  for entry in account_workspaces(self.w,self.hub.data_dir,doc) {
+    if entry.id == ws { host = Some(entry.host) }
+  }
+  if host is None { return Ok(account_error(404,"unknown_workspace")) }
+  if !is_valid_runtime_kind(rt) { return Ok(account_error(400,"unknown_runtime")) }
+  if req.method == "PUT" {
+    let input = match json::parse(req.body) {
+      Ok(json::JsonValue::JObj(es)) => json::JsonValue::JObj(es)
+      _ => return Ok(account_error(400,"bad_request"))
+    }
+    match self.change(ws,host.unwrap_or(""),rt,input,doc) {
+      Err(code) if code == "unknown_source" || code == "invalid_endpoint" => return Ok(account_error(400,code))
+      Err(code) if code == "unsupported_source" || code == "endpoint_missing" || code == "workspace_accounts_unavailable" => return Ok(account_error(409,code))
+      Err(e) => return Err(e)
+      Ok(()) => ()
+    }
+  } else if req.method == "POST" {
+    if account_source_for_ws_doc(doc,ws,rt) != "local" { return Ok(account_error(409,"source_not_local")) }
+    if is_local_only_runtime(rt) { return Ok(account_error(409,"sign_in_in_terminal")) }
+    let env = build_merged_cfg_env(self.w,self.cfg)
+    let home = home_dir_from_env(env)
+    if home == "" { return Ok(account_error(400,"home_unavailable")) }
+    let exe = match resolve_command_in_env(self.w,runtime_command(rt),env) {
+      Some(path) => path
+      None => {
+        self.requested.set(rt,runtime_display_name(rt)+" is not installed")
+        return self.view()
+      }
+    }
+    let argv = if rt == "claude" { [exe,"auth","login","--claudeai"] } else { [exe,"login"] }
+    match self.hub.logins.start_session(self.w,"machine-login-"+rt,"local-admin",rt,argv,home,paste=false,completed=Some(self.machine(rt))) {
+      Ok(_) => self.requested.set(rt,"")
+      Err(_) => self.requested.set(rt,"Could not start "+runtime_display_name(rt)+" sign-in")
+    }
+  } else {
+    if self.requested.get(rt) is None && self.hub.logins.entries.with_lock(fn(m) { m.get("machine-login-"+rt) }) is None {
+      return self.view()
+    }
+    self.cancel(rt)
+  }
+  self.hub.notify_config_changed()
+  self.view()
+}
+
+pub struct MachineLoginCompletion {
+  cache : Mutex[Map[String,CachedLocalProbe]]
+  hub : StationDataHub
+  cfg : ConnectorConfig
+  rt : String
+}
+
+fn MachineLoginCompletion::finish(self : MachineLoginCompletion,w : World,job : TaskLoginSnapshot) -> Unit {
+  if !job.cancelled {
+    let _ = self.refresh_now(w)
+  }
+}
+
+fn new_local_accounts(w : World,hub : StationDataHub,cfg : ConnectorConfig) -> LocalAccounts {
+  LocalAccounts::{w,hub,cfg,path:fs::join(hub.data_dir,"config.json"),requested:Map::new(),checks:Map::new(),cache:Mutex::new(Map::new()),workers:Map::new()}
+}
+
+fn local_accounts_handler(accounts : LocalAccounts) -> (station_tasks_core::LocalAdminRequest,String,String) -> station_tasks_core::LocalAdminResponse {
+  fn(req : station_tasks_core::LocalAdminRequest,ws : String,rt : String) -> station_tasks_core::LocalAdminResponse {
+    match accounts.handle(req,ws,rt) {
+      Ok(response) => response
+      Err(_) => account_error(500,"account_update_failed")
+    }
+  }
+}

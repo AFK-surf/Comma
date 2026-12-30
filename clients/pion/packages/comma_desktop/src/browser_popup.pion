@@ -10,11 +10,15 @@
 //   never the page's. A tab has `browser_popups_max` popups at a time, theirs among them.
 // - A host with no popups (Linux) follows the window's address in the tab, as it always did.
 //
-// A popup runs its tab's preload but for the agent's part: a page of the tab's own site can alter a popup's window
-// before any script runs in it, and would read the tab's nonce there. What it says is heard here, apart from the tab's
-// (`PopupSpec`'s `said`): Mini Apps' links alone. The agent, the element picker and phone passkeys are the tab's own, as
-// the Electron app's are, whatever a popup's page says. Its microphone and camera are refused, as the Electron app's (no
-// tab of its is registered with the site permissions). Its downloads are the tab's.
+// A popup runs its tab's page-world preload with no isolated world (`isolated_preload=""`): a page of the tab's own
+// site can alter a popup's window before any script runs in it, so the agent, element picker and meeting channels
+// remain strictly tab-only in the isolated world. What a popup's page says is heard here, apart from the tab's
+// (`PopupSpec`'s `said`): Mini Apps' links and, on platforms where the web view supplies host-trusted frame origins
+// (`browser_passkey_bridged`, macOS `WKFrameInfo`), main-frame phone passkey (caBLE) requests proxied in an isolated
+// popup slot (`passkey_popup_slot`) with a standalone QR window. When passkeys are not installed or the platform is not
+// bridged, passkey messages fall back to `unserved` so the guard continues on the security key path. Its microphone
+// and camera are refused, as the Electron app's (no tab of its is registered with the site permissions). Its downloads
+// are the tab's.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -212,6 +216,7 @@ fn browser_popup_spec(bridge : comma_bridge::Bridge, tab : Int, w : Option[Doubl
       }
       view.v = v.id()
       browser_page_of(tab, v.id()).popup = true
+      browser_passkey_popup_opened(tab, v)
     },
     // (closed before the app was given it, its page may have asked for a window already: known by being neither the tab's
     // own nor a popup the app was given)
@@ -220,19 +225,31 @@ fn browser_popup_spec(bridge : comma_bridge::Bridge, tab : Int, w : Option[Doubl
         pending.v = false
         browser_popup_release(tab)
       }
+      if view.v != 0 {
+        browser_passkey_popup_closed(view.v)
+      }
       let own = match browser_view_of(tab) { Some(v) => v.view.id(); None => 0 }
       browser_pages_drop(fn(p) { if view.v != 0 { p.view == view.v } else { p.tab == tab && !p.popup && p.view != own } })
     },
-    said=fn(v : ui::NativeView, words : String) { browser_popup_heard(bridge, tab, v, words) },
+    said=fn(v : ui::NativeView, words : String) {
+      if view.v == 0 {
+        view.v = v.id()
+      }
+      browser_popup_heard(bridge, tab, v, words, platform)
+    },
     preload=browser_page_preload(platform),
     isolated_preload="",
   )
 }
 
-// (what the page of popup `v` of tab `tab` says: a Mini App's link; a passkey asked for on the tab's phone, which has
-// none for it: told so, and its guard goes on with the security key's; nothing else is a popup's to say)
-fn browser_popup_heard(bridge : comma_bridge::Bridge, tab : Int, v : ui::NativeView, words : String) -> Unit {
+// (what the page of popup `v` of tab `tab` says: a Mini App's link; on bridged macOS with passkeys installed, a phone
+// passkey request handled in an isolated popup slot; otherwise told `unserved` so its guard goes on with the security
+// key's path; nothing else is a popup's to say)
+fn browser_popup_heard(bridge : comma_bridge::Bridge, tab : Int, v : ui::NativeView, words : String, platform : Int) -> Unit {
   if browser_app_link_heard(bridge, tab, v, words, v.said_main_frame()) || !v.said_main_frame() || words.length() > passkey_said_max {
+    return
+  }
+  if browser_passkey_bridged(platform) && browser_passkey_popup_heard(tab, v, words, v.said_origin(), v.said_main_frame(), platform~) {
     return
   }
   match json::parse(words) {

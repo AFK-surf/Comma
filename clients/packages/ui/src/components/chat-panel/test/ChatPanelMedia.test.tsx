@@ -1,9 +1,25 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import { toast } from "../../toast";
 import userEvent from "@testing-library/user-event";
-import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@comma/test-utils/render";
 import { useState } from "react";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { testEpoch } from "@comma/test-utils/test-clock";
 import { installUiClock } from "../../../clock";
 import { createVirtualUiClock } from "../../../clock/virtual";
@@ -293,41 +309,61 @@ describe("ChatPanel generated media", () => {
     );
   });
 
-  it("shares the accessible fullscreen preview between image and video", async () => {
-    const user = userEvent.setup();
-    render(
-      <>
-        <ChatPanelImage alt="Generated cover" src={imageSource} />
-        <ChatPanelVideo alt="Generated clip" poster={imageSource} src={videoSource} />
-      </>
-    );
+  it.each([
+    ["en", undefined],
+    ["zh-CN", undefined],
+    ["zh-CN", "Draft 草稿"],
+  ] as const)(
+    "names image and video previews in %s with title %s",
+    async (locale, title) => {
+      initializeCommaI18n([locale]);
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      const zh = locale === "zh-CN";
+      const props = title === undefined ? {} : { previewTitle: title };
+      const imageTitle = title ?? (zh ? "生成的图片预览" : "Generated image preview");
+      const videoTitle = title ?? (zh ? "生成的视频预览" : "Generated video preview");
+      const user = userEvent.setup();
+      render(
+        <>
+          <ChatPanelImage {...props} alt="Generated cover" src={imageSource} />
+          <ChatPanelVideo
+            {...props}
+            alt="Generated clip"
+            poster={imageSource}
+            src={videoSource}
+          />
+        </>
+      );
 
-    const imageTrigger = screen.getByRole("button", {
-      name: "Preview generated image",
-    });
-    await user.click(imageTrigger);
-    expect(
-      screen.getByRole("dialog", { name: "Generated image preview" })
-    ).toBeInTheDocument();
+      const imageTrigger = screen.getByRole("button", {
+        name: zh ? "预览生成的图片" : "Preview generated image",
+      });
+      await user.click(imageTrigger);
+      expect(screen.getByRole("dialog", { name: imageTitle })).toBeInTheDocument();
 
-    const previewBackdrop = document.querySelector(".chat-panel-media-preview-modal");
-    expect(previewBackdrop).not.toBeNull();
-    fireEvent.pointerDown(previewBackdrop!);
-    await waitFor(() =>
+      const previewBackdrop = document.querySelector(".chat-panel-media-preview-modal");
+      expect(previewBackdrop).not.toBeNull();
+      fireEvent.pointerDown(previewBackdrop!);
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: imageTitle })
+        ).not.toBeInTheDocument()
+      );
+      expect(imageTrigger).toHaveFocus();
+
+      await user.click(
+        screen.getByRole("button", { name: zh ? "全窗口" : "Full window" })
+      );
+      expect(screen.getByRole("dialog", { name: videoTitle })).toBeInTheDocument();
       expect(
-        screen.queryByRole("dialog", { name: "Generated image preview" })
-      ).not.toBeInTheDocument()
-    );
-    expect(imageTrigger).toHaveFocus();
-
-    await user.click(screen.getByRole("button", { name: "Full window" }));
-    expect(
-      screen.getByRole("dialog", { name: "Generated video preview" })
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("slider", { name: "Video playback position" })
-    ).toBeInTheDocument();
-  });
+        screen.getByRole("slider", {
+          name: zh ? "视频播放进度" : "Video playback position",
+        })
+      ).toBeInTheDocument();
+    }
+  );
 
   it("uses display metadata to preserve video proportions across inline and preview", async () => {
     const user = userEvent.setup();
@@ -452,83 +488,101 @@ describe("ChatPanel generated media", () => {
     expect(fetchMedia).not.toHaveBeenCalled();
   });
 
-  it("shares pending, retryable failure, retry, and success feedback across media", async () => {
-    const user = userEvent.setup();
-    let resolveFirstRequest!: (result: ChatPanelMediaDownloadResult) => void;
-    const firstRequest = new Promise<ChatPanelMediaDownloadResult>((resolve) => {
-      resolveFirstRequest = resolve;
-    });
-    const execute = vi
-      .fn()
-      .mockReturnValueOnce(firstRequest)
-      .mockResolvedValueOnce({ status: "success" });
-    const fetchMedia = vi.fn();
-    vi.stubGlobal("fetch", fetchMedia);
-    render(
-      <ChatPanelAudio
-        download={createDownloadAction("signed-audio.mp3", execute)}
-        src="https://media.example.test/signed-audio.mp3"
-      />
-    );
+  it.each(["en", "zh-CN"] as const)(
+    "shares pending, retryable failure, retry, and success feedback across media in %s",
+    async (locale) => {
+      initializeCommaI18n([locale]);
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      const zh = locale === "zh-CN";
 
-    const downloadButton = screen.getByRole("button", { name: "Download audio" });
-    const downloadIconMarkup = downloadButton.querySelector("svg")?.outerHTML;
-    expect(downloadIconMarkup).toBeDefined();
-    downloadButton.focus();
-    await user.keyboard("{Enter}");
+      const user = userEvent.setup();
+      let resolveFirstRequest!: (result: ChatPanelMediaDownloadResult) => void;
+      const firstRequest = new Promise<ChatPanelMediaDownloadResult>((resolve) => {
+        resolveFirstRequest = resolve;
+      });
+      const execute = vi
+        .fn()
+        .mockReturnValueOnce(firstRequest)
+        .mockResolvedValueOnce({ status: "success" });
+      const fetchMedia = vi.fn();
+      vi.stubGlobal("fetch", fetchMedia);
+      render(
+        <ChatPanelAudio
+          download={createDownloadAction("signed-audio.mp3", execute)}
+          src="https://media.example.test/signed-audio.mp3"
+        />
+      );
 
-    const pendingButton = screen.getByRole("button", {
-      name: "Downloading audio",
-    });
-    const pendingIcon = pendingButton.querySelector("svg");
-    expect(pendingIcon?.outerHTML).not.toBe(downloadIconMarkup);
-    expect(pendingButton).toHaveFocus();
-    expect(pendingButton).not.toBeDisabled();
-    expect(pendingButton).toHaveAttribute("aria-disabled", "true");
-    expect(pendingButton).toHaveAttribute("aria-busy", "true");
-    expect(pendingButton).not.toHaveAttribute("title");
-    expect(screen.getByText("Downloading audio…")).toBeInTheDocument();
-    await user.keyboard("{Enter}");
-    expect(execute).toHaveBeenCalledOnce();
+      const downloadButton = screen.getByRole("button", {
+        name: zh ? "下载音频" : "Download audio",
+      });
+      const downloadIconMarkup = downloadButton.querySelector("svg")?.outerHTML;
+      expect(downloadIconMarkup).toBeDefined();
+      downloadButton.focus();
+      await user.keyboard("{Enter}");
 
-    resolveFirstRequest({
-      code: "network",
-      retryable: true,
-      status: "error",
-    });
+      const pendingButton = screen.getByRole("button", {
+        name: zh ? "正在下载音频" : "Downloading audio",
+      });
+      const pendingIcon = pendingButton.querySelector("svg");
+      expect(pendingIcon?.outerHTML).not.toBe(downloadIconMarkup);
+      expect(pendingButton).toHaveFocus();
+      expect(pendingButton).not.toBeDisabled();
+      expect(pendingButton).toHaveAttribute("aria-disabled", "true");
+      expect(pendingButton).toHaveAttribute("aria-busy", "true");
+      expect(pendingButton).not.toHaveAttribute("title");
+      expect(
+        screen.getByText(zh ? "正在下载音频…" : "Downloading audio…")
+      ).toBeInTheDocument();
+      await user.keyboard("{Enter}");
+      expect(execute).toHaveBeenCalledOnce();
 
-    expect(
-      await screen.findByText("Could not download audio. Try again.")
-    ).toBeInTheDocument();
-    const retryButton = screen.getByRole("button", {
-      name: "Download audio failed. Try again",
-    });
-    expect(retryButton).toHaveFocus();
-    expect(retryButton.querySelector("svg")?.outerHTML).toBe(downloadIconMarkup);
-    expect(retryButton).not.toHaveAttribute("aria-disabled");
-    expect(retryButton).not.toHaveAttribute("title");
-    expect(retryButton).toHaveAttribute("data-download-state", "error");
-    expect(retryButton.parentElement).toHaveAttribute("data-error-code", "network");
-    expect(screen.getByText("Could not download audio. Try again.")).toHaveAttribute(
-      "aria-live",
-      "polite"
-    );
+      resolveFirstRequest({
+        code: "network",
+        retryable: true,
+        status: "error",
+      });
 
-    await user.keyboard("{Enter}");
+      expect(
+        await screen.findByText(
+          zh ? "无法下载音频，请重试。" : "Could not download audio. Try again."
+        )
+      ).toBeInTheDocument();
+      const retryButton = screen.getByRole("button", {
+        name: zh ? "下载音频失败，请重试" : "Download audio failed. Try again",
+      });
+      expect(retryButton).toHaveFocus();
+      expect(retryButton.querySelector("svg")?.outerHTML).toBe(downloadIconMarkup);
+      expect(retryButton).not.toHaveAttribute("aria-disabled");
+      expect(retryButton).not.toHaveAttribute("title");
+      expect(retryButton).toHaveAttribute("data-download-state", "error");
+      expect(retryButton.parentElement).toHaveAttribute("data-error-code", "network");
+      expect(
+        screen.getByText(
+          zh ? "无法下载音频，请重试。" : "Could not download audio. Try again."
+        )
+      ).toHaveAttribute("aria-live", "polite");
 
-    await waitFor(() =>
-      expect(execute).toHaveBeenNthCalledWith(2, {
-        fileName: "signed-audio.mp3",
-        kind: "audio",
-        source: "https://media.example.test/signed-audio.mp3",
-      })
-    );
-    expect(await screen.findByText("Audio downloaded.")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Downloaded audio" })
-    ).not.toHaveAttribute("title");
-    expect(fetchMedia).not.toHaveBeenCalled();
-  });
+      await user.keyboard("{Enter}");
+
+      await waitFor(() =>
+        expect(execute).toHaveBeenNthCalledWith(2, {
+          fileName: "signed-audio.mp3",
+          kind: "audio",
+          source: "https://media.example.test/signed-audio.mp3",
+        })
+      );
+      expect(
+        await screen.findByText(zh ? "音频已下载。" : "Audio downloaded.")
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: zh ? "已下载音频" : "Downloaded audio" })
+      ).not.toHaveAttribute("title");
+      expect(fetchMedia).not.toHaveBeenCalled();
+    }
+  );
 
   it.each([
     {
@@ -1064,21 +1118,22 @@ describe("ChatPanel generated media", () => {
   });
 
   it.each([
-    {
-      expectedShortcut: "⌘ Click",
-      modifier: { metaKey: true },
-      platform: "MacIntel",
-      wrongModifier: { ctrlKey: true },
-    },
-    {
-      expectedShortcut: "Ctrl Click",
-      modifier: { ctrlKey: true },
-      platform: "Linux x86_64",
-      wrongModifier: { metaKey: true },
-    },
-  ])(
-    "uses the platform modifier for Full window on $platform",
-    async ({ expectedShortcut, modifier, platform, wrongModifier }) => {
+    ["MacIntel", "⌘", "en"],
+    ["MacIntel", "⌘", "zh-CN"],
+    ["Linux x86_64", "Ctrl", "en"],
+    ["Linux x86_64", "Ctrl", "zh-CN"],
+  ] as const)(
+    "shows and handles the full window shortcut on %s (%s) in %s",
+    async (platform, key, locale) => {
+      initializeCommaI18n([locale]);
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      const zh = locale === "zh-CN";
+      const label = zh ? "全窗口" : "Full window";
+      const click = zh ? "点击" : "Click";
+      const modifier = key === "⌘" ? { metaKey: true } : { ctrlKey: true };
+      const wrongModifier = key === "⌘" ? { ctrlKey: true } : { metaKey: true };
       vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
       const user = userEvent.setup();
       render(
@@ -1086,13 +1141,15 @@ describe("ChatPanel generated media", () => {
       );
 
       setInteractionModality("pointer");
-      await user.hover(screen.getByRole("button", { name: "Full window" }));
+      await user.hover(screen.getByRole("button", { name: label }));
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip).toHaveTextContent(label);
+      const shortcut = within(tooltip).getByLabelText(
+        zh ? `快捷键：${key} 点击` : `Keyboard shortcut: ${key} Click`
+      );
       expect(
-        await screen.findByRole("tooltip", { name: /Full window/ })
-      ).toHaveTextContent("Full window");
-      expect(
-        screen.getByLabelText(`Keyboard shortcut: ${expectedShortcut}`)
-      ).toBeInTheDocument();
+        Array.from(shortcut.querySelectorAll("kbd"), (k) => k.textContent)
+      ).toEqual([key, click]);
 
       const video = screen.getByLabelText("Generated clip");
       fireEvent.click(video, wrongModifier);
@@ -1100,8 +1157,34 @@ describe("ChatPanel generated media", () => {
 
       fireEvent.click(video, modifier);
       expect(
-        screen.getByRole("dialog", { name: "Generated video preview" })
+        screen.getByRole("dialog", {
+          name: zh ? "生成的视频预览" : "Generated video preview",
+        })
       ).toBeInTheDocument();
     }
   );
 });
+
+it.each(["en", "zh-CN"] as const)(
+  "labels playback controls and hover hints in %s",
+  async (locale) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const zh = locale === "zh-CN";
+    const user = userEvent.setup();
+    render(<ChatPanelAudio src="https://media.example.test/clip.mp3" />);
+    const play = screen.getByRole("button", { name: zh ? "播放音频" : "Play audio" });
+    expect(
+      screen.getByRole("slider", {
+        name: zh ? "音频播放进度" : "Audio playback position",
+      })
+    ).toBeInTheDocument();
+    setInteractionModality("pointer");
+    await user.hover(play);
+    expect(
+      await screen.findByRole("tooltip", { name: zh ? /播放/ : /Play/ })
+    ).toBeInTheDocument();
+  }
+);

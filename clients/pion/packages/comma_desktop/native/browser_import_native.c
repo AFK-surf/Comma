@@ -4,8 +4,11 @@
  *   DACL + `CREATE_NEW` on Windows).
  * - Windows DPAPI `CryptUnprotectData`/`CryptProtectData` (NULL entropy, matching Chromium `os_crypt_win.cc`) via
  *   `crypt32`.
- * - macOS installed `.app` bundle icon PNG extraction via CoreFoundation / CoreGraphics / ImageIO. */
+ * - macOS installed `.app` bundle icon PNG extraction via CoreFoundation / CoreGraphics / ImageIO.
+ * - Windows installed browser icon PNG extraction via shared `win_shell_image.h` (WIC + Shell) and
+ *   `RegGetValueW` `App Paths` lookup. */
 
+#if !defined(COMMA_CALL_DELIVERY_WIN_TEST) && !defined(COMMA_BROWSER_WIN_ICON_TEST) && !defined(COMMA_WIN_SHELL_IMAGE_TEST)
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
@@ -22,10 +25,19 @@
 #include <string.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
 #include <windows.h>
 #include <wincrypt.h>
+#include <winreg.h>
 #include <sddl.h>
+#include <shlobj.h>
+#include "win_wic.h"
+#include "win_shell_image.h"
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -77,9 +89,11 @@ static int bi_valid_rel_path(const char *rel) {
   }
   return 1;
 }
+#endif /* !COMMA_CALL_DELIVERY_WIN_TEST && !COMMA_BROWSER_WIN_ICON_TEST && !COMMA_WIN_SHELL_IMAGE_TEST */
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(COMMA_CALL_DELIVERY_WIN_TEST) || defined(COMMA_BROWSER_WIN_ICON_TEST) || defined(COMMA_WIN_SHELL_IMAGE_TEST)
 static wchar_t *bi_wide(const char *s) {
+  if (!s) return NULL;
   int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
   if (n <= 0) return NULL;
   wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
@@ -89,7 +103,9 @@ static wchar_t *bi_wide(const char *s) {
   }
   return w;
 }
+#endif /* _WIN32 || COMMA_CALL_DELIVERY_WIN_TEST || COMMA_BROWSER_WIN_ICON_TEST || COMMA_WIN_SHELL_IMAGE_TEST */
 
+#if defined(_WIN32) || defined(COMMA_CALL_DELIVERY_WIN_TEST)
 /* Builds a protected DACL granting Generic All exclusively to the current user SID (no inheritance). */
 static int bi_win_owner_sd(PSECURITY_DESCRIPTOR *out_sd) {
   *out_sd = NULL;
@@ -128,6 +144,10 @@ static int bi_win_owner_sd(PSECURITY_DESCRIPTOR *out_sd) {
   free(sddl);
   return ok ? 1 : 0;
 }
+#endif /* _WIN32 || COMMA_CALL_DELIVERY_WIN_TEST */
+
+#if !defined(COMMA_CALL_DELIVERY_WIN_TEST) && !defined(COMMA_BROWSER_WIN_ICON_TEST) && !defined(COMMA_WIN_SHELL_IMAGE_TEST)
+#ifdef _WIN32
 
 static wchar_t *bi_win_final_path(HANDLE h) {
   DWORD n = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED);
@@ -444,11 +464,7 @@ int32_t comma_browser_create_exclusive_file(const char *path) {
 #endif
 }
 
-#ifdef _WIN32
-int32_t comma_call_delivery_open_exclusive(const char *p) { (void)p; return -1; }
-int32_t comma_call_delivery_write_all(int32_t fd, const uint8_t *d, int64_t n) { (void)fd; (void)d; (void)n; return -1; }
-void comma_call_delivery_close(int32_t fd) { (void)fd; }
-#else
+#ifndef _WIN32
 int32_t comma_call_delivery_open_exclusive(const char *p) {
   return (!p || !*p) ? -1 : (int32_t)open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 }
@@ -462,6 +478,11 @@ int32_t comma_call_delivery_write_all(int32_t fd, const uint8_t *d, int64_t n) {
   return 0;
 }
 void comma_call_delivery_close(int32_t fd) { if (fd >= 0) close(fd); }
+int32_t comma_call_delivery_mark_motw(const char *p) { (void)p; return 0; }
+int32_t comma_call_delivery_copy_file_to_clipboard(const char *p) { (void)p; return 0; }
+int32_t comma_call_delivery_delete_file(const char *p) { (void)p; return 0; }
+int32_t comma_call_delivery_cleanup_path(const char *p) { (void)p; return 0; }
+int32_t comma_call_delivery_cleanup_expired(const char *r, int64_t m) { (void)r; (void)m; return -1; }
 #endif
 
 /* Single-handle atomic exclusive create + write (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX;
@@ -1401,14 +1422,48 @@ int32_t comma_proc_poll(int32_t h, int32_t *out_exit_code) {
   return -1;
 }
 
+/* The launcher reads one JSON line per request. Only the child we started may receive it:
+ * another process can create a pipe with the same name. */
+static int comma_win_stop_launcher(HANDLE hp) {
+  DWORD pid = GetProcessId(hp);
+  if (!pid) return 0;
+  wchar_t pipe_name[64];
+  size_t cap = sizeof(pipe_name) / sizeof(pipe_name[0]);
+  int n = swprintf(pipe_name, cap, L"\\\\.\\pipe\\comma-station-launcher-%lu", (unsigned long)pid);
+  if (n < 0 || (size_t)n >= cap) return 0;
+
+  HANDLE pipe;
+  for (int retry = 0; ; ++retry) {
+    pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (pipe != INVALID_HANDLE_VALUE) break;
+    if (GetLastError() != ERROR_PIPE_BUSY || retry == 2) return 0;
+    if (!WaitNamedPipeW(pipe_name, 500) && GetLastError() != ERROR_SEM_TIMEOUT) return 0;
+  }
+
+  static const char stop_msg[] = "{\"op\":\"stop\"}\n";
+  ULONG server_pid = 0;
+  DWORD written = 0;
+  int sent = GetNamedPipeServerProcessId(pipe, &server_pid) && server_pid == pid &&
+             WriteFile(pipe, stop_msg, sizeof(stop_msg) - 1, &written, NULL) && written == sizeof(stop_msg) - 1;
+  CloseHandle(pipe);
+  return sent;
+}
+
 int32_t comma_proc_signal(int32_t h, int32_t force) {
-  (void)force;
   if (h <= 0 || h > COMMA_PROC_MAX) return -1;
   comma_proc_lock();
   HANDLE hp = comma_proc_slots[h];
   comma_proc_unlock();
   if (!hp) return -1;
-  return TerminateProcess(hp, 1) ? 0 : -1;
+  if (WaitForSingleObject(hp, 0) == WAIT_OBJECT_0) return 0;
+  if (!force) {
+    /* LocalStation::stop waits for the launcher and escalates when its grace period ends. */
+    if (comma_win_stop_launcher(hp)) return 0;
+    if (WaitForSingleObject(hp, 0) == WAIT_OBJECT_0) return 0;
+  }
+  if (TerminateProcess(hp, 1)) return 0;
+  return WaitForSingleObject(hp, 0) == WAIT_OBJECT_0 ? 0 : -1;
 }
 
 void comma_proc_close(int32_t h) {
@@ -1420,28 +1475,10 @@ void comma_proc_close(int32_t h) {
   if (hp) CloseHandle(hp);
 }
 
+static int32_t cd_win_mkdir_private_impl(const char *path);
+
 int32_t comma_fs_mkdir_private(const char *path) {
-  if (!path || !*path) return -1;
-  size_t n = strlen(path);
-  char *buf = (char *)malloc(n + 1);
-  if (!buf) return -1;
-  memcpy(buf, path, n + 1);
-  for (size_t i = 1; i <= n; i++) {
-    if (buf[i] == '/' || buf[i] == '\\' || buf[i] == '\0') {
-      char saved = buf[i];
-      buf[i] = '\0';
-      if (i > 0 && buf[i - 1] != ':') {
-        wchar_t *w = bi_wide(buf);
-        if (w) {
-          CreateDirectoryW(w, NULL);
-          free(w);
-        }
-      }
-      buf[i] = saved;
-    }
-  }
-  free(buf);
-  return 0;
+  return cd_win_mkdir_private_impl(path);
 }
 
 /* (the last failure of comma_fs_write_atomic / comma_fs_write_journal on this thread: its stage, 1 the temporary file
@@ -2726,30 +2763,9 @@ int32_t comma_fs_fd_close(int64_t fd) {
 #endif
 }
 
+#ifndef _WIN32
 int32_t comma_proactivity_stat(const char *path, int64_t *out_dev, int64_t *out_ino, int64_t *out_mtime_ms, int64_t *out_size) {
   if (!path || !path[0] || !out_dev || !out_ino || !out_mtime_ms || !out_size) return 0;
-#ifdef _WIN32
-  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
-  if (wlen <= 0 || wlen > 32768) return 0;
-  WCHAR *wp = (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR));
-  if (!wp) return 0;
-  if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, wlen) <= 0) { free(wp); return 0; }
-  WIN32_FILE_ATTRIBUTE_DATA fad;
-  if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fad) || (fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) { free(wp); return 0; }
-  HANDLE h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  free(wp);
-  if (h == INVALID_HANDLE_VALUE) return 0;
-  BY_HANDLE_FILE_INFORMATION fi;
-  BOOL ok = GetFileInformationByHandle(h, &fi);
-  CloseHandle(h);
-  if (!ok || (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
-  *out_dev = (int64_t)fi.dwVolumeSerialNumber;
-  *out_ino = (((int64_t)fi.nFileIndexHigh) << 32) | (int64_t)fi.nFileIndexLow;
-  uint64_t ft = (((uint64_t)fi.ftLastWriteTime.dwHighDateTime) << 32) | (uint64_t)fi.ftLastWriteTime.dwLowDateTime;
-  *out_mtime_ms = ft >= 116444736000000000ULL ? (int64_t)((ft - 116444736000000000ULL) / 10000ULL) : 0;
-  *out_size = (((int64_t)fi.nFileSizeHigh) << 32) | (int64_t)fi.nFileSizeLow;
-  return 1;
-#else
   struct stat st;
   if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || access(path, R_OK) != 0) return 0;
   *out_dev = (int64_t)st.st_dev; *out_ino = (int64_t)st.st_ino; *out_size = (int64_t)st.st_size;
@@ -2759,12 +2775,12 @@ int32_t comma_proactivity_stat(const char *path, int64_t *out_dev, int64_t *out_
   *out_mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000L);
 #endif
   return 1;
-#endif
 }
+#endif
 
 /* Lane R's companion documents (companion-context.ts `collectAuthorizedLocalDocs`): a path's own lstat, its realpath,
  * and its bytes read through a descriptor that never follows a link. A stat is 8 int64s: kind (1 file, 2 folder,
- * 3 other), nlink, blocks, size, mtime ms, dev, ino, ctime ns. None of it on Windows (no folder is ever allowed there). */
+ * 3 other), nlink, blocks, size, mtime ms, dev, ino, ctime ns. */
 #ifndef _WIN32
 static void pd_fill(const struct stat *st, int64_t *o) {
   o[0] = S_ISREG(st->st_mode) ? 1 : S_ISDIR(st->st_mode) ? 2 : 3;
@@ -2798,30 +2814,22 @@ static int pd_utf8_ok(const uint8_t *s, size_t n) {
   }
   return 1;
 }
-#endif
 
 int32_t comma_proactivity_doc_lstat(const char *path, int64_t *out) {
-#ifdef _WIN32
-  (void)path; (void)out; return 0;
-#else
   struct stat st;
   if (!path || !path[0] || !out || lstat(path, &st) != 0) return 0;
   pd_fill(&st, out);
   return 1;
-#endif
 }
 
 char *comma_proactivity_realpath(const char *path, int64_t *out_len) {
   if (out_len) *out_len = 0;
-#ifdef _WIN32
-  (void)path; return NULL;
-#else
   if (!path || !path[0]) return NULL;
   char *r = realpath(path, NULL);
   if (r && out_len) *out_len = (int64_t)strlen(r);
   return r;
-#endif
 }
+#endif
 
 /* The file's `size` bytes as strict UTF-8 (O_RDONLY | O_NONBLOCK | O_NOFOLLOW; `out` the open file's stat), NULL when
  * it is no regular file, holds any other count of bytes or is not UTF-8. */
@@ -2970,5 +2978,1748 @@ int32_t comma_proactivity_watch_has_events(void) { return 0; }
 char *comma_proactivity_watch_drain(int64_t *l) { if (l) *l = 0; return NULL; }
 int32_t comma_proactivity_watch_wait(void) { return 0; }
 void comma_proactivity_watch_shutdown(void) {}
+#ifndef _WIN32
 uint8_t *comma_proactivity_thumbnail_png(const char *p, int32_t m, int64_t *l) { (void)p; (void)m; if (l) *l = 0; return NULL; }
 #endif
+#endif
+#endif /* !COMMA_CALL_DELIVERY_WIN_TEST && !COMMA_BROWSER_WIN_ICON_TEST && !COMMA_WIN_SHELL_IMAGE_TEST */
+
+/* --- Windows Call Delivery & Proactivity Native Layer (_WIN32 and host-tested COMMA_CALL_DELIVERY_WIN_TEST) --- */
+#if defined(_WIN32) || defined(COMMA_CALL_DELIVERY_WIN_TEST)
+
+#ifndef WC_ERR_INVALID_CHARS
+#define WC_ERR_INVALID_CHARS 0x00000080
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_OPEN
+#define FILE_ATTRIBUTE_RECALL_ON_OPEN 0x00040000U
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000U
+#endif
+
+#define CD_WIN_FD_MAX 64
+#define CD_WIN_CLEANUP_MAX_DEPTH 64
+#define CD_WIN_THUMB_MAX_FILE_BYTES (25LL * 1024LL * 1024LL)
+#define CD_WIN_THUMB_MAX_OUT_BYTES (8U * 1024U * 1024U)
+#define CD_WIN_EPOCH_DIFF_100NS 116444736000000000ULL
+
+static int64_t cd_win_filetime_to_unix_ms(FILETIME ft) {
+  uint64_t t = (((uint64_t)ft.dwHighDateTime) << 32) | (uint64_t)ft.dwLowDateTime;
+  if (t < CD_WIN_EPOCH_DIFF_100NS) return 0;
+  return (int64_t)((t - CD_WIN_EPOCH_DIFF_100NS) / 10000ULL);
+}
+
+static int64_t cd_win_ticks_to_unix_ns(uint64_t t) {
+  if (t < CD_WIN_EPOCH_DIFF_100NS) return 0;
+  uint64_t ticks = t - CD_WIN_EPOCH_DIFF_100NS;
+  if (ticks > ((uint64_t)INT64_MAX) / 100ULL) return INT64_MAX;
+  return (int64_t)(ticks * 100ULL);
+}
+
+static int64_t cd_win_filetime_to_unix_ns(FILETIME ft) {
+  uint64_t t = (((uint64_t)ft.dwHighDateTime) << 32) | (uint64_t)ft.dwLowDateTime;
+  return cd_win_ticks_to_unix_ns(t);
+}
+
+static int cd_win_is_ascii_alpha_w(wchar_t c) {
+  return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+}
+
+static int cd_win_wcsnicmp_ascii(const wchar_t *a, const wchar_t *b, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    wchar_t ca = a[i];
+    wchar_t cb = b[i];
+    if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca + (L'a' - L'A'));
+    if (cb >= L'A' && cb <= L'Z') cb = (wchar_t)(cb + (L'a' - L'A'));
+    if (ca != cb) return (ca < cb) ? -1 : 1;
+    if (ca == L'\0') return 0;
+  }
+  return 0;
+}
+
+static int cd_win_has_ads_colon(const wchar_t *wp) {
+  if (!wp || !wp[0]) return 1;
+  size_t start = 0;
+  if (wp[0] == L'\\' && wp[1] == L'\\' && (wp[2] == L'?' || wp[2] == L'.') && wp[3] == L'\\') {
+    if (cd_win_is_ascii_alpha_w(wp[4]) && wp[5] == L':') start = 6;
+    else start = 4;
+  } else if (cd_win_is_ascii_alpha_w(wp[0]) && wp[1] == L':') {
+    start = 2;
+  }
+  for (size_t i = start; wp[i] != L'\0'; i++) {
+    if (wp[i] == L':') return 1;
+  }
+  return 0;
+}
+
+/* Converts a Win32 path to an extended-length `\\?\` or `\\?\UNC\` path when `len + extra_chars`
+ * approaches/exceeds legacy `MAX_PATH` (248-char dir/margin threshold), preserving already-prefixed
+ * paths verbatim and normalizing `/` -> `\` (collapsing redundant separators). */
+static wchar_t *cd_win_io_path(const wchar_t *wp, size_t extra_chars) {
+  if (!wp || !wp[0]) return NULL;
+  size_t len = wcslen(wp);
+  if (len >= 4 && wp[0] == L'\\' && wp[1] == L'\\' &&
+      (wp[2] == L'?' || wp[2] == L'.') && wp[3] == L'\\') {
+    wchar_t *dup = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    if (!dup) return NULL;
+    memcpy(dup, wp, (len + 1) * sizeof(wchar_t));
+    return dup;
+  }
+  if (len + extra_chars < 248) {
+    wchar_t *dup = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    if (!dup) return NULL;
+    memcpy(dup, wp, (len + 1) * sizeof(wchar_t));
+    return dup;
+  }
+
+  wchar_t *norm = NULL;
+  const wchar_t *src = wp;
+  size_t slen = len;
+  int is_drive = (len >= 3 && cd_win_is_ascii_alpha_w(wp[0]) && wp[1] == L':' &&
+                  (wp[2] == L'\\' || wp[2] == L'/'));
+  int is_unc = (len >= 3 && (wp[0] == L'\\' || wp[0] == L'/') &&
+                (wp[1] == L'\\' || wp[1] == L'/') && wp[2] != L'\\' && wp[2] != L'/');
+  if (!is_drive && !is_unc) {
+    DWORD need = GetFullPathNameW(wp, 0, NULL, NULL);
+    if (need > 1 && need <= 32768) {
+      norm = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+      if (!norm) return NULL;
+      DWORD got = GetFullPathNameW(wp, need, norm, NULL);
+      if (got > 0 && got < need) {
+        src = norm;
+        slen = (size_t)got;
+        is_drive = (slen >= 3 && cd_win_is_ascii_alpha_w(src[0]) && src[1] == L':' &&
+                    (src[2] == L'\\' || src[2] == L'/'));
+        is_unc = (slen >= 3 && (src[0] == L'\\' || src[0] == L'/') &&
+                  (src[1] == L'\\' || src[1] == L'/') && src[2] != L'\\' && src[2] != L'/');
+      } else {
+        free(norm);
+        norm = NULL;
+      }
+    }
+  }
+
+  if (is_drive) {
+    wchar_t *out = (wchar_t *)malloc((4 + slen + 1) * sizeof(wchar_t));
+    if (!out) { free(norm); return NULL; }
+    memcpy(out, L"\\\\?\\", 4 * sizeof(wchar_t));
+    size_t dst = 4;
+    for (size_t i = 0; i < slen; i++) {
+      wchar_t ch = (src[i] == L'/') ? L'\\' : src[i];
+      if (ch == L'\\' && dst > 4 && out[dst - 1] == L'\\') continue;
+      out[dst++] = ch;
+    }
+    out[dst] = L'\0';
+    free(norm);
+    return out;
+  }
+  if (is_unc) {
+    wchar_t *out = (wchar_t *)malloc((8 + (slen - 2) + 1) * sizeof(wchar_t));
+    if (!out) { free(norm); return NULL; }
+    memcpy(out, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
+    size_t dst = 8;
+    for (size_t i = 2; i < slen; i++) {
+      wchar_t ch = (src[i] == L'/') ? L'\\' : src[i];
+      if (ch == L'\\' && dst > 8 && out[dst - 1] == L'\\') continue;
+      out[dst++] = ch;
+    }
+    out[dst] = L'\0';
+    free(norm);
+    return out;
+  }
+
+  wchar_t *dup = (wchar_t *)malloc((slen + 1) * sizeof(wchar_t));
+  if (!dup) { free(norm); return NULL; }
+  memcpy(dup, src, (slen + 1) * sizeof(wchar_t));
+  free(norm);
+  return dup;
+}
+
+static char *cd_win_utf8_from_wide(const wchar_t *ws, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!ws) return NULL;
+  int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, ws, -1, NULL, 0, NULL, NULL);
+  if (n <= 0) return NULL;
+  char *out = (char *)malloc((size_t)n);
+  if (!out) return NULL;
+  if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, ws, -1, out, n, NULL, NULL) != n) {
+    free(out);
+    return NULL;
+  }
+  if (out_len) *out_len = (int64_t)(n - 1);
+  return out;
+}
+
+/* 1. Bounded thread-safe handle table for exclusive call-delivery streaming writes. */
+typedef struct {
+  HANDLE h;
+  int32_t refs;
+  int32_t closing;
+} cd_win_fd_slot;
+
+static cd_win_fd_slot g_cd_win_fds[CD_WIN_FD_MAX + 1];
+static INIT_ONCE g_cd_win_fd_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_cd_win_fd_cs;
+
+static BOOL CALLBACK cd_win_fd_cs_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+  (void)once; (void)param; (void)ctx;
+  InitializeCriticalSection(&g_cd_win_fd_cs);
+  return TRUE;
+}
+
+static void cd_win_fd_lock(void) {
+  InitOnceExecuteOnce(&g_cd_win_fd_once, cd_win_fd_cs_init, NULL, NULL);
+  EnterCriticalSection(&g_cd_win_fd_cs);
+}
+
+static void cd_win_fd_unlock(void) {
+  LeaveCriticalSection(&g_cd_win_fd_cs);
+}
+
+int32_t comma_call_delivery_open_exclusive(const char *path) {
+  if (!path || !*path) return -1;
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return -1;
+  if (cd_win_has_ads_colon(wp_raw)) {
+    free(wp_raw);
+    return -1;
+  }
+  wchar_t *wp = cd_win_io_path(wp_raw, 0);
+  free(wp_raw);
+  if (!wp) return -1;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (!bi_win_owner_sd(&sd)) {
+    free(wp);
+    return -1;
+  }
+  SECURITY_ATTRIBUTES sa;
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = sd;
+  sa.bInheritHandle = FALSE;
+  HANDLE h = CreateFileW(
+      wp, GENERIC_WRITE, 0, &sa, CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  LocalFree(sd);
+  if (h == INVALID_HANDLE_VALUE || h == NULL) {
+    free(wp);
+    return -1;
+  }
+  if (GetFileType(h) != FILE_TYPE_DISK) {
+    CloseHandle(h);
+    DeleteFileW(wp);
+    free(wp);
+    return -1;
+  }
+
+  int32_t slot = -1;
+  cd_win_fd_lock();
+  for (int32_t i = 1; i <= CD_WIN_FD_MAX; i++) {
+    if (g_cd_win_fds[i].h == NULL && g_cd_win_fds[i].refs == 0 && !g_cd_win_fds[i].closing) {
+      g_cd_win_fds[i].h = h;
+      g_cd_win_fds[i].refs = 0;
+      g_cd_win_fds[i].closing = 0;
+      slot = i;
+      break;
+    }
+  }
+  cd_win_fd_unlock();
+
+  if (slot < 0) {
+    CloseHandle(h);
+    DeleteFileW(wp);
+  }
+  free(wp);
+  return slot;
+}
+
+int32_t comma_call_delivery_write_all(int32_t fd, const uint8_t *data, int64_t len) {
+  if (fd < 1 || fd > CD_WIN_FD_MAX || len < 0 || (len > 0 && !data)) return -1;
+
+  HANDLE h = NULL;
+  cd_win_fd_lock();
+  if (g_cd_win_fds[fd].h != NULL && !g_cd_win_fds[fd].closing) {
+    h = g_cd_win_fds[fd].h;
+    g_cd_win_fds[fd].refs++;
+  }
+  cd_win_fd_unlock();
+  if (h == NULL) return -1;
+
+  int32_t rc = 0;
+  for (int64_t off = 0; off < len; ) {
+    int64_t rem = len - off;
+    DWORD chunk = rem > (int64_t)0x40000000 ? (DWORD)0x40000000 : (DWORD)rem;
+    DWORD wrote = 0;
+    if (!WriteFile(h, data + off, chunk, &wrote, NULL) || wrote == 0) {
+      rc = -1;
+      break;
+    }
+    off += (int64_t)wrote;
+  }
+
+  HANDLE to_close = NULL;
+  cd_win_fd_lock();
+  if (g_cd_win_fds[fd].refs > 0) g_cd_win_fds[fd].refs--;
+  if (g_cd_win_fds[fd].closing && g_cd_win_fds[fd].refs == 0) {
+    to_close = g_cd_win_fds[fd].h;
+    g_cd_win_fds[fd].h = NULL;
+    g_cd_win_fds[fd].closing = 0;
+  }
+  cd_win_fd_unlock();
+  if (to_close != NULL) CloseHandle(to_close);
+  return rc;
+}
+
+void comma_call_delivery_close(int32_t fd) {
+  if (fd < 1 || fd > CD_WIN_FD_MAX) return;
+  HANDLE to_close = NULL;
+  cd_win_fd_lock();
+  if (g_cd_win_fds[fd].h != NULL && !g_cd_win_fds[fd].closing) {
+    g_cd_win_fds[fd].closing = 1;
+    if (g_cd_win_fds[fd].refs == 0) {
+      to_close = g_cd_win_fds[fd].h;
+      g_cd_win_fds[fd].h = NULL;
+      g_cd_win_fds[fd].closing = 0;
+    }
+  }
+  cd_win_fd_unlock();
+  if (to_close != NULL) CloseHandle(to_close);
+}
+
+/* 2. Windows Mark-of-the-Web (NTFS Zone.Identifier ADS, ZoneId=3 Internet).
+ * Fails closed (returns 0) on reparse points, non-regular files, ADS-spoofed paths, or filesystems
+ * without ADS support (e.g. FAT32/exFAT), matching macOS xattr fail-closed semantics. */
+int32_t comma_call_delivery_mark_motw(const char *path) {
+  if (!path || !*path) return 0;
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return 0;
+  if (cd_win_has_ads_colon(wp_raw)) {
+    free(wp_raw);
+    return 0;
+  }
+  static const wchar_t suffix[] = L":Zone.Identifier";
+  size_t slen = (sizeof(suffix) / sizeof(suffix[0])) - 1;
+  wchar_t *wp = cd_win_io_path(wp_raw, slen);
+  free(wp_raw);
+  if (!wp) return 0;
+
+  /* Pin the base file without FILE_SHARE_DELETE so it cannot be swapped for a symlink before ADS write. */
+  HANDLE hbase = CreateFileW(
+      wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (hbase == INVALID_HANDLE_VALUE) {
+    free(wp);
+    return 0;
+  }
+
+  BY_HANDLE_FILE_INFORMATION base_info;
+  memset(&base_info, 0, sizeof(base_info));
+  int base_ok = GetFileType(hbase) == FILE_TYPE_DISK &&
+                GetFileInformationByHandle(hbase, &base_info) &&
+                (base_info.dwFileAttributes &
+                 (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) == 0;
+  if (!base_ok) {
+    CloseHandle(hbase);
+    free(wp);
+    return 0;
+  }
+
+  size_t wlen = wcslen(wp);
+  wchar_t *wads = (wchar_t *)malloc((wlen + slen + 1) * sizeof(wchar_t));
+  if (!wads) {
+    CloseHandle(hbase);
+    free(wp);
+    return 0;
+  }
+  memcpy(wads, wp, wlen * sizeof(wchar_t));
+  memcpy(wads + wlen, suffix, (slen + 1) * sizeof(wchar_t));
+  free(wp);
+
+  HANDLE hads = CreateFileW(
+      wads, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  free(wads);
+  if (hads == INVALID_HANDLE_VALUE) {
+    CloseHandle(hbase);
+    return 0;
+  }
+
+  BY_HANDLE_FILE_INFORMATION ads_info;
+  memset(&ads_info, 0, sizeof(ads_info));
+  int same_file = GetFileInformationByHandle(hads, &ads_info) &&
+                  (ads_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                  ads_info.dwVolumeSerialNumber == base_info.dwVolumeSerialNumber &&
+                  ads_info.nFileIndexHigh == base_info.nFileIndexHigh &&
+                  ads_info.nFileIndexLow == base_info.nFileIndexLow;
+
+  static const char payload[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+  size_t total = sizeof(payload) - 1;
+  size_t off = 0;
+  int write_ok = same_file;
+  while (write_ok && off < total) {
+    DWORD wrote = 0;
+    if (!WriteFile(hads, payload + off, (DWORD)(total - off), &wrote, NULL) || wrote == 0) {
+      write_ok = 0;
+      break;
+    }
+    off += (size_t)wrote;
+  }
+  BOOL closed = CloseHandle(hads);
+  CloseHandle(hbase);
+  return (write_ok && closed) ? 1 : 0;
+}
+
+/* 3. Windows proactivity stat, doc_lstat (pd_fill 8x i64), and canonical realpath. */
+int32_t comma_proactivity_stat(const char *path, int64_t *out_dev, int64_t *out_ino,
+                               int64_t *out_mtime_ms, int64_t *out_size) {
+  if (!path || !path[0] || !out_dev || !out_ino || !out_mtime_ms || !out_size) return 0;
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return 0;
+  wchar_t *wp = cd_win_io_path(wp_raw, 0);
+  free(wp_raw);
+  if (!wp) return 0;
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fad) ||
+      (fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) != 0) {
+    free(wp);
+    return 0;
+  }
+  HANDLE h = CreateFileW(
+      wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  free(wp);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  BY_HANDLE_FILE_INFORMATION fi;
+  memset(&fi, 0, sizeof(fi));
+  BOOL ok = (GetFileType(h) == FILE_TYPE_DISK) && GetFileInformationByHandle(h, &fi);
+  CloseHandle(h);
+  if (!ok || (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) != 0) {
+    return 0;
+  }
+  *out_dev = (int64_t)fi.dwVolumeSerialNumber;
+  *out_ino = (int64_t)((((uint64_t)fi.nFileIndexHigh) << 32) | (uint64_t)fi.nFileIndexLow);
+  *out_mtime_ms = cd_win_filetime_to_unix_ms(fi.ftLastWriteTime);
+  *out_size = (int64_t)((((uint64_t)fi.nFileSizeHigh) << 32) | (uint64_t)fi.nFileSizeLow);
+  return 1;
+}
+
+int32_t comma_proactivity_doc_lstat(const char *path, int64_t *out) {
+  if (!path || !path[0] || !out) return 0;
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return 0;
+  wchar_t *wp = cd_win_io_path(wp_raw, 0);
+  free(wp_raw);
+  if (!wp) return 0;
+  HANDLE h = CreateFileW(
+      wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  free(wp);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  DWORD ftype = GetFileType(h);
+  BY_HANDLE_FILE_INFORMATION fi;
+  memset(&fi, 0, sizeof(fi));
+  FILE_BASIC_INFO basic;
+  memset(&basic, 0, sizeof(basic));
+  BOOL ok = GetFileInformationByHandle(h, &fi);
+  BOOL has_basic = ok && GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic));
+  CloseHandle(h);
+  if (!ok) return 0;
+
+  int is_reparse = (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  int is_dir = !is_reparse && (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  int is_reg = !is_reparse && !is_dir && ftype == FILE_TYPE_DISK &&
+               (fi.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) == 0;
+  int is_dataless = (fi.dwFileAttributes &
+                     (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0;
+  int64_t sz = is_reg ? (int64_t)((((uint64_t)fi.nFileSizeHigh) << 32) | (uint64_t)fi.nFileSizeLow) : 0LL;
+
+  out[0] = is_reg ? 1LL : (is_dir ? 2LL : 3LL);
+  out[1] = (int64_t)fi.nNumberOfLinks;
+  out[2] = (is_reg && !is_dataless && sz > 0) ? ((sz + 511LL) / 512LL) : 0LL;
+  out[3] = sz;
+  out[4] = cd_win_filetime_to_unix_ms(fi.ftLastWriteTime);
+  out[5] = (int64_t)fi.dwVolumeSerialNumber;
+  out[6] = (int64_t)((((uint64_t)fi.nFileIndexHigh) << 32) | (uint64_t)fi.nFileIndexLow);
+  out[7] = (has_basic && basic.ChangeTime.QuadPart > 0)
+               ? cd_win_ticks_to_unix_ns((uint64_t)basic.ChangeTime.QuadPart)
+               : cd_win_filetime_to_unix_ns(fi.ftLastWriteTime);
+  return 1;
+}
+
+char *comma_proactivity_realpath(const char *path, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!path || !path[0]) return NULL;
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return NULL;
+  wchar_t *wp = cd_win_io_path(wp_raw, 0);
+  free(wp_raw);
+  if (!wp) return NULL;
+  HANDLE h = CreateFileW(
+      wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  free(wp);
+  if (h == INVALID_HANDLE_VALUE) return NULL;
+
+  DWORD flags = VOLUME_NAME_DOS | FILE_NAME_NORMALIZED;
+  DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, flags);
+  if (need == 0 || need > 32768) {
+    CloseHandle(h);
+    return NULL;
+  }
+  wchar_t *wbuf = (wchar_t *)malloc((size_t)(need + 1) * sizeof(wchar_t));
+  if (!wbuf) {
+    CloseHandle(h);
+    return NULL;
+  }
+  DWORD got = GetFinalPathNameByHandleW(h, wbuf, need + 1, flags);
+  CloseHandle(h);
+  if (got == 0 || got > need) {
+    free(wbuf);
+    return NULL;
+  }
+  wbuf[got] = L'\0';
+
+  const wchar_t *clean = wbuf;
+  wchar_t *unc_buf = NULL;
+  if (got >= 8 && wcsncmp(wbuf, L"\\\\?\\", 4) == 0 && cd_win_wcsnicmp_ascii(wbuf + 4, L"UNC\\", 4) == 0) {
+    size_t tail = (size_t)(got - 8);
+    unc_buf = (wchar_t *)malloc((2 + tail + 1) * sizeof(wchar_t));
+    if (!unc_buf) {
+      free(wbuf);
+      return NULL;
+    }
+    unc_buf[0] = L'\\';
+    unc_buf[1] = L'\\';
+    memcpy(unc_buf + 2, wbuf + 8, (tail + 1) * sizeof(wchar_t));
+    clean = unc_buf;
+  } else if (got >= 6 && wcsncmp(wbuf, L"\\\\?\\", 4) == 0 && cd_win_is_ascii_alpha_w(wbuf[4]) && wbuf[5] == L':') {
+    clean = wbuf + 4;
+  }
+
+  char *utf8 = cd_win_utf8_from_wide(clean, out_len);
+  free(unc_buf);
+  free(wbuf);
+  return utf8;
+}
+
+/* 4. Windows image thumbnail generation via shared win_wic.h (EXIF/HEIF orientation, aspect-preserving
+ * downscale with no upscaling, header/output caps, COM MTA + RPC_E_CHANGED_MODE guard). */
+static int cd_win_wic_query_u16(IWICMetadataQueryReader *meta, const wchar_t *query, uint16_t *out_val) {
+  if (!meta || !query || !out_val) return 0;
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  int ok = 0;
+  if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(meta, query, &pv))) {
+    int64_t v = 0;
+    if (pv.vt == VT_UI2) v = (int64_t)pv.uiVal;
+    else if (pv.vt == VT_UI4) v = (int64_t)pv.ulVal;
+    else if (pv.vt == VT_I2) v = (int64_t)pv.iVal;
+    else if (pv.vt == VT_I4) v = (int64_t)pv.lVal;
+    else if (pv.vt == VT_UI1) v = (int64_t)pv.bVal;
+    if (v >= 1 && v <= 8) {
+      *out_val = (uint16_t)v;
+      ok = 1;
+    }
+  }
+  PropVariantClear(&pv);
+  return ok;
+}
+
+static uint16_t cd_win_wic_orientation(IWICBitmapDecoder *decoder, IWICBitmapFrameDecode *frame) {
+  if (!decoder || !frame) return 1;
+  GUID container;
+  memset(&container, 0, sizeof(container));
+  HRESULT hr_fmt = IWICBitmapDecoder_GetContainerFormat(decoder, &container);
+  int is_heif = SUCCEEDED(hr_fmt) && memcmp(&container, &GUID_ContainerFormatHeif, sizeof(GUID)) == 0;
+  int is_jpeg = SUCCEEDED(hr_fmt) && memcmp(&container, &GUID_ContainerFormatJpeg, sizeof(GUID)) == 0;
+  int is_tiff = SUCCEEDED(hr_fmt) && memcmp(&container, &GUID_ContainerFormatTiff, sizeof(GUID)) == 0;
+
+  IWICMetadataQueryReader *meta = NULL;
+  if (FAILED(IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &meta)) || !meta) return 1;
+
+  uint16_t orient = 1;
+  if (is_heif) {
+    if (!cd_win_wic_query_u16(meta, L"/heifProps/Orientation", &orient)) {
+      (void)cd_win_wic_query_u16(meta, L"System.Photo.Orientation", &orient);
+    }
+  } else if (!cd_win_wic_query_u16(meta, L"System.Photo.Orientation", &orient)) {
+    if (is_jpeg) {
+      (void)cd_win_wic_query_u16(meta, L"/app1/ifd/{ushort=274}", &orient);
+    } else if (is_tiff) {
+      (void)cd_win_wic_query_u16(meta, L"/ifd/{ushort=274}", &orient);
+    }
+  }
+  IWICMetadataQueryReader_Release(meta);
+  return orient;
+}
+
+static WICBitmapTransformOptions cd_win_wic_exif_transform(uint16_t orient) {
+  switch (orient) {
+    case 2: return WICBitmapTransformFlipHorizontal;
+    case 3: return WICBitmapTransformRotate180;
+    case 4: return WICBitmapTransformFlipVertical;
+    case 5: return (WICBitmapTransformOptions)(WICBitmapTransformFlipHorizontal | WICBitmapTransformRotate270);
+    case 6: return WICBitmapTransformRotate90;
+    case 7: return (WICBitmapTransformOptions)(WICBitmapTransformFlipHorizontal | WICBitmapTransformRotate90);
+    case 8: return WICBitmapTransformRotate270;
+    default: return WICBitmapTransformRotate0;
+  }
+}
+
+static void cd_win_thumb_fit_dims(uint32_t w, uint32_t h, int32_t max_px, uint32_t *out_w, uint32_t *out_h) {
+  if ((int64_t)w <= (int64_t)max_px && (int64_t)h <= (int64_t)max_px) {
+    *out_w = w;
+    *out_h = h;
+    return;
+  }
+  if (w >= h) {
+    int64_t sh = ((int64_t)h * (int64_t)max_px + (int64_t)w / 2) / (int64_t)w;
+    if (sh < 1) sh = 1;
+    *out_w = (uint32_t)max_px;
+    *out_h = (uint32_t)sh;
+  } else {
+    int64_t sw = ((int64_t)w * (int64_t)max_px + (int64_t)h / 2) / (int64_t)h;
+    if (sw < 1) sw = 1;
+    *out_w = (uint32_t)sw;
+    *out_h = (uint32_t)max_px;
+  }
+}
+
+uint8_t *comma_proactivity_thumbnail_png(const char *path, int32_t max_px, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!path || !path[0] || max_px <= 0) return NULL;
+  if (max_px > COMMA_WIC_DECODE_EDGE_MAX) max_px = COMMA_WIC_DECODE_EDGE_MAX;
+
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return NULL;
+  if (cd_win_has_ads_colon(wp_raw)) {
+    free(wp_raw);
+    return NULL;
+  }
+  wchar_t *wp = cd_win_io_path(wp_raw, 0);
+  free(wp_raw);
+  if (!wp) return NULL;
+
+  HANDLE h = CreateFileW(
+      wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  free(wp);
+  if (h == INVALID_HANDLE_VALUE) return NULL;
+
+  BY_HANDLE_FILE_INFORMATION fi;
+  memset(&fi, 0, sizeof(fi));
+  int file_ok = GetFileType(h) == FILE_TYPE_DISK &&
+                GetFileInformationByHandle(h, &fi) &&
+                (fi.dwFileAttributes &
+                 (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE |
+                  FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) == 0;
+  int64_t fsize = file_ok ? (int64_t)((((uint64_t)fi.nFileSizeHigh) << 32) | (uint64_t)fi.nFileSizeLow) : 0LL;
+  if (!file_ok || fsize <= 0 || fsize > CD_WIN_THUMB_MAX_FILE_BYTES) {
+    CloseHandle(h);
+    return NULL;
+  }
+
+  uint8_t *file_buf = (uint8_t *)malloc((size_t)fsize);
+  if (!file_buf) {
+    CloseHandle(h);
+    return NULL;
+  }
+  size_t got_total = 0;
+  while (got_total < (size_t)fsize) {
+    DWORD chunk = (DWORD)(((size_t)fsize - got_total) > 0x40000000U ? 0x40000000U : ((size_t)fsize - got_total));
+    DWORD got = 0;
+    if (!ReadFile(h, file_buf + got_total, chunk, &got, NULL) || got == 0) {
+      free(file_buf);
+      CloseHandle(h);
+      return NULL;
+    }
+    got_total += (size_t)got;
+  }
+  CloseHandle(h);
+
+  comma_win_com_guard com;
+  if (!comma_win_com_enter(&com)) {
+    free(file_buf);
+    return NULL;
+  }
+
+  IWICImagingFactory *factory = NULL;
+  IStream *in_stream = NULL;
+  IWICBitmapDecoder *decoder = NULL;
+  IWICBitmapFrameDecode *frame = NULL;
+  IWICBitmapSource *frame_src = NULL;
+  IWICBitmap *cached_bmp = NULL;
+  IWICBitmapSource *cached_src = NULL;
+  IWICBitmapFlipRotator *rotator = NULL;
+  IWICBitmapSource *oriented = NULL;
+  IWICBitmapScaler *scaler = NULL;
+  IWICBitmapSource *scaled_src = NULL;
+  void *png_out = NULL;
+  int64_t png_len = 0;
+
+  if (FAILED(comma_win_wic_create_factory(&factory)) || !factory) goto cleanup;
+  if (FAILED(comma_win_wic_mem_stream_read(file_buf, got_total, &in_stream)) || !in_stream) goto cleanup;
+  if (FAILED(IWICImagingFactory_CreateDecoderFromStream(factory, in_stream, NULL, WICDecodeMetadataCacheOnDemand,
+                                                        &decoder)) || !decoder) {
+    goto cleanup;
+  }
+
+  UINT frame_count = 0;
+  if (FAILED(IWICBitmapDecoder_GetFrameCount(decoder, &frame_count)) || frame_count == 0) goto cleanup;
+  if (FAILED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)) || !frame) goto cleanup;
+
+  UINT raw_w = 0, raw_h = 0;
+  if (FAILED(IWICBitmapFrameDecode_GetSize(frame, &raw_w, &raw_h))) goto cleanup;
+  if (!comma_win_wic_dims_within(raw_w, raw_h, COMMA_WIC_DECODE_EDGE_MAX, COMMA_WIC_DECODE_PIXELS_MAX)) {
+    goto cleanup;
+  }
+
+  if (FAILED(IWICBitmapFrameDecode_QueryInterface(frame, &IID_IWICBitmapSource, (void **)&frame_src)) || !frame_src) {
+    goto cleanup;
+  }
+
+  uint16_t orient = cd_win_wic_orientation(decoder, frame);
+  WICBitmapTransformOptions xform = cd_win_wic_exif_transform(orient);
+  if (xform == WICBitmapTransformRotate0) {
+    IWICBitmapSource_AddRef(frame_src);
+    oriented = frame_src;
+  } else {
+    if (FAILED(IWICImagingFactory_CreateBitmapFromSource(factory, frame_src, WICBitmapCacheOnLoad, &cached_bmp)) ||
+        !cached_bmp) {
+      goto cleanup;
+    }
+    if (FAILED(IWICBitmap_QueryInterface(cached_bmp, &IID_IWICBitmapSource, (void **)&cached_src)) || !cached_src) {
+      goto cleanup;
+    }
+    if (FAILED(IWICImagingFactory_CreateBitmapFlipRotator(factory, &rotator)) || !rotator) goto cleanup;
+    if (FAILED(IWICBitmapFlipRotator_Initialize(rotator, cached_src, xform))) goto cleanup;
+    if (FAILED(IWICBitmapFlipRotator_QueryInterface(rotator, &IID_IWICBitmapSource, (void **)&oriented)) || !oriented) {
+      goto cleanup;
+    }
+  }
+
+  UINT ow = 0, oh = 0;
+  if (FAILED(IWICBitmapSource_GetSize(oriented, &ow, &oh))) goto cleanup;
+  if (!comma_win_wic_dims_within(ow, oh, COMMA_WIC_DECODE_EDGE_MAX, COMMA_WIC_DECODE_PIXELS_MAX)) goto cleanup;
+
+  uint32_t tw = 0, th = 0;
+  cd_win_thumb_fit_dims(ow, oh, max_px, &tw, &th);
+  IWICBitmapSource *encode_src = oriented;
+  if (tw != ow || th != oh) {
+    if (FAILED(IWICImagingFactory_CreateBitmapScaler(factory, &scaler)) || !scaler) goto cleanup;
+    if (FAILED(IWICBitmapScaler_Initialize(scaler, oriented, tw, th, WICBitmapInterpolationModeFant))) goto cleanup;
+    if (FAILED(IWICBitmapScaler_QueryInterface(scaler, &IID_IWICBitmapSource, (void **)&scaled_src)) || !scaled_src) {
+      goto cleanup;
+    }
+    encode_src = scaled_src;
+  }
+
+  if (!comma_win_wic_encode_png(factory, encode_src, CD_WIN_THUMB_MAX_OUT_BYTES, &png_out, &png_len)) {
+    free(png_out);
+    png_out = NULL;
+    png_len = 0;
+  }
+
+cleanup:
+  if (scaled_src) IWICBitmapSource_Release(scaled_src);
+  if (scaler) IWICBitmapScaler_Release(scaler);
+  if (oriented) IWICBitmapSource_Release(oriented);
+  if (rotator) IWICBitmapFlipRotator_Release(rotator);
+  if (cached_src) IWICBitmapSource_Release(cached_src);
+  if (cached_bmp) IWICBitmap_Release(cached_bmp);
+  if (frame_src) IWICBitmapSource_Release(frame_src);
+  if (frame) IWICBitmapFrameDecode_Release(frame);
+  if (decoder) IWICBitmapDecoder_Release(decoder);
+  if (in_stream) IStream_Release(in_stream);
+  if (factory) IWICImagingFactory_Release(factory);
+  comma_win_com_leave(&com);
+  free(file_buf);
+
+  if (png_out && png_len > 0) {
+    if (out_len) *out_len = png_len;
+    return (uint8_t *)png_out;
+  }
+  free(png_out);
+  if (out_len) *out_len = 0;
+  return NULL;
+}
+
+/* 5a. Windows CF_HDROP clipboard file copy (worker-thread safe, owns a temporary HWND_MESSAGE window
+ * so EmptyClipboard + SetClipboardData satisfies the Win32 clipboard owner contract, and normalizes
+ * absolute drive/UNC paths via cd_win_io_path BEFORE calling Win32 path APIs so >260-unit paths never
+ * fail under LongPathsEnabled=0). */
+int32_t comma_call_delivery_copy_file_to_clipboard(const char *path) {
+  if (!path || !*path) return 0;
+  wchar_t *wp = bi_wide(path);
+  if (!wp) return 0;
+  if (cd_win_has_ads_colon(wp)) {
+    free(wp);
+    return 0;
+  }
+
+  size_t wlen = wcslen(wp);
+  int is_ext = (wlen >= 4 && wp[0] == L'\\' && wp[1] == L'\\' &&
+                (wp[2] == L'?' || wp[2] == L'.') && wp[3] == L'\\');
+  int is_drive = (wlen >= 3 && cd_win_is_ascii_alpha_w(wp[0]) && wp[1] == L':' &&
+                  (wp[2] == L'\\' || wp[2] == L'/'));
+  int is_unc = (wlen >= 3 && (wp[0] == L'\\' || wp[0] == L'/') &&
+                (wp[1] == L'\\' || wp[1] == L'/') && wp[2] != L'\\' && wp[2] != L'/');
+
+  if (is_ext && wp[2] == L'.') {
+    free(wp);
+    return 0;
+  }
+
+  wchar_t *io = NULL;
+  if (is_ext || is_drive || is_unc) {
+    io = cd_win_io_path(wp, 0);
+    free(wp);
+    if (!io) return 0;
+    if (!(wcslen(io) >= 4 && wcsncmp(io, L"\\\\?\\", 4) == 0)) {
+      for (size_t i = 0; io[i] != L'\0'; i++) {
+        if (io[i] == L'/') io[i] = L'\\';
+      }
+    }
+  } else {
+    DWORD need = GetFullPathNameW(wp, 0, NULL, NULL);
+    if (need <= 1 || need > 32768) {
+      free(wp);
+      return 0;
+    }
+    wchar_t *full = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!full) {
+      free(wp);
+      return 0;
+    }
+    DWORD got = GetFullPathNameW(wp, need, full, NULL);
+    free(wp);
+    if (got == 0 || got >= need || wcsncmp(full, L"\\\\.\\", 4) == 0) {
+      free(full);
+      return 0;
+    }
+    io = cd_win_io_path(full, 0);
+    free(full);
+    if (!io) return 0;
+  }
+
+  HANDLE h = CreateFileW(
+      io, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    free(io);
+    return 0;
+  }
+  BY_HANDLE_FILE_INFORMATION fi;
+  memset(&fi, 0, sizeof(fi));
+  int regular = GetFileType(h) == FILE_TYPE_DISK &&
+                GetFileInformationByHandle(h, &fi) &&
+                (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+  CloseHandle(h);
+  if (!regular) {
+    free(io);
+    return 0;
+  }
+
+  /* Strip `\\?\` / convert `\\?\UNC\` for CF_HDROP shell consumers while keeping long-path CreateFileW above. */
+  size_t io_len = wcslen(io);
+  const wchar_t *drop_path = io;
+  wchar_t *unc_buf = NULL;
+  if (io_len >= 8 && wcsncmp(io, L"\\\\?\\", 4) == 0 && cd_win_wcsnicmp_ascii(io + 4, L"UNC\\", 4) == 0) {
+    size_t tail = io_len - 8;
+    unc_buf = (wchar_t *)malloc((2 + tail + 1) * sizeof(wchar_t));
+    if (!unc_buf) {
+      free(io);
+      return 0;
+    }
+    unc_buf[0] = L'\\';
+    unc_buf[1] = L'\\';
+    memcpy(unc_buf + 2, io + 8, (tail + 1) * sizeof(wchar_t));
+    drop_path = unc_buf;
+  } else if (io_len >= 6 && wcsncmp(io, L"\\\\?\\", 4) == 0 && cd_win_is_ascii_alpha_w(io[4]) && io[5] == L':') {
+    drop_path = io + 4;
+  }
+
+  size_t chars = wcslen(drop_path);
+  if (chars == 0 || chars > (SIZE_MAX - sizeof(DROPFILES)) / sizeof(wchar_t) - 2) {
+    free(unc_buf);
+    free(io);
+    return 0;
+  }
+  size_t bytes = sizeof(DROPFILES) + (chars + 2) * sizeof(wchar_t);
+  HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+  if (!hmem) {
+    free(unc_buf);
+    free(io);
+    return 0;
+  }
+  DROPFILES *df = (DROPFILES *)GlobalLock(hmem);
+  if (!df) {
+    GlobalFree(hmem);
+    free(unc_buf);
+    free(io);
+    return 0;
+  }
+  df->pFiles = (DWORD)sizeof(DROPFILES);
+  df->fWide = TRUE;
+  wchar_t *dst = (wchar_t *)((uint8_t *)df + sizeof(DROPFILES));
+  memcpy(dst, drop_path, chars * sizeof(wchar_t));
+  dst[chars] = L'\0';
+  dst[chars + 1] = L'\0';
+  GlobalUnlock(hmem);
+  free(unc_buf);
+  free(io);
+
+  HWND hwnd = CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+  if (!hwnd) {
+    GlobalFree(hmem);
+    return 0;
+  }
+  int opened = 0;
+  for (int attempt = 0; attempt < 5; attempt++) {
+    if (OpenClipboard(hwnd)) {
+      opened = 1;
+      break;
+    }
+    Sleep(10);
+  }
+  if (!opened) {
+    DestroyWindow(hwnd);
+    GlobalFree(hmem);
+    return 0;
+  }
+  BOOL ok = EmptyClipboard() && (SetClipboardData(CF_HDROP, hmem) != NULL);
+  CloseClipboard();
+  DestroyWindow(hwnd);
+  if (!ok) {
+    GlobalFree(hmem);
+    return 0;
+  }
+  return 1;
+}
+
+/* 5a2. Windows long-path recursive mkdir & single-file delete helpers (shared by comma_fs_mkdir_private
+ * and call_delivery_finish_file / Download abort cleanup so >260-unit paths never leave residue). */
+static int32_t cd_win_mkdir_private_impl(const char *path) {
+  if (!path || !*path) return -1;
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return -1;
+  wchar_t *wp = cd_win_io_path(wp_raw, 12);
+  free(wp_raw);
+  if (!wp) return -1;
+
+  size_t len = wcslen(wp);
+  size_t root_end = 0;
+  if (len >= 8 && wcsncmp(wp, L"\\\\?\\", 4) == 0 && cd_win_wcsnicmp_ascii(wp + 4, L"UNC\\", 4) == 0) {
+    /* Skip `\\?\UNC\server\share`. */
+    size_t i = 8;
+    int segs = 0;
+    while (i < len && segs < 2) {
+      while (i < len && (wp[i] == L'\\' || wp[i] == L'/')) i++;
+      if (i < len) {
+        segs++;
+        while (i < len && wp[i] != L'\\' && wp[i] != L'/') i++;
+      }
+    }
+    root_end = i;
+  } else if (len >= 6 && wp[0] == L'\\' && wp[1] == L'\\' && (wp[2] == L'?' || wp[2] == L'.') && wp[3] == L'\\' &&
+             cd_win_is_ascii_alpha_w(wp[4]) && wp[5] == L':') {
+    root_end = 6;
+  } else if (len >= 2 && cd_win_is_ascii_alpha_w(wp[0]) && wp[1] == L':') {
+    root_end = 2;
+  } else if (len >= 2 && (wp[0] == L'\\' || wp[0] == L'/') && (wp[1] == L'\\' || wp[1] == L'/')) {
+    /* Skip `\\server\share`. */
+    size_t i = 2;
+    int segs = 0;
+    while (i < len && segs < 2) {
+      while (i < len && (wp[i] == L'\\' || wp[i] == L'/')) i++;
+      if (i < len) {
+        segs++;
+        while (i < len && wp[i] != L'\\' && wp[i] != L'/') i++;
+      }
+    }
+    root_end = i;
+  }
+
+  while (len > root_end && (wp[len - 1] == L'\\' || wp[len - 1] == L'/')) {
+    wp[--len] = L'\0';
+  }
+
+  size_t i = root_end;
+  while (i < len && (wp[i] == L'\\' || wp[i] == L'/')) i++;
+  if (i >= len) {
+    /* Bare root (e.g. `C:\` or `\\?\C:\`): ensure it exists as a directory. */
+    DWORD a = GetFileAttributesW(wp);
+    free(wp);
+    return (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0) ? 0 : -1;
+  }
+
+  for (; i <= len; i++) {
+    if (wp[i] == L'\\' || wp[i] == L'/' || wp[i] == L'\0') {
+      if (i > root_end && wp[i - 1] != L'\\' && wp[i - 1] != L'/') {
+        wchar_t saved = wp[i];
+        wp[i] = L'\0';
+        if (!CreateDirectoryW(wp, NULL)) {
+          DWORD err = GetLastError();
+          if (err != ERROR_ALREADY_EXISTS) {
+            free(wp);
+            return -1;
+          }
+          DWORD a = GetFileAttributesW(wp);
+          if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            free(wp);
+            return -1;
+          }
+        }
+        wp[i] = saved;
+      }
+    }
+  }
+  free(wp);
+  return 0;
+}
+
+int32_t comma_call_delivery_delete_file(const char *path) {
+  if (!path || !*path) return 0;
+  wchar_t *wp_raw = bi_wide(path);
+  if (!wp_raw) return 0;
+  if (cd_win_has_ads_colon(wp_raw)) {
+    free(wp_raw);
+    return 0;
+  }
+  wchar_t *wp = cd_win_io_path(wp_raw, 0);
+  free(wp_raw);
+  if (!wp) return 0;
+  DWORD attrs = GetFileAttributesW(wp);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    DWORD err = GetLastError();
+    free(wp);
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+  }
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+    free(wp);
+    return 0;
+  }
+  if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+    SetFileAttributesW(wp, attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+  }
+  BOOL ok = DeleteFileW(wp);
+  if (!ok) {
+    DWORD err = GetLastError();
+    free(wp);
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+  }
+  free(wp);
+  return 1;
+}
+
+/* 5b. Windows native safe recursive delete & 24h expired cleanup (never follows reparse points/junctions). */
+static int cd_win_is_dangerous_delete_target(const wchar_t *wp) {
+  if (!wp || !wp[0]) return 1;
+  /* Strip extended-length prefix before checking root/share safety. */
+  if (wp[0] == L'\\' && wp[1] == L'\\' && (wp[2] == L'?' || wp[2] == L'.') && wp[3] == L'\\') {
+    if (cd_win_wcsnicmp_ascii(wp + 4, L"UNC\\", 4) == 0) {
+      const wchar_t *rest = wp + 8;
+      size_t rlen = wcslen(rest);
+      while (rlen > 0 && (rest[rlen - 1] == L'\\' || rest[rlen - 1] == L'/')) rlen--;
+      size_t segs = 0, i = 0;
+      while (i < rlen) {
+        while (i < rlen && (rest[i] == L'\\' || rest[i] == L'/')) i++;
+        if (i < rlen) {
+          segs++;
+          while (i < rlen && rest[i] != L'\\' && rest[i] != L'/') i++;
+        }
+      }
+      return segs < 3 ? 1 : 0;
+    }
+    wp += 4;
+  }
+  size_t len = wcslen(wp);
+  while (len > 0 && (wp[len - 1] == L'\\' || wp[len - 1] == L'/')) len--;
+  if (len == 0) return 1;
+  if (len == 1 && wp[0] == L'.') return 1;
+  if (len == 2 && wp[0] == L'.' && wp[1] == L'.') return 1;
+  if (len == 2 && cd_win_is_ascii_alpha_w(wp[0]) && wp[1] == L':') return 1;
+  if (len >= 2 && (wp[0] == L'\\' || wp[0] == L'/') && (wp[1] == L'\\' || wp[1] == L'/')) {
+    /* Refuse bare UNC server/share roots (`\\server` or `\\server\share`). */
+    size_t segs = 0;
+    size_t i = 2;
+    while (i < len) {
+      while (i < len && (wp[i] == L'\\' || wp[i] == L'/')) i++;
+      if (i < len) {
+        segs++;
+        while (i < len && wp[i] != L'\\' && wp[i] != L'/') i++;
+      }
+    }
+    if (segs < 3) return 1;
+  }
+  return 0;
+}
+
+static wchar_t *cd_win_join_w(const wchar_t *dir, const wchar_t *name) {
+  size_t dlen = wcslen(dir);
+  while (dlen > 0 && (dir[dlen - 1] == L'\\' || dir[dlen - 1] == L'/')) dlen--;
+  size_t nlen = wcslen(name);
+  wchar_t *out = (wchar_t *)malloc((dlen + 1 + nlen + 1) * sizeof(wchar_t));
+  if (!out) return NULL;
+  memcpy(out, dir, dlen * sizeof(wchar_t));
+  out[dlen] = L'\\';
+  memcpy(out + dlen + 1, name, (nlen + 1) * sizeof(wchar_t));
+  return out;
+}
+
+static int cd_win_remove_tree_w(const wchar_t *wp_in, int depth) {
+  if (!wp_in || !wp_in[0] || depth > CD_WIN_CLEANUP_MAX_DEPTH) return 0;
+  wchar_t *wp = cd_win_io_path(wp_in, 2);
+  if (!wp) return 0;
+  DWORD attrs = GetFileAttributesW(wp);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    DWORD err = GetLastError();
+    free(wp);
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+  }
+
+  /* Never recurse into symlinks, junctions, or mount points: unlink the reparse point itself only. */
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+      SetFileAttributesW(wp, attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+    }
+    BOOL ok = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ? RemoveDirectoryW(wp) : DeleteFileW(wp);
+    free(wp);
+    if (!ok) {
+      DWORD err = GetLastError();
+      return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+    }
+    return 1;
+  }
+
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+    if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+      SetFileAttributesW(wp, attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+    }
+    BOOL ok = DeleteFileW(wp);
+    free(wp);
+    if (!ok) {
+      DWORD err = GetLastError();
+      return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+    }
+    return 1;
+  }
+
+  wchar_t *pattern = cd_win_join_w(wp, L"*");
+  if (!pattern) {
+    free(wp);
+    return 0;
+  }
+  WIN32_FIND_DATAW ffd;
+  memset(&ffd, 0, sizeof(ffd));
+  HANDLE hfind = FindFirstFileW(pattern, &ffd);
+  free(pattern);
+  int all_ok = 1;
+  if (hfind != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
+      wchar_t *child_raw = cd_win_join_w(wp, ffd.cFileName);
+      if (!child_raw) {
+        all_ok = 0;
+        continue;
+      }
+      wchar_t *child = cd_win_io_path(child_raw, 2);
+      free(child_raw);
+      if (!child) {
+        all_ok = 0;
+        continue;
+      }
+      if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+          SetFileAttributesW(child, ffd.dwFileAttributes & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+        }
+        BOOL ok = (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                      ? RemoveDirectoryW(child)
+                      : DeleteFileW(child);
+        if (!ok) {
+          DWORD err = GetLastError();
+          if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) all_ok = 0;
+        }
+      } else if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if (!cd_win_remove_tree_w(child, depth + 1)) all_ok = 0;
+      } else {
+        if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+          SetFileAttributesW(child, ffd.dwFileAttributes & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+        }
+        if (!DeleteFileW(child)) {
+          DWORD err = GetLastError();
+          if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) all_ok = 0;
+        }
+      }
+      free(child);
+    } while (FindNextFileW(hfind, &ffd));
+    FindClose(hfind);
+  } else {
+    DWORD err = GetLastError();
+    if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES) all_ok = 0;
+  }
+
+  if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+    SetFileAttributesW(wp, attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+  }
+  if (!RemoveDirectoryW(wp)) {
+    DWORD err = GetLastError();
+    if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) all_ok = 0;
+  }
+  free(wp);
+  return all_ok;
+}
+
+int32_t comma_call_delivery_cleanup_path(const char *path) {
+  if (!path || !*path) return 0;
+  wchar_t *wp = bi_wide(path);
+  if (!wp) return 0;
+  if (cd_win_is_dangerous_delete_target(wp)) {
+    free(wp);
+    return 0;
+  }
+  int ok = cd_win_remove_tree_w(wp, 0);
+  free(wp);
+  return ok ? 1 : 0;
+}
+
+/* Removes expired depth-2 entries (`<root>/<account>/<msg>`) whose mtime age exceeds `max_age_ms`,
+ * mirroring POSIX `find <root> -mindepth 2 -maxdepth 2 -mmin +1440 -exec rm -rf -- {} +` without
+ * spawning a shell or following reparse points/junctions. Returns count of removed entries, or -1 on error. */
+int32_t comma_call_delivery_cleanup_expired(const char *root, int64_t max_age_ms) {
+  if (!root || !*root || max_age_ms < 0) return -1;
+  wchar_t *wroot_raw = bi_wide(root);
+  if (!wroot_raw) return -1;
+  if (cd_win_is_dangerous_delete_target(wroot_raw)) {
+    free(wroot_raw);
+    return -1;
+  }
+  wchar_t *wroot = cd_win_io_path(wroot_raw, 2);
+  free(wroot_raw);
+  if (!wroot) return -1;
+  DWORD rattrs = GetFileAttributesW(wroot);
+  if (rattrs == INVALID_FILE_ATTRIBUTES) {
+    DWORD err = GetLastError();
+    free(wroot);
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+  }
+  if ((rattrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || (rattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    free(wroot);
+    return -1;
+  }
+
+  FILETIME now_ft;
+  memset(&now_ft, 0, sizeof(now_ft));
+  GetSystemTimeAsFileTime(&now_ft);
+  int64_t now_ms = cd_win_filetime_to_unix_ms(now_ft);
+
+  wchar_t *pat1 = cd_win_join_w(wroot, L"*");
+  if (!pat1) {
+    free(wroot);
+    return -1;
+  }
+  WIN32_FIND_DATAW f1;
+  memset(&f1, 0, sizeof(f1));
+  HANDLE h1 = FindFirstFileW(pat1, &f1);
+  free(pat1);
+  if (h1 == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    free(wroot);
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) ? 0 : -1;
+  }
+
+  int32_t removed = 0;
+  do {
+    if (wcscmp(f1.cFileName, L".") == 0 || wcscmp(f1.cFileName, L"..") == 0) continue;
+    /* Depth 1 (`<account>`): only descend into real directories, never junctions/reparse points. */
+    if ((f1.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (f1.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      continue;
+    }
+    wchar_t *acct_raw = cd_win_join_w(wroot, f1.cFileName);
+    if (!acct_raw) continue;
+    wchar_t *acct_dir = cd_win_io_path(acct_raw, 2);
+    free(acct_raw);
+    if (!acct_dir) continue;
+    wchar_t *pat2 = cd_win_join_w(acct_dir, L"*");
+    if (!pat2) {
+      free(acct_dir);
+      continue;
+    }
+    WIN32_FIND_DATAW f2;
+    memset(&f2, 0, sizeof(f2));
+    HANDLE h2 = FindFirstFileW(pat2, &f2);
+    free(pat2);
+    if (h2 != INVALID_HANDLE_VALUE) {
+      do {
+        if (wcscmp(f2.cFileName, L".") == 0 || wcscmp(f2.cFileName, L"..") == 0) continue;
+        int64_t mtime_ms = cd_win_filetime_to_unix_ms(f2.ftLastWriteTime);
+        if (now_ms > mtime_ms && (now_ms - mtime_ms) > max_age_ms) {
+          wchar_t *entry = cd_win_join_w(acct_dir, f2.cFileName);
+          if (entry) {
+            if (cd_win_remove_tree_w(entry, 0)) removed++;
+            free(entry);
+          }
+        }
+      } while (FindNextFileW(h2, &f2));
+      FindClose(h2);
+    }
+    free(acct_dir);
+  } while (FindNextFileW(h1, &f1));
+  FindClose(h1);
+  free(wroot);
+  return removed;
+}
+#endif /* _WIN32 || COMMA_CALL_DELIVERY_WIN_TEST */
+
+/* --- Windows Browser Application Icon & App Paths Native Layer --- */
+#if defined(_WIN32) || defined(COMMA_BROWSER_WIN_ICON_TEST) || defined(COMMA_WIN_SHELL_IMAGE_TEST)
+
+#if defined(COMMA_BROWSER_WIN_ICON_TEST) || defined(COMMA_WIN_SHELL_IMAGE_TEST)
+#include "win_shell_image.h"
+void comma_browser_free(void *p) { free(p); }
+#endif
+
+#ifndef WC_ERR_INVALID_CHARS
+#define WC_ERR_INVALID_CHARS 0x00000080
+#endif
+#ifndef RRF_RT_REG_SZ
+#define RRF_RT_REG_SZ 0x00000002
+#endif
+#ifndef RRF_RT_REG_EXPAND_SZ
+#define RRF_RT_REG_EXPAND_SZ 0x00000004
+#endif
+#ifndef RRF_NOEXPAND
+#define RRF_NOEXPAND 0x10000000
+#endif
+
+#define BI_WIN_ICON_MAX_UTF8 4096U
+#define BI_WIN_APP_PATH_MAX_UTF8 4096U
+#define BI_WIN_REG_MAX_CHARS 4096U
+#define BI_WIN_EXE_NAME_MAX 128U
+#ifndef MAX_PATH
+#define MAX_PATH 260
+#endif
+
+static int bi_win_is_ext_path_w(const wchar_t *w) {
+  return w && w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\';
+}
+
+static int bi_win_wcsnicmp_ascii(const wchar_t *a, const wchar_t *b, size_t n) {
+  if (!a || !b) return 1;
+  for (size_t i = 0; i < n; i++) {
+    wchar_t ca = a[i];
+    wchar_t cb = b[i];
+    if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca - L'A' + L'a');
+    if (cb >= L'A' && cb <= L'Z') cb = (wchar_t)(cb - L'A' + L'a');
+    if (ca != cb) return (int)(ca - cb);
+    if (ca == L'\0') return 0;
+  }
+  return 0;
+}
+
+static int bi_win_is_ascii_alpha_w(wchar_t c) {
+  return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+}
+
+static int bi_win_ends_with_exe_w(const wchar_t *s, size_t len) {
+  if (!s || len < 5) return 0;
+  return bi_win_wcsnicmp_ascii(s + (len - 4), L".exe", 4) == 0;
+}
+
+/* Accepts only `shell:AppsFolder\<non-empty-AUMID>` with no path separators, traversal, wildcards,
+ * or control characters. Any other `shell:` URI is rejected. */
+static int bi_win_is_apps_folder_uri(const wchar_t *w) {
+  static const wchar_t prefix[] = L"shell:AppsFolder\\";
+  const size_t plen = 17;
+  if (!w) return 0;
+  if (bi_win_wcsnicmp_ascii(w, prefix, plen) != 0) return 0;
+  const wchar_t *tail = w + plen;
+  size_t tlen = wcslen(tail);
+  if (tlen == 0 || tlen > 512) return 0;
+  if ((tlen == 1 && tail[0] == L'.') || (tlen == 2 && tail[0] == L'.' && tail[1] == L'.')) return 0;
+  for (size_t i = 0; i < tlen; i++) {
+    wchar_t c = tail[i];
+    if (c < 0x20 || c == 0x7F || c == L'\\' || c == L'/' || c == L'*' ||
+        c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') {
+      return 0;
+    }
+    if (c == L'.' && i + 1 < tlen && tail[i + 1] == L'.') return 0;
+  }
+  return 1;
+}
+
+/* Validates (and normalizes `/` -> `\` on non-extended paths) an absolute Windows drive path
+ * (`X:\...` or `\\?\X:\...`). Rejects relative paths, UNC/device paths, `.`/`..` segments,
+ * alternate data streams (`:`), wildcards, quotes, and control characters. */
+static int bi_win_validate_abs_path_w(wchar_t *w, int require_exe) {
+  if (!w || !w[0]) return 0;
+  const wchar_t *rem = NULL;
+  if (w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\') {
+    if (!bi_win_is_ascii_alpha_w(w[4]) || w[5] != L':' || w[6] != L'\\' || w[7] == L'\0') return 0;
+    rem = w + 7;
+  } else {
+    if ((w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/')) return 0;
+    for (wchar_t *q = w; *q; q++) {
+      if (*q == L'/') *q = L'\\';
+    }
+    if (!bi_win_is_ascii_alpha_w(w[0]) || w[1] != L':' || w[2] != L'\\' || w[3] == L'\0') return 0;
+    rem = w + 3;
+  }
+
+  const wchar_t *p = rem;
+  while (*p) {
+    const wchar_t *seg = p;
+    while (*p && *p != L'\\') {
+      wchar_t c = *p;
+      if (c < 0x20 || c == 0x7F || c == L':' || c == L'*' || c == L'?' ||
+          c == L'"' || c == L'<' || c == L'>' || c == L'|' || c == L'/') {
+        return 0;
+      }
+      p++;
+    }
+    size_t seg_len = (size_t)(p - seg);
+    if (seg_len == 0) return 0;
+    if (seg_len == 1 && seg[0] == L'.') return 0;
+    if (seg_len == 2 && seg[0] == L'.' && seg[1] == L'.') return 0;
+    if (*p == L'\\') {
+      p++;
+      if (*p == L'\0') return 0;
+    }
+  }
+  if (require_exe && !bi_win_ends_with_exe_w(w, wcslen(w))) return 0;
+  return 1;
+}
+
+static wchar_t *bi_win_make_ext_path_w(const wchar_t *w) {
+  if (!w) return NULL;
+  size_t len = wcslen(w);
+  if (len >= 4 && w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\') {
+    wchar_t *copy = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    if (copy) memcpy(copy, w, (len + 1) * sizeof(wchar_t));
+    return copy;
+  }
+  wchar_t *ext = (wchar_t *)malloc((len + 5) * sizeof(wchar_t));
+  if (!ext) return NULL;
+  ext[0] = L'\\';
+  ext[1] = L'\\';
+  ext[2] = L'?';
+  ext[3] = L'\\';
+  memcpy(ext + 4, w, (len + 1) * sizeof(wchar_t));
+  return ext;
+}
+
+static int bi_win_file_exists_non_dir_w(const wchar_t *w) {
+  if (!w || !w[0]) return 0;
+  size_t len = wcslen(w);
+  int is_ext = (len >= 4 && w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\');
+  DWORD attrs = INVALID_FILE_ATTRIBUTES;
+  if (len >= 248 && !is_ext) {
+    wchar_t *ext = bi_win_make_ext_path_w(w);
+    if (!ext) return 0;
+    attrs = GetFileAttributesW(ext);
+    free(ext);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      attrs = GetFileAttributesW(w);
+    }
+  } else {
+    attrs = GetFileAttributesW(w);
+  }
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static char *bi_win_utf8_from_wide(const wchar_t *w, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!w || !w[0]) return NULL;
+  int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, NULL, 0, NULL, NULL);
+  if (n <= 1) return NULL;
+  char *u = (char *)malloc((size_t)n);
+  if (!u) return NULL;
+  if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, u, n, NULL, NULL) != n) {
+    free(u);
+    return NULL;
+  }
+  if (out_len) *out_len = (int64_t)(n - 1);
+  return u;
+}
+
+/* Extracts a Windows application's 48x48 BGRA PNG icon (max COMMA_WIN_ICON_MAX_BYTES = 32768)
+ * from either an existing absolute executable path or a `shell:AppsFolder\<AUMID>` URI.
+ * Reuses `win_shell_image.h` (`comma_win_sta_enter`/`leave`, `comma_win_file_icon_png`,
+ * `comma_win_shell_item_icon_png`). Returns a malloc'd buffer freed by `comma_browser_free`, or
+ * NULL with `*out_len = 0` on error/oversize so UI falls back to built-in vector brand icons. */
+uint8_t *comma_browser_win_app_icon_png(const char *path_or_aumid_utf8, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!path_or_aumid_utf8 || !path_or_aumid_utf8[0]) return NULL;
+
+  size_t utf8_len = 0;
+  while (path_or_aumid_utf8[utf8_len] != '\0') {
+    unsigned char ch = (unsigned char)path_or_aumid_utf8[utf8_len];
+    if (ch < 0x20U || ch == 0x7FU) return NULL;
+    utf8_len++;
+    if (utf8_len > BI_WIN_ICON_MAX_UTF8) return NULL;
+  }
+
+  wchar_t *w = bi_wide(path_or_aumid_utf8);
+  if (!w) return NULL;
+
+  int is_shell = comma_win_shell_is_shell_uri(w);
+  if (is_shell) {
+    if (!bi_win_is_apps_folder_uri(w)) {
+      free(w);
+      return NULL;
+    }
+  } else {
+    if (!bi_win_validate_abs_path_w(w, 0) || !bi_win_file_exists_non_dir_w(w)) {
+      free(w);
+      return NULL;
+    }
+  }
+
+  comma_win_sta_guard sta;
+  if (!comma_win_sta_enter(&sta)) {
+    free(w);
+    return NULL;
+  }
+
+  void *png_bytes = NULL;
+  int64_t png_len = 0;
+  int ok = 0;
+  IWICImagingFactory *factory = NULL;
+  if (SUCCEEDED(comma_win_wic_create_factory(&factory)) && factory) {
+    if (is_shell) {
+      ok = comma_win_shell_item_icon_png(factory, w, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                         COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+    } else {
+      size_t wlen = wcslen(w);
+      int is_ext = bi_win_is_ext_path_w(w);
+      if (!is_ext && wlen < (size_t)MAX_PATH) {
+        ok = comma_win_file_icon_png(factory, w, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                     COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+        if (!ok && wlen >= 248) {
+          /* Never pass \\?\ extended paths into MAX_PATH-bounded SHGetFileInfoW:
+           * invoke Shell Item and icon-location extractors directly. */
+          wchar_t *ext_w = bi_win_make_ext_path_w(w);
+          if (ext_w) {
+            ok = comma_win_shell_item_icon_png(factory, ext_w, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                               COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+            if (!ok) {
+              ok = comma_win_icon_location_png(factory, ext_w, 0, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                               COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+            }
+            free(ext_w);
+          }
+        }
+      } else if (is_ext) {
+        /* Already \\?\-prefixed: never call SHGetFileInfoW; try Shell Item (prefixed, then
+         * unprefixed in case Shell rejects \\?\) and then icon-location extraction. */
+        ok = comma_win_shell_item_icon_png(factory, w, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                           COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+        if (!ok) {
+          ok = comma_win_shell_item_icon_png(factory, w + 4, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                             COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+        }
+        if (!ok) {
+          ok = comma_win_icon_location_png(factory, w, 0, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                           COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+        }
+        if (!ok) {
+          ok = comma_win_icon_location_png(factory, w + 4, 0, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                           COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+        }
+      } else {
+        /* wlen >= MAX_PATH without \\?\ prefix: skip MAX_PATH-bounded SHGetFileInfoW; try
+         * Shell Item (unprefixed, then \\?\) and icon-location extraction (\\?\, then unprefixed). */
+        ok = comma_win_shell_item_icon_png(factory, w, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                           COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+        if (!ok) {
+          wchar_t *ext_w = bi_win_make_ext_path_w(w);
+          if (ext_w) {
+            ok = comma_win_shell_item_icon_png(factory, ext_w, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                               COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+            if (!ok) {
+              ok = comma_win_icon_location_png(factory, ext_w, 0, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                               COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+            }
+            free(ext_w);
+          }
+        }
+        if (!ok) {
+          ok = comma_win_icon_location_png(factory, w, 0, COMMA_WIN_ICON_DEFAULT_SIZE,
+                                           COMMA_WIN_ICON_MAX_BYTES, &png_bytes, &png_len);
+        }
+      }
+    }
+  }
+
+  if (factory) IWICImagingFactory_Release(factory);
+  comma_win_sta_leave(&sta);
+  free(w);
+
+  if (!ok || !png_bytes || png_len <= 0 || (uint64_t)png_len > (uint64_t)COMMA_WIN_ICON_MAX_BYTES) {
+    free(png_bytes);
+    if (out_len) *out_len = 0;
+    return NULL;
+  }
+  if (out_len) *out_len = png_len;
+  return (uint8_t *)png_bytes;
+}
+
+static int bi_win_valid_exe_name_utf8(const char *s) {
+  if (!s || !s[0]) return 0;
+  size_t len = 0;
+  while (s[len] != '\0') {
+    unsigned char c = (unsigned char)s[len];
+    if (c < 0x21U || c >= 0x7FU || c == '/' || c == '\\' || c == ':' ||
+        c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+      return 0;
+    }
+    if (c == '.' && s[len + 1] == '.') return 0;
+    len++;
+    if (len > BI_WIN_EXE_NAME_MAX) return 0;
+  }
+  if (len < 5) return 0;
+  const char *ext = s + (len - 4);
+  if (ext[0] != '.') return 0;
+  char e1 = (ext[1] >= 'A' && ext[1] <= 'Z') ? (char)(ext[1] - 'A' + 'a') : ext[1];
+  char e2 = (ext[2] >= 'A' && ext[2] <= 'Z') ? (char)(ext[2] - 'A' + 'a') : ext[2];
+  char e3 = (ext[3] >= 'A' && ext[3] <= 'Z') ? (char)(ext[3] - 'A' + 'a') : ext[3];
+  return e1 == 'e' && e2 == 'x' && e3 == 'e';
+}
+
+/* Queries HKCU then HKLM `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\<exe_name>` via
+ * `RegGetValueW` (`RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND`), expands environment
+ * strings safely, rejects truncated/relative/UNC/quoted-with-args values, verifies the target
+ * `.exe` exists and is not a directory, and returns a malloc'd UTF-8 path (freed by
+ * `comma_browser_free`). Returns NULL with `*out_len = 0` when not found or invalid. */
+char *comma_browser_win_app_path_reg(const char *exe_name_utf8, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!bi_win_valid_exe_name_utf8(exe_name_utf8)) return NULL;
+
+  wchar_t *exe_w = bi_wide(exe_name_utf8);
+  if (!exe_w) return NULL;
+  size_t exe_wlen = wcslen(exe_w);
+  if (exe_wlen == 0 || exe_wlen > BI_WIN_EXE_NAME_MAX) {
+    free(exe_w);
+    return NULL;
+  }
+
+  static const wchar_t k_prefix[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\";
+  const size_t prefix_len = (sizeof(k_prefix) / sizeof(k_prefix[0])) - 1;
+  wchar_t subkey[256];
+  if (prefix_len + exe_wlen + 1 > (sizeof(subkey) / sizeof(subkey[0]))) {
+    free(exe_w);
+    return NULL;
+  }
+  memcpy(subkey, k_prefix, prefix_len * sizeof(wchar_t));
+  memcpy(subkey + prefix_len, exe_w, (exe_wlen + 1) * sizeof(wchar_t));
+  free(exe_w);
+
+  wchar_t *raw_buf = (wchar_t *)malloc(BI_WIN_REG_MAX_CHARS * sizeof(wchar_t));
+  wchar_t *exp_buf = (wchar_t *)malloc(BI_WIN_REG_MAX_CHARS * sizeof(wchar_t));
+  if (!raw_buf || !exp_buf) {
+    free(raw_buf);
+    free(exp_buf);
+    return NULL;
+  }
+
+  HKEY roots[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+  char *result = NULL;
+
+  for (size_t ri = 0; ri < 2 && !result; ri++) {
+    DWORD reg_type = 0;
+    DWORD cb = (DWORD)((BI_WIN_REG_MAX_CHARS - 1) * sizeof(wchar_t));
+    raw_buf[0] = L'\0';
+    LSTATUS st = RegGetValueW(
+        roots[ri], subkey, NULL,
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+        &reg_type, raw_buf, &cb);
+    if (st != ERROR_SUCCESS) continue;
+    if (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) continue;
+    if (cb < sizeof(wchar_t) || (cb % sizeof(wchar_t)) != 0 ||
+        cb > (DWORD)((BI_WIN_REG_MAX_CHARS - 1) * sizeof(wchar_t))) {
+      continue;
+    }
+
+    size_t raw_chars = (size_t)(cb / sizeof(wchar_t));
+    raw_buf[raw_chars] = L'\0';
+    size_t actual_len = wcslen(raw_buf);
+    if (actual_len == 0) continue;
+
+    int embedded_nul = 0;
+    for (size_t j = actual_len + 1; j < raw_chars; j++) {
+      if (raw_buf[j] != L'\0') {
+        embedded_nul = 1;
+        break;
+      }
+    }
+    if (embedded_nul) continue;
+
+    wchar_t *src = raw_buf;
+    if (reg_type == REG_EXPAND_SZ || wcschr(raw_buf, L'%') != NULL) {
+      DWORD exp_n = ExpandEnvironmentStringsW(raw_buf, exp_buf, BI_WIN_REG_MAX_CHARS);
+      if (exp_n == 0 || exp_n > BI_WIN_REG_MAX_CHARS) continue;
+      exp_buf[BI_WIN_REG_MAX_CHARS - 1] = L'\0';
+      src = exp_buf;
+    }
+
+    /* Trim leading/trailing spaces and tabs. */
+    while (*src == L' ' || *src == L'\t') src++;
+    size_t slen = wcslen(src);
+    while (slen > 0 && (src[slen - 1] == L' ' || src[slen - 1] == L'\t')) {
+      src[--slen] = L'\0';
+    }
+    if (slen == 0) continue;
+
+    /* Strip matching outer quotes only when nothing follows the closing quote (rejects cmdline args). */
+    if (src[0] == L'"') {
+      wchar_t *close_q = wcschr(src + 1, L'"');
+      if (!close_q) continue;
+      const wchar_t *after = close_q + 1;
+      while (*after == L' ' || *after == L'\t') after++;
+      if (*after != L'\0') continue;
+      *close_q = L'\0';
+      src++;
+      while (*src == L' ' || *src == L'\t') src++;
+      slen = wcslen(src);
+      while (slen > 0 && (src[slen - 1] == L' ' || src[slen - 1] == L'\t')) {
+        src[--slen] = L'\0';
+      }
+      if (slen == 0) continue;
+    } else if (wcschr(src, L'"') != NULL) {
+      continue;
+    }
+
+    if (wcschr(src, L'%') != NULL) continue;
+    if (!bi_win_validate_abs_path_w(src, 1)) continue;
+    if (!bi_win_file_exists_non_dir_w(src)) continue;
+
+    int64_t cand_len = 0;
+    char *cand = bi_win_utf8_from_wide(src, &cand_len);
+    if (!cand || cand_len <= 0 || (uint64_t)cand_len > (uint64_t)BI_WIN_APP_PATH_MAX_UTF8) {
+      free(cand);
+      continue;
+    }
+    if (out_len) *out_len = cand_len;
+    result = cand;
+  }
+
+  free(raw_buf);
+  free(exp_buf);
+  return result;
+}
+
+#elif !defined(COMMA_CALL_DELIVERY_WIN_TEST)
+
+uint8_t *comma_browser_win_app_icon_png(const char *path_or_aumid_utf8, int64_t *out_len) {
+  (void)path_or_aumid_utf8;
+  if (out_len) *out_len = 0;
+  return NULL;
+}
+
+char *comma_browser_win_app_path_reg(const char *exe_name_utf8, int64_t *out_len) {
+  (void)exe_name_utf8;
+  if (out_len) *out_len = 0;
+  return NULL;
+}
+
+#endif /* _WIN32 || COMMA_BROWSER_WIN_ICON_TEST || COMMA_WIN_SHELL_IMAGE_TEST */

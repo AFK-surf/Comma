@@ -1,7 +1,18 @@
 // Quick Control Computer's capsule (comma_app quick_cua_node, QuickCuaViews.swift #7772/#7785) in its window's own size,
 // light and dark at 2x: listening, a short Task title, a long one scrolling (pictured 2.4 s on), and three steps.
+// Also renders the Windows AI real-time control floating cursor (`comma_app::cua_cursor_node`) over the capsule:
+// before/after stills (2x/3x, light/dark), rest/ripple stills, arrive/leave frame strips, 3x macOS contour parity,
+// and 60 fps real-speed videos when `COMMA_SHOTS_FILM=1` — 100% through the single production `cua_cursor_node` view
+// and `ui::after` event timers (unaffected by reduced-motion overrides).
 //
 //   quick-cua-<listening|title|title-long|steps>-<mode>.png
+//   before-quick-cua-cursor[-3x]-<mode>.png
+//   after-quick-cua-cursor[-3x]-<mode>.png
+//   quick-cua-cursor-<rest|ripple>[-3x]-<mode>.png
+//   quick-cua-cursor-arrive-<000|140|280|459|560|709|959>ms-light.png
+//   quick-cua-cursor-leave-<000|112|200|320>ms-light.png
+//   quick-cua-cursor-contour-3x-light.png
+//   quick-cua-cursor-<m1|reduced|interrupt>.mp4
 
 import "comma_app"
 import "comma_app_state"
@@ -17,6 +28,232 @@ fn quick_cua_shot(o : comma_app_state::QuickCuaOverlay, composer : Bool) -> (vie
     let _ = root.over(view::Live::Is(true))
     comma_app::quick_cua_node(root, fn() { s.get() }, comma_app_state::quick_cua_ui_noop(), composer_open=composer)
   }
+}
+
+let cua_cursor_shot_w : Double = 560.0
+
+let cua_cursor_shot_h : Double = 520.0
+
+fn cua_cursor_shot_overlay() -> comma_app_state::QuickCuaOverlay {
+  let step = comma_app_state::QuickCuaStep::{
+    text: "Checking calendar availability",
+    said: "",
+    state: comma_app_state::QuickCuaStepState::CuaWorking,
+    task_id: "t-1",
+    workspace_id: "ws-1",
+  }
+  comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed,
+    phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    title: "Live Control",
+    steps: [step],
+  }
+}
+
+fn cua_cursor_backdrop_color(dark : Bool) -> Int64 {
+  if dark { 0x16181DFFL } else { 0xF3F5F8FFL }
+}
+
+fn cua_cursor_mount_desktop_capsule(root : view::View, dark : Bool) -> Unit {
+  let (cw, ch) = comma_app::quick_cua_size()
+  let cx = (cua_cursor_shot_w - cw) * 0.5
+  let cy = cua_cursor_shot_h - ch - 4.0
+  let _ = root.fill().ground(view::Live::Is(cua_cursor_backdrop_color(dark)))
+  // Subtle desktop surface card so cursor drop shadow and white halo read clearly on both light and dark.
+  let card_bg = if dark { 0x1E2128FFL } else { 0xFFFFFFFFL }
+  let card_edge = if dark { 0x2E333DFFL } else { 0xE2E6EEFFL }
+  let _ = root.box(fn(card : view::View) {
+    let _ = card
+      .over(view::Live::Is(true), edges=(Some(48.0), Some(36.0), None, None))
+      .width(view::Live::Is(Some(cua_cursor_shot_w - 96.0)))
+      .height(view::Live::Is(Some(320.0)))
+      .radius(view::Live::Is(12.0))
+      .ground(view::Live::Is(card_bg))
+      .edge(view::Live::Is((1.0, card_edge)))
+      .points(view::Live::Is(false))
+  })
+  let ov = cua_cursor_shot_overlay()
+  let _ = root.box(fn(cap : view::View) {
+    let _ = cap
+      .over(view::Live::Is(true), edges=(Some(cx), Some(cy), None, None))
+      .width(view::Live::Is(Some(cw)))
+      .height(view::Live::Is(Some(ch)))
+    let s = signals::signal(ov)
+    comma_app::quick_cua_node(cap, fn() { s.get() }, comma_app_state::quick_cua_ui_noop())
+  })
+}
+
+///|
+/// Unified scene for all stills, frame strips, and 60 fps videos: mounts the single production
+/// `comma_app::cua_cursor_node` and schedules every `(delay_ms, action)` through `ui::after` (completely independent
+/// of `reduced_motion` so reduced-motion recordings never collapse their script clock).
+fn cua_cursor_scene(
+  dark : Bool,
+  rw : comma_app::CuaCursorRunway,
+  events : Array[(Double, comma_app::CuaCursorAction)],
+) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    cua_cursor_mount_desktop_capsule(root, dark)
+    let cmd = signals::signal(comma_app::cua_cursor_cmd_hide())
+    for i, ev in events {
+      let delay = ev.0
+      let action = ev.1
+      let gen = i + 1
+      if delay <= 0.0 {
+        cmd.set(comma_app::CuaCursorCommand::{ gen, action })
+      } else {
+        let _ = ui::after(root, delay, fn() {
+          cmd.set(comma_app::CuaCursorCommand::{ gen, action })
+        })
+      }
+    }
+    let _ = root.box(fn(layer : view::View) {
+      let _ = layer
+        .over(view::Live::Is(true), edges=(Some(rw.win_x), Some(rw.win_y), None, None))
+        .width(view::Live::Is(Some(rw.win_w)))
+        .height(view::Live::Is(Some(rw.win_h)))
+        .points(view::Live::Is(false))
+      comma_app::cua_cursor_node(layer, fn() { cmd.get() })
+    })
+  }
+}
+
+///|
+/// 3x contour close-up driving the exact same production `comma_app::cua_cursor_node` at `t = 560ms` (exact landing
+/// pose `tilt = 0`, `arrow_alpha = 1.0`, crisp landing ripple centered on `(48, 44)`).
+fn cua_cursor_contour_scene(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let _ = root.fill().ground(view::Live::Is(cua_cursor_backdrop_color(dark)))
+    let rw = comma_app::cua_cursor_runway((0.0, 0.0, 96.0, 88.0), 3.0)
+    let cmd = signals::signal(comma_app::CuaCursorCommand::{
+      gen: 1,
+      action: comma_app::CuaCursorAction::Arrive(rw, false),
+    })
+    let _ = root.box(fn(layer : view::View) {
+      let _ = layer
+        .over(view::Live::Is(true), edges=(Some(rw.win_x), Some(rw.win_y), None, None))
+        .width(view::Live::Is(Some(rw.win_w)))
+        .height(view::Live::Is(Some(rw.win_h)))
+        .points(view::Live::Is(false))
+      comma_app::cua_cursor_node(layer, fn() { cmd.get() })
+    })
+  }
+}
+
+fn quick_cua_cursor_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let work = (0.0, 0.0, cua_cursor_shot_w, cua_cursor_shot_h)
+  let rw2 = comma_app::cua_cursor_runway(work, 2.0)
+  let rw3 = comma_app::cua_cursor_runway(work, 3.0)
+  let no_events : Array[(Double, comma_app::CuaCursorAction)] = []
+  let arrive2_events : Array[(Double, comma_app::CuaCursorAction)] = [
+    (1200.0, comma_app::CuaCursorAction::Arrive(rw2, false)),
+  ]
+  let arrive3_events : Array[(Double, comma_app::CuaCursorAction)] = [
+    (1200.0, comma_app::CuaCursorAction::Arrive(rw3, false)),
+  ]
+  let leave2_events : Array[(Double, comma_app::CuaCursorAction)] = [
+    (1200.0, comma_app::CuaCursorAction::Arrive(rw2, false)),
+    (2200.0, comma_app::CuaCursorAction::Leave(false)),
+  ]
+
+  // 1) Before/after and rest/ripple stills at 2x and 3x, light and dark (all via production `cua_cursor_node`).
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    let pairs : Array[(String, Double, comma_app::CuaCursorRunway, Array[(Double, comma_app::CuaCursorAction)], String, Double)] = [
+      ("before-quick-cua-cursor-" + mode, 2.0, rw2, no_events, "", 1200.0),
+      ("before-quick-cua-cursor-3x-" + mode, 3.0, rw3, no_events, "", 1200.0),
+      ("after-quick-cua-cursor-" + mode, 2.0, rw2, arrive2_events, "wait 1200", 959.0),
+      ("after-quick-cua-cursor-3x-" + mode, 3.0, rw3, arrive3_events, "wait 1200", 959.0),
+      ("quick-cua-cursor-rest-" + mode, 2.0, rw2, arrive2_events, "wait 1200", 959.0),
+      ("quick-cua-cursor-rest-3x-" + mode, 3.0, rw3, arrive3_events, "wait 1200", 959.0),
+      ("quick-cua-cursor-ripple-" + mode, 2.0, rw2, arrive2_events, "wait 1200", 520.0),
+      ("quick-cua-cursor-ripple-3x-" + mode, 3.0, rw3, arrive3_events, "wait 1200", 520.0),
+    ]
+    for item in pairs {
+      let (name, scale, rw, events, prepare, at) = item
+      if !wanted(name) { continue }
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(cua_cursor_scene(dark, rw, events), path=path, w=cua_cursor_shot_w, h=cua_cursor_shot_h, scale=scale, dark=dark, prepare=prepare, at=at, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+  }
+
+  // 2) Arrival and leave frame strips (light, 2x) + 3x macOS arrow contour parity close-up (production `cua_cursor_node`).
+  comma_ui::set_dark(Some(false))
+  let arrive_frames : Array[(String, Double)] = [
+    ("000", 0.0), ("140", 140.0), ("280", 280.0), ("459", 459.0), ("560", 560.0), ("709", 709.0), ("959", 959.0),
+  ]
+  for af in arrive_frames {
+    let name = "quick-cua-cursor-arrive-\{af.0}ms-light"
+    if !wanted(name) { continue }
+    let path = "\{dir}/\{name}.png"
+    let ok = film::picture(cua_cursor_scene(false, rw2, arrive2_events), path=path, w=cua_cursor_shot_w, h=cua_cursor_shot_h, scale=2.0, dark=false, prepare="wait 1200", at=af.1, theme=comma_ui::ui_theme)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  let leave_frames : Array[(String, Double)] = [
+    ("000", 0.0), ("112", 112.0), ("200", 200.0), ("320", 320.0),
+  ]
+  for lf in leave_frames {
+    let name = "quick-cua-cursor-leave-\{lf.0}ms-light"
+    if !wanted(name) { continue }
+    let path = "\{dir}/\{name}.png"
+    let ok = film::picture(cua_cursor_scene(false, rw2, leave2_events), path=path, w=cua_cursor_shot_w, h=cua_cursor_shot_h, scale=2.0, dark=false, prepare="wait 2200", at=lf.1, theme=comma_ui::ui_theme)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  if wanted("quick-cua-cursor-contour-3x-light") {
+    let path = "\{dir}/quick-cua-cursor-contour-3x-light.png"
+    let ok = film::picture(cua_cursor_contour_scene(false), path=path, w=96.0, h=96.0, scale=3.0, dark=false, at=560.0, theme=comma_ui::ui_theme)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+
+  // 3) 60 fps real-speed videos when COMMA_SHOTS_FILM=1 (driven by `ui::after`, immune to reduced-motion clock collapse).
+  if comma_ui_shots_film() {
+    comma_ui::set_dark(Some(false))
+    if wanted("quick-cua-cursor-m1") {
+      let events : Array[(Double, comma_app::CuaCursorAction)] = [
+        (800.0, comma_app::CuaCursorAction::Arrive(rw2, false)),
+        (2460.0, comma_app::CuaCursorAction::Leave(false)),
+        (2780.0, comma_app::CuaCursorAction::Hide),
+      ]
+      let out = "\{dir}/quick-cua-cursor-m1.mp4"
+      let ok = film::film(cua_cursor_scene(false, rw2, events), prepare="wait 600", script="wait 2600", out=out, w=cua_cursor_shot_w, h=cua_cursor_shot_h, scale=2.0, dark=false, fps=60, theme=comma_ui::ui_theme, faults_held=false)
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    if wanted("quick-cua-cursor-reduced") {
+      ui::set_reduced_motion(Some(true))
+      let events : Array[(Double, comma_app::CuaCursorAction)] = [
+        (800.0, comma_app::CuaCursorAction::Arrive(rw2, true)),
+        (1600.0, comma_app::CuaCursorAction::Leave(true)),
+        (1760.0, comma_app::CuaCursorAction::Hide),
+      ]
+      let out = "\{dir}/quick-cua-cursor-reduced.mp4"
+      let ok = film::film(cua_cursor_scene(false, rw2, events), prepare="wait 600", script="wait 1500", out=out, w=cua_cursor_shot_w, h=cua_cursor_shot_h, scale=2.0, dark=false, fps=60, theme=comma_ui::ui_theme, faults_held=false)
+      ui::set_reduced_motion(None)
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    if wanted("quick-cua-cursor-interrupt") {
+      let events : Array[(Double, comma_app::CuaCursorAction)] = [
+        (780.0, comma_app::CuaCursorAction::Arrive(rw2, false)),
+        (1060.0, comma_app::CuaCursorAction::Leave(false)),
+        (1220.0, comma_app::CuaCursorAction::Arrive(rw2, false)),
+        (2520.0, comma_app::CuaCursorAction::Leave(false)),
+        (2840.0, comma_app::CuaCursorAction::Hide),
+      ]
+      let out = "\{dir}/quick-cua-cursor-interrupt.mp4"
+      let ok = film::film(cua_cursor_scene(false, rw2, events), prepare="wait 600", script="wait 2600", out=out, w=cua_cursor_shot_w, h=cua_cursor_shot_h, scale=2.0, dark=false, fps=60, theme=comma_ui::ui_theme, faults_held=false)
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+  }
+  failed
 }
 
 fn quick_cua_shots(dir : String, wanted : (String) -> Bool) -> Int {
@@ -90,5 +327,6 @@ fn quick_cua_shots(dir : String, wanted : (String) -> Bool) -> Int {
       }
     }
   }
+  failed += quick_cua_cursor_shots(dir, wanted)
   failed
 }

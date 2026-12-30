@@ -19,7 +19,7 @@ Lookup reads at most three keys, in this order: `<kind>:<catalog model>`, `<kind
 Use a positive finite decimal string. In lowest terms, its numerator can have only 2 and 5 as prime factors, so its reciprocal also terminates.
 The ledger's remainder table stores the fractional credit after applying the multiplier, with `0 <= r < 1`.
 
-A charge event can name a `channel`. On `external_api`, two rules apply:
+A charge event can name a `channel`. On `external_api` (the [external model API](architecture/external-api.md)), two rules apply:
 
 - Only a Grant with `usage_credits.external_api` set to `true` pays for the usage. An absent key means `false`. The normalizer refuses a value that is not a boolean.
 - Lookup skips `<kind>:*`. The two exact keys still apply; other usage uses 1×.

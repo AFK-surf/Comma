@@ -155,12 +155,20 @@ test "browser tabs, Home review snooze/done, TryPluginInChat draft handoff, and 
 
   // Browser tab lifecycle: open, select, close fallback.
   let m = AppModel::new()
+  debug_assert(!m.right_sidebar_open.get(), "right sidebar starts closed")
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("example.com")))
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == SidebarTab::Browser, "opening a browser tab expands the right sidebar")
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("docs.example.com")))
   let tabs = m.ui.browser_tabs.get()
   debug_assert(tabs.length() == 2 && m.ui.browser_at.get() == tabs[1].id, "second tab active")
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::CloseBrowserTab(tabs[1].id)))
   debug_assert(m.ui.browser_tabs.get().length() == 1 && m.ui.browser_at.get() == tabs[0].id, "focus falls back to remaining tab")
+  // OpenBrowserTab always opens a real browser page (never hijacked into a Link tab) and stops any active history stream.
+  let m_link = AppModel::new()
+  m_link.more.history_stream_active.set(true)
+  let fx_mail = m_link.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("https://mail.google.com/")))
+  debug_assert(m_link.right_sidebar_open.get() && m_link.ui.browser_tabs.get().length() == 1 && m_link.sidebar.tabs.get().length() == 0, "OpenBrowserTab opens a real browser page even for mail URLs")
+  debug_assert(fx_mail.contains(Effect::More(MoreCmd::StopSessionHistoryStream)), "OpenBrowserTab stops active history stream via sidebar_read")
 
   // Home review_tasks: mark done, undo, snooze until clock passes.
   debug_assert(m.review_tasks().length() == 1 && m.review_tasks()[0].id == "t-smoke", "one review task")

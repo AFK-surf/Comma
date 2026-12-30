@@ -68,6 +68,25 @@ defmodule CommaWeb.CommaReleaseTest do
     end)
   end
 
+  test "verified Stripe sync warns when the current personal catalog has no purchasable prices" do
+    with_billing_repo(fn _repo ->
+      assert [_summary] = Comma.Release.sync_billing_catalog()
+
+      log =
+        capture_log(fn ->
+          assert [_summary] =
+                   Comma.Release.sync_billing_provider_catalog(
+                     dry_run: true,
+                     verify_local_mapping: true
+                   )
+        end)
+
+      count = length(Comma.Billing.PricingV1.purchasable_keys())
+      assert log =~ "Comma personal Stripe catalog has no purchasable prices"
+      assert log =~ "synced=#{count} purchasable=0"
+    end)
+  end
+
   test "release migrate catalog seeding can stay local-only without Stripe calls" do
     assert [summary] =
              with_billing_repo(fn _repo ->
@@ -78,6 +97,15 @@ defmodule CommaWeb.CommaReleaseTest do
     assert summary.provider_prices == []
     assert summary.provider_sync == :skipped
     assert stripe_calls() == []
+
+    with_billing_repo(fn repo ->
+      assert {:ok, %{surface: "bridge"}} =
+               BillingCommerce.PackageCatalog.get_package_version(%{
+                 repo: repo,
+                 package_code: "bridge_team_workspace_seat",
+                 version: "2027-01-monthly"
+               })
+    end)
   end
 
   test "provider release sync starts the Stripe transport without started apps" do

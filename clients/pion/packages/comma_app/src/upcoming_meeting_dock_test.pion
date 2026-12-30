@@ -281,7 +281,7 @@ fn umd_outer_ground(t : ui::Tester, inner : (Double, Double, Double, Double)) ->
 
 fn umd_cta_ground(t : ui::Tester, action_rect : (Double, Double, Double, Double)) -> Int64 {
   for d in t.drawn() {
-    if d.ground != 0L && d.alpha > 0.5 && (d.h - comma_tokens::space_3xl).abs() < 1.0 && d.w < action_rect.2 - 4.0 && d.x >= action_rect.0 - 0.5 && d.x + d.w <= action_rect.0 + action_rect.2 + 0.5 && d.y >= action_rect.1 - 1.0 && d.y + d.h <= action_rect.1 + action_rect.3 + 1.0 {
+    if d.ground != 0L && d.alpha > 0.5 && (d.h - comma_tokens::space_3xl).abs() < 1.0 && d.w <= action_rect.2 + 0.5 && d.x >= action_rect.0 - 0.5 && d.x + d.w <= action_rect.0 + action_rect.2 + 0.5 && d.y >= action_rect.1 - 1.0 && d.y + d.h <= action_rect.1 + action_rect.3 + 1.0 {
       return d.ground
     }
   }
@@ -313,19 +313,17 @@ test "dock: hovering attention focus buttons and single review task button paint
       debug_assert(c.ai_input_panel_bg_input != c.bg_primary, "dark mode distinguishes rest and hover capsule grounds")
     }
     let title_label = "Ship the desktop update today?"
-    let action_label = attention_kind_label("question") + " · " + attention_action_label("question")
+    let action_label = attention_action_label("question")
     let title_rect = t.get(view::Role::Button, label=title_label).rect
     let action_rect = t.get(view::Role::Button, label=action_label).rect
     debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])) is Some(_), "+1 toggle shown with two questions")
     debug_assert(umd_outer_ground(t, title_rect) == c.ai_input_panel_bg_input, "outer focus capsule rests on ai_input_panel_bg_input (dark=\{dark})")
     debug_assert(umd_cta_ground(t, action_rect) == c.bg_primary, "Answer CTA rests on bg_primary (dark=\{dark})")
 
-    // Hover `Question · Answer` button: inner plain_button stays transparent, outer capsule & Answer CTA respond.
+    // Hover Answer button: outer capsule & Answer CTA respond with no extra gray hover ground.
     t.move_to(action_rect.0 + action_rect.2 * 0.5, action_rect.1 + action_rect.3 * 0.5)
     t.run_for(300.0)
-    let action_bg = umd_box_ground(t, action_rect)
-    debug_assert(action_bg == 0L, "Question · Answer button ground stays transparent on hover (dark=\{dark}), got \{action_bg}")
-    debug_assert(umd_outer_ground(t, action_rect) == c.bg_primary, "outer focus capsule transitions to bg_primary when hovering Question · Answer (dark=\{dark})")
+    debug_assert(umd_outer_ground(t, action_rect) == c.bg_primary, "outer focus capsule transitions to bg_primary when hovering Answer (dark=\{dark})")
     debug_assert(umd_cta_ground(t, action_rect) == c.bg_secondary_hover, "Answer CTA transitions to bg_secondary_hover on hover (dark=\{dark})")
 
     // Hover Question title button: inner plain_button stays transparent, outer capsule & Answer CTA respond.

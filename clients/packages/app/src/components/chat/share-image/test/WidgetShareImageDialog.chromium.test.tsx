@@ -10,7 +10,7 @@ const kpiPoster: WidgetPosterPayload = {
   id: "w-kpi-browser",
   kind: "declarative",
   title: "Tokyo Weather",
-  size: "regular",
+  size: "small",
   spaceName: "Morning",
   theme: {
     mode: "light",

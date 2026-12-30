@@ -68,11 +68,12 @@ defmodule AlertRouter.Adapters.GCPMonitoring do
   def normalize(_payload, _opts), do: {:error, :invalid_gcp_payload}
 
   # The series labels a PromQL condition groups by (the failing route, the
-  # stuck provider and state) say where the alert is, as do the labels a log
-  # condition extracts (`llm_model_not_found`: model, provider, funding).
+  # stuck provider and state, or the group triage provider and signal) say
+  # where the alert is, as do the labels a log condition extracts
+  # (`llm_model_not_found`: model, provider, funding).
   # Only reviewed keys with plain values are shown; anything else stays out of
   # the card.
-  @scope_keys ~w(route provider model funding state stage phase outcome)
+  @scope_keys ~w(route provider signal model funding state stage phase outcome)
 
   defp scope(%{"labels" => labels}) when is_map(labels) do
     @scope_keys

@@ -4,6 +4,7 @@ import "ioerr"
 import "json"
 import "os"
 import "station_fs_ops"
+import "station_vmm"
 
 pub let MAX_OUTPUT_BYTES : Int = 65536
 pub let MAX_FILE_BYTES : Int = 10485760
@@ -70,7 +71,8 @@ pub fn is_known_salix_method(method : String) -> Bool {
   method == "meeting_send_chat" ||
   method == "meeting_session_status" ||
   method == "meeting_artifact_read" ||
-  method == "read_ref"
+  method == "read_ref" ||
+  station_vmm::is_vmm_method(method)
 }
 
 /// Device read-only methods permitted when `device_mode == true && device_access != Off`.
@@ -131,13 +133,14 @@ pub struct ScopeSnapshot {
 pub struct RuntimeScopeState {
   inner : Mutex[ScopeSnapshot]
   pub config_lock : Mutex[Unit]
+  revoke_epoch : AtomicInt
 }
 
 pub fn runtime_scope_state_new_with_config_lock(
   snap : ScopeSnapshot,
   config_lock : Mutex[Unit],
 ) -> RuntimeScopeState {
-  RuntimeScopeState::{ inner: Mutex::new(snap), config_lock: config_lock }
+  RuntimeScopeState::{ inner: Mutex::new(snap), config_lock: config_lock, revoke_epoch: AtomicInt::new(0) }
 }
 
 pub fn runtime_scope_state_new(snap : ScopeSnapshot) -> RuntimeScopeState {
@@ -146,6 +149,20 @@ pub fn runtime_scope_state_new(snap : ScopeSnapshot) -> RuntimeScopeState {
 
 pub fn RuntimeScopeState::snapshot(self : RuntimeScopeState) -> ScopeSnapshot {
   self.inner.with_lock(fn(s) { s })
+}
+
+pub fn RuntimeScopeState::revoke_epoch(self : RuntimeScopeState) -> Int64 {
+  self.revoke_epoch.load().to_int64()
+}
+
+/// Atomically read `(ScopeSnapshot, revoke_epoch)` under `self.inner` so a concurrent
+/// `Full -> Read -> Full` transition is always observed as a higher `revoke_epoch`.
+pub fn RuntimeScopeState::snapshot_with_revoke(self : RuntimeScopeState) -> (ScopeSnapshot, Int64) {
+  self.inner.with_lock(fn(s) { (s, self.revoke_epoch.load().to_int64()) })
+}
+
+fn RuntimeScopeState::bump_revoke_epoch(self : RuntimeScopeState) -> Unit {
+  let _ = self.revoke_epoch.fetch_add(1)
 }
 
 pub fn RuntimeScopeState::current_scope(self : RuntimeScopeState) -> String {
@@ -178,6 +195,9 @@ pub fn RuntimeScopeState::set_current_scope(self : RuntimeScopeState, next : Str
       } else {
         if wanted == "" { AccessLevel::Full } else { AccessLevel::Read }
       }
+      if wanted == SCOPE_LOCAL_FILE_READ {
+        self.bump_revoke_epoch()
+      }
       (
         ScopeSnapshot::{
           ..s,
@@ -196,6 +216,9 @@ pub fn RuntimeScopeState::set_current_scope(self : RuntimeScopeState, next : Str
 pub fn RuntimeScopeState::apply_access_level(self : RuntimeScopeState, next : AccessLevel) -> ScopeSnapshot {
   self.inner.replace_with(fn(s) {
     let next_scope = scope_for_access(next)
+    if next_scope == SCOPE_LOCAL_FILE_READ {
+      self.bump_revoke_epoch()
+    }
     let widened = if next_scope == "" && s.started_scoped { true } else { s.dynamically_widened }
     let updated = ScopeSnapshot::{
       ..s,

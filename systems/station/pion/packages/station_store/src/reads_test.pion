@@ -1,0 +1,520 @@
+// Deterministic unit tests for `station_store` read-only open, `r.host` isolation, and read helpers.
+// Zero wall clock, sleep, or os_random calls.
+
+import "base_codec"
+import "fs"
+import "sql_db"
+
+fn reads_temp_dir(w : World, prefix : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "st-reads-" + prefix + "-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.message)
+  }
+}
+
+test "open_readonly does not create missing db, rejects corrupt db, and reads concurrently with writer" (w : World) {
+  let dir = reads_temp_dir(w, "open-readonly")
+  let missing_db = fs::join(dir, "station.db")
+  let archive_dir = fs::join(dir, "archive")
+  match Store::open_readonly(w, missing_db, archive_dir) {
+    Ok(s) => {
+      s.close(w)
+      panic("open_readonly must fail when station.db does not exist")
+    }
+    Err(_) => ()
+  }
+  expect(!path_exists(w, missing_db), "open_readonly must NOT create station.db")
+  expect(!path_exists(w, archive_dir), "open_readonly must NOT create archive dir")
+
+  // Corrupt file fails read query (not silently empty) and closes cleanly so dir is removable.
+  let corrupt_dir = reads_temp_dir(w, "open-readonly-corrupt")
+  let corrupt_db = fs::join(corrupt_dir, "station.db")
+  expect(fs::write_file(w, corrupt_db, "not a sqlite database file".to_bytes()) is Ok(_), "write corrupt db")
+  let corrupt_failed = match Store::open_readonly(w, corrupt_db, fs::join(corrupt_dir, "archive")) {
+    Err(_) => true
+    Ok(s) => {
+      let q = s.list_threads()
+      s.close(w)
+      q is Err(_)
+    }
+  }
+  expect(corrupt_failed, "corrupt station.db must fail open_readonly or query")
+  expect(fs::remove_all(w, corrupt_dir) is Ok(_), "corrupt dir must be removable after close")
+
+  // Concurrent writer + open_readonly reader in WAL mode; reader sees snapshot and rejects writes.
+  let writer = unwrap_open(w, Store::open(w, missing_db, None, fn() -> Int64 { 1700000001000L }), "writer open")
+  unwrap_ok(writer.insert_session(make_session("s-rw", "tok-rw", 1700000001000L)), "insert s-rw")
+  let th = unwrap_ok(
+    writer.open_thread_of("ember", "c-rw", "ts-rw", Some("Concurrent"), Some("lin@example.com"), Some("s-rw")),
+    "open thread",
+  )
+  let _ = unwrap_ok(writer.join_thread(th.id, "s-rw", "ember"), "join")
+  let _ = unwrap_ok(writer.insert_message(w, new_message(th.id, "m1", "person", "lin@example.com", "hello")), "msg 1")
+
+  let reader = unwrap_open(w, Store::open_readonly(w, missing_db, archive_dir, wait_ms=250), "open_readonly")
+  // query_only=ON must reject writes.
+  expect(reader.touch("s-rw") is Err(_), "open_readonly connection must reject writes")
+
+  // True snapshot isolation: acquire read_tx snapshot via thread_host_of, THEN commit msg 2 on writer,
+  // THEN assert last_entry inside the SAME read_tx still sees 1, and next read_tx sees 2.
+  let snap_res = reader.read_tx(fn() -> Result[(Option[String], Int64), StoreError] {
+    let h = reader.thread_host_of(th.id)?
+    let _ = writer.insert_message(w, new_message(th.id, "m2", "agent", "s-rw", "world"))?
+    let last = reader.last_entry(w, th.id)?
+    Ok((h, last))
+  })
+  let (host_v, last_v) = unwrap_ok(snap_res, "read_tx")
+  expect(host_v == Some("salix:host-1"), "expected salix:host-1")
+  expect(last_v == 1L, "snapshot inside read_tx must still see last_entry=1, got " + last_v.to_string())
+
+  let last2 = unwrap_ok(reader.read_tx(fn() { reader.last_entry(w, th.id) }), "read_tx 2")
+  expect(last2 == 2L, "next read_tx must see committed write 2, got " + last2.to_string())
+
+  // Callback Err rolls back cleanly and allows subsequent read_tx.
+  let err_tx : Result[Int64, StoreError] = reader.read_tx(fn() {
+    let _ = reader.thread_host_of(th.id)?
+    Err(store_err("test_abort", "intentional rollback"))
+  })
+  expect(err_tx is Err(_), "read_tx must propagate callback Err")
+  let after_rb = unwrap_ok(reader.read_tx(fn() { reader.last_entry(w, th.id) }), "read_tx after rollback")
+  expect(after_rb == 2L, "read_tx must reopen cleanly after rollback")
+
+  // Exclusive lock in rollback-journal mode triggers SQLITE_BUSY Err on short wait_ms reader cleanly.
+  let busy_dir = reads_temp_dir(w, "open-readonly-busy")
+  let busy_db = fs::join(busy_dir, "station.db")
+  let writer_busy = unwrap_open(w, Store::open(w, busy_db, None, fn() -> Int64 { 1700000001000L }), "writer_busy open")
+  expect(writer_busy.db().exec("PRAGMA journal_mode = DELETE") is Ok(_), "switch to rollback journal")
+  let reader_busy = unwrap_open(w, Store::open_readonly(w, busy_db, fs::join(busy_dir, "archive"), wait_ms=10), "open_readonly busy")
+  expect(writer_busy.db().exec("BEGIN EXCLUSIVE") is Ok(_), "writer begin exclusive")
+  let busy_q = reader_busy.read_tx(fn() { reader_busy.list_threads() })
+  expect(writer_busy.db().exec("ROLLBACK") is Ok(_), "writer rollback exclusive")
+  expect(busy_q is Err(_), "exclusive lock must surface SQLITE_BUSY Err to short-timeout reader")
+  reader_busy.close(w)
+  writer_busy.close(w)
+  expect(fs::remove_all(w, busy_dir) is Ok(_), "cleanup busy_dir")
+
+  // `entries_after` at I64_MAX must not overflow to I64_MIN.
+  let after_max = unwrap_ok(reader.entries_after(w, th.id, I64_MAX), "entries_after I64_MAX")
+  expect(after_max.length() == 0, "entries_after(I64_MAX) must return empty array")
+
+  reader.close(w)
+  writer.close(w)
+  expect(fs::remove_all(w, dir) is Ok(_), "dir must be removable after closing reader and writer")
+}
+
+test "session_host_of and thread_host_of enforce 5-class r.host isolation without fallback" (w : World) {
+  let dir = reads_temp_dir(w, "host-isolation")
+  let db_path = fs::join(dir, "station.db")
+  let store = unwrap_open(w, Store::open(w, db_path, None, fn() -> Int64 { 1700000002000L }), "open")
+
+  let s_a = make_session("s-a", "tok-a", 1700000002000L)
+  let s_b = NewSession::{
+    key: "s-b", connect: "ember", session_scope: Some("thread"), title: None, created_by: Some("lin@example.com"),
+    runtime: "claude", profile: "default", profile_pinned: false, model: None, effort: None, fast: None,
+    workspace: "/tmp/ws-b", cwd: None, runtime_session_id: None, token: "tok-b",
+    created_at: 1700000002000L, last_active_at: 1700000002000L, host: Some("salix:ws-b"),
+  }
+  let s_null = NewSession::{
+    key: "s-null", connect: "ember", session_scope: Some("thread"), title: None, created_by: Some("lin@example.com"),
+    runtime: "claude", profile: "default", profile_pinned: false, model: None, effort: None, fast: None,
+    workspace: "/tmp/ws-null", cwd: None, runtime_session_id: None, token: "tok-null",
+    created_at: 1700000002000L, last_active_at: 1700000002000L, host: None,
+  }
+  let s_empty = NewSession::{
+    key: "s-0-empty", connect: "ember", session_scope: Some("thread"), title: None, created_by: Some("lin@example.com"),
+    runtime: "claude", profile: "default", profile_pinned: false, model: None, effort: None, fast: None,
+    workspace: "/tmp/ws-empty", cwd: None, runtime_session_id: None, token: "tok-empty",
+    created_at: 1700000002000L, last_active_at: 1700000002000L, host: Some(""),
+  }
+  unwrap_ok(store.insert_session(s_a), "insert s_a")
+  unwrap_ok(store.insert_session(s_b), "insert s_b")
+  unwrap_ok(store.insert_session(s_null), "insert s_null")
+  unwrap_ok(store.insert_session(s_empty), "insert s_empty")
+
+  expect(unwrap_ok(store.session_host_of("s-a"), "host s-a") == Some("salix:host-1"), "s-a host")
+  expect(unwrap_ok(store.session_host_of("s-b"), "host s-b") == Some("salix:ws-b"), "s-b host")
+  expect(unwrap_ok(store.session_host_of("s-null"), "host s-null") == None, "s-null host must be None")
+  expect(unwrap_ok(store.session_host_of("s-0-empty"), "host s-0-empty") == None, "s-0-empty host must be None")
+  expect(unwrap_ok(store.session_host_of("s-missing"), "host missing") == None, "missing session must be None")
+
+  // 1. Normal home -> salix:host-1
+  let t_a = unwrap_ok(store.open_thread_of("ember", "c", "t-a", None, None, Some("s-a")), "t_a")
+  // 2. Normal home -> salix:ws-b
+  let t_b = unwrap_ok(store.open_thread_of("ember", "c", "t-b", None, None, Some("s-b")), "t_b")
+  // 3. home -> s-null (NULL host)
+  let t_null = unwrap_ok(store.open_thread_of("ember", "c", "t-null", None, None, Some("s-null")), "t_null")
+  // 4. home = NULL, thread_sessions has s-0-empty FIRST in PK order (empty string host), then s-a (salix:host-1)
+  // SQL must NOT skip s-0-empty via `AND s.host != ''`!
+  let t_empty_first = unwrap_ok(store.open_thread_of("ember", "c", "t-empty", None, None, None), "t_empty")
+  let _ = unwrap_ok(store.join_thread(t_empty_first.id, "s-0-empty", "ember"), "join s-0-empty")
+  let _ = unwrap_ok(store.join_thread(t_empty_first.id, "s-a", "ember"), "join s-a")
+  // 5. Dangling home (points to s-null with no host), even though thread_sessions has s-a!
+  // Must NOT fall back to thread_sessions!
+  let t_dangling = unwrap_ok(store.open_thread_of("ember", "c", "t-dangling", None, None, Some("s-null")), "t_dangling")
+  let _ = unwrap_ok(store.join_thread(t_dangling.id, "s-a", "ember"), "join s-a on dangling")
+  // 6. home = NULL, thread_sessions has only s-a -> salix:host-1
+  let t_no_home_a = unwrap_ok(store.open_thread_of("ember", "c", "t-no-home-a", None, None, None), "t_no_home_a")
+  let _ = unwrap_ok(store.join_thread(t_no_home_a.id, "s-a", "ember"), "join s-a on no-home")
+
+  expect(unwrap_ok(store.thread_host_of(t_a.id), "t_a") == Some("salix:host-1"), "t_a host")
+  expect(unwrap_ok(store.thread_host_of(t_b.id), "t_b") == Some("salix:ws-b"), "t_b host")
+  expect(unwrap_ok(store.thread_host_of(t_null.id), "t_null") == None, "t_null must be None")
+  expect(unwrap_ok(store.thread_host_of(t_empty_first.id), "t_empty_first") == None, "empty host row must NOT fall through to s-a")
+  expect(unwrap_ok(store.thread_host_of(t_dangling.id), "t_dangling") == None, "dangling home must NOT fall back to thread_sessions")
+  expect(unwrap_ok(store.thread_host_of(t_no_home_a.id), "t_no_home_a") == Some("salix:host-1"), "home=NULL uses thread_sessions")
+  expect(unwrap_ok(store.thread_host_of(999999L), "missing") == None, "missing thread must be None")
+
+  store.close(w)
+  expect(fs::remove_all(w, dir) is Ok(_), "cleanup")
+}
+
+test "runs_elsewhere, router_requests, answered_entries, pending_card, asking_message" (w : World) {
+  let dir = reads_temp_dir(w, "read-helpers")
+  let db_path = fs::join(dir, "station.db")
+  let store = unwrap_open(w, Store::open(w, db_path, None, fn() -> Int64 { 1700000003000L }), "open")
+  unwrap_ok(store.insert_session(make_session("s-1", "tok-1", 1700000003000L)), "insert s-1")
+  let th = unwrap_ok(store.open_thread_of("ember", "c", "ts-1", Some("T1"), Some("lin@example.com"), Some("s-1")), "open th")
+  let _ = unwrap_ok(store.join_thread(th.id, "s-1", "ember"), "join")
+
+  // runs_elsewhere: task_runs + task_sessions (latest joined_at wins)
+  expect(unwrap_ok(store.runs_elsewhere(th.id), "none initially") is None, "no runs_elsewhere initially")
+  expect(
+    store.db().run_args(
+      "INSERT INTO task_runs (thread, station, at) VALUES (?, ?, ?)",
+      [sql_db::SqlArg::I64(th.id), sql_db::SqlArg::Str("remote-st"), sql_db::SqlArg::I64(1700000003100L)],
+    ) is Ok(_),
+    "insert task_runs",
+  )
+  expect(
+    store.db().run_args(
+      "INSERT INTO task_sessions (thread, station, session, joined_at, start) VALUES (?, ?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::I64(th.id),
+        sql_db::SqlArg::Str("remote-st"),
+        sql_db::SqlArg::Str("rs-old"),
+        sql_db::SqlArg::I64(100L),
+        sql_db::SqlArg::Str("{\"runtime\":\"codex\",\"model\":\"gpt-5\"}"),
+      ],
+    ) is Ok(_),
+    "insert old task_sessions",
+  )
+  expect(
+    store.db().run_args(
+      "INSERT INTO task_sessions (thread, station, session, joined_at, start) VALUES (?, ?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::I64(th.id),
+        sql_db::SqlArg::Str("remote-st"),
+        sql_db::SqlArg::Str("rs-new"),
+        sql_db::SqlArg::I64(200L),
+        sql_db::SqlArg::Str("{\"runtime\":\"claude\",\"model\":\"claude-sonnet-4-6\"}"),
+      ],
+    ) is Ok(_),
+    "insert new task_sessions",
+  )
+  match unwrap_ok(store.runs_elsewhere(th.id), "runs_elsewhere") {
+    Some(r) => {
+      expect(r.station == "remote-st", "station mismatch")
+      expect(r.session == Some("rs-new"), "latest session must win")
+      expect(r.runtime == Some("claude"), "runtime mismatch")
+      expect(r.model == Some("claude-sonnet-4-6"), "model mismatch")
+    }
+    None => panic("expected runs_elsewhere")
+  }
+
+  // router_requests & answered_entries
+  let (n1, _) = unwrap_ok(store.insert_message(w, new_message(th.id, "ts1", "person", "lin@example.com", "req")), "m1")
+  expect(
+    store.db().run_args(
+      "INSERT INTO task_posts (thread, station, session, key, n) VALUES (?, 'local', 'task.say', 'k1', ?)",
+      [sql_db::SqlArg::I64(th.id), sql_db::SqlArg::I64(n1)],
+    ) is Ok(_),
+    "insert task_posts",
+  )
+  expect(
+    store.db().run_args(
+      "INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, 's-1', ?)",
+      [sql_db::SqlArg::I64(th.id), sql_db::SqlArg::I64(n1), sql_db::SqlArg::I64(1700000003000L)],
+    ) is Ok(_),
+    "insert delivery",
+  )
+  let (n2, _) = unwrap_ok(store.insert_message(w, new_message(th.id, "ts2", "agent", "s-1", "reply")), "m2")
+  let reqs = unwrap_ok(store.router_requests(th.id), "router_requests")
+  expect(reqs.get(n1) == Some(true), "n1 must be router request")
+  expect(reqs.get(n2) is None, "n2 must not be router request")
+  let ans = unwrap_ok(store.answered_entries(th.id, [(n2, "s-1", 1700000003000L)]), "answered_entries")
+  expect(ans.get(n2) == Some(n1), "n2 must answer n1")
+
+  // asking_message: finds agent post by `about` seq or time window, suppressed once person replies or carded.
+  match unwrap_ok(store.asking_message(w, th.id, Some(n2), 0L, I64_MAX), "asking_message by about") {
+    Some((am, earlier)) => {
+      expect(am.n == n2, "asking_message must return n2")
+      expect(earlier.length() == 1 && earlier[0].n == n1, "earlier must include n1")
+    }
+    None => panic("expected asking_message by about")
+  }
+  match unwrap_ok(store.asking_message(w, th.id, None, 1700000002900L, 1700000003500L), "asking_message by window") {
+    Some((am, _)) => expect(am.n == n2, "asking_message by window must return n2")
+    None => panic("expected asking_message by window")
+  }
+
+  // pending_card: active card returned, asking_message suppressed on carded post, then closed/answered clears it.
+  let card_msg = NewMessage::{
+    thread: th.id, ts: "ts3", author_kind: "agent", author: "s-1", text: "choose one",
+    attachments: [], quotes: [], declared: Some("need_decision"), client: None, profile: None,
+    card: Some(base_codec::json_obj([
+      ("type", base_codec::json_str("options")),
+      ("options", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Ship"))])])),
+    ])),
+    options: None, at: Some(1700000003200L), milestones: None, deliver_to_slots: None, visible_to_slots: None,
+  }
+  let (n3, _) = unwrap_ok(store.insert_message(w, card_msg), "m3 card")
+  match unwrap_ok(store.pending_card(th.id), "pending_card active") {
+    Some((cm, cj)) => {
+      expect(cm.n == n3, "pending_card must return n3")
+      let is_opts = match base_codec::json_get(cj, "type") {
+        Some(base_codec::Json::Str(t)) => t == "options"
+        _ => false
+      }
+      expect(is_opts, "card type options")
+    }
+    None => panic("expected active pending_card")
+  }
+  expect(unwrap_ok(store.asking_message(w, th.id, Some(n3), 0L, I64_MAX), "carded suppressed") is None, "carded post must suppress asking_message")
+  expect(
+    store.db().run_args(
+      "INSERT INTO closed_cards (thread, n, viewer, at) VALUES (?, ?, 'lin@example.com', 1700000003300)",
+      [sql_db::SqlArg::I64(th.id), sql_db::SqlArg::I64(n3)],
+    ) is Ok(_),
+    "close card",
+  )
+  expect(unwrap_ok(store.pending_card(th.id), "closed card cleared") is None, "closed card must not be pending")
+
+  // Mandatory v12 tables missing must return Err (never silently Ok(None)/Ok(empty)).
+  // Check task_sessions FIRST while task_runs still has a row so runs_elsewhere reaches task_sessions.
+  expect(store.db().exec("DROP TABLE task_sessions") is Ok(_), "drop task_sessions")
+  expect(store.runs_elsewhere(th.id) is Err(_), "missing task_sessions must return Err")
+  expect(store.db().exec("DROP TABLE task_runs") is Ok(_), "drop task_runs")
+  expect(store.runs_elsewhere(th.id) is Err(_), "missing task_runs must return Err")
+  expect(store.db().exec("DROP TABLE task_posts") is Ok(_), "drop task_posts")
+  expect(store.router_requests(th.id) is Err(_), "missing task_posts must return Err")
+
+  store.close(w)
+  expect(fs::remove_all(w, dir) is Ok(_), "cleanup")
+}
+
+test "R3 P0: list_host_ember_threads and slack_origins_for_sessions match thread_host_of on NULL vs empty host" (w : World) {
+  let dir = reads_temp_dir(w, "batch-null-empty-host")
+  let db_path = fs::join(dir, "station.db")
+  let store = unwrap_open(w, Store::open(w, db_path, None, fn() -> Int64 { 1700000005000L }), "open")
+
+  // Lexically: "s-0-null" < "s-1-empty" < "s-2-a"
+  let s_null = NewSession::{
+    key: "s-0-null", connect: "ember", session_scope: Some("thread"), title: None, created_by: Some("lin@example.com"),
+    runtime: "claude", profile: "default", profile_pinned: false, model: None, effort: None, fast: None,
+    workspace: "/tmp/ws-null", cwd: None, runtime_session_id: None, token: "tok-null",
+    created_at: 1700000005000L, last_active_at: 1700000005000L, host: None,
+  }
+  let s_empty = NewSession::{
+    key: "s-1-empty", connect: "ember", session_scope: Some("thread"), title: None, created_by: Some("lin@example.com"),
+    runtime: "claude", profile: "default", profile_pinned: false, model: None, effort: None, fast: None,
+    workspace: "/tmp/ws-empty", cwd: None, runtime_session_id: None, token: "tok-empty",
+    created_at: 1700000005000L, last_active_at: 1700000005000L, host: Some(""),
+  }
+  let s_a = make_session("s-2-a", "tok-a", 1700000005000L)
+  unwrap_ok(store.insert_session(s_null), "ins s_null")
+  unwrap_ok(store.insert_session(s_empty), "ins s_empty")
+  unwrap_ok(store.insert_session(s_a), "ins s_a")
+
+  // Case 1 (ember): home=None, first member host=NULL, second member host='salix:host-1' -> MUST match!
+  let em_null = unwrap_ok(store.open_thread_of("ember", "c", "em-null", Some("EmNull"), Some("lin@example.com"), None), "em_null")
+  let _ = unwrap_ok(store.join_thread(em_null.id, "s-0-null", "ember"), "j1")
+  let _ = unwrap_ok(store.join_thread(em_null.id, "s-2-a", "ember"), "j2")
+
+  // Case 2 (ember): home=None, first member host='', second member host='salix:host-1' -> MUST be excluded!
+  let em_empty = unwrap_ok(store.open_thread_of("ember", "c", "em-empty", Some("EmEmpty"), Some("lin@example.com"), None), "em_empty")
+  let _ = unwrap_ok(store.join_thread(em_empty.id, "s-1-empty", "ember"), "j3")
+  let _ = unwrap_ok(store.join_thread(em_empty.id, "s-2-a", "ember"), "j4")
+
+  expect(unwrap_ok(store.thread_host_of(em_null.id), "th_null") == Some("salix:host-1"), "single check em_null == host-1")
+  expect(unwrap_ok(store.thread_host_of(em_empty.id), "th_empty") is None, "single check em_empty == None")
+
+  let batch_em = unwrap_ok(store.list_host_ember_threads("salix:host-1", false), "list_host_ember_threads")
+  expect(batch_em.length() == 1 && batch_em[0].id == em_null.id, "batch ember must include em_null and exclude em_empty")
+
+  // Case 3 (Slack): home=None, first member host=NULL, second member host='salix:host-1' -> MUST match!
+  let sl_null = unwrap_ok(store.open_thread_of("slack", "C1", "sl-null", Some("SlNull"), Some("slack:c1:U1"), None), "sl_null")
+  let _ = unwrap_ok(store.join_thread(sl_null.id, "s-0-null", "c1"), "j5")
+  let _ = unwrap_ok(store.join_thread(sl_null.id, "s-2-a", "c1"), "j6")
+
+  // Case 4 (Slack): home=None, first member host='', second member host='salix:host-1' -> MUST be excluded!
+  let sl_empty = unwrap_ok(store.open_thread_of("slack", "C1", "sl-empty", Some("SlEmpty"), Some("slack:c1:U1"), None), "sl_empty")
+  let _ = unwrap_ok(store.join_thread(sl_empty.id, "s-1-empty", "c1"), "j7")
+  let _ = unwrap_ok(store.join_thread(sl_empty.id, "s-2-a", "c1"), "j8")
+
+  expect(unwrap_ok(store.thread_host_of(sl_null.id), "sl_null") == Some("salix:host-1"), "single check sl_null == host-1")
+  expect(unwrap_ok(store.thread_host_of(sl_empty.id), "sl_empty") is None, "single check sl_empty == None")
+
+  let origins = unwrap_ok(store.slack_origins_for_sessions(w, "salix:host-1", ["s-2-a", "s-1-empty"]), "slack_origins")
+  match origins.get("s-2-a") {
+    Some(ot) => expect(ot.id == sl_null.id, "s-2-a must pick sl_null, not sl_empty")
+    None => panic("expected sl_null origin for s-2-a")
+  }
+  expect(origins.get("s-1-empty") is None, "s-1-empty must not match sl_empty")
+
+  store.close(w)
+  expect(fs::remove_all(w, dir) is Ok(_), "cleanup")
+}
+
+test "three-way SQL host ownership parity (joined_at/rowid tie-break, home=NULL/empty, host='' truncation) and file_stamp/data_version" (w : World) {
+  let dir = reads_temp_dir(w, "three-way-host")
+  let db_path = fs::join(dir, "station.db")
+  expect(db_file_stamp(db_path) is None, "missing db must return None file_stamp")
+
+  let mut now_ms = 1700000010000L
+  let store = unwrap_open(w, Store::open(w, db_path, None, fn() -> Int64 { now_ms }), "open")
+
+  let mk = fn(key : String, host : Option[String]) -> NewSession {
+    NewSession::{
+      key,
+      connect: "ember",
+      session_scope: Some("thread"),
+      title: None,
+      created_by: Some("lin@example.com"),
+      runtime: "claude",
+      profile: "default",
+      profile_pinned: false,
+      model: None,
+      effort: None,
+      fast: None,
+      workspace: "/tmp/ws-" + key,
+      cwd: None,
+      runtime_session_id: None,
+      token: "tok-" + key,
+      created_at: now_ms,
+      last_active_at: now_ms,
+      host,
+    }
+  }
+  // Lexically: "sA" < "sB" < "sZ-empty"
+  unwrap_ok(store.insert_session(mk("sA", Some("salix:host-a"))), "ins sA")
+  unwrap_ok(store.insert_session(mk("sB", Some("salix:host-b"))), "ins sB")
+  unwrap_ok(store.insert_session(mk("sZ-empty", Some(""))), "ins sZ-empty")
+
+  // 1. Ember thread with home=NULL: sB (lexically later) joins BEFORE sA -> owner MUST be host-b!
+  let em_null = unwrap_ok(store.open_thread_of("ember", "c", "em-null-order", Some("EmNullOrder"), Some("lin@example.com"), None), "em_null")
+  now_ms = 1700000011000L
+  let _ = unwrap_ok(store.join_thread(em_null.id, "sB", "ember"), "em_null j sB")
+  now_ms = 1700000012000L
+  let _ = unwrap_ok(store.join_thread(em_null.id, "sA", "ember"), "em_null j sA")
+
+  // 2. Ember thread with home="" (empty string): sB joins BEFORE sA -> owner MUST be host-b!
+  let em_empty_home = unwrap_ok(store.open_thread_of("ember", "c", "em-ehome-order", Some("EmEhomeOrder"), Some("lin@example.com"), Some("")), "em_ehome")
+  now_ms = 1700000013000L
+  let _ = unwrap_ok(store.join_thread(em_empty_home.id, "sB", "ember"), "em_ehome j sB")
+  now_ms = 1700000014000L
+  let _ = unwrap_ok(store.join_thread(em_empty_home.id, "sA", "ember"), "em_ehome j sA")
+
+  // 3. Ember thread with home=NULL & SAME joined_at: rowid tie-break -> sB inserted first wins!
+  let em_tie = unwrap_ok(store.open_thread_of("ember", "c", "em-tie-order", Some("EmTieOrder"), Some("lin@example.com"), None), "em_tie")
+  now_ms = 1700000015000L
+  let _ = unwrap_ok(store.join_thread(em_tie.id, "sB", "ember"), "em_tie j sB")
+  let _ = unwrap_ok(store.join_thread(em_tie.id, "sA", "ember"), "em_tie j sA")
+
+  // 3b. Reversed insertion vs joined_at: sA inserted FIRST (smaller rowid) with LATER joined_at=1700000025000,
+  //     sB inserted SECOND (larger rowid) with EARLIER joined_at=1700000010500 -> joined_at MUST beat rowid!
+  let em_rev = unwrap_ok(store.open_thread_of("ember", "c", "em-rev-order", Some("EmRevOrder"), Some("lin@example.com"), None), "em_rev")
+  now_ms = 1700000025000L
+  let _ = unwrap_ok(store.join_thread(em_rev.id, "sA", "ember"), "em_rev j sA")
+  now_ms = 1700000010500L
+  let _ = unwrap_ok(store.join_thread(em_rev.id, "sB", "ember"), "em_rev j sB")
+
+  // 4. Ember thread with home=NULL where first joined member has host="" (sZ-empty) -> None (truncated, no fallback to sA)!
+  let em_trunc = unwrap_ok(store.open_thread_of("ember", "c", "em-trunc-order", Some("EmTruncOrder"), Some("lin@example.com"), None), "em_trunc")
+  now_ms = 1700000016000L
+  let _ = unwrap_ok(store.join_thread(em_trunc.id, "sZ-empty", "ember"), "em_trunc j sZ-empty")
+  now_ms = 1700000017000L
+  let _ = unwrap_ok(store.join_thread(em_trunc.id, "sA", "ember"), "em_trunc j sA")
+
+  // 5. Slack threads mirroring all cases (home=NULL, home="", same joined_at rowid tie, reversed joined_at, host="" truncation).
+  let sl_null = unwrap_ok(store.open_thread_of("slack", "C1", "sl-null-order", Some("SlNullOrder"), Some("slack:c1:U1"), None), "sl_null")
+  now_ms = 1700000011000L
+  let _ = unwrap_ok(store.join_thread(sl_null.id, "sB", "c1"), "sl_null j sB")
+  now_ms = 1700000012000L
+  let _ = unwrap_ok(store.join_thread(sl_null.id, "sA", "c1"), "sl_null j sA")
+
+  let sl_ehome = unwrap_ok(store.open_thread_of("slack", "C1", "sl-ehome-order", Some("SlEhomeOrder"), Some("slack:c1:U1"), Some("")), "sl_ehome")
+  now_ms = 1700000013000L
+  let _ = unwrap_ok(store.join_thread(sl_ehome.id, "sB", "c1"), "sl_ehome j sB")
+  now_ms = 1700000014000L
+  let _ = unwrap_ok(store.join_thread(sl_ehome.id, "sA", "c1"), "sl_ehome j sA")
+
+  // Slack same-joined_at rowid tie-break: sB inserted first wins!
+  let sl_tie = unwrap_ok(store.open_thread_of("slack", "C1", "sl-tie-order", Some("SlTieOrder"), Some("slack:c1:U1"), None), "sl_tie")
+  now_ms = 1700000015000L
+  let _ = unwrap_ok(store.join_thread(sl_tie.id, "sB", "c1"), "sl_tie j sB")
+  let _ = unwrap_ok(store.join_thread(sl_tie.id, "sA", "c1"), "sl_tie j sA")
+  // Give sl_tie the latest message so slack_origins_for_sessions deterministically selects sl_tie for sB.
+  now_ms = 1700000030000L
+  let _ = unwrap_ok(store.insert_message(w, new_message(sl_tie.id, "sl-tie-m1", "person", "U1", "latest slack")), "sl_tie msg")
+
+  let sl_trunc = unwrap_ok(store.open_thread_of("slack", "C1", "sl-trunc-order", Some("SlTruncOrder"), Some("slack:c1:U1"), None), "sl_trunc")
+  now_ms = 1700000016000L
+  let _ = unwrap_ok(store.join_thread(sl_trunc.id, "sZ-empty", "c1"), "sl_trunc j sZ-empty")
+  now_ms = 1700000017000L
+  let _ = unwrap_ok(store.join_thread(sl_trunc.id, "sA", "c1"), "sl_trunc j sA")
+
+  // Assert `thread_host_of` matches expected owners on all 9 threads.
+  expect(unwrap_ok(store.thread_host_of(em_null.id), "th em_null") == Some("salix:host-b"), "em_null -> host-b")
+  expect(unwrap_ok(store.thread_host_of(em_empty_home.id), "th em_ehome") == Some("salix:host-b"), "em_ehome -> host-b")
+  expect(unwrap_ok(store.thread_host_of(em_tie.id), "th em_tie") == Some("salix:host-b"), "em_tie -> host-b")
+  expect(unwrap_ok(store.thread_host_of(em_rev.id), "th em_rev") == Some("salix:host-b"), "em_rev -> host-b (joined_at beats rowid)")
+  expect(unwrap_ok(store.thread_host_of(em_trunc.id), "th em_trunc") is None, "em_trunc -> None")
+  expect(unwrap_ok(store.thread_host_of(sl_null.id), "th sl_null") == Some("salix:host-b"), "sl_null -> host-b")
+  expect(unwrap_ok(store.thread_host_of(sl_ehome.id), "th sl_ehome") == Some("salix:host-b"), "sl_ehome -> host-b")
+  expect(unwrap_ok(store.thread_host_of(sl_tie.id), "th sl_tie") == Some("salix:host-b"), "sl_tie -> host-b (rowid tie-break)")
+  expect(unwrap_ok(store.thread_host_of(sl_trunc.id), "th sl_trunc") is None, "sl_trunc -> None")
+
+  // Assert `list_host_ember_threads` agrees 100% with `thread_host_of`, and empty host "" returns [].
+  let em_empty_arg = unwrap_ok(store.list_host_ember_threads("", false), "list empty host")
+  expect(em_empty_arg.length() == 0, "empty host arg must return 0 ember threads")
+  let em_a = unwrap_ok(store.list_host_ember_threads("salix:host-a", false), "list host-a")
+  expect(em_a.length() == 0, "host-a must see 0 ember threads, got " + em_a.length().to_string())
+  let em_b = unwrap_ok(store.list_host_ember_threads("salix:host-b", false), "list host-b")
+  expect(em_b.length() == 4, "host-b must see all 4 ember threads (em_null, em_ehome, em_tie, em_rev), got " + em_b.length().to_string())
+
+  // Assert `slack_origins_for_sessions` agrees 100% per-key, and empty host "" returns empty map.
+  let orig_empty_arg = unwrap_ok(store.slack_origins_for_sessions(w, "", ["sA", "sB", "sZ-empty"]), "slack orig empty host")
+  expect(orig_empty_arg.length() == 0, "empty host arg must return 0 Slack origins")
+  let orig_a = unwrap_ok(store.slack_origins_for_sessions(w, "salix:host-a", ["sA", "sB", "sZ-empty"]), "slack orig host-a")
+  expect(orig_a.get("sA") is None && orig_a.get("sB") is None && orig_a.get("sZ-empty") is None, "host-a must see 0 Slack origins")
+  let orig_b = unwrap_ok(store.slack_origins_for_sessions(w, "salix:host-b", ["sA", "sB", "sZ-empty"]), "slack orig host-b")
+  match orig_b.get("sB") {
+    Some(ot) => expect(ot.id == sl_tie.id, "sB on host-b must pick sl_tie (latest msg), got " + ot.id.to_string())
+    None => panic("expected sl_tie origin for sB on host-b")
+  }
+  match orig_b.get("sA") {
+    Some(ot) => expect(ot.id == sl_tie.id, "sA (member of host-b Slack thread) resolves to sl_tie on host-b")
+    None => panic("expected sl_tie origin for sA on host-b")
+  }
+  expect(orig_b.get("sZ-empty") is None, "sZ-empty must not match sl_trunc on host-b")
+
+  // Assert `db_file_stamp` and readonly `data_version` both change after a committed write.
+  let stamp0 = match db_file_stamp(db_path) {
+    Some(s) => s
+    None => panic("existing db must return Some file_stamp")
+  }
+  let ro = unwrap_open(w, Store::open_readonly(w, db_path, fs::join(dir, "archive")), "open_readonly")
+  let dv0 = unwrap_ok(ro.data_version(), "dv0")
+  let _ = unwrap_ok(store.insert_message(w, new_message(em_null.id, "m-dv", "person", "lin@example.com", "bump")), "bump")
+  let dv1 = unwrap_ok(ro.data_version(), "dv1")
+  expect(dv1 != dv0, "readonly PRAGMA data_version must change after writer commit")
+  let stamp1 = match db_file_stamp(db_path) {
+    Some(s) => s
+    None => panic("db_file_stamp after write must return Some")
+  }
+  expect(stamp1 != stamp0, "db_file_stamp must change after committed write")
+
+  ro.close(w)
+  store.close(w)
+  expect(fs::remove_all(w, dir) is Ok(_), "cleanup")
+}

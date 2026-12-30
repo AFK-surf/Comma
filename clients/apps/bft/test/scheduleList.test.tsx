@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBftApi } from "../src/api";
+import { BftApiError, createBftApi } from "../src/api";
 import { ApiContext } from "../src/resource";
 import { ScheduleList, type ScheduleRow } from "../src/ScheduleList";
 import { choiceProblem } from "../src/scheduleModel";
@@ -349,5 +349,69 @@ describe("ScheduleList timed Loop cadence editing", () => {
       })
     );
     expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders quiet restore default row when missingPresets is present (even on empty list) and settles on 409", async () => {
+    const api = createBftApi();
+    const restorePresetLoop = vi
+      .spyOn(api, "restorePresetLoop")
+      .mockResolvedValueOnce({ status: "ok" })
+      .mockRejectedValueOnce(
+        new BftApiError(409, "Already present", "preset_already_exists")
+      );
+    const onChanged = vi.fn();
+
+    const missing = [
+      {
+        key: "2h",
+        name: "Proactive reflection",
+        recurrence: "Every 2 hours",
+        project: "prj_1",
+        swarm_name: "Ops Swarm",
+      },
+    ];
+
+    const { rerender } = render(
+      <ApiContext.Provider value={api}>
+        <ScheduleList
+          missingPresets={missing}
+          onChanged={onChanged}
+          org="acme"
+          rows={[]}
+          showSwarm
+        />
+      </ApiContext.Provider>
+    );
+
+    expect(screen.getByText("Proactive reflection")).toBeTruthy();
+    const restoreBtn = screen.getByRole("button", { name: "Restore default" });
+    const user = userEvent.setup({ delay: null });
+    await user.click(restoreBtn);
+
+    expect(restorePresetLoop).toHaveBeenCalledWith("acme", "prj_1", "2h");
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    // Entry is immediately hidden from the view after settling.
+    expect(screen.queryByRole("button", { name: "Restore default" })).toBeNull();
+
+    // Fresh missingPresets prop re-shows the row; a 409 preset_already_exists settles cleanly without error.
+    rerender(
+      <ApiContext.Provider value={api}>
+        <ScheduleList
+          missingPresets={[...missing]}
+          onChanged={onChanged}
+          org="acme"
+          rows={[]}
+          showSwarm
+        />
+      </ApiContext.Provider>
+    );
+
+    await user.click(screen.getByRole("button", { name: "Restore default" }));
+    await waitFor(() => expect(restorePresetLoop).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Restore default" })).toBeNull()
+    );
+    expect(screen.queryByText("Already present")).toBeNull();
   });
 });

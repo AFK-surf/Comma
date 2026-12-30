@@ -23,7 +23,12 @@ import {
   type CirState,
   type CirValue,
 } from "./cir";
-import { formatFiniteNumber, isSafeHttpsUrl, type ViewSize } from "./viewTree";
+import {
+  formatFiniteNumber,
+  isSafeHttpsUrl,
+  viewSizeMatches,
+  type ViewSize,
+} from "./viewTree";
 
 export type CirEnv = {
   size: ViewSize;
@@ -33,7 +38,250 @@ export type CirEnv = {
   item?: CirValue;
   index?: number;
   eventValue?: CirValue;
+  /**
+   * When rendering a legacy payload with no explicit `medium` branch at `size === "medium"`,
+   * treat `small`/`regular` size comparisons as matching `medium`.
+   */
+  legacyMediumAsSmall?: boolean;
 };
+
+const CIR_TREE_MAX_DEPTH = 20;
+const CIR_REF_DEREF_LIMIT = 8;
+
+/**
+ * Bounded dereference of explicit `["ref", id]` chains (up to `CIR_REF_DEREF_LIMIT` hops).
+ * Shared by `cirHasExplicitMedium` and `eq`/`neq` size evaluation so detection and evaluation
+ * obey identical semantics. Never treats bare numeric literals as `exprs[id]`.
+ */
+function derefCirExpr(exprs: readonly unknown[], arg: unknown): unknown {
+  let cur: unknown = arg;
+  for (let hops = 0; hops < CIR_REF_DEREF_LIMIT; hops++) {
+    if (!Array.isArray(cur) || cur.length < 2 || cur[0] !== "ref") break;
+    const id = cur[1];
+    if (
+      typeof id === "number" &&
+      Number.isInteger(id) &&
+      id >= 0 &&
+      id < exprs.length
+    ) {
+      cur = exprs[id];
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+function derefCirSizeEnv(exprs: readonly unknown[], arg: unknown): boolean {
+  return isCirSizeEnv(derefCirExpr(exprs, arg));
+}
+
+function derefCirConstString(
+  exprs: readonly unknown[],
+  consts: readonly CirValue[],
+  arg: unknown
+): string | undefined {
+  const cur = derefCirExpr(exprs, arg);
+  if (typeof cur === "string") return cur;
+  if (Array.isArray(cur) && cur.length >= 2 && cur[0] === "const") {
+    const idx = cur[1];
+    if (
+      typeof idx === "number" &&
+      Number.isInteger(idx) &&
+      idx >= 0 &&
+      idx < consts.length
+    ) {
+      const v = consts[idx];
+      return typeof v === "string" ? v : undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether a CIR payload's reachable tree from `root` explicitly declares any `medium` branch
+ * (via `Match.cases.medium` or an `["env", "size"]` comparison against `"medium"` in inline
+ * or referenced expressions, props, or reachable handlers). Unreferenced orphan nodes/exprs
+ * are ignored, and bare numeric literals / `["const", idx]` indices are never chased as `exprs[id]`.
+ */
+export function cirHasExplicitMedium(payload: CirPayload): boolean {
+  const visitedNodes = new Set<number>();
+  const visitedExprs = new Set<number>();
+  const visitedHandlers = new Set<number>();
+
+  const scanExprId = (id: number, depth: number): boolean => {
+    if (
+      depth > CIR_MAX_EXPR_DEPTH ||
+      !Number.isInteger(id) ||
+      id < 0 ||
+      id >= payload.exprs.length ||
+      visitedExprs.has(id)
+    ) {
+      return false;
+    }
+    visitedExprs.add(id);
+    return scanInlineExpr(payload.exprs[id], depth + 1);
+  };
+
+  /** True expression-reference slot (`when`, `listExpr`, `$expr`, handler op args, collection callback). */
+  const scanExprSlot = (refOrExpr: unknown, depth: number): boolean => {
+    if (depth > CIR_MAX_EXPR_DEPTH) return false;
+    if (typeof refOrExpr === "number") {
+      return scanExprId(refOrExpr, depth);
+    }
+    return scanInlineExpr(refOrExpr, depth);
+  };
+
+  /** Inline expression AST: bare numbers are numeric literals, NEVER `exprs[id]`. */
+  const scanInlineExpr = (expr: unknown, depth: number): boolean => {
+    if (depth > CIR_MAX_EXPR_DEPTH) return false;
+    if (
+      expr !== null &&
+      typeof expr === "object" &&
+      !Array.isArray(expr) &&
+      Object.prototype.hasOwnProperty.call(expr, "$expr")
+    ) {
+      return scanExprSlot((expr as { $expr: unknown }).$expr, depth + 1);
+    }
+    if (!Array.isArray(expr) || expr.length === 0) return false;
+    const op = expr[0];
+    if (op === "const") return false;
+    if (op === "ref" && expr.length >= 2) {
+      return typeof expr[1] === "number" ? scanExprId(expr[1], depth + 1) : false;
+    }
+    if ((op === "eq" || op === "neq") && expr.length >= 3) {
+      if (
+        (derefCirSizeEnv(payload.exprs, expr[1]) &&
+          derefCirConstString(payload.exprs, payload.consts, expr[2]) === "medium") ||
+        (derefCirSizeEnv(payload.exprs, expr[2]) &&
+          derefCirConstString(payload.exprs, payload.consts, expr[1]) === "medium")
+      ) {
+        return true;
+      }
+    }
+    if ((op === "filter" || op === "map" || op === "sortBy") && expr.length >= 3) {
+      if (scanInlineExpr(expr[1], depth + 1)) return true;
+      if (scanExprSlot(expr[2], depth + 1)) return true;
+      for (let i = 3; i < expr.length; i++) {
+        if (scanInlineExpr(expr[i], depth + 1)) return true;
+      }
+      return false;
+    }
+    for (let i = 1; i < expr.length; i++) {
+      if (scanInlineExpr(expr[i], depth + 1)) return true;
+    }
+    return false;
+  };
+
+  const scanProps = (val: unknown, depth: number): boolean => {
+    if (depth > CIR_MAX_EXPR_DEPTH || val === null || val === undefined) return false;
+    if (typeof val !== "object") return false;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (scanProps(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (Object.prototype.hasOwnProperty.call(val, "$expr")) {
+      return scanExprSlot((val as { $expr: unknown }).$expr, 0);
+    }
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      if (scanProps(v, depth + 1)) return true;
+    }
+    return false;
+  };
+
+  const scanHandler = (hIdx: unknown): boolean => {
+    if (
+      typeof hIdx !== "number" ||
+      !Number.isInteger(hIdx) ||
+      hIdx < 0 ||
+      hIdx >= payload.handlers.length ||
+      visitedHandlers.has(hIdx)
+    ) {
+      return false;
+    }
+    visitedHandlers.add(hIdx);
+    const ops = payload.handlers[hIdx];
+    if (!Array.isArray(ops)) return false;
+    for (const rawOp of ops) {
+      const op: readonly unknown[] = Array.isArray(rawOp) ? rawOp : [];
+      if (op.length === 0) continue;
+      const name = op[0];
+      if (name === "set" && op.length >= 3 && scanExprSlot(op[2], 0)) return true;
+      if (name === "inc" && op.length >= 3) {
+        for (const argIdx of [2, 3, 4]) {
+          if (
+            op.length > argIdx &&
+            op[argIdx] !== null &&
+            op[argIdx] !== undefined &&
+            scanExprSlot(op[argIdx], 0)
+          ) {
+            return true;
+          }
+        }
+      }
+      if (
+        (name === "copy" || name === "request" || name === "openUrl") &&
+        op.length >= 2 &&
+        scanExprSlot(op[1], 0)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const walkNode = (idx: number, depth: number): boolean => {
+    if (
+      depth > CIR_TREE_MAX_DEPTH ||
+      !Number.isInteger(idx) ||
+      idx < 0 ||
+      idx >= payload.nodes.length ||
+      visitedNodes.has(idx)
+    ) {
+      return false;
+    }
+    visitedNodes.add(idx);
+    const node = payload.nodes[idx];
+    if (!node) return false;
+    if (node.when !== undefined && scanExprSlot(node.when, 0)) return true;
+    if (node.onPress !== undefined && scanHandler(node.onPress)) return true;
+    if (node.onChange !== undefined && scanHandler(node.onChange)) return true;
+    if (node.props !== undefined && scanProps(node.props, 0)) return true;
+    if (node.type === "Match" && node.cases) {
+      if (Object.prototype.hasOwnProperty.call(node.cases, "medium")) return true;
+      for (const target of Object.values(node.cases)) {
+        if (Array.isArray(target)) {
+          for (const c of target) {
+            if (typeof c === "number" && walkNode(c, depth + 1)) return true;
+          }
+        } else if (typeof target === "number" && walkNode(target, depth + 1)) {
+          return true;
+        }
+      }
+    }
+    if (node.each) {
+      if (node.each.listExpr !== undefined && scanExprSlot(node.each.listExpr, 0)) {
+        return true;
+      }
+      if (
+        typeof node.each.templateNode === "number" &&
+        walkNode(node.each.templateNode, depth + 1)
+      ) {
+        return true;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const c of node.children) {
+        if (typeof c === "number" && walkNode(c, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+
+  return walkNode(payload.root, 0);
+}
 
 export type CirEvalResult = {
   value: CirValue;
@@ -48,6 +296,7 @@ export type CirHandlerOutcome = {
   request?: string;
   openUrl?: string;
   expand?: true;
+  refresh?: true;
   fuelUsed: number;
   exhausted: boolean;
 };
@@ -464,9 +713,19 @@ function evalNode(
 
     // --- Comparison & logic ---
     case "eq":
-      return cirDeepEqual(ev(expr[1]), ev(expr[2]));
-    case "neq":
-      return !cirDeepEqual(ev(expr[1]), ev(expr[2]));
+    case "neq": {
+      const a = ev(expr[1]);
+      const b = ev(expr[2]);
+      let same: boolean;
+      if (derefCirSizeEnv(ctx.payload.exprs, expr[1]) && typeof b === "string") {
+        same = viewSizeMatches(ctx.env.size, b, !ctx.env.legacyMediumAsSmall);
+      } else if (derefCirSizeEnv(ctx.payload.exprs, expr[2]) && typeof a === "string") {
+        same = viewSizeMatches(ctx.env.size, a, !ctx.env.legacyMediumAsSmall);
+      } else {
+        same = cirDeepEqual(a, b);
+      }
+      return op === "eq" ? same : !same;
+    }
     case "lt":
       return cirCompare(ev(expr[1]), ev(expr[2])) < 0;
     case "lte":
@@ -751,6 +1010,7 @@ export function runCirHandler(
   let request: string | undefined;
   let openUrl: string | undefined;
   let expand: true | undefined;
+  let refresh: true | undefined;
   let fuelUsed = 0;
 
   const abortExhausted = (): CirHandlerOutcome => ({
@@ -859,6 +1119,12 @@ export function runCirHandler(
         expand = true;
         break;
       }
+      case "refresh": {
+        fuelUsed += 1;
+        if (fuelUsed > maxFuel) return abortExhausted();
+        refresh = true;
+        break;
+      }
     }
   }
 
@@ -869,6 +1135,7 @@ export function runCirHandler(
     ...(request !== undefined ? { request } : {}),
     ...(openUrl !== undefined ? { openUrl } : {}),
     ...(expand ? { expand } : {}),
+    ...(refresh ? { refresh } : {}),
     fuelUsed,
     exhausted: false,
   };
@@ -928,4 +1195,8 @@ export function persistableCirState(payload: CirPayload, state: CirState): CirSt
     out[key] = val;
   }
   return out;
+}
+
+function isCirSizeEnv(e: unknown): boolean {
+  return Array.isArray(e) && e[0] === "env" && e[1] === "size";
 }

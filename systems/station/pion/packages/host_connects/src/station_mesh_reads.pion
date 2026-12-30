@@ -1,0 +1,1055 @@
+// Pure-Pion device-mesh JSON read route handlers (KR3 Batch 1a):
+// - `GET /chats` (`?archived=1`)
+// - `GET /threads/:id`
+// - `GET /threads/:id/entries` (`?after=&before=&from=&to=&limit=`)
+
+import "base_codec"
+import "fs"
+import "station_mesh"
+import "station_store"
+
+fn mesh_thread_view_json(
+  store : station_store::Store,
+  w : World,
+  t : station_store::ThreadRow,
+  viewer : station_mesh::Viewer,
+  cfg : MeshReadConfig,
+  host : String,
+  is_en : Bool,
+) -> Result[base_codec::Json, station_store::StoreError] {
+  let raw_members = store.thread_sessions(t.id)?
+  let last = store.last_entry(w, t.id)?
+  let last_msg = store.last_message(w, t.id)?
+  let sess_cache = MeshSessionScopeCache::new()
+  let key_seen : Map[String, Bool] = Map::new()
+  let prefetch_keys : Array[String] = []
+  for m in raw_members {
+    if m.session.length() > 0 && key_seen.get(m.session) is None {
+      key_seen.set(m.session, true)
+      prefetch_keys.push(m.session)
+    }
+  }
+  let ts_seen : Map[String, Bool] = Map::new()
+  let ts_list : Array[String] = []
+  match last_msg {
+    Some(m) => {
+      if m.author_kind == "agent" && m.author.length() > 0 && key_seen.get(m.author) is None {
+        key_seen.set(m.author, true)
+        prefetch_keys.push(m.author)
+      }
+      mesh_collect_quote_ts(m.quotes, ts_seen, ts_list)
+    }
+    None => ()
+  }
+  let ts_authors = store.entry_authors_by_ts(w, t.id, ts_list)?
+  match last_msg {
+    Some(m) => mesh_collect_quote_session_keys(m.quotes, ts_authors, key_seen, prefetch_keys)
+    None => ()
+  }
+  sess_cache.prefetch(store, prefetch_keys)?
+  let members : Array[station_store::Membership] = []
+  for m in raw_members {
+    if sess_cache.belongs_to_host(store, m.session, host)? {
+      members.push(m)
+    }
+  }
+  let read_pos = store.read_position(viewer.email, t.id)?
+  let unread = store.unread_count(w, viewer.email, t.id, t.surface, read_pos)?
+  let people_refs = store.thread_people(w, t.id, t.surface)?
+  let first_text = store.first_person_text(w, t.id)?
+  let elsewhere = if t.surface == station_store::COMMA_STATION_SURFACE {
+    store.runs_elsewhere(t.id)?
+  } else {
+    None
+  }
+  let name_cache : Map[String, Option[String]] = Map::new()
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_int64(t.id)),
+    ("surface", base_codec::json_str(t.surface)),
+    ("channel", base_codec::json_str(t.channel)),
+    ("threadTs", base_codec::json_str(t.thread_ts)),
+    ("title", mesh_opt_str_json(t.title)),
+  ]
+  match t.auto_title {
+    Some(s) => fields.push(("autoTitle", base_codec::json_str(s)))
+    None => ()
+  }
+  fields.push(("createdBy", mesh_opt_str_json(t.created_by)))
+  fields.push(("createdAt", base_codec::json_int64(t.created_at)))
+  match t.home {
+    Some(s) => fields.push(("home", base_codec::json_str(s)))
+    None => ()
+  }
+  match t.hidden_at {
+    Some(n) => fields.push(("hiddenAt", base_codec::json_int64(n)))
+    None => ()
+  }
+  match t.hidden_by {
+    Some(s) => fields.push(("hiddenBy", base_codec::json_str(s)))
+    None => ()
+  }
+  match t.shown_at {
+    Some(n) => fields.push(("shownAt", base_codec::json_int64(n)))
+    None => ()
+  }
+  let sess_arr : Array[base_codec::Json] = []
+  for m in members {
+    sess_arr.push(station_store::membership_to_json(m))
+  }
+  fields.push(("sessions", base_codec::json_arr(sess_arr)))
+  fields.push(("last", base_codec::json_int64(last)))
+  let last_msg_json = match last_msg {
+    Some(m) => {
+      let allowed_names = mesh_allowed_agent_display_names(
+        store, sess_cache, t, members, cfg, viewer, is_en, name_cache, host,
+      )?
+      let (m_scoped, an) = mesh_redact_message_for_host(
+        store, sess_cache, ts_authors, allowed_names, t, members, cfg, viewer, is_en, name_cache, host, m,
+      )?
+      mesh_message_view_json(m_scoped, an)
+    }
+    None => base_codec::json_null()
+  }
+  fields.push(("lastMessage", last_msg_json))
+  fields.push(("read", base_codec::json_int64(read_pos)))
+  fields.push(("unread", base_codec::json_int64(unread)))
+  fields.push(("people", base_codec::json_arr(mesh_people_json(cfg, people_refs, viewer, is_en))))
+  fields.push(("firstText", mesh_opt_str_json(first_text)))
+  let channel_name = if t.surface == station_store::COMMA_STATION_SURFACE {
+    None
+  } else {
+    mesh_known_channel(cfg, mesh_slack_connect_of(members), t.channel)
+  }
+  fields.push(("channelName", mesh_opt_str_json(channel_name)))
+  fields.push(("creator", mesh_creator_json(cfg, t.created_by, viewer, is_en)))
+  match elsewhere {
+    Some(el) => fields.push(("runsOn", mesh_runs_elsewhere_json(el)))
+    None => ()
+  }
+  Ok(base_codec::json_obj(fields))
+}
+
+enum MeshStoreOpenResult {
+  Missing
+  Opened(station_store::Store)
+  Failed(String)
+}
+
+fn open_mesh_readonly_store(w : World, ctx : StationMeshHttpContext) -> MeshStoreOpenResult {
+  if ctx.data_dir == "" {
+    return MeshStoreOpenResult::Missing
+  }
+  let db_path = fs::join(ctx.data_dir, "station.db")
+  match fs::try_stat(w, db_path) {
+    Ok(None) => return MeshStoreOpenResult::Missing
+    Err(e) => return MeshStoreOpenResult::Failed("failed to stat station store: " + e.message)
+    Ok(Some(_)) => ()
+  }
+  let archive_dir = fs::join(ctx.data_dir, "archive")
+  match station_store::Store::open_readonly(w, db_path, archive_dir) {
+    Ok(s) => MeshStoreOpenResult::Opened(s)
+    Err(e) => MeshStoreOpenResult::Failed("failed to open station store: " + e.message)
+  }
+}
+
+struct ChatCandidate {
+  thread : station_store::ThreadRow
+  members : Array[station_store::Membership]
+  in_chat_keys : Array[String]
+  last_msg : Option[station_store::MessageRow]
+  last_entry : Int64
+  unread : Int64
+  people_refs : Array[String]
+  first_text : Option[String]
+  elsewhere : Option[station_store::RunsElsewhere]
+  sort_said : Int64
+}
+
+fn chat_candidate_before(a : ChatCandidate, b : ChatCandidate) -> Bool {
+  if a.sort_said != b.sort_said {
+    a.sort_said > b.sort_said
+  } else if a.thread.created_at != b.thread.created_at {
+    a.thread.created_at > b.thread.created_at
+  } else {
+    a.thread.id > b.thread.id
+  }
+}
+
+/// Stable O(n log n) bottom-up merge sort for `ChatCandidate`.
+fn sort_chat_candidates(xs : Array[ChatCandidate]) -> Unit {
+  let n = xs.length()
+  if n <= 1 {
+    return
+  }
+  let buf : Array[ChatCandidate] = []
+  for x in xs {
+    buf.push(x)
+  }
+  let mut width = 1
+  while width < n {
+    let mut left = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + width * 2 < n { left + width * 2 } else { n }
+      let mut i = left
+      let mut j = mid
+      let mut k = left
+      while i < mid && j < right {
+        if chat_candidate_before(xs[j], xs[i]) {
+          buf[k] = xs[j]
+          j = j + 1
+        } else {
+          buf[k] = xs[i]
+          i = i + 1
+        }
+        k = k + 1
+      }
+      while i < mid {
+        buf[k] = xs[i]
+        i = i + 1
+        k = k + 1
+      }
+      while j < right {
+        buf[k] = xs[j]
+        j = j + 1
+        k = k + 1
+      }
+      for p in left..<right {
+        xs[p] = buf[p]
+      }
+      left = left + width * 2
+    }
+    width = width * 2
+  }
+}
+
+enum PreCollectedChatAction {
+  NoAction
+  Card(station_store::MessageRow, base_codec::Json, Array[station_store::MessageRow])
+  Need(station_store::MessageRow, Array[station_store::MessageRow])
+}
+
+/// Read a host-scoped `/chats` snapshot using a short-lived readonly SQLite handle.
+/// Reused by `GET /chats` and future SSE baseline/diffing.
+fn read_mesh_chats_snapshot(
+  w : World,
+  ctx : StationMeshHttpContext,
+  viewer : station_mesh::Viewer,
+  host : String,
+  is_en : Bool,
+  archived : Bool,
+) -> Result[Array[base_codec::Json], String] {
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return Ok([])
+    MeshStoreOpenResult::Failed(msg) => return Err(msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let res = store.read_tx(fn() -> Result[Array[base_codec::Json], station_store::StoreError] {
+    read_mesh_chats_snapshot_in_store(store, w, ctx, viewer, host, is_en, archived)
+  })
+  store.close(w)
+  match res {
+    Ok(rows) => Ok(rows)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Core `/chats` snapshot builder executed inside an active `read_tx`.
+/// Exposed to tests so `sql_db::Db::set_query_observer` can deterministically count SQL queries.
+fn read_mesh_chats_snapshot_in_store(
+  store : station_store::Store,
+  w : World,
+  ctx : StationMeshHttpContext,
+  viewer : station_mesh::Viewer,
+  host : String,
+  is_en : Bool,
+  archived : Bool,
+) -> Result[Array[base_codec::Json], station_store::StoreError] {
+  let viewer_lower = ascii_lower(viewer.email)
+  // 1. Filter `ember` threads owned by `host` in SQL first (bounded at LIMIT 5001) —
+  //    empty host returns immediately, and >5000 valid visible threads fail with `too_many_chats`.
+  let host_threads = store.list_host_ember_threads(host, archived)?
+  if host_threads.length() == 0 {
+    return Ok([])
+  }
+  if host_threads.length() > station_store::HOST_EMBER_THREADS_MAX {
+    return Err(station_store::StoreError::{
+      code: "too_many_chats",
+      message: "too_many_chats: host exceeds " + station_store::HOST_EMBER_THREADS_MAX.to_string(),
+    })
+  }
+
+  // 2. Collect memberships & unique session keys only for matched host threads.
+  let members_by_thread : Array[(station_store::ThreadRow, Array[station_store::Membership])] = []
+  let needed_seen : Map[String, Bool] = Map::new()
+  let needed_keys : Array[String] = []
+  for t in host_threads {
+    let members = store.thread_sessions(t.id)?
+    members_by_thread.push((t, members))
+    match t.home {
+      Some(hk) if hk.length() > 0 =>
+      if needed_seen.get(hk) is None {
+        needed_seen.set(hk, true)
+        needed_keys.push(hk)
+      }
+      _ => ()
+    }
+    for m in members {
+      if needed_seen.get(m.session) is None {
+        needed_seen.set(m.session, true)
+        needed_keys.push(m.session)
+      }
+    }
+  }
+
+  let all_sess = store.sessions_by_keys(needed_keys)?
+  let sess_cache = MeshSessionScopeCache::new()
+  sess_cache.seed(needed_keys, all_sess)
+  let host_sess : Map[String, Bool] = Map::new()
+  let shown_sess : Map[String, Bool] = Map::new()
+  for k in needed_keys {
+    match all_sess.get(k) {
+      Some(s) if s.host == Some(host) => {
+        host_sess.set(k, true)
+        if (s.archived_at is Some(_)) == archived {
+          shown_sess.set(k, true)
+        }
+      }
+      _ => ()
+    }
+  }
+
+  // 3. Build candidates, active session keys (for stats/watches), and all candidate member keys (for Slack origins).
+  // Strictly filter thread memberships by `session.host == Some(host)` so mixed-member threads
+  // never leak another host's session keys, running state, turns, or metadata.
+  let reads_map = store.reads_for_viewer(viewer.email)?
+  let active_seen : Map[String, Bool] = Map::new()
+  let active_keys : Array[String] = []
+  let cand_member_seen : Map[String, Bool] = Map::new()
+  let cand_member_keys : Array[String] = []
+  let candidates : Array[ChatCandidate] = []
+  for pair in members_by_thread {
+    let t = pair.0
+    let raw_members = pair.1
+    let members : Array[station_store::Membership] = []
+    for m in raw_members {
+      if host_sess.get(m.session) is Some(_) {
+        members.push(m)
+      }
+    }
+    let alone = archived && t.home is None
+    let in_chat_keys : Array[String] = []
+    for m in members {
+      let keep = if alone { host_sess.get(m.session) is Some(_) } else { shown_sess.get(m.session) is Some(_) }
+      if keep {
+        in_chat_keys.push(m.session)
+        if active_seen.get(m.session) is None {
+          active_seen.set(m.session, true)
+          active_keys.push(m.session)
+        }
+      }
+    }
+    if in_chat_keys.length() == 0 {
+      continue
+    }
+    for m in members {
+      if cand_member_seen.get(m.session) is None {
+        cand_member_seen.set(m.session, true)
+        cand_member_keys.push(m.session)
+      }
+    }
+    let last_msg = store.last_message(w, t.id)?
+    let last_entry = store.last_entry(w, t.id)?
+    let read_pos = reads_map.get(t.id).unwrap_or(0L)
+    let unread = store.unread_count(w, viewer.email, t.id, t.surface, read_pos)?
+    let people_refs = store.thread_people(w, t.id, t.surface)?
+    let first_text = store.first_person_text(w, t.id)?
+    let elsewhere = store.runs_elsewhere(t.id)?
+    let sort_said = match last_msg {
+      Some(m) => m.created_at
+      None => 0L
+    }
+    candidates.push(ChatCandidate::{
+      thread: t,
+      members,
+      in_chat_keys,
+      last_msg,
+      last_entry,
+      unread,
+      people_refs,
+      first_text,
+      elsewhere,
+      sort_said,
+    })
+  }
+  if candidates.length() == 0 {
+    return Ok([])
+  }
+  sort_chat_candidates(candidates)
+
+  // 4. Defer config/Slack names book load and scoped batch queries until we have matched candidates.
+  let cfg = load_mesh_read_config(w, ctx)
+  let stats = store.session_stats_for_keys(active_keys)?
+  let watches = store.watching_for_keys(active_keys)?
+  let slack_origins = store.slack_origins_for_sessions(w, host, cand_member_keys)?
+  let pins_map = store.pins_for_viewer(viewer.email)?
+  let dismissed_map = store.dismissed_for_viewer(viewer.email)?
+  let kept_map = store.kept_chats_for_viewer(viewer.email)?
+  let slack_ids = store.slack_identities(viewer.email)?
+
+  // 5. Pre-collect Slack origin thread members and non-archived pending card / need messages
+  //    across ALL candidates so `(thread, ts)` quote authors and session keys are fetched in
+  //    unified batches BEFORE entering the render loop (O(1) SQL queries, zero per-chat N+1).
+  let key_seen : Map[String, Bool] = Map::new()
+  let prefetch_keys : Array[String] = []
+  let ts_seen : Map[String, Bool] = Map::new()
+  let ts_pairs : Array[(Int64, String)] = []
+  let from_slack_by_cand : Array[Option[station_store::ThreadRow]] = []
+  let from_members_by_thread : Map[Int64, Array[station_store::Membership]] = Map::new()
+  let action_by_cand : Array[PreCollectedChatAction] = []
+  for c in candidates {
+    let t = c.thread
+    match c.last_msg {
+      Some(m) if m.author_kind == "agent" && m.author.length() > 0 =>
+      if key_seen.get(m.author) is None {
+        key_seen.set(m.author, true)
+        prefetch_keys.push(m.author)
+      }
+      _ => ()
+    }
+    let mut from_slack : Option[station_store::ThreadRow] = None
+    for m in c.members {
+      match slack_origins.get(m.session) {
+        Some(st) => {
+          from_slack = Some(st)
+          break
+        }
+        None => ()
+      }
+    }
+    from_slack_by_cand.push(from_slack)
+    match from_slack {
+      Some(st) =>
+      if from_members_by_thread.get(st.id) is None {
+        let raw_fm = store.thread_sessions(st.id)?
+        for fm in raw_fm {
+          if fm.session.length() > 0 && key_seen.get(fm.session) is None {
+            key_seen.set(fm.session, true)
+            prefetch_keys.push(fm.session)
+          }
+        }
+        from_members_by_thread.set(st.id, raw_fm)
+      }
+      None => ()
+    }
+    let mut act = PreCollectedChatAction::NoAction
+    if !archived {
+      match store.pending_card(t.id)? {
+        Some((cm, card_json)) => {
+          let before_msgs = store.messages_before(w, t.id, Some(cm.n), 2)?
+          if cm.author_kind == "agent" && cm.author.length() > 0 && key_seen.get(cm.author) is None {
+            key_seen.set(cm.author, true)
+            prefetch_keys.push(cm.author)
+          }
+          mesh_collect_quote_thread_ts(t.id, cm.quotes, ts_seen, ts_pairs)
+          for bm in before_msgs {
+            if bm.author_kind == "agent" && bm.author.length() > 0 && key_seen.get(bm.author) is None {
+              key_seen.set(bm.author, true)
+              prefetch_keys.push(bm.author)
+            }
+            mesh_collect_quote_thread_ts(t.id, bm.quotes, ts_seen, ts_pairs)
+          }
+          act = PreCollectedChatAction::Card(cm, card_json, before_msgs)
+        }
+        None =>
+        if c.elsewhere is None {
+          let mut need_turn : Option[station_store::TurnSummaryRow] = None
+          for key in c.in_chat_keys {
+            if all_sess.get(key) is None {
+              continue
+            }
+            match stats.get(key) {
+              Some(sr) =>
+              match sr.last_turn {
+                Some(lt) =>
+                match lt.declared {
+                  Some(d) => {
+                    let end = station_store::ending_of(d)
+                    if end == "need_help" || end == "need_decision" {
+                      need_turn = Some(lt)
+                      break
+                    }
+                  }
+                  None => ()
+                }
+                None => ()
+              }
+              None => ()
+            }
+          }
+          match need_turn {
+            Some(nt) => {
+              let about_seq = match mesh_turn_about(nt) {
+                Some((ath, an, _)) if ath == t.id => Some(an)
+                _ => None
+              }
+              let ended = nt.ended_at.unwrap_or(station_store::I64_MAX)
+              match store.asking_message(w, t.id, about_seq, nt.started_at, ended)? {
+                Some((am, earlier)) => {
+                  if am.author_kind == "agent" && am.author.length() > 0 && key_seen.get(am.author) is None {
+                    key_seen.set(am.author, true)
+                    prefetch_keys.push(am.author)
+                  }
+                  mesh_collect_quote_thread_ts(t.id, am.quotes, ts_seen, ts_pairs)
+                  for bm in earlier {
+                    if bm.author_kind == "agent" && bm.author.length() > 0 && key_seen.get(bm.author) is None {
+                      key_seen.set(bm.author, true)
+                      prefetch_keys.push(bm.author)
+                    }
+                    mesh_collect_quote_thread_ts(t.id, bm.quotes, ts_seen, ts_pairs)
+                  }
+                  act = PreCollectedChatAction::Need(am, earlier)
+                }
+                None => ()
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    action_by_cand.push(act)
+  }
+
+  // Resolve all quoted `ts` authors across all candidates in ONE batched lookup, then collect
+  // only real session keys (never display names already resolved via `ts`) for ONE `sessions_by_keys`.
+  let all_ts_authors = store.entry_authors_by_thread_ts(w, ts_pairs)?
+  let empty_ts_authors : Map[String, (String, String)] = Map::new()
+  for ci in 0..<candidates.length() {
+    let tid = candidates[ci].thread.id
+    let ts_map = match all_ts_authors.get(tid) {
+      Some(m) => m
+      None => empty_ts_authors
+    }
+    match action_by_cand[ci] {
+      PreCollectedChatAction::Card(cm, _, before_msgs) => {
+        mesh_collect_quote_session_keys(cm.quotes, ts_map, key_seen, prefetch_keys)
+        for bm in before_msgs {
+          mesh_collect_quote_session_keys(bm.quotes, ts_map, key_seen, prefetch_keys)
+        }
+      }
+      PreCollectedChatAction::Need(am, earlier) => {
+        mesh_collect_quote_session_keys(am.quotes, ts_map, key_seen, prefetch_keys)
+        for bm in earlier {
+          mesh_collect_quote_session_keys(bm.quotes, ts_map, key_seen, prefetch_keys)
+        }
+      }
+      PreCollectedChatAction::NoAction => ()
+    }
+  }
+  sess_cache.prefetch(store, prefetch_keys)?
+
+  // 6. Render loop: zero `sessions` or `entry_authors_by_ts` SQL queries.
+  let rows : Array[base_codec::Json] = []
+  for ci in 0..<candidates.length() {
+    let c = candidates[ci]
+    let t = c.thread
+    let name_cache : Map[String, Option[String]] = Map::new()
+    let agents_json : Array[base_codec::Json] = []
+    let mut any_starter_mine = false
+    for key in c.in_chat_keys {
+      let sess = match all_sess.get(key) {
+        Some(s) => s
+        None => continue
+      }
+      let st = stats.get(key)
+      let pending = match st {
+        Some(sr) => sr.pending
+        None => 0L
+      }
+      let last_turn = match st {
+        Some(sr) => sr.last_turn
+        None => None
+      }
+      let last_turn_json = match last_turn {
+        Some(lt) => mesh_turn_summary_json(lt)
+        None => base_codec::json_null()
+      }
+      // Approximate process state from `sessions.running` (no live hub process table on read path).
+      let proc_state = if sess.running { "running" } else { "cold" }
+      let af : Array[(String, base_codec::Json)] = [
+        ("key", base_codec::json_str(key)),
+        ("runtime", base_codec::json_str(sess.runtime)),
+        ("model", mesh_opt_str_json(sess.model)),
+        ("effort", mesh_opt_str_json(sess.effort)),
+        ("process", base_codec::json_str(proc_state)),
+        ("pending", base_codec::json_int64(pending)),
+        ("lastTurn", last_turn_json),
+      ]
+      match watches.get(key) {
+        Some(wj) => af.push(("watch", wj))
+        None => ()
+      }
+      agents_json.push(base_codec::json_obj(af))
+      let starter = mesh_creator_json(cfg, sess.created_by, viewer, is_en)
+      if mesh_person_is_mine(starter, viewer.email, viewer_lower, slack_ids) {
+        any_starter_mine = true
+      }
+    }
+    let primary_key = c.in_chat_keys[0]
+    let creator_json = mesh_creator_json(cfg, t.created_by, viewer, is_en)
+    let people_arr = mesh_people_json(cfg, c.people_refs, viewer, is_en)
+    let mut is_mine = mesh_person_is_mine(creator_json, viewer.email, viewer_lower, slack_ids) || any_starter_mine
+    if !is_mine {
+      for p in people_arr {
+        if mesh_person_is_mine(p, viewer.email, viewer_lower, slack_ids) {
+          is_mine = true
+          break
+        }
+      }
+    }
+    let last_json = match c.last_msg {
+      Some(m) => {
+        let (safe_author, an, _) = mesh_scoped_author_fields(
+          store, sess_cache, t, c.members, cfg, viewer, is_en, name_cache, host, m.author_kind, m.author,
+        )?
+        let text0 = m.text.trim()
+        let text_val = if text0.length() == 0 && m.quotes.length() > 0 {
+          if is_en { "(quoted message)" } else { "（引用消息）" }
+        } else {
+          text0
+        }
+        base_codec::json_obj([
+          ("seq", base_codec::json_int64(m.n)),
+          ("authorKind", base_codec::json_str(m.author_kind)),
+          ("author", base_codec::json_str(safe_author)),
+          ("authorName", mesh_opt_str_json(an)),
+          ("text", base_codec::json_str(mesh_take_chars(text_val, MESH_LAST_CHARS))),
+          ("createdAt", base_codec::json_int64(m.created_at)),
+        ])
+      }
+      None => base_codec::json_null()
+    }
+    let last_active_at = match c.last_msg {
+      Some(m) if m.created_at > t.created_at => m.created_at
+      _ => t.created_at
+    }
+    let (connect_json, origin_json, title) = match from_slack_by_cand[ci] {
+      Some(st) => {
+        let raw_from_members = match from_members_by_thread.get(st.id) {
+          Some(ms) => ms
+          None => []
+        }
+        let from_members : Array[station_store::Membership] = []
+        for fm in raw_from_members {
+          if sess_cache.belongs_to_host(store, fm.session, host)? {
+            from_members.push(fm)
+          }
+        }
+        let (sconn, schannel_name, sorigin) = mesh_slack_origin_json(cfg, st, from_members)
+        let chosen_title = if !mesh_has_words(t, c.first_text) {
+          let from_first = store.first_person_text(w, st.id)?
+          mesh_title_of(st, from_first, schannel_name, is_en)
+        } else {
+          mesh_title_of(t, c.first_text, None, is_en)
+        }
+        (mesh_opt_str_json(sconn), sorigin, chosen_title)
+      }
+      None => (base_codec::json_null(), base_codec::json_null(), mesh_title_of(t, c.first_text, None, is_en))
+    }
+    let rf : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(primary_key)),
+      ("session", base_codec::json_str(primary_key)),
+      ("thread", base_codec::json_int64(t.id)),
+      ("title", base_codec::json_str(title)),
+      ("agents", base_codec::json_arr(agents_json)),
+      ("last", last_json),
+      ("unread", base_codec::json_bool(c.unread > 0L)),
+      ("mine", base_codec::json_bool(is_mine)),
+      ("lastActiveAt", base_codec::json_int64(last_active_at)),
+      ("connect", connect_json),
+      ("origin", origin_json),
+      ("creator", creator_json),
+      ("people", base_codec::json_arr(people_arr)),
+      ("archiveReminderDismissed", base_codec::json_bool(kept_map.get(t.id) is Some(_))),
+    ]
+    match c.elsewhere {
+      Some(el) => rf.push(("runsOn", mesh_runs_elsewhere_json(el)))
+      None => ()
+    }
+    let arch_rec = !archived && store.archive_suggested(t.id, c.last_entry)?
+    rf.push(("archiveRecommended", base_codec::json_bool(arch_rec)))
+    if cfg.reviews {
+      rf.push(("archiveReviewed", base_codec::json_bool(true)))
+      if !archived {
+        match store.archive_verdict(t.id, c.last_entry)? {
+          Some(v) => rf.push(("archiveCheck", v))
+          None => ()
+        }
+      }
+    }
+    let ts_authors = match all_ts_authors.get(t.id) {
+      Some(m) => m
+      None => empty_ts_authors
+    }
+    match action_by_cand[ci] {
+      PreCollectedChatAction::Card(cm, card_json, before_msgs) => {
+        let allowed_names = mesh_allowed_agent_display_names(
+          store, sess_cache, t, c.members, cfg, viewer, is_en, name_cache, host,
+        )?
+        let (cm_scoped, an) = mesh_redact_message_for_host(
+          store, sess_cache, ts_authors, allowed_names, t, c.members, cfg, viewer, is_en, name_cache, host, cm,
+        )?
+        let mut mview = mesh_message_view_json(cm_scoped, an)
+        let is_options = match base_codec::json_get(card_json, "type") {
+          Some(base_codec::Json::Str(ct)) if ct == "options" => true
+          _ => false
+        }
+        if is_options {
+          match base_codec::json_get(card_json, "options") {
+            Some(opts) => mview = mesh_add_obj_field(mview, "options", opts)
+            None => ()
+          }
+        }
+        mview = mesh_add_obj_field(mview, "card", card_json)
+        let before_arr : Array[base_codec::Json] = []
+        for bm in before_msgs {
+          let (bm_scoped, ban) = mesh_redact_message_for_host(
+            store, sess_cache, ts_authors, allowed_names, t, c.members, cfg, viewer, is_en, name_cache, host, bm,
+          )?
+          before_arr.push(mesh_message_view_json(bm_scoped, ban))
+        }
+        let dkey = t.id.to_string() + ":" + cm.n.to_string()
+        let is_dismissed = dismissed_map.get(dkey) is Some(_)
+        let cf : Array[(String, base_codec::Json)] = [
+          ("seq", base_codec::json_int64(cm.n)),
+          ("card", card_json),
+          ("message", mview),
+          ("before", base_codec::json_arr(before_arr)),
+        ]
+        if is_dismissed {
+          cf.push(("dismissed", base_codec::json_bool(true)))
+        }
+        if is_options {
+          let df : Array[(String, base_codec::Json)] = [
+            ("seq", base_codec::json_int64(cm.n)),
+            ("message", mview),
+            ("before", base_codec::json_arr(before_arr)),
+          ]
+          if is_dismissed {
+            df.push(("dismissed", base_codec::json_bool(true)))
+          }
+          match base_codec::json_get(card_json, "options") {
+            Some(opts) => df.push(("options", opts))
+            None => ()
+          }
+          rf.push(("decision", base_codec::json_obj(df)))
+        }
+        rf.push(("card", base_codec::json_obj(cf)))
+      }
+      PreCollectedChatAction::Need(am, earlier) => {
+        let allowed_names = mesh_allowed_agent_display_names(
+          store, sess_cache, t, c.members, cfg, viewer, is_en, name_cache, host,
+        )?
+        let (am_scoped, an) = mesh_redact_message_for_host(
+          store, sess_cache, ts_authors, allowed_names, t, c.members, cfg, viewer, is_en, name_cache, host, am,
+        )?
+        let before_arr : Array[base_codec::Json] = []
+        for bm in earlier {
+          let (bm_scoped, ban) = mesh_redact_message_for_host(
+            store, sess_cache, ts_authors, allowed_names, t, c.members, cfg, viewer, is_en, name_cache, host, bm,
+          )?
+          before_arr.push(mesh_message_view_json(bm_scoped, ban))
+        }
+        let nf : Array[(String, base_codec::Json)] = [
+          ("seq", base_codec::json_int64(am.n)),
+          ("message", mesh_message_view_json(am_scoped, an)),
+          ("before", base_codec::json_arr(before_arr)),
+        ]
+        let dkey = t.id.to_string() + ":" + am.n.to_string()
+        if dismissed_map.get(dkey) is Some(_) {
+          nf.push(("dismissed", base_codec::json_bool(true)))
+        }
+        rf.push(("need", base_codec::json_obj(nf)))
+      }
+      PreCollectedChatAction::NoAction => ()
+    }
+    if archived {
+      let arch_obj = match t.home {
+        Some(hk) =>
+        match all_sess.get(hk) {
+          Some(hs) =>
+          base_codec::json_obj([
+            ("at", base_codec::json_int64(hs.archived_at.unwrap_or(0L))),
+            ("by", base_codec::json_str(hs.archived_by.unwrap_or(station_store::MANUAL))),
+            ("alone", base_codec::json_bool(false)),
+          ])
+          None =>
+          base_codec::json_obj([
+            ("at", base_codec::json_int64(t.hidden_at.unwrap_or(0L))),
+            ("by", base_codec::json_str(t.hidden_by.unwrap_or(station_store::MANUAL))),
+            ("alone", base_codec::json_bool(true)),
+          ])
+        }
+        None =>
+        base_codec::json_obj([
+          ("at", base_codec::json_int64(t.hidden_at.unwrap_or(0L))),
+          ("by", base_codec::json_str(t.hidden_by.unwrap_or(station_store::MANUAL))),
+          ("alone", base_codec::json_bool(true)),
+        ])
+      }
+      rf.push(("archived", arch_obj))
+    }
+    rf.push(("pinned", mesh_opt_i64_json(pins_map.get(primary_key))))
+    rows.push(base_codec::json_obj(rf))
+  }
+  Ok(rows)
+}
+
+/// `GET /chats` (`?archived=1`): host-scoped sidebar list matching `read/views.ts:chats` + `zchat_row`.
+pub fn handle_mesh_chats(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+) -> station_mesh::TransportReply {
+  let pairs = mesh_parse_query_pairs(req.search)
+  let archived = mesh_query_first(pairs, "archived") == Some("1")
+  match read_mesh_chats_snapshot(w, ctx, req.admitted.viewer, host, mesh_req_is_en(req), archived) {
+    Ok(rows) =>
+    match validate_mesh_chat_rows(rows) {
+      Ok(_) => mesh_base_json_reply(200, base_codec::json_arr(rows))
+      Err(msg) => mesh_http_error_reply(500, "protocol boundary violation: " + msg)
+    }
+    Err(msg) => mesh_http_error_reply(500, msg)
+  }
+}
+
+/// `GET /threads/:id`: host-scoped thread detail view matching `read/sessions.ts:threadView`.
+pub fn handle_mesh_thread(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+  raw_id : String,
+) -> station_mesh::TransportReply {
+  let decoded = mesh_percent_decode(raw_id, false)
+  let id = match mesh_parse_js_safe_i64(decoded) {
+    Some(n) => n
+    None => return mesh_http_error_reply(404, "unknown thread " + decoded)
+  }
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return mesh_http_error_reply(404, "unknown thread " + decoded)
+    MeshStoreOpenResult::Failed(msg) => return mesh_http_error_reply(500, msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let cfg = load_mesh_read_config(w, ctx)
+  let is_en = mesh_req_is_en(req)
+  let res = store.read_tx(fn() -> Result[Option[base_codec::Json], station_store::StoreError] {
+    if store.thread_host_of(id)? != Some(host) {
+      return Ok(None)
+    }
+    let t = match store.get_thread(id)? {
+      Some(row) => row
+      None => return Ok(None)
+    }
+    let view = mesh_thread_view_json(store, w, t, req.admitted.viewer, cfg, host, is_en)?
+    Ok(Some(view))
+  })
+  store.close(w)
+  match res {
+    Ok(Some(j)) =>
+    match validate_mesh_thread_view(j) {
+      Ok(_) => mesh_base_json_reply(200, j)
+      Err(msg) => mesh_http_error_reply(500, "protocol boundary violation: " + msg)
+    }
+    Ok(None) => mesh_http_error_reply(404, "unknown thread " + decoded)
+    Err(e) => mesh_http_error_reply(500, e.message)
+  }
+}
+
+enum EntriesOutcome {
+  NotFound
+  BadRequest(String)
+  Page(base_codec::Json)
+}
+
+/// `GET /threads/:id/entries` (`?after=&before=&from=&to=&limit=`): host-scoped entries page.
+pub fn handle_mesh_thread_entries(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+  raw_id : String,
+) -> station_mesh::TransportReply {
+  let decoded = mesh_percent_decode(raw_id, false)
+  let id = match mesh_parse_js_safe_i64(decoded) {
+    Some(n) => n
+    None => return mesh_http_error_reply(404, "unknown thread " + decoded)
+  }
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return mesh_http_error_reply(404, "unknown thread " + decoded)
+    MeshStoreOpenResult::Failed(msg) => return mesh_http_error_reply(500, msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let cfg = load_mesh_read_config(w, ctx)
+  let is_en = mesh_req_is_en(req)
+  let pairs = mesh_parse_query_pairs(req.search)
+  let res = store.read_tx(fn() -> Result[EntriesOutcome, station_store::StoreError] {
+    if store.thread_host_of(id)? != Some(host) {
+      return Ok(EntriesOutcome::NotFound)
+    }
+    let t = match store.get_thread(id)? {
+      Some(row) => row
+      None => return Ok(EntriesOutcome::NotFound)
+    }
+    let after = match mesh_parse_nonneg_int_param(pairs, "after") {
+      Ok(v) => v
+      Err(msg) => return Ok(EntriesOutcome::BadRequest(msg))
+    }
+    let before = match mesh_parse_nonneg_int_param(pairs, "before") {
+      Ok(v) => v
+      Err(msg) => return Ok(EntriesOutcome::BadRequest(msg))
+    }
+    let from_n = match mesh_parse_nonneg_int_param(pairs, "from") {
+      Ok(v) => v
+      Err(msg) => return Ok(EntriesOutcome::BadRequest(msg))
+    }
+    let to_n = match mesh_parse_nonneg_int_param(pairs, "to") {
+      Ok(v) => v
+      Err(msg) => return Ok(EntriesOutcome::BadRequest(msg))
+    }
+    if (from_n is Some(_)) != (to_n is Some(_)) {
+      return Ok(EntriesOutcome::BadRequest("from and to must be given together"))
+    }
+    let limit = match mesh_query_first(pairs, "limit") {
+      None => 50
+      Some(raw) =>
+      match mesh_parse_rust_f64(raw) {
+        None => 50
+        Some(f) =>
+        if f.is_nan() {
+          0
+        } else if f == 0.0 {
+          50
+        } else if f < 1.0 {
+          1
+        } else if f > 500.0 {
+          500
+        } else {
+          f.to_int()
+        }
+      }
+    }
+    let last = store.last_entry(w, id)?
+    let found = match after {
+      Some(a) => store.entries_after(w, id, a)?
+      None =>
+      match (from_n, to_n) {
+        (Some(f), Some(to_v)) => store.entries_between(w, id, f, to_v)?
+        _ => store.entries_before(w, id, before, limit)?
+      }
+    }
+    let (page, _) = mesh_build_entries_page_with_stats(
+      store,
+      w,
+      t,
+      found,
+      last,
+      req.admitted.viewer,
+      cfg,
+      host,
+      is_en,
+    )?
+    // Enforce 2000-entry page bound ONLY for `entries_before` with explicit `before` (`Older`/`Context`);
+    // NEVER cap or 500 `after` or closed-range `from`/`to`.
+    let check_page_limit = after is None && from_n is None && before is Some(_)
+    match validate_mesh_entries_page(page, check_page_limit) {
+      Ok(_) => Ok(EntriesOutcome::Page(page))
+      Err(msg) => Err(station_store::StoreError::{ code: "protocol_error", message: "protocol boundary violation: " + msg })
+    }
+  })
+  store.close(w)
+  match res {
+    Ok(EntriesOutcome::Page(j)) => mesh_base_json_reply(200, j)
+    Ok(EntriesOutcome::NotFound) => mesh_http_error_reply(404, "unknown thread " + decoded)
+    Ok(EntriesOutcome::BadRequest(msg)) => mesh_http_error_reply(400, msg)
+    Err(e) => mesh_http_error_reply(500, e.message)
+  }
+}
+
+/// Build the host-scoped entries page using a single batched `sessions_by_keys` prefetch
+/// and a single batched `entry_authors_by_ts` lookup (zero N+1 `get_session` queries).
+/// Returns `(page_json, session_batch_fetch_count)`.
+fn mesh_build_entries_page_with_stats(
+  store : station_store::Store,
+  w : World,
+  t : station_store::ThreadRow,
+  found : Array[station_store::EntryRow],
+  last : Int64,
+  viewer : station_mesh::Viewer,
+  cfg : MeshReadConfig,
+  host : String,
+  is_en : Bool,
+) -> Result[(base_codec::Json, Int), station_store::StoreError] {
+  let raw_members = store.thread_sessions(t.id)?
+  let key_seen : Map[String, Bool] = Map::new()
+  let prefetch_keys : Array[String] = []
+  for m in raw_members {
+    if m.session.length() > 0 && key_seen.get(m.session) is None {
+      key_seen.set(m.session, true)
+      prefetch_keys.push(m.session)
+    }
+  }
+  let ts_seen : Map[String, Bool] = Map::new()
+  let ts_list : Array[String] = []
+  for e in found {
+    if e.author_kind == "agent" && e.author.length() > 0 && key_seen.get(e.author) is None {
+      key_seen.set(e.author, true)
+      prefetch_keys.push(e.author)
+    }
+    mesh_collect_quote_ts(e.quotes, ts_seen, ts_list)
+  }
+  let ts_authors = store.entry_authors_by_ts(w, t.id, ts_list)?
+  for e in found {
+    mesh_collect_quote_session_keys(e.quotes, ts_authors, key_seen, prefetch_keys)
+  }
+  let sess_cache = MeshSessionScopeCache::new()
+  sess_cache.prefetch(store, prefetch_keys)?
+  let members : Array[station_store::Membership] = []
+  for m in raw_members {
+    if sess_cache.belongs_to_host(store, m.session, host)? {
+      members.push(m)
+    }
+  }
+  let requests = if found.length() > 0 { store.router_requests(t.id)? } else { Map::new() }
+  let agent_posts : Array[(Int64, String, Int64)] = []
+  for e in found {
+    if e.kind == "message" && e.author_kind == "agent" && sess_cache.belongs_to_host(store, e.author, host)? {
+      agent_posts.push((e.n, e.author, e.at))
+    }
+  }
+  let answers = if agent_posts.length() > 0 {
+    store.answered_entries(t.id, agent_posts)?
+  } else {
+    Map::new()
+  }
+  let name_cache : Map[String, Option[String]] = Map::new()
+  let allowed_names = mesh_allowed_agent_display_names(
+    store, sess_cache, t, members, cfg, viewer, is_en, name_cache, host,
+  )?
+  let views : Array[base_codec::Json] = []
+  for e in found {
+    let (e_scoped, an) = mesh_redact_entry_for_host(
+      store, sess_cache, ts_authors, allowed_names, t, members, cfg, viewer, is_en, name_cache, host, e,
+    )?
+    views.push(
+      mesh_entry_view_json(e_scoped, an, requests.get(e.n) is Some(_), answers.get(e.n)),
+    )
+  }
+  let page = base_codec::json_obj([
+    ("last", base_codec::json_int64(last)),
+    ("entries", base_codec::json_arr(views)),
+  ])
+  Ok((page, sess_cache.db_fetches))
+}

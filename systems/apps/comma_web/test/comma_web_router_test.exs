@@ -3512,6 +3512,94 @@ defmodule CommaWeb.RouterTest do
              |> expect_json(403)
   end
 
+  test "external API keys are created, listed and revoked for the workspace" do
+    prev_public_base_url = SystemsRuntime.get_env(:salix_web, :public_base_url)
+    SystemsRuntime.Test.put_env(:salix_web, :public_base_url, "https://api.comma.example/")
+    on_exit(fn -> restore_env(:salix_web, :public_base_url, prev_public_base_url) end)
+
+    user =
+      :post
+      |> json_conn("/v1/comma/admin/users", %{"email" => "external-api@example.com"})
+      |> admin_auth()
+      |> call()
+      |> expect_json(201)
+
+    workspace = create_ready_workspace!(user["id"], "External API Workspace")
+    session = admin_session!(user)
+    :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
+
+    path = "/v1/comma/workspaces/#{workspace["id"]}/api-keys"
+    auth = &user_auth(&1, session["token"])
+
+    assert [] = conn(:get, path) |> auth.() |> call() |> expect_json(200)
+
+    created = :post |> json_conn(path, %{"name" => "CI"}) |> auth.() |> call()
+    assert get_resp_header(created, "cache-control") == ["no-store"]
+    created = expect_json(created, 201)
+
+    assert "salix_ak_" <> _ = created["key"]
+    assert created["kind"] == "api"
+    assert created["created_by"] == "comma_user:" <> user["id"]
+    assert created["base_url"] == "https://api.comma.example/v1"
+    for field <- ~w(key_hash tenant_id group_id), do: refute(Map.has_key?(created, field))
+
+    group_id = workspace["default_group_id"]
+
+    assert {:ok, %{"group_id" => ^group_id, "kind" => "api"}} =
+             Salix.Control.GroupApiKeys.validate(created["key"])
+
+    assert [listed] = conn(:get, path) |> auth.() |> call() |> expect_json(200)
+    assert listed["key_id"] == created["key_id"]
+    assert listed["prefix"] == String.slice(created["key"], 0, 15)
+    refute Map.has_key?(listed, "key")
+
+    # The other kinds of the same record stay apart.
+    router_keys = "/v1/comma/workspaces/#{workspace["id"]}/router-api-keys"
+    assert [] = conn(:get, router_keys) |> auth.() |> call() |> expect_json(200)
+
+    conn(:delete, router_keys <> "/" <> created["key_id"])
+    |> auth.()
+    |> call()
+    |> expect_json(200)
+
+    assert {:ok, _} = Salix.Control.GroupApiKeys.validate(created["key"])
+
+    assert %{"error" => _} =
+             :post |> json_conn(path, %{"name" => " "}) |> auth.() |> call() |> expect_json(400)
+
+    # Neither a stranger nor a restricted session manages the keys.
+    stranger =
+      :post
+      |> json_conn("/v1/comma/admin/users", %{"email" => "stranger-external@example.com"})
+      |> admin_auth()
+      |> call()
+      |> expect_json(201)
+      |> admin_session!()
+
+    restricted =
+      admin_session!(user, %{"restricted" => true, "workspace_id" => workspace["id"]})
+
+    for %{"token" => token} <- [stranger, restricted],
+        request <- [
+          conn(:get, path),
+          json_conn(:post, path, %{"name" => "Nope"}),
+          conn(:delete, path <> "/" <> created["key_id"])
+        ] do
+      assert (request |> user_auth(token) |> call()).status in [403, 404]
+    end
+
+    assert {:ok, _} = Salix.Control.GroupApiKeys.validate(created["key"])
+
+    assert %{"deleted" => true} =
+             conn(:delete, path <> "/" <> created["key_id"])
+             |> auth.()
+             |> call()
+             |> expect_json(200)
+
+    assert {:error, :unauthorized} = Salix.Control.GroupApiKeys.validate(created["key"])
+    assert [] = conn(:get, path) |> auth.() |> call() |> expect_json(200)
+  end
+
   # A local stand-in for the Twilio Verify API: `246810` is the only code it
   # approves. Every request is reported to the test process.
   defmodule TwilioVerifyStub do
@@ -4515,6 +4603,8 @@ defmodule CommaWeb.RouterTest do
 
     assert billing_summary["billing_account_id"] == "comma-ba-" <> workspace_id
     assert billing_summary["current_credits"] == 20_000_000
+    assert billing_summary["held_credits"] == 0
+    assert billing_summary["available_credits"] == 20_000_000
     assert billing_summary["non_llm_credits"] == 5_000_000
     assert is_binary(billing_summary["non_llm_credits_expires_at"])
     assert [%{"source_type" => "comma_signup"}] = billing_summary["active_grants"]

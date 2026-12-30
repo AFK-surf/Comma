@@ -1,0 +1,486 @@
+///| Safe `0700` staging extraction, single-pass AppleDouble (`._*` magic `00 05 16 07` >= 26B)
+///| classification & discard before manifest matching, single-level `NSIRD_AirDrop_*` unwrapping,
+///| 1:1 `/Ask` manifest verification, and atomic non-overwriting ` (1)` publish via `fs_ops`.
+
+import "cpio"
+import "fs_ops"
+
+let staging_work_dir_name : String = ".comma-airdrop-work"
+let s_ifmt : Int64 = 61440L // 0170000
+let s_ifreg : Int64 = 32768L // 0100000
+let s_ifdir : Int64 = 16384L // 0040000
+
+fn ensure_work_dir(recv_dir : String) -> Result[Unit, AirDropError] {
+  match fs_ops::mkdir_p(recv_dir, 493) { // 0755
+    Ok(_) => ()
+    Err(e) => return Err(AirDropError::Io("mkdir recv_dir: " + e.message()))
+  }
+  match fs_ops::ensure_dir_mode_under_nofollow(recv_dir, staging_work_dir_name, 448) { // 0700
+    Ok(_) => Ok(())
+    Err(e) => Err(AirDropError::Io("mkdir staging work dir: " + e.message()))
+  }
+}
+
+struct ExtractedEntry {
+  rel_path : String
+  is_dir : Bool
+  bytes_written : Int64
+}
+
+pub struct PublishResult {
+  pub saved_paths : Array[String]
+  pub total_regular_bytes : Int64
+  pub appledouble_discarded : Int
+}
+
+///| Single-pass streaming CPIO extractor into a private `0700` staging dir under `recv_dir`.
+pub struct StagingExtractor {
+  priv recv_dir : String
+  priv stage_name : String
+  priv stage_dir : String
+  priv max_total_bytes : Int64
+  priv mut entry_count : Int
+  priv mut total_bytes : Int64
+  priv mut appledouble_discarded : Int
+  priv extracted : Array[ExtractedEntry]
+  // Active entry state:
+  priv mut active : Bool
+  priv mut active_rel : String
+  priv mut active_is_dir : Bool
+  priv mut active_declared_size : Int64
+  priv mut active_written : Int64
+  priv mut active_file : Option[fs_ops::File]
+  // AppleDouble sniffing state for `._*` regular files:
+  priv mut ad_sniffing : Bool
+  priv mut ad_discard : Bool
+  priv mut ad_buf : Bytes
+  priv mut ad_used : Int
+  priv mut cleaned : Bool
+}
+
+pub fn StagingExtractor::new(
+  recv_dir : String,
+  stage_token : String,
+  max_total_bytes : Int64,
+) -> Result[StagingExtractor, AirDropError] {
+  if !is_safe_component(stage_token) {
+    return Err(AirDropError::InvalidProtocol("unsafe stage token"))
+  }
+  ensure_work_dir(recv_dir)?
+  let stage_rel = staging_work_dir_name + "/" + stage_token
+  let stage_dir = join_path(recv_dir, stage_rel)
+  match fs_ops::mkdir_mode(stage_dir, 448) { // 0700, exclusive
+    Ok(_) => ()
+    Err(e) => return Err(AirDropError::Io("mkdir staging dir: " + e.message()))
+  }
+  Ok(StagingExtractor::{
+    recv_dir: recv_dir,
+    stage_name: stage_rel,
+    stage_dir: stage_dir,
+    max_total_bytes: max_total_bytes,
+    entry_count: 0,
+    total_bytes: 0L,
+    appledouble_discarded: 0,
+    extracted: [],
+    active: false,
+    active_rel: "",
+    active_is_dir: false,
+    active_declared_size: 0L,
+    active_written: 0L,
+    active_file: None,
+    ad_sniffing: false,
+    ad_discard: false,
+    ad_buf: Bytes::new(26),
+    ad_used: 0,
+    cleaned: false,
+  })
+}
+
+pub fn StagingExtractor::close_active_file(self : StagingExtractor) -> Unit {
+  match self.active_file {
+    Some(f) => {
+      let _ = f.close()
+      self.active_file = None
+    }
+    None => ()
+  }
+}
+
+///| Immediately remove the `0700` staging directory (idempotent).
+pub fn StagingExtractor::cleanup(self : StagingExtractor) -> Unit {
+  self.close_active_file()
+  if !self.cleaned {
+    self.cleaned = true
+    let _ = fs_ops::remove(self.stage_dir, true)
+  }
+}
+
+fn StagingExtractor::ensure_parents(self : StagingExtractor, rel : String) -> Result[Unit, String] {
+  let len = rel.length()
+  let mut i = 0
+  while i < len {
+    if rel.code_unit_at(i) == 47 {
+      let dir_rel = rel.slice(0, i)
+      match fs_ops::ensure_dir_mode_under_nofollow(self.stage_dir, dir_rel, 448) {
+        Ok(_) => ()
+        Err(e) => return Err("mkdir parent " + dir_rel + ": " + e.message())
+      }
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn StagingExtractor::open_active_file(self : StagingExtractor) -> Result[fs_ops::File, String] {
+  match self.active_file {
+    Some(f) => Ok(f)
+    None => {
+      self.ensure_parents(self.active_rel)?
+      let f = match fs_ops::create_excl_open_under_nofollow(self.stage_dir, self.active_rel, 420) { // 0644
+        Ok(file) => file
+        Err(e) => return Err("create staged file " + self.active_rel + ": " + e.message())
+      }
+      self.active_file = Some(f)
+      Ok(f)
+    }
+  }
+}
+
+fn is_appledouble_magic(buf : Bytes, len : Int) -> Bool {
+  len >= 4 &&
+  buf[0].to_int() == 0x00 &&
+  buf[1].to_int() == 0x05 &&
+  buf[2].to_int() == 0x16 &&
+  buf[3].to_int() == 0x07
+}
+
+fn StagingExtractor::write_active_bytes(self : StagingExtractor, data : Bytes) -> Result[Unit, String] {
+  if data.length() == 0 {
+    return Ok(())
+  }
+  let n = data.length().to_int64()
+  if self.total_bytes > self.max_total_bytes - n {
+    return Err("expanded archive bytes exceed max upload limit")
+  }
+  let f = self.open_active_file()?
+  match f.pwrite(data, self.active_written) {
+    Ok(_) => ()
+    Err(e) => return Err("pwrite staged file: " + e.message())
+  }
+  self.active_written = self.active_written + n
+  self.total_bytes = self.total_bytes + n
+  Ok(())
+}
+
+///| Consume a `cpio::Event` from the streaming CPIO reader.
+pub fn StagingExtractor::on_cpio_event(
+  self : StagingExtractor,
+  ev : cpio::Event,
+) -> Result[Unit, String] {
+  match ev {
+    cpio::Event::EntryStart(entry) => {
+      if self.entry_count >= MAX_ARCHIVE_ENTRIES {
+        return Err("archive entry count exceeds limit")
+      }
+      let ftype = entry.mode & s_ifmt
+      if ftype != s_ifreg && ftype != s_ifdir {
+        return Err("unsupported CPIO entry type (only regular files and directories allowed)")
+      }
+      let raw_name = entry.name.to_string()
+      if raw_name == "." || raw_name == "./" {
+        // Root dot directory entry is benign and ignored.
+        self.active = false
+        return Ok(())
+      }
+      let rel = match normalize_safe_rel_path(raw_name) {
+        Ok(p) => p
+        Err(e) => return Err(e.to_string())
+      }
+      self.entry_count = self.entry_count + 1
+      self.active = true
+      self.active_rel = rel
+      self.active_is_dir = ftype == s_ifdir
+      self.active_declared_size = entry.filesize
+      self.active_written = 0L
+      self.active_file = None
+      self.ad_discard = false
+      self.ad_used = 0
+      if self.active_is_dir {
+        self.ad_sniffing = false
+        if entry.filesize != 0L {
+          return Err("directory CPIO entry has non-zero payload")
+        }
+        self.ensure_parents(rel)?
+        match fs_ops::ensure_dir_mode_under_nofollow(self.stage_dir, rel, 448) {
+          Ok(_) => ()
+          Err(e) => return Err("mkdir staged dir " + rel + ": " + e.message())
+        }
+      } else {
+        // Check AppleDouble candidate: basename starts with "._" and declared size >= 26.
+        let base = path_basename(rel)
+        let starts_dot_under = base.length() >= 2 &&
+        base.code_unit_at(0) == 46 &&
+        base.code_unit_at(1) == 95
+        self.ad_sniffing = starts_dot_under && entry.filesize >= 26L
+      }
+      Ok(())
+    }
+    cpio::Event::Data(chunk) => {
+      if !self.active || self.active_is_dir {
+        return Ok(())
+      }
+      if self.ad_discard {
+        return Ok(())
+      }
+      if self.ad_sniffing {
+        let need = 26 - self.ad_used
+        let avail = chunk.length()
+        let take = if avail < need { avail } else { need }
+        chunk.blit_to(self.ad_buf, 0, self.ad_used, take)
+        self.ad_used = self.ad_used + take
+        if self.ad_used >= 4 && !is_appledouble_magic(self.ad_buf, self.ad_used) {
+          // Definitely NOT AppleDouble (e.g. real `._notes.txt`): flush buffered bytes and stream normally.
+          self.ad_sniffing = false
+          self.write_active_bytes(self.ad_buf.slice(0, self.ad_used))?
+          if take < avail {
+            self.write_active_bytes(chunk.slice(take, avail))?
+          }
+          return Ok(())
+        }
+        if self.ad_used >= 26 {
+          self.ad_sniffing = false
+          if is_appledouble_magic(self.ad_buf, self.ad_used) {
+            self.ad_discard = true
+            self.appledouble_discarded = self.appledouble_discarded + 1
+            return Ok(())
+          }
+          self.write_active_bytes(self.ad_buf.slice(0, self.ad_used))?
+          if take < avail {
+            self.write_active_bytes(chunk.slice(take, avail))?
+          }
+        }
+        return Ok(())
+      }
+      self.write_active_bytes(chunk)
+    }
+    cpio::Event::EntryEnd => {
+      if !self.active {
+        return Ok(())
+      }
+      if !self.active_is_dir {
+        if self.ad_sniffing {
+          // Stream ended before 26 bytes: not a valid AppleDouble header (>= 26B), so keep it.
+          self.ad_sniffing = false
+          let buffered = self.ad_buf.slice(0, self.ad_used)
+          let _ = self.open_active_file()?
+          if buffered.length() > 0 {
+            self.write_active_bytes(buffered)?
+          }
+        } else if !self.ad_discard && self.active_file.is_none() {
+          // 0-byte regular file: still create it on disk.
+          let _ = self.open_active_file()?
+        }
+      }
+      self.close_active_file()
+      if !self.ad_discard {
+        self.extracted.push(ExtractedEntry::{
+          rel_path: self.active_rel,
+          is_dir: self.active_is_dir,
+          bytes_written: self.active_written,
+        })
+      }
+      self.active = false
+      self.ad_discard = false
+      self.ad_sniffing = false
+      Ok(())
+    }
+  }
+}
+
+///| Unwrap single-level `NSIRD_AirDrop_[A-Za-z0-9]{6}` wrapper, verify 1:1 manifest match,
+///| and atomically publish into `recv_dir` using `fs_ops::publish_noreplace_under_nofollow` with ` (1)` fallback.
+///| Always cleans up the staging directory on both success and failure.
+pub fn StagingExtractor::publish(
+  self : StagingExtractor,
+  manifest : Array[AskFileItem],
+) -> Result[PublishResult, AirDropError] {
+  let res = self.publish_inner(manifest)
+  self.cleanup()
+  res
+}
+
+fn StagingExtractor::publish_inner(
+  self : StagingExtractor,
+  manifest : Array[AskFileItem],
+) -> Result[PublishResult, AirDropError] {
+  if self.extracted.length() == 0 {
+    return Err(AirDropError::InvalidProtocol("archive contained no publishable entries"))
+  }
+  // 1. Detect single-level `NSIRD_AirDrop_[A-Za-z0-9]{6}` wrapper folder.
+  let mut wrapper : Option[String] = None
+  let mut all_under_wrapper = true
+  for e in self.extracted {
+    let first = path_first_component(e.rel_path)
+    if !is_nsird_wrapper_dir(first) {
+      all_under_wrapper = false
+      break
+    }
+    match wrapper {
+      None => wrapper = Some(first)
+      Some(w) => if w != first { all_under_wrapper = false; break }
+    }
+  }
+  let unwrap_prefix = if all_under_wrapper { wrapper } else { None }
+
+  // 2. Collect top-level extracted roots (after stripping single wrapper if present) and total bytes.
+  let actual_roots : Map[String, Bool] = Map::new() // logical root -> is_dir
+  let mut total_regular_bytes = 0L
+  for e in self.extracted {
+    if !e.is_dir {
+      total_regular_bytes = total_regular_bytes + e.bytes_written
+    }
+    let logical = match unwrap_prefix {
+      Some(w) => {
+        if e.rel_path == w {
+          continue
+        }
+        e.rel_path.slice(w.length() + 1, e.rel_path.length())
+      }
+      None => e.rel_path
+    }
+    let root = path_first_component(logical)
+    let entry_root_is_dir = e.is_dir || logical.length() > root.length()
+    match actual_roots.get(root) {
+      None => actual_roots.set(root, entry_root_is_dir)
+      Some(prev_is_dir) => {
+        if prev_is_dir != entry_root_is_dir {
+          return Err(AirDropError::InvalidProtocol("conflicting file/directory root in archive: " + root))
+        }
+      }
+    }
+  }
+
+  // 3. Full pre-flight 1:1 matching against `/Ask` manifest BEFORE moving any item
+  //    (reject extra, missing, duplicate mappings, or file/directory type mismatches).
+  let planned_src_to_dst : Array[(String, String, Bool)] = []
+  let used_sources : Map[String, Bool] = Map::new()
+  let used_targets : Map[String, Bool] = Map::new()
+  for item in manifest {
+    let bom_norm = normalize_safe_rel_path(item.file_bom_path)?
+    let bom_root = path_first_component(bom_norm)
+    if !is_safe_component(item.file_name) {
+      return Err(AirDropError::InvalidProtocol("unsafe manifest FileName: " + item.file_name))
+    }
+    let actual_is_dir = match actual_roots.get(bom_root) {
+      Some(v) => v
+      None => return Err(AirDropError::InvalidProtocol("manifest entry missing from archive: " + bom_root))
+    }
+    if item.is_directory != actual_is_dir {
+      return Err(AirDropError::InvalidProtocol("manifest entry type mismatch: " + bom_root))
+    }
+    if used_sources.contains(bom_root) {
+      return Err(AirDropError::InvalidProtocol("duplicate manifest source mapping: " + bom_root))
+    }
+    let target_key = ascii_lower(unicode_norm::nfc(item.file_name))
+    if used_targets.contains(target_key) {
+      return Err(AirDropError::InvalidProtocol("duplicate manifest target filename: " + item.file_name))
+    }
+    used_sources.set(bom_root, true)
+    used_targets.set(target_key, true)
+    let staged_src = match unwrap_prefix {
+      Some(w) => self.stage_name + "/" + w + "/" + bom_root
+      None => self.stage_name + "/" + bom_root
+    }
+    planned_src_to_dst.push((staged_src, item.file_name, actual_is_dir))
+  }
+
+  // Reject any unexpected extra roots not declared in `/Ask` manifest.
+  if used_sources.length() != actual_roots.length() {
+    return Err(AirDropError::InvalidProtocol("archive contains extra undeclared entries"))
+  }
+
+  // 4. Atomic non-overwriting publish with ` (1)`..` (10000)` collision avoidance.
+  let saved_paths : Array[String] = []
+  for entry in planned_src_to_dst {
+    let (src_rel, dst_name, is_dir) = entry
+    let published = if is_dir {
+      publish_dir_with_collision_suffix(self.recv_dir, src_rel, dst_name)?
+    } else {
+      publish_with_collision_suffix(self.recv_dir, src_rel, dst_name)?
+    }
+    saved_paths.push(join_path(self.recv_dir, published))
+  }
+
+  Ok(PublishResult::{
+    saved_paths: saved_paths,
+    total_regular_bytes: total_regular_bytes,
+    appledouble_discarded: self.appledouble_discarded,
+  })
+}
+
+///| Atomically publish directory `src_rel` (relative to `recv_dir`) to `dst_name`
+///| (or `stem (k)ext`, k=1..10000) using `fs_ops::publish_dir_noreplace_under_nofollow`.
+pub fn publish_dir_with_collision_suffix(
+  recv_dir : String,
+  src_rel : String,
+  dst_name : String,
+) -> Result[String, AirDropError] {
+  if !is_safe_component(dst_name) {
+    return Err(AirDropError::InvalidProtocol("unsafe publish directory name: " + dst_name))
+  }
+  let mut k = 0
+  while k <= 10000 {
+    let cand = numbered_filename(dst_name, k)
+    match fs_ops::publish_dir_noreplace_under_nofollow(recv_dir, src_rel, cand) {
+      Ok(_) => return Ok(cand)
+      Err(fs_ops::FsError::AlreadyExists) => k = k + 1
+      Err(e) => return Err(AirDropError::Io("publish dir " + cand + ": " + e.message()))
+    }
+  }
+  Err(AirDropError::Io("too many directory name collisions publishing " + dst_name))
+}
+
+///| Atomically publish regular file `src_rel` (relative to `recv_dir`) to `dst_name`
+///| (or `stem (k)ext`, k=1..10000) using `fs_ops::publish_noreplace_under_nofollow`.
+pub fn publish_with_collision_suffix(
+  recv_dir : String,
+  src_rel : String,
+  dst_name : String,
+) -> Result[String, AirDropError] {
+  if !is_safe_component(dst_name) {
+    return Err(AirDropError::InvalidProtocol("unsafe publish filename: " + dst_name))
+  }
+  let mut k = 0
+  while k <= 10000 {
+    let cand = numbered_filename(dst_name, k)
+    match fs_ops::publish_noreplace_under_nofollow(recv_dir, src_rel, cand) {
+      Ok(_) => return Ok(cand)
+      Err(fs_ops::FsError::AlreadyExists) => k = k + 1
+      Err(e) => return Err(AirDropError::Io("publish " + cand + ": " + e.message()))
+    }
+  }
+  Err(AirDropError::Io("too many filename collisions publishing " + dst_name))
+}
+
+///| Safely publish a `.webloc` XML file into `recv_dir` without overwriting existing files.
+pub fn save_webloc_file(
+  recv_dir : String,
+  link : String,
+  stage_token : String,
+) -> Result[String, AirDropError] {
+  let xml_bytes = encode_webloc_xml(link)?
+  let dst_name = webloc_filename_for_url(link)
+  ensure_work_dir(recv_dir)?
+  let tmp_rel = staging_work_dir_name + "/webloc-" + stage_token
+  match fs_ops::write_atomic_under_nofollow(recv_dir, tmp_rel, xml_bytes, 420) {
+    Ok(_) => ()
+    Err(e) => return Err(AirDropError::Io("write temp webloc: " + e.message()))
+  }
+  match publish_with_collision_suffix(recv_dir, tmp_rel, dst_name) {
+    Ok(final_name) => Ok(join_path(recv_dir, final_name))
+    Err(e) => {
+      let _ = fs_ops::unlink_under_nofollow(recv_dir, tmp_rel)
+      Err(e)
+    }
+  }
+}

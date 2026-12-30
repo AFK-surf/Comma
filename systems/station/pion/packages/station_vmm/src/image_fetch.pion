@@ -1,0 +1,546 @@
+// Streaming HTTP/HTTPS image archive downloader with exclusive unique temp files,
+// incremental SHA-256 verification, strict size bounds, redirect handling (up to 5 hops),
+// and shared cancellable deadline + stop-flag cancellation (zero whole-body RAM buffering).
+
+import "comma_tls"
+import "crypto"
+import "fs"
+import "http"
+import "ioerr"
+import "net"
+import "os"
+import "proc"
+
+let MAX_IMAGE_ARCHIVE_BYTES : Int64 = 8589934592L // 8 GiB
+let MAX_IMAGE_HEADER_BYTES : Int = 65536
+let MAX_IMAGE_REDIRECTS : Int = 5
+
+let IMAGE_TMP_SEQ : AtomicInt = AtomicInt::new(1)
+
+struct ParsedImageUrl {
+  scheme : String
+  host : String
+  port : Int
+  path : String
+  host_header : String
+}
+
+enum ImageFetchStep {
+  Redirect(String)
+  Completed(Int64, String)
+}
+
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte((c & 0xff).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn parse_pos_int(s : String) -> Option[Int] {
+  if s.length() == 0 {
+    return None
+  }
+  let mut acc = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10 + (c - 48)
+    if acc > 65535 {
+      return None
+    }
+  }
+  Some(acc)
+}
+
+fn parse_pos_int64(s : String) -> Option[Int64] {
+  let t = s.trim()
+  if t.length() == 0 {
+    return None
+  }
+  let mut acc = 0L
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10L + (c - 48).to_int64()
+  }
+  Some(acc)
+}
+
+fn parse_image_url(raw : String) -> Result[ParsedImageUrl, String] {
+  let trimmed = raw.trim()
+  let (scheme, rest, default_port) = if trimmed.starts_with("http://") {
+    ("http", trimmed.slice(7, trimmed.length()), 80)
+  } else if trimmed.starts_with("https://") {
+    ("https", trimmed.slice(8, trimmed.length()), 443)
+  } else {
+    return Err("unsupported image URL scheme")
+  }
+  let slash_idx = rest.index_of("/")
+  let query_idx = rest.index_of("?")
+  let auth_end = if slash_idx >= 0 && query_idx >= 0 {
+    if slash_idx < query_idx { slash_idx } else { query_idx }
+  } else if slash_idx >= 0 {
+    slash_idx
+  } else if query_idx >= 0 {
+    query_idx
+  } else {
+    rest.length()
+  }
+  let authority = rest.slice(0, auth_end)
+  let path = if auth_end < rest.length() {
+    let tail = rest.slice(auth_end, rest.length())
+    if tail.starts_with("?") { "/" + tail } else { tail }
+  } else {
+    "/"
+  }
+  if authority == "" {
+    return Err("empty host in image URL")
+  }
+  let mut host = authority
+  let mut port = default_port
+  if authority.starts_with("[") {
+    let close_idx = authority.index_of("]")
+    if close_idx < 0 {
+      return Err("malformed IPv6 host in image URL")
+    }
+    host = authority.slice(1, close_idx)
+    if close_idx + 1 < authority.length() {
+      if authority.code_unit_at(close_idx + 1) != 58 {
+        return Err("malformed port in image URL")
+      }
+      match parse_pos_int(authority.slice(close_idx + 2, authority.length())) {
+        Some(p) if p > 0 && p <= 65535 => port = p
+        _ => return Err("invalid port in image URL")
+      }
+    }
+  } else {
+    let colon_idx = authority.index_of(":")
+    if colon_idx >= 0 {
+      host = authority.slice(0, colon_idx)
+      match parse_pos_int(authority.slice(colon_idx + 1, authority.length())) {
+        Some(p) if p > 0 && p <= 65535 => port = p
+        _ => return Err("invalid port in image URL")
+      }
+    }
+  }
+  if host == "" {
+    return Err("empty host in image URL")
+  }
+  let host_header = if port == default_port {
+    if host.contains(":") { "[" + host + "]" } else { host }
+  } else if host.contains(":") {
+    "[" + host + "]:" + port.to_string()
+  } else {
+    host + ":" + port.to_string()
+  }
+  Ok(ParsedImageUrl::{ scheme, host, port, path, host_header })
+}
+
+fn resolve_image_redirect(base : ParsedImageUrl, location : String) -> String {
+  let loc = location.trim()
+  if loc.starts_with("http://") || loc.starts_with("https://") {
+    return loc
+  }
+  let origin = base.scheme + "://" + base.host_header
+  if loc.starts_with("/") {
+    origin + loc
+  } else {
+    origin + "/" + loc
+  }
+}
+
+fn create_exclusive_import_file(w : World, dir : String) -> Result[(String, fs::File), String] {
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create_new: true,
+    nofollow: true,
+    mode: 0x180,
+  }
+  let pid = os::pid(w)
+  let mut attempt = 0
+  while attempt < 32 {
+    let seq = IMAGE_TMP_SEQ.fetch_add(1)
+    let ts = proc::monotonic_ms(w)
+    let path = dir + "/.import-" + pid.to_string() + "-" + ts.to_string() + "-" + seq.to_string() + ".tar"
+    match fs::open(w, path, opts) {
+      Ok(f) => return Ok((path, f))
+      Err(e) if ioerr::is_kind(e, ioerr::ErrorKind::AlreadyExists) => {
+        attempt = attempt + 1
+      }
+      Err(e) => return Err("failed to create exclusive image temp file: " + e.to_string())
+    }
+  }
+  Err("exhausted exclusive temp file attempts for image import")
+}
+
+fn check_fetch_cancelled(w : World, deadline : Int64, stop_opt : Option[AtomicInt]) -> Result[Unit, String] {
+  match stop_opt {
+    Some(stop) if stop.load() != 0 => return Err("station shutting down")
+    _ => ()
+  }
+  if proc::monotonic_ms(w) >= deadline {
+    return Err("image download deadline exceeded")
+  }
+  Ok(())
+}
+
+fn plain_tcp_read_chunk(
+  w : World,
+  poller : net::Poller,
+  fd : Int,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[Bytes, String] {
+  while true {
+    check_fetch_cancelled(w, deadline, stop_opt)?
+    let sb = StringBuilder::new()
+    match net::tcp_read_nb_result(w, fd, sb, 65536) {
+      net::IoResult::Bytes(_) => return Ok(sb.to_string().to_bytes())
+      net::IoResult::Eof => return Ok(Bytes::new(0))
+      net::IoResult::Error => return Err("image HTTP read failed")
+      net::IoResult::WouldBlock => {
+        let rem = deadline - proc::monotonic_ms(w)
+        if rem <= 0L {
+          return Err("image download deadline exceeded")
+        }
+        let wait_ms = if rem > 200L { 200 } else { rem.to_int() }
+        let _ = net::poller_wait(w, poller, wait_ms)
+      }
+    }
+  }
+  Ok(Bytes::new(0))
+}
+
+fn stream_http_response_to_file(
+  w : World,
+  dest_file : fs::File,
+  expected_size : Int64,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+  read_chunk : () -> Result[Bytes, String],
+) -> Result[ImageFetchStep, String] {
+  let mut head_buf = ""
+  let mut head_end = -1
+  while head_end < 0 {
+    check_fetch_cancelled(w, deadline, stop_opt)?
+    let chunk = read_chunk()?
+    if chunk.length() == 0 {
+      return Err("unexpected EOF while reading image HTTP response headers")
+    }
+    head_buf = head_buf + chunk.to_string()
+    head_end = head_buf.index_of("\r\n\r\n")
+    if head_end < 0 && head_buf.length() > MAX_IMAGE_HEADER_BYTES {
+      return Err("image HTTP response headers exceed 64 KiB limit")
+    }
+  }
+  let head_str = head_buf.slice(0, head_end)
+  let initial_body = head_buf.slice(head_end + 4, head_buf.length())
+  let head = match http::parse_response_head(head_str) {
+    Ok(h) => h
+    Err(e) => return Err("malformed image HTTP response head: " + e)
+  }
+  let mut location = ""
+  let mut is_chunked = false
+  let mut content_length : Option[Int64] = None
+  for i in 0..<head.names.length() {
+    let lk = ascii_lower(head.names[i])
+    let v = head.values[i]
+    if lk == "location" {
+      location = v
+    } else if lk == "transfer-encoding" && ascii_lower(v).contains("chunked") {
+      is_chunked = true
+    } else if lk == "content-length" {
+      content_length = parse_pos_int64(v)
+    }
+  }
+  if head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 || head.status == 308 {
+    return Ok(ImageFetchStep::Redirect(location))
+  }
+  if head.status < 200 || head.status >= 300 {
+    return Err("image URL returned HTTP status " + head.status.to_string())
+  }
+  match content_length {
+    Some(cl) => {
+      if cl > MAX_IMAGE_ARCHIVE_BYTES {
+        return Err("image archive exceeds maximum size")
+      }
+      if expected_size > 0L && cl != expected_size {
+        return Err(
+          "image HTTP content-length mismatch: expected " + expected_size.to_string() + ", got " + cl.to_string(),
+        )
+      }
+    }
+    None => ()
+  }
+
+  let hasher = crypto::Sha256::new()
+  let mut written = 0L
+  let size_limit = if expected_size > 0L && expected_size < MAX_IMAGE_ARCHIVE_BYTES {
+    expected_size
+  } else {
+    MAX_IMAGE_ARCHIVE_BYTES
+  }
+
+  let write_body_bytes = fn(data : Bytes) -> Result[Unit, String] {
+    if data.length() == 0 {
+      return Ok(())
+    }
+    let next_total = written + data.length().to_int64()
+    if next_total > size_limit {
+      return Err("image archive exceeds maximum allowed size")
+    }
+    hasher.update(data)
+    io(fs::write_all(w, dest_file, data))?
+    written = next_total
+    Ok(())
+  }
+
+  if is_chunked {
+    let dec = http::chunked_decoder_new()
+    let mut pending = initial_body
+    let mut done = false
+    while !done {
+      check_fetch_cancelled(w, deadline, stop_opt)?
+      let chunk_out = StringBuilder::new()
+      let (st, consumed) = http::chunked_decoder_feed(dec, pending, 0, chunk_out)
+      let piece = chunk_out.to_string()
+      if piece.length() > 0 {
+        write_body_bytes(piece.to_bytes())?
+      }
+      if st < 0 {
+        return Err("malformed chunked HTTP response from image URL")
+      }
+      if st == 1 {
+        done = true
+        break
+      }
+      pending = if consumed >= pending.length() {
+        ""
+      } else {
+        pending.slice(consumed, pending.length())
+      }
+      let more = read_chunk()?
+      if more.length() == 0 {
+        return Err("unexpected EOF in chunked image HTTP response")
+      }
+      pending = pending + more.to_string()
+    }
+  } else {
+    if initial_body.length() > 0 {
+      write_body_bytes(initial_body.to_bytes())?
+    }
+    while true {
+      match content_length {
+        Some(expected) if written >= expected => break
+        _ => ()
+      }
+      check_fetch_cancelled(w, deadline, stop_opt)?
+      let chunk = read_chunk()?
+      if chunk.length() == 0 {
+        break
+      }
+      write_body_bytes(chunk)?
+    }
+    match content_length {
+      Some(expected) if written != expected => {
+        return Err("image HTTP response truncated (content-length mismatch)")
+      }
+      _ => ()
+    }
+  }
+
+  Ok(ImageFetchStep::Completed(written, ascii_lower(hasher.finalize_hex())))
+}
+
+fn image_http_get_once_to_file(
+  w : World,
+  parsed : ParsedImageUrl,
+  dest_file : fs::File,
+  expected_size : Int64,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[ImageFetchStep, String] {
+  check_fetch_cancelled(w, deadline, stop_opt)?
+  let rem = deadline - proc::monotonic_ms(w)
+  let req_str = "GET " + parsed.path + " HTTP/1.1\r\nHost: " + parsed.host_header + "\r\nConnection: close\r\n\r\n"
+  let req_bytes = req_str.to_bytes()
+
+  if parsed.scheme == "https" {
+    let rem_i = if rem > 30000L { 30000 } else { rem.to_int() }
+    let intr = comma_tls::Interrupt::new()
+    let fd = match comma_tls::plain_connect_timeout(w, parsed.host, parsed.port, rem_i, intr) {
+      Ok(f) => f
+      Err(e) => return Err("image HTTPS connect failed: " + e)
+    }
+    let conn = match comma_tls::secure_over_timeout(w, fd, parsed.host, intr, rem_i) {
+      Ok(c) => c
+      Err(e) => {
+        comma_tls::plain_close(w, fd, intr)
+        return Err("image TLS handshake failed: " + e)
+      }
+    }
+    let _ = comma_tls::secure_set_write_timeout(conn, rem_i)
+    match comma_tls::secure_write_bytes(w, conn, req_bytes) {
+      Ok(()) => ()
+      Err(e) => {
+        comma_tls::secure_close(w, conn)
+        return Err("image HTTPS write failed: " + e)
+      }
+    }
+    let res = stream_http_response_to_file(w, dest_file, expected_size, deadline, stop_opt, fn() {
+      while true {
+        check_fetch_cancelled(w, deadline, stop_opt)?
+        let left = deadline - proc::monotonic_ms(w)
+        if left <= 0L {
+          return Err("image download deadline exceeded")
+        }
+        let slice_ms = if left > 2000L { 2000 } else { left.to_int() }
+        match comma_tls::secure_read_timeout(w, conn, slice_ms, cap=65536) {
+          comma_tls::TlsReadStep::Data(chunk) => return Ok(chunk)
+          comma_tls::TlsReadStep::Timeout => ()
+          comma_tls::TlsReadStep::Eof => {
+            check_fetch_cancelled(w, deadline, stop_opt)?
+            return Ok(Bytes::new(0))
+          }
+        }
+      }
+      Ok(Bytes::new(0))
+    })
+    comma_tls::secure_close(w, conn)
+    res
+  } else {
+    let fd = tcp_connect(w, parsed.host, parsed.port)
+    if fd < 0 {
+      return Err("image HTTP connect failed")
+    }
+    let mut off = 0
+    while off < req_str.length() {
+      match check_fetch_cancelled(w, deadline, stop_opt) {
+        Ok(()) => ()
+        Err(e) => {
+          tcp_close(w, fd)
+          return Err(e)
+        }
+      }
+      let chunk = if off == 0 { req_str } else { req_str.slice(off, req_str.length()) }
+      let wrote = tcp_write(w, fd, chunk)
+      if wrote <= 0 {
+        tcp_close(w, fd)
+        return Err("image HTTP write failed")
+      }
+      off = off + wrote
+    }
+    match net::tcp_set_nonblock_result(w, fd, true) {
+      Ok(()) => ()
+      Err(code) => {
+        tcp_close(w, fd)
+        return Err("image HTTP set_nonblock failed: " + code.to_string())
+      }
+    }
+    let poller = match net::poller_new(w) {
+      Ok(p) => p
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+    if !net::poller_add(w, poller, fd, net::EV_READ) {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      return Err("image HTTP poller_add failed")
+    }
+    let res = stream_http_response_to_file(w, dest_file, expected_size, deadline, stop_opt, fn() {
+      plain_tcp_read_chunk(w, poller, fd, deadline, stop_opt)
+    })
+    net::poller_close(w, poller)
+    tcp_close(w, fd)
+    res
+  }
+}
+
+/// Stream-download an OCI image archive from `url` directly into an exclusive unique
+/// temporary file under `pool_dir`, incrementally computing SHA-256 and enforcing size
+/// limits and a shared cancellable `deadline`. Returns `(tmp_path, written_size)`.
+/// Removes the temp file automatically on any failure.
+pub fn download_and_verify_image_archive_to_unique_file(
+  w : World,
+  url : String,
+  expected_sha256 : String,
+  expected_size : Int64,
+  pool_dir : String,
+  deadline : Int64,
+  stop_opt : Option[AtomicInt],
+) -> Result[(String, Int64), String] {
+  let (tmp_path, dest_file) = create_exclusive_import_file(w, pool_dir)?
+  let mut current_url = url
+  let mut hops = 0
+  let mut final_size = 0L
+  let mut actual_sha256 = ""
+  while true {
+    let parsed = match parse_image_url(current_url) {
+      Ok(p) => p
+      Err(e) => {
+        let _ = fs::close(w, dest_file)
+        let _ = fs::remove_file(w, tmp_path)
+        return Err(e)
+      }
+    }
+    match image_http_get_once_to_file(w, parsed, dest_file, expected_size, deadline, stop_opt) {
+      Ok(ImageFetchStep::Redirect(location)) => {
+        if location == "" {
+          let _ = fs::close(w, dest_file)
+          let _ = fs::remove_file(w, tmp_path)
+          return Err("image URL redirect missing Location header")
+        }
+        hops = hops + 1
+        if hops > MAX_IMAGE_REDIRECTS {
+          let _ = fs::close(w, dest_file)
+          let _ = fs::remove_file(w, tmp_path)
+          return Err("too many redirects downloading image archive")
+        }
+        current_url = resolve_image_redirect(parsed, location)
+        continue
+      }
+      Ok(ImageFetchStep::Completed(sz, sha)) => {
+        final_size = sz
+        actual_sha256 = sha
+        break
+      }
+      Err(e) => {
+        let _ = fs::close(w, dest_file)
+        let _ = fs::remove_file(w, tmp_path)
+        return Err(e)
+      }
+    }
+  }
+  let _ = fs::close(w, dest_file)
+  if final_size <= 0L {
+    let _ = fs::remove_file(w, tmp_path)
+    return Err("downloaded image archive is empty")
+  }
+  if expected_size > 0L && final_size != expected_size {
+    let _ = fs::remove_file(w, tmp_path)
+    return Err(
+      "downloaded image archive size mismatch: expected " + expected_size.to_string() + ", got " + final_size.to_string(),
+    )
+  }
+  let want_sha256 = ascii_lower(expected_sha256)
+  if actual_sha256 != want_sha256 {
+    let _ = fs::remove_file(w, tmp_path)
+    return Err("downloaded image archive sha256 mismatch: expected " + want_sha256 + ", got " + actual_sha256)
+  }
+  Ok((tmp_path, final_size))
+}

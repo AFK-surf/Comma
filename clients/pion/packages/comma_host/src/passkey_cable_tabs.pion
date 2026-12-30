@@ -62,6 +62,7 @@ pub struct BrowserPasskeys {
   tunnel_origin : String
   mut now : Int64
   mut scanning : Bool
+  mut bluetooth_state : Option[comma_app::BrowserPasskeyBluetooth]
   mut rev : Int
   out : Array[(Int, CableDo)]
   settled : Array[PasskeySettled]
@@ -72,7 +73,7 @@ pub struct BrowserPasskeys {
 /// No request yet. `keys` makes a request's keys (random on a device); `can_look_up` whether the host can ask the
 /// system's proxy; `tunnel_origin` replaces the tunnel server (tests).
 pub fn BrowserPasskeys::new(keys : () -> CableKeys, can_look_up~ : Bool = true, tunnel_origin~ : String = "") -> BrowserPasskeys {
-  BrowserPasskeys::{ tabs: [], keys, can_look_up, tunnel_origin, now: 0L, scanning: false, rev: 0, out: [], settled: [], log: [] }
+  BrowserPasskeys::{ tabs: [], keys, can_look_up, tunnel_origin, now: 0L, scanning: false, bluetooth_state: None, rev: 0, out: [], settled: [], log: [] }
 }
 
 fn BrowserPasskeys::tab(self : BrowserPasskeys, tab : Int) -> TabPasskeys {
@@ -128,6 +129,12 @@ pub fn BrowserPasskeys::ask(self : BrowserPasskeys, tab : Int, document : String
   }
   match CableRun::new(page_origin, req, (self.keys)(), self.now, can_look_up=self.can_look_up, tunnel_origin=self.tunnel_origin) {
     Ok(run) => {
+      if self.scanning {
+        match self.bluetooth_state {
+          Some(s) => run.bluetooth(s)
+          None => ()
+        }
+      }
       t.ask = Some(TabAsk::{ document, id, security_key, run })
       self.pump()
     }
@@ -176,6 +183,7 @@ pub fn BrowserPasskeys::close_tab(self : BrowserPasskeys, tab : Int) -> Unit {
 ///|
 /// Every tab let go of (sign out, another workspace, the window closing): every request ends, none handed over.
 pub fn BrowserPasskeys::close_all(self : BrowserPasskeys) -> Unit {
+  self.bluetooth_state = None
   let ids = self.tabs.copy()
   for t in ids {
     self.drop_tab(t.tab, "The tab closed.", true)
@@ -220,6 +228,9 @@ pub fn BrowserPasskeys::advert(self : BrowserPasskeys, data : Bytes) -> Unit {
 ///|
 /// Bluetooth's state.
 pub fn BrowserPasskeys::bluetooth(self : BrowserPasskeys, state : comma_app::BrowserPasskeyBluetooth) -> Unit {
+  if self.scanning {
+    self.bluetooth_state = Some(state)
+  }
   for t in self.tabs {
     match t.ask {
       Some(a) => a.run.bluetooth(state)
@@ -341,6 +352,9 @@ fn BrowserPasskeys::pump(self : BrowserPasskeys) -> Unit {
   }
   if scan != self.scanning {
     self.scanning = scan
+    if !scan {
+      self.bluetooth_state = None
+    }
     self.out.push((-1, CableDo::Scan(scan)))
   }
 }

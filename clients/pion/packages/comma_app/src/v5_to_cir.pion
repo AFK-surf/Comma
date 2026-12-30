@@ -61,7 +61,8 @@ fn v5_compile_when(b : V5CirBuilder, when_opt : Option[String]) -> Option[Int] {
     }
     let checks : Array[json::Json] = []
     for part in rhs.split("|") {
-      let nm = part.to_string().trim().to_string()
+      let raw_nm = part.to_string().trim().to_string()
+      let nm = if raw_nm == "regular" { "small" } else { raw_nm }
       if nm != "" {
         checks.push(json::Json::Array([json::Json::Str("eq"), json::Json::Array([json::Json::Str("env"), json::Json::Str("size")]), json::Json::Str(nm)]))
       }
@@ -396,6 +397,9 @@ fn v5_compile_action(b : V5CirBuilder, action : json::Json) -> Int {
   if cir_get_bool(action, "expand") == Some(true) {
     ops.push(json::Json::Array([json::Json::Str("expand")]))
   }
+  if cir_get_bool(action, "refresh") == Some(true) {
+    ops.push(json::Json::Array([json::Json::Str("refresh")]))
+  }
   v5_add_handler(b, ops)
 }
 
@@ -432,7 +436,7 @@ fn v5_node_type_map(kind : String) -> String {
 // (a field with every template in it compiled: v5ToCir.ts names the same ones)
 fn v5_compile_prop(b : V5CirBuilder, kind : String, within : String, name : String, v : json::Json) -> json::Json {
   match v {
-    json::Json::Str(s) => if cir_is_words(kind, within, name) || within == "" && (name == "unit" || name == "note") { v5_compile_tpl(b, s) } else { v }
+    json::Json::Str(s) => if cir_is_words(kind, within, name) || within == "" && (name == "unit" || name == "note" || name == "people") || (within == "people" && name == "name") { v5_compile_tpl(b, s) } else { v }
     json::Json::Array(xs) => {
       let out : Array[json::Json] = []
       for x in xs { out.push(v5_compile_prop(b, kind, within, name, x)) }

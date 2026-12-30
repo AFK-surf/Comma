@@ -3,6 +3,7 @@ import "crypto"
 import "fs"
 import "host_runtime"
 import "json"
+import "station_store"
 import "station_tasks_core"
 import "thread"
 
@@ -15,16 +16,62 @@ pub fn is_sp5a_task_method(method : String) -> Bool {
   method == "task.leave"
 }
 
+/// Result returned by a single-actor `StationDataHub::run_mesh_write` operation.
+pub struct MeshWriteOutcome {
+  pub payload : String
+  pub wake : Bool
+  pub changed_hosts : ImmArray[Option[String]]
+  pub cancelled_sessions : ImmArray[(String, Int64)]
+}
+
+struct PendingFinish {
+  id : String
+  session : String
+  peer : String
+  generation : Int64
+  turn_token : String
+  outcome : station_tasks_core::TurnExecOutcome
+}
+
+/// Pure-`Send` operation dispatched to the single `TaskEngine` actor thread via
+/// `StationDataHub::run_mesh_write` (Pion's `Send` checker forbids closures over `Channel`).
+pub enum MeshWriteOp {
+  OpenLocalPage(String, String, Option[String], Option[String], String)
+  LocalTaskSay(String, String)
+  StopSession(String)
+  Custom(String, String)
+}
+
 enum TasksRuntimeCmd {
   Arrived(Int64,Result[(Option[String],String),String])
   Dispatch(String, String, String, String, Bool, Channel[Result[String, String]])
   ResolveCodingWorkspace(String, String, String, Channel[Result[Option[String], String]])
   Hello(String, Channel[Result[String, String]])
+  StopSession(String, Channel[Result[Bool, String]])
+  RunMeshWrite(MeshWriteOp, Channel[Result[String, String]])
+  RunHttpMeshWrite(HttpMeshWriteOp)
   Wake
   CancelPeer(String)
   Started(String, Option[String])
   Record(String, String, Bool, Option[Int64], Channel[Result[Option[String], String]])
   Finished(String, station_tasks_core::TurnExecOutcome)
+  UpdateProfileStatus(String, Option[String], Option[String], Int64, Channel[Result[Unit, String]])
+  JobCreate(station_store::JobRow, Option[AtomicInt], Channel[Result[Unit, String]])
+  JobStarted(String, Int64, Bool, Option[Int64], Channel[Result[Bool, String]])
+  JobEnded(String, String, Option[Int64], Int64, Channel[Result[Unit, String]])
+  JobStop(String, Option[Int64], Int64, Channel[Result[Unit, String]])
+  JobRestartFailed(String, Int64, Channel[Result[Unit, String]])
+  JobGet(String, Channel[Result[Option[station_store::JobRow], String]])
+  JobByToken(String, Channel[Result[Option[station_store::JobRow], String]])
+  JobList(Option[String], Channel[Result[ImmArray[station_store::JobRow], String]])
+  JobAddNotice(String, Int64, String, Channel[Result[Unit, String]])
+  JobDeliver(String, String, Channel[Result[Bool, String]])
+  TaskIndexSnapshot(Int64, Int, station_store::TaskIndexReadScope, Option[String], Bool, Channel[Result[station_store::TaskIndexSnapshot, String]])
+  TaskIndexEnsureReceiver(String, station_store::TaskIndexReadScope, Channel[Result[Unit, String]])
+  TaskIndexActivateReceiver(String, station_store::TaskIndexReadScope, Int64, Int64, Channel[Result[Unit, String]])
+  TaskIndexDeactivateReceiver(String, Int64, Int64, Channel[Result[Unit, String]])
+  TaskIndexRemoveReceiver(String, Channel[Result[Unit, String]])
+  TaskIndexAckPrune(String, Int64, Int64, String, Int64, Channel[Result[Int, String]])
   Shutdown(Channel[Unit])
 }
 
@@ -41,16 +88,120 @@ struct StationTasksRuntime {
   la_stop_handle : station_tasks_core::LocalAdminStopHandle
   la_thread : thread::Thread
   door : AgentsDoor
+  admit_closed : AtomicInt
   stopped : AtomicInt
 }
 
 struct StationTasksSlot {
   runtime : Option[StationTasksRuntime]
   ref_count : Int
+  closing_done : Option[Channel[Unit]]
 }
 
 fn station_tasks_slot_empty() -> StationTasksSlot {
-  StationTasksSlot::{ runtime: None, ref_count: 0 }
+  StationTasksSlot::{ runtime: None, ref_count: 0, closing_done: None }
+}
+
+fn fail_closed_engine_cmd(c : TasksRuntimeCmd) -> Unit {
+  match c {
+    TasksRuntimeCmd::Dispatch(_, _, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::ResolveCodingWorkspace(_, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::Hello(_, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::StopSession(_, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::RunMeshWrite(_, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::RunHttpMeshWrite(op) => fail_closed_http_mesh_write(op, "task engine is closed")
+    TasksRuntimeCmd::Record(_, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::UpdateProfileStatus(_, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobCreate(_, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobStarted(_, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobEnded(_, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobStop(_, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobRestartFailed(_, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobGet(_, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobByToken(_, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobList(_, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobAddNotice(_, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::JobDeliver(_, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::TaskIndexSnapshot(_, _, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::TaskIndexEnsureReceiver(_, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::TaskIndexActivateReceiver(_, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::TaskIndexDeactivateReceiver(_, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::TaskIndexRemoveReceiver(_, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::TaskIndexAckPrune(_, _, _, _, _, reply_ch) => { let _ = reply_ch.send(Err("task engine is closed")) }
+    TasksRuntimeCmd::Shutdown(ack) => { let _ = ack.send(()) }
+    _ => ()
+  }
+}
+
+fn execute_mesh_write_in_actor(
+  engine : station_tasks_core::TaskEngine,
+  op : MeshWriteOp,
+) -> Result[MeshWriteOutcome, String] {
+  let empty_cancelled : Array[(String, Int64)] = []
+  match op {
+    MeshWriteOp::OpenLocalPage(channel, thread_ts, auto_title, session_key, workspace) =>
+    match engine.open_local_page(
+      channel,
+      thread_ts,
+      auto_title=auto_title,
+      session_key=session_key,
+      workspace=workspace,
+    ) {
+      Ok(tid) => {
+        let hosts : Array[Option[String]] = [None]
+        Ok(MeshWriteOutcome::{
+          payload: "{\"thread_id\":" + tid.to_string() + "}",
+          wake: false,
+          changed_hosts: hosts.to_imm(),
+          cancelled_sessions: empty_cancelled.to_imm(),
+        })
+      }
+      Err(e) => Err(e.message)
+    }
+    MeshWriteOp::LocalTaskSay(peer, params_json) => {
+      let params_val = match base_codec::json_parse(params_json) {
+        Ok(v) => v
+        Err(e) => return Err("invalid params json: " + e)
+      }
+      match engine.local_task_say(peer, params_val) {
+        Ok(res) => {
+          let hosts : Array[Option[String]] = [None]
+          Ok(MeshWriteOutcome::{
+            payload: base_codec::json_stringify(res),
+            wake: true,
+            changed_hosts: hosts.to_imm(),
+            cancelled_sessions: empty_cancelled.to_imm(),
+          })
+        }
+        Err(e) => Err(e.message)
+      }
+    }
+    MeshWriteOp::StopSession(skey) => {
+      let notify_host = engine.session_host(skey)
+      match engine.hub().interrupt_session(skey)? {
+        Some(old_gen) => {
+          let hosts : Array[Option[String]] = [notify_host]
+          let cancelled : Array[(String, Int64)] = [(skey, old_gen)]
+          Ok(MeshWriteOutcome::{
+            payload: "{\"stopped\":true}",
+            wake: true,
+            changed_hosts: hosts.to_imm(),
+            cancelled_sessions: cancelled.to_imm(),
+          })
+        }
+        None => {
+          let hosts : Array[Option[String]] = []
+          Ok(MeshWriteOutcome::{
+            payload: "{\"stopped\":false}",
+            wake: false,
+            changed_hosts: hosts.to_imm(),
+            cancelled_sessions: empty_cancelled.to_imm(),
+          })
+        }
+      }
+    }
+    MeshWriteOp::Custom(name, _params_json) => Err("unsupported mesh write op: " + name)
+  }
 }
 
 fn shutdown_engine_actor(cmd_ch : Channel[TasksRuntimeCmd], engine_thread : thread::Thread) -> Unit {
@@ -62,31 +213,15 @@ fn shutdown_engine_actor(cmd_ch : Channel[TasksRuntimeCmd], engine_thread : thre
   engine_thread.join()
 }
 
-fn configured_workspaces(w : World, data_dir : String) -> Array[station_tasks_core::LocalWorkspaceState] {
-  let result : Array[station_tasks_core::LocalWorkspaceState] = []
-  let seen : Map[String,Bool] = Map::new()
-  let files = scan_regular_instance_files(w,fs::join(fs::join(data_dir,"connector"),"instances")).unwrap_or([])
-  for file in files {
-    match json::parse(file.raw) {
-      Ok(doc) => {
-        let id = extract_workspace_id_from_instance_doc(doc)
-        if id != "" && seen.get(id) is None {
-          seen.set(id,true)
-          result.push(station_tasks_core::LocalWorkspaceState::{ workspace_id:id,runtimes:[] })
-        }
-      }
-      Err(_) => ()
-    }
-  }
-  result
-}
-
 fn station_tasks_runtime_start(
+  hub : StationDataHub,
   w : World,
   data_dir : String,
   posts : TaskOutboundBridge,
+  shares : ShareOutboundBridge,
   coding : CodingManager,
   logins : TaskLoginsManager,
+  jobs : TaskJobsManager,
   test_overrides : Mutex[TaskRunnerTestOverrides],
 ) -> Result[StationTasksRuntime, String] {
   let token = station_tasks_core::ensure_local_admin_token(w, data_dir, None)?
@@ -95,14 +230,18 @@ fn station_tasks_runtime_start(
     Err(e) => return Err("coding begin failed: " + e)
   }
 
+  jobs.reset_for_start()
   let cmd_ch : Channel[TasksRuntimeCmd] = Channel::new(64)
-  let door = start_agents_door(w, cmd_ch, posts, coding, logins, test_overrides)?
+  let rt_admit_closed = AtomicInt::new(0)
+  let door = start_agents_door(w, cmd_ch, posts, shares, coding, logins, jobs, test_overrides)?
   let runner = door.runner
   let ready_ch : Channel[Result[Unit, String]] = Channel::new(1)
   let w_e = w
   let dir_e = data_dir
   let ch_e = cmd_ch
   let rdy_e = ready_ch
+  let hub_e = hub
+  let rt_admit_closed_e = rt_admit_closed
   let engine_job = fn() {
     let clock_fn = fn() -> Int64 { clock_now_ms(w_e) }
     let engine = match station_tasks_core::TaskEngine::open(
@@ -127,20 +266,132 @@ fn station_tasks_runtime_start(
         let _ = rdy_e.send(Err(e.message))
         return
       }
-      Ok(_) => ()
+      Ok(n) => if n > 0 { hub_e.notify_chats_changed(None) }
     }
     let transfers = Transfers::{running:Map::new(),retry:Map::new()}
     let active : Map[String, ClaimedTask] = Map::new()
+    let pending_finishes : Array[PendingFinish] = []
+    let mut pending_retry_at_ms = 0L
     let notices : Map[String, thread::Thread] = Map::new()
+    let instances_dir_e = fs::join(fs::join(dir_e, "connector"), "instances")
+    let has_instances_dir = match fs::try_stat(w_e, instances_dir_e) {
+      Ok(Some(_)) => true
+      _ => false
+    }
+    let prune_tracker = station_store::task_index_prune_tracker_new(
+      shared_with_desktop = has_instances_dir || hub.db_sharing_mode() == StationDbSharingMode::SharedWithDesktop,
+    )
+    if has_instances_dir {
+      match scan_regular_instance_files(w_e, instances_dir_e) {
+        Ok(inst_files) => {
+          for f in inst_files {
+            prune_tracker.ensure_configured("salix:" + f.id, station_store::TaskIndexReadScope::DesktopHost("salix:" + f.id))
+          }
+        }
+        Err(_) => ()
+      }
+    }
     let mut closing : Option[Channel[Unit]] = None
+    let mut jobs_reconciled = false
+    let session_host_for_notify = fn(skey : String) -> Option[String] {
+      engine.session_host(skey)
+    }
+    let actor_write_ready_err = fn() -> Option[String] {
+      if closing.is_some() {
+        Some("task engine is closed")
+      } else if recovery_pending {
+        Some("tasks engine is not ready")
+      } else {
+        recovery_error
+      }
+    }
+    let cancel_interrupted_in_actor = fn(skey : String, old_gen : Int64) -> Unit {
+      for id in active.keys() {
+        match active.get(id) {
+          Some(a) if a.binding.launch.session == skey && a.binding.launch.generation == old_gen => {
+            cancel_task_binding(runner.shares, a.binding)
+          }
+          _ => ()
+        }
+      }
+      let to_stop : Array[station_store::JobRow] = []
+      match station_store::db_list_jobs(engine.db().db(), Some(skey)) {
+        Ok(jrows) => {
+          for j in jrows {
+            if j.state == "running" || (j.state == "exited" && j.port.is_some()) {
+              to_stop.push(j)
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      if to_stop.length() > 0 {
+        runner.jobs.stop_jobs_async(w_e, ch_e, to_stop.to_imm(), engine_opt=Some(engine))
+      }
+    }
+    let stop_session_in_actor = fn(skey : String) -> Result[Bool, String] {
+      match engine.hub().interrupt_session(skey)? {
+        Some(old_gen) => {
+          cancel_interrupted_in_actor(skey, old_gen)
+          Ok(true)
+        }
+        None => Ok(false)
+      }
+    }
+    let flush_pending_finishes = fn() -> Bool {
+      if pending_finishes.length() == 0 {
+        return false
+      }
+      let mut should_wake = false
+      let remaining : Array[PendingFinish] = []
+      for pf in pending_finishes {
+        match engine.hub().finish_turn(pf.session, pf.generation, pf.turn_token, pf.outcome) {
+          Ok(_) => {
+            let notify_host : Option[String] = if pf.peer == "" { None } else { Some(pf.peer) }
+            hub_e.notify_chats_changed(notify_host)
+            let _ = active.remove(pf.id)
+            if !(pf.outcome is station_tasks_core::TurnExecOutcome::CannotStart(_)) {
+              should_wake = true
+            }
+          }
+          Err(_) => {
+            remaining.push(pf)
+          }
+        }
+      }
+      pending_finishes.clear()
+      for r in remaining {
+        pending_finishes.push(r)
+      }
+      if pending_finishes.length() > 0 {
+        pending_retry_at_ms = clock_monotonic_us() / 1000L + 100L
+      } else {
+        pending_retry_at_ms = 0L
+      }
+      should_wake
+    }
+    if !recovery_pending {
+      runner.jobs.reconcile_on_start(w_e, engine)
+      jobs_reconciled = true
+    }
     let _ = rdy_e.send(Ok(()))
     let mut wake = !recovery_pending
     while true {
+      if closing is None && !recovery_pending && recovery_error is None && pending_finishes.length() > 0 {
+        if clock_monotonic_us() / 1000L >= pending_retry_at_ms {
+          if flush_pending_finishes() {
+            wake = true
+          }
+        }
+      }
       if wake && closing is None && recovery_error is None {
         wake = false
         if recovery_pending {
           match engine.recover_stale_turns() {
-            Ok(_) => recovery_pending = false
+            Ok(n) => {
+              recovery_pending = false
+              if n > 0 { hub_e.notify_chats_changed(None) }
+            }
             Err(e) if e.message == "owner_held" => ()
             Err(e) => {
               // Ready has already been sent. Surface the error to callers
@@ -150,15 +401,41 @@ fn station_tasks_runtime_start(
             }
           }
         }
-        if !recovery_pending { transfers.wake(w_e,dir_e,engine,runner.posts,ch_e); runner.wake(w_e, dir_e, ch_e, engine, active) }
+        if !recovery_pending {
+          if !jobs_reconciled {
+            runner.jobs.reconcile_on_start(w_e, engine)
+            jobs_reconciled = true
+          }
+          transfers.wake(w_e,dir_e,engine,runner.posts,ch_e); runner.wake(w_e, dir_e, ch_e, engine, active)
+        }
       }
       let cmd = if recovery_pending && recovery_error is None {
         match ch_e.recv_timeout(100L) {
           Ok(v) => v
           Err(_) => { wake = true; continue }
         }
-      } else if closing is None && transfers.retry.length()>0 && transfers.running.length()<8 {
-        match ch_e.recv_timeout(transfers.next_wait()) { Ok(v) => v; Err(_) => { wake=true; continue } }
+      } else if closing is None && (pending_finishes.length() > 0 || (transfers.retry.length() > 0 && transfers.running.length() < 8)) {
+        let now_mono_ms = clock_monotonic_us() / 1000L
+        let has_pf = pending_finishes.length() > 0
+        let has_dl = transfers.retry.length() > 0 && transfers.running.length() < 8
+        let pf_wait_ms = if has_pf {
+          if pending_retry_at_ms > now_mono_ms { pending_retry_at_ms - now_mono_ms } else { 0L }
+        } else {
+          0L
+        }
+        let dl_wait_ms = if has_dl { transfers.next_wait() } else { 0L }
+        let dl_deadline_ms = now_mono_ms + dl_wait_ms
+        let dl_is_min = has_dl && (!has_pf || dl_wait_ms <= pf_wait_ms)
+        let wait_ms = if dl_is_min { dl_wait_ms } else { pf_wait_ms }
+        match ch_e.recv_timeout(wait_ms) {
+          Ok(v) => v
+          Err(_) => {
+            if dl_is_min || (has_dl && clock_monotonic_us() / 1000L >= dl_deadline_ms) {
+              wake = true
+            }
+            continue
+          }
+        }
       } else { ch_e.recv() }
       match cmd {
         Some(TasksRuntimeCmd::Arrived(tid,result)) => {
@@ -167,11 +444,34 @@ fn station_tasks_runtime_start(
         }
         Some(TasksRuntimeCmd::CancelPeer(peer)) => {
           transfers.cancel(peer)
+          let cancel_sessions : Map[String, Bool] = Map::new()
           for id in active.keys() {
             match active.get(id) {
-              Some(a) if a.binding.launch.peer == peer => a.binding.cancel.store(1)
+              Some(a) if a.binding.launch.peer == peer => {
+                cancel_sessions.set(a.binding.launch.session, true)
+                cancel_task_binding(runner.shares, a.binding)
+              }
               _ => ()
             }
+          }
+          for skey in engine.sessions_for_peer(peer) {
+            cancel_sessions.set(skey, true)
+          }
+          let to_stop : Array[station_store::JobRow] = []
+          for skey in cancel_sessions.keys() {
+            match station_store::db_list_jobs(engine.db().db(), Some(skey)) {
+              Ok(jrows) => {
+                for j in jrows {
+                  if j.state == "running" || (j.state == "exited" && j.port.is_some()) {
+                    to_stop.push(j)
+                  }
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          if to_stop.length() > 0 {
+            runner.jobs.stop_jobs_async(w_e, ch_e, to_stop.to_imm(), engine_opt=Some(engine))
           }
         }
         None => break
@@ -231,6 +531,7 @@ fn station_tasks_runtime_start(
             })
             None => None
           }
+          let removed_leave_sessions : Array[String] = []
           let dispatched = if method == "task.read" {
             engine.local_task_read(params_val)
           } else if method == "task.say" {
@@ -252,6 +553,9 @@ fn station_tasks_runtime_start(
                 }
                 let _ = transfers.retry.remove(tid)
               },
+              on_removed = fn(skeys) {
+                for sk in skeys { removed_leave_sessions.push(sk) }
+              },
             )
           }
           match dispatched {
@@ -269,15 +573,39 @@ fn station_tasks_runtime_start(
                 }
                 None => ()
               }
-              let _ = reply_ch.send(Ok(base_codec::json_stringify(res)))
               if method == "task.leave" || method == "task.invite" {
                 for id in active.keys() {
                   match active.get(id) {
-                    Some(a) if !engine.hub().is_turn_active(a.begun.req.session_key, a.begun.req.generation) => a.binding.cancel.store(1)
+                    Some(a) if !engine.hub().is_turn_active(a.begun.req.session_key, a.begun.req.generation) => {
+                      cancel_task_binding(runner.shares, a.binding)
+                    }
                     _ => ()
                   }
                 }
+                if method == "task.leave" && removed_leave_sessions.length() > 0 {
+                  let to_stop : Array[station_store::JobRow] = []
+                  for skey in removed_leave_sessions {
+                    match station_store::db_list_jobs(engine.db().db(), Some(skey)) {
+                      Ok(jrows) => {
+                        for j in jrows {
+                          if j.state == "running" || (j.state == "exited" && j.port.is_some()) {
+                            to_stop.push(j)
+                          }
+                        }
+                      }
+                      Err(_) => ()
+                    }
+                  }
+                  if to_stop.length() > 0 {
+                    runner.jobs.stop_jobs_async(w_e, ch_e, to_stop.to_imm(), engine_opt=Some(engine))
+                  }
+                }
               }
+              if method == "task.invite" || method == "task.put" || method == "task.leave" || method == "task.say" {
+                let notify_host : Option[String] = if method == "task.say" || peer == "" { None } else { Some(peer) }
+                hub_e.notify_chats_changed(notify_host)
+              }
+              let _ = reply_ch.send(Ok(base_codec::json_stringify(res)))
               if method == "task.put" || method == "task.invite" || method == "task.say" { wake = true }
             }
             Err(err) => {
@@ -312,11 +640,128 @@ fn station_tasks_runtime_start(
             }
           }
         }
+        Some(TasksRuntimeCmd::StopSession(skey, reply_ch)) => {
+          match actor_write_ready_err() {
+            Some(reason) => { let _ = reply_ch.send(Err(reason)); continue }
+            None => ()
+          }
+          let notify_host = session_host_for_notify(skey)
+          let res = stop_session_in_actor(skey)
+          if res == Ok(true) {
+            wake = true
+            hub_e.notify_chats_changed(notify_host)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::RunMeshWrite(op, reply_ch)) => {
+          match actor_write_ready_err() {
+            Some(reason) => { let _ = reply_ch.send(Err(reason)); continue }
+            None => ()
+          }
+          match execute_mesh_write_in_actor(engine, op) {
+            Ok(outcome) => {
+              for pair in outcome.cancelled_sessions {
+                let (skey, old_gen) = pair
+                cancel_interrupted_in_actor(skey, old_gen)
+              }
+              if outcome.wake { wake = true }
+              for host in outcome.changed_hosts {
+                hub_e.notify_chats_changed(host)
+              }
+              let _ = reply_ch.send(Ok(outcome.payload))
+            }
+            Err(e) => {
+              let _ = reply_ch.send(Err(e))
+            }
+          }
+        }
+        Some(TasksRuntimeCmd::RunHttpMeshWrite(op)) => {
+          let barrier_opt = hub_e.mesh_write_barrier.with_lock(fn(b) { b })
+          match barrier_opt {
+            Some(b) => {
+              if b.armed.load() == 1 {
+                b.armed.store(0)
+                let _ = b.entered.send(())
+                let _ = b.release.recv()
+              }
+            }
+            None => ()
+          }
+          if rt_admit_closed_e.load() != 0 {
+            fail_closed_http_mesh_write(op, "task engine is closed")
+            continue
+          }
+          match actor_write_ready_err() {
+            Some(reason) => {
+              fail_closed_http_mesh_write(op, reason)
+              continue
+            }
+            None => ()
+          }
+          let mesh_now_fn = fn() -> Int64 {
+            match hub_e.mesh_write_clock_ms.with_lock(fn(c) { c }) {
+              Some(a) => a.load().to_int64()
+              None => clock_now_ms(w_e)
+            }
+          }
+          let advance_before_finish = fn() {
+            match hub_e.mesh_write_barrier.with_lock(fn(b) { b }) {
+              Some(b) => {
+                let adv = b.advance_clock_ms.load()
+                if adv > 0 {
+                  b.advance_clock_ms.store(0)
+                  match hub_e.mesh_write_clock_ms.with_lock(fn(c) { c }) {
+                    Some(clk) => { let _ = clk.fetch_add(adv) }
+                    None => ()
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          let fx = handle_http_mesh_write_in_engine(
+            w_e,
+            dir_e,
+            hub_e.config_lock,
+            engine,
+            mesh_now_fn,
+            advance_before_finish,
+            op,
+            fn(cancelled : ImmArray[(String, Int64)], changed_hosts : ImmArray[Option[String]]) -> Unit {
+              for pair in cancelled {
+                let (skey, old_gen) = pair
+                cancel_interrupted_in_actor(skey, old_gen)
+              }
+              for h in changed_hosts {
+                hub_e.notify_chats_changed(h)
+              }
+            },
+            fn(next_op : HttpMeshWriteOp) -> Bool {
+              if closing.is_some() || rt_admit_closed_e.load() != 0 {
+                return false
+              }
+              hub_e.tasks_runtime.with_lock(fn(slot) -> Bool {
+                match slot.runtime {
+                  Some(cur_rt) if rt_admit_closed_e.load() == 0 && cur_rt.admit_closed.load() == 0 && cur_rt.stopped.load() == 0 =>
+                  ch_e.try_send(TasksRuntimeCmd::RunHttpMeshWrite(next_op)) == Ok(true)
+                  _ => false
+                }
+              })
+            },
+          )
+          if fx.wake { wake = true }
+        }
         Some(TasksRuntimeCmd::Wake) => wake = true
         Some(TasksRuntimeCmd::Started(id, resume)) => {
           match active.get(id) {
             Some(a) => {
-              if engine.started_agent(a.begun, resume) is Err(_) { a.binding.cancel.store(1) }
+              match engine.started_agent(a.begun, resume) {
+                Ok(()) => {
+                  let notify_host : Option[String] = if a.binding.launch.peer == "" { None } else { Some(a.binding.launch.peer) }
+                  hub_e.notify_chats_changed(notify_host)
+                }
+                Err(_) => cancel_task_binding(runner.shares, a.binding)
+              }
             }
             None => ()
           }
@@ -330,6 +775,8 @@ fn station_tasks_runtime_start(
                 if is_post || seq is Some(_) { a.binding.posted.store(1) }
                 let kind = station_tasks_core::jget_trimmed_str(args, "kind")
                 if kind != "" { a.declared = station_tasks_core::parse_declared(kind, station_tasks_core::jget_int64(args, "seconds").unwrap_or(0L).to_int()) }
+                let notify_host : Option[String] = if a.binding.launch.peer == "" { None } else { Some(a.binding.launch.peer) }
+                hub_e.notify_chats_changed(notify_host)
               }
               res
             }
@@ -362,28 +809,210 @@ fn station_tasks_runtime_start(
               let final_out = if b.cancel.load() != 0 { station_tasks_core::TurnExecOutcome::Cancelled } else {
                 match out { station_tasks_core::TurnExecOutcome::Completed(_) => station_tasks_core::TurnExecOutcome::Completed(a.declared); _ => out }
               }
-              let _ = engine.hub().finish_turn(b.launch.session, b.launch.generation, a.begun.turn_token, final_out)
-              let _ = active.remove(id)
-              if !(out is station_tasks_core::TurnExecOutcome::CannotStart(_)) { wake = true }
+              b.cancel.store(1)
+              match engine.hub().finish_turn(b.launch.session, b.launch.generation, a.begun.turn_token, final_out) {
+                Ok(_) => {
+                  let notify_host : Option[String] = if b.launch.peer == "" { None } else { Some(b.launch.peer) }
+                  hub_e.notify_chats_changed(notify_host)
+                  let _ = active.remove(id)
+                  if !(final_out is station_tasks_core::TurnExecOutcome::CannotStart(_)) { wake = true }
+                }
+                Err(_) => {
+                  if pending_finishes.length() == 0 {
+                    pending_retry_at_ms = clock_monotonic_us() / 1000L + 100L
+                  }
+                  pending_finishes.push(PendingFinish::{
+                    id,
+                    session: b.launch.session,
+                    peer: b.launch.peer,
+                    generation: b.launch.generation,
+                    turn_token: a.begun.turn_token,
+                    outcome: final_out,
+                  })
+                }
+              }
             }
             None => ()
           }
+        }
+        Some(TasksRuntimeCmd::UpdateProfileStatus(profile, check_json, quota_json, now_ms, reply_ch)) => {
+          let res = match engine.put_profile_status(profile, check_json, quota_json, now_ms) {
+            Ok(()) => Ok(())
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobCreate(job, cancel_opt, reply_ch)) => {
+          let cancelled = match cancel_opt {
+            Some(flag) => flag.load() != 0
+            None => false
+          }
+          let res = if cancelled {
+            Err("task cancelled")
+          } else {
+            match station_store::db_create_job_checked(engine.db().db(), job, JOB_MAX_RUNNING) {
+              Ok(()) => Ok(())
+              Err(e) => Err(e.message)
+            }
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobStarted(id, pgid, restarted, started_at, reply_ch)) => {
+          let res = match station_store::db_job_started(engine.db().db(), id, pgid, restarted, started_at=started_at) {
+            Ok(updated) => Ok(updated)
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobEnded(id, state, exit_code, ended_at, reply_ch)) => {
+          let res = match station_store::db_job_ended(engine.db().db(), id, state, exit_code, ended_at) {
+            Ok(()) => Ok(())
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobStop(id, exit_code, ended_at, reply_ch)) => {
+          let res = match station_store::db_job_stop(engine.db().db(), id, exit_code, ended_at) {
+            Ok(()) => Ok(())
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobRestartFailed(id, ended_at, reply_ch)) => {
+          let res = match station_store::db_job_restart_failed(engine.db().db(), id, ended_at) {
+            Ok(()) => Ok(())
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobGet(id, reply_ch)) => {
+          let res = match station_store::db_get_job(engine.db().db(), id) {
+            Ok(v) => Ok(v)
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobByToken(tok, reply_ch)) => {
+          let res = match station_store::db_job_by_token(engine.db().db(), tok) {
+            Ok(v) => Ok(v)
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobList(sess, reply_ch)) => {
+          let res = match station_store::db_list_jobs(engine.db().db(), sess) {
+            Ok(v) => Ok(v.to_imm())
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobAddNotice(id, at, text, reply_ch)) => {
+          let res = match station_store::db_add_job_notice(engine.db().db(), id, at, text) {
+            Ok(()) => Ok(())
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::JobDeliver(session_key, text, reply_ch)) => {
+          let res = match engine.deliver_station_notice(session_key, text) {
+            Ok(delivered) => {
+              if delivered {
+                wake = true
+                hub_e.notify_chats_changed(session_host_for_notify(session_key))
+              }
+              Ok(delivered)
+            }
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::TaskIndexSnapshot(since, limit, read_scope, expected_epoch, reset_on_mismatch, reply_ch)) => {
+          match recovery_error {
+            Some(reason) => { let _ = reply_ch.send(Err(reason)); continue }
+            None => ()
+          }
+          let res = match station_store::db_task_index_snapshot(
+            w_e,
+            engine.db().db(),
+            since,
+            limit,
+            read_scope,
+            expected_epoch = expected_epoch,
+            reset_on_epoch_mismatch = reset_on_mismatch,
+          ) {
+            Ok(snap) => Ok(snap)
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
+        }
+        Some(TasksRuntimeCmd::TaskIndexEnsureReceiver(receiver_id, read_scope, reply_ch)) => {
+          prune_tracker.ensure_configured(receiver_id, read_scope)
+          let _ = reply_ch.send(Ok(()))
+        }
+        Some(TasksRuntimeCmd::TaskIndexActivateReceiver(receiver_id, read_scope, gen, tok, reply_ch)) => {
+          prune_tracker.activate_session(receiver_id, read_scope, gen, tok)
+          let _ = reply_ch.send(Ok(()))
+        }
+        Some(TasksRuntimeCmd::TaskIndexDeactivateReceiver(receiver_id, gen, tok, reply_ch)) => {
+          prune_tracker.mark_offline(receiver_id, gen, tok)
+          let _ = reply_ch.send(Ok(()))
+        }
+        Some(TasksRuntimeCmd::TaskIndexRemoveReceiver(receiver_id, reply_ch)) => {
+          prune_tracker.remove_configured(receiver_id)
+          let _ = reply_ch.send(Ok(()))
+        }
+        Some(TasksRuntimeCmd::TaskIndexAckPrune(receiver_id, gen, tok, epoch, through, reply_ch)) => {
+          match recovery_error {
+            Some(reason) => { let _ = reply_ch.send(Err(reason)); continue }
+            None => ()
+          }
+          if hub.db_sharing_mode() == StationDbSharingMode::SharedWithDesktop {
+            prune_tracker.set_shared_with_desktop(true)
+          }
+          let res = match station_store::db_task_index_ack_and_prune(
+            engine.db().db(),
+            prune_tracker,
+            receiver_id,
+            gen,
+            tok,
+            epoch,
+            through,
+          ) {
+            Ok(deleted) => Ok(deleted)
+            Err(e) => Err(e.message)
+          }
+          let _ = reply_ch.send(res)
         }
         Some(TasksRuntimeCmd::Shutdown(ack_ch)) => {
           closing = Some(ack_ch)
           transfers.cancel("")
           for id in active.keys() {
-            match active.get(id) { Some(a) => a.binding.cancel.store(1); None => () }
+            match active.get(id) { Some(a) => cancel_task_binding(runner.shares, a.binding); None => () }
           }
         }
       }
       match closing {
-        Some(ack) if transfers.running.length()==0 && active.length() == 0 => {
+        Some(ack) if transfers.running.length()==0 && active.length() <= pending_finishes.length() => {
+          let _ = flush_pending_finishes()
+          ch_e.close()
+          while true {
+            match ch_e.recv_timeout(0L) {
+              Ok(Some(pending_cmd)) => fail_closed_engine_cmd(pending_cmd)
+              _ => break
+            }
+          }
           let _ = engine.close()
           let _ = ack.send(())
           return
         }
         _ => ()
+      }
+    }
+    ch_e.close()
+    while true {
+      match ch_e.recv_timeout(0L) {
+        Ok(Some(pending_cmd)) => fail_closed_engine_cmd(pending_cmd)
+        _ => break
       }
     }
     let _ = engine.close()
@@ -425,7 +1054,8 @@ fn station_tasks_runtime_start(
         return
       }
     }
-    let admin = match station_tasks_core::LocalAdmin::new(tok_la, la_clock, configured_workspaces(w_la,dir_la), db=Some(la_db)) {
+    let accounts = new_local_accounts(w_la,hub,default_connector_config())
+    let admin = match station_tasks_core::LocalAdmin::new(tok_la, la_clock, [], db=Some(la_db), accounts_handler=Some(local_accounts_handler(accounts))) {
       Ok(a) => a
       Err(e) => {
         let _ = la_db.close()
@@ -445,12 +1075,14 @@ fn station_tasks_runtime_start(
     while stop_la.load() == 0 {
       let _ = srv.serve_one(250)
     }
+    accounts.join_workers()
     let _ = la_db.close()
   }
 
   let la_thread = match thread::start(move la_job) {
     Ok(th) => th
     Err(e) => {
+      jobs.shutdown(w=Some(w), cmd=Some(cmd_ch))
       door.stop()
       shutdown_engine_actor(cmd_ch, engine_thread)
       release_pump()
@@ -462,6 +1094,7 @@ fn station_tasks_runtime_start(
     Some(Err(e)) => {
       la_stop_flag.store(1)
       la_thread.join()
+      jobs.shutdown(w=Some(w), cmd=Some(cmd_ch))
       door.stop()
       shutdown_engine_actor(cmd_ch, engine_thread)
       release_pump()
@@ -470,6 +1103,7 @@ fn station_tasks_runtime_start(
     None => {
       la_stop_flag.store(1)
       la_thread.join()
+      jobs.shutdown(w=Some(w), cmd=Some(cmd_ch))
       door.stop()
       shutdown_engine_actor(cmd_ch, engine_thread)
       release_pump()
@@ -486,7 +1120,7 @@ fn station_tasks_runtime_start(
     la_stop_flag: la_stop_flag,
     la_stop_handle: la_stop_handle,
     la_thread: la_thread,
-    door, stopped: AtomicInt::new(0),
+    door, admit_closed: rt_admit_closed, stopped: AtomicInt::new(0),
   })
 }
 
@@ -561,12 +1195,21 @@ fn StationTasksRuntime::stop_and_join(self : StationTasksRuntime) -> Unit {
   if self.stopped.fetch_add(1) != 0 {
     return
   }
-  // Strictly stop -> join -> close for LocalAdminServer, then close TaskEngine.
+  // Strictly stop -> join -> close for LocalAdminServer, stop AgentsDoor MCP,
+  // flush any already-queued CancelPeer/task.leave commands on TaskEngine,
+  // shut down and join job monitors/async stops while TaskEngine is still alive,
+  // then close TaskEngine.
   self.la_stop_flag.store(1)
   self.la_stop_handle.stop()
   self.la_thread.join()
   self.la_stop_handle.close_after_join(self.world,self.data_dir)
   self.door.stop()
+  let drain_reply : Channel[Result[ImmArray[station_store::JobRow], String]] = Channel::new(1)
+  if self.cmd_ch.send(TasksRuntimeCmd::JobList(None, drain_reply)) {
+    let _ = drain_reply.recv()
+  }
+  self.door.runner.jobs.join_pending_stops()
+  self.door.runner.jobs.shutdown(w=Some(self.world), cmd=Some(self.cmd_ch))
   shutdown_engine_actor(self.cmd_ch, self.engine_thread)
   self.door.runner.join_all_prep_threads()
   release_pump()
@@ -578,35 +1221,166 @@ pub fn StationDataHub::acquire_tasks_runtime(self : StationDataHub, w : World) -
   if self.data_dir == "" {
     return Ok(false)
   }
-  self.tasks_runtime.replace_with(fn(slot) {
-    match slot.runtime {
-      Some(rt) => (StationTasksSlot::{ runtime: Some(rt), ref_count: slot.ref_count + 1 }, Ok(true))
-      None =>
-      match station_tasks_runtime_start(w, self.data_dir, self.posts, self.coding, self.logins, self.test_overrides) {
-        Ok(rt) => (StationTasksSlot::{ runtime: Some(rt), ref_count: 1 }, Ok(true))
-        Err(e) => (slot, Err(e))
+  while true {
+    let wait_opt : Option[Channel[Unit]] = self.tasks_runtime.with_lock(fn(slot) {
+      slot.closing_done
+    })
+    match wait_opt {
+      Some(ch) => {
+        let _ = ch.recv()
+        continue
       }
+      None => ()
     }
-  })
+    let res : Result[Option[Bool], String] = self.tasks_runtime.replace_with(fn(slot) {
+      if slot.closing_done.is_some() {
+        return (slot, Ok(None))
+      }
+      match slot.runtime {
+        Some(rt) => (StationTasksSlot::{ runtime: Some(rt), ref_count: slot.ref_count + 1, closing_done: None }, Ok(Some(true)))
+        None =>
+        match station_tasks_runtime_start(self, w, self.data_dir, self.posts, self.shares, self.coding, self.logins, self.jobs, self.test_overrides) {
+          Ok(rt) => (StationTasksSlot::{ runtime: Some(rt), ref_count: 1, closing_done: None }, Ok(Some(true)))
+          Err(e) => (slot, Err(e))
+        }
+      }
+    })
+    match res {
+      Ok(Some(v)) => return Ok(v)
+      Ok(None) => continue
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(false)
 }
 
 /// Release one ref-counted lease on this `<data_dir>`'s shared tasks runtime.
 /// When the last lease is released, stops `LocalAdminServer` (stop -> join -> close) and closes `TaskEngine`.
 pub fn StationDataHub::release_tasks_runtime(self : StationDataHub) -> Unit {
-  let to_stop : Option[StationTasksRuntime] = self.tasks_runtime.replace_with(fn(slot) {
+  let (to_stop, done_ch_opt, closed_waiters, dead_sinks) : (
+    Option[StationTasksRuntime],
+    Option[Channel[Unit]],
+    ImmArray[MeshIdemWaiter],
+    Array[MeshWriteSink],
+  ) = self.tasks_runtime.replace_with(fn(slot) {
     if slot.ref_count <= 1 {
-      (station_tasks_slot_empty(), slot.runtime)
+      match slot.runtime {
+        Some(rt) => {
+          rt.admit_closed.store(1)
+          let (live_ws, dead_ss) = mesh_idem_fail_and_clear_all(self.mesh_idem)
+          let done_ch : Channel[Unit] = Channel::new(1)
+          (StationTasksSlot::{ runtime: None, ref_count: 0, closing_done: Some(done_ch) }, (Some(rt), Some(done_ch), live_ws, dead_ss))
+        }
+        None => (slot, (None, None, [].to_imm(), []))
+      }
     } else {
-      (StationTasksSlot::{ runtime: slot.runtime, ref_count: slot.ref_count - 1 }, None)
+      (StationTasksSlot::{ runtime: slot.runtime, ref_count: slot.ref_count - 1, closing_done: slot.closing_done }, (None, None, [].to_imm(), []))
     }
   })
+  // P1-1: Settle all cleared in-flight idempotency waiters with 503 outside locks.
+  if closed_waiters.length() > 0 || dead_sinks.length() > 0 {
+    let err_503 = mesh_transport_to_buffered(mesh_http_error_reply(503, "task engine is closed"))
+    for w in closed_waiters {
+      mesh_write_sink_send(w.sink, err_503)
+    }
+    for ds in dead_sinks {
+      mesh_write_sink_cancel(ds)
+    }
+  }
   match to_stop {
     Some(rt) => {
+      match self.mesh_write_gate_closed.with_lock(fn(c) { c }) {
+        Some(ch) => { let _ = ch.try_send(()) }
+        None => ()
+      }
+      self.shares.stop_status_threads()
       self.logins.cancel_all(rt.world)
       self.coding.join_all()
       rt.stop_and_join()
+      self.tasks_runtime.replace_with(fn(slot) {
+        (StationTasksSlot::{ runtime: slot.runtime, ref_count: slot.ref_count, closing_done: None }, ())
+      })
+      match done_ch_opt {
+        Some(ch) => ch.close()
+        None => ()
+      }
     }
     None => ()
+  }
+}
+
+/// P1-1: Atomic runtime-open admission gate serialized with `release_tasks_runtime` BEFORE
+/// consulting `mesh_idem` (`Hit` / `Joined` / `Lead` all share this gate; lock order is strictly
+/// `tasks_runtime` -> `mesh_idem.mu`). Returns `Some(reply)` for immediate replies, or `None` when
+/// settled asynchronously via `sink`.
+fn StationDataHub::admit_http_mesh_write(
+  self : StationDataHub,
+  now_ms : Int64,
+  composite_key_opt : Option[String],
+  req : station_mesh::TransportRequest,
+  host : String,
+  kind : MeshHttpWriteKind,
+  sink : MeshWriteSink,
+) -> Option[station_mesh::TransportReply] {
+  let (immediate, fail_op_opt) : (
+    Option[station_mesh::TransportReply],
+    Option[(HttpMeshWriteOp, String)],
+  ) = self.tasks_runtime.with_lock(fn(slot) {
+    let rt = match slot.runtime {
+      Some(r) if r.admit_closed.load() == 0 && r.stopped.load() == 0 => r
+      Some(_) => return (Some(mesh_http_error_reply(503, "task engine is closed")), None)
+      None => return (Some(mesh_http_error_reply(503, "tasks engine is not ready")), None)
+    }
+    let mut active_ck : Option[String] = None
+    match composite_key_opt {
+      Some(ck) => {
+        match mesh_idem_begin(self.mesh_idem, now_ms, ck, req, host, sink) {
+          MeshIdemBegin::Lead => {
+            active_ck = Some(ck)
+          }
+          MeshIdemBegin::Hit(cached, replay_target) => {
+            match replay_target {
+              Some(target) => {
+                let verify_op = HttpMeshWriteOp::VerifyReplay(host, target, cached, sink)
+                match rt.cmd_ch.try_send(TasksRuntimeCmd::RunHttpMeshWrite(verify_op)) {
+                  Ok(true) => {
+                    req.release_budget()
+                    return (None, None)
+                  }
+                  Ok(false) => return (Some(mesh_http_error_reply(503, "station busy")), None)
+                  Err(_) => return (Some(mesh_http_error_reply(503, "task engine is closed")), None)
+                }
+              }
+              None => return (Some(mesh_buffered_to_transport(cached)), None)
+            }
+          }
+          MeshIdemBegin::Joined => return (None, None)
+          MeshIdemBegin::Cancelled => return (Some(mesh_http_error_reply(499, "request cancelled")), None)
+          MeshIdemBegin::Overloaded => return (Some(mesh_http_error_reply(503, "station busy")), None)
+        }
+      }
+      None => ()
+    }
+    let meta = MeshWriteMeta::{ sink, idem_book: self.mesh_idem, uploads: self.uploads, composite_key: active_ck }
+    let op = match kind {
+      MeshHttpWriteKind::CreateSession => HttpMeshWriteOp::CreateSession(req, host, meta)
+      MeshHttpWriteKind::PostThreadMessage(thread_id) => HttpMeshWriteOp::PostThreadMessage(req, host, thread_id, meta)
+      MeshHttpWriteKind::PutThreadMark(thread_id, mark_kind, body_too_large) =>
+      HttpMeshWriteOp::PutThreadMark(req, host, thread_id, mark_kind, body_too_large, meta)
+      MeshHttpWriteKind::Action(act) => HttpMeshWriteOp::Action(act, req, host, meta)
+    }
+    match rt.cmd_ch.try_send(TasksRuntimeCmd::RunHttpMeshWrite(op)) {
+      Ok(true) => (None, None)
+      Ok(false) => (None, Some((op, "station busy")))
+      Err(_) => (None, Some((op, "task engine is closed")))
+    }
+  })
+  match fail_op_opt {
+    Some((op, reason)) => {
+      fail_closed_http_mesh_write(op, reason)
+      None
+    }
+    None => immediate
   }
 }
 
@@ -666,6 +1440,157 @@ pub fn StationDataHub::hello_payload(
   }
 }
 
+/// Stop a session (active or idle) inside the single `TaskEngine` actor thread.
+pub fn StationDataHub::stop_session(
+  self : StationDataHub,
+  key : String,
+) -> Result[Bool, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[Bool, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::StopSession(key, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+/// Execute a mesh write mutation inside the single `TaskEngine` actor thread.
+/// Post-commit `wake` and `notify_chats_changed` are triggered only on `Ok(MeshWriteOutcome)`.
+pub fn StationDataHub::run_mesh_write(
+  self : StationDataHub,
+  op : MeshWriteOp,
+) -> Result[String, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[String, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::RunMeshWrite(op, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+/// Persist a profile's latest `check_json` / `quota_json` into `station.db` `profile_status`
+/// via the single `TaskEngine` owner thread (no sidecar JSON files).
+pub fn StationDataHub::update_profile_status(
+  self : StationDataHub,
+  profile : String,
+  check_json : Option[String],
+  quota_json : Option[String],
+  now_ms : Int64,
+) -> Result[Unit, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[Unit, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::UpdateProfileStatus(profile, check_json, quota_json, now_ms, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+/// Query `share.status` for a borrowed profile from `host` and persist its `check` / `quota`
+/// into `station.db` `profile_status` when the tasks runtime is active.
+pub fn StationDataHub::sync_borrowed_profile_status(
+  self : StationDataHub,
+  w : World,
+  host : String,
+  profile_id : String,
+  share_id : String,
+  stop : AtomicInt,
+  started_at_ms : Int64 = 0L,
+) -> Result[ShareStatusResult, String] {
+  let req_started_ms = if started_at_ms > 0L { started_at_ms } else { clock_now_ms(w) }
+  match self.shares.fetch_status(w, host, share_id, stop) {
+    Ok(status) => {
+      let effective_check = match status.check_json {
+        Some(s) if s != "" => Some(s)
+        _ => Some("{\"state\":\"unknown\"}")
+      }
+      if self.has_tasks_runtime() {
+        self.update_profile_status(profile_id, effective_check, status.quota_json, req_started_ms)?
+      }
+      Ok(ShareStatusResult::{ check_json: effective_check, quota_json: status.quota_json })
+    }
+    Err(err_msg) => {
+      let failed_check = json::stringify(
+        json::JsonValue::JObj([
+          json::field("state", json::JsonValue::JStr("failed")),
+          json::field("detail", json::JsonValue::JStr(err_msg)),
+        ]),
+      )
+      if self.has_tasks_runtime() {
+        match self.update_profile_status(profile_id, Some(failed_check), None, req_started_ms) {
+          Ok(()) => ()
+          Err(db_err) => return Err(err_msg + " (persist status failed: " + db_err + ")")
+        }
+      }
+      Err(err_msg)
+    }
+  }
+}
+
+fn StationDataHub::sync_borrowed_profile_statuses_async(
+  self : StationDataHub,
+  w : World,
+  host : String,
+  profiles : Array[(String, String)],
+) -> Unit {
+  if profiles.length() == 0 {
+    return
+  }
+  let hub = self
+  let items = profiles.to_imm()
+  let done = AtomicInt::new(0)
+  let done_worker = done
+  let stop_flag = self.shares.status_stop
+  let job = fn() {
+    for pair in items {
+      let (pid, sid) = pair
+      if stop_flag.load() != 0 || !hub.shares.is_host_connected(host) || !hub.has_tasks_runtime() {
+        break
+      }
+      match hub.sync_borrowed_profile_status(w, host, pid, sid, stop_flag) {
+        Ok(_) => ()
+        Err(e) => io_eprintln(w, "comma-station share.status: sync " + pid + " failed: " + e)
+      }
+    }
+    done_worker.store(1)
+  }
+  match thread::start(move job) {
+    Ok(th) => self.shares.track_status_thread(done, th)
+    Err(e) => io_eprintln(w, "comma-station share.status: spawn sync thread failed: " + e.to_string())
+  }
+}
+
 /// Build an outbound `task.hello` request frame aligned with `connector.ts:1389` & `tasks.ts:369`.
 pub fn build_task_hello_message(req_id : String, hello_val : json::JsonValue) -> host_runtime::ConnectorMessage {
   let tasks_arr = match json_get_field(hello_val, "tasks") {
@@ -716,4 +1641,165 @@ pub fn StationTasksHubGuard::stop_and_join(self : StationTasksHubGuard) -> Unit 
     return
   }
   self.hub.release_tasks_runtime()
+}
+
+pub fn StationDataHub::next_task_index_token(self : StationDataHub) -> Int64 {
+  (self.next_index_token.fetch_add(1) + 1).to_int64()
+}
+
+/// Read an atomic `(epoch, rev, rows)` snapshot via the single `TaskEngine` owner thread.
+pub fn StationDataHub::task_index_snapshot(
+  self : StationDataHub,
+  since : Int64,
+  limit : Int,
+  read_scope : station_store::TaskIndexReadScope,
+  expected_epoch : Option[String] = None,
+  reset_on_epoch_mismatch : Bool = false,
+) -> Result[station_store::TaskIndexSnapshot, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[station_store::TaskIndexSnapshot, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(
+        TasksRuntimeCmd::TaskIndexSnapshot(since, limit, read_scope, expected_epoch, reset_on_epoch_mismatch, reply_ch),
+      ) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+pub fn StationDataHub::task_index_ensure_receiver(
+  self : StationDataHub,
+  receiver_id : String,
+  read_scope : station_store::TaskIndexReadScope,
+) -> Result[Unit, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[Unit, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::TaskIndexEnsureReceiver(receiver_id, read_scope, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+pub fn StationDataHub::task_index_activate_receiver(
+  self : StationDataHub,
+  receiver_id : String,
+  read_scope : station_store::TaskIndexReadScope,
+  generation : Int64,
+  token : Int64,
+) -> Result[Unit, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[Unit, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::TaskIndexActivateReceiver(receiver_id, read_scope, generation, token, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+pub fn StationDataHub::task_index_deactivate_receiver(
+  self : StationDataHub,
+  receiver_id : String,
+  generation : Int64,
+  token : Int64,
+) -> Result[Unit, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[Unit, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::TaskIndexDeactivateReceiver(receiver_id, generation, token, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+pub fn StationDataHub::task_index_remove_receiver(
+  self : StationDataHub,
+  receiver_id : String,
+) -> Result[Unit, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[Unit, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::TaskIndexRemoveReceiver(receiver_id, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
+}
+
+/// Record a confirmed Salix `(epoch, through)` ACK and execute safe per-host tombstone pruning
+/// serially inside the single `TaskEngine` owner thread transaction.
+pub fn StationDataHub::task_index_ack_prune(
+  self : StationDataHub,
+  receiver_id : String,
+  generation : Int64,
+  token : Int64,
+  epoch : String,
+  through : Int64,
+) -> Result[Int, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => {
+      if rt.stopped.load() != 0 {
+        return Err("task engine is closed")
+      }
+      let reply_ch : Channel[Result[Int, String]] = Channel::new(1)
+      if !rt.cmd_ch.send(TasksRuntimeCmd::TaskIndexAckPrune(receiver_id, generation, token, epoch, through, reply_ch)) {
+        return Err("task engine is closed")
+      }
+      match reply_ch.recv() {
+        Some(res) => res
+        None => Err("task engine closed before replying")
+      }
+    }
+    None => Err("tasks engine is not ready")
+  }
 }

@@ -424,7 +424,7 @@ private struct MiniAppLibraryPicker: UIViewControllerRepresentable {
                         }
                         assets.append(asset)
                         guard assets.reduce(0, { $0 + $1.data.count }) <= 8 * 1024 * 1024 else {
-                            throw CoreError(code: "quota_exceeded", message: "Select fewer photos.")
+                            throw CoreError(code: "quota_exceeded", message: String(localized: "Select fewer photos."))
                         }
                     }
                     if !cancelled { complete(.success(assets)) }
@@ -449,7 +449,7 @@ private final class MiniAppPhotoLoad: @unchecked Sendable {
         let progress = provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [self] url, error in
             guard let reply = take() else { return }
             do {
-                guard let url else { throw error ?? CoreError(code: "unavailable", message: "The photo is unavailable.") }
+                guard let url else { throw error ?? CoreError(code: "unavailable", message: String(localized: "The photo is unavailable.")) }
                 reply.resume(returning: try MiniAppPhotoEncoding.file(url, png: png))
             } catch { reply.resume(throwing: error) }
         }
@@ -478,14 +478,14 @@ enum MiniAppPhotoEncoding {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 2048,
                 kCGImageSourceShouldCacheImmediately: true,
-              ] as CFDictionary) else { throw CoreError(code: "invalid", message: "The photo could not be loaded.") }
+              ] as CFDictionary) else { throw CoreError(code: "invalid", message: String(localized: "The photo could not be loaded.")) }
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, (png ? UTType.png.identifier : UTType.jpeg.identifier) as CFString, 1, nil) else {
-            throw CoreError(code: "failed", message: "The photo could not be encoded.")
+            throw CoreError(code: "failed", message: String(localized: "The photo could not be encoded."))
         }
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
         guard CGImageDestinationFinalize(destination), data.length <= 4 * 1024 * 1024 else {
-            throw CoreError(code: "quota_exceeded", message: "The photo is too large.")
+            throw CoreError(code: "quota_exceeded", message: String(localized: "The photo is too large."))
         }
         return MiniAppPhotoAsset(data: data as Data, png: png)
     }
@@ -497,7 +497,7 @@ enum MiniAppPhotoEncoding {
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
         guard let data = png ? resized.pngData() : resized.jpegData(compressionQuality: 0.8), data.count <= 4 * 1024 * 1024 else {
-            throw CoreError(code: "quota_exceeded", message: "The photo is too large.")
+            throw CoreError(code: "quota_exceeded", message: String(localized: "The photo is too large."))
         }
         return MiniAppPhotoAsset(data: data, png: png)
     }

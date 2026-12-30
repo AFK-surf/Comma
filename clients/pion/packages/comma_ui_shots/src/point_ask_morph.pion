@@ -5,6 +5,7 @@
 // page: a target picked, a question sent, its answer streamed, the panel closed.
 //
 //   point-ask-morph-<ms>ms-<mode>.png     point-ask-surface-<mode>.mp4     point-ask-closed-<mode>.mp4
+//   point-ask-dragged-<mode>.mp4          point-ask-dragged-corner-<mode>.png
 
 import "comma_app"
 import "comma_ui"
@@ -81,7 +82,73 @@ fn point_ask_surface_page(root : view::View) -> Unit {
       state.untracked().answered("a1", text)
     })
   }, at_start=false)
-  let place = signals::signal(Some(comma_app::PointPlace::{ card: (card_x, card_y, card_w), overlay: (0.0, 0.0), room: (1440.0, 900.0), tallest: 800.0 }))
+  let place = signals::signal(Some(comma_app::PointPlace::{ card: (card_x, card_y, card_w), room: (720.0, 480.0), tallest: 456.0, work_y: (12.0, 468.0), moved: false, held: false }))
+  let held : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+  let grab : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+  let dragging : signals::Ref[Bool] = signals::ref_new(false)
+  let fit : signals::Ref[Double] = signals::ref_new(comma_app::point_input_height())
+  let shown : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
+  let clamp_card = fn(h : Double) -> (Double, Double) {
+    let edge = 12.0
+    let within = fn(v : Double, low : Double, high : Double) { if v < low { low } else if v > high { high } else { v } }
+    let (x, y) = match held.v {
+      Some(p) => p
+      None => (card_x, card_y)
+    }
+    let max_x = 720.0 - card_w - edge
+    let max_y = 480.0 - h - edge
+    (within(x, edge, if max_x < edge { edge } else { max_x }), within(y, edge, if max_y < edge { edge } else { max_y }))
+  }
+  let put_card = fn(h : Double, by_hand : Bool) -> Unit {
+    fit.v = h
+    let active_drag = by_hand || dragging.v
+    let clamp_h = if active_drag {
+      match shown.v {
+        Some(r) if r.3 > 0.0 && r.3 < h => r.3
+        _ => h
+      }
+    } else {
+      h
+    }
+    let (x, y) = clamp_card(clamp_h)
+    place.set(Some(comma_app::PointPlace::{ card: (x, y, card_w), room: (720.0, 480.0), tallest: 456.0, work_y: (12.0, 468.0), moved: held.v.is_some(), held: active_drag }))
+  }
+  let on_move = fn(kind : view::DragIs, dx : Double, dy : Double) -> Unit {
+    let h = fit.v
+    match kind {
+      view::DragIs::Down => {
+        grab.v = Some(match shown.v {
+          Some(r) => (r.0, r.1)
+          None => clamp_card(h)
+        })
+        dragging.v = false
+      }
+      view::DragIs::Moved => {
+        match grab.v {
+          Some((gx, gy)) if dragging.v || dx != 0.0 || dy != 0.0 => {
+            dragging.v = true
+            held.v = Some((gx + dx, gy + dy))
+            put_card(h, true)
+          }
+          _ => ()
+        }
+      }
+      view::DragIs::Up | view::DragIs::Off => {
+        if dragging.v {
+          if kind == view::DragIs::Up {
+            match grab.v {
+              Some((gx, gy)) => held.v = Some((gx + dx, gy + dy))
+              None => ()
+            }
+          }
+          dragging.v = false
+          held.v = Some(clamp_card(h))
+          put_card(h, false)
+        }
+        grab.v = None
+      }
+    }
+  }
   let _ = root.box(fn(over) {
     let _ = over.over(.Is(true))
     comma_app::point_ask_overlay_node(over, state, fn() { () }, fn() {
@@ -94,9 +161,36 @@ fn point_ask_surface_page(root : view::View) -> Unit {
     comma_app::point_ask_panel_node(panel, state, ask, fn() { () }, fn() {
       if unmark.untracked().is_none() { unmark.set(Some(comma_app::PointMark::closed(state.untracked()))) }
       leaving.set(true)
+      shown.v = None
       state.set(comma_app::point_ask_closed_ui)
-    }, place~, opened~, on_opened=fn() { taken.set(true) }, leaving~, on_left=fn() { leaving.set(false) })
+    }, fitted=fn(h) { if !leaving.untracked() && state.untracked().input_top.is_some() { put_card(h, false) } },
+      on_move~, on_shown=fn(r) { if !leaving.untracked() { shown.v = Some(r) } },
+      place~, opened~, on_opened=fn() { taken.set(true) }, leaving~, on_left=fn() { leaving.set(false) })
   })
+}
+
+fn point_ask_dragged_script() -> String {
+  let b = StringBuilder::new()
+  b.write_string("wait 500\ntapxy 360 140\nwait 450\n")
+  let q = "who signed this off?"
+  let mut i = 0
+  while i < q.length() {
+    let n = if q.slice(i, i + 1) == " " { 2 } else { 1 }
+    b.write_string("type " + q.slice(i, i + n) + "\nwait 34\n")
+    i = i + n
+  }
+  // Drag the card header up-right while the answer is actively streaming (start at 1500ms after chunk 1 at 1300ms,
+  // span chunk 2 at 1800ms), let chunk 3 (2100ms) and completion (2700ms) grow down from pinned top-left, then Esc.
+  b.write_string("wait 350\nenter\nwait 1500\ndrag 300 204 128 -110 500\nwait 1500\nkey escape\nwait 700")
+  b.to_string()
+}
+
+fn point_ask_dragged_corner_prepare() -> String {
+  let b = StringBuilder::new()
+  b.write_string("wait 200\ntapxy 360 140\nwait 400\n")
+  b.write_string("type who signed this off?\nwait 200\nenter\nwait 3100\n")
+  b.write_string("drag 300 204 300 260 320\nwait 200")
+  b.to_string()
 }
 
 fn point_ask_surface_script() -> String {
@@ -138,7 +232,17 @@ fn point_ask_morph_shots(dir : String, wanted : (String) -> Bool) -> Int {
         failed += 1
       }
     }
-    for way in [("point-ask-surface", point_ask_surface_script()), ("point-ask-closed", point_ask_closed_script)] {
+    let corner_name = "point-ask-dragged-corner-\{mode}"
+    if wanted(corner_name) {
+      let path = "\{dir}/\{corner_name}.png"
+      let ok = film::picture(point_ask_surface_page, path=path, w=720.0, h=480.0, scale=2.0, dark=dark,
+        prepare=point_ask_dragged_corner_prepare(), script="", at=60.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+    for way in [("point-ask-surface", point_ask_surface_script()), ("point-ask-closed", point_ask_closed_script), ("point-ask-dragged", point_ask_dragged_script())] {
       let name = "\{way.0}-\{mode}"
       if !comma_ui_shots_film() || !wanted(name) {
         continue

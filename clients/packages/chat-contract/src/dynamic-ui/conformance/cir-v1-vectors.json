@@ -62,10 +62,10 @@
       "expect": 20
     },
     {
-      "id": "env-size-regular",
-      "size": "regular",
+      "id": "env-size-small",
+      "size": "small",
       "expr": ["env", "size"],
-      "expect": "regular"
+      "expect": "small"
     },
     {
       "id": "env-size-expanded",

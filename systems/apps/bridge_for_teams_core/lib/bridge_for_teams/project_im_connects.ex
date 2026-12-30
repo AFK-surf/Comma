@@ -782,6 +782,138 @@ defmodule BridgeForTeams.ProjectIMConnects do
     result
   end
 
+  @audience_exemption_providers ~w(slack feishu lark telegram)
+  @audience_exemption_ids_max 200
+  @telegram_external_user_exemption_error "trusted_external_user_ids is not supported for telegram connects; use trusted_internal_chat_ids for groups or allowed_chat_ids for private chats"
+
+  @doc """
+  Validates `trusted_internal_chat_ids` and/or `trusted_external_user_ids`
+  for `provider` without performing any writes.
+  """
+  @spec validate_audience_exemptions(String.t(), map()) ::
+          {:ok, map()} | {:error, :unsupported_provider | {:bad_request, String.t()}}
+  def validate_audience_exemptions(provider, attrs) when is_binary(provider) and is_map(attrs) do
+    exemption_attrs =
+      Map.take(attrs, ["trusted_internal_chat_ids", "trusted_external_user_ids"])
+
+    cond do
+      provider not in @audience_exemption_providers ->
+        {:error, :unsupported_provider}
+
+      exemption_attrs == %{} ->
+        {:error,
+         {:bad_request, "Pass trusted_internal_chat_ids, trusted_external_user_ids, or both."}}
+
+      provider == "telegram" and Map.has_key?(exemption_attrs, "trusted_external_user_ids") ->
+        {:error, {:bad_request, @telegram_external_user_exemption_error}}
+
+      true ->
+        with :ok <- validate_exemption_list(exemption_attrs, "trusted_internal_chat_ids"),
+             :ok <- validate_exemption_list(exemption_attrs, "trusted_external_user_ids") do
+          {:ok, exemption_attrs}
+        end
+    end
+  end
+
+  defp validate_exemption_list(attrs, key) do
+    case Map.fetch(attrs, key) do
+      :error ->
+        :ok
+
+      {:ok, ids} when is_list(ids) ->
+        if Enum.all?(ids, &is_binary/1) do
+          normalized =
+            ids
+            |> Enum.map(&String.trim/1)
+            |> Enum.reject(&(&1 == ""))
+            |> Enum.uniq()
+
+          if length(normalized) <= @audience_exemption_ids_max,
+            do: :ok,
+            else:
+              {:error,
+               {:bad_request, "#{key} has more than #{@audience_exemption_ids_max} entries"}}
+        else
+          {:error, {:bad_request, "#{key} must be a list of strings"}}
+        end
+
+      {:ok, _other} ->
+        {:error, {:bad_request, "#{key} must be a list of strings"}}
+    end
+  end
+
+  @doc """
+  Updates `trusted_internal_chat_ids` and/or `trusted_external_user_ids` on a
+  Slack, Feishu, Lark or Telegram connect without touching its credentials or
+  OAuth state.
+  """
+  @spec update_project_connect_audience_exemptions(
+          Ecto.UUID.t(),
+          Ecto.UUID.t(),
+          String.t(),
+          String.t(),
+          map(),
+          keyword()
+        ) :: result()
+  def update_project_connect_audience_exemptions(
+        org_id,
+        project_id,
+        provider,
+        connect_id,
+        attrs,
+        opts \\ []
+      )
+      when is_binary(provider) and is_map(attrs) do
+    exemption_attrs =
+      Map.take(attrs, ["trusted_internal_chat_ids", "trusted_external_user_ids"])
+
+    result =
+      with {:ok, validated} <- validate_audience_exemptions(provider, exemption_attrs),
+           {:ok, org, project} <- fetch_org_project(org_id, project_id),
+           :ok <- ensure_group_ready(project) do
+        result =
+          update_fun(provider)
+          |> call_salix([
+            org.salix_tenant_id,
+            project.salix_group_id,
+            connect_id,
+            validated
+          ])
+          |> connect_not_found()
+
+        case result do
+          {:ok, connect} ->
+            maybe_record_project_im_audit(
+              project_im_action(provider, "updated"),
+              org,
+              project,
+              provider,
+              connect,
+              validated,
+              opts,
+              resource_id: connect_id
+            )
+
+          _other ->
+            :ok
+        end
+
+        result
+      end
+
+    maybe_record_project_im_write_attempt(
+      result,
+      project_im_action(provider, "updated"),
+      org_id,
+      project_id,
+      provider,
+      Map.put(exemption_attrs, "connect_id", connect_id),
+      opts
+    )
+
+    result
+  end
+
   @doc """
   Sets whose people a Slack, Feishu or Lark connect's people are:
   `"organization"` (the workspace's or tenant's own members are the

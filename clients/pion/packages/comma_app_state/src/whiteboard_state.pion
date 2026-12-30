@@ -168,6 +168,14 @@ pub struct BoardSlot {
   pub cropped_edit_nodes : Map[String, Bool]
   // Optimistic 0ms local preview media keys (`node_id -> "wb-local:<node_id>"`) for dropped/pasted images while uploading.
   pub local_previews : Map[String, String]
+  // Local 0ms video poster image keys (`node_id | file_path | original_key(media_key) -> "mem:wb-vposter/..."`).
+  pub video_posters : Map[String, String]
+  // Cached local video poster PNG bytes for fallback `extract_poster` until remote `poster_path` finishes loading.
+  pub video_poster_bytes : Map[String, Bytes]
+  // Maps video `node_id` <-> normalized chat `media_key` so posters grabbed before/after pin bind cleanly.
+  pub video_source_keys : Map[String, String]
+  // Queued `(title, png_bytes)` poster uploads when a chat first-frame grab completes before the video node lands.
+  pub pending_video_poster_uploads : Map[String, (String, Bytes)]
   // Live 1ms monotonic clock hook mounted by `whiteboard_panel_node` (`(mount_token, fn() -> Int64)`), so idle-wake
   // WS frames (`wb_ws`/`wb_rt_ticket`/`wb_pin`/`wb_image_op`) share the exact same 1ms clock as the render loop.
   pub mut live_now_fn : Option[(Int, () -> Int64)]
@@ -229,6 +237,10 @@ pub fn BoardSlot::new(
     failed_edit_sources: Map::new(),
     cropped_edit_nodes: Map::new(),
     local_previews: Map::new(),
+    video_posters: Map::new(),
+    video_poster_bytes: Map::new(),
+    video_source_keys: Map::new(),
+    pending_video_poster_uploads: Map::new(),
     live_now_fn: None,
   }
 }
@@ -434,6 +446,8 @@ pub struct WhiteboardState {
   pub flight : signals::Signal[Option[BoardFlight]]
   // Bounded session-level `(scope:sha256 -> /uploads/...)` LRU cache for 0ms/0-byte duplicate image/video uploads.
   pub upload_hash_cache : Array[(String, String)]
+  // Local `"mem:wb-vposter/..."` keys queued for `ui::forget_image` in `comma_app` after `WhiteboardState::forget`.
+  pub retired_video_poster_keys : Array[String]
   pub mut seq : Int
 }
 
@@ -453,13 +467,39 @@ pub fn WhiteboardState::new() -> WhiteboardState {
     pending_tasks: signals::signal([]),
     flight: signals::signal(None),
     upload_hash_cache: [],
+    retired_video_poster_keys: [],
     seq: 1,
   }
 }
 
 ///|
+/// Drains local `"mem:wb-vposter/..."` image keys retired by `WhiteboardState::forget` so `comma_app` can release GPU textures.
+pub fn WhiteboardState::take_retired_video_poster_keys(self : WhiteboardState) -> Array[String] {
+  if self.retired_video_poster_keys.length() == 0 {
+    return []
+  }
+  let out = self.retired_video_poster_keys.copy()
+  self.retired_video_poster_keys.clear()
+  out
+}
+
+///|
 /// Clears all workspace/account-scoped whiteboard state on workspace switch, account switch, or sign-out.
 pub fn WhiteboardState::forget(self : WhiteboardState) -> Unit {
+  for bid in self.slots.keys() {
+    match self.slots.get(bid) {
+      Some(slot) => {
+        for pk in slot.video_posters.keys() {
+          match slot.video_posters.get(pk) {
+            Some(img_key) if img_key.starts_with("mem:wb-vposter/") && !self.retired_video_poster_keys.contains(img_key) =>
+              self.retired_video_poster_keys.push(img_key)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
   self.selections.set([])
   self.slots.clear()
   self.slots_rev.set(signals::untracked(fn() { self.slots_rev.get() }) + 1)
@@ -1259,6 +1299,177 @@ fn AppModel::insert_board_video_node(
   slot.bump_chrome()
   self.save_board(board_id)
   nid
+}
+
+fn board_poster_filename(title : String) -> String {
+  let clean = title.trim(" \t\r\n").to_string()
+  if clean == "" {
+    return "video-poster.png"
+  }
+  let mut dot = -1
+  let mut slash = -1
+  for i in 0..<clean.length() {
+    let cu = clean.code_unit_at(i)
+    if cu == 0x2F || cu == 0x5C {
+      slash = i
+    } else if cu == 0x2E {
+      dot = i
+    }
+  }
+  let start = slash + 1
+  let end = if dot > start { dot } else { clean.length() }
+  let stem = if end > start { clean.slice(start, end) } else { "video" }
+  let trimmed_stem = stem.trim(" \t\r\n").to_string()
+  (if trimmed_stem != "" { trimmed_stem } else { "video" }) + "-poster.png"
+}
+
+fn AppModel::upload_board_video_poster(
+  self : AppModel,
+  board_id : String,
+  node_id : String,
+  title : String,
+  png_bytes : Bytes,
+  now_ms : Int64,
+) -> Bool {
+  if node_id == "" || png_bytes.length() == 0 {
+    return false
+  }
+  let slot = match self.more.whiteboard.slots.get(board_id) {
+    Some(s) => s
+    None => return false
+  }
+  if slot.collab.is_read_only() {
+    return false
+  }
+  let target = match slot.engine.find_node(node_id) {
+    Some(n) if n.is_video() =>
+      match n.video {
+        Some(v) =>
+          match v.poster_path {
+            Some(pp) if pp != "" => None
+            _ => Some(n)
+          }
+        None => None
+      }
+    _ => None
+  }
+  let n = match target {
+    Some(n) => n
+    None => return false
+  }
+  for k in self.more.whiteboard.pending_uploads.keys() {
+    match self.more.whiteboard.pending_uploads.get(k) {
+      Some(up) if up.intent == "video_poster" && up.board_id == board_id && up.node_id == node_id => return false
+      _ => ()
+    }
+  }
+  let up_key = "wb-vposter-" + now_ms.to_string() + "-" + self.more.whiteboard.next_seq().to_string()
+  let fname = board_poster_filename(if title != "" { title } else { n.title })
+  self.more.whiteboard.pending_uploads.set(up_key, PendingBoardCropUpload::{
+    intent: "video_poster",
+    board_id,
+    node_id,
+    req_id: "",
+    action: "",
+    source_node_id: node_id,
+    fallback_file_path: n.asset.file_path,
+    title: fname,
+    prompt: "",
+    thread: "",
+    media_key: "",
+    mime_type: "image/png",
+    natural_w: 0,
+    natural_h: 0,
+    content_hash: "",
+  })
+  self.ask_work(WorkCmd::UploadBoardFile(up_key, slot.engine.doc.conversation_id, fname, png_bytes))
+  true
+}
+
+///|
+/// Registers a locally grabbed video first-frame PNG (`img_key`, already added via `ui::add_image`) onto `board_id`
+/// for instant 0ms rendering, and asynchronously persists it via `WorkCmd::UploadBoardFile` (`intent: "video_poster"`)
+/// when the board is writable and the video node still lacks `poster_path`.
+pub fn AppModel::register_board_video_poster(
+  self : AppModel,
+  board_id : String,
+  img_key : String,
+  png_bytes : Bytes,
+  node_id~ : String = "",
+  file_path~ : String = "",
+  media_key~ : String = "",
+  title~ : String = "",
+  now_ms~ : Int64 = 0L,
+  upload~ : Bool = true,
+) -> Bool {
+  if board_id == "" || img_key == "" {
+    return false
+  }
+  let slot = self.board_slot(board_id)
+  let norm_mk = if media_key != "" { original_key(media_key) } else { "" }
+  if node_id != "" {
+    slot.video_posters.set(node_id, img_key)
+    if png_bytes.length() > 0 {
+      slot.video_poster_bytes.set(node_id, png_bytes)
+    }
+  }
+  if file_path != "" {
+    slot.video_posters.set(file_path, img_key)
+    if png_bytes.length() > 0 {
+      slot.video_poster_bytes.set(file_path, png_bytes)
+    }
+  }
+  if norm_mk != "" {
+    slot.video_posters.set(norm_mk, img_key)
+    if png_bytes.length() > 0 {
+      slot.video_poster_bytes.set(norm_mk, png_bytes)
+    }
+  }
+  // Resolve target node on the board if already present (by node_id, video_source_keys, or file_path).
+  let mut matched_id = node_id
+  if matched_id == "" && norm_mk != "" {
+    match slot.video_source_keys.get(norm_mk) {
+      Some(nid) => matched_id = nid
+      None => ()
+    }
+  }
+  if matched_id == "" && file_path != "" {
+    for n in slot.engine.doc.nodes {
+      if n.is_video() && n.asset.file_path == file_path {
+        matched_id = n.id
+        break
+      }
+    }
+  }
+  if matched_id != "" {
+    slot.video_posters.set(matched_id, img_key)
+    if png_bytes.length() > 0 {
+      slot.video_poster_bytes.set(matched_id, png_bytes)
+    }
+    match slot.engine.find_node(matched_id) {
+      Some(n) if n.asset.file_path != "" => {
+        slot.video_posters.set(n.asset.file_path, img_key)
+        if png_bytes.length() > 0 {
+          slot.video_poster_bytes.set(n.asset.file_path, png_bytes)
+        }
+      }
+      _ => ()
+    }
+  }
+  slot.bump_paint()
+  if !upload || png_bytes.length() == 0 || slot.collab.is_read_only() {
+    return true
+  }
+  let ts = if now_ms > 0L { now_ms } else { self.board_now_ms(board_id) }
+  if matched_id != "" {
+    let _ = self.upload_board_video_poster(board_id, matched_id, title, png_bytes, ts)
+  } else if norm_mk != "" {
+    // Video node is still cold-loading or pinning; queue upload until `board_media_here` lands it.
+    slot.pending_video_poster_uploads.set(norm_mk, (title, png_bytes))
+  } else if file_path != "" {
+    slot.pending_video_poster_uploads.set(file_path, (title, png_bytes))
+  }
+  true
 }
 
 // --- Loop 3: AI edit inside the board's own Task -> auto-resolve placeholder ------------------------------------------
@@ -2564,6 +2775,30 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
                 if slot.engine.resolve_dropped_placeholder(up.node_id, None, up.mime_type, 0, 0, None, Some(err_key), now) {
                   slot.set_error(err_key)
                   slot.bump_chrome()
+                }
+              }
+            }
+            "video_poster" => {
+              if valid {
+                match self.more.whiteboard.slots.get(up.board_id) {
+                  Some(slot) if !slot.collab.is_read_only() =>
+                    match slot.engine.find_node(up.node_id) {
+                      Some(n) if n.is_video() =>
+                        match n.video {
+                          Some(v) =>
+                            match v.poster_path {
+                              Some(pp) if pp != "" => ()
+                              _ =>
+                                if slot.engine.set_video_poster_path(up.node_id, path, now) {
+                                  slot.bump_chrome()
+                                  self.save_board(up.board_id)
+                                }
+                            }
+                          None => ()
+                        }
+                      _ => ()
+                    }
+                  _ => ()
                 }
               }
             }

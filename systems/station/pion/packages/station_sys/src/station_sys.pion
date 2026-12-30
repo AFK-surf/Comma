@@ -797,6 +797,14 @@ pub fn resolve_host_for_tunnel(
 }
 
 extern "C" fn sts_unlink_private_short_socket(short_dir : Ptr, sock_path : Ptr) -> Int
+extern "C" fn sts_win_build_batch_cmdline(
+  program : Ptr,
+  args_nul : Ptr,
+  args_len : Int64,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Ptr
+extern "C" fn strlen(s : Ptr) -> Int64
 
 pub fn unlink_private_short_socket(short_dir : String, sock_path : String) -> Bool {
   unsafe {
@@ -804,5 +812,44 @@ pub fn unlink_private_short_socket(short_dir : String, sock_path : String) -> Bo
     let _ = short_dir.length()
     let _ = sock_path.length()
     rc != 0
+  }
+}
+
+/// Exposes `sts_win_build_batch_cmdline` for cross-platform verification of Windows
+/// `.cmd`/`.bat` BatBadBut (CVE-2024-24576) argument filtering without weakening C guards.
+pub fn win_build_batch_cmdline(program : String, args : Array[String]) -> Result[String, String] {
+  if program.contains("\x00") {
+    return Err("program contains NUL byte")
+  }
+  for i in 0..<args.length() {
+    if args[i].contains("\x00") {
+      return Err("argument contains NUL byte")
+    }
+  }
+  let args_buf = encode_nul_list(args)
+  let err_cap = 256
+  unsafe {
+    let err_buf = ptr_alloc(err_cap.to_int64())
+    ptr_write_i64(err_buf, 0L, 0L)
+    let p = sts_win_build_batch_cmdline(
+      program.as_cstr(),
+      bytes_data_ptr(args_buf),
+      args_buf.length().to_int64(),
+      err_buf,
+      err_cap.to_int64(),
+    )
+    let _ = program.length()
+    let _ = args_buf.length()
+    if ptr_is_null(p) {
+      let msg = read_cstr_from_buf(err_buf, err_cap)
+      sts_free(err_buf)
+      return Err(if msg.length() > 0 { msg } else { "unsafe batch command line" })
+    }
+    sts_free(err_buf)
+    let n = strlen(p)
+    match take_owned_string(p, n) {
+      Some(s) => Ok(s)
+      None => Err("failed to read batch command line")
+    }
   }
 }

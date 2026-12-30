@@ -45,6 +45,8 @@ extern "C" fn comma_browser_chmod_path(path : Ptr, mode : Int) -> Int
 extern "C" fn comma_browser_dpapi_unprotect(data : Ptr, len : Int64, out_len : Ptr) -> Ptr
 extern "C" fn comma_browser_dpapi_protect(data : Ptr, len : Int64, out_len : Ptr) -> Ptr
 extern "C" fn comma_browser_macos_app_icon_png(bundle_path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_browser_win_app_icon_png(path_or_aumid_utf8 : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_browser_win_app_path_reg(exe_name_utf8 : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_browser_symlink_test(target : Ptr, link_path : Ptr) -> Int
 extern "C" fn comma_browser_exec_capture_posix(
   args_nul : Ptr,
@@ -294,6 +296,51 @@ fn native_macos_app_icon_png(bundle_path : String) -> Bytes {
   out
 }
 
+let win_browser_icon_max_bytes : Int64 = 32768L
+let win_browser_app_path_max_bytes : Int64 = 4096L
+
+fn native_win_app_icon_png(path_or_aumid : String) -> Bytes {
+  if path_or_aumid == "" {
+    return Bytes::new(0)
+  }
+  let lb = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(lb, 0L, 0L) }
+  let p = unsafe { comma_browser_win_app_icon_png(path_or_aumid.as_cstr(), lb) }
+  let _ = path_or_aumid.length()
+  let n = unsafe { ptr_read_i64(lb, 0L) }
+  unsafe { ptr_free(lb) }
+  if ptr_is_null(p) || n <= 0L || n > win_browser_icon_max_bytes {
+    if !ptr_is_null(p) {
+      unsafe { comma_browser_free(p) }
+    }
+    return Bytes::new(0)
+  }
+  let out = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { comma_browser_free(p) }
+  out
+}
+
+fn native_win_app_path_reg(exe_name : String) -> String {
+  if exe_name == "" {
+    return ""
+  }
+  let lb = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(lb, 0L, 0L) }
+  let p = unsafe { comma_browser_win_app_path_reg(exe_name.as_cstr(), lb) }
+  let _ = exe_name.length()
+  let n = unsafe { ptr_read_i64(lb, 0L) }
+  unsafe { ptr_free(lb) }
+  if ptr_is_null(p) || n <= 0L || n > win_browser_app_path_max_bytes {
+    if !ptr_is_null(p) {
+      unsafe { comma_browser_free(p) }
+    }
+    return ""
+  }
+  let out = unsafe { bytes_from_ptr(p, n.to_int()) }.to_string()
+  unsafe { comma_browser_free(p) }
+  out
+}
+
 ///|
 /// Windows DPAPI CryptUnprotectData (NULL entropy, matching Chromium). Returns None outside Windows or on error.
 pub fn native_dpapi_unprotect(sealed : Bytes) -> Option[Bytes] {
@@ -513,6 +560,175 @@ fn real_read_macos_app_icon(w : World, bundle_name : String) -> Bytes {
   Bytes::new(0)
 }
 
+fn normalize_win_backslashes(p : String) -> String {
+  let n = p.length()
+  let sb = StringBuilder::new()
+  let mut seg_start = 0
+  for i in 0..<n {
+    if p.code_unit_at(i) == 0x2F {
+      if i > seg_start {
+        sb.write_string(p.slice(seg_start, i))
+      }
+      sb.write_string("\\")
+      seg_start = i + 1
+    }
+  }
+  if seg_start < n {
+    sb.write_string(p.slice(seg_start, n))
+  }
+  sb.to_string()
+}
+
+fn trim_trailing_win_seps(p : String) -> String {
+  let mut end = p.length()
+  while end > 0 && (p.code_unit_at(end - 1) == 0x5C || p.code_unit_at(end - 1) == 0x2F) {
+    end = end - 1
+  }
+  if end == p.length() { p } else { p.slice(0, end) }
+}
+
+fn join_win_path(base : String, rel : String) -> String {
+  let trimmed = trim_trailing_win_seps(normalize_win_backslashes(base.trim()))
+  if trimmed == "" {
+    return ""
+  }
+  trimmed + "\\" + rel
+}
+
+///|
+/// Primary Windows executable filename registered under `App Paths` for a Chromium browser source.
+pub fn win_browser_exe_name(source : String) -> String {
+  match source {
+    "chrome" => "chrome.exe"
+    "arc" => "Arc.exe"
+    "brave" => "brave.exe"
+    "edge" => "msedge.exe"
+    "dia" => "Dia.exe"
+    "comet" => "comet.exe"
+    _ => ""
+  }
+}
+
+fn win_browser_source_for_icon_key(key : String) -> String {
+  if key == "" {
+    return ""
+  }
+  if chromium_browser_by_source(key) is Some(_) {
+    return key
+  }
+  for b in chromium_browsers() {
+    if b.mac_bundle == key {
+      return b.source
+    }
+  }
+  ""
+}
+
+fn push_unique_win_candidate(out : Array[String], seen : Array[String], candidate : String) -> Unit {
+  let trimmed = candidate.trim()
+  if trimmed == "" {
+    return
+  }
+  let norm = if ascii_lower_str(trimmed).starts_with("shell:") { trimmed } else { normalize_win_backslashes(trimmed) }
+  let lower = ascii_lower_str(norm)
+  for prev in seen {
+    if prev == lower {
+      return
+    }
+  }
+  seen.push(lower)
+  out.push(norm)
+}
+
+///|
+/// Ordered, case-insensitively deduplicated Windows icon lookup candidates (App Paths, MSIX
+/// `shell:AppsFolder`, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA) for a Chromium browser source.
+pub fn win_browser_icon_candidates(
+  source : String,
+  program_files : String,
+  program_files_x86 : String,
+  local_app_data : String,
+  reg_app_path : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Array[String] = []
+  if reg_app_path != "" {
+    push_unique_win_candidate(out, seen, reg_app_path)
+  }
+  match source {
+    "chrome" => {
+      push_unique_win_candidate(out, seen, join_win_path(program_files, "Google\\Chrome\\Application\\chrome.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files_x86, "Google\\Chrome\\Application\\chrome.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(local_app_data, "Google\\Chrome\\Application\\chrome.exe"))
+    }
+    "arc" => {
+      push_unique_win_candidate(out, seen, "shell:AppsFolder\\TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc")
+      push_unique_win_candidate(out, seen, join_win_path(local_app_data, "Arc\\Application\\Arc.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files, "Arc\\Application\\Arc.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files_x86, "Arc\\Application\\Arc.exe"))
+    }
+    "brave" => {
+      push_unique_win_candidate(out, seen, join_win_path(program_files, "BraveSoftware\\Brave-Browser\\Application\\brave.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files_x86, "BraveSoftware\\Brave-Browser\\Application\\brave.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(local_app_data, "BraveSoftware\\Brave-Browser\\Application\\brave.exe"))
+    }
+    "edge" => {
+      push_unique_win_candidate(out, seen, join_win_path(program_files_x86, "Microsoft\\Edge\\Application\\msedge.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files, "Microsoft\\Edge\\Application\\msedge.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(local_app_data, "Microsoft\\Edge\\Application\\msedge.exe"))
+    }
+    "dia" => {
+      push_unique_win_candidate(out, seen, "shell:AppsFolder\\TheBrowserCompany.Dia_ttt1ap7aakyb4!Dia")
+      push_unique_win_candidate(out, seen, join_win_path(local_app_data, "Dia\\Application\\Dia.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files, "Dia\\Application\\Dia.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files_x86, "Dia\\Application\\Dia.exe"))
+    }
+    "comet" => {
+      push_unique_win_candidate(out, seen, join_win_path(local_app_data, "Perplexity\\Comet\\Application\\comet.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(local_app_data, "Comet\\Application\\comet.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files, "Perplexity\\Comet\\Application\\comet.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files, "Comet\\Application\\comet.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files_x86, "Perplexity\\Comet\\Application\\comet.exe"))
+      push_unique_win_candidate(out, seen, join_win_path(program_files_x86, "Comet\\Application\\comet.exe"))
+    }
+    _ => ()
+  }
+  out
+}
+
+fn real_read_win_app_icon(w : World, source_or_bundle : String) -> Bytes {
+  let source = win_browser_source_for_icon_key(source_or_bundle)
+  if source == "" {
+    return Bytes::new(0)
+  }
+  let exe_name = win_browser_exe_name(source)
+  let reg_path = if exe_name != "" { native_win_app_path_reg(exe_name) } else { "" }
+  let pf = env_get(w, "ProgramFiles").unwrap_or("")
+  let pf86 = env_get(w, "ProgramFiles(x86)").unwrap_or("")
+  let local_app_env = env_get(w, "LOCALAPPDATA").unwrap_or("")
+  let local_app = if local_app_env != "" {
+    local_app_env
+  } else {
+    let user_prof = env_get(w, "USERPROFILE").unwrap_or("")
+    if user_prof != "" { join_win_path(user_prof, "AppData\\Local") } else { "" }
+  }
+  let candidates = win_browser_icon_candidates(source, pf, pf86, local_app, reg_path)
+  for cand in candidates {
+    let png = native_win_app_icon_png(cand)
+    if png.length() > 0 {
+      return png
+    }
+  }
+  Bytes::new(0)
+}
+
+fn browser_icon_lookup_key(os : DesktopOs, spec : ChromiumBrowserSpec) -> String {
+  match os {
+    DesktopOs::Windows => spec.source
+    _ => spec.mac_bundle
+  }
+}
+
 ///|
 /// Real OS environment for browser discovery and cookie import on this desktop.
 pub fn real_browser_import_env(w : World, os : DesktopOs) -> BrowserImportEnv {
@@ -540,8 +756,12 @@ pub fn real_browser_import_env(w : World, os : DesktopOs) -> BrowserImportEnv {
     read_keychain: fn(service : String, account : String) { real_read_macos_keychain(w, service, account) },
     read_linux_secret: fn(app : String) { real_read_linux_secret(w, app) },
     dpapi_unprotect: native_dpapi_unprotect,
-    read_app_icon: fn(bundle : String) {
-      if os == DesktopOs::MacOS { real_read_macos_app_icon(w, bundle) } else { Bytes::new(0) }
+    read_app_icon: fn(key : String) {
+      match os {
+        DesktopOs::MacOS => real_read_macos_app_icon(w, key)
+        DesktopOs::Windows => real_read_win_app_icon(w, key)
+        DesktopOs::Linux => Bytes::new(0)
+      }
     },
     max_rows_per_profile: default_max_rows_per_profile,
     max_total_cookies: default_max_total_cookies,
@@ -950,7 +1170,7 @@ pub fn list_browser_import_profiles(env : BrowserImportEnv) -> Array[comma_app::
     match resolve_browser_root(env, spec) {
       None => continue
       Some((_, 2, _)) => {
-        let icon_png = (env.read_app_icon)(spec.mac_bundle)
+        let icon_png = (env.read_app_icon)(browser_icon_lookup_key(env.os, spec))
         found.push((
           -1.0,
           comma_app::BrowserImportProfile::{
@@ -993,7 +1213,7 @@ pub fn list_browser_import_profiles(env : BrowserImportEnv) -> Array[comma_app::
             continue
           }
           if !icon_loaded {
-            cached_icon = (env.read_app_icon)(spec.mac_bundle)
+            cached_icon = (env.read_app_icon)(browser_icon_lookup_key(env.os, spec))
             icon_loaded = true
           }
           let prof_name_raw = json_trimmed_text(entry, "name", 256)

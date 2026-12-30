@@ -57,20 +57,32 @@ defmodule SalixVoice.LiveControl.Protocol do
   defp valid_audio?(%{"format" => "pcm16_16k"} = a), do: map_size(a) == 1
   defp valid_audio?(_), do: false
 
-  def action(raw) when is_binary(raw) do
+  def supports?(nil, _), do: true
+  def supports?(_, type) when type in ~w(done handoff), do: true
+  def supports?(caps, "zoom"), do: caps["zoom_rect"]
+  def supports?(caps, type), do: type in caps["actions"]
+
+  def action(raw, capabilities \\ nil)
+
+  def action(raw, capabilities) when is_binary(raw) do
     with {:ok, %Jason.OrderedObject{} = obj} <- decode_action(String.trim(raw)) do
-      validate_action_object(obj, true)
+      validate_action_object(obj, true, capabilities)
     else
       _ -> {:error, :invalid_action}
     end
   end
 
-  def action(_), do: {:error, :invalid_action}
+  def action(_, _), do: {:error, :invalid_action}
 
-  defp validate_action_object(%Jason.OrderedObject{values: pairs}, top_level?) do
+  # Only speculation may move the pointer. Recognize a model's point solely
+  # when the session will reject it locally and ask for another action.
+  defp fields("point", caps), do: unless(supports?(caps, "point"), do: ~w(x y))
+  defp fields(type, _), do: @fields[type]
+
+  defp validate_action_object(%Jason.OrderedObject{values: pairs}, top_level?, caps) do
     with %{"type" => type} = a <- Map.new(pairs),
          true <- map_size(a) == length(pairs),
-         fields when is_list(fields) <- @fields[type],
+         fields when is_list(fields) <- fields(type, caps),
          true <- top_level? or type in @batch_step_types,
          opt =
            if(top_level?, do: optional_fields(type), else: optional_fields(type) -- ~w(done say)),
@@ -93,7 +105,7 @@ defmodule SalixVoice.LiveControl.Protocol do
     end
   end
 
-  defp validate_action_object(_, _), do: {:error, :invalid_action}
+  defp validate_action_object(_, _, _), do: {:error, :invalid_action}
 
   defp validate_batch(%{"steps" => steps} = a) when is_list(steps) do
     with true <- length(steps) in 1..6,
@@ -113,7 +125,7 @@ defmodule SalixVoice.LiveControl.Protocol do
     steps
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, []}, fn {step, idx}, {:ok, acc} ->
-      case validate_action_object(step, false) do
+      case validate_action_object(step, false, nil) do
         {:ok, %{"type" => t}} when t in ~w(open_app open_url) and idx < last_idx ->
           {:halt, {:error, :invalid_action}}
 

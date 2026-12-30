@@ -37,7 +37,7 @@ test "Desktop surfaces: task sidebar buttons share a raised bordered surface" {
   t.dispose()
 }
 
-test "Desktop surfaces: a narrow router keeps the question glyph clear of its kind" {
+test "Desktop surfaces: a narrow router keeps the question glyph clear of its action" {
   set_locale(comma_i18n::Locale::En)
   let card = AttentionCard::{ id:"q", message:"m", title:"Which day works?", kind:"question", expires_at:None, priority:0, in_folded_thread:false, dismissible:false, question_id:"q" }
   let run = comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], state:comma_app_state::TaskState::InProgress }
@@ -48,15 +48,16 @@ test "Desktop surfaces: a narrow router keeps the question glyph clear of its ki
     }, w=width, h=100.0, theme=comma_ui::ui_theme)
     t.run_for(400.0)
     let left = t.get(view::Role::Button, label=card.title).rect
-    let right = t.get(view::Role::Button, label=attention_kind_label(card.kind) + " · " + attention_action_label(card.kind)).rect
+    let right = t.get(view::Role::Button, label=attention_action_label(card.kind)).rect
     let mut glyph_right = -1.0
-    let mut question_left = -1.0
+    let mut saw_kind = false
     for d in t.drawn() {
       if d.tint == comma_ui::colors().fg_warning_primary && d.x >= left.0 && d.x < right.0 { glyph_right = d.x + d.w }
-      if d.words == attention_kind_label(card.kind) { question_left = d.x }
+      if d.words == attention_kind_label(card.kind) { saw_kind = true }
     }
-    debug_assert(glyph_right > 0.0 && question_left >= glyph_right, "glyph ends at \{glyph_right}, Question starts at \{question_left}")
-    debug_assert(left.2 >= comma_tokens::space_xl && left.0 + comma_tokens::space_xl <= right.0, "glyph must fit before Question at \{width}: \{left.2}")
+    debug_assert(!saw_kind, "focus bar omits kind label at \{width}")
+    debug_assert(glyph_right > 0.0 && right.0 >= glyph_right, "glyph ends at \{glyph_right}, Answer starts at \{right.0}")
+    debug_assert(left.2 >= comma_tokens::space_xl && left.0 + comma_tokens::space_xl <= right.0, "glyph must fit before Answer at \{width}: \{left.2}")
     debug_assert(t.get(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount","4")])).rect.0 < width, "more is reachable")
     t.dispose()
   }

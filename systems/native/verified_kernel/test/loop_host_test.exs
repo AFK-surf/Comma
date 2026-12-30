@@ -276,6 +276,84 @@ defmodule SalixVerifiedKernel.LoopHostTest do
       assert dropped["output"] == ~s({"reason":"repair_required","status":"not_settled"})
       assert added["call_id"] == "new"
     end
+
+    test "assistant model prefers request facts over stripped provider trace_meta in final and tools modes" do
+      request_model = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+      provider_model = "deepseek-v4p1-flash-1214-ultrafast"
+
+      trace_meta = %{
+        "model" => provider_model,
+        "usage" => %{"input_tokens" => 60_000, "output_tokens" => 120}
+      }
+
+      req_facts =
+        facts(%{
+          "model" => request_model,
+          "profile_id" => "prf_fw",
+          "protocol" => "anthropic"
+        })
+
+      %{"record" => final_record} =
+        Session.query(
+          session(),
+          :loop_record,
+          {spec("final", [], %{"trace_meta" => trace_meta}), req_facts}
+        )
+
+      assert final_record["assistant"]["model"] == request_model
+      assert final_record["assistant"]["profile_id"] == "prf_fw"
+      assert final_record["assistant"]["protocol"] == "anthropic"
+      assert final_record["assistant"]["input_tokens"] == 60_000
+
+      calls = [call("call", %{"tool" => "fs.list", "params" => %{}})]
+
+      %{"record" => tools_record} =
+        Session.query(
+          session(),
+          :loop_record,
+          {spec("tools", calls, %{"trace_meta" => trace_meta}), req_facts}
+        )
+
+      tools_assistant = Enum.find(tools_record["intent"], &(&1["type"] == "assistant"))
+      assert tools_assistant["model"] == request_model
+      assert tools_assistant["profile_id"] == "prf_fw"
+      assert tools_assistant["protocol"] == "anthropic"
+      assert tools_assistant["input_tokens"] == 60_000
+    end
+
+    test "assistant model skips blank request facts and omits model when both sources are blank" do
+      for missing_fact <- [nil, "", "   \t\n"] do
+        %{"record" => record} =
+          Session.query(
+            session(),
+            :loop_record,
+            {
+              spec("final", [], %{"trace_meta" => %{"model" => "fallback-model"}}),
+              facts(%{"model" => missing_fact})
+            }
+          )
+
+        assert record["assistant"]["model"] == "fallback-model"
+      end
+
+      for {fact_model, trace_model} <- [
+            {nil, nil},
+            {"", ""},
+            {"   ", "  \n "}
+          ] do
+        %{"record" => record} =
+          Session.query(
+            session(),
+            :loop_record,
+            {
+              spec("final", [], %{"trace_meta" => %{"model" => trace_model}}),
+              facts(%{"model" => fact_model})
+            }
+          )
+
+        refute Map.has_key?(record["assistant"], "model")
+      end
+    end
   end
 
   describe "call envelope" do

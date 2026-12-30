@@ -1205,7 +1205,7 @@ defmodule CommaWeb.PluginConnections do
             )
 
         if plugin_id in ["lark", "feishu"],
-          do: Plugins.settle_install_requests(workspace["id"], plugin_id)
+          do: Plugins.settle_install_requests(workspace["id"], plugin_id, user)
 
         {:ok, finished}
 
@@ -1533,6 +1533,15 @@ defmodule CommaWeb.PluginConnections do
     end
   end
 
+  defp credential_setup(definition, user) do
+    definition
+    |> PluginSetup.credential_setup()
+    |> Comma.Plugins.Localization.project_credential_setup(
+      definition,
+      Comma.Locale.resolve(user, nil)
+    )
+  end
+
   defp install_with_credentials(user, session, workspace_id, plugin_id, plugin, opts) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
          {:ok, definition} <- plugin_definition(workspace, plugin_id) do
@@ -1553,7 +1562,7 @@ defmodule CommaWeb.PluginConnections do
         {:ok,
          plugin
          |> install_result(nil)
-         |> Map.put("configuration", PluginSetup.credential_setup(definition))}
+         |> Map.put("configuration", credential_setup(definition, user))}
       end
     end
   end
@@ -1615,7 +1624,7 @@ defmodule CommaWeb.PluginConnections do
          |> install_result(nil)
          |> Map.put(
            "configuration",
-           Map.put(PluginSetup.credential_setup(definition), "value", line)
+           Map.put(credential_setup(definition, user), "value", line)
          )}
       end
     else
@@ -2083,7 +2092,7 @@ defmodule CommaWeb.PluginConnections do
       # The Routine finds the new source by its discovery, as after an install.
       {:ok, _completion} ->
         with :ok <- enqueue_recommendation_discovery(user, workspace["id"]) do
-          Plugins.settle_install_requests(workspace["id"], plugin_id)
+          Plugins.settle_install_requests(workspace["id"], plugin_id, user)
           {:ok, install_result(plugin, nil)}
         end
 
@@ -4017,7 +4026,7 @@ defmodule CommaWeb.PluginConnections do
 
           {:retry_with_fresh_attempt, fresh, reason} ->
             with {:ok, plugin} <- installed_plugin(user, session, workspace_id, @colab_plugin_id) do
-              {:ok, colab_configuration_result(plugin, fresh, colab_retry_error_message(reason))}
+              {:ok, colab_configuration_result(user, plugin, fresh, reason)}
             end
 
           {:error, reason} ->
@@ -4037,7 +4046,7 @@ defmodule CommaWeb.PluginConnections do
                    mode: opts["mode"]
                  ) do
               {:ok, attempt} ->
-                {:ok, colab_configuration_result(plugin, attempt, nil)}
+                {:ok, colab_configuration_result(user, plugin, attempt, nil)}
 
               {:error, reason} ->
                 {:error, reason}
@@ -4074,7 +4083,7 @@ defmodule CommaWeb.PluginConnections do
 
         {:retry_with_fresh_attempt, fresh, reason} ->
           with {:ok, plugin} <- installed_plugin(user, session, workspace_id, @colab_plugin_id) do
-            {:ok, colab_configuration_result(plugin, fresh, colab_retry_error_message(reason))}
+            {:ok, colab_configuration_result(user, plugin, fresh, reason)}
           end
 
         {:error, {:wrong_google_account, expected_email}} ->
@@ -4090,9 +4099,10 @@ defmodule CommaWeb.PluginConnections do
                      installed_plugin(user, session, workspace_id, @colab_plugin_id) do
                 {:ok,
                  colab_configuration_result(
+                   user,
                    plugin,
                    fresh,
-                   colab_retry_error_message({:wrong_google_account, expected_email})
+                   {:wrong_google_account, expected_email}
                  )}
               end
 
@@ -4113,12 +4123,14 @@ defmodule CommaWeb.PluginConnections do
                operation: :reconnect,
                binding_id: binding_id
              ) do
-        {:ok, colab_configuration_result(plugin, attempt, nil)}
+        {:ok, colab_configuration_result(user, plugin, attempt, nil)}
       end
     end
   end
 
-  defp colab_configuration_result(plugin, attempt, error_message) do
+  defp colab_configuration_result(user, plugin, attempt, retry_reason) do
+    locale = Comma.Locale.resolve(user, nil)
+
     config =
       %{
         "key" => attempt.key,
@@ -4127,10 +4139,14 @@ defmodule CommaWeb.PluginConnections do
         "format" => attempt.format,
         "attemptId" => attempt.attempt_id
       }
+      |> Comma.Plugins.Localization.project_credential_setup(
+        %{"owner_scope" => "system", "plugin_id" => @colab_plugin_id},
+        locale
+      )
       |> then(fn map ->
-        if is_binary(error_message) and error_message != "",
-          do: Map.put(map, "error", error_message),
-          else: map
+        if is_nil(retry_reason),
+          do: map,
+          else: Map.put(map, "error", colab_retry_error_message(retry_reason, locale))
       end)
 
     plugin
@@ -4138,31 +4154,58 @@ defmodule CommaWeb.PluginConnections do
     |> Map.put("configuration", config)
   end
 
-  defp colab_retry_error_message(:attempt_expired),
-    do: "That authorization attempt expired. Sign in again with the new link."
+  defp colab_retry_error_message(:attempt_expired, locale) do
+    if Comma.Locale.zh?(locale),
+      do: "该次授权已过期，请使用新链接重新登录。",
+      else: "That authorization attempt expired. Sign in again with the new link."
+  end
 
-  defp colab_retry_error_message(:exchange_timed_out),
-    do: "The previous authorization timed out. Sign in again with the new link."
+  defp colab_retry_error_message(:exchange_timed_out, locale) do
+    if Comma.Locale.zh?(locale),
+      do: "上次授权已超时，请使用新链接重新登录。",
+      else: "The previous authorization timed out. Sign in again with the new link."
+  end
 
-  defp colab_retry_error_message(:colab_not_eligible),
-    do: "This Google account is not eligible for Google Colab. Sign in with an eligible account."
+  defp colab_retry_error_message(:colab_not_eligible, locale) do
+    if Comma.Locale.zh?(locale),
+      do: "当前 Google 账号不具备 Google Colab 使用资格，请改用符合条件的账号登录。",
+      else:
+        "This Google account is not eligible for Google Colab. Sign in with an eligible account."
+  end
 
-  defp colab_retry_error_message(:missing_refresh_token),
-    do:
-      "Google did not return a refresh token. Sign in again and approve all requested permissions."
+  defp colab_retry_error_message(:missing_refresh_token, locale) do
+    if Comma.Locale.zh?(locale),
+      do: "Google 未返回刷新令牌，请重新登录并同意全部请求的权限。",
+      else:
+        "Google did not return a refresh token. Sign in again and approve all requested permissions."
+  end
 
-  defp colab_retry_error_message(:missing_colaboratory_scope),
-    do:
-      "Google Colab permission was not granted. Sign in again and approve the requested permissions."
+  defp colab_retry_error_message(:missing_colaboratory_scope, locale) do
+    if Comma.Locale.zh?(locale),
+      do: "未授予 Google Colab 权限，请重新登录并同意请求的权限。",
+      else:
+        "Google Colab permission was not granted. Sign in again and approve the requested permissions."
+  end
 
-  defp colab_retry_error_message({:wrong_google_account, email}) do
-    if is_binary(email) and String.trim(email) != "" do
-      "Sign in with #{String.trim(email)} to reconnect this Google Colab account, or remove the plugin first to switch accounts."
+  defp colab_retry_error_message({:wrong_google_account, email}, locale) do
+    email = if is_binary(email), do: String.trim(email), else: ""
+
+    if email == "" do
+      if Comma.Locale.zh?(locale),
+        do: "请使用已连接的 Google 账号重新连接 Google Colab，或先移除该插件后再切换账号。",
+        else:
+          "Sign in with the connected Google account to reconnect Google Colab, or remove the plugin first to switch accounts."
     else
-      "Sign in with the connected Google account to reconnect Google Colab, or remove the plugin first to switch accounts."
+      if Comma.Locale.zh?(locale),
+        do: "请使用 #{email} 登录以重新连接此 Google Colab 账号，或先移除该插件后再切换账号。",
+        else:
+          "Sign in with #{email} to reconnect this Google Colab account, or remove the plugin first to switch accounts."
     end
   end
 
-  defp colab_retry_error_message(_reason),
-    do: "Google rejected that authorization code. Sign in again with the new link."
+  defp colab_retry_error_message(_reason, locale) do
+    if Comma.Locale.zh?(locale),
+      do: "Google 拒绝了该授权码，请使用新链接重新登录。",
+      else: "Google rejected that authorization code. Sign in again with the new link."
+  end
 end

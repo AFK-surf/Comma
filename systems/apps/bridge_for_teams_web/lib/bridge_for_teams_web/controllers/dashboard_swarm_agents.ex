@@ -427,7 +427,10 @@ defmodule BridgeForTeamsWeb.DashboardSwarmAgents do
   defp cmft_model(ctx, agent) do
     workspace? = text(ctx.cmft_workspace_device_id) != nil
     {config, binding} = {ctx.cmft_config, binding_model(agent)}
-    configured = Enum.find([config["runtime"], binding["provider"]], &(&1 in ~w(claude codex)))
+
+    configured =
+      Enum.find([config["runtime"], binding["provider"]], &(&1 in ~w(claude codex agy)))
+
     runtime = configured || if(not workspace?, do: "claude")
 
     case {runtime, text(config["model"]) || text(binding["model"])} do

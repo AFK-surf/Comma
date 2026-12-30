@@ -1,0 +1,1569 @@
+///| Comprehensive deterministic Linux unit tests for `comma_airdrop`.
+///| Zero `sleep`, zero real network: uses in-memory duplex pipes, virtual monotonic clock,
+///| deterministic PRNG, and isolated temp directories via `fs_ops`.
+
+import "bplist"
+import "cpio"
+import "flate"
+import "fs_ops"
+import "http1"
+
+// --- Deterministic test harness primitives ---
+
+struct TestClock {
+  mut now : Int64
+  mut unix : Int64
+}
+
+fn TestClock::new(start_ms : Int64) -> TestClock {
+  TestClock::{ now: start_ms, unix: 1798600000L }
+}
+
+fn TestClock::port(self : TestClock) -> ClockPort {
+  ClockPort::{
+    now_ms: fn() -> Int64 { self.now },
+    unix_sec: fn() -> Int64 { self.unix },
+  }
+}
+
+struct TestRandom {
+  mut seed : Int64
+}
+
+fn TestRandom::new(seed : Int64) -> TestRandom {
+  TestRandom::{ seed: seed }
+}
+
+fn TestRandom::port(self : TestRandom) -> RandomPort {
+  RandomPort::{
+    random_bytes: fn(n : Int) -> Result[Bytes, AirDropError] {
+      let out = Bytes::new(n)
+      let mut i = 0
+      while i < n {
+        // Simple deterministic xorshift64*
+        let mut x = self.seed
+        x = x ^ (x >> 12)
+        x = x ^ (x << 25)
+        x = x ^ (x >> 27)
+        self.seed = if x == 0L { 0x9E3779B97F4A7C15L } else { x }
+        let v = (self.seed * 2685821657736338717L) >> 56
+        out[i] = (v & 255L).to_int().to_byte()
+        i = i + 1
+      }
+      Ok(out)
+    },
+  }
+}
+
+fn dummy_transport() -> TransportPort {
+  TransportPort::{
+    dial: fn(_svc : DiscoveredService, _id : PeerIdentity, _to : Int64) -> Result[ConnPort, AirDropError] {
+      Err(AirDropError::Unsupported)
+    },
+    advertise: fn(_id : String, _port : Int, _flags : UInt) -> Result[Int, AirDropError] {
+      Err(AirDropError::Unsupported)
+    },
+    unadvertise: fn() -> Unit { () },
+    browse_next: fn(_dl : Int64) -> Result[Option[DiscoveredService], AirDropError] { Ok(None) },
+    stop_browse: fn() -> Unit { () },
+  }
+}
+
+///| Scripted one-sided in-memory connection for server/receiver unit tests.
+///| Supports chunked reads, simulated idle timeout after input exhaustion (`timeout_on_eof`),
+///| and captures all written response bytes.
+struct ScriptedConn {
+  peer_fp : String
+  in_chunks : Array[Bytes]
+  mut chunk_idx : Int
+  mut chunk_off : Int
+  out_parts : Array[Bytes]
+  mut closed : Bool
+  timeout_on_eof : Bool
+  mut reads_after_eof : Int
+}
+
+fn ScriptedConn::new(peer_fp : String, in_chunks : Array[Bytes], timeout_on_eof : Bool = false) -> ScriptedConn {
+  ScriptedConn::{
+    peer_fp: peer_fp,
+    in_chunks: in_chunks,
+    chunk_idx: 0,
+    chunk_off: 0,
+    out_parts: [],
+    closed: false,
+    timeout_on_eof: timeout_on_eof,
+    reads_after_eof: 0,
+  }
+}
+
+fn ScriptedConn::port(self : ScriptedConn) -> ConnPort {
+  ConnPort::{
+    peer_cert_sha256: fn() -> String { self.peer_fp },
+    read: fn(max_bytes : Int, _timeout_ms : Int64) -> Result[Bytes, AirDropError] {
+      while self.chunk_idx < self.in_chunks.length() {
+        let cur = self.in_chunks[self.chunk_idx]
+        let avail = cur.length() - self.chunk_off
+        if avail <= 0 {
+          self.chunk_idx = self.chunk_idx + 1
+          self.chunk_off = 0
+          continue
+        }
+        let take = if avail < max_bytes { avail } else { max_bytes }
+        let out = cur.slice(self.chunk_off, self.chunk_off + take)
+        self.chunk_off = self.chunk_off + take
+        return Ok(out)
+      }
+      self.reads_after_eof = self.reads_after_eof + 1
+      if self.timeout_on_eof {
+        Err(AirDropError::Timeout)
+      } else {
+        Ok(Bytes::new(0))
+      }
+    },
+    write: fn(data : Bytes) -> Result[Unit, AirDropError] {
+      self.out_parts.push(data)
+      Ok(())
+    },
+    close: fn() -> Unit { self.closed = true },
+  }
+}
+
+fn ScriptedConn::output_string(self : ScriptedConn) -> String {
+  let mut total = 0
+  for p in self.out_parts {
+    total = total + p.length()
+  }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for p in self.out_parts {
+    p.blit_to(out, 0, off, p.length())
+    off = off + p.length()
+  }
+  out.to_string()
+}
+
+fn str_contains(haystack : String, needle : String) -> Bool {
+  let hlen = haystack.length()
+  let nlen = needle.length()
+  if nlen == 0 {
+    return true
+  }
+  if nlen > hlen {
+    return false
+  }
+  let mut i = 0
+  while i <= hlen - nlen {
+    if haystack.slice(i, i + nlen) == needle {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn make_test_dir(tag : String) -> String {
+  let base = "/tmp/comma-airdrop-test-" + tag
+  let _ = fs_ops::remove(base, true)
+  match fs_ops::mkdir_p(base, 448) {
+    Ok(_) => ()
+    Err(e) => panic("mkdir test dir failed: " + e.message())
+  }
+  base
+}
+
+fn build_odc_cpio(entries : Array[(String, Int64, Bytes)]) -> Bytes {
+  let parts : Array[Bytes] = []
+  let mut total = 0
+  let w = cpio::OdcWriter::new(fn(chunk : Bytes) -> Result[Unit, String] {
+    parts.push(chunk)
+    total = total + chunk.length()
+    Ok(())
+  })
+  for e in entries {
+    let (name, mode, data) = e
+    match w.write_header(name.to_bytes(), mode, data.length().to_int64()) {
+      Ok(_) => ()
+      Err(err) => panic("write_header failed: " + err.to_string())
+    }
+    if data.length() > 0 {
+      match w.write_data(data) {
+        Ok(_) => ()
+        Err(err) => panic("write_data failed: " + err.to_string())
+      }
+    }
+  }
+  match w.finish() {
+    Ok(_) => ()
+    Err(err) => panic("cpio finish failed: " + err.to_string())
+  }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for p in parts {
+    p.blit_to(out, 0, off, p.length())
+    off = off + p.length()
+  }
+  out
+}
+
+fn encode_chunked_single(payload : Bytes, terminate : Bool) -> Bytes {
+  let prefix = (int_to_hex_lower(payload.length()) + "\r\n").to_bytes()
+  let suffix = if terminate { "\r\n0\r\n\r\n".to_bytes() } else { "\r\n".to_bytes() }
+  let out = Bytes::new(prefix.length() + payload.length() + suffix.length())
+  prefix.blit_to(out, 0, 0, prefix.length())
+  payload.blit_to(out, 0, prefix.length(), payload.length())
+  suffix.blit_to(out, 0, prefix.length() + payload.length(), suffix.length())
+  out
+}
+
+fn make_ask_bplist(
+  tid : String,
+  files : Array[(String, String, Int64)],
+  links : Array[String],
+) -> Bytes {
+  let file_arr : Array[bplist::PlistValue] = []
+  for f in files {
+    let (fname, bom, fsize) = f
+    file_arr.push(bplist::PlistValue::Dict([
+      ("FileName", bplist::PlistValue::String(fname)),
+      ("FileBomPath", bplist::PlistValue::String(bom)),
+      ("FileIsDirectory", bplist::PlistValue::Bool(false)),
+      ("FileSize", bplist::PlistValue::Int(fsize)),
+      ("FileType", bplist::PlistValue::String("public.data")),
+    ]))
+  }
+  let link_arr : Array[bplist::PlistValue] = []
+  for l in links {
+    link_arr.push(bplist::PlistValue::String(l))
+  }
+  let entries : Array[(String, bplist::PlistValue)] = [
+    ("SenderComputerName", bplist::PlistValue::String("Alice Mac")),
+    ("SenderModelName", bplist::PlistValue::String("MacBookPro")),
+    ("SenderID", bplist::PlistValue::String("aabbccddeeff")),
+    ("BundleID", bplist::PlistValue::String("com.apple.finder")),
+    ("TransferID", bplist::PlistValue::String(tid)),
+  ]
+  if file_arr.length() > 0 {
+    entries.push(("Files", bplist::PlistValue::Array(file_arr)))
+  }
+  if link_arr.length() > 0 {
+    entries.push(("Items", bplist::PlistValue::Array(link_arr)))
+  }
+  match bplist::encode(bplist::PlistValue::Dict(entries)) {
+    Ok(b) => b
+    Err(e) => panic("encode ask bplist: " + e.to_string())
+  }
+}
+
+fn build_http_req(method : String, path : String, headers : String, body : Bytes) -> Bytes {
+  let head = (method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + headers + "\r\n").to_bytes()
+  let out = Bytes::new(head.length() + body.length())
+  head.blit_to(out, 0, 0, head.length())
+  if body.length() > 0 {
+    body.blit_to(out, 0, head.length(), body.length())
+  }
+  out
+}
+
+// --- 1. Persistent identity tests ---
+
+test "identity persists under flock, reloads verified pair, and rejects corruption without overwriting" {
+  let dir = make_test_dir("identity")
+  let clk = TestClock::new(1000L)
+  let rnd = TestRandom::new(42L)
+  let id1 = match load_or_create_identity(dir, "Comma", clk.port(), rnd.port()) {
+    Ok(id) => id
+    Err(e) => panic("create identity failed: " + e.to_string())
+  }
+  assert(id1.x963_private_key.length() == 97)
+  assert(id1.public_key.length() == 65)
+  assert(id1.cert_sha256.length() == 64)
+
+  // Reload must return identical identity.
+  let id2 = match load_or_create_identity(dir, "Comma", clk.port(), rnd.port()) {
+    Ok(id) => id
+    Err(e) => panic("reload identity failed: " + e.to_string())
+  }
+  assert(id1.cert_sha256 == id2.cert_sha256)
+
+  // Corrupt key.x963 -> must detect mismatch and return error without silently overwriting.
+  let bad_key = Bytes::new(97)
+  bad_key[0] = (0x04).to_byte()
+  let _ = fs_ops::write_file_atomic(dir + "/key.x963", bad_key, 384, true)
+  match load_or_create_identity(dir, "Comma", clk.port(), rnd.port()) {
+    Ok(_) => panic("corrupted key.x963 must be rejected without silent overwrite")
+    Err(_) => ()
+  }
+  let _ = fs_ops::remove(dir, true)
+}
+
+test "receiver acknowledges Expect before reading Discover and Ask bodies" {
+  let clk = TestClock::new(10000L)
+  let rnd = TestRandom::new(101L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", "", ""), ports)
+  let approve = fn(_offer : Offer, _deadline : Int64) { ApprovalDecision::Accept }
+  let on_event = fn(_ev : ReceiverEvent) { () }
+  let ask = make_ask_bplist("tid-expect", [("example.txt", "example.txt", 9L)], [])
+  for request in [("/Discover", Bytes::new(1)), ("/Ask", ask)] {
+    let (path, body) = request
+    let head = build_http_req("POST", path,
+      "Expect: 100-CoNtInUe\r\nConnection: close\r\nContent-Length: " + body.length().to_string() + "\r\n",
+      Bytes::new(0))
+    let conn = ScriptedConn::new("peer", [head, body])
+    let base = conn.port()
+    let mut reads = 0
+    rx.handle_connection(ConnPort::{
+      peer_cert_sha256: base.peer_cert_sha256,
+      read: fn(want, timeout_ms) {
+        if reads == 1 {
+          assert(conn.output_string() == "HTTP/1.1 100 Continue\r\n\r\n")
+        }
+        reads = reads + 1
+        (base.read)(want, timeout_ms)
+      },
+      write: base.write,
+      close: base.close,
+    }, approve, on_event)
+    assert(reads == 2)
+    assert(conn.closed)
+    assert(str_contains(conn.output_string(), "HTTP/1.1 200 OK"))
+    assert(str_contains(conn.output_string(), "bplist00"))
+
+    let over = build_http_req("POST", path, "Expect: 100-continue\r\nContent-Length: 16777217\r\n", Bytes::new(0))
+    let too_large = ScriptedConn::new("peer", [over])
+    rx.handle_connection(too_large.port(), approve, on_event)
+    assert(str_contains(too_large.output_string(), "HTTP/1.1 413 Payload Too Large"))
+    assert(!str_contains(too_large.output_string(), "100 Continue"))
+    assert(too_large.reads_after_eof == 0)
+    assert(too_large.closed)
+  }
+}
+
+// --- 2. HTTP status code matrix & smuggling & pre-100-continue validation ---
+
+test "receiver HTTP status code matrix: 200, 400, 401, 403, 404, 405, 413, 415, 422, 500" {
+  let root = make_test_dir("matrix")
+  let recv_dir = root + "/recv"
+  let id_dir = root + "/id"
+  let clk = TestClock::new(10000L)
+  let rnd = TestRandom::new(101L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let cfg = ReceiverConfig::default("Comma Test", recv_dir, id_dir)
+  let rx = AirDropReceiver::new(cfg, ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let decline_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Decline }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // 200 GET & HEAD & /Discover
+  let c_get = ScriptedConn::new("fp1", [
+    build_http_req("GET", "/", "Connection: close\r\n", Bytes::new(0)),
+  ])
+  rx.handle_connection(c_get.port(), accept_all, noop)
+  assert(str_contains(c_get.output_string(), "HTTP/1.1 200 OK"))
+
+  let c_disc = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Discover", "Content-Length: 0\r\nConnection: close\r\n", Bytes::new(0)),
+  ])
+  rx.handle_connection(c_disc.port(), accept_all, noop)
+  assert(str_contains(c_disc.output_string(), "HTTP/1.1 200 OK"))
+  assert(str_contains(c_disc.output_string(), "application/x-apple-binary-plist"))
+
+  // 404 unknown POST path
+  let c_404 = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/NoSuchPath", "Content-Length: 0\r\n", Bytes::new(0)),
+  ])
+  rx.handle_connection(c_404.port(), accept_all, noop)
+  assert(str_contains(c_404.output_string(), "HTTP/1.1 404 Not Found"))
+
+  // 405 Method Not Allowed
+  let c_405 = ScriptedConn::new("fp1", [
+    build_http_req("PUT", "/Upload", "Content-Length: 0\r\n", Bytes::new(0)),
+  ])
+  rx.handle_connection(c_405.port(), accept_all, noop)
+  assert(str_contains(c_405.output_string(), "HTTP/1.1 405 Method Not Allowed"))
+
+  // 400 CL+TE smuggling rejected
+  let c_smuggle = ScriptedConn::new("fp1", [
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n",
+      Bytes::new(0),
+    ),
+  ])
+  rx.handle_connection(c_smuggle.port(), accept_all, noop)
+  let out_smug = c_smuggle.output_string()
+  assert(str_contains(out_smug, "HTTP/1.1 400 Bad Request"))
+  assert(!str_contains(out_smug, "100 Continue"))
+
+  // 401 Declined on /Ask
+  let ask_body = make_ask_bplist("tid-decline", [("a.txt", "a.txt", 3L)], [])
+  let c_401 = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\n", ask_body),
+  ])
+  rx.handle_connection(c_401.port(), decline_all, noop)
+  assert(str_contains(c_401.output_string(), "HTTP/1.1 401 Unauthorized"))
+
+  // 401 TimedOut on /Ask (virtual clock advances past 25s monotonic deadline)
+  let c_timeout = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\n", ask_body),
+  ])
+  rx.handle_connection(
+    c_timeout.port(),
+    fn(_o : Offer, _dl : Int64) -> ApprovalDecision {
+      clk.now = clk.now + 26000L
+      ApprovalDecision::Accept // Even if callback returned Accept, monotonic clock expired -> 401!
+    },
+    noop,
+  )
+  assert(str_contains(c_timeout.output_string(), "HTTP/1.1 401 Unauthorized"))
+
+  // 422 Invalid link URL in /Ask
+  let bad_link_body = make_ask_bplist("tid-badurl", [], ["javascript:alert(1)"])
+  let c_422 = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + bad_link_body.length().to_string() + "\r\n", bad_link_body),
+  ])
+  rx.handle_connection(c_422.port(), accept_all, noop)
+  assert(str_contains(c_422.output_string(), "HTTP/1.1 422 Unprocessable Entity"))
+
+  // 415 Unsupported Media Type BEFORE 100-continue
+  let c_415 = ScriptedConn::new("fp1", [
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/octet-stream\r\nContent-Length: 5\r\nExpect: 100-continue\r\n",
+      Bytes::new(0),
+    ),
+  ])
+  rx.handle_connection(c_415.port(), accept_all, noop)
+  let out_415 = c_415.output_string()
+  assert(str_contains(out_415, "HTTP/1.1 415 Unsupported Media Type"))
+  assert(!str_contains(out_415, "100 Continue"))
+
+  // 413 Payload Too Large BEFORE 100-continue
+  let c_413 = ScriptedConn::new("fp1", [
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nContent-Length: 99999999999\r\nExpect: 100-continue\r\n",
+      Bytes::new(0),
+    ),
+  ])
+  rx.handle_connection(c_413.port(), accept_all, noop)
+  let out_413 = c_413.output_string()
+  assert(str_contains(out_413, "HTTP/1.1 413 Payload Too Large"))
+  assert(!str_contains(out_413, "100 Continue"))
+
+  // 403 Unauthorized /Upload BEFORE 100-continue
+  let c_403 = ScriptedConn::new("fp1", [
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nTransferID: unknown-tid\r\nContent-Length: 10\r\nExpect: 100-continue\r\n",
+      Bytes::new(0),
+    ),
+  ])
+  rx.handle_connection(c_403.port(), accept_all, noop)
+  let out_403 = c_403.output_string()
+  assert(str_contains(out_403, "HTTP/1.1 403 Forbidden"))
+  assert(!str_contains(out_403, "100 Continue"))
+
+  // 500 Internal Server Error when recv_dir is blocked by a regular file
+  let blocker = root + "/not-a-dir"
+  let _ = fs_ops::write_file_atomic(blocker, "x".to_bytes(), 420, false)
+  let rx_500 = AirDropReceiver::new(ReceiverConfig::default("Comma", blocker, id_dir), ports)
+  let ask_500 = make_ask_bplist("tid-500", [("a.txt", "a.txt", 3L)], [])
+  let c_500 = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask_500.length().to_string() + "\r\n", ask_500),
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nTransferID: tid-500\r\nContent-Length: 10\r\n",
+      Bytes::new(10),
+    ),
+  ])
+  rx_500.handle_connection(c_500.port(), accept_all, noop)
+  assert(str_contains(c_500.output_string(), "HTTP/1.1 500 Internal Server Error"))
+
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 3. Cross-cert `(peer_cert_sha256, transfer_id)` replay rejection & single-use consume ---
+
+test "cross-certificate TransferID replay rejected with 403 and single-use consumed" {
+  let root = make_test_dir("cross-cert")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(20000L)
+  let rnd = TestRandom::new(202L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // Peer A asks and is approved for tid-secret.
+  let ask_body = make_ask_bplist("tid-secret", [("note.txt", "note.txt", 5L)], [])
+  let c_ask = ScriptedConn::new("cert-peer-A", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\nConnection: close\r\n", ask_body),
+  ])
+  rx.handle_connection(c_ask.port(), accept_all, noop)
+  assert(str_contains(c_ask.output_string(), "HTTP/1.1 200 OK"))
+
+  // Peer B tries to hijack tid-secret with a different client certificate -> 403!
+  let payload = build_odc_cpio([("./note.txt", 33188L, "hello".to_bytes())])
+  let c_hijack = ScriptedConn::new("cert-peer-B", [
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nTransferID: tid-secret\r\nExpect: 100-continue\r\nContent-Length: " + payload.length().to_string() + "\r\n",
+      payload,
+    ),
+  ])
+  rx.handle_connection(c_hijack.port(), accept_all, noop)
+  assert(str_contains(c_hijack.output_string(), "HTTP/1.1 403 Forbidden"))
+  assert(!str_contains(c_hijack.output_string(), "100 Continue"))
+
+  // Legitimate Peer A uploads on a second connection -> 100 Continue + 200 OK!
+  let c_ok = ScriptedConn::new("cert-peer-A", [
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nTransferID: tid-secret\r\nExpect: 100-continue\r\nContent-Length: " + payload.length().to_string() + "\r\n",
+      payload,
+    ),
+  ])
+  rx.handle_connection(c_ok.port(), accept_all, noop)
+  let out_ok = c_ok.output_string()
+  assert(str_contains(out_ok, "HTTP/1.1 100 Continue"))
+  assert(str_contains(out_ok, "HTTP/1.1 200 OK"))
+
+  // Peer A replays the same tid-secret -> already consumed -> 403!
+  let c_replay = ScriptedConn::new("cert-peer-A", [
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nTransferID: tid-secret\r\nContent-Length: " + payload.length().to_string() + "\r\n",
+      payload,
+    ),
+  ])
+  rx.handle_connection(c_replay.port(), accept_all, noop)
+  assert(str_contains(c_replay.output_string(), "HTTP/1.1 403 Forbidden"))
+
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 4. iOS dangling chunked dvzip early stop & embedded TRAILER!!! safety ---
+
+test "chunked dvzip early-stops on CPIO trailer without HTTP 0-chunk and ignores embedded TRAILER!!!" {
+  let root = make_test_dir("dvzip-early")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(30000L)
+  let rnd = TestRandom::new(303L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // File 1 literally contains a fake ODC TRAILER!!! header inside its payload!
+  let fake_trailer_body = "prefix-070707000000000000000000000000000000000001000000000000000000000001300000000000TRAILER!!!\u{00}-suffix".to_bytes()
+  let file2_body = "second-file-must-survive".to_bytes()
+  let cpio_raw = build_odc_cpio([
+    ("./tricky.bin", 33188L, fake_trailer_body),
+    ("./after.txt", 33188L, file2_body),
+  ])
+  // Encode as zlib dvzip WITHOUT the 4-byte zero terminator, inside HTTP chunked WITHOUT `0\r\n\r\n`!
+  let dvzip_bytes = match dvzip_encode_zlib(cpio_raw, false) {
+    Ok(b) => b
+    Err(e) => panic("dvzip_encode_zlib: " + e.to_string())
+  }
+  let chunked_dangling = encode_chunked_single(dvzip_bytes, false)
+
+  let ask_body = make_ask_bplist(
+    "tid-dvzip",
+    [
+      ("tricky.bin", "tricky.bin", fake_trailer_body.length().to_int64()),
+      ("after.txt", "after.txt", file2_body.length().to_int64()),
+    ],
+    [],
+  )
+  let conn = ScriptedConn::new(
+    "fp-ios",
+    [
+      build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\n", ask_body),
+      build_http_req(
+        "POST",
+        "/Upload",
+        "Content-Type: application/x-dvzip\r\nTransfer-Encoding: chunked\r\nTransferID: tid-dvzip\r\n",
+        chunked_dangling,
+      ),
+    ],
+    true, // Simulates iOS hanging the socket open without sending `0\r\n\r\n`!
+  )
+  rx.handle_connection(conn.port(), accept_all, noop)
+  assert(str_contains(conn.output_string(), "HTTP/1.1 200 OK"))
+
+  // Both files must be extracted completely and intact.
+  let got1 = match fs_ops::read_file(recv_dir + "/tricky.bin") {
+    Ok(b) => b
+    Err(e) => panic("read tricky.bin: " + e.message())
+  }
+  let got2 = match fs_ops::read_file(recv_dir + "/after.txt") {
+    Ok(b) => b
+    Err(e) => panic("read after.txt: " + e.message())
+  }
+  assert(bytes_eq(got1, fake_trailer_body))
+  assert(bytes_eq(got2, file2_body))
+
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 5. AppleDouble discard vs real `._notes.txt` preservation + NSIRD_AirDrop_* unwrap + collision ` (1)` ---
+
+test "AppleDouble magic discarded before manifest match, real ._notes.txt kept, NSIRD unwrapped, collision (1)" {
+  let root = make_test_dir("ad-nsird")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(40000L)
+  let rnd = TestRandom::new(404L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // Pre-seed `photo.jpg` in recv_dir to test atomic non-overwriting `photo (1).jpg`.
+  let _ = fs_ops::mkdir_p(recv_dir, 493)
+  let _ = fs_ops::write_file_atomic(recv_dir + "/photo.jpg", "existing-photo".to_bytes(), 420, false)
+
+  // Construct 32-byte AppleDouble resource fork header (magic 00 05 16 07).
+  let ad_bytes = Bytes::new(32)
+  ad_bytes[0] = (0x00).to_byte()
+  ad_bytes[1] = (0x05).to_byte()
+  ad_bytes[2] = (0x16).to_byte()
+  ad_bytes[3] = (0x07).to_byte()
+  let real_dot_under = "this is a real hidden notes file >= 26 bytes!".to_bytes()
+  let photo_bytes = "new-photo-bytes".to_bytes()
+
+  // Wrap inside single-level `NSIRD_AirDrop_aB12xZ` folder.
+  let cpio_raw = build_odc_cpio([
+    ("./NSIRD_AirDrop_aB12xZ", 16877L, Bytes::new(0)), // 0040755
+    ("./NSIRD_AirDrop_aB12xZ/._photo.jpg", 33188L, ad_bytes),
+    ("./NSIRD_AirDrop_aB12xZ/photo.jpg", 33188L, photo_bytes),
+    ("./NSIRD_AirDrop_aB12xZ/._notes.txt", 33188L, real_dot_under),
+  ])
+  let dvzip_bytes = dvzip_encode_stored(cpio_raw, true)
+
+  // Manifest declares ONLY photo.jpg and ._notes.txt (NOT ._photo.jpg).
+  let ask_body = make_ask_bplist(
+    "tid-ad",
+    [
+      ("photo.jpg", "photo.jpg", photo_bytes.length().to_int64()),
+      ("._notes.txt", "._notes.txt", real_dot_under.length().to_int64()),
+    ],
+    [],
+  )
+  let conn = ScriptedConn::new("fp-mac", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\n", ask_body),
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-dvzip\r\nTransferID: tid-ad\r\nContent-Length: " + dvzip_bytes.length().to_string() + "\r\n",
+      dvzip_bytes,
+    ),
+  ])
+  rx.handle_connection(conn.port(), accept_all, noop)
+  assert(str_contains(conn.output_string(), "HTTP/1.1 200 OK"))
+
+  // Original photo.jpg untouched; new photo saved as `photo (1).jpg`; `._notes.txt` preserved; `._photo.jpg` NOT written!
+  let orig = match fs_ops::read_file(recv_dir + "/photo.jpg") {
+    Ok(b) => b
+    Err(e) => panic("read orig photo.jpg: " + e.message())
+  }
+  assert(orig.to_string() == "existing-photo")
+
+  let renamed = match fs_ops::read_file(recv_dir + "/photo (1).jpg") {
+    Ok(b) => b
+    Err(e) => panic("read photo (1).jpg: " + e.message())
+  }
+  assert(bytes_eq(renamed, photo_bytes))
+
+  let notes = match fs_ops::read_file(recv_dir + "/._notes.txt") {
+    Ok(b) => b
+    Err(e) => panic("read ._notes.txt: " + e.message())
+  }
+  assert(bytes_eq(notes, real_dot_under))
+
+  match fs_ops::lstat(recv_dir + "/._photo.jpg") {
+    Ok(_) => panic("AppleDouble ._photo.jpg must never be written to disk")
+    Err(_) => ()
+  }
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 6. Symlink rejection in archive & staging cleanup on failure ---
+
+test "archive symlink entry rejected with 400 and staging directory cleaned up" {
+  let root = make_test_dir("symlink-reject")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(50000L)
+  let rnd = TestRandom::new(505L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // 0120777 = 41471 (S_IFLNK)
+  let cpio_sym = build_odc_cpio([("./evil", 41471L, "/etc/passwd".to_bytes())])
+  let ask_body = make_ask_bplist("tid-sym", [("evil", "evil", 11L)], [])
+  let conn = ScriptedConn::new("fp-evil", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\n", ask_body),
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nTransferID: tid-sym\r\nContent-Length: " + cpio_sym.length().to_string() + "\r\n",
+      cpio_sym,
+    ),
+  ])
+  rx.handle_connection(conn.port(), accept_all, noop)
+  assert(str_contains(conn.output_string(), "HTTP/1.1 400 Bad Request"))
+
+  // Verify zero published files in recv_dir and zero leftover staging dirs in `.comma-airdrop-work`!
+  match fs_ops::read_dir(recv_dir, false) {
+    Ok(entries) => {
+      for e in entries {
+        assert(e.name == ".comma-airdrop-work")
+      }
+    }
+    Err(_) => ()
+  }
+  match fs_ops::read_dir(recv_dir + "/.comma-airdrop-work", false) {
+    Ok(entries) => assert(entries.length() == 0)
+    Err(_) => ()
+  }
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 7. Sender connection isolation (`/Discover` vs `/Ask`+`/Upload`) + URL flags & fallback + NFC dedup ---
+
+test "sender separates Discover and Ask connections, reuses Ask for Upload, handles URL flags and symlinks" {
+  let root = make_test_dir("sender-iso")
+  let recv_dir = root + "/recv"
+  let send_dir = root + "/send"
+  let tmp_dir = root + "/tmp"
+  let _ = fs_ops::mkdir_p(send_dir, 493)
+  let file_a = send_dir + "/hello.txt"
+  let _ = fs_ops::write_file_atomic(file_a, "payload-from-sender".to_bytes(), 420, false)
+
+  // Symlink source file must be rejected by sender!
+  let sym_path = send_dir + "/link.txt"
+  let _ = fs_ops::symlink(file_a, sym_path, false)
+
+  let clk = TestClock::new(60000L)
+  let rnd = TestRandom::new(606L)
+  let rx_ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Peer Mac", recv_dir, root + "/rx-id"), rx_ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop_rx = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // Track every connection dialed by Sender and feed it synchronously to `rx.handle_connection`.
+  let mut dial_count = 0
+  let mut browse_emitted = false
+  let svc = DiscoveredService::{
+    id: "112233445566",
+    host: "fe80::1",
+    port: 8770,
+    interface_name: "awdl0",
+    flags: AIRDROP_FLAGS_DEFAULT,
+  }
+
+  // Synchronous request-response duplex adapter: buffers client writes until client calls `read`,
+  // then runs `rx.handle_connection` on a single-pass or multi-request basis!
+  // For `/Ask` + `/Upload` on the SAME connection, we use a step-by-step interactive pipe.
+  let transport = TransportPort::{
+    dial: fn(_s : DiscoveredService, _id : PeerIdentity, _to : Int64) -> Result[ConnPort, AirDropError] {
+      dial_count = dial_count + 1
+      let req_buf : Array[Bytes] = []
+      let mut resp_bytes = Bytes::new(0)
+      let mut resp_off = 0
+      let mut phase = 0 // 0 = first request on conn, 1 = second request on same conn (Upload after Ask)
+      let mut conn_ask_offer : Option[Offer] = None
+      Ok(ConnPort::{
+        peer_cert_sha256: fn() -> String { "sender-cert-sha256" },
+        write: fn(data : Bytes) -> Result[Unit, AirDropError] {
+          req_buf.push(data)
+          Ok(())
+        },
+        read: fn(max_bytes : Int, _to_ms : Int64) -> Result[Bytes, AirDropError] {
+          if resp_off >= resp_bytes.length() && req_buf.length() > 0 {
+            let chunks : Array[Bytes] = []
+            for b in req_buf {
+              chunks.push(b)
+            }
+            req_buf.clear()
+            let sc = ScriptedConn::new("sender-cert-sha256", chunks)
+            rx.handle_connection(sc.port(), accept_all, noop_rx)
+            resp_bytes = sc.output_string().to_bytes()
+            resp_off = 0
+            phase = phase + 1
+            let _ = conn_ask_offer
+          }
+          let avail = resp_bytes.length() - resp_off
+          if avail <= 0 {
+            return Ok(Bytes::new(0))
+          }
+          let take = if avail < max_bytes { avail } else { max_bytes }
+          let slice = resp_bytes.slice(resp_off, resp_off + take)
+          resp_off = resp_off + take
+          Ok(slice)
+        },
+        close: fn() -> Unit { () },
+      })
+    },
+    advertise: fn(_id : String, _p : Int, _f : UInt) -> Result[Int, AirDropError] { Ok(8770) },
+    unadvertise: fn() -> Unit { () },
+    browse_next: fn(_dl : Int64) -> Result[Option[DiscoveredService], AirDropError] {
+      if !browse_emitted {
+        browse_emitted = true
+        Ok(Some(svc))
+      } else {
+        Ok(None)
+      }
+    },
+    stop_browse: fn() -> Unit { () },
+  }
+
+  let sender_ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: transport }
+  let sender_id = match generate_ephemeral_identity("Sender", clk.port(), rnd.port()) {
+    Ok(id) => id
+    Err(e) => panic("gen sender id: " + e.to_string())
+  }
+  let sender = AirDropSender::new(SenderConfig::default("Sender Mac", "fedcba987654"), sender_ports, sender_id)
+
+  // 1. Find -> dials 1 connection for `/Discover` and gets "Peer Mac".
+  let (peers, truncated) = sender.find(fn(_ev : SenderEvent) -> Unit { () })
+  assert(!truncated)
+  assert(peers.length() == 1)
+  assert(peers[0].name == Some("Peer Mac"))
+  assert(dial_count == 1)
+
+  // 2. Symlink send must fail BEFORE dialing!
+  match sender.send_files(svc, [sym_path], tmp_dir, fn(_ev : SenderEvent) -> Unit { () }) {
+    Ok(_) => panic("sender must reject symlink input")
+    Err(_) => ()
+  }
+  assert(dial_count == 1)
+
+  // 3. Regular file send -> opens 1 NEW connection (dial_count == 2) and reuses it for `/Ask` + `/Upload`!
+  match sender.send_files(svc, [file_a], tmp_dir, fn(_ev : SenderEvent) -> Unit { () }) {
+    Ok(_) => ()
+    Err(e) => panic("send_files failed: " + e.to_string())
+  }
+  assert(dial_count == 2)
+
+  let saved = match fs_ops::read_file(recv_dir + "/hello.txt") {
+    Ok(b) => b
+    Err(e) => panic("read received hello.txt: " + e.message())
+  }
+  assert(saved.to_string() == "payload-from-sender")
+
+  // 4. Direct URL send when flags & 1 != 0 -> saves `.webloc` via `/Ask` (1 dial, no `/Upload`)!
+  match sender.send_url(svc, "https://comma.surf/invite?a=1&b=2", tmp_dir, fn(_ev : SenderEvent) -> Unit { () }) {
+    Ok(_) => ()
+    Err(e) => panic("send_url direct failed: " + e.to_string())
+  }
+  assert(dial_count == 3)
+  let webloc = match fs_ops::read_file(recv_dir + "/comma.surf.webloc") {
+    Ok(b) => b.to_string()
+    Err(e) => panic("read webloc: " + e.message())
+  }
+  assert(str_contains(webloc, "<key>URL</key>"))
+  assert(str_contains(webloc, "https://comma.surf/invite?a=1&amp;b=2"))
+
+  // 5. URL fallback when flags & 1 == 0 -> sends `.webloc` via file transfer path!
+  let svc_no_url = DiscoveredService::{
+    id: "112233445566",
+    host: "fe80::1",
+    port: 8770,
+    interface_name: "awdl0",
+    flags: 0U,
+  }
+  match sender.send_url(svc_no_url, "https://comma.surf/fallback", tmp_dir, fn(_ev : SenderEvent) -> Unit { () }) {
+    Ok(_) => ()
+    Err(e) => panic("send_url fallback failed: " + e.to_string())
+  }
+  assert(dial_count == 4)
+  let webloc2 = match fs_ops::read_file(recv_dir + "/comma.surf (1).webloc") {
+    Ok(b) => b.to_string()
+    Err(e) => panic("read fallback webloc: " + e.message())
+  }
+  assert(str_contains(webloc2, "https://comma.surf/fallback"))
+
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 8. Basename NFC + case-insensitive dedup, UTI table, and startup staging cleanup ---
+
+test "NFC case-insensitive basename deduplication and UTI table" {
+  // NFD "cafe\u{0301}.txt" vs NFC "caf\u{00E9}.txt" vs uppercase "CAF\u{00C9}.TXT"
+  let names = ["cafe\u{0301}.txt", "caf\u{00E9}.txt", "Report.PDF", "report.pdf"]
+  let deduped = deduplicate_basenames(names)
+  assert(deduped.length() == 4)
+  assert(deduped[0] == "cafe\u{0301}.txt")
+  assert(deduped[1] == "caf\u{00E9} (1).txt")
+  assert(deduped[2] == "Report.PDF")
+  assert(deduped[3] == "report (1).pdf")
+
+  assert(uti_for_filename("a.PNG") == "public.png")
+  assert(uti_for_filename("doc.pdf") == "com.adobe.pdf")
+  assert(uti_for_filename("unknown.xyz") == "public.data")
+}
+
+// --- 9. Fixed Content-Length dvzip no early-stop, trailing garbage rejection, manifest mismatch ---
+
+test "fixed Content-Length dvzip rejects truncation, trailing garbage rejected, manifest mismatch rejected" {
+  let root = make_test_dir("dvzip-strict")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(70000L)
+  let rnd = TestRandom::new(707L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  let cpio_raw = build_odc_cpio([("./a.txt", 33188L, "abc".to_bytes())])
+  let dv_no_term = dvzip_encode_stored(cpio_raw, false)
+
+  // 1. Fixed Content-Length claiming more bytes than sent (truncated) -> 400 (no early stop!)
+  let ask1 = make_ask_bplist("tid-trunc", [("a.txt", "a.txt", 3L)], [])
+  let c1 = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask1.length().to_string() + "\r\n", ask1),
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-dvzip\r\nTransferID: tid-trunc\r\nContent-Length: " + (dv_no_term.length() + 10).to_string() + "\r\n",
+      dv_no_term,
+    ),
+  ])
+  rx.handle_connection(c1.port(), accept_all, noop)
+  assert(str_contains(c1.output_string(), "HTTP/1.1 400 Bad Request"))
+
+  // 2. Trailing garbage after dvzip 0-length terminator -> 400
+  let dv_term = dvzip_encode_stored(cpio_raw, true)
+  let dv_dirty = Bytes::new(dv_term.length() + 2)
+  dv_term.blit_to(dv_dirty, 0, 0, dv_term.length())
+  dv_dirty[dv_term.length()] = (0xDE).to_byte()
+  dv_dirty[dv_term.length() + 1] = (0xAD).to_byte()
+  let ask2 = make_ask_bplist("tid-dirty", [("a.txt", "a.txt", 3L)], [])
+  let c2 = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask2.length().to_string() + "\r\n", ask2),
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-dvzip\r\nTransferID: tid-dirty\r\nContent-Length: " + dv_dirty.length().to_string() + "\r\n",
+      dv_dirty,
+    ),
+  ])
+  rx.handle_connection(c2.port(), accept_all, noop)
+  assert(str_contains(c2.output_string(), "HTTP/1.1 400 Bad Request"))
+
+  // 3. Manifest mismatch (archive has extra undeclared file `extra.txt`) -> 400
+  let cpio_extra = build_odc_cpio([
+    ("./a.txt", 33188L, "abc".to_bytes()),
+    ("./extra.txt", 33188L, "sneaky".to_bytes()),
+  ])
+  let ask3 = make_ask_bplist("tid-extra", [("a.txt", "a.txt", 3L)], [])
+  let c3 = ScriptedConn::new("fp1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask3.length().to_string() + "\r\n", ask3),
+    build_http_req(
+      "POST",
+      "/Upload",
+      "Content-Type: application/x-cpio\r\nTransferID: tid-extra\r\nContent-Length: " + cpio_extra.length().to_string() + "\r\n",
+      cpio_extra,
+    ),
+  ])
+  rx.handle_connection(c3.port(), accept_all, noop)
+  assert(str_contains(c3.output_string(), "HTTP/1.1 400 Bad Request"))
+
+  // Staging work dir must be completely empty after all 3 failures, and no files published in recv_dir!
+  match fs_ops::read_dir(recv_dir, false) {
+    Ok(entries) => {
+      for e in entries {
+        assert(e.name == ".comma-airdrop-work")
+      }
+    }
+    Err(_) => ()
+  }
+  match fs_ops::read_dir(recv_dir + "/.comma-airdrop-work", false) {
+    Ok(entries) => assert(entries.length() == 0)
+    Err(_) => ()
+  }
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 10. Progress cap 0.99 (estimated), non-fatal TransferWarning, same-conn fallback, 4-slot cap ---
+
+test "estimated progress caps at 0.99, byte mismatch emits non-fatal warning, same-conn fallback & 4-slot cap" {
+  let root = make_test_dir("progress-warn")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(80000L)
+  let rnd = TestRandom::new(808L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+
+  // Declare FileSize = 2 bytes, but actually send 10 bytes via chunked encoding (no CL -> estimated=true),
+  // omitting TransferID header on /Upload to exercise same-connection fallback!
+  let body_data = "0123456789".to_bytes()
+  let cpio_raw = build_odc_cpio([("./sized.txt", 33188L, body_data)])
+  let chunked = encode_chunked_single(cpio_raw, true)
+  let ask_body = make_ask_bplist("tid-warn", [("sized.txt", "sized.txt", 2L)], [])
+
+  let mut saw_warning = false
+  let mut saw_capped_est = false
+  let mut saw_saved = false
+  let mut step = 0
+  let in_req = build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\n", ask_body)
+  let in_up_head = build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransfer-Encoding: chunked\r\n", Bytes::new(0))
+  let conn_inner = ScriptedConn::new("fp-warn", [in_req, in_up_head, chunked])
+  let base_port = conn_inner.port()
+  let ticking_conn = ConnPort::{
+    peer_cert_sha256: base_port.peer_cert_sha256,
+    read: fn(max_bytes : Int, to_ms : Int64) -> Result[Bytes, AirDropError] {
+      step = step + 1
+      if step > 1 {
+        clk.now = clk.now + 1500L // Advance virtual clock > 1s to trigger throttled progress
+      }
+      (base_port.read)(max_bytes, to_ms)
+    },
+    write: base_port.write,
+    close: base_port.close,
+  }
+  rx.handle_connection(
+    ticking_conn,
+    accept_all,
+    fn(ev : ReceiverEvent) -> Unit {
+      match ev {
+        ReceiverEvent::TransferWarning(_, _) => saw_warning = true
+        ReceiverEvent::TransferSaved(_, _, complete) => if complete { saw_saved = true }
+        ReceiverEvent::TransferProgress(_, frac, _, _, est, phase) => {
+          if est && phase == "receiving" && frac <= 0.99 && frac > 0.0 {
+            saw_capped_est = true
+          }
+        }
+        _ => ()
+      }
+    },
+  )
+  assert(str_contains(conn_inner.output_string(), "HTTP/1.1 200 OK"))
+  assert(saw_warning)
+  assert(saw_saved)
+  assert(saw_capped_est)
+
+  // Verify 4-slot ApprovedOfferStore cap & 5min expiration on monotonic clock.
+  let store = ApprovedOfferStore::new(TRANSFER_TIMEOUT_MS)
+  let mut i = 0
+  while i < 4 {
+    let o = Offer::{
+      request_id: "r" + i.to_string(),
+      transfer_id: "t" + i.to_string(),
+      peer_cert_sha256: "fp",
+      sender_name: "S",
+      sender_model: "M",
+      sender_id: "id",
+      bundle_id: "b",
+      files: ImmArray::from_array([]),
+      links: ImmArray::from_array([]),
+      created_at_ms: 1000L,
+    }
+    match store.insert(o, 1000L) {
+      Ok(_) => ()
+      Err(_) => panic("slot " + i.to_string() + " should succeed")
+    }
+    i = i + 1
+  }
+  let o5 = Offer::{
+    request_id: "r5",
+    transfer_id: "t5",
+    peer_cert_sha256: "fp",
+    sender_name: "S",
+    sender_model: "M",
+    sender_id: "id",
+    bundle_id: "b",
+    files: ImmArray::from_array([]),
+    links: ImmArray::from_array([]),
+    created_at_ms: 1000L,
+  }
+  match store.insert(o5, 1000L) {
+    Ok(_) => panic("5th concurrent slot must be rejected")
+    Err(_) => ()
+  }
+  // After 5min (300_000ms), all 4 slots expire and new insert succeeds.
+  match store.insert(o5, 301000L) {
+    Ok(_) => ()
+    Err(_) => panic("expired slots should have been evicted")
+  }
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 11. Find 64-peer truncation & PeerBadCertificate propagation ---
+
+test "find truncates at 64 peers and surfaces PeerBadCertificate error" {
+  let clk = TestClock::new(90000L)
+  let rnd = TestRandom::new(909L)
+  let mut next_id = 0
+  let transport = TransportPort::{
+    dial: fn(_s : DiscoveredService, _id : PeerIdentity, _to : Int64) -> Result[ConnPort, AirDropError] {
+      Err(AirDropError::PeerBadCertificate("errSSLPeerBadCert (-9825)"))
+    },
+    advertise: fn(_id : String, _p : Int, _f : UInt) -> Result[Int, AirDropError] { Ok(0) },
+    unadvertise: fn() -> Unit { () },
+    browse_next: fn(_dl : Int64) -> Result[Option[DiscoveredService], AirDropError] {
+      next_id = next_id + 1
+      Ok(Some(DiscoveredService::{
+        id: "peer-" + next_id.to_string(),
+        host: "fe80::1",
+        port: 8770,
+        interface_name: "awdl0",
+        flags: 0U,
+      }))
+    },
+    stop_browse: fn() -> Unit { () },
+  }
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: transport }
+  let id = match generate_ephemeral_identity("Finder", clk.port(), rnd.port()) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let sender = AirDropSender::new(SenderConfig::default("Finder", "1234567890ab"), ports, id)
+  let (peers, truncated) = sender.find(fn(_ev : SenderEvent) -> Unit { () })
+  assert(truncated)
+  assert(peers.length() == FIND_MAX_PEERS)
+  match peers[0].error {
+    Some(msg) => assert(str_contains(msg, "errSSLPeerBadCert"))
+    None => panic("expected PeerBadCertificate error")
+  }
+}
+
+fn make_ask_bplist_ex(
+  tid : String,
+  files : Array[(String, String, Int64, Bool)],
+  links : Array[String],
+) -> Bytes {
+  let file_arr : Array[bplist::PlistValue] = []
+  for f in files {
+    let (fname, bom, fsize, is_dir) = f
+    file_arr.push(bplist::PlistValue::Dict([
+      ("FileName", bplist::PlistValue::String(fname)),
+      ("FileBomPath", bplist::PlistValue::String(bom)),
+      ("FileIsDirectory", bplist::PlistValue::Bool(is_dir)),
+      ("FileSize", bplist::PlistValue::Int(fsize)),
+      ("FileType", bplist::PlistValue::String(if is_dir { "public.folder" } else { "public.data" })),
+    ]))
+  }
+  let link_arr : Array[bplist::PlistValue] = []
+  for l in links {
+    link_arr.push(bplist::PlistValue::String(l))
+  }
+  let entries : Array[(String, bplist::PlistValue)] = [
+    ("SenderComputerName", bplist::PlistValue::String("Alice Mac")),
+    ("SenderModelName", bplist::PlistValue::String("MacBookPro")),
+    ("SenderID", bplist::PlistValue::String("aabbccddeeff")),
+    ("BundleID", bplist::PlistValue::String("com.apple.finder")),
+    ("TransferID", bplist::PlistValue::String(tid)),
+  ]
+  if file_arr.length() > 0 {
+    entries.push(("Files", bplist::PlistValue::Array(file_arr)))
+  }
+  if link_arr.length() > 0 {
+    entries.push(("Items", bplist::PlistValue::Array(link_arr)))
+  }
+  match bplist::encode(bplist::PlistValue::Dict(entries)) {
+    Ok(b) => b
+    Err(e) => panic("encode ask bplist ex: " + e.to_string())
+  }
+}
+
+// --- 12. P1-1: Startup recovery never deletes user files/dirs with staging-like prefix ---
+
+test "startup does not delete user files or dirs matching old staging prefix" {
+  let root = make_test_dir("p1-1-preserve")
+  let recv_dir = root + "/recv"
+  match fs_ops::mkdir_p(recv_dir + "/.comma-airdrop-stage-userdir", 493) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::write_file_atomic(recv_dir + "/.comma-airdrop-stage-user.txt", "keep-file".to_bytes(), 420, false) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::write_file_atomic(recv_dir + "/.comma-airdrop-stage-userdir/nested.txt", "keep-dir".to_bytes(), 420, false) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+
+  let clk = TestClock::new(100000L)
+  let rnd = TestRandom::new(1010L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // User file and user directory must still exist immediately after receiver startup.
+  match fs_ops::read_file(recv_dir + "/.comma-airdrop-stage-user.txt", 1024L) {
+    Ok(b) => assert(b.to_string() == "keep-file")
+    Err(e) => panic("user file deleted on startup: " + e.message())
+  }
+  match fs_ops::read_file(recv_dir + "/.comma-airdrop-stage-userdir/nested.txt", 1024L) {
+    Ok(b) => assert(b.to_string() == "keep-dir")
+    Err(e) => panic("user dir deleted on startup: " + e.message())
+  }
+
+  // Complete a real transfer and verify both user items remain intact and work dir is empty.
+  let cpio_raw = build_odc_cpio([("./hello.txt", 33188L, "world".to_bytes())])
+  let ask = make_ask_bplist("tid-p1-1", [("hello.txt", "hello.txt", 5L)], [])
+  let c = ScriptedConn::new("fp-p1-1", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask.length().to_string() + "\r\n", ask),
+    build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransferID: tid-p1-1\r\nContent-Length: " + cpio_raw.length().to_string() + "\r\n", cpio_raw),
+  ])
+  rx.handle_connection(c.port(), accept_all, noop)
+  assert(str_contains(c.output_string(), "HTTP/1.1 200 OK"))
+  match fs_ops::read_file(recv_dir + "/.comma-airdrop-stage-user.txt", 1024L) {
+    Ok(b) => assert(b.to_string() == "keep-file")
+    Err(e) => panic("user file lost after transfer: " + e.message())
+  }
+  match fs_ops::read_file(recv_dir + "/.comma-airdrop-stage-userdir/nested.txt", 1024L) {
+    Ok(b) => assert(b.to_string() == "keep-dir")
+    Err(e) => panic("user dir lost after transfer: " + e.message())
+  }
+  match fs_ops::read_dir(recv_dir + "/.comma-airdrop-work", false) {
+    Ok(entries) => assert(entries.length() == 0)
+    Err(e) => panic(e.message())
+  }
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 13. P1-2: Directory entries rejected with 422 and zero files published ---
+
+test "atomic directory publish: empty dir, nested dir, collision (1), mixed manifest, and type mismatch zero-write reject" {
+  let root = make_test_dir("atomic-dirs")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(110000L)
+  let rnd = TestRandom::new(1111L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  // 1. Empty directory published atomically.
+  let cpio_empty = build_odc_cpio([("./EmptyBox", 16877L, Bytes::new(0))])
+  let ask1 = make_ask_bplist_ex("tid-dir-1", [("EmptyBox", "EmptyBox", 0L, true)], [])
+  let c1 = ScriptedConn::new("fp-d", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask1.length().to_string() + "\r\n", ask1),
+    build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransferID: tid-dir-1\r\nContent-Length: " + cpio_empty.length().to_string() + "\r\n", cpio_empty),
+  ])
+  rx.handle_connection(c1.port(), accept_all, noop)
+  assert(str_contains(c1.output_string(), "HTTP/1.1 200 OK"))
+  match fs_ops::lstat(recv_dir + "/EmptyBox") {
+    Ok(st) => match st.kind { fs_ops::FileKind::Dir => () _ => panic("EmptyBox must be a directory") }
+    Err(e) => panic("EmptyBox missing: " + e.message())
+  }
+  match fs_ops::read_dir(recv_dir + "/EmptyBox", false) {
+    Ok(entries) => assert(entries.length() == 0)
+    Err(e) => panic("read_dir EmptyBox: " + e.message())
+  }
+
+  // 2. Nested directory published atomically with full subtree.
+  let cpio_nested = build_odc_cpio([
+    ("./Project", 16877L, Bytes::new(0)),
+    ("./Project/sub", 16877L, Bytes::new(0)),
+    ("./Project/sub/deep.txt", 33188L, "deep-content".to_bytes()),
+    ("./Project/empty_sub", 16877L, Bytes::new(0)),
+  ])
+  let ask2 = make_ask_bplist_ex("tid-dir-2", [("Project", "Project", 12L, true)], [])
+  let c2 = ScriptedConn::new("fp-d", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask2.length().to_string() + "\r\n", ask2),
+    build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransferID: tid-dir-2\r\nContent-Length: " + cpio_nested.length().to_string() + "\r\n", cpio_nested),
+  ])
+  rx.handle_connection(c2.port(), accept_all, noop)
+  assert(str_contains(c2.output_string(), "HTTP/1.1 200 OK"))
+  match fs_ops::read_file(recv_dir + "/Project/sub/deep.txt") {
+    Ok(b) => assert(b.to_string() == "deep-content")
+    Err(e) => panic("deep.txt missing: " + e.message())
+  }
+  match fs_ops::lstat(recv_dir + "/Project/empty_sub") {
+    Ok(st) => match st.kind { fs_ops::FileKind::Dir => () _ => panic("empty_sub not a dir") }
+    Err(e) => panic("empty_sub missing: " + e.message())
+  }
+
+  // 3. Colliding directory (`Project` already exists) -> published atomically as `Project (1)` without touching `Project`.
+  let cpio_collide = build_odc_cpio([
+    ("./Project", 16877L, Bytes::new(0)),
+    ("./Project/new.txt", 33188L, "v2".to_bytes()),
+  ])
+  let ask3 = make_ask_bplist_ex("tid-dir-3", [("Project", "Project", 2L, true)], [])
+  let c3 = ScriptedConn::new("fp-d", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask3.length().to_string() + "\r\n", ask3),
+    build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransferID: tid-dir-3\r\nContent-Length: " + cpio_collide.length().to_string() + "\r\n", cpio_collide),
+  ])
+  rx.handle_connection(c3.port(), accept_all, noop)
+  assert(str_contains(c3.output_string(), "HTTP/1.1 200 OK"))
+  match fs_ops::read_file(recv_dir + "/Project/sub/deep.txt") {
+    Ok(b) => assert(b.to_string() == "deep-content")
+    Err(e) => panic("original Project damaged: " + e.message())
+  }
+  match fs_ops::read_file(recv_dir + "/Project (1)/new.txt") {
+    Ok(b) => assert(b.to_string() == "v2")
+    Err(e) => panic("Project (1)/new.txt missing: " + e.message())
+  }
+
+  // 4. Mixed manifest (regular file + directory) published atomically.
+  let cpio_mixed = build_odc_cpio([
+    ("./readme.txt", 33188L, "hello-mixed".to_bytes()),
+    ("./Bundle", 16877L, Bytes::new(0)),
+    ("./Bundle/item.bin", 33188L, "bin".to_bytes()),
+  ])
+  let ask4 = make_ask_bplist_ex("tid-dir-4", [
+    ("readme.txt", "readme.txt", 11L, false),
+    ("Bundle", "Bundle", 3L, true),
+  ], [])
+  let c4 = ScriptedConn::new("fp-d", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask4.length().to_string() + "\r\n", ask4),
+    build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransferID: tid-dir-4\r\nContent-Length: " + cpio_mixed.length().to_string() + "\r\n", cpio_mixed),
+  ])
+  rx.handle_connection(c4.port(), accept_all, noop)
+  assert(str_contains(c4.output_string(), "HTTP/1.1 200 OK"))
+  match fs_ops::read_file(recv_dir + "/readme.txt") {
+    Ok(b) => assert(b.to_string() == "hello-mixed")
+    Err(e) => panic("readme.txt missing: " + e.message())
+  }
+  match fs_ops::read_file(recv_dir + "/Bundle/item.bin") {
+    Ok(b) => assert(b.to_string() == "bin")
+    Err(e) => panic("Bundle/item.bin missing: " + e.message())
+  }
+
+  // 5. Type mismatch: /Ask claims FileIsDirectory = false for both, but /Upload has a directory as 2nd item
+  //    -> 400 Bad Request AND 1st regular file MUST NOT be published (atomic pre-flight reject)!
+  let cpio_bad = build_odc_cpio([
+    ("./should-not-land.txt", 33188L, "nope".to_bytes()),
+    ("./ActuallyDir", 16877L, Bytes::new(0)),
+    ("./ActuallyDir/inner.txt", 33188L, "in".to_bytes()),
+  ])
+  let ask5 = make_ask_bplist_ex("tid-dir-5", [
+    ("should-not-land.txt", "should-not-land.txt", 4L, false),
+    ("ActuallyDir", "ActuallyDir", 2L, false),
+  ], [])
+  let c5 = ScriptedConn::new("fp-d", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask5.length().to_string() + "\r\n", ask5),
+    build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransferID: tid-dir-5\r\nContent-Length: " + cpio_bad.length().to_string() + "\r\n", cpio_bad),
+  ])
+  rx.handle_connection(c5.port(), accept_all, noop)
+  assert(str_contains(c5.output_string(), "HTTP/1.1 400 Bad Request"))
+  match fs_ops::lstat(recv_dir + "/should-not-land.txt") {
+    Err(fs_ops::FsError::NotFound) => ()
+    _ => panic("first regular file must NOT be published on manifest type mismatch")
+  }
+  match fs_ops::lstat(recv_dir + "/ActuallyDir") {
+    Err(fs_ops::FsError::NotFound) => ()
+    _ => panic("directory must NOT be created on manifest type mismatch")
+  }
+
+  // 6. Reverse type mismatch: /Ask claims FileIsDirectory = true, but /Upload has a regular file -> 400 & zero writes!
+  let cpio_bad2 = build_odc_cpio([("./FakeDir", 33188L, "not-a-dir".to_bytes())])
+  let ask6 = make_ask_bplist_ex("tid-dir-6", [("FakeDir", "FakeDir", 9L, true)], [])
+  let c6 = ScriptedConn::new("fp-d", [
+    build_http_req("POST", "/Ask", "Content-Length: " + ask6.length().to_string() + "\r\n", ask6),
+    build_http_req("POST", "/Upload", "Content-Type: application/x-cpio\r\nTransferID: tid-dir-6\r\nContent-Length: " + cpio_bad2.length().to_string() + "\r\n", cpio_bad2),
+  ])
+  rx.handle_connection(c6.port(), accept_all, noop)
+  assert(str_contains(c6.output_string(), "HTTP/1.1 400 Bad Request"))
+  match fs_ops::lstat(recv_dir + "/FakeDir") {
+    Err(fs_ops::FsError::NotFound) => ()
+    _ => panic("FakeDir must NOT be published on reverse type mismatch")
+  }
+
+  match fs_ops::read_dir(recv_dir + "/.comma-airdrop-work", false) {
+    Ok(entries) => assert(entries.length() == 0)
+    Err(_) => ()
+  }
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 14. P1-3: Identity reload refuses symlinks and corrupted files without overwriting ---
+
+test "identity reload rejects symlinks and corrupted files without overwriting" {
+  let root = make_test_dir("p1-3-id")
+  let clk = TestClock::new(120000L)
+  let rnd = TestRandom::new(1212L)
+  let good_dir = root + "/good"
+  let id = match load_or_create_identity(good_dir, "GoodNode", clk.port(), rnd.port()) {
+    Ok(v) => v
+    Err(e) => panic("create good identity failed: " + e.to_string())
+  }
+  let _ = id
+
+  // 1. Symlink cert.der inside id_dir -> MUST fail (O_NOFOLLOW) and NOT overwrite symlink.
+  let sym_dir = root + "/sym-file"
+  match fs_ops::mkdir_p(sym_dir, 448) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::symlink(good_dir + "/cert.der", sym_dir + "/cert.der", false) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::symlink(good_dir + "/key.x963", sym_dir + "/key.x963", false) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match load_or_create_identity(sym_dir, "SymNode", clk.port(), rnd.port()) {
+    Ok(_) => panic("symlink cert.der/key.x963 must be rejected")
+    Err(_) => ()
+  }
+  match fs_ops::lstat(sym_dir + "/cert.der") {
+    Ok(st) => match st.kind { fs_ops::FileKind::Link => () _ => panic("cert.der symlink overwritten") }
+    Err(e) => panic(e.message())
+  }
+
+  // 2. Symlink id_dir itself -> MUST fail.
+  let sym_root = root + "/sym-dir"
+  match fs_ops::symlink(good_dir, sym_root, true) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match load_or_create_identity(sym_root, "SymDir", clk.port(), rnd.port()) {
+    Ok(_) => panic("symlink id_dir must be rejected")
+    Err(_) => ()
+  }
+
+  // 3. Corrupted cert.der -> MUST fail and NOT silently regenerate/overwrite.
+  let bad_dir = root + "/corrupt"
+  match fs_ops::mkdir_p(bad_dir, 448) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::write_file_atomic(bad_dir + "/cert.der", "not-a-cert".to_bytes(), 384, false) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::write_file_atomic(bad_dir + "/key.x963", "not-a-key".to_bytes(), 384, false) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match load_or_create_identity(bad_dir, "BadNode", clk.port(), rnd.port()) {
+    Ok(_) => panic("corrupted identity must return error instead of regenerating")
+    Err(_) => ()
+  }
+  match fs_ops::read_file(bad_dir + "/cert.der", 1024L) {
+    Ok(b) => assert(b.to_string() == "not-a-cert")
+    Err(e) => panic(e.message())
+  }
+
+  // 4. Valid cert.der/key.x963 pair with 0644 permissions -> MUST fail and preserve both content and 0644 mode.
+  let perm_dir = root + "/bad-perm"
+  match fs_ops::mkdir_p(perm_dir, 448) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::write_atomic_under_nofollow(perm_dir, "cert.der", id.cert_der, 420) { // 0644
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::write_atomic_under_nofollow(perm_dir, "key.x963", id.x963_private_key, 420) { // 0644
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::chmod(perm_dir + "/cert.der", 420) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::chmod(perm_dir + "/key.x963", 420) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+  match load_or_create_identity(perm_dir, "PermNode", clk.port(), rnd.port()) {
+    Ok(_) => panic("0644 identity files must be rejected")
+    Err(_) => ()
+  }
+  match fs_ops::stat_under_nofollow(perm_dir, "cert.der") {
+    Ok(st) => assert((st.mode & 511) == 420)
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::stat_under_nofollow(perm_dir, "key.x963") {
+    Ok(st) => assert((st.mode & 511) == 420)
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::read_under_nofollow(perm_dir, "cert.der", 0L, 1048576L) {
+    Ok(r) => assert(bytes_eq(r.data, id.cert_der))
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::read_under_nofollow(perm_dir, "key.x963", 0L, 1048576L) {
+    Ok(r) => assert(bytes_eq(r.data, id.x963_private_key))
+    Err(e) => panic(e.message())
+  }
+  let _ = fs_ops::remove(root, true)
+}
+
+// --- 15. P1-4: Interleaved connections cannot consume a TransferID approval twice ---
+
+test "interleaved connections cannot consume a TransferID approval twice via same-conn fallback" {
+  let root = make_test_dir("p1-4-once")
+  let recv_dir = root + "/recv"
+  let clk = TestClock::new(130000L)
+  let rnd = TestRandom::new(1313L)
+  let ports = AirDropPorts::{ clock: clk.port(), random: rnd.port(), transport: dummy_transport() }
+  let rx = AirDropReceiver::new(ReceiverConfig::default("Comma", recv_dir, root + "/id"), ports)
+  let accept_all = fn(_o : Offer, _dl : Int64) -> ApprovalDecision { ApprovalDecision::Accept }
+  let noop = fn(_ev : ReceiverEvent) -> Unit { () }
+
+  let cpio_raw = build_odc_cpio([("./once.txt", 33188L, "only-once".to_bytes())])
+  let ask_body = make_ask_bplist("tid-interleaved", [("once.txt", "once.txt", 9L)], [])
+  let ask_req = build_http_req("POST", "/Ask", "Content-Length: " + ask_body.length().to_string() + "\r\n", ask_body)
+  let up_no_tid = build_http_req(
+    "POST",
+    "/Upload",
+    "Content-Type: application/x-cpio\r\nContent-Length: " + cpio_raw.length().to_string() + "\r\n",
+    cpio_raw,
+  )
+  let up_with_tid = build_http_req(
+    "POST",
+    "/Upload",
+    "Content-Type: application/x-cpio\r\nTransferID: tid-interleaved\r\nContent-Length: " + cpio_raw.length().to_string() + "\r\n",
+    cpio_raw,
+  )
+
+  // Conn A sends /Ask, then before Conn A's /Upload (without TransferID) is read,
+  // Conn B (same peer_cert_sha256) consumes `tid-interleaved` via /Upload WITH TransferID.
+  let conn_a_inner = ScriptedConn::new("fp-same", [ask_req, up_no_tid])
+  let conn_b_inner = ScriptedConn::new("fp-same", [up_with_tid])
+  let base_a = conn_a_inner.port()
+  let mut a_read_count = 0
+  let mut b_ran = false
+  let interleaved_a = ConnPort::{
+    peer_cert_sha256: base_a.peer_cert_sha256,
+    read: fn(max_bytes : Int, to_ms : Int64) -> Result[Bytes, AirDropError] {
+      a_read_count = a_read_count + 1
+      // After /Ask request is consumed (chunk 0), run Conn B before serving chunk 1 (/Upload).
+      if a_read_count == 2 && !b_ran {
+        b_ran = true
+        rx.handle_connection(conn_b_inner.port(), accept_all, noop)
+      }
+      (base_a.read)(max_bytes, to_ms)
+    },
+    write: base_a.write,
+    close: base_a.close,
+  }
+
+  rx.handle_connection(interleaved_a, accept_all, noop)
+  assert(b_ran)
+  // Conn B succeeded and consumed the approval.
+  assert(str_contains(conn_b_inner.output_string(), "HTTP/1.1 200 OK"))
+  // Conn A's /Upload (omitting TransferID) MUST be rejected with 403 Forbidden!
+  assert(str_contains(conn_a_inner.output_string(), "HTTP/1.1 403 Forbidden"))
+  // Only `once.txt` exists, NOT `once (1).txt`.
+  match fs_ops::lstat(recv_dir + "/once.txt") {
+    Ok(st) => match st.kind { fs_ops::FileKind::File => () _ => panic("once.txt not a file") }
+    Err(e) => panic(e.message())
+  }
+  match fs_ops::lstat(recv_dir + "/once (1).txt") {
+    Err(fs_ops::FsError::NotFound) => ()
+    _ => panic("approval was consumed twice!")
+  }
+  let _ = fs_ops::remove(root, true)
+}

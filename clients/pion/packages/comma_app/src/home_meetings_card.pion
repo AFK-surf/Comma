@@ -322,6 +322,39 @@ fn minutes_unit() -> String {
 }
 
 ///|
+/// Shared Meetings day/calendar memos computed once per Home column and reused across all Spaces.
+struct MeetingsData {
+  day : () -> MeetingsDay
+  calendar : () -> Bool
+  settled : () -> Bool
+}
+
+fn MeetingsData::new(v : view::View, m : comma_app_state::AppModel, request_people~ : Bool = true) -> MeetingsData {
+  // Ensure workspace contacts/people are loaded once per layout key when Home mounts so colleague avatars
+  // resolve even if the user never opens Settings or the People page (deduplicated across views).
+  if request_people {
+    let requested_key = signals::ref_new("")
+    v.reacts(fn() { (m.spaces_home.layout.get().key, m.settings_feed.get().people is None) }, fn(k : (String, Bool)) {
+      if k.0 == "" || !k.1 {
+        requested_key.v = ""
+      } else if requested_key.v != k.0 {
+        requested_key.v = k.0
+        act_do(m, comma_app_state::SettingsCmd::OpenArea("people"))
+      }
+    })
+  }
+  let day = v.memo_by(fn() {
+    let feed = m.recommendations.get()
+    let now = m.clock.get()
+    let events = m.upcoming_meetings.get().meetings
+    meetings_day(daily_meetings_with_upcoming(deck_routines(m), events, now, links=feed.summary_links, sources=feed.known_sources, most=meetings_most), events, now)
+  }, fn(a, b) { a == b })
+  let settled = v.memo_by(fn() { home_settled(m) }, fn(a, b) { a == b })
+  let calendar = v.memo_by(fn() { !settled() || day().slots.length() > 0 || home_has_calendar(m) }, fn(a, b) { a == b })
+  MeetingsData::{ day, calendar, settled }
+}
+
+///|
 /// What Home's Meetings card shows.
 struct MeetingsCard {
   f : Option[Frame]
@@ -334,24 +367,12 @@ struct MeetingsCard {
   static_preview : Bool
 }
 
-fn MeetingsCard::new(v : view::View, f : Frame, ink : SpaceInk) -> MeetingsCard {
-  let m = f.model
-  // Ensure workspace contacts/people are loaded when Home's Meetings card mounts so colleague avatars
-  // resolve even if the user never opens Settings or the People page.
-  v.reacts(fn() { (m.spaces_home.layout.get().key, m.settings_feed.get().people is None) }, fn(k : (String, Bool)) {
-    if k.0 != "" && k.1 {
-      act_do(m, comma_app_state::SettingsCmd::OpenArea("people"))
-    }
-  })
-  let day = v.memo_by(fn() {
-    let feed = m.recommendations.get()
-    let now = m.clock.get()
-    let events = m.upcoming_meetings.get().meetings
-    meetings_day(daily_meetings_with_upcoming(deck_routines(m), events, now, links=feed.summary_links, sources=feed.known_sources, most=meetings_most), events, now)
-  }, fn(a, b) { a == b })
-  let settled = v.memo_by(fn() { home_settled(m) }, fn(a, b) { a == b })
-  let calendar = v.memo_by(fn() { !settled() || day().slots.length() > 0 || home_has_calendar(m) }, fn(a, b) { a == b })
-  MeetingsCard::{ f: Some(f), model: m, ink, day, calendar, settled, static_preview: false }
+fn MeetingsCard::with_data(f : Frame, ink : SpaceInk, data : MeetingsData) -> MeetingsCard {
+  MeetingsCard::{ f: Some(f), model: f.model, ink, day: data.day, calendar: data.calendar, settled: data.settled, static_preview: false }
+}
+
+fn MeetingsCard::new(v : view::View, f : Frame, ink : SpaceInk, request_people~ : Bool = true) -> MeetingsCard {
+  MeetingsCard::with_data(f, ink, MeetingsData::new(v, f.model, request_people~))
 }
 
 ///|
@@ -741,14 +762,14 @@ fn MeetingsCard::none_left(self : MeetingsCard, v : view::View) -> Unit {
 ///|
 /// The card across the grid, `width` wide: the one ahead with the way in beside it, the rail with its hours, and the
 /// others by name. A press of its name opens the whole day (`open`).
-fn MeetingsCard::large(self : MeetingsCard, v : view::View, width : () -> Double, link : WidgetLinks, covered : () -> Double, open~ : () -> Unit) -> Unit {
+fn MeetingsCard::large(self : MeetingsCard, v : view::View, width : () -> Double, link : WidgetLinks, covered : () -> Double, open~ : () -> Unit, compact~ : Bool = false) -> Unit {
   v.switch_by(self.calendar, fn(c : view::View, connected : Bool) -> Unit {
     if !connected {
       self.connect(c, headed=true, covered~)
       return
     }
     let _ = c.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad)))
-    self.day_long(c, fn() { width() - 2.0 * widget_pad }, link, covered, meetings_rows, open~)
+    self.day_long(c, fn() { width() - 2.0 * widget_pad }, link, covered, if compact { 0 } else { meetings_rows }, open~, hours=!compact)
   })
 }
 
@@ -780,7 +801,7 @@ fn MeetingsCard::whole(self : MeetingsCard, v : view::View) -> Unit {
   self.day_long(v, fn() { width.get() }, links, fn() { 0.0 }, meetings_most)
 }
 
-fn MeetingsCard::day_long(self : MeetingsCard, v : view::View, width : () -> Double, link : WidgetLinks, covered : () -> Double, most : Int, open? : () -> Unit) -> Unit {
+fn MeetingsCard::day_long(self : MeetingsCard, v : view::View, width : () -> Double, link : WidgetLinks, covered : () -> Double, most : Int, open? : () -> Unit, hours~ : Bool = true) -> Unit {
   let head_open = if self.static_preview { None } else { open }
   widget_head(v, self.ink, fn(g : view::View) { self.calendar_mark(g, comma_tokens::space_xl) }, fn() { msg("home_daily_meetings") }, covered~, tail=fn(e) { widget_count(e, self.ink, fn() { (self.day)().slots.length() }) }, open?=head_open)
   v.switch_by(self.calendar, fn(c : view::View, connected : Bool) -> Unit {
@@ -789,19 +810,21 @@ fn MeetingsCard::day_long(self : MeetingsCard, v : view::View, width : () -> Dou
       self.connect(c, headed=false)
       return
     }
-    let _ = c.gap(view::Live::Is(comma_tokens::space_lg))
+    let _ = c.gap(view::Live::Is(if most == 0 { comma_tokens::space_md } else { comma_tokens::space_lg }))
     let _ = c.box(fn(h : view::View) -> Unit {
       h.switch_by(fn() { (self.day)().ahead() }, fn(h : view::View, s : Option[MeetingSlot]) -> Unit { match s { Some(s) => self.hero(h, s, link); None => self.none_left(h) } })
     })
     let _ = c.box(fn(r : view::View) -> Unit {
       let inset = widget_pad - widget_well_inset
       let _ = r.margin(view::Live::Is((-inset, 0.0, -inset, 0.0)))
-      self.rail_well(r, fn() { width() + 2.0 * inset }, true)
+      self.rail_well(r, fn() { width() + 2.0 * inset }, hours)
     })
-    c.show(fn() { (self.day)().rest(1).length() > 0 }, at_once=true, fn(list : view::View) -> Unit {
-      let _ = list.margin(view::Live::Is((0.0, -comma_tokens::space_xs, 0.0, -comma_tokens::space_xs)))
-      list.each(fn() { (self.day)().rest(most) }, fn(s : MeetingSlot) { s.meeting.id }, fn(r : view::View, s : signals::Signal[MeetingSlot]) -> Unit { self.row(r, s, link) }, at_once=true)
-    })
+    if most > 0 {
+      c.show(fn() { (self.day)().rest(1).length() > 0 }, at_once=true, fn(list : view::View) -> Unit {
+        let _ = list.margin(view::Live::Is((0.0, -comma_tokens::space_xs, 0.0, -comma_tokens::space_xs)))
+        list.each(fn() { (self.day)().rest(most) }, fn(s : MeetingSlot) { s.meeting.id }, fn(r : view::View, s : signals::Signal[MeetingSlot]) -> Unit { self.row(r, s, link) }, at_once=true)
+      })
+    }
   })
 }
 
@@ -1112,7 +1135,10 @@ fn MeetingsCard::connect(self : MeetingsCard, v : view::View, headed~ : Bool, co
   let words = fn() { msg("home_daily_meetings_connect") }
   let b = plain_button(v, words, fn() { calendar_connect_press(self.model, open) }, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
-    let _ = b.fill().radius(view::Live::Is(widget_corner))
+    let _ = b.radius(view::Live::Is(widget_corner))
+    if !headed {
+      let _ = b.fill()
+    }
     if headed {
       let _ = b.padding(view::Live::Is((widget_well_inset, widget_pad, widget_well_inset, widget_well_inset))).gap(view::Live::Is(comma_tokens::space_md))
       let _ = b.box(fn(h : view::View) -> Unit {
@@ -1122,12 +1148,11 @@ fn MeetingsCard::connect(self : MeetingsCard, v : view::View, headed~ : Bool, co
       })
       let _ = b.box(fn(w : view::View) -> Unit {
         let _ = w
-        .fill()
-        .min_height(view::Live::Is(Some(comma_ui::tw(24.0))))
+        .min_height(view::Live::Is(Some(comma_ui::tw(20.0))))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(comma_tokens::space_md))
-        .padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad)))
+        .padding(view::Live::Is((widget_pad, comma_tokens::space_md, widget_pad, comma_tokens::space_md)))
         widget_well(w, self.ink, lit=fn() { hand.shown(b) })
         calendar_flip_tile(w, self.ink, comma_ui::tw(10.0), active=!self.static_preview)
         let copy = words_node(w, words, widget_words_role, fn() { self.ink.primary() }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)

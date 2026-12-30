@@ -1,6 +1,6 @@
 // CLI entry point for the out-of-process 57-method Station black-box conformance harness.
 // Usage:
-//   node systems/station/test/blackbox/run.ts [--station-cmd "<cmd>"] [--out scoreboard.json] [--log run.log] [--only m1,m2] [--allow-unsupported] [--min-passed N] [--keep-tmp]
+//   node systems/station/test/blackbox/run.ts [--station-cmd "<cmd>"] [--process-echo-json <json>] [--out scoreboard.json] [--log run.log] [--only m1,m2] [--allow-unsupported] [--min-passed N] [--keep-tmp]
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -43,6 +43,7 @@ const MANIFEST_PATH = join(HERE, "manifest.json");
 
 type CliArgs = {
   stationCmd?: string;
+  processEcho?: ScenarioContext["processEcho"];
   outPath?: string;
   logPath?: string;
   onlyRaw?: string;
@@ -60,6 +61,14 @@ function parseCli(argv: string[]): CliArgs {
       out.stationCmd = argv[++i];
     } else if (arg.startsWith("--station-cmd=")) {
       out.stationCmd = arg.slice("--station-cmd=".length);
+    } else if (arg === "--process-echo-json" || arg.startsWith("--process-echo-json=")) {
+      const raw = arg === "--process-echo-json" ? argv[++i] : arg.slice("--process-echo-json=".length);
+      const echo = JSON.parse(raw ?? "null");
+      if (typeof echo?.command !== "string" || !echo.command.trim() ||
+          !Array.isArray(echo.args) || !echo.args.every((v: unknown) => typeof v === "string")) {
+        throw new Error("--process-echo-json requires a non-empty command and string[] args");
+      }
+      out.processEcho = { command: echo.command, args: echo.args };
     } else if (arg === "--out") {
       out.outPath = argv[++i];
     } else if (arg.startsWith("--out=")) {
@@ -97,7 +106,7 @@ function parseCli(argv: string[]): CliArgs {
       out.keepTmp = true;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node systems/station/test/blackbox/run.ts [--station-cmd '<cmd>'] [--out scoreboard.json] [--log run.log] [--only m1,m2] [--allow-unsupported] [--min-passed N] [--keep-tmp]",
+        "Usage: node systems/station/test/blackbox/run.ts [--station-cmd '<cmd>'] [--process-echo-json <json>] [--out scoreboard.json] [--log run.log] [--only m1,m2] [--allow-unsupported] [--min-passed N] [--keep-tmp]",
       );
       process.exit(0);
     } else {
@@ -827,6 +836,7 @@ async function main(): Promise<void> {
 
     const specByMethod = new Map(manifest.methods.map((m) => [m.method, m]));
     const ctx: ScenarioContext = {
+      processEcho: cli.processEcho,
       desktop: desktopConn ?? unavailableConn("desktop_instance"),
       workload: workloadConn ?? unavailableConn("workload"),
       scoped: scopedConn ?? unavailableConn("scoped_readonly"),

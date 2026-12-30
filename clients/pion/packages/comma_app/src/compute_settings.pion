@@ -1,10 +1,10 @@
-// This Mac's compute environment in Settings › Devices (ComputeSettingsView.tsx, computeNodeCard.ts,
-// useHostMaintenanceCategory.tsx): the desktop host's state (comma_desktop compute_node.pion) read through a
-// `ComputePort`, one card for it (one state, one reason, at most one action), and its two screens: Home (the sandbox's
-// row, its storage, Sandbox settings and Disconnect) and Sandbox settings (storage, maintenance and recovery,
-// diagnostics). A computer that cannot host one says nothing in the desktop app; the browser says where it runs. Every
-// action carries what the person saw when they asked (the binding, the maintenance request), and the host refuses it
-// once that changed.
+// This Mac's managed local sandbox in Settings › Devices: one single-row card isomorphic to Coding Agents › Codex.
+// No secondary maintenance page, no recovery subpage, no shared Host warnings, and at most one action per state:
+//   - Disabled:  description + [Enable]
+//   - Preparing: spinner + "Downloading sandbox image XX%" + thin progress bar (no button)
+//   - Migrating: spinner + "Updating local sandbox, reconnecting automatically once done" (no button)
+//   - Ready:     green dot "Running" + "Used X GB" + [Clear cache]
+//   - Error:     warning icon + human-readable reason + [Retry]
 
 import "comma_i18n"
 import "comma_tokens"
@@ -13,602 +13,263 @@ import "paint"
 import "signals"
 import "view"
 
-/// A Host maintenance request as the host projects its receipt (HostMaintenanceState.operation).
+///|
+/// The five states of the local sandbox card.
 #derive(Eq)
-pub struct ComputeOperation {
-  pub request_id : String
-  pub action : String // "update" | "reinstall" | "uninstall"
-  pub data_policy : String // "preserve" | "reset"
-  pub phase : String // "preparing" | "stopping" | "removing" | "installing" | "checking" | "completed" | "failed"
-  pub outcome : String // "pending" | "failed" | "succeeded"
-  pub failed_phase : String
-  pub failure_code : String
-  pub can_resume : Bool
-  pub problem : String
+pub enum LocalSandboxStatus {
+  Disabled
+  Preparing
+  Migrating
+  Ready
+  Error
 }
 
-/// The Agent VMM Host on this Mac (HostMaintenanceState).
+///|
+/// The desktop host's published local sandbox state.
 #derive(Eq)
-pub struct HostMaintenanceState {
-  pub installation : String // "installed" | "not_installed" | "unreadable"
-  pub installed_release_id : String
-  pub selected_release_id : String
-  pub update_available : Bool
-  pub operation : Option[ComputeOperation]
-  pub record_unreadable : Bool
-  pub force_recovery_recommended : Bool
-  pub preparation_phase : String
-}
-
-/// This Mac's compute node as the host publishes it (ComputeNodeState): its status, what blocks it, the action.
-#derive(Eq)
-pub struct ComputeNodeState {
-  pub revision : Int
-  pub status : String
+pub struct LocalSandboxState {
+  pub status : LocalSandboxStatus
   pub eligible : Bool
-  pub problem : String
-  pub problem_detail : String
-  pub primary_action : String // "continue" | "remove" | "recover" | "update_host" | "check_status" | ""
-  pub request_kind : String // "configure" | "drain" | "remove" | "repair" | "rebuild" | "recover" | ""
-  pub deadline_at : Int64
-  pub binding_workspace_id : String
-  pub binding_registration_id : String
-  // (the binding's revision and the session it was read under: what a confirmed action is checked against)
-  pub binding_revision : Int
-  pub confirmation_id : String
-  pub observed_at : Int64
-  pub facets : String // "connection, admission, readiness, work: activity"
-  pub disk_required_bytes : Int64
-}
-
-/// What a sandbox's used space holds (LocalComputeOverview.disk's breakdown) as decimal byte counts, and when it was
-/// measured.
-#derive(Eq)
-pub struct ComputeDiskParts {
-  pub image_runtime : String
-  pub build_cache : String
-  pub private_data : String
-  pub other : String
-  pub sampled_at : Int64
-}
-
-/// The sandbox's disk (LocalComputeOverview.disk) as decimal byte counts, when it was read, and whether this read is;
-/// `parts`: what it holds, None where the read gave no whole breakdown.
-#derive(Eq)
-pub struct ComputeDisk {
-  pub used_bytes : String
-  pub capacity_bytes : String
-  pub collected_at : Int64
-  pub fresh : Bool
-  pub parts : Option[ComputeDiskParts]
+  pub download_percent : Int
+  pub used_bytes : Int64
+  pub error_reason : String
 }
 
 ///|
-/// The binding a person confirmed an action on (ComputeNodeExpectedBinding): what the page showed when they asked.
-#derive(Eq)
-pub struct ComputeExpectedBinding {
-  pub workspace_id : String
-  pub registration_id : String
-  pub binding_revision : Int
-  pub confirmation_id : String
-}
-
-///|
-/// One action the page asks of the host: its id (a card's `enable`, `retry`, `remove`, `recover`, `update_host`,
-/// `resume_maintenance`, `reinstall_reset`, `force_recovery`, `check_status`; a maintenance `uninstall_reset`,
-/// `repair`, `refresh_maintenance`; `desktop_app`), the binding shown when it was asked (None while unbound) and the
-/// maintenance request shown ("" for none).
-#derive(Eq)
-pub struct ComputeAction {
-  pub id : String
-  // (the workspace the page showed: the one Enable binds while nothing is bound)
-  pub workspace_id : String
-  pub expected : Option[ComputeExpectedBinding]
-  pub maintenance_request : String
-  // (that request's outcome as shown: a request that went on since is not the one confirmed)
-  pub maintenance_outcome : String
-}
-
-///|
-/// The binding a state shows, as an action confirmed on it expects it (useComputeSettingsController `openConfirm`).
-pub fn expected_binding(s : Option[ComputeNodeState]) -> Option[ComputeExpectedBinding] {
-  match s {
-    Some(x) if x.binding_workspace_id != "" =>
-    Some(ComputeExpectedBinding::{ workspace_id: x.binding_workspace_id, registration_id: x.binding_registration_id, binding_revision: x.binding_revision, confirmation_id: x.confirmation_id })
-    _ => None
+/// Default disabled state for an eligible desktop host.
+pub fn local_sandbox_disabled(eligible~ : Bool = true) -> LocalSandboxState {
+  LocalSandboxState::{
+    status: LocalSandboxStatus::Disabled,
+    eligible,
+    download_percent: 0,
+    used_bytes: 0L,
+    error_reason: "",
   }
 }
 
-/// What the desktop host gives the page: its state as signals, and `run` for a card or maintenance action's id.
+///|
+/// What the desktop host gives Settings › Devices for this Mac's local sandbox.
 pub struct ComputePort {
-  pub node : signals::Signal[Option[ComputeNodeState]]
-  pub maintenance : signals::Signal[Option[HostMaintenanceState]]
-  pub disk : signals::Signal[Option[ComputeDisk]]
-  // (a node request or a maintenance request this client sent is under way; the maintenance state's last read failed)
-  pub node_pending : signals::Signal[Bool]
-  pub maintenance_pending : signals::Signal[Bool]
-  pub maintenance_unread : signals::Signal[Bool]
-  pub error : signals::Signal[String]
-  // (the host has no compute node to show now: signed out, or a computer that cannot host one; the page shows no
-  // sandbox and closes its settings)
+  pub state : signals::Signal[LocalSandboxState]
+  pub pending : signals::Signal[Bool]
   pub hidden : signals::Signal[Bool]
-  // (its state for this account is not read yet: what the page offers waits for it)
-  pub loading : signals::Signal[Bool]
-  // (the app runs here: in the browser the card sends the person to the desktop app; `available`: the host has a
-  // compute node at all)
   pub desktop : Bool
-  pub available : Bool
-  pub force_available : Bool
-  pub workspace : String
-  // (the workspace the page acts on and names: the bound one, else the one the app works in; "" none: Enable is held)
-  pub workspace_id : String
-  pub can_manage : Bool
-  pub read_only : Bool
-  pub run : (ComputeAction) -> Unit
-  // (read the node, the maintenance and the disk again: this Mac's page opened, or the window came back)
+  pub enable : () -> Unit
+  pub disable : () -> Unit
+  pub clear_cache : () -> Unit
+  pub retry : () -> Unit
   pub refresh : () -> Unit
 }
-
-///|
-/// An earlier connection the account may take back (ComputeRecoveryCandidates' row): its key, label and workspace.
-#derive(Eq)
-pub struct ComputeRecoveryCandidate {
-  pub key : String
-  pub label : String
-  pub workspace_id : String
-}
-
-///|
-/// One page of a workspace's candidates: the confirmation they were offered under, the account's email, the next cursor.
-#derive(Eq)
-pub struct ComputeRecoveryPage {
-  pub workspace_id : String
-  pub confirmation_id : String
-  pub account : String
-  pub candidates : ImmArray[ComputeRecoveryCandidate]
-  pub next_cursor : String
-  pub first : Bool
-}
-
-///|
-/// Recovery while unbound (useComputeRecoverySection.tsx) from the desktop host: the page, the choice, what is under
-/// way, its failure, `discover` (workspace, cursor), `recover` (key, confirmation) and `forget` (the workspace changed:
-/// all of it let go).
-pub struct ComputeRecoveryPort {
-  pub page : signals::Signal[Option[ComputeRecoveryPage]]
-  pub pick : signals::Signal[String]
-  pub pending : signals::Signal[Bool]
-  pub error : signals::Signal[String]
-  pub discover : (String, String) -> Unit
-  pub recover : (String, String) -> Unit
-  pub forget : () -> Unit
-}
-
-// --- The host's port and the confirmations ------------------------------------------------------------------------
 
 let compute_port_ref : signals::Ref[Option[ComputePort]] = signals::ref_new(None)
 let compute_port_rev : signals::Signal[Int] = signals::signal(0)
 
 ///|
-/// Install or clear the desktop host's compute node (comma_desktop compute_node_host.pion): this Mac's device page shows
-/// its sandbox only while one is installed.
+/// Install or clear the desktop host's local sandbox port.
 pub fn set_compute_port(port : Option[ComputePort]) -> Unit {
   compute_port_ref.v = port
   compute_port_rev.set(signals::untracked(fn() { compute_port_rev.get() }) + 1)
 }
 
 ///|
-/// The host's compute node, if installed (tracked: what reads it is made again as it is installed or cleared).
+/// The host's local sandbox port, if installed (reactive to port swaps).
 pub fn compute_port() -> Option[ComputePort] {
   let _ = compute_port_rev.get()
   compute_port_ref.v
 }
 
-let compute_recovery_ref : signals::Ref[Option[ComputeRecoveryPort]] = signals::ref_new(None)
-
 ///|
-/// Install or clear the desktop host's recovery while unbound.
-pub fn set_compute_recovery_port(port : Option[ComputeRecoveryPort]) -> Unit {
-  compute_recovery_ref.v = port
-  compute_port_rev.set(signals::untracked(fn() { compute_port_rev.get() }) + 1)
-}
-
-///|
-/// The host's recovery, if installed (tracked as `compute_port` is).
-pub fn compute_recovery_port() -> Option[ComputeRecoveryPort] {
-  let _ = compute_port_rev.get()
-  compute_recovery_ref.v
-}
-
-// (recovery's screen open over Sandbox settings: ComputeSettingsView's `authorization` screen; one more each time a
-// recovery went through (the page goes back to the overview); and the workspace recovery was asked for)
-let compute_recovery_screen : signals::Signal[Bool] = signals::signal(false)
-let compute_recovery_exit : signals::Signal[Int] = signals::signal(0)
-let compute_recovery_ws : signals::Ref[String] = signals::ref_new("")
-
-///|
-/// Recovery's screen is put away (another session or account); `exit`: a recovery went through, and the page goes
-/// back to the overview (useComputeRecoverySection `onRecovered`).
-pub fn compute_recovery_closed(exit : Bool) -> Unit {
-  compute_recovery_ws.v = ""
-  comma_ui::cause(fn() {
-    compute_recovery_screen.set(false)
-    if exit { compute_recovery_exit.set(signals::untracked(fn() { compute_recovery_exit.get() }) + 1) }
-  })
-}
-
-///|
-/// Recovery is put away by the page: its screen closed and what it found, chose or asked let go (its ticket too, so a
-/// late answer never comes back): leaving it, opening Sandbox settings, another workspace or Devices made again.
-pub fn compute_recovery_forget() -> Unit {
-  let asked = compute_recovery_ws.v != "" || signals::untracked(fn() { compute_recovery_screen.get() })
-  compute_recovery_ws.v = ""
-  comma_ui::cause(fn() { compute_recovery_screen.set(false) })
-  match compute_recovery_ref.v { Some(r) if asked => (r.forget)(); _ => () }
-}
-
-// (the page now acts on another workspace than recovery was asked for: what it found, chose or asked is let go, as the
-// section's reset on `workspaceId` does)
-fn compute_recovery_follow(port : ComputePort) -> Unit {
-  let ws = compute_recovery_ws.v
-  match compute_recovery_ref.v {
-    Some(r) if ws != "" && ws != port.workspace_id => {
-      compute_recovery_ws.v = ""
-      (r.forget)()
-    }
-    _ => ()
+/// Formats a non-negative byte count as a compact decimal size ("0 B", "512 KB", "1.8 GB").
+pub fn format_sandbox_bytes(bytes : Int64) -> String {
+  if bytes <= 0L {
+    return "0 B"
+  }
+  let kb = 1000L
+  let mb = 1000L * 1000L
+  let gb = 1000L * 1000L * 1000L
+  if bytes >= gb {
+    let tenths = (bytes * 10L + gb / 2L) / gb
+    let whole = tenths / 10L
+    let frac = tenths % 10L
+    if frac == 0L { whole.to_string() + " GB" } else { whole.to_string() + "." + frac.to_string() + " GB" }
+  } else if bytes >= mb {
+    let tenths = (bytes * 10L + mb / 2L) / mb
+    let whole = tenths / 10L
+    let frac = tenths % 10L
+    if frac == 0L { whole.to_string() + " MB" } else { whole.to_string() + "." + frac.to_string() + " MB" }
+  } else if bytes >= kb {
+    let whole = (bytes + kb / 2L) / kb
+    whole.to_string() + " KB"
+  } else {
+    bytes.to_string() + " B"
   }
 }
 
 ///|
-/// What an action waits on before it goes (useComputeSettingsController's `nodeOverlay` and `repairConfirm`, and Main's
-/// `confirmHostMaintenance` for a destructive maintenance request): its title, what it does, its action's words, and
-/// whether that action deletes data.
-#derive(Eq)
-pub struct ComputeConfirm {
-  pub title : String
-  pub detail : String
-  pub action : String
-  pub destructive : Bool
-}
-
-///|
-/// The confirmation `id` needs (None: it goes at once): Disconnect and a bound Recover name the workspace they act on;
-/// Restart and repair, a reset, an uninstall that deletes data and Force recovery say what they remove.
-pub fn compute_confirm_of(id : String, bound : Bool, workspace : String) -> Option[ComputeConfirm] {
-  let target = msg("compute_target", args=[("workspace", workspace)])
-  let c = fn(title : String, detail : String, action : String, destructive : Bool) { Some(ComputeConfirm::{ title, detail, action, destructive }) }
-  match id {
-    "remove" => c(msg("settings_compute_node_remove"), target + " " + msg("compute_remove_confirm"), msg("settings_compute_node_remove"), false)
-    "recover" if bound => c(msg("compute_recovery_title"), target + " " + msg("compute_recovery_explanation"), msg("compute_recovery_title"), false)
-    "repair" => c(msg("compute_sandbox_repair_title"), msg("compute_sandbox_repair_confirm"), msg("compute_sandbox_repair_confirm_action"), false)
-    "reinstall_reset" => c(msg("compute_maintenance_confirm_reset_title"), msg("compute_maintenance_confirm_reset_detail"), msg("compute_maintenance_confirm_reset_action"), true)
-    "uninstall_reset" => c(msg("compute_maintenance_confirm_uninstall_reset_title"), msg("compute_maintenance_confirm_uninstall_reset_detail"), msg("compute_maintenance_confirm_uninstall_reset_action"), true)
-    "force_recovery" => c(msg("compute_maintenance_confirm_force_title"), msg("compute_maintenance_confirm_force_detail"), msg("compute_maintenance_force_action"), true)
-    _ => None
-  }
-}
-
-// (a confirmed reset, data-deleting uninstall or Force recovery takes over a maintenance request under way)
-fn compute_takes_over(id : String) -> Bool {
-  id == "reinstall_reset" || id == "uninstall_reset" || id == "force_recovery"
-}
-
-// (the action waiting on its confirmation, and the port it goes to once confirmed)
-let compute_asked : signals::Signal[Option[(ComputeConfirm, ComputeAction)]] = signals::signal(None)
-let compute_asked_to : signals::Ref[Option[ComputePort]] = signals::ref_new(None)
-
-///|
-/// The action waiting on its confirmation, if any.
-pub fn compute_waiting() -> Option[(ComputeConfirm, ComputeAction)] {
-  compute_asked.get()
-}
-
-// (an action as the person asked it: one that needs a confirmation waits on it; the rest go to the host at once)
-fn compute_request(port : ComputePort, ask : ComputeAction) -> Unit {
-  // (nothing is asked before this account's state was read)
-  if ask.id != "desktop_app" && signals::untracked(fn() { port.loading.get() }) {
-    return
-  }
-  let bound = match ask.expected { Some(_) => true; None => false }
-  match compute_confirm_of(ask.id, bound, port.workspace) {
-    Some(c) => {
-      compute_asked_to.v = Some(port)
-      comma_ui::cause(fn() { compute_asked.set(Some((c, ask))) })
-    }
-    None => (port.run)(ask)
-  }
-}
-
-///|
-/// The person confirmed: the action waiting goes to the host once, as it was asked (the binding and the maintenance
-/// request it was shown, which the host checks again); a second press finds nothing waiting.
-pub fn compute_confirmed() -> Unit {
-  let asked = signals::untracked(fn() { compute_asked.get() })
-  let port = compute_asked_to.v
-  comma_ui::cause(fn() { compute_asked.set(None) })
-  compute_asked_to.v = None
-  match (asked, port) {
-    // (only while the page still shows what it was asked on: the binding and the maintenance request)
-    (Some((_, ask)), Some(p)) => {
-      let now = compute_ask(p, ask.id)
-      if now.expected == ask.expected && now.maintenance_request == ask.maintenance_request && now.maintenance_outcome == ask.maintenance_outcome && !signals::untracked(fn() { p.hidden.get() }) {
-        (p.run)(ask)
-      }
-    }
-    _ => ()
-  }
-}
-
-///|
-/// The person put the confirmation away: nothing goes.
-pub fn compute_dismissed() -> Unit {
-  compute_asked_to.v = None
-  comma_ui::cause(fn() { compute_asked.set(None) })
-}
-
-///|
-/// The confirmations over Settings: Cancel and the action (held while the host runs one of this computer's requests),
-/// put away when what it was asked on changed (the binding, the session, a maintenance request starting), as the
-/// controller's reset does.
-pub fn compute_dialogs(layer : comma_ui::Layer) -> Unit {
-  let open = signals::signal(false)
-  // (what it asks, kept while it leaves: confirmed or put away, it fades out as it was, its words never emptied nor its
-  // action's colour changed)
-  let last : signals::Signal[ComputeConfirm] = signals::signal(ComputeConfirm::{ title: "", detail: "", action: "", destructive: false })
-  let _ = layer.node().reacts(fn() { compute_asked.get() }, fn(now : Option[(ComputeConfirm, ComputeAction)]) -> Unit {
-    match now {
-      Some((c, _)) => last.set(c)
-      None => ()
-    }
-  })
-  let conf = fn() -> ComputeConfirm { last.get() }
-  // (a confirmed reset, uninstall or Force recovery may take over a maintenance request under way)
-  let pending = fn() -> Bool {
-    let over = match compute_asked.get() { Some((_, a)) => compute_takes_over(a.id); None => false }
-    match compute_port() {
-      Some(p) => p.node_pending.get() || (p.maintenance_pending.get() && !over)
-      None => true
-    }
-  }
-  let _ = layer.node().reacts(fn() { compute_asked.get().is_some() }, fn(on : Bool) -> Unit { open.set(on) })
-  let _ = layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-    if !on && signals::untracked(fn() { compute_asked.get() }).is_some() {
-      compute_dismissed()
-    }
-  }, at_start=false)
-  let _ = layer.node().reacts(fn() {
-    match compute_port() {
-      Some(p) => (expected_binding(p.node.get()), p.maintenance_pending.get(), match p.maintenance.get() { Some(h) => match h.operation { Some(o) => o.request_id + "\n" + o.outcome; None => "" }; None => "" })
-      None => (None, false, "")
-    }
-  }, fn(_k : (Option[ComputeExpectedBinding], Bool, String)) -> Unit {
-    if signals::untracked(fn() { compute_asked.get() }).is_some() {
-      compute_dismissed()
-    }
-  }, at_start=false)
-  comma_ui::dialog_node(layer, open, fn() { conf().title }, description=fn() { conf().detail }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { compute_dismissed() })
-    a.switch_by(fn() { conf().destructive }, fn(x : view::View, destructive : Bool) -> Unit {
-      let _ = comma_ui::dialog_action_node(x, fn() { conf().action }, fn() {
-        if !signals::untracked(pending) {
-          compute_confirmed()
-        }
-      }, hierarchy=if destructive { comma_ui::Hierarchy::Destructive } else { comma_ui::Hierarchy::Primary }, disabled=pending)
-    })
-  })
-}
-
-/// One card (ComputeCard): its kind ("not_enabled" | "preparing" | "available" | "attention"), badge, reason, actions.
-#derive(Eq)
-pub struct ComputeCard {
-  pub kind : String
-  pub label : String
-  pub reason : String
-  pub actions : Array[(String, String)]
-  pub notice : String
-  pub show_reason : Bool
-  pub deadline_at : Int64
-}
-
-// (useComputeNode.ts computeProblemMessage: a problem to its words)
-fn compute_problem_message(problem : String, s : ComputeNodeState) -> String {
-  match problem {
-    "setup_unknown" | "setup_failed" | "connection_failed" | "operation_unknown" | "continuation_paused" => msg("compute_" + problem)
-    "authorization_attention" => msg("compute_authorization_problem")
-    "request_blocked" => msg("compute_request_blocked")
-    "remote_revocation_unconfirmed" => msg("compute_local_removed")
-    "registration_revoked" => msg("compute_problem_registration_invalid")
-    "insufficient_disk" => {
-      let gib = 1073741824L
-      let gb = (s.disk_required_bytes + gib - 1L) / gib
-      msg("compute_problem_insufficient_disk", args=[("gb", if gb > 0L { gb.to_string() } else { "?" })])
-    }
-    _ => msg_or("compute_problem_" + problem, msg("compute_setup_unknown"))
-  }
-}
-
-// (actions that change the workspace connection need its management)
-fn workspace_action(id : String) -> Bool {
-  id == "enable" || id == "retry" || id == "remove" || id == "recover"
-}
-
-fn card_of(kind : String, label : String, reason : String, actions : Array[(String, String)]) -> ComputeCard {
-  ComputeCard::{ kind, label, reason, actions, notice: "", show_reason: false, deadline_at: 0L }
-}
-
-fn attention_card(reason : String, primary : Option[(String, String)]) -> ComputeCard {
-  card_of("attention", msg("compute_attention"), reason, match primary { Some(a) => [a]; None => [] })
-}
-
-/// Continuing this failed request cannot help: only a confirmed reinstall on empty data moves on.
-pub fn maintenance_needs_reset(op : ComputeOperation) -> Bool {
-  op.outcome == "failed" && (op.failure_code == "host_start_failed" || op.failure_code == "target_older_than_data")
-}
-
-/// The reinstall action of an absent Host; it names kept data only while the last request left some.
-pub fn reinstall_label(op : Option[ComputeOperation]) -> String {
-  match op {
-    Some(o) if o.action == "uninstall" && o.data_policy == "reset" && o.outcome == "succeeded" => msg("compute_maintenance_action_install")
-    _ => msg("compute_maintenance_action_reinstall")
-  }
-}
-
-/// Why a maintenance request failed and what the person does next; never the native message (it can hold paths).
-pub fn maintenance_failure_reason(op : ComputeOperation) -> String {
-  match op.failure_code {
-    "confirmation_required" | "maintenance_rejected" | "outcome_unknown" => return msg("compute_maintenance_" + op.failure_code)
-    "host_start_failed" => return msg("compute_reason_host_start_failed")
-    "target_older_than_data" => return msg("compute_problem_target_older_than_data")
-    _ => ()
-  }
-  let reason = match op.failed_phase {
-    "stopping" | "installing" | "removing" | "checking" => msg("compute_maintenance_failed_" + op.failed_phase)
-    _ => msg("compute_maintenance_failed_preparing")
-  }
-  if op.can_resume { msg("compute_maintenance_retry_hint", args=[("reason", reason)]) } else { reason }
-}
-
-/// Why Force recovery is offered for a stuck request.
-pub fn force_recovery_reason(op : ComputeOperation) -> String {
-  if op.action == "uninstall" { msg("compute_maintenance_force_uninstall_blocked") } else { msg("compute_maintenance_force_reset_blocked") }
-}
-
-/// The node and maintenance as one card (computeNodeCard); a reader keeps only the local actions.
-pub fn compute_node_card(
-  state : Option[ComputeNodeState],
-  maintenance : Option[HostMaintenanceState],
-  m_title : String,
-  workspace : String,
-  m_pending~ : Bool = false,
-  force_available~ : Bool = false,
-  can_manage~ : Bool = true,
-  read_only~ : Bool = false,
-) -> ComputeCard {
-  let card = describe_card(state, maintenance, m_title, workspace, m_pending, force_available)
-  if can_manage { return card }
-  let kept : Array[(String, String)] = []
-  for a in card.actions {
-    if !workspace_action(a.0) { kept.push(a) }
-  }
-  if kept.length() == card.actions.length() { return card }
-  { ..card, reason: if read_only && card.kind != "attention" { msg("compute_ui_readonly") } else { card.reason }, actions: kept }
-}
-
-fn describe_card(state : Option[ComputeNodeState], mt : Option[HostMaintenanceState], m_title : String, workspace : String, m_pending : Bool, force_available : Bool) -> ComputeCard {
-  let op = match mt { Some(h) => h.operation; None => None }
-  let installation = match mt { Some(h) => h.installation; None => "" }
-  match (mt, op) {
-    (Some(h), Some(o)) if force_available && !m_pending && h.force_recovery_recommended && o.outcome == "failed" =>
-    return { ..attention_card(force_recovery_reason(o), Some(("force_recovery", msg("compute_maintenance_force_action")))), notice: maintenance_failure_reason(o) }
-    (Some(h), _) if h.record_unreadable => return attention_card(msg("compute_reason_record_unreadable"), Some(("check_status", msg("compute_check_status"))))
-    (_, Some(o)) if !m_pending && o.outcome == "failed" =>
-    return attention_card(maintenance_failure_reason(o), if maintenance_needs_reset(o) {
-      Some(("reinstall_reset", msg("compute_maintenance_action_reinstall_reset")))
-    } else if o.can_resume {
-      Some(("resume_maintenance", msg("compute_maintenance_continue")))
-    } else {
-      None
-    })
-    _ => ()
-  }
-  // (a request in flight or a receipt Main has not finished)
-  let active = m_pending || (match op { Some(o) => o.outcome != "succeeded"; None => false })
-  if active { return card_of("preparing", msg("compute_preparing"), m_title, []) }
-  let s = match state {
-    Some(s) => s
-    None => return card_of("preparing", msg("compute_preparing"), msg("compute_loading"), [])
-  }
-  // (the person uninstalled Agent VMM: nothing is wrong, and reinstalling it brings back the saved setup)
-  if s.status == "action_required" && s.problem == "host_uninstalled" && installation == "not_installed" {
-    return { ..card_of("not_enabled", msg("compute_host_uninstalled"), msg("compute_host_uninstalled_note"), [("update_host", reinstall_label(op))]), show_reason: true }
-  }
-  match s.status {
-    "action_required" => {
-      let label = match s.primary_action {
-        "continue" => if s.request_kind == "remove" { msg("compute_continue_remove") } else if s.request_kind == "drain" { msg("compute_continue_stop") } else { msg("compute_continue_enable") }
-        "remove" => msg("compute_finish_remove")
-        "recover" => msg("compute_recovery_title")
-        "update_host" => if installation == "not_installed" { reinstall_label(op) } else { msg("compute_maintenance_update") }
-        _ => msg("compute_check_status")
-      }
-      attention_card(if s.problem != "" { compute_problem_message(s.problem, s) } else { msg("compute_attention_note") }, if s.primary_action == "" {
-        None
-      } else {
-        Some((if s.primary_action == "continue" { "retry" } else { s.primary_action }, label))
-      })
-    }
-    "processing" => {
-      let reason = if s.request_kind == "remove" { msg("compute_removing") } else if s.request_kind == "drain" { msg("compute_stopping") } else { msg("compute_preparing_note") }
-      { ..card_of("preparing", msg("compute_preparing"), reason, []), deadline_at: s.deadline_at }
-    }
-    "ready" => card_of("available", msg("compute_available"), msg("compute_available_note", args=[("workspace", workspace)]), [])
-    _ => card_of("not_enabled", msg("compute_not_enabled"), msg("compute_not_enabled_note", args=[("workspace", workspace)]), [("enable", msg("compute_enable"))])
-  }
-}
-
-/// What the maintenance section's title says (useHostMaintenanceCategory.tsx `title`).
-pub fn maintenance_title(h : Option[HostMaintenanceState], pending : Bool, unread : Bool, update_required~ : Bool = false) -> String {
-  if unread { return msg("compute_maintenance_unknown") }
-  let op = match h { Some(x) => x.operation; None => None }
-  let needs_install = match h { Some(x) => x.installation == "not_installed"; None => false }
-  match op {
-    Some(o) if o.outcome != "succeeded" => {
-      let failed = o.outcome == "failed"
-      if pending && failed { return msg("compute_maintenance_preparing") }
-      if failed { return msg("compute_maintenance_failed") }
-      if o.action == "update" && o.outcome == "pending" { return msg("compute_sandbox_updating") }
-      match o.phase {
-        "preparing" => match h { Some(x) if x.preparation_phase == "downloading" || x.preparation_phase == "extracting" || x.preparation_phase == "building" => msg("compute_maintenance_" + x.preparation_phase); _ => msg("compute_maintenance_preparing") }
-        "stopping" | "installing" | "removing" | "checking" => msg("compute_maintenance_" + o.phase)
-        _ => msg("compute_maintenance_completed")
-      }
-    }
-    _ if pending => msg("compute_maintenance_preparing")
-    Some(o) if needs_install && o.action == "uninstall" =>
-    if o.data_policy == "reset" { msg("compute_maintenance_uninstalled_reset") } else { msg("compute_maintenance_uninstalled_preserve") }
-    _ if needs_install => msg("compute_maintenance_not_installed")
-    _ if update_required || (match h { Some(x) => x.update_available; None => false }) => msg("compute_ui_update_available")
-    _ => match h { Some(x) if x.installation == "installed" => msg("compute_maintenance_installed"); _ => msg("compute_maintenance_unknown") }
-  }
-}
-
-/// A decimal byte count in binary units, one decimal at most (formatComputeBytes: "12.3 GiB"); "—" for anything
-/// that is not a canonical unsigned 64-bit count (empty, a sign, leading zeros, over 18446744073709551615).
+/// Formats a decimal string byte count for Shell policy rows (compat helper).
 pub fn format_compute_bytes(raw : String) -> String {
-  let n = raw.length()
-  if n == 0 || n > 20 || (n > 1 && raw.code_unit_at(0) == 0x30) || (n == 20 && raw > "18446744073709551615") {
+  if raw.length() == 0 {
     return "—"
   }
-  for i in 0..<n {
+  let mut acc = 0L
+  for i in 0..<raw.length() {
     let c = raw.code_unit_at(i)
-    if c < 0x30 || c > 0x39 { return "—" }
-  }
-  let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
-  // (the count divided by 1024^k on its digits: the quotient's digits and the remainder, which stays below 2^50)
-  let divide = fn(scale : Int64) -> (String, Int64) {
-    let q = StringBuilder::new()
-    let mut rem = 0L
-    for i in 0..<n {
-      let cur = rem * 10L + (raw.code_unit_at(i) - 0x30).to_int64()
-      let d = cur / scale
-      rem = cur % scale
-      if d > 0L || q.to_string() != "" { q.write_string(d.to_string()) }
+    if c < '0'.to_int() || c > '9'.to_int() {
+      return "—"
     }
-    (if q.to_string() == "" { "0" } else { q.to_string() }, rem)
+    acc = acc * 10L + (c - '0'.to_int()).to_int64()
   }
-  let mut unit = 0
-  let mut scale = 1L
-  while unit < units.length() - 1 && divide(scale * 1024L).0 != "0" {
-    scale = scale * 1024L
-    unit += 1
-  }
-  let (whole, rem) = divide(scale)
-  let tenths = rem * 10L / scale
-  (if tenths == 0L { whole } else { whole + "." + tenths.to_string() }) + " " + units[unit]
+  format_sandbox_bytes(acc)
 }
 
-// (ComputeSettingsView `act`: a sm button; `destructive` drawn secondary-gray in the error text (`compute-danger`))
+///|
+/// Renders the single-row Sandbox card under Settings › Devices › This Mac,
+/// structurally identical to Coding Agents › Codex.
+pub fn compute_device_section(parent : view::View, port : ComputePort) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() {
+      (port.hidden.get(), port.state.get(), port.pending.get(), locale())
+    }, fn(wrap : view::View, k : (Bool, LocalSandboxState, Bool, comma_i18n::Locale)) -> Unit {
+      let (hidden, st, pending, _) = k
+      if hidden || !st.eligible {
+        return
+      }
+      device_section(wrap, msg("compute_sandbox_title"), fn(_a : view::View) { () }, fn(sec : view::View) {
+        device_card(sec, fn(card : view::View) {
+          let _ = card.box(fn(r : view::View) -> Unit {
+            let _ = r
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(comma_tokens::space_xl))
+              .min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg)))
+              .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+            device_tile(r, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, ink : () -> Int64) {
+              let _ = comma_ui::icon_node(t, ic("CubeIcon"), comma_tokens::space_xl, ink)
+            })
+            let _ = r.box(fn(body : view::View) -> Unit {
+              let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+              let _ = words_node(body, fn() { msg("compute_sandbox_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+              match st.status {
+                LocalSandboxStatus::Disabled => {
+                  let subtitle = if port.desktop { msg("compute_sandbox_desc") } else { msg("compute_sandbox_desktop_only") }
+                  let _ = words_node(body, fn() { subtitle }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                }
+                LocalSandboxStatus::Preparing => {
+                  let pct = if st.download_percent < 0 { 0 } else if st.download_percent > 100 { 100 } else { st.download_percent }
+                  let _ = body.box(fn(line : view::View) -> Unit {
+                    let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+                    let spin = comma_ui::icon_node(line, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary })
+                    spins(spin)
+                    let _ = words_node(line, fn() { msg("compute_sandbox_downloading", args=[("percent", pct.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                    let _ = line.box(fn(track : view::View) -> Unit {
+                      let _ = track.width(view::Live::Is(Some(112.0))).height(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).clips(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+                      let _ = track.box(fn(fill : view::View) -> Unit {
+                        let _ = fill.width(view::Live::Is(Some(112.0 * pct.to_double() / 100.0))).height(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_primary }))
+                      })
+                    })
+                  })
+                }
+                LocalSandboxStatus::Migrating => {
+                  let _ = body.box(fn(line : view::View) -> Unit {
+                    let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+                    let spin = comma_ui::icon_node(line, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary })
+                    spins(spin)
+                    let _ = words_node(line, fn() { msg("compute_sandbox_migrating") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                  })
+                }
+                LocalSandboxStatus::Ready => {
+                  let _ = body.box(fn(line : view::View) -> Unit {
+                    let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+                    let _ = line.box(fn(st_row : view::View) -> Unit {
+                      let _ = st_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+                      let _ = st_row.box(fn(dot : view::View) -> Unit {
+                        let _ = dot.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_success_primary }))
+                      })
+                      let _ = words_node(st_row, fn() { msg("compute_sandbox_running") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+                    })
+                    let _ = words_node(line, fn() { msg("compute_sandbox_used", args=[("size", format_sandbox_bytes(st.used_bytes))]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                  })
+                }
+                LocalSandboxStatus::Error => {
+                  let reason = if st.error_reason != "" { st.error_reason } else { msg("compute_sandbox_start_failed") }
+                  let _ = body.box(fn(line : view::View) -> Unit {
+                    let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Alert, label=reason))))
+                    let _ = comma_ui::icon_node(line, ic("ExclamationTriangleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_error_primary })
+                    let _ = words_node(line, fn() { reason }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+                  })
+                }
+              }
+            })
+            if port.desktop {
+              match st.status {
+                LocalSandboxStatus::Disabled => {
+                  let _ = comma_ui::button_node(
+                    r,
+                    fn() { msg("compute_sandbox_enable") },
+                    fn() { if !pending { (port.enable)() } },
+                    hierarchy=comma_ui::Hierarchy::Primary,
+                    size=comma_ui::Size::Medium,
+                    disabled=fn() { pending },
+                    compact=(comma_tokens::space_xl, comma_tokens::space_xs),
+                  )
+                }
+                LocalSandboxStatus::Ready => {
+                  let _ = r.box(fn(acts : view::View) -> Unit {
+                    let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+                    let _ = comma_ui::button_node(
+                      acts,
+                      fn() { msg("compute_sandbox_clear_cache") },
+                      fn() { if !pending { (port.clear_cache)() } },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Medium,
+                      disabled=fn() { pending },
+                      compact=(comma_tokens::space_lg, comma_tokens::space_xs),
+                    )
+                    let _ = comma_ui::button_node(
+                      acts,
+                      fn() { msg("compute_sandbox_disable") },
+                      fn() { if !pending { (port.disable)() } },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Medium,
+                      disabled=fn() { pending },
+                      compact=(comma_tokens::space_lg, comma_tokens::space_xs),
+                    )
+                  })
+                }
+                LocalSandboxStatus::Error => {
+                  let _ = r.box(fn(acts : view::View) -> Unit {
+                    let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+                    let _ = comma_ui::button_node(
+                      acts,
+                      fn() { msg("compute_sandbox_retry") },
+                      fn() { if !pending { (port.retry)() } },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Medium,
+                      disabled=fn() { pending },
+                      compact=(comma_tokens::space_lg, comma_tokens::space_xs),
+                    )
+                    let _ = comma_ui::button_node(
+                      acts,
+                      fn() { msg("compute_sandbox_disable") },
+                      fn() { if !pending { (port.disable)() } },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Medium,
+                      disabled=fn() { pending },
+                      compact=(comma_tokens::space_lg, comma_tokens::space_xs),
+                    )
+                  })
+                }
+                LocalSandboxStatus::Preparing | LocalSandboxStatus::Migrating => ()
+              }
+            }
+          })
+        })
+      })
+    })
+  })
+}
+
+// Shared helpers for compute_workloads.pion
 fn compute_act(parent : view::View, label : String, press : () -> Unit, disabled~ : Bool = false, hierarchy~ : comma_ui::Hierarchy = comma_ui::Hierarchy::SecondaryGray, danger~ : Bool = false) -> Unit {
   if danger {
     let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { disabled }, compact=(comma_tokens::space_lg, comma_tokens::space_xs), rest_ink=fn() { comma_ui::colors().text_error_primary })
@@ -624,8 +285,6 @@ fn compute_actions(parent : view::View, body : (view::View) -> Unit) -> Unit {
   })
 }
 
-// (a line outside a card: `compute-muted` text-xs tertiary, or `compute-error` warning, on the text inset; `flush`: no
-// space of its own above it)
 fn compute_line(parent : view::View, words : String, error~ : Bool = false, flush~ : Bool = false) -> Unit {
   let _ = parent.box(fn(n : view::View) -> Unit {
     let _ = n.padding(view::Live::Is((comma_tokens::space_xl, if error { comma_tokens::space_lg } else if flush { 0.0 } else { comma_tokens::space_md }, comma_tokens::space_xl, 0.0)))
@@ -636,581 +295,9 @@ fn compute_line(parent : view::View, words : String, error~ : Bool = false, flus
   })
 }
 
-// (a line outside a card in the page's own words: `text-sm text-primary`, on the text inset, no space of its own)
 fn compute_plain(parent : view::View, words : String, role~ : view::Role = view::Role::Status) -> Unit {
   let _ = parent.box(fn(n : view::View) -> Unit {
     let _ = n.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).says(view::Live::Is(Some(view::said(role, label=words))))
     let _ = words_node(n, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
-  })
-}
-
-// (an action as the page asks it: with the binding and the maintenance request it showed; Continue maintenance only
-// reads again while the last read failed (useHostMaintenanceCategory.tsx `resume`))
-fn compute_ask(port : ComputePort, id : String) -> ComputeAction {
-  let unread = signals::untracked(fn() { port.maintenance_unread.get() })
-  let op = match signals::untracked(fn() { port.maintenance.get() }) {
-    Some(h) => h.operation
-    None => None
-  }
-  ComputeAction::{
-    id: if id == "resume_maintenance" && unread { "refresh_maintenance" } else { id },
-    workspace_id: port.workspace_id,
-    expected: expected_binding(signals::untracked(fn() { port.node.get() })),
-    maintenance_request: match op {
-      Some(o) => o.request_id
-      None => ""
-    },
-    maintenance_outcome: match op {
-      Some(o) => o.outcome
-      None => ""
-    },
-  }
-}
-
-// (the sandbox's row, `comma-device__agent` in `compute-node-summary`: its cube's tile, its name over how it stands,
-// the card's actions at its end; a reset from here goes on in Sandbox settings, as `startMaintenance` does)
-fn compute_node_row(card : view::View, port : ComputePort, c : ComputeCard, unavailable : Bool, open_settings : () -> Unit) -> Unit {
-  let _ = card.box(fn(r : view::View) -> Unit {
-    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg + comma_tokens::space_xs, comma_tokens::space_xl, comma_tokens::space_lg + comma_tokens::space_xs)))
-    device_tile(r, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, ink : () -> Int64) { let _ = comma_ui::icon_node(t, ic("CubeIcon"), comma_ui::tw(4.0), ink) })
-    let _ = r.box(fn(idn : view::View) -> Unit {
-      let _ = idn.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-      let _ = words_node(idn, fn() { msg("compute_capability_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
-      let status = fn(words : String, ink : () -> Int64) { let _ = words_node(idn, fn() { words }, comma_tokens::type_mini, ink, wrap=true) }
-      let tertiary = fn() { comma_ui::colors().text_tertiary }
-      if unavailable {
-        status(msg("compute_ui_desktop_help"), tertiary)
-      } else if c.kind == "available" {
-        let used = match port.disk.get() { Some(d) => msg("compute_sandbox_ready_used", args=[("used", format_compute_bytes(d.used_bytes))]); None => msg("compute_sandbox_ready") }
-        status(used, fn() { comma_ui::colors().text_success_primary })
-      } else if c.kind == "preparing" {
-        device_state_words(idn, c.reason, "", pending=true)
-      } else if c.kind == "attention" || (c.kind == "not_enabled" && c.actions.length() == 0) {
-        status(c.reason, fn() { comma_ui::colors().utility_warning_700 })
-      } else if c.show_reason {
-        status(c.reason, tertiary)
-      }
-      if !unavailable && c.notice != "" {
-        status(c.notice, tertiary)
-      }
-    })
-    compute_actions(r, fn(a : view::View) {
-      if unavailable {
-        compute_act(a, msg("compute_ui_desktop"), fn() { compute_request(port, compute_ask(port, "desktop_app")) })
-        return
-      }
-      for i, x in c.actions {
-        let id = x.0
-        let local = id == "force_recovery" || id == "resume_maintenance" || id == "reinstall_reset"
-        let busy = port.loading.get() || (if local { port.maintenance_pending.get() && !compute_takes_over(id) } else { port.node_pending.get() || !port.available || (id == "enable" && port.workspace_id == "") })
-        compute_act(a, x.1, fn() {
-          let ask = compute_ask(port, id)
-          // (Recover with nothing bound looks for this Mac's earlier connections: useComputeSettingsController `run`)
-          match compute_recovery_port() {
-            Some(r) if id == "recover" && ask.expected.is_none() => {
-              comma_ui::cause(fn() { compute_recovery_screen.set(true); r.pick.set("") })
-              open_settings()
-              compute_recovery_ws.v = port.workspace_id
-              (r.discover)(port.workspace_id, "")
-              return
-            }
-            _ => ()
-          }
-          if id == "reinstall_reset" {
-            open_settings()
-          }
-          compute_request(port, ask)
-        }, disabled=busy, hierarchy=if i == 0 { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray })
-      }
-    })
-  })
-}
-
-// (what the page reads once per state: the card, the maintenance title and whether recovery is needed)
-struct ComputeView {
-  card : ComputeCard
-  title : String
-  needs_recovery : Bool
-  needs_install : Bool
-  unavailable : Bool
-  disconnect : Bool
-  maintenance_entry : Bool
-}
-
-fn compute_view(port : ComputePort) -> ComputeView {
-  let h = port.maintenance.get()
-  let s = port.node.get()
-  let pending = port.maintenance_pending.get()
-  let title = maintenance_title(h, pending, port.maintenance_unread.get())
-  let card = compute_node_card(s, h, title, port.workspace, m_pending=pending, force_available=port.force_available, can_manage=port.can_manage, read_only=port.read_only)
-  let op = match h { Some(x) => x.operation; None => None }
-  let unfinished = match op { Some(o) => o.outcome != "succeeded"; None => false }
-  let failed = match op { Some(o) => o.outcome == "failed"; None => false }
-  let needs_recovery = unfinished || failed || (match h { Some(x) => x.record_unreadable || x.force_recovery_recommended; None => false }) || (match s { Some(x) => x.status == "action_required"; None => false })
-  let needs_install = match h { Some(x) => x.installation == "not_installed"; None => false }
-  let bound = match s { Some(x) => x.binding_workspace_id != ""; None => false }
-  let mut removes = false
-  for a in card.actions {
-    if a.0 == "remove" { removes = true }
-  }
-  ComputeView::{
-    card, title, needs_recovery, needs_install,
-    // (ComputeSettingsView `unavailable`: no compute node here, or this computer cannot host one)
-    unavailable: !port.available || port.hidden.get() || (match s { Some(x) => !x.eligible; None => false }),
-    disconnect: bound && port.can_manage && !removes, maintenance_entry: !needs_install || needs_recovery,
-  }
-}
-
-// (a time the host read, as Settings prints one: its date and time)
-fn compute_time(ms : Int64) -> String {
-  date_time_of(ms)
-}
-
-// (ComputeSettingsView `diskSummary` and `storageTime`)
-fn disk_summary(port : ComputePort) -> String {
-  match port.disk.get() {
-    Some(d) => msg("compute_disk_summary", args=[("used", format_compute_bytes(d.used_bytes)), ("capacity", format_compute_bytes(d.capacity_bytes))])
-    None => msg("compute_disk_unavailable")
-  }
-}
-
-// (a canonical count (`format_compute_bytes` takes it) as a number; None for anything else)
-fn byte_count(raw : String) -> Option[UInt64] {
-  if format_compute_bytes(raw) == "—" { return None }
-  let mut n = 0UL
-  for i in 0..<raw.length() { n = n * 10UL + (raw.code_unit_at(i) - 0x30).to_int64().to_uint64() }
-  Some(n)
-}
-
-///|
-/// The parts of the storage bar (ComputeDiskUsage.tsx): each its kind, its label and its bytes, what remains last, and
-/// whether the breakdown stands: a fresh read's, measured at most 15 s before it, its counts adding up to what is used;
-/// else what is used stands as one part. None where the counts make no bar.
-pub fn compute_disk_rows(d : ComputeDisk) -> Option[(Array[(String, String, String)], Bool)] {
-  let (used, capacity) = match (byte_count(d.used_bytes), byte_count(d.capacity_bytes)) {
-    (Some(u), Some(c)) if c > 0UL && u <= c => (u, c)
-    _ => return None
-  }
-  let rows : Array[(String, String, String)] = []
-  match d.parts {
-    Some(p) if d.fresh => {
-      let age = d.collected_at - p.sampled_at
-      let counts = [("images", "compute_disk_image_runtime", p.image_runtime), ("cache", "compute_disk_build_cache", p.build_cache), ("private", "compute_disk_private_data", p.private_data), ("other", "compute_disk_other", p.other)]
-      // (what is left of the used bytes as each count is taken off them: none may take more than is left)
-      let mut left = used
-      let mut whole = age >= 0L && age <= 15000L
-      for c in counts {
-        match byte_count(c.2) {
-          Some(n) if n <= left => {
-            left = left - n
-            if c.0 != "other" || n > 0UL { rows.push((c.0, msg(c.1), c.2)) }
-          }
-          _ => whole = false
-        }
-      }
-      if !whole || left != 0UL { rows.clear() }
-    }
-    _ => ()
-  }
-  let whole = rows.length() > 0
-  if !whole { rows.push(("other", msg("compute_disk_used"), d.used_bytes)) }
-  rows.push(("remaining", msg("compute_disk_remaining"), (capacity - used).to_string()))
-  Some((rows, whole))
-}
-
-// (a count as a share of `all`)
-fn byte_share(raw : String, all : String) -> Double {
-  let n = fn(s : String) -> Double {
-    let mut x = 0.0
-    for i in 0..<s.length() { x = x * 10.0 + (s.code_unit_at(i) - 0x30).to_double() }
-    x
-  }
-  n(raw) / n(all)
-}
-
-// (`repeating-linear-gradient(45deg, fg-quaternary 0 2px, bg-tertiary 2px 5px)` over `w` by `h`: its lines, from the
-// bottom left's corner on, each falling to the right)
-fn disk_stripes(w : Double, h : Double, ink : Int64) -> Array[paint::Shape] {
-  let diagonal = 1.4142135623730951
-  let lines : Array[(Array[Double], Bool)] = []
-  let mut at = 0.0
-  while at < w + h {
-    let end = at + 2.0 * diagonal
-    lines.push(([at, h, end, h, end - h, 0.0, at - h, 0.0], true))
-    at += 5.0 * diagonal
-  }
-  if lines.length() == 0 { [] } else { [paint::shape_of(lines, fill=ink)] }
-}
-
-// (ComputeDiskUsage.tsx: the summary, the bar, its legend, and that the breakdown is not there; only that where the
-// counts make no bar)
-fn disk_usage(parent : view::View, d : ComputeDisk) -> Unit {
-  let line = fn(v : view::View, words : String, ink : () -> Int64) { let _ = words_node(v, fn() { words }, comma_tokens::type_small, ink, wrap=true) }
-  let primary = fn() { comma_ui::colors().text_primary }
-  let (rows, whole) = match compute_disk_rows(d) {
-    Some(x) => x
-    None => return line(parent, msg("compute_disk_detail_unavailable"), primary)
-  }
-  let summary = msg("compute_disk_summary", args=[("used", format_compute_bytes(d.used_bytes)), ("capacity", format_compute_bytes(d.capacity_bytes))])
-  line(parent, summary, primary)
-  let _ = parent.box(fn(bar : view::View) -> Unit {
-    let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).says(view::Live::Is(Some(view::said(view::Role::Group, label=summary))))
-    for r in rows {
-      let _ = bar.box(fn(part : view::View) -> Unit {
-        let _ = part.width_share(view::Live::Is(byte_share(r.2, d.capacity_bytes))).min_width(view::Live::Is(Some(0.0))).ground(view::Live::By(fn() {
-          let c = comma_ui::colors()
-          match r.0 { "images" => c.fg_brand_primary; "cache" => c.fg_warning_primary; "private" => c.fg_success_primary; "other" => c.bg_tertiary; _ => c.bg_secondary }
-        }))
-        if r.0 == "other" {
-          let _ = part.clips(view::Live::Is(true))
-          let _ = part.box(fn(s : view::View) -> Unit {
-            let _ = s.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).shapes(view::Live::By(fn() {
-              let (w, h) = match s.laid_size_told() {
-                Some(sz) => sz
-                None => s.laid_size()
-              }
-              disk_stripes(w, h, comma_ui::colors().fg_quaternary)
-            }))
-          })
-        }
-      })
-    }
-  })
-  let _ = parent.box(fn(legend : view::View) -> Unit {
-    let _ = legend.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
-    for r in rows { line(legend, r.1 + ": " + format_compute_bytes(r.2), fn() { comma_ui::colors().fg_secondary }) }
-  })
-  if !whole { line(parent, msg("compute_disk_detail_unavailable"), primary) }
-}
-
-fn storage_time(port : ComputePort) -> String {
-  match port.disk.get() {
-    Some(d) if d.collected_at > 0L => msg(if d.fresh { "compute_disk_read_at" } else { "compute_disk_old_at" }, args=[("time", compute_time(d.collected_at))])
-    _ => ""
-  }
-}
-
-fn disk_line(port : ComputePort) -> String {
-  let t = storage_time(port)
-  if t == "" { disk_summary(port) } else { disk_summary(port) + " · " + t }
-}
-
-///|
-/// The sandbox as a section of this Mac's device page (ComputeSettingsView `host`): its row, its storage, and its foot's
-/// Sandbox settings and Disconnect. In the desktop app nothing where it cannot run; in the browser, the desktop's way.
-pub fn compute_host_section(parent : view::View, port : ComputePort, open_settings : () -> Unit) -> Unit {
-  let v = compute_view(port)
-  if v.unavailable && port.desktop {
-    return
-  }
-  device_section(parent, msg("compute_capability_title"), fn(_a : view::View) { () }, fn(s : view::View) {
-    device_card(s, fn(card : view::View) {
-      compute_node_row(card, port, v.card, v.unavailable, open_settings)
-      if v.unavailable {
-        return
-      }
-      if !v.needs_install {
-        // (the foot draws its own hairline: the storage row has none under it)
-        row(card, msg("compute_sandbox_storage_title"), disk_line(port), fn(_x : view::View) { () }, last=true)
-      }
-      if v.maintenance_entry || v.disconnect {
-        // (`compute-foot`: a hairline, the secondary wash, `py-lg px-xl`)
-        let _ = card.box(fn(f : view::View) -> Unit {
-          let _ = f.ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
-          device_rule(f)
-          compute_actions(f, fn(a : view::View) {
-            if v.maintenance_entry {
-              compute_act(a, msg("compute_sandbox_settings_title"), fn() {
-                compute_recovery_forget()
-                open_settings()
-              })
-            }
-            if v.disconnect {
-              compute_act(a, msg("compute_ui_disconnect"), fn() { compute_request(port, compute_ask(port, "remove")) }, disabled=port.loading.get(), danger=true)
-            }
-          })
-        })
-      }
-    })
-    // (the last action's failure, where it was asked)
-    if port.error.get() != "" {
-      compute_line(s, port.error.get(), error=true)
-    }
-  })
-}
-
-///|
-/// The sandbox's settings (ComputeSettingsView `settings` screen): storage, maintenance and recovery, and, while
-/// something needs recovery or says a problem, diagnostics.
-pub fn compute_sandbox_settings(parent : view::View, port : ComputePort) -> Unit {
-  let v = compute_view(port)
-  let h = port.maintenance.get()
-  let st = port.node.get()
-  let op = match h { Some(x) => x.operation; None => None }
-  // (a maintenance request under way, or this account's state not read yet; a confirmed reset, uninstall or Force
-  // recovery waits only for the latter: it takes over the one under way)
-  let loading = port.loading.get()
-  let pending = port.maintenance_pending.get() || loading
-  let unread = port.maintenance_unread.get()
-  let running = match op { Some(o) => o.outcome == "pending"; None => false }
-  let blocked = pending || unread || h.is_none() || running
-  let act = fn(id : String) { fn() { compute_request(port, compute_ask(port, id)) } }
-  device_section(parent, msg("compute_sandbox_storage_title"), fn(_a : view::View) { () }, fn(s : view::View) {
-    device_card(s, fn(card : view::View) {
-      let _ = card.box(fn(b : view::View) -> Unit {
-        // (`compute-inset`: `py-md px-xl`)
-        let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md)))
-        let _ = b.gap(view::Live::Is(comma_tokens::space_md))
-        match port.disk.get() {
-          Some(d) if !v.needs_install => disk_usage(b, d)
-          _ => { let _ = words_node(b, fn() { if v.needs_install { msg("compute_disk_needs_install") } else { disk_summary(port) } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true) }
-        }
-        // (when it was read, on a line of its own: `compute-muted compute-note`)
-        let t = storage_time(port)
-        if !v.needs_install && t != "" {
-          let _ = words_node(b, fn() { t }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-        }
-      })
-    })
-  })
-  device_section(parent, msg("compute_sandbox_maintenance_title"), fn(_a : view::View) { () }, fn(s : view::View) {
-    device_card(s, fn(card : view::View) {
-      let reset_and_uninstall = fn(last : Bool) {
-        row(card, msg("compute_sandbox_reset_title"), msg("compute_sandbox_reset_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_reset_action"), act("reinstall_reset"), disabled=loading || unread || h.is_none(), danger=true) }, whole=true)
-        row(card, msg("compute_sandbox_uninstall_title"), msg("compute_sandbox_uninstall_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_uninstall_action"), act("uninstall_reset"), disabled=loading || unread, danger=true) }, last~, whole=true)
-      }
-      let force = port.force_available && v.needs_recovery
-      match op {
-        Some(o) if o.outcome != "succeeded" => {
-          let resumable = o.can_resume && !maintenance_needs_reset(o)
-          row(card, v.title, if o.outcome == "failed" { maintenance_failure_reason(o) } else { msg("compute_maintenance_shared_scope") }, fn(x : view::View) {
-            if resumable {
-              compute_act(x, msg("compute_maintenance_continue"), act("resume_maintenance"), disabled=pending)
-            }
-          }, last=running && !force, whole=true)
-          if !running {
-            reset_and_uninstall(!force)
-          }
-        }
-        _ if v.needs_install => row(card, v.title, msg("compute_maintenance_shared_scope"), fn(x : view::View) { compute_act(x, reinstall_label(op), act("update_host"), disabled=blocked, hierarchy=comma_ui::Hierarchy::Primary) }, last=!force, whole=true)
-        _ if v.needs_recovery => {
-          row(card, msg("compute_sandbox_repair_title"), msg("compute_sandbox_repair_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_repair_action"), act("repair"), disabled=blocked) }, whole=true)
-          reset_and_uninstall(!force)
-        }
-        _ => row(card, msg("compute_sandbox_uninstall_title"), msg("compute_sandbox_uninstall_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_uninstall_action"), act("uninstall_reset"), disabled=loading || unread, danger=true) }, last=true, whole=true)
-      }
-      if force {
-        let recommended = match (h, op) { (Some(x), Some(o)) if x.force_recovery_recommended => Some(o); _ => None }
-        let about = match recommended {
-          Some(o) => force_recovery_reason(o)
-          None => if (match h { Some(x) => x.record_unreadable; None => false }) { msg("compute_maintenance_force_unreadable") } else { msg("compute_maintenance_force_description") }
-        }
-        row(card, msg("compute_maintenance_force_title"), about, fn(x : view::View) { compute_act(x, msg("compute_maintenance_force_action"), act("force_recovery"), disabled=loading, danger=recommended.is_some()) }, last=true, whole=true)
-      }
-    })
-    // (the last action's failure, said here too, whatever the maintenance request says)
-    if port.error.get() != "" {
-      compute_line(s, port.error.get(), error=true)
-    }
-  })
-  // (what support asks for: shown while something needs recovery or says a problem)
-  let detail = match st { Some(x) => x.problem_detail; None => "" }
-  let op_problem = match op { Some(o) => o.problem; None => "" }
-  if v.needs_recovery || detail != "" || op_problem != "" {
-    device_section(parent, msg("compute_diagnostics"), fn(_a : view::View) { () }, fn(s : view::View) {
-      device_card(s, fn(card : view::View) {
-        row(card, msg("compute_last_check"), match st { Some(x) if x.observed_at > 0L => compute_time(x.observed_at); _ => msg("compute_activity_unknown") }, fn(x : view::View) { compute_act(x, msg("compute_check_status"), act("check_status"), disabled=port.node_pending.get() || port.loading.get()) })
-        let facts = [
-          (msg("compute_bound_workspace"), match st { Some(x) if x.binding_workspace_id != "" => port.workspace; _ => msg("compute_no_workspace") }),
-          (msg("compute_maintenance_version"), match h { Some(x) if x.installed_release_id != "" => x.installed_release_id; _ => msg("compute_maintenance_unknown") }),
-          (msg("compute_maintenance_target_version"), match h { Some(x) if x.selected_release_id != "" => x.selected_release_id; _ => msg("compute_maintenance_version_unknown") }),
-          (msg("settings_compute_node_status"), match st { Some(x) => x.facets; None => msg("compute_activity_unknown") }),
-        ]
-        for i, f in facts {
-          row(card, f.0, f.1, fn(_x : view::View) { () }, dense=true, last=i == facts.length() - 1, whole=true)
-        }
-      })
-      for line in [detail, op_problem] {
-        if line != "" {
-          compute_line(s, line)
-        }
-      }
-    })
-  }
-}
-
-// (what the page is made from: the host's state, what is under way, the last error and the locale)
-#derive(Eq)
-struct ComputeKey {
-  node : Option[ComputeNodeState]
-  maintenance : Option[HostMaintenanceState]
-  disk : Option[ComputeDisk]
-  node_pending : Bool
-  maintenance_pending : Bool
-  unread : Bool
-  error : String
-  hidden : Bool
-  loading : Bool
-  locale : comma_i18n::Locale
-}
-
-fn compute_key(port : ComputePort) -> ComputeKey {
-  ComputeKey::{
-    node: port.node.get(), maintenance: port.maintenance.get(), disk: port.disk.get(), node_pending: port.node_pending.get(),
-    maintenance_pending: port.maintenance_pending.get(), unread: port.maintenance_unread.get(), error: port.error.get(), hidden: port.hidden.get(), loading: port.loading.get(), locale: locale(),
-  }
-}
-
-// (Sandbox settings open over this Mac's device page: ComputeSettingsView's `settings` screen)
-let compute_sandbox_screen : signals::Signal[Bool] = signals::signal(false)
-
-///|
-/// Whether this Mac's Sandbox settings are open over its device page.
-pub fn compute_sandbox_open() -> Bool {
-  compute_sandbox_screen.get()
-}
-
-///|
-/// Open or close this Mac's Sandbox settings (the person's act: its page moves for it).
-pub fn set_compute_sandbox_open(on : Bool) -> Unit {
-  comma_ui::cause(fn() { compute_sandbox_screen.set(on) })
-}
-
-///|
-/// This Mac's Sandbox settings as a page of their own (the way back to its device page, the title, then the settings).
-pub fn compute_sandbox_page(parent : view::View, port : ComputePort) -> Unit {
-  compute_settings_panel(parent, port, screen=compute_sandbox_screen)
-}
-
-///|
-/// The sandbox's section on this Mac's device page, made again as the host's state or the locale changes; Sandbox
-/// settings opens over the page.
-pub fn compute_device_section(parent : view::View, port : ComputePort) -> Unit {
-  parent.switch_by(fn() { compute_key(port) }, fn(v : view::View, _k : ComputeKey) -> Unit {
-    signals::untracked(fn() { compute_recovery_follow(port) })
-    signals::untracked(fn() { compute_host_section(v, port, fn() { set_compute_sandbox_open(true) }) })
-  })
-}
-
-///|
-/// This Mac's compute environment on its own page: Home, or Sandbox settings with the way back; rebuilt as the host's
-/// state or the locale changes.
-pub fn compute_settings_panel(parent : view::View, port : ComputePort, settings~ : Bool = false, screen? : signals::Signal[Bool]) -> Unit {
-  let screen = match screen { Some(s) => s; None => signals::signal(settings) }
-  // (a recovery that went through goes back to the overview)
-  let _ = parent.reacts(fn() { compute_recovery_exit.get() }, fn(_n : Int) -> Unit { comma_ui::cause(fn() { screen.set(false) }) }, at_start=false)
-  parent.switch_by(fn() { (screen.get(), compute_key(port), compute_recovery_key()) }, fn(page : view::View, k : (Bool, ComputeKey, ComputeRecoveryKey)) -> Unit {
-    signals::untracked(fn() { compute_recovery_follow(port) })
-    let recovering = k.0 && k.2.open
-    let _ = page.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
-    let _ = page.box(fn(head : view::View) -> Unit {
-      let _ = head.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-      if k.0 {
-        // (the way back at the head's start, as a device's page has it)
-        let _ = head.box(fn(b : view::View) -> Unit {
-          let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-          let _ = comma_ui::button_node(b, fn() { msg("compute_back") }, fn() {
-            compute_recovery_forget()
-            comma_ui::cause(fn() { screen.set(false) })
-          }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, leading=ic("ChevronLeftSmallIcon"))
-        })
-      }
-      let _ = words_node(head, fn() { if recovering { msg("compute_recovery_title") } else if k.0 { msg("compute_sandbox_settings_title") } else { msg("settings_compute_node") } }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      let _ = words_node(head, fn() { if k.0 && !recovering { msg("compute_this_mac") } else { port.workspace } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-    })
-    // (the state is the switch's key: read once as the page is made)
-    signals::untracked(fn() {
-      match compute_recovery_ref.v {
-        Some(r) if recovering => return compute_recovery_section(page, port, r)
-        _ => ()
-      }
-      if k.0 {
-        compute_sandbox_settings(page, port)
-      } else {
-        compute_host_section(page, port, fn() { comma_ui::cause(fn() { screen.set(true) }) })
-      }
-    })
-  })
-}
-
-// --- Recovery while unbound ----------------------------------------------------------------------------------------
-
-#derive(Eq)
-struct ComputeRecoveryKey {
-  open : Bool
-  page : Option[ComputeRecoveryPage]
-  pick : String
-  pending : Bool
-  error : String
-}
-
-fn compute_recovery_key() -> ComputeRecoveryKey {
-  match compute_recovery_port() {
-    Some(r) => ComputeRecoveryKey::{ open: compute_recovery_screen.get(), page: r.page.get(), pick: r.pick.get(), pending: r.pending.get(), error: r.error.get() }
-    None => ComputeRecoveryKey::{ open: false, page: None, pick: "", pending: false, error: "" }
-  }
-}
-
-///|
-/// Recovery's screen (ComputeSettingsView `authorization`): the candidates, the chosen one's facts with Recover (the
-/// press is the confirmation), and Retry or the next page.
-pub fn compute_recovery_section(parent : view::View, port : ComputePort, r : ComputeRecoveryPort) -> Unit {
-  let page = r.page.get()
-  let pending = r.pending.get()
-  // (a page of another workspace is not this one's)
-  let rows = match page { Some(p) if p.workspace_id == port.workspace_id => p.candidates.to_array(); _ => [] }
-  let label = fn(id : String) -> String {
-    if id == port.workspace_id { port.workspace } else { msg("compute_workspace_label", args=[("id", id.slice(if id.length() > 8 { id.length() - 8 } else { 0 }, id.length()).to_string())]) }
-  }
-  compute_line(parent, msg("compute_recovery_explanation"), flush=true)
-  if pending { compute_plain(parent, msg("compute_loading")) }
-  if r.error.get() != "" { compute_plain(parent, r.error.get(), role=view::Role::Alert) }
-  let mut chosen : Option[ComputeRecoveryCandidate] = None
-  for c in rows {
-    if c.key == r.pick.get() { chosen = Some(c) }
-  }
-  match (chosen, page) {
-    (Some(c), Some(p)) =>
-    device_section(parent, "", fn(_a : view::View) { () }, fn(s : view::View) {
-      device_card(s, fn(card : view::View) {
-        let facts = [
-          (msg("compute_ui_account"), if p.account != "" { p.account } else { msg("compute_ui_account_unknown") }),
-          (msg("compute_ui_device"), c.label), (msg("compute_ui_workspace"), label(c.workspace_id)),
-          (msg("compute_ui_service"), msg("compute_activity_unknown")),
-        ]
-        for i, f in facts {
-          row(card, f.0, f.1, fn(_x : view::View) { () }, dense=true, last=i == facts.length() - 1, whole=true)
-        }
-      })
-      // (`compute-actions compute-note`: the actions a step below the facts)
-      let _ = s.box(fn(b : view::View) -> Unit {
-        let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0)))
-        compute_actions(b, fn(a : view::View) {
-          if rows.length() > 1 { compute_act(a, msg("settings_profile_cancel"), fn() { comma_ui::cause(fn() { r.pick.set("") }) }) }
-          compute_act(a, msg("compute_recovery_title"), fn() { (r.recover)(c.key, p.confirmation_id) }, disabled=pending, hierarchy=comma_ui::Hierarchy::Primary)
-        })
-      })
-    })
-    _ =>
-    if rows.length() > 0 {
-      // (a card each, one right after the other)
-      for c in rows {
-        device_card(parent, fn(card : view::View) {
-          row(card, msg("compute_recovery_candidate", args=[("id", c.label)]), label(c.workspace_id), fn(x : view::View) {
-            compute_act(x, msg("compute_recovery_select"), fn() { comma_ui::cause(fn() { r.pick.set(c.key) }) }, disabled=pending)
-          }, last=true, whole=true)
-        })
-      }
-    }
-  }
-  if !pending && page.is_some() && rows.length() == 0 { compute_plain(parent, msg("compute_recovery_none")) }
-  let next = match page { Some(p) if p.workspace_id == port.workspace_id => p.next_cursor; _ => "" }
-  // (`compute-actions compute-recovery-actions`: `mt-lg`, on the text inset; the host asks for one page at a time)
-  let _ = parent.box(fn(b : view::View) -> Unit {
-    let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, 0.0)))
-    compute_actions(b, fn(a : view::View) {
-      if !pending && rows.length() == 0 { compute_act(a, msg("compute_retry"), fn() { (r.discover)(port.workspace_id, "") }) }
-      if next != "" { compute_act(a, msg("compute_recovery_next"), fn() { (r.discover)(port.workspace_id, next) }) }
-    })
   })
 }

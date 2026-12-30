@@ -8,6 +8,7 @@
 // The render thread is this test's main thread (a Tester's frames); OpenDropKit is played by it from what the nearby
 // lanes are asked; MacAppsHost is a script answering MCP on its standard input.
 
+import "comma_airdrop"
 import "comma_app_state"
 import "comma_protocol"
 import "json"
@@ -34,7 +35,7 @@ fn ad_mac_script(drive : String) -> String {
   "#!/bin/sh\nwhile IFS= read -r l; do\n  case \"$l\" in\n    *'\"initialize\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"serverInfo\":{\"name\":\"MacAppsHost\",\"version\":\"9\"}}}' ;;\n    *'\"tools/list\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calendar_list_events\"},{\"name\":\"notes_search\"},{\"name\":\"maps_search_places\"}]}}' ;;\n    *'\"calendar_list_events\"'*'\"comma/driveRoot\":\"" + drive + "\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1 event\"}],\"structuredContent\":{\"events\":[{\"id\":\"e1\",\"title\":\" Offsite \",\"start\":\"2026-12-18T09:00\",\"end\":\"2026-12-18T17:00\",\"calendar_color\":\"#1a2b3c\",\"location\":\"drive\"}]}}}' ;;\n    *'\"calendar_list_events\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[],\"structuredContent\":{\"events\":[]}}}' ;;\n    *'\"notes_search\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Notes refused\"}}' ;;\n    *'\"id\":2'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}' ;;\n  esac\ndone\n"
 }
 
-// (OpenDropKit played from what the Send lane was asked: a scan finds one Comma, a send of a file named `slow…` waits
+// (in-process AirDrop played from what the Send lane was asked: a scan finds one Comma, a send of a file named `slow…` waits
 // to be stopped, any other is delivered; a send's files checked as the worker checks them)
 fn ad_play(w : World, r : Rig, seen : signals::Ref[Int], slow : Array[(Int, ChildLink)]) -> Unit {
   while seen.v < r.asked.length() {
@@ -42,28 +43,28 @@ fn ad_play(w : World, r : Rig, seen : signals::Ref[Int], slow : Array[(Int, Chil
     seen.v = seen.v + 1
     match a {
       (NearbyLane::Send, NearbyCmd::Prepare(tag, paths, root)) => r.host.heard(NearbyLane::Send, NearbyEv::Prepared(tag, send_files(w, paths.to_array(), root)))
-      (NearbyLane::Send, NearbyCmd::Child(tag, argv, link, _, _)) => {
-        let args = argv.to_array()
-        if args[1] == "find" {
-          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"peer\",\"id\":\"peer-ada\",\"name\":\"Ada’s Mac\",\"model\":\"Comma\"}"))
-          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":1}"))
-          r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
-        } else if args.join(" ").contains("/slow") {
+      (NearbyLane::Send, NearbyCmd::AirDropFind(tag, _, _)) => {
+        r.host.heard(NearbyLane::Send, NearbyEv::AirDropPeer(tag, comma_airdrop::DiscoveredPeer::{ id: "peer-ada", name: Some("Ada’s Mac"), model: Some("Comma"), flags: 137U, error: None }))
+        r.host.heard(NearbyLane::Send, NearbyEv::AirDropScanCompleted(tag, 1, false))
+        r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxEnded(tag, true, ""))
+      }
+      (NearbyLane::Send, NearbyCmd::AirDropSendFiles(tag, _, peer_id, files, _, link)) => {
+        if files.to_array().join(" ").contains("/slow") {
           slow.push((tag, link))
         } else {
-          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"transfer_progress\",\"direction\":\"send\",\"peerId\":\"peer-ada\",\"phase\":\"transferring\",\"transferredBytes\":5,\"totalBytes\":10,\"fraction\":0.5}"))
-          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"send_completed\",\"peerId\":\"peer-ada\"}"))
-          r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+          r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxTransfer(tag, peer_id, "transferring", 5L, 10L, 0.5))
+          r.host.heard(NearbyLane::Send, NearbyEv::AirDropSendCompleted(tag, peer_id))
+          r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxEnded(tag, true, ""))
         }
       }
       _ => ()
     }
   }
-  // (a stopped send ends as its helper does once stopped)
+  // (a stopped send ends as its worker does once stopped)
   for i, x in slow {
     if x.1.stop.load() != 0 {
       let _ = slow.remove(i)
-      r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(x.0, -2, ""))
+      r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxEnded(x.0, false, "cancelled"))
       return
     }
   }
@@ -92,10 +93,11 @@ test "client control: airdrop's APIs and the Mac apps' MCP over loopback, as the
   r.host.wall_ms = fn() { 1797480000000L }
   r.model.ui.drive_local.set(comma_app_state::DriveLocalState::{ ..comma_app_state::drive_local_off(), node: comma_app_state::DriveNodeStatus::NodeReady, local_sync_root: root + "/Drive" })
   r.listening()
-  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  let (rx_tag, _, _, _, _) = r.rx_cmd()
+  r.offer(OFFER_ID)
   r.host.act("accept", OFFER_ID)
   let dir = r.host.rx_dir
-  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + OFFER_ID + "\",\"paths\":[\"" + dir + "/IMG_0001.HEIC\"],\"complete\":true}")
+  r.host.heard(NearbyLane::Receive, NearbyEv::AirDropTransferSaved(rx_tag, OFFER_ID, [dir + "/IMG_0001.HEIC"], true))
   r.host.heard(NearbyLane::Browse, NearbyEv::Stated(OFFER_ID + "\n1", "[{\"path\":\"" + dir + "/IMG_0001.HEIC\",\"kind\":\"file\",\"size\":2048,\"empty\":false}]"))
   let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
   b.model.ui.drive_local.set(comma_app_state::DriveLocalState::{ ..comma_app_state::drive_local_off(), node: comma_app_state::DriveNodeStatus::NodeReady, local_sync_root: root + "/Drive" })
@@ -300,20 +302,20 @@ test "mac apps host: no MCP where this Mac has no Mac apps; airdrop's inputs and
   debug_assert(cc_airdrop_input("send", json::parse("{\"requestId\":\"123e4567-e89b-12d3-a456-426614174000\",\"peerId\":\"p\",\"paths\":[\"\"]}").unwrap_or(json::Json::null())) is None, "an empty path")
 }
 
-test "airdrop: the receiver's status off macOS and without OpenDropKit, as AirDropService says it" {
-  let r = rig(odk="")
+test "airdrop: the receiver's status off macOS and when unavailable" {
+  let r = rig(airdrop=false)
   r.host.on_mac = false
   let s = r.host.cc_status()
-  debug_assert(s.get_bool("available") == Some(false) && s.get_str("reason") == Some("AirDrop requires macOS.") && s.get_str("name") == Some("Comma") && s.get("receiverId") is None && cc_at(s, "sender").get_str("reason") == Some("The AirDrop sender helper is unavailable. Build the native AirDrop helpers on macOS."), "not macOS: " + comma_protocol::encode(s))
+  debug_assert(s.get_bool("available") == Some(false) && s.get_str("reason") == Some("AirDrop requires macOS.") && s.get_str("name") == Some("Comma") && s.get("receiverId") is None && cc_at(s, "sender").get_str("reason") == Some("AirDrop is unavailable on this platform."), "not macOS: " + comma_protocol::encode(s))
   r.host.on_mac = true
-  debug_assert(r.host.cc_status().get_str("reason") == Some("OpenDropKit helper is not installed. Build the AirDrop native helper."), "no OpenDropKit")
-  debug_assert(r.host.cc_find().get_str("error") == Some("The AirDrop sender helper is unavailable. Build the native AirDrop helpers on macOS."), "a scan: the sender's reason")
-  // (a scan timed out: its helper stopped, the operation says why)
+  debug_assert(r.host.cc_status().get_str("reason") == Some("AirDrop is unavailable on this platform."), "unavailable on platform")
+  debug_assert(r.host.cc_find().get_str("error") == Some("AirDrop is unavailable on this platform."), "a scan: the sender's reason")
+  // (a scan timed out: its worker stopped, the operation says why)
   let r2 = rig()
   r2.host.on_mac = true
   let f = r2.host.cc_find()
   r2.wind(25000.0)
-  let (_, _, link) = r2.child(NearbyLane::Send)
+  let (_, _, _, link) = r2.tx_cmd()
   let op = r2.host.cc_operation(f.get_str("operationId").unwrap_or(""))
   debug_assert(op.get_str("status") == Some("timed_out") && op.get_str("error") == Some("AirDrop timed out. Delivery is unconfirmed. Check the receiving device before retrying.") && link.stop.load() == 1, "timed out after 25 s")
 }
@@ -383,10 +385,10 @@ test "mac apps host: a queued call let go or out of time runs no helper; an App 
 // (a scan of one Comma receiver, completed)
 fn ad_scanned(r : Rig) -> Unit {
   let _ = r.host.cc_find()
-  let (tag, _, _) = r.child(NearbyLane::Send)
-  r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"peer\",\"id\":\"peer-ada\",\"model\":\"Comma\"}"))
-  r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":1}"))
-  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+  let (tag, _, _, _) = r.tx_cmd()
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropPeer(tag, comma_airdrop::DiscoveredPeer::{ id: "peer-ada", name: None, model: Some("Comma"), flags: 137U, error: None }))
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropScanCompleted(tag, 1, false))
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxEnded(tag, true, ""))
 }
 
 // (the tag of the last send whose files were asked to be checked)
@@ -436,12 +438,12 @@ test "airdrop: a running scan ended by a session's end frees its slot at once; w
   let r = rig()
   r.host.on_mac = true
   let f = r.host.cc_find()
-  let (tag, _, link) = r.child(NearbyLane::Send)
+  let (tag, _, _, link) = r.tx_cmd()
   r.model.user_id.set("")
   r.host.reset()
   debug_assert(r.host.op is None && link.stop.load() == 1, "stopped, its slot free")
   r.model.user_id.set("u-lin")
-  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, -2, ""))
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxEnded(tag, false, "cancelled"))
   debug_assert(r.host.cc_operation(f.get_str("operationId").unwrap_or("")).get_str("error") == Some("AirDrop operation is no longer available in this session.") && r.host.cc_find().get_str("status") == Some("running"), "forgotten; the next scan starts")
 }
 
@@ -476,10 +478,10 @@ test "nearby: a page scan or invite its lane does not take ends as one that fail
   r.down.v = false
   r.host.find()
   debug_assert(r.host.scanning_airdrop && r.host.op is Some(_), "the next scan starts")
-  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"peer\",\"id\":\"ad-9\",\"name\":\"Ada’s Comma\",\"model\":\"Comma\"}")
-  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":1}")
-  let (tag, _, _) = r.child(NearbyLane::Send)
-  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+  let (tag, _, _, _) = r.tx_cmd()
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropPeer(tag, comma_airdrop::DiscoveredPeer::{ id: "ad-9", name: Some("Ada’s Comma"), model: Some("Comma"), flags: 137U, error: None }))
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropScanCompleted(tag, 1, false))
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxEnded(tag, true, ""))
   r.down.v = true
   r.host.ask("https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde", "ad-9")
   debug_assert(comma_app_state::nearby_peer_status(r.nearby(), "ad-9") == "unanswered" && r.host.ask_rows.length() == 0 && r.host.op is None, "the invite unanswered, its row forgotten")
@@ -491,10 +493,10 @@ test "nearby: a session's end drops a running scan's follow-up and stops its tim
   let mut followed = false
   r.host.scan(false, then=fn() { followed = true })
   let id = match r.host.op { Some(o) => o.id; None => "" }
-  let (tag, _, _) = r.child(NearbyLane::Send)
+  let (tag, _, _, _) = r.tx_cmd()
   r.model.user_id.set("")
   r.host.reset()
-  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+  r.host.heard(NearbyLane::Send, NearbyEv::AirDropTxEnded(tag, true, ""))
   debug_assert(scan_then.get(id) is None && !followed && r.host.op is None, "its follow-up dropped, never run")
   // (a send whose files are being checked: its timer stopped once by the session's end)
   r.model.user_id.set("u-lin")

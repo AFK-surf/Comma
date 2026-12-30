@@ -297,11 +297,25 @@ test "P1-3: decide_auth_retry and jittered backoff match Node connector.ts rules
     }
     AuthRetryAction::Stop => panic("workload auth must retry")
   }
-  // Normal unscoped connection -> Retry with jittered backoff.
+  // Normal unscoped connection -> Retry with exponential jittered backoff capped at max_backoff_ms.
   match decide_auth_retry(true, false, "", 1000L, 1000L, 30000L, 400) {
     AuthRetryAction::Retry(sleep_ms, next_b) => {
       assert(sleep_ms == 1200L, "1.2x jitter on 1000ms")
-      assert(next_b == 2000L, "next backoff doubles from min")
+      assert(next_b == 2000L, "next backoff doubles from 1000ms to 2000ms")
+    }
+    AuthRetryAction::Stop => panic("normal auth must retry")
+  }
+  match decide_auth_retry(true, false, "", 2000L, 1000L, 30000L, 200) {
+    AuthRetryAction::Retry(sleep_ms, next_b) => {
+      assert(sleep_ms == 2000L, "1.0x jitter on 2000ms")
+      assert(next_b == 4000L, "next backoff doubles from 2000ms to 4000ms instead of resetting")
+    }
+    AuthRetryAction::Stop => panic("normal auth must retry")
+  }
+  match decide_auth_retry(true, false, "", 20000L, 1000L, 30000L, 200) {
+    AuthRetryAction::Retry(sleep_ms, next_b) => {
+      assert(sleep_ms == 20000L, "1.0x jitter on 20000ms")
+      assert(next_b == 30000L, "next backoff caps at max_backoff_ms")
     }
     AuthRetryAction::Stop => panic("normal auth must retry")
   }
@@ -597,6 +611,7 @@ test "P2-2, P2-3, P2-4: Node ERR_INVALID_ARG_VALUE quoting/truncation, empty Clo
     inflight: Mutex::new(inflight_table_new(4)),
     outbound: test_out,
     active_waker: test_waker,
+    task_index_available: false,
     scope_state: runtime_scope_state_new(
       ScopeSnapshot::{
         device_mode: false,

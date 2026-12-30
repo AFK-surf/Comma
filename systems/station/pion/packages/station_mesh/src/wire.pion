@@ -1,0 +1,306 @@
+// `comma/mesh/1` binary wire framing and protocol messages (sans-IO).
+// Reference sources:
+// - AFK-surf/Cue: clients/pion/packages/comma_mesh/src/wire.pion
+// - AFK-surf/Cue: clients/packages/mesh/src/wire.ts
+//
+// Every frame is a 4-byte big-endian length prefix followed by that many bytes of UTF-8 JSON,
+// at most `MESH_MAX_FRAME_BYTES` (64 KiB). The first bidirectional stream is the control stream
+// (`hello` -> `welcome` | `refused`; later `credential` -> `renewed` | `refused`); every subsequent
+// bidirectional stream is one HTTP-like request (`request` frame + body, then `response` + body or `error`).
+
+import "base_codec"
+
+pub let MESH_ALPN : String = "comma/mesh/1"
+/// Largest control/request/response JSON header frame either side accepts (64 KiB).
+pub let MESH_MAX_FRAME_BYTES : Int = 65536
+/// Largest buffered HTTP request body accepted by the station mesh server (64 MiB).
+pub let MESH_MAX_BODY_BYTES : Int = 67108864
+/// Default cross-connection inbound request body byte budget (192 MiB).
+pub let MESH_MAX_INBOUND_BYTES : Int64 = 201326592L
+/// Maximum number of header pairs per request/response frame.
+pub let MESH_MAX_HEADERS : Int = 128
+/// Liveness ping path answered immediately with 204.
+pub let MESH_PING_PATH : String = "/.mesh/ping"
+
+/// Application close codes for QUIC connections.
+pub let MESH_CLOSE_DONE : Int = 0
+pub let MESH_CLOSE_UNAUTHORIZED : Int = 1
+pub let MESH_CLOSE_PROTOCOL : Int = 2
+pub let MESH_CLOSE_REVOKED : Int = 3
+pub let MESH_CLOSE_GONE : Int = 4
+
+/// Application reset/stop codes for QUIC streams.
+pub let MESH_STREAM_CANCELLED : Int = 1
+pub let MESH_STREAM_PROTOCOL : Int = 2
+
+#derive(Eq)
+pub struct MeshError {
+  pub code : String
+  pub message : String
+}
+
+pub fn MeshError::new(code : String, message : String) -> MeshError {
+  MeshError::{ code, message }
+}
+
+pub fn mesh_json_str(v : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(v, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+pub fn mesh_json_int64(v : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(v, key) {
+    Some(base_codec::Json::Num(d, repr)) => {
+      if repr != "" {
+        base_codec::parse_int64_str(repr)
+      } else {
+        let n = d.to_int64()
+        if n.to_double() == d {
+          Some(n)
+        } else {
+          None
+        }
+      }
+    }
+    _ => None
+  }
+}
+
+/// Encode one JSON frame with its 4-byte big-endian length prefix.
+pub fn mesh_encode_frame(frame : base_codec::Json) -> Result[Bytes, MeshError] {
+  let text = base_codec::json_stringify(frame)
+  let body = text.to_bytes()
+  let n = body.length()
+  if n > MESH_MAX_FRAME_BYTES {
+    return Err(MeshError::new("frame_too_large", "A frame of " + n.to_string() + " bytes is over the limit."))
+  }
+  let out = Bytes::new(4 + n)
+  out[0] = ((n >> 24) & 0xFF).to_byte()
+  out[1] = ((n >> 16) & 0xFF).to_byte()
+  out[2] = ((n >> 8) & 0xFF).to_byte()
+  out[3] = (n & 0xFF).to_byte()
+  for i in 0..<n {
+    out[4 + i] = body[i]
+  }
+  Ok(out)
+}
+
+/// Incremental frame reader: feed chunks as they arrive, call `end()` on EOF,
+/// pull frames with `next_frame()`, then `take_rest()` for the stream body.
+pub struct MeshFrameReader {
+  mut buf : Bytes
+  mut ended : Bool
+}
+
+pub fn MeshFrameReader::new() -> MeshFrameReader {
+  MeshFrameReader::{ buf: Bytes::new(0), ended: false }
+}
+
+pub fn MeshFrameReader::feed(self : MeshFrameReader, chunk : Bytes) -> Unit {
+  if chunk.length() > 0 {
+    self.buf = if self.buf.length() == 0 { chunk } else { self.buf.concat(chunk) }
+  }
+}
+
+pub fn MeshFrameReader::end(self : MeshFrameReader) -> Unit {
+  self.ended = true
+}
+
+pub fn MeshFrameReader::ended(self : MeshFrameReader) -> Bool {
+  self.ended
+}
+
+pub enum MeshRead {
+  Frame(base_codec::Json)
+  NeedMore
+  Ended
+}
+
+pub fn MeshFrameReader::next_frame(self : MeshFrameReader) -> Result[MeshRead, MeshError] {
+  let have = self.buf.length()
+  if have < 4 {
+    if !self.ended {
+      return Ok(MeshRead::NeedMore)
+    }
+    if have == 0 {
+      return Ok(MeshRead::Ended)
+    }
+    return Err(MeshError::new("protocol", "The stream ended inside a frame."))
+  }
+  let n = (self.buf[0].to_int() << 24) | (self.buf[1].to_int() << 16) | (self.buf[2].to_int() << 8) | self.buf[3].to_int()
+  if n < 0 || n > MESH_MAX_FRAME_BYTES {
+    return Err(MeshError::new("frame_too_large", "A frame is over the limit."))
+  }
+  if have < 4 + n {
+    if self.ended {
+      return Err(MeshError::new("protocol", "The stream ended inside a frame."))
+    }
+    return Ok(MeshRead::NeedMore)
+  }
+  let body = self.buf.slice(4, 4 + n)
+  self.buf = self.buf.slice(4 + n, have)
+  let v = match base_codec::json_parse(body.to_string()) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(_) => return Err(MeshError::new("protocol", "A frame is not JSON."))
+  }
+  match mesh_json_str(v, "type") {
+    Some(_) => Ok(MeshRead::Frame(v))
+    None => Err(MeshError::new("protocol", "A frame has no type."))
+  }
+}
+
+/// Take any buffered bytes following the last parsed frame (the start of a request/response body).
+pub fn MeshFrameReader::take_rest(self : MeshFrameReader) -> Bytes {
+  let rest = self.buf
+  self.buf = Bytes::new(0)
+  rest
+}
+
+#derive(Eq)
+pub enum MeshControl {
+  Hello(String)
+  Credential(String)
+  Welcome
+  Renewed
+  Refused(String, String)
+}
+
+pub fn mesh_control_frame(v : base_codec::Json) -> Result[MeshControl, MeshError] {
+  match (
+    mesh_json_str(v, "type"),
+    mesh_json_int64(v, "version"),
+    mesh_json_str(v, "credential"),
+    mesh_json_str(v, "code"),
+    mesh_json_str(v, "message"),
+  ) {
+    (Some("hello"), Some(ver), Some(c), _, _) if ver == 1L => Ok(MeshControl::Hello(c))
+    (Some("credential"), _, Some(c), _, _) => Ok(MeshControl::Credential(c))
+    (Some("welcome"), _, _, _, _) => Ok(MeshControl::Welcome)
+    (Some("renewed"), _, _, _, _) => Ok(MeshControl::Renewed)
+    (Some("refused"), _, _, Some(code), Some(message)) => Ok(MeshControl::Refused(code, message))
+    _ => Err(MeshError::new("protocol", "Not a control frame."))
+  }
+}
+
+pub fn mesh_control_json(c : MeshControl) -> base_codec::Json {
+  match c {
+    MeshControl::Hello(cred) => base_codec::json_obj([
+      ("type", base_codec::json_str("hello")),
+      ("version", base_codec::json_int(1)),
+      ("credential", base_codec::json_str(cred)),
+    ])
+    MeshControl::Credential(cred) => base_codec::json_obj([
+      ("type", base_codec::json_str("credential")),
+      ("credential", base_codec::json_str(cred)),
+    ])
+    MeshControl::Welcome => base_codec::json_obj([("type", base_codec::json_str("welcome"))])
+    MeshControl::Renewed => base_codec::json_obj([("type", base_codec::json_str("renewed"))])
+    MeshControl::Refused(code, message) => base_codec::json_obj([
+      ("type", base_codec::json_str("refused")),
+      ("code", base_codec::json_str(code)),
+      ("message", base_codec::json_str(message)),
+    ])
+  }
+}
+
+fn mesh_headers_json(headers : Array[(String, String)]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for h in headers {
+    out.push(base_codec::json_arr([base_codec::json_str(h.0), base_codec::json_str(h.1)]))
+  }
+  base_codec::json_arr(out)
+}
+
+fn mesh_headers_of(v : base_codec::Json) -> Option[Array[(String, String)]] {
+  match base_codec::json_get(v, "headers") {
+    Some(base_codec::Json::Arr(items)) => {
+      if items.length() > MESH_MAX_HEADERS {
+        return None
+      }
+      let out : Array[(String, String)] = []
+      for item in items {
+        match item {
+          base_codec::Json::Arr(pair) => {
+            if pair.length() != 2 {
+              return None
+            }
+            match (pair[0], pair[1]) {
+              (base_codec::Json::Str(k), base_codec::Json::Str(x)) => out.push((k, x))
+              _ => return None
+            }
+          }
+          _ => return None
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+#derive(Eq)
+pub struct MeshRequest {
+  pub method : String
+  pub path : String
+  pub headers : Array[(String, String)]
+}
+
+pub fn mesh_request_json(r : MeshRequest) -> base_codec::Json {
+  base_codec::json_obj([
+    ("type", base_codec::json_str("request")),
+    ("method", base_codec::json_str(r.method)),
+    ("path", base_codec::json_str(r.path)),
+    ("headers", mesh_headers_json(r.headers)),
+  ])
+}
+
+pub fn mesh_request_frame(v : base_codec::Json) -> Result[MeshRequest, MeshError] {
+  match (
+    mesh_json_str(v, "type"),
+    mesh_json_str(v, "method"),
+    mesh_json_str(v, "path"),
+    mesh_headers_of(v),
+  ) {
+    (Some("request"), Some(m), Some(p), Some(h)) if m.length() > 0 && m.length() <= 16 && p.starts_with("/") => {
+      Ok(MeshRequest::{ method: m, path: p, headers: h })
+    }
+    _ => Err(MeshError::new("protocol", "Not a request frame."))
+  }
+}
+
+#derive(Eq)
+pub enum MeshReply {
+  Response(Int, Array[(String, String)])
+  Failed(MeshError)
+}
+
+pub fn mesh_reply_frame(v : base_codec::Json) -> Result[MeshReply, MeshError] {
+  match (
+    mesh_json_str(v, "type"),
+    mesh_json_int64(v, "status"),
+    mesh_headers_of(v),
+    mesh_json_str(v, "code"),
+    mesh_json_str(v, "message"),
+  ) {
+    (Some("response"), Some(s), Some(h), _, _) if s >= 100L && s <= 599L => Ok(MeshReply::Response(s.to_int(), h))
+    (Some("error"), _, _, Some(code), Some(message)) => Ok(MeshReply::Failed(MeshError::new(code, message)))
+    _ => Err(MeshError::new("protocol", "Not a reply frame."))
+  }
+}
+
+pub fn mesh_reply_json(r : MeshReply) -> base_codec::Json {
+  match r {
+    MeshReply::Response(status, headers) => base_codec::json_obj([
+      ("type", base_codec::json_str("response")),
+      ("status", base_codec::json_int(status)),
+      ("headers", mesh_headers_json(headers)),
+    ])
+    MeshReply::Failed(e) => base_codec::json_obj([
+      ("type", base_codec::json_str("error")),
+      ("code", base_codec::json_str(e.code)),
+      ("message", base_codec::json_str(e.message)),
+    ])
+  }
+}

@@ -219,6 +219,68 @@ defmodule CommaWeb.AppStoreConnectStudioTest do
     assert Jason.decode!(aso_resp.resp_body)["reviews"]["reviews"] == []
   end
 
+  describe "Studio category rankings" do
+    setup %{tenant_id: tenant, group_id: group, pem: pem} do
+      assert {:ok, _} =
+               Account.connect(tenant, group, %{
+                 "issuer_id" => @issuer_id,
+                 "key_id" => @key_id,
+                 "private_key" => pem
+               })
+
+      :ok
+    end
+
+    test "hides unavailable rankings even when the iPad app ranks first", ctx do
+      assert is_nil(studio_rankings(ctx, {:error, :timeout}, chart(["42"])))
+      assert is_nil(studio_rankings(ctx, {:ok, %{status: 503, body: ""}}, chart(["42"])))
+    end
+
+    test "uses the verified depth of misses and preserves the other rank", ctx do
+      short = chart(Enum.map(101..200, &to_string/1))
+      results = studio_rankings(ctx, short, chart(["7", "42"]))
+      assert results["limit"] == 100
+      assert results["iphone"]["in_top_limit"] == false
+      assert results["ipad"]["rank"] == 2
+
+      longer = chart(Enum.map(101..250, &to_string/1))
+      assert studio_rankings(ctx, longer, short)["limit"] == 100
+    end
+  end
+
+  defp chart(ids) do
+    entries = Enum.map(ids, &%{"id" => %{"attributes" => %{"im:id" => &1}}})
+    {:ok, %{status: 200, headers: [], body: %{"feed" => %{"entry" => entries}}}}
+  end
+
+  defp studio_rankings(%{wid: wid, token: token}, phone, tablet) do
+    caller = self()
+
+    SystemsRuntime.put_env(:salix_agent, :asc_http_client, fn %{url: url} ->
+      case URI.parse(url).path do
+        "/lookup" ->
+          listing = %{"trackId" => 42, "primaryGenreId" => 6007}
+          {:ok, %{status: 200, headers: [], body: %{"results" => [listing]}}}
+
+        "/jp/rss/topfreeapplications/limit=200/genre=6007/json" ->
+          phone
+
+        "/jp/rss/topfreeipadapplications/limit=200/genre=6007/json" ->
+          send(caller, :tablet_requested)
+          tablet
+
+        _ ->
+          {:ok, %{status: 200, headers: [], body: %{"data" => []}}}
+      end
+    end)
+
+    path = "/v1/comma/workspaces/#{wid}/plugins/app-store-connect/aso?app_id=42&country=jp"
+    resp = call(:get, path, nil, token)
+    assert resp.status == 200
+    assert_received :tablet_requested
+    Map.fetch!(Jason.decode!(resp.resp_body), "category_rankings")
+  end
+
   test "rejects cross-workspace access and non-owner members on Studio routes", %{
     wid: wid,
     tenant_id: tenant_id,

@@ -635,7 +635,7 @@ test "a card's reading of several lines reads as one paragraph" {
   t.dispose()
 }
 
-test "what was settled is said at the column's foot, coming in, with its Undo" {
+test "what was settled is said at the column's top, coming in, with its Undo" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
   spaces_on(m)
@@ -653,8 +653,8 @@ test "what was settled is said at the column's foot, coming in, with its Undo" {
   debug_assert(faint, "fades in")
   t.run_shown(600.0)
   let undo = t.get(view::Role::Button, label=msg("home_review_undo")).rect
-  debug_assert(undo.1 > 800.0 && undo.0 + undo.2 <= look_edge(t), "at the column's foot: \{undo.1}")
-  // (put back by its Undo, it fades out a little lower and is gone; its words, not its button, which says it takes no press)
+  debug_assert(undo.1 < 160.0 && undo.0 + undo.2 <= look_edge(t), "at the column's top: \{undo.1}")
+  // (put back by its Undo, it tucks up as it fades out and is gone; its words, not its button, which says it takes no press)
   let note = match m.ui.settled.get() { Some(r) => settled_summary(r); None => "" }
   let mut stood = 0.0
   for d in t.drawn() {
@@ -662,7 +662,7 @@ test "what was settled is said at the column's foot, coming in, with its Undo" {
   }
   debug_assert(stood > 0.0, "said: " + note)
   t.tap(undo.0 + undo.2 / 2.0, undo.1 + undo.3 / 2.0)
-  let mut lower = false
+  let mut higher = false
   let mut fading = false
   for _i in 0..<10 {
     t.run_shown(16.0)
@@ -670,15 +670,55 @@ test "what was settled is said at the column's foot, coming in, with its Undo" {
       if d.words == note && dof_seen(d) > 0.0 && dof_seen(d) < 0.95 {
         fading = true
       }
-      if d.words == note && d.y > stood + 1.0 {
-        lower = true
+      if d.words == note && d.y < stood - 1.0 {
+        higher = true
       }
     }
   }
   debug_assert(fading, "fades out")
-  debug_assert(lower, "going down")
+  debug_assert(higher, "tucking up")
   t.run_shown(300.0)
   debug_assert(!hd_shows(t, note), "then gone")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "settled toast stays compact and inset from the column edges for long titles" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let long_row = comma_app_state::RoutineItem::{
+    ..td_brief_row(),
+    id: "long-1",
+    title: "Decide whether to accept the new motion-space proposal and ship the rollout",
+  }
+  let t = look_decide(m, [long_row, td_mail_row()])
+  hd_leave(t)
+  // First frame starts above settled position and drops in smoothly.
+  t.run_shown(16.0)
+  let mut start_y = 0.0
+  for d in t.drawn() {
+    if d.words == msg("home_review_undo") {
+      start_y = d.y
+    }
+  }
+  t.run_shown(600.0)
+  let undo = t.get(view::Role::Button, label=msg("home_review_undo")).rect
+  debug_assert(start_y < undo.1 - 1.0, "toast drops from above on enter: start_y=\{start_y} settled_y=\{undo.1}")
+  // Find the pill surface box enclosing the Undo button.
+  let edge = look_edge(t)
+  let mut pill_w = 0.0
+  let mut pill_right = 0.0
+  for d in t.drawn() {
+    if d.radius >= comma_tokens::radius_full - 1.0 && d.x <= undo.0 && d.x + d.w >= undo.0 + undo.2 && d.y <= undo.1 && d.y + d.h >= undo.1 + undo.3 {
+      if d.w > pill_w {
+        pill_w = d.w
+        pill_right = d.x + d.w
+      }
+    }
+  }
+  debug_assert(pill_w > 0.0 && pill_w <= settled_pill_most + 0.5, "toast pill capped at settled_pill_most: w=\{pill_w} max=\{settled_pill_most}")
+  debug_assert(pill_right <= edge - comma_tokens::space_2xl + 0.5, "toast pill keeps right inset from column edge: right=\{pill_right} edge=\{edge}")
   t.dispose()
   ui::set_reduced_motion(None)
 }

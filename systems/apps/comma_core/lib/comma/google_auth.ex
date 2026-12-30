@@ -433,6 +433,7 @@ defmodule Comma.GoogleAuth do
   defp finish({:otp_required, %User{} = user}, claims, attrs) do
     claims
     |> GoogleClaims.link_state(user.id)
+    |> Map.put("request_locale", value(attrs, "request_locale"))
     |> Map.put("remote_ip", trim(value(attrs, "remote_ip")) || "unknown")
     |> Map.merge(SessionClientMetadata.attributes(attrs))
     |> AuthChallenges.request_google_link_verification()

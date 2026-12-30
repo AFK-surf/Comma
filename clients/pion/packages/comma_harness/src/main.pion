@@ -173,15 +173,16 @@ fn run_scenario(spec : json::Json) -> String {
   }
   let fx : Array[comma_app_state::Effect] = []
   if use_direct {
+    let valid_jpeg = "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
     m.on_effect(fn(e : comma_app_state::Effect) {
       fx.push(e)
-      if e is comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView(_, _, _)) {
+      if e is comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView(_, _, _, _, _)) {
         m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(),
           // scenarios.chromium.test.ts sends the default 300 × 150 canvas JPEG after OpenView.
-          frame_width: 300.0, frame_height: 150.0, tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com" }], tab: "t1", status: comma_app_state::AgentBrowserStatus::Agent, controlling: false, has_frame: true })))
+          frame_width: 300.0, frame_height: 150.0, frame_seq: 1, frame_tab: "t1", frame_data: valid_jpeg, tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com" }], tab: "t1", status: comma_app_state::AgentBrowserStatus::Agent, controlling: false, has_frame: true })))
       } else if e == comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Command("take_control")) {
         m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
-          ..m.agent_browser.get(), controlling: true,
+          ..m.agent_browser.get(), frame_data: valid_jpeg, controlling: true,
         })))
       }
     })

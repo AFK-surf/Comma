@@ -1,5 +1,5 @@
 import { Button as AriaButton } from "react-aria-components";
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { ModelIcon, hasModelIcon } from "@comma/ui/components/model-icons/ModelIcon";
 import {
   ModelVendorIcon,
@@ -41,18 +41,27 @@ export function ProviderMark({
   );
 }
 
-const resetTime = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-});
+const resetTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+function resetTime(locale: string) {
+  let formatter = resetTimeFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    resetTimeFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
 
 /**
  * What is left of each plan window, with its reset time on hover. More than two windows (a Claude plan's Fable week
  * beside its own two) show their figures without bars, so the row keeps room for its name.
  */
 export function QuotaMeters({ meters }: { meters: readonly QuotaMeter[] }) {
+  const locale = useCommaLocale();
   const m = useCommaMessages();
   const bars = meters.length <= 2;
   // Each window holds its label, bar and figure close; windows stand well apart, so 5h and Weekly read as two.
@@ -76,7 +85,7 @@ export function QuotaMeters({ meters }: { meters: readonly QuotaMeter[] }) {
               meter.resetAt
                 ? m.settings_providers_quota_reset({
                     window: label,
-                    time: resetTime.format(new Date(meter.resetAt)),
+                    time: resetTime(locale).format(new Date(meter.resetAt)),
                   })
                 : label
             }

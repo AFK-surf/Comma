@@ -12,7 +12,7 @@ import type { ChatParticipantStatus, ChatTaskRun } from "@comma/core/chat";
 import { taskRunLabel } from "../tasks/taskRunLabel";
 import { WorkerModelMark } from "../thread/activity/WorkerModelMark";
 import { useRouterDisplayName } from "../../router-identity/RouterIdentityProvider";
-import { routerDisplayName } from "../../router-identity/routerDisplayName";
+import { workerDisplayName } from "../../router-identity/routerDisplayName";
 import { withRouterNameSpacing } from "../../router-identity/routerNameSpacing";
 import {
   formatSessionDuration,
@@ -184,7 +184,7 @@ export function sessionParticipantName(
   workerFallback: string
 ) {
   return participant.actorRole === "worker"
-    ? routerDisplayName(participant.name, workerFallback)
+    ? workerDisplayName(participant.name, workerFallback)
     : routerName;
 }
 

@@ -73,7 +73,8 @@ defmodule Comma.PodLifecycle do
   @doc """
   Execute the pod preStop order: withdraw readiness and pause local Oban
   producers, allow endpoint propagation, wait a bounded grace for running jobs,
-  then end live voice calls with a spoken notice, let native meeting bots
+  then end and charge external model API calls (at most 5 seconds),
+  end live voice calls with a spoken notice, let native meeting bots
   leave and deliver their results, drain Salix actors and confirm local
   connector socket shutdown before
   their node becomes unreachable. Connector cleanup has a 15-second total
@@ -87,6 +88,14 @@ defmodule Comma.PodLifecycle do
     sleep_bounded(Keyword.get(opts, :propagation_ms, propagation_ms()), 10_000)
     job_result = wait_for_running_jobs(Keyword.get(opts, :job_grace_ms, job_grace_ms()))
     emit_pre_stop(:job_grace_complete, job_result)
+
+    external_api_result =
+      if subsystem_running?(:salix),
+        do: maybe_apply(SalixWeb.ExternalAPI.Calls, :drain, [], :ok),
+        else: :ok
+
+    emit_pre_stop(:external_api_drain_complete, external_api_result)
+
     # Live voice calls hear a short notice and end (bounded, about 10 s) while
     # their Router still runs; readiness is already withdrawn, so no new call
     # is admitted. A remaining call is reported, never blocks the drain.

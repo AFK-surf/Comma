@@ -854,7 +854,7 @@ pub fn daily_source_logos(m : comma_app_state::AppModel) -> Array[String] {
 
 fn open_task_of(m : comma_app_state::AppModel) -> (String) -> Unit {
   fn(id : String) {
-    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+    click_open_route(m, comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id)))
   }
 }
 
@@ -1041,7 +1041,7 @@ fn desk_lit(v : view::View) -> Bool {
 
 // (Connect apps / Manage: the apps the briefing may read, in Plugins (RouteScreens.tsx `handleConnectApps`))
 fn connect_apps(m : comma_app_state::AppModel) -> Unit {
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
 }
 
 // (`.comma-fp-daily`: `3xl` under the greeting on a 0.5px border-secondary rule; in two columns the middle groups
@@ -1532,7 +1532,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
         let can_leave = cid != "" && !invited
         let can_close = r.closeable
         let press : Option[() -> Unit] = if invited {
-          Some(fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox))) })
+          Some(fn() { click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::Inbox)) })
         } else if tid != "" {
           Some(fn() { (open_task_of(m))(tid) })
         } else {

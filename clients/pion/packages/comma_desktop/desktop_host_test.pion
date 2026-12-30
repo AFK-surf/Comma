@@ -388,8 +388,6 @@ test "helpers: found in the package, on PATH or where installed, else unavailabl
 test "helpers: bundled daemons take priority over PATH across platforms and guide text matches packaging" {
   let mac_synch = helper_candidates(Helper::Synch, DesktopOs::MacOS, "", "/App/Contents/Resources", "arm64", "/usr/local/bin")
   debug_assert(mac_synch[0] == "/App/Contents/Resources/native/darwin/arm64/synch", "macOS bundled synch first: " + mac_synch[0])
-  let mac_odk = helper_candidates(Helper::OpenDropKit, DesktopOs::MacOS, "", "/App/Contents/Resources", "arm64", "/usr/local/bin")
-  debug_assert(mac_odk[0] == "/App/Contents/Resources/native/darwin/arm64/opendropkit", "macOS bundled opendropkit first: " + mac_odk[0])
   let win_synch = helper_candidates(Helper::Synch, DesktopOs::Windows, "", "C:\\Comma\\resources", "x64", "C:\\Windows\\System32")
   debug_assert(win_synch[0] == "C:\\Comma\\resources\\native\\win32\\x64\\synch.exe", "Windows bundled synch first: " + win_synch[0])
   let win_cua = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, "", "C:\\Comma\\resources", "x64", "C:\\Windows\\System32")
@@ -398,7 +396,6 @@ test "helpers: bundled daemons take priority over PATH across platforms and guid
   comma_app::set_locale(comma_i18n::Locale::En)
   debug_assert(Helper::Synch.guide().contains("reinstall") && Helper::Synch.guide().contains("COMMA_HELPER_SYNCH"), "synch guide reflects bundled + override")
   debug_assert(Helper::MacAppsHost.guide().contains("reinstall") && !Helper::MacAppsHost.guide().contains("COMMA_HELPER_MAC_APPS"), "a bundle-only helper's guide offers no variable")
-  debug_assert(Helper::OpenDropKit.guide().contains("COMMA_HELPER_OPENDROPKIT"), "macOS helper guides preserve overrides")
   debug_assert(Helper::ComputerUse.guide().contains("COMMA_HELPER_COMPUTER_USE"), "Windows computer-use guide preserves override")
   debug_assert(Helper::NotchHost.guide().contains("Comes with") && !Helper::NotchHost.guide().contains("COMMA_HELPER_NOTCH"), "NotchHost comes with the macOS package, no variable offered")
 }
@@ -445,7 +442,7 @@ test "helpers: Comma's macOS children are found in the app bundle alone, never o
   let cu = helper_candidates(Helper::ComputerUseDaemon, mac, "", "/Applications/Comma.app/Contents/Resources", "arm64", "")
   debug_assert(cu.contains("/Applications/Comma.app/Contents/Resources/native/darwin/arm64/CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon"), "the sensor's app where package.sh puts it")
   // (a helper that is not one of them keeps PATH; on Linux and Windows nothing changes)
-  debug_assert(helper_candidates(Helper::OpenDropKit, mac, "", res, "arm64", path).contains("/usr/local/bin/opendropkit"), "OpenDropKit still on PATH")
+  debug_assert(helper_candidates(Helper::Synch, mac, "", res, "arm64", path).contains("/usr/local/bin/synch"), "Synch still on PATH")
   debug_assert(mac_bundle_resources("/Applications/Comma.app/Contents/Resources/") && mac_bundle_resources(res), "an app bundle's resources")
   debug_assert(!mac_bundle_resources("/opt/comma/resources") && !mac_bundle_resources(".app/Contents/Resources") && !mac_bundle_resources("/x/Contents/Resources"), "not an app bundle's")
 }
@@ -457,7 +454,7 @@ test "helpers: NotchHost and Proactivity's helpers need macOS 14 as MacAppsHost 
     debug_assert(probe_helper(h, mac, c, fn(_p : String) { true }, darwin_major=Some(22)) == HelperState::Missing(HelperIssue::RequiresMacOS14), h.name() + ": macOS 13 says requires-macos-14")
     debug_assert(probe_helper(h, mac, c, fn(_p : String) { true }, darwin_major=Some(23)) == HelperState::Found(c[0]), h.name() + ": macOS 14 finds it")
   }
-  debug_assert(probe_helper(Helper::OpenDropKit, mac, ["/x"], fn(_p : String) { true }, darwin_major=Some(22)) == HelperState::Found("/x"), "others keep macOS 13")
+  debug_assert(probe_helper(Helper::Synch, mac, ["/x"], fn(_p : String) { true }, darwin_major=Some(22)) == HelperState::Found("/x"), "others keep macOS 13")
 }
 
 // Lane F's stat probe on the real file system: a plain file's identity, time and size; never a link, a directory or

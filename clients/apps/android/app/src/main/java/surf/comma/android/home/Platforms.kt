@@ -153,7 +153,7 @@ class PlatformCard(context: Context) : FrameLayout(context) {
     fun placeholder() {
         RemoteImages.cancel(logo)
         logo.setImageDrawable(rounded(context.getColor(R.color.token_bg_tertiary), context.dp(8).toFloat()))
-        name.text = "Platform"
+        name.setText(R.string.routines_platform)
         name.setTextColor(0)
         name.background = rounded(context.getColor(R.color.token_bg_tertiary), context.dp(6).toFloat())
         count.text = ""

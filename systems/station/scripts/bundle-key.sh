@@ -16,6 +16,8 @@ tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 # Windows keeps its recipe separate from the Pion workflow. The Swift helper is
 # packaged separately on macOS and is not an input to any Windows native part.
+# systems/station/pion and systems/station/native/qcc-driver are never built by
+# bundle.sh (aligned with release-inputs.sh).
 if [ "$platform" = win32-x64 ]; then
   set -- .github/scripts/windows-station-bundle.sh ':(exclude,glob)systems/station/computer-use/native/macos/**/*.swift'
 else
@@ -24,6 +26,7 @@ fi
 git -C "$repo" ls-files -s -z -- \
   systems/station systems/profiles clients/packages/mesh \
   package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc .gitattributes patches "$@" \
+  ':(exclude)systems/station/pion' ':(exclude)systems/station/native/qcc-driver' \
   ':(exclude)systems/station/test' ':(exclude)systems/station/tests' \
   ':(exclude,glob)systems/station/**/*.test.*' ':(exclude,glob)systems/station/**/*.spec.*' \
   ':(exclude)clients/packages/mesh/test' > "$tmp"

@@ -1,3 +1,4 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import userEvent from "@testing-library/user-event";
 import {
   Outlet,
@@ -27,7 +28,7 @@ import {
   type CommaNativeBridge,
 } from "@comma/native-bridge";
 import { StrictMode, act, useEffect, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { CommaAppShortcutsProvider } from "../../shortcuts/commaAppShortcuts";
 import {
   CommaWebClientSettingsProvider,
@@ -869,6 +870,30 @@ describe("ChatSidebar", () => {
       );
     } finally {
       panelCorner.remove();
+      bounds.mockRestore();
+      resetBrowserSidebarMocks();
+    }
+  });
+
+  it("shows the localized fallback when a browser open fails without a reason", async () => {
+    resetBrowserSidebarMocks();
+    nativeBridge.platform = "electron";
+    const bounds = mockBrowserSidebarBounds();
+    nativeBridge.browserSidebar.open.mockRejectedValueOnce(undefined);
+    try {
+      const { router } = renderSidebarRouter();
+      await act(() => router.navigate({ to: "/plugins" }));
+      fireEvent.click(await screen.findByTestId("chat-sidebar-toggle"));
+      fireEvent.change(screen.getByRole("textbox", { name: "Address" }), {
+        target: { value: "example.com/first" },
+      });
+      fireEvent.submit(screen.getByRole("form", { name: "Browser navigation" }));
+      expect(
+        await screen.findByText(
+          "The embedded browser is unavailable here. Open the link in your browser instead."
+        )
+      ).toBeVisible();
+    } finally {
       bounds.mockRestore();
       resetBrowserSidebarMocks();
     }
@@ -3685,3 +3710,30 @@ function renderCapacityFenceRouter() {
 function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
+
+it.each(["en", "zh-CN"] as const)(
+  "offers external navigation on web in %s",
+  async (locale) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const zh = locale === "zh-CN";
+    resetBrowserSidebarMocks();
+    nativeBridge.platform = "web";
+    const { router } = renderSidebarRouter();
+    await act(() => router.navigate({ to: "/plugins" }));
+    fireEvent.click(await screen.findByTestId("chat-sidebar-toggle"));
+    fireEvent.change(screen.getByRole("textbox", { name: zh ? "网址" : "Address" }), {
+      target: { value: "https://example.com/first" },
+    });
+    fireEvent.submit(
+      screen.getByRole("form", { name: zh ? "浏览器导航" : "Browser navigation" })
+    );
+    expect(
+      await screen.findByRole("link", {
+        name: zh ? "在浏览器中打开" : "Open in browser",
+      })
+    ).toHaveAttribute("href", "https://example.com/first");
+  }
+);

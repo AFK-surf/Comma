@@ -8,9 +8,9 @@
  * with it, and any other drop trades the two rows.
  */
 
-/** One square cell, or the whole row and as high as its content, one to two cells. */
-export type HomeWidgetSize = "regular" | "large";
-export const homeWidgetSizes: readonly HomeWidgetSize[] = ["regular", "large"];
+/** Apple HIG widget sizes: Small (1x1), Medium (2x1), Large (2x2). */
+export type HomeWidgetSize = "small" | "medium" | "large";
+export const homeWidgetSizes: readonly HomeWidgetSize[] = ["small", "medium", "large"];
 
 export interface WidgetPlace {
   readonly id: string;
@@ -22,7 +22,7 @@ export interface WidgetPlace {
 export type WidgetRow = readonly WidgetPlace[];
 
 const rowOpen = (row: WidgetRow | undefined): row is WidgetRow =>
-  row?.length === 1 && row[0]!.size === "regular";
+  row?.length === 1 && row[0]!.size === "small";
 
 /**
  * Two Regular widgets each on a row of their own share one: the second joins the
@@ -53,7 +53,7 @@ export function widgetRows(places: readonly WidgetPlace[]): readonly WidgetRow[]
   const rows: WidgetPlace[][] = [];
   for (const place of places) {
     const last = rows.at(-1);
-    if (place.beside && place.size === "regular" && rowOpen(last)) last.push(place);
+    if (place.beside && place.size === "small" && rowOpen(last)) last.push(place);
     else rows.push([place]);
   }
   return pairLone(rows);
@@ -85,7 +85,7 @@ export function moveWidget(
   const from = find(rows, id);
   const to = find(rows, onto);
   if (!from || !to || id === onto) return rows;
-  if (from.place.size === "regular" && to.place.size === "regular") {
+  if (from.place.size === "small" && to.place.size === "small") {
     return rows.map((row) =>
       row.some((place) => place === from.place || place === to.place)
         ? row.map((place) =>
@@ -181,6 +181,12 @@ export function stepWidget(
 
 export const widgetGap = 12;
 
+/** Minimum height for full-width responsive widgets (`medium` and `large`). */
+export const widgetMinFullHeight = 104;
+
+const clamp = (lo: number, value: number, hi: number) =>
+  Math.min(hi, Math.max(lo, value));
+
 export interface WidgetRect {
   readonly x: number;
   readonly y: number;
@@ -191,12 +197,43 @@ export interface WidgetRect {
 /** The side of one cell. */
 export const widgetCell = (width: number) => Math.max(0, (width - widgetGap) / 2);
 
-/** `content` is how high a Large widget would stand by its content. */
+/**
+ * Maximum height for a widget of `size` in a grid `width` wide:
+ * - `small` (1x1): `clamp(140, cell, 176)`
+ * - `medium` (full-width compact): `clamp(154, cell, 188)`
+ * - `large` (full-width rich): `clamp(280, width, 380)`
+ */
+export function widgetMaxHeight(size: HomeWidgetSize, width: number): number {
+  const cell = widgetCell(width);
+  if (size === "small") return clamp(140, cell, 176);
+  if (size === "medium") return clamp(154, cell, 188);
+  return clamp(280, width, 380);
+}
+
+/**
+ * Bounded hybrid responsive widget geometry (1:1 with `comma_app_state/src/home_grid.pion`):
+ * - `small`: fixed 1x1 cell capped at `[140, 176]`
+ * - `medium`: `[104, maxMedium(width)]` (unmeasured defaults to `maxMedium`)
+ * - `large`: `[104, maxLarge(width)]` (cold unmeasured defaults to `maxMedium`, never full `width`)
+ */
 export function widgetSizeIn(size: HomeWidgetSize, width: number, content = 0) {
   const cell = widgetCell(width);
-  return size === "regular"
-    ? { width: cell, height: cell }
-    : { width, height: Math.max(cell, Math.min(width, content)) };
+  if (size === "small") return { width: cell, height: widgetMaxHeight("small", width) };
+  if (size === "medium") {
+    const maxM = widgetMaxHeight("medium", width);
+    return {
+      width,
+      height: content > 0 ? clamp(widgetMinFullHeight, content, maxM) : maxM,
+    };
+  }
+  const maxL = widgetMaxHeight("large", width);
+  return {
+    width,
+    height:
+      content > 0
+        ? clamp(widgetMinFullHeight, content, maxL)
+        : widgetMaxHeight("medium", width),
+  };
 }
 
 export interface WidgetLayout {
@@ -215,7 +252,11 @@ export function layoutWidgets(
     let x = 0;
     let height = 0;
     for (const place of row) {
-      const box = widgetSizeIn(place.size, width, contents.get(place.id));
+      const box = widgetSizeIn(
+        place.size,
+        width,
+        place.size !== "small" ? contents.get(place.id) : 0
+      );
       rects.set(place.id, { x, y, ...box });
       x += box.width + widgetGap;
       height = box.height;
@@ -236,20 +277,26 @@ export function trailingWidgetSlot(
   width: number
 ): { readonly rect: WidgetRect; readonly height: number } {
   const side = widgetCell(width);
+  const h = widgetMaxHeight("small", width);
   const last = rows.at(-1);
   if (last && rowOpen(last)) {
     const lone = layout.rects.get(last[0]!.id);
     if (lone) {
       return {
-        rect: { x: side + widgetGap, y: lone.y, width: side, height: side },
-        height: Math.max(layout.height, lone.y + side),
+        rect: {
+          x: lone.x + lone.width + widgetGap,
+          y: lone.y,
+          width: lone.width,
+          height: lone.height,
+        },
+        height: Math.max(layout.height, lone.y + lone.height),
       };
     }
   }
   const y = layout.height > 0 ? layout.height + widgetGap : 0;
   return {
-    rect: { x: 0, y, width: side, height: side },
-    height: y + side,
+    rect: { x: 0, y, width: side, height: h },
+    height: y + h,
   };
 }
 
@@ -317,7 +364,7 @@ export function dragWidgetRows(
     const h = widgetSizeIn(
       first.size,
       width,
-      first.size === "large" ? contents.get(first.id) : 0
+      first.size !== "small" ? contents.get(first.id) : 0
     ).height;
     rowH.push(h);
     rowY.push(accY);
@@ -339,7 +386,7 @@ export function dragWidgetRows(
     if (py < threshold) {
       const targetRow = cur[above]!;
       const onto =
-        me.size === "large" || targetRow[0]!.size === "large"
+        me.size !== "small" || targetRow[0]!.size !== "small"
           ? targetRow[0]!.id
           : targetRow[targetCol(targetRow, ca)]!.id;
       const next = moveWidget(cur, id, onto);
@@ -366,7 +413,7 @@ export function dragWidgetRows(
       if (py > threshold) {
         const targetRow = cur[below]!;
         const onto =
-          me.size === "large" || targetRow[0]!.size === "large"
+          me.size !== "small" || targetRow[0]!.size !== "small"
             ? targetRow[0]!.id
             : targetRow[targetCol(targetRow, ca)]!.id;
         const next = moveWidget(cur, id, onto);
@@ -385,7 +432,7 @@ export function dragWidgetRows(
     }
   }
 
-  if (me.size === "regular" && cur[ra]!.length === 2) {
+  if (me.size === "small" && cur[ra]!.length === 2) {
     if (ca === 0 && px > midX + hysX) cur = moveWidget(cur, id, cur[ra]![1]!.id);
     else if (ca === 1 && px < midX - hysX) cur = moveWidget(cur, id, cur[ra]![0]!.id);
   }

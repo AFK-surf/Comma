@@ -46,6 +46,7 @@ import {
   questionDeciderTargetId,
 } from "./model/questionStates.ts";
 import { transcriptMessages } from "./model/taskActivity.ts";
+import { TASK_TURN_FAILED } from "./model/turnFailure.ts";
 
 const MAX_KEPT = 64;
 const MAX_MESSAGES = 500;
@@ -68,6 +69,8 @@ type Kept = {
   etag?: string;
   /** Set once `serverMessages` keeps canonical server rows instead of display-projected rows. */
   canonical?: true;
+  /** Set once `serverMessages` was normalized by a core that parses `worker_task_failure` reports. */
+  workerFailureParsed?: true;
   /** Effective message scope (`"main"` | `"all"`) under which `serverMessages` and `ranges` were persisted. */
   scope?: ChatThreadScope;
   /** Winning folded user deciders for persisted `scope="main"` question roots. */
@@ -100,6 +103,23 @@ function isMissingMainDeciders(kept: Kept | undefined): boolean {
     kept.scope === "main" &&
     kept.questionDeciders === undefined &&
     hasQuestionCard(kept)
+  );
+}
+
+function hasRawWorkerFailureText(kept: Kept | undefined): boolean {
+  if (!kept) return false;
+  return kept.serverMessages.some(
+    (message) =>
+      message.role === "assistant" &&
+      message.messageType !== TASK_TURN_FAILED &&
+      typeof message.text === "string" &&
+      message.text.trimStart().startsWith("I stopped without a result:")
+  );
+}
+
+function isStaleWorkerFailureCache(kept: Kept | undefined): boolean {
+  return Boolean(
+    kept && kept.workerFailureParsed !== true && hasRawWorkerFailureText(kept)
   );
 }
 
@@ -178,7 +198,12 @@ export function readKeptPreparedConversation(
   limit: number
 ): { conversation: CommaConversation; messages: ChatMessage[] } | undefined {
   const kept = keptOf(account, target);
-  if (!kept?.conversation || isUnupgradedCache(kept) || isMissingMainDeciders(kept))
+  if (
+    !kept?.conversation ||
+    isUnupgradedCache(kept) ||
+    isMissingMainDeciders(kept) ||
+    isStaleWorkerFailureCache(kept)
+  )
     return undefined;
   if (
     !kept.serverMessages.every((m) => chatMessageSchema.safeParse(m).success) ||
@@ -329,19 +354,23 @@ export class ChatStore implements ChatConversationStore {
     if (!kept && !keptPending && keptDraft === undefined) return undefined;
     const unupgraded = isUnupgradedCache(kept);
     const missingMainDeciders = isMissingMainDeciders(kept);
+    const staleWorkerFailure = isStaleWorkerFailureCache(kept);
     const staleQuestions = (unupgraded && hasQuestionCard(kept)) || missingMainDeciders;
+    const staleTranscript = staleQuestions || staleWorkerFailure;
     const scopeMatches = (kept?.scope ?? "all") === (scope ?? "all");
     const rawPending = keptPending ?? kept?.pending ?? [];
     const serverMessages =
-      staleQuestions || !scopeMatches ? [] : (kept?.serverMessages ?? []);
+      staleTranscript || !scopeMatches ? [] : (kept?.serverMessages ?? []);
     const questionDeciders =
-      staleQuestions || !scopeMatches ? [] : (kept?.questionDeciders ?? []);
+      staleTranscript || !scopeMatches ? [] : (kept?.questionDeciders ?? []);
     const unverifiedQuestionIds =
-      staleQuestions || !scopeMatches
+      staleTranscript || !scopeMatches
         ? []
         : (kept?.unverifiedQuestionIds ?? []).filter((id) => typeof id === "string");
     const ranges =
-      unupgraded || missingMainDeciders || !scopeMatches ? undefined : kept?.ranges;
+      unupgraded || missingMainDeciders || staleWorkerFailure || !scopeMatches
+        ? undefined
+        : kept?.ranges;
     // What an earlier core kept is checked as it comes back in, once: a conversation the chat contract no longer
     // takes is not shown, and is read from the server as one never kept.
     if (
@@ -357,9 +386,9 @@ export class ChatStore implements ChatConversationStore {
         ? [...serverMessages, ...questionDeciders]
         : serverMessages
     );
-    if ((staleQuestions || !scopeMatches) && pending.length === 0 && draft === "")
+    if ((staleTranscript || !scopeMatches) && pending.length === 0 && draft === "")
       return undefined;
-    const conversation = staleQuestions ? undefined : kept?.conversation;
+    const conversation = staleTranscript ? undefined : kept?.conversation;
     this.#remember(account, target);
     return {
       state: {
@@ -474,7 +503,8 @@ export class ChatStore implements ChatConversationStore {
       // Keep the existing transcript untouched until a real canonical server snapshot has arrived.
       if (
         (!state.conversation && canonicalServerMessages.length === 0) ||
-        (isUnupgradedCache(was) && !receivedCanonicalSnapshot)
+        ((isUnupgradedCache(was) || isStaleWorkerFailureCache(was)) &&
+          !receivedCanonicalSnapshot)
       ) {
         continue;
       }
@@ -495,9 +525,12 @@ export class ChatStore implements ChatConversationStore {
           : was?.conversation,
         ...hist,
         canonical: true,
+        workerFailureParsed: true,
         ...(scope ? { scope } : {}),
         ...qdFields(keptDeciders, keptUnv, scope === "main"),
-        ...(was?.canonical === true && was.etag ? { etag: was.etag } : {}),
+        ...(was?.canonical === true && !isStaleWorkerFailureCache(was) && was.etag
+          ? { etag: was.etag }
+          : {}),
       });
     }
   }
@@ -656,7 +689,10 @@ export class ChatStore implements ChatConversationStore {
     const read = Effect.gen({ self: this }, function* () {
       const was = keptOf(account, target);
       if (!was) return;
-      const resync = isUnupgradedCache(was) || isMissingMainDeciders(was);
+      const resync =
+        isUnupgradedCache(was) ||
+        isMissingMainDeciders(was) ||
+        isStaleWorkerFailureCache(was);
       // Only the messages after the newest one kept: those kept are not read again.
       const heldThrough = resync
         ? undefined
@@ -753,6 +789,7 @@ export class ChatStore implements ChatConversationStore {
           ...hist,
           ...qdFields(nextQuestionDeciders, nextUnv, true),
           canonical: true,
+          workerFailureParsed: true,
           ...(answer.success.etag
             ? { etag: answer.success.etag }
             : !resync && prevEtag

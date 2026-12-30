@@ -206,4 +206,126 @@ describe("TaskTurnFailedCard", () => {
     expect(screen.getByText("Claude Code is out of date")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
+
+  it("renders localized zh-CN copy for worker_task_failure codes and hides Switch model for non-switchable billing stops", () => {
+    const openSwitch = vi.fn();
+    const rateLimit = failedMessage({
+      turnFailed: {
+        reason: "rate_limit",
+        code: "worker_rate_limit",
+        error: "HTTP 429",
+      },
+    });
+    const view = render(
+      <CommaI18nProvider locale="zh-CN">
+        <TaskTurnFailureContext.Provider
+          value={{ failedMessageId: "msg_failed", openSwitch }}
+        >
+          <TaskTurnFailedCard message={rateLimit} />
+        </TaskTurnFailureContext.Provider>
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByText("触发额度或限流")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "模型服务暂时无法继续处理该请求（HTTP 429），发送新消息即可继续。"
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "换模型" })).toBeInTheDocument();
+
+    const credits = failedMessage({
+      turnFailed: {
+        reason: "failed",
+        code: "worker_insufficient_credits",
+        error: "",
+      },
+    });
+    view.rerender(
+      <CommaI18nProvider locale="zh-CN">
+        <TaskTurnFailureContext.Provider
+          value={{ failedMessageId: "msg_failed", openSwitch }}
+        >
+          <TaskTurnFailedCard message={credits} />
+        </TaskTurnFailureContext.Provider>
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByText("Comma 额度已用完")).toBeInTheDocument();
+    expect(
+      screen.getByText("这次请求由 Comma 额度支付。补充额度或升级套餐后重试。")
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "换模型" })).not.toBeInTheDocument();
+
+    const guard = failedMessage({
+      turnFailed: {
+        reason: "no_result",
+        code: "worker_guard_parked",
+        error: "",
+      },
+    });
+    view.rerender(
+      <CommaI18nProvider locale="zh-CN">
+        <TaskTurnFailureContext.Provider
+          value={{ failedMessageId: "msg_failed", openSwitch }}
+        >
+          <TaskTurnFailedCard message={guard} />
+        </TaskTurnFailureContext.Provider>
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByText("这一轮未返回结果")).toBeInTheDocument();
+    expect(
+      screen.getByText("模型回复没有继续推进，已自动停止。发送新消息即可继续。")
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "换模型" })).not.toBeInTheDocument();
+
+    const timeout = failedMessage({
+      turnFailed: {
+        reason: "failed",
+        code: "worker_timeout",
+        error: "",
+      },
+    });
+    view.rerender(
+      <CommaI18nProvider locale="zh-CN">
+        <TaskTurnFailureContext.Provider
+          value={{ failedMessageId: "msg_failed", openSwitch }}
+        >
+          <TaskTurnFailedCard message={timeout} />
+        </TaskTurnFailureContext.Provider>
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByText("模型请求失败")).toBeInTheDocument();
+    expect(
+      screen.getByText("模型响应超时，已停止本次请求。发送新消息即可继续。")
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "换模型" })).toBeInTheDocument();
+
+    const timeoutProducing = failedMessage({
+      turnFailed: {
+        reason: "failed",
+        code: "worker_timeout_producing",
+        error: "",
+      },
+    });
+    view.rerender(
+      <CommaI18nProvider locale="zh-CN">
+        <TaskTurnFailureContext.Provider
+          value={{ failedMessageId: "msg_failed", openSwitch }}
+        >
+          <TaskTurnFailedCard message={timeoutProducing} />
+        </TaskTurnFailureContext.Provider>
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByText("模型请求失败")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "模型仍在生成内容时达到单次请求时间上限，已停止本次请求。发送新消息即可继续。"
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "换模型" })).toBeInTheDocument();
+  });
 });

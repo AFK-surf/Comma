@@ -981,7 +981,7 @@ fn room_beside(anchor : view::View, gap : Double) -> Option[Double] {
 // faded `space-3xl` at most at an edge more goes on past (Menu.tsx's ScrollArea `edgeBlur`, `scrollbar={false}`))
 // (`bleed`: how far the scrolled part's cut stands out of its rows on either side, for what is drawn past them; over and
 // under them, as far as a focus ring is)
-fn menu_scroll(m : view::View, rows : (view::View) -> Unit, bleed~ : Double = 0.0) -> Unit {
+pub fn menu_scroll(m : view::View, rows : (view::View) -> Unit, bleed~ : Double = 0.0) -> Unit {
   let _ = m.box(fn(a : view::View) -> Unit {
     let _ = a.shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
     if bleed > 0.0 {
@@ -1301,7 +1301,7 @@ pub fn modal_opening(n : view::View, open : () -> Bool) -> Eased {
 ///|
 /// Standard modal scrim (`comma-dialog-scrim`: alpha-black-10 light, alpha-black-30 dark) synchronized with `e`,
 /// releasing pointer capture on frame 1 of exit so closing modals never swallow clicks underneath.
-pub fn modal_scrim_node(s : view::View, e : Eased, open : () -> Bool, dismissable : Bool, close : () -> Unit, label~ : () -> String = fn() { "Close dialog" }) -> Unit {
+pub fn modal_scrim_node(s : view::View, e : Eased, open : () -> Bool, dismissable : Bool, close : () -> Unit, label~ : () -> String = fn() { ui_message("ui_close_dialog") }) -> Unit {
   if dismissable {
     let _ = headless::button(s, label, fn(_v : view::View) { if signals::untracked(open) { close() } }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
       let _ = c
@@ -1333,7 +1333,7 @@ pub fn modal_surface_look(p : view::View, e : Eased, open : () -> Bool, corner :
   .group_alpha(view::Live::By(fn() { modal_card_alpha(e.shown(p)) }))
 }
 
-pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, description_more~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions? : (view::View) -> Unit, width~ : Double = comma_tokens::dialog_width_default, width_on_open? : () -> Double, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit], on_closed~ : () -> Unit = fn() { () }, compose? : (view::View) -> Unit) -> Unit {
+pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, description_more~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions? : (view::View) -> Unit, width~ : Double = comma_tokens::dialog_width_default, width_on_open? : () -> Double, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { ui_message("ui_close_dialog") }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit], on_closed~ : () -> Unit = fn() { () }, compose? : (view::View) -> Unit) -> Unit {
   let close = fn() { if dismissable && signals::untracked(dismiss_while) { cause(fn() { open.set(false) }) } }
   let open_gen = signals::ref_new(0)
   // (over the whole window: the app's own theme, whatever part of it asks)

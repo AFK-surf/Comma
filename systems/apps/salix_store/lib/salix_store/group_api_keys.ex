@@ -13,8 +13,9 @@ defmodule SalixStore.GroupApiKeys do
   another. Updates and deletes are always predicated on `(group_id, key_id)`:
   one group's request can never touch another group's row.
 
-  `kind` is `inbound` (Router post-message and Loop events) or `voice` (voice
-  sessions, docs/messaging-voice.md). The per-group cap counts one kind, and a
+  `kind` is `inbound` (Router post-message and Loop events), `voice` (voice
+  sessions, docs/messaging-voice.md) or `api` (the external model API,
+  docs/architecture/external-api.md). The per-group cap counts one kind, and a
   management call that names a kind touches only rows of that kind.
   """
 
@@ -165,7 +166,7 @@ defmodule SalixStore.GroupApiKeys do
   end
 
   @doc """
-  Delete every key of one group in one tenant, of both kinds. Returns the
+  Delete every key of one group in one tenant, of every kind. Returns the
   deleted `%{"key_id", "kind"}` pairs so the caller can notify live voice
   calls. A row of another tenant that names the same group id is untouched.
   """

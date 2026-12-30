@@ -33,7 +33,7 @@ test "station aux: local model servers are read on the auxiliary worker, and wha
   let aux_state = StationAuxState::new(tmp)
   let aw : ui::Worker[StationAuxCmd, StationEv] = ui::Worker::inline(fn(cmd : StationAuxCmd, emit : (StationEv) -> Unit) {
     aux_cmds.push(match cmd {
-      StationAuxCmd::RefreshLocalModels(_) => "refresh"
+      StationAuxCmd::RefreshLocalModels(_, _) => "refresh"
       _ => "other"
     })
     station_aux_step(aux_state, cmd, emit)
@@ -61,7 +61,7 @@ test "station aux: while a local model server's call has not come back, a worksp
   host.sync_session()
   debug_assert(station_cmds == ["start", "admit:" + ws], "the workspace's request reached the station worker: " + station_cmds.join(","))
   match actx.recv() {
-    Some(StationAuxCmd::RefreshLocalModels(_)) => ()
+    Some(StationAuxCmd::RefreshLocalModels(_, _)) => ()
     _ => debug_assert(false, "the model call waits on the auxiliary worker, not on the station worker")
   }
   sw.close()

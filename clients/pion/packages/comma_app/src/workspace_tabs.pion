@@ -1,0 +1,2217 @@
+// Comma Desktop's 36pt Workspace Multi-Tab WindowBar (`comma_app` view layer).
+//
+// Performance & architectural properties:
+// - O(1) closed-form layout & hit-testing (`comma_app_state::workspace_tabs_solve`): zero per-slot linear scans.
+// - O(visible) viewport virtualization: mounts only `[first_vis .. last_vis]` normal tabs (`<= ~15` View subtrees at
+//   1440pt width even when 1,000 tabs are open), quantized by integer tab slots so smooth scrolling does not thrash
+//   `View::each` within a slot.
+// - Visible-only `visible_task_meta` with structural `Array::Eq`: background task streaming that does not change a
+//   mounted tab's `(title, TaskState)` wakes zero tab subtrees.
+// - Memoized `WorkspaceTitleWidthCache`: measures each unique tab title string at most once per font scale/family,
+//   eliminating per-frame `ui::host_words_measure` calls during hover, resize, and drag animations.
+// - Dedicated Top-Z 100% Opaque Solid Drag Ghost: mounted after `track.each` with `alpha == 0xFF`, `0.5px` border,
+//   and `shadow_sm` elevation so dragged tabs render cleanly above both left and right neighbors with zero bleed-through
+//   and remain mounted even when auto-scrolling across hundreds of virtualized tabs.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+// Component token steps (`clients/pion/AGENTS.md`: Tailwind steps via `tw(n)` or `comma_tokens`, arbitrary CSS steps commented).
+// `pl-[10px]` leading inset when system traffic lights are absent (aligns first 24pt button over 44pt LeftRail center).
+let window_bar_no_lights_inset : Double = comma_ui::tw(2.5)
+// `w-[94px]` Windows/Linux owned window-buttons cluster (`divider + 3 × 24pt buttons + gaps`).
+let owned_window_buttons_w : Double = comma_ui::tw(23.5)
+// `w-[9px]` Pinned-to-Normal vertical separator slot (`4pt` pad + `1px` hairline + `4pt` pad).
+let pinned_separator_slot_w : Double = comma_tokens::space_xs * 2.0 + comma_tokens::border_width_default
+// `h-3` (`12pt`) Pinned-to-Normal vertical hairline height.
+let pinned_separator_line_h : Double = comma_ui::tw(3.0)
+// `w-[22px]` overflow viewport edge fade mask (`fades`).
+let strip_overflow_fade_w : Double = comma_ui::tw(5.5)
+// `w-60` (`240pt`) horizontal paging step for `[‹]` / `[›]` buttons.
+let strip_pager_step_w : Double = comma_ui::tw(60.0)
+// `min-w-[140px]` threshold on a normal tab pill to show the secondary hover `Copy link` action beside `[×]`.
+let tab_copy_link_min_w : Double = comma_ui::tw(35.0)
+// `pr-11` (`44pt`), `pr-[22px]`, `pr-[18px]`, `pr-3.5` (`14pt`) right text reserves for hover actions / unread dot.
+let tab_reserve_two_actions : Double = comma_ui::tw(11.0)
+let tab_reserve_one_action : Double = comma_ui::tw(5.5)
+let tab_reserve_unread_dot : Double = comma_ui::tw(4.5)
+let tab_ghost_reserve_unread : Double = comma_ui::tw(3.5)
+// `w-4` (`16pt`) trailing title text fade mask when title overflows pill text box.
+let tab_title_fade_w : Double = comma_ui::tw(4.0)
+// `min-w-100` (`400pt`) inner non-shrinking single-line title text box inside `clips(true)` container.
+let tab_title_inner_min_w : Double = comma_ui::tw(100.0)
+// `size-3` (`12pt`) / `size-3.5` (`14pt`) hover action glyphs inside `size-5` (`20pt`) mini buttons.
+let tab_link_action_icon_sz : Double = comma_ui::tw(3.0)
+let tab_close_action_icon_sz : Double = comma_ui::tw(3.5)
+// `size-1.5` (`6pt`) unread indicator dot on normal tabs (`top-[11px] right-2`).
+let tab_unread_dot_sz : Double = comma_ui::tw(1.5)
+let tab_unread_dot_top : Double = comma_ui::tw(2.75)
+// `size-[5.6px]` unread pip on `28×28pt` pinned tabs (`top-[3.5px] right-[3.5px]`) with concentric `clip_out`.
+let pin_unread_pip_inset : Double = comma_ui::tw(0.875)
+let pin_unread_pip_sz : Double = comma_ui::tw(1.4)
+let pin_unread_cut_x_from_right : Double = comma_ui::tw(2.5)
+let pin_unread_cut_top : Double = comma_ui::tw(0.625)
+let pin_unread_cut_sz : Double = comma_ui::tw(1.9)
+let pin_unread_cut_r : Double = comma_ui::tw(0.95)
+// `ms-[80ms]` crisp hover transition & tooltip delay; `ms-[180ms]` sidebar spacer glide; `ms-[150ms]` new-tab entrance.
+let tab_hover_ms : Double = 80.0
+let tab_spacer_glide_ms : Double = comma_tokens::css_collapse_container_duration
+let tab_born_enter_ms : Double = 150.0
+let auto_scroll_tick_ms : Double = 16.0
+
+///|
+/// Whether the current pointer click is holding the platform's primary "open in background tab" modifier (`⌘` on
+/// macOS, `Ctrl` on Windows/Linux, without conflicting modifiers) while desktop Workspace Multi-Tab is active.
+fn wants_background_tab(m : comma_app_state::AppModel) -> Bool {
+  if !m.workspace_tabs_active_here() {
+    return false
+  }
+  let mods = ui::mods_held()
+  if m.platform == comma_app_state::Platform::MacOS {
+    (mods & ui::mod_cmd) != 0 && (mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_shift_key)) == 0
+  } else {
+    (mods & ui::mod_ctrl) != 0 && (mods & (ui::mod_cmd | ui::mod_alt | ui::mod_shift_key)) == 0
+  }
+}
+
+///|
+/// Open `route` in a new background Workspace Tab (leaving the active tab untouched) when `⌘`/`Ctrl` is held on a
+/// pointer click, otherwise navigate the active tab normally.
+fn click_open_route(m : comma_app_state::AppModel, route : comma_app_state::Route) -> Unit {
+  if wants_background_tab(m) {
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(route),
+      true,
+    )))
+  } else {
+    m.act(comma_app_state::AppAction::Navigate(route))
+  }
+}
+
+///|
+/// Open `task_id` in a new background Workspace Tab (leaving the active tab untouched) when `⌘`/`Ctrl` is held on a
+/// pointer click, otherwise run `fallback`.
+fn click_open_task_or(m : comma_app_state::AppModel, task_id : String, fallback : () -> Unit) -> Unit {
+  if wants_background_tab(m) {
+    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      comma_app_state::WorkspaceTabTarget::TabRoute(m.task_detail_route(task_id)),
+      true,
+    )))
+  } else {
+    fallback()
+  }
+}
+
+///|
+/// Bounded memoization cache for tab title pixel widths (`type_mini`, `weight_medium`), invalidated automatically
+/// whenever font scale, font family, or locale changes.
+pub struct WorkspaceTitleWidthCache {
+  priv widths : Map[String, Double]
+  priv mut count : Int
+  priv mut env_key : String
+}
+
+///|
+pub fn WorkspaceTitleWidthCache::new() -> WorkspaceTitleWidthCache {
+  WorkspaceTitleWidthCache::{ widths: Map::new(), count: 0, env_key: "" }
+}
+
+///|
+/// Returns the single-line rendered pixel width of `title`, measuring via `ui::host_words_measure` at most once per
+/// unique string within the current `(fontSize, fontFamily)` configuration (`O(1)` amortized lookup).
+pub fn WorkspaceTitleWidthCache::measure(
+  self : WorkspaceTitleWidthCache,
+  title : String,
+  env_key : String,
+) -> Double {
+  if title == "" {
+    return 0.0
+  }
+  if self.env_key != env_key {
+    self.widths.clear()
+    self.count = 0
+    self.env_key = env_key
+  }
+  match self.widths.get(title) {
+    Some(w) => w
+    None => {
+      if self.count >= 512 {
+        self.widths.clear()
+        self.count = 0
+      }
+      let (w, _) = ui::host_words_measure(
+        title,
+        comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium),
+        -1.0,
+        1.0,
+      )
+      if w > 0.0 {
+        self.widths.set(title, w)
+        self.count = self.count + 1
+        w
+      } else {
+        title.length().to_double() * comma_tokens::space_sm
+      }
+    }
+  }
+}
+
+///|
+/// Returns the number of cached unique title measurements (for deterministic cache-hit verification in tests).
+pub fn WorkspaceTitleWidthCache::cached_count(self : WorkspaceTitleWidthCache) -> Int {
+  self.count
+}
+
+#derive(Eq)
+enum WorkspaceTabGlyph {
+  GlyphPlace(String, String)
+  GlyphTask(Option[comma_app_state::TaskState])
+  GlyphFile(String)
+}
+
+#derive(Eq)
+struct VisNormalTab {
+  tab : comma_app_state::WorkspaceTab
+  normal_idx : Int
+  on : Bool
+}
+
+#derive(Eq)
+struct ActiveDragOrder {
+  from : Int
+  to : Int
+  exp_n : Int
+  exp_id : String
+  exp_uid : String
+  exp_ws : String
+  exp_tab_w : Double
+}
+
+#derive(Eq)
+struct SettlingDrag {
+  id : String
+  target_idx : Int
+  exp_n : Int
+  exp_uid : String
+  exp_ws : String
+  exp_tab_w : Double
+  release_x : Double
+}
+
+///|
+/// Live reactive title of workspace `tab` derived directly from `AppModel` signals and current locale.
+pub fn workspace_tab_title(m : comma_app_state::AppModel, tab : comma_app_state::WorkspaceTab) -> String {
+  match tab.target {
+    comma_app_state::WorkspaceTabTarget::TabDriveFile(fid) => {
+      let name = drive_tab_file_name(m, fid)
+      if name != "" { name } else { msg("nav_drive") }
+    }
+    comma_app_state::WorkspaceTabTarget::TabRoute(r) =>
+      match comma_app_state::workspace_tab_task_id(tab) {
+        Some(tid) => {
+          let t = chat_task_ref(m, tid, "").title
+          if t != "" { t } else { msg("nav_tasks") }
+        }
+        None =>
+          match r {
+            comma_app_state::Route::Home | comma_app_state::Route::Login =>
+              if tab.is_new_home { msg("chat_browser_new_tab") } else { msg("nav_home") }
+            comma_app_state::Route::InboxOpen(_) => msg("nav_inbox")
+            comma_app_state::Route::Tasks(_, _, _) => msg("nav_tasks")
+            comma_app_state::Route::Chat(_) => msg("nav_tasks")
+            comma_app_state::Route::Place(n) => msg(n.message_key())
+          }
+      }
+  }
+}
+
+fn workspace_tab_glyph_of(m : comma_app_state::AppModel, tab : comma_app_state::WorkspaceTab) -> WorkspaceTabGlyph {
+  match tab.target {
+    comma_app_state::WorkspaceTabTarget::TabDriveFile(fid) =>
+      WorkspaceTabGlyph::GlyphFile(drive_tab_file_name(m, fid))
+    comma_app_state::WorkspaceTabTarget::TabRoute(r) =>
+      match comma_app_state::workspace_tab_task_id(tab) {
+        Some(_) => WorkspaceTabGlyph::GlyphTask(m.workspace_tab_task_state(tab))
+        None =>
+          match r {
+            comma_app_state::Route::Home | comma_app_state::Route::Login =>
+              WorkspaceTabGlyph::GlyphPlace("HomeIcon", "HomeFilledIcon")
+            comma_app_state::Route::InboxOpen(_) | comma_app_state::Route::Place(comma_app_state::Nav::Inbox) =>
+              WorkspaceTabGlyph::GlyphPlace("InboxIcon", "InboxFilledIcon")
+            comma_app_state::Route::Tasks(_, _, _) | comma_app_state::Route::Place(comma_app_state::Nav::Tasks) =>
+              WorkspaceTabGlyph::GlyphPlace("ListChecksIcon", "ListChecksFilledIcon")
+            comma_app_state::Route::Place(comma_app_state::Nav::Drive) =>
+              WorkspaceTabGlyph::GlyphPlace("Folder2Icon", "Folder2FilledIcon")
+            comma_app_state::Route::Place(comma_app_state::Nav::Apps) =>
+              WorkspaceTabGlyph::GlyphPlace("SquareGridCircleIcon", "SquareGridCircleIcon")
+            comma_app_state::Route::Place(comma_app_state::Nav::Plugins) =>
+              WorkspaceTabGlyph::GlyphPlace("PuzzleIcon", "PuzzleFilledIcon")
+            comma_app_state::Route::Place(comma_app_state::Nav::People) =>
+              WorkspaceTabGlyph::GlyphPlace("PeopleGroupIcon", "PeopleGroupFilledIcon")
+            comma_app_state::Route::Place(comma_app_state::Nav::Home) =>
+              WorkspaceTabGlyph::GlyphPlace("HomeIcon", "HomeFilledIcon")
+            comma_app_state::Route::Chat(_) =>
+              WorkspaceTabGlyph::GlyphPlace("ListChecksIcon", "ListChecksFilledIcon")
+          }
+      }
+  }
+}
+
+fn render_workspace_tab_glyph(
+  parent : view::View,
+  glyph : WorkspaceTabGlyph,
+  on : () -> Bool,
+  ink : () -> Int64,
+  spins~ : Bool = true,
+) -> Unit {
+  let sz = comma_ui::tw(3.5)
+  match glyph {
+    WorkspaceTabGlyph::GlyphPlace(rest, filled) =>
+      if rest == filled {
+        let _ = comma_ui::icon_node(parent, ic(rest), sz, ink)
+      } else {
+        parent.show(fn() { !on() }, at_once=true, fn(s : view::View) { let _ = comma_ui::icon_node(s, ic(rest), sz, ink) })
+        parent.show(on, at_once=true, fn(s : view::View) { let _ = comma_ui::icon_node(s, ic(filled), sz, ink) })
+      }
+    WorkspaceTabGlyph::GlyphTask(st) =>
+      match st {
+        Some(s) => { let _ = status_glyph_node(parent, s, sz, spins=(spins && s == comma_app_state::TaskState::InProgress)) }
+        None => { let _ = comma_ui::icon_node(parent, ic("CircleDashedIcon"), sz, ink) }
+      }
+    WorkspaceTabGlyph::GlyphFile(name) => {
+      let _ = file_type_icon_node(parent, if name != "" { name } else { "file.txt" }, size=sz)
+    }
+  }
+}
+
+///|
+/// Comma Desktop's 36pt Workspace Multi-Tab WindowBar:
+/// `[Traffic Lights] [◧] [← →]  (dynamic canvas-aligned spacer)  [Pinned | Virtualized Normal Tabs ... [‹ ›] [+]]   [◨] [Win/Linux Keys]`
+pub fn workspace_window_bar_node(
+  parent : view::View,
+  frame : Frame,
+  split : ShellSplit,
+  chrome : () -> comma_app_state::SpaceChromeTokens,
+  fold_page : () -> Unit,
+  traffic_lights : Bool,
+  show_history : Bool,
+  can_back : () -> Bool,
+  can_forward : () -> Bool,
+  binding_caps : (comma_app_state::Shortcut) -> () -> Array[String],
+  window_keys~ : () -> Bool = fn() { ui::window_keys_own_now() },
+  drag_preview~ : Option[(Int, Int, Double)] = None,
+) -> view::View {
+  let m = frame.model
+  let mac = m.platform == comma_app_state::Platform::MacOS
+  let title_cache = WorkspaceTitleWidthCache::new()
+  let locked_w : signals::Signal[Option[Double]] = signals::signal(None)
+  let just_born_id : signals::Ref[String] = signals::ref_new("")
+  // Orthogonal drag signals (frequency-separated so 240Hz pointer moves notify ONLY `ghost.offset` = 1 subscriber!):
+  // - `drag_order`: mutates ONLY on drag start/end or when `to` crosses a `±0.5 * pitch` slot boundary.
+  // - `drag_dx`: live clamped horizontal displacement in points — mutates at 240Hz, read exclusively by `ghost.offset`.
+  let (init_order, init_dx) : (Option[ActiveDragOrder], Double) = match drag_preview {
+    Some((f, t, dx)) => {
+      let norms = signals::untracked(fn() { m.normal_workspace_tabs() })
+      if f >= 0 && f < norms.length() {
+        (
+          Some(ActiveDragOrder::{
+            from: f,
+            to: t,
+            exp_n: norms.length(),
+            exp_id: norms[f].id,
+            exp_uid: m.user_id.untracked(),
+            exp_ws: m.ui.workspace_id.untracked(),
+            exp_tab_w: 0.0,
+          }),
+          dx,
+        )
+      } else {
+        (None, 0.0)
+      }
+    }
+    None => (None, 0.0)
+  }
+  let drag_order : signals::Signal[Option[ActiveDragOrder]] = signals::signal(init_order)
+  drag_order.set_broadcast(true)
+  let drag_dx : signals::Signal[Double] = signals::signal(init_dx)
+  let settling_drag : signals::Signal[Option[SettlingDrag]] = signals::signal(None)
+  settling_drag.set_broadcast(true)
+  let cancel_settle_timer : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+  let last_before_topo_geom : signals::Ref[(Double, Double, Int)] = signals::ref_new(
+    (comma_ui::workspace_tab_max_width, comma_ui::workspace_tab_max_width + comma_ui::workspace_tab_gap, 1),
+  )
+  let drag_origin : signals::Ref[(Int, Double, Double)] = signals::ref_new((0, 0.0, 0.0))
+  let drag_vp_x : signals::Ref[Option[Double]] = signals::ref_new(None)
+  let auto_scroll_armed : signals::Ref[Bool] = signals::ref_new(false)
+  let auto_scroll_last_ms : signals::Ref[Option[Double]] = signals::ref_new(None)
+  let auto_scroll_carry : signals::Ref[Double] = signals::ref_new(0.0)
+  let scroll = view::Scroll::across()
+  let pin_scroll = view::Scroll::across()
+
+  let font_env_key = fn() -> String {
+    m.pref("fontSize", "default") + "|" + font_family_pref(m)
+  }
+
+  let clear_settling_now = fn() -> Unit {
+    let stop = cancel_settle_timer.v
+    cancel_settle_timer.v = fn() { }
+    stop()
+    if signals::untracked(fn() { settling_drag.get() is Some(_) }) {
+      settling_drag.set(None)
+    }
+  }
+
+  let start_settling_on = fn(anchor : view::View, sd : SettlingDrag) -> Unit {
+    let stop = cancel_settle_timer.v
+    cancel_settle_timer.v = fn() { }
+    stop()
+    settling_drag.set(Some(sd))
+    cancel_settle_timer.v = anchor.at_moment(anchor.cause_at() + comma_tokens::ms_spatial_move, fn() {
+      cancel_settle_timer.v = fn() { }
+      if signals::untracked(fn() { settling_drag.get() is Some(_) }) {
+        comma_ui::cause(fn() {
+          settling_drag.set(None)
+        })
+      }
+    })
+  }
+
+  let cancel_drag_now = fn() -> Unit {
+    drag_vp_x.v = None
+    auto_scroll_armed.v = false
+    auto_scroll_last_ms.v = None
+    auto_scroll_carry.v = 0.0
+    if signals::untracked(fn() { drag_order.get() is Some(_) || settling_drag.get() is Some(_) }) {
+      comma_ui::cause(fn() {
+        clear_settling_now()
+        if signals::untracked(fn() { drag_order.get() is Some(_) }) {
+          drag_order.set(None)
+          drag_dx.set(0.0)
+        }
+      })
+    }
+  }
+
+  let cancel_drag_to_origin_on = fn(anchor : view::View) -> Unit {
+    drag_vp_x.v = None
+    auto_scroll_armed.v = false
+    auto_scroll_last_ms.v = None
+    auto_scroll_carry.v = 0.0
+    guard signals::untracked(fn() { drag_order.get() }) is Some(ord) else { return }
+    let norms = signals::untracked(fn() { m.normal_workspace_tabs() })
+    let valid = ord.exp_tab_w > 0.0 &&
+      norms.length() == ord.exp_n &&
+      ord.from >= 0 &&
+      ord.from < norms.length() &&
+      norms[ord.from].id == ord.exp_id &&
+      m.user_id.untracked() == ord.exp_uid &&
+      m.ui.workspace_id.untracked() == ord.exp_ws
+    let pitch = ord.exp_tab_w + comma_ui::workspace_tab_gap
+    let target_x = ord.from.to_double() * pitch
+    let release_x = target_x + signals::untracked(fn() { drag_dx.get() })
+    comma_ui::cause(fn() {
+      drag_order.set(None)
+      drag_dx.set(0.0)
+      if valid && !ui::reduced_motion() && (release_x - target_x).abs() >= 0.5 {
+        start_settling_on(anchor, SettlingDrag::{
+          id: ord.exp_id,
+          target_idx: ord.from,
+          exp_n: ord.exp_n,
+          exp_uid: ord.exp_uid,
+          exp_ws: ord.exp_ws,
+          exp_tab_w: ord.exp_tab_w,
+          release_x,
+        })
+      } else {
+        clear_settling_now()
+      }
+    })
+  }
+
+  let do_tab_ex = fn(act : comma_app_state::WorkspaceTabAct, locks_width : Option[Double], marks_born : Bool) -> Unit {
+    let before_act = signals::untracked(fn() { m.workspace_tabs.active_id.get() })
+    comma_ui::cause(fn() {
+      clear_settling_now()
+      match locks_width {
+        Some(w) if w > 0.0 => locked_w.set(Some(w))
+        _ => locked_w.set(None)
+      }
+      m.act(comma_app_state::AppAction::WorkspaceTabs(act))
+      if marks_born {
+        let after_act = signals::untracked(fn() { m.workspace_tabs.active_id.get() })
+        if after_act != before_act {
+          just_born_id.v = after_act
+        }
+      }
+    })
+  }
+  let do_tab = fn(act : comma_app_state::WorkspaceTabAct) -> Unit { do_tab_ex(act, None, false) }
+  let do_tab_born = fn(act : comma_app_state::WorkspaceTabAct) -> Unit { do_tab_ex(act, None, true) }
+  let do_tab_lock = fn(act : comma_app_state::WorkspaceTabAct, w : Double) -> Unit { do_tab_ex(act, Some(w), false) }
+
+  parent.box(fn(bar : view::View) -> Unit {
+    let lights = fn() { comma_ui::window_lights_now(traffic_lights) }
+    let card_ground = fn() { space_card_ground(chrome()) }
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(comma_ui::desktop_window_bar_height)))
+    .padding(view::Live::Is((0.0, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
+    .shrink(view::Live::Is(0.0))
+    .moves_window(view::Live::Is(true))
+    .on_key_first(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape && signals::untracked(fn() { drag_order.get() is Some(_) }) && drag_preview is None {
+        cancel_drag_to_origin_on(bar)
+        true
+      } else {
+        false
+      }
+    })
+
+    // Cancel any active tab drag (and rapid-close width lock) on window blur, modal open, account switch, or workspace switch!
+    let prev_scope : signals::Ref[(String, String)] = signals::ref_new(
+      signals::untracked(fn() { (m.user_id.get(), m.ui.workspace_id.get()) }),
+    )
+    bar.reacts(fn() {
+      (
+        ui::this_window_focused(),
+        m.palette.get() is Some(_),
+        m.settings.get() is Some(_),
+        m.new_task.get() is Some(_),
+        m.user_id.get(),
+        m.ui.workspace_id.get(),
+      )
+    }, fn(st : (Bool, Bool, Bool, Bool, String, String)) {
+      let (focused, pal, set, nt, uid, ws) = st
+      let scope_changed = (uid, ws) != prev_scope.v
+      prev_scope.v = (uid, ws)
+      if scope_changed && signals::untracked(fn() { locked_w.get() is Some(_) }) {
+        locked_w.set(None)
+      }
+      if (!focused || pal || set || nt || scope_changed) && drag_preview is None {
+        cancel_drag_now()
+      }
+    }, at_start=false)
+
+    // 1. Leading Chrome Controls: [Coaxial Traffic Lights] [◧ Fold PageSidebar] [← Back] [→ Forward]
+    let _ = bar.box(fn(lead : view::View) -> Unit {
+      let _ = lead
+      .shrink(view::Live::Is(0.0))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+      .padding(view::Live::By(fn() { (if lights() { comma_ui::desktop_traffic_lights_inset } else { window_bar_no_lights_inset }, 0.0, 0.0, 0.0) }))
+      if traffic_lights {
+        lead.show(lights, fn(tl : view::View) -> Unit {
+          let _ = tl
+          .width(view::Live::Is(Some(comma_ui::desktop_traffic_lights_width)))
+          .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+          .shrink(view::Live::Is(0.0))
+        }, at_once=true)
+      }
+      let side_there = fn() { m.page_side.get() is Some(_) }
+      let side_shown = fn() { match m.page_side.get() { Some(s) => s.shown; None => false } }
+      let side_crowded = fn() { match m.page_side.get() { Some(s) => s.crowded; None => false } }
+      let side_name = fn() {
+        let panel = match split.now() { Some(p) => msg(p.page.label_key()); None => msg("nav_home") }
+        msg(if side_shown() { "home_collapse_panel" } else { "home_expand_panel" }, args=[("panel", panel)])
+      }
+      lead.show(side_there, fn(slot : view::View) -> Unit {
+        let _ = slot.shrink(view::Live::Is(0.0))
+        let btn = comma_ui::shell_icon_button_node_toggle(
+          slot,
+          fades=comma_tokens::ms_panel_enter,
+          comma_icons::outlined_layout_align_left,
+          comma_icons::filled_sidebar_simple_left_square,
+          side_shown,
+          side_name,
+          fold_page,
+          disabled=side_crowded,
+        )
+        let _ = btn.says(view::Live::By(fn() {
+          Some(view::said(view::Role::Button, label=side_name(), expanded=side_shown(), disabled=side_crowded()))
+        }))
+        comma_ui::tooltip_node(
+          frame.layer,
+          btn,
+          side_name,
+          side=view::Side::Bottom,
+          shortcut_by=binding_caps(comma_app_state::Shortcut::TogglePageSidebar),
+          disabled=side_crowded,
+        )
+      }, at_once=true)
+      if show_history {
+        let _ = lead.box(fn(h : view::View) -> Unit {
+          let _ = h.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs))
+          let back_label = fn() { msg("shell_back") }
+          let fwd_label = fn() { msg("shell_forward") }
+          let no_back = fn() { !can_back() }
+          let no_fwd = fn() { !can_forward() }
+          let back_btn = comma_ui::shell_icon_button_node(
+            h,
+            comma_icons::outlined_arrow_left,
+            back_label,
+            fn() { m.act(comma_app_state::AppAction::Back) },
+            disabled=no_back,
+            press_toward=-1.0,
+          )
+          let fwd_btn = comma_ui::shell_icon_button_node(
+            h,
+            comma_icons::outlined_arrow_right,
+            fwd_label,
+            fn() { m.act(comma_app_state::AppAction::Forward) },
+            disabled=no_fwd,
+            press_toward=1.0,
+          )
+          comma_ui::tooltip_node(
+            frame.layer,
+            back_btn,
+            back_label,
+            side=view::Side::Bottom,
+            shortcut_by=binding_caps(comma_app_state::Shortcut::HistoryBack),
+            disabled=no_back,
+          )
+          comma_ui::tooltip_node(
+            frame.layer,
+            fwd_btn,
+            fwd_label,
+            side=view::Side::Bottom,
+            shortcut_by=binding_caps(comma_app_state::Shortcut::HistoryForward),
+            disabled=no_fwd,
+          )
+        })
+      }
+    })
+
+    // 2. Dynamic Canvas-Aligned Spacer (glides smoothly with RouteSplit PageSidebar fold/resize)
+    let lead_end = fn() -> Double {
+      let base = if lights() {
+        comma_ui::desktop_traffic_lights_inset + comma_ui::desktop_traffic_lights_width + comma_tokens::space_md
+      } else {
+        window_bar_no_lights_inset
+      }
+      let fold_w = if m.page_side.get() is Some(_) { comma_ui::tw(6.0) + comma_tokens::space_md } else { 0.0 }
+      let hist_w = if show_history { comma_ui::tw(6.0) + comma_tokens::space_xs + comma_ui::tw(6.0) } else { 0.0 }
+      base + fold_w + hist_w
+    }
+    let page_extra = fn(p : PageSplit, v : view::View) -> Double {
+      let r = p.route()
+      if p.room(r).single {
+        return 0.0
+      }
+      let laid = p.laid(r)
+      if laid <= 0.5 {
+        return 0.0
+      }
+      let taken = p.taken(r, v)
+      let open_factor = taken / laid
+      let unfolded_w = if open_factor > 0.001 {
+        (taken + p.lead(r, v)) / open_factor
+      } else {
+        laid
+      }
+      let full_extra = comma_app_state::left_rail_width + unfolded_w - lead_end() - comma_tokens::space_lg
+      if full_extra <= 0.0 {
+        0.0
+      } else {
+        full_extra * open_factor
+      }
+    }
+    let has_side = fn() { split.now() is Some(_) }
+    let side_ease = comma_ui::eased_by(bar, has_side, tab_spacer_glide_ms, comma_tokens::ease_surface_smooth_out)
+    let last_open_extra : signals::Ref[Double] = signals::ref_new(comma_ui::tw(51.0))
+    let spacer_w = fn(v : view::View) -> Double {
+      let base = comma_tokens::space_lg
+      match split.now() {
+        Some(p) => {
+          let extra = page_extra(p, v)
+          last_open_extra.v = extra
+          base + extra * side_ease.shown(bar)
+        }
+        None => base + last_open_extra.v * side_ease.shown(bar)
+      }
+    }
+
+    // Guest sessions display the sign-up banner centered between leading and trailing controls.
+    bar.show(fn() { m.more.guest_session.get() }, at_once=true, fn(guest_host : view::View) {
+      let _ = guest_host
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(0.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .row(view::Live::Is(true))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      guest_banner(guest_host, m)
+    })
+
+    // 3. Signed-in Member Workspace Multi-Tab Strip
+    bar.show(fn() { !m.more.guest_session.get() }, at_once=true, fn(member_row : view::View) {
+      let _ = member_row
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(0.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(0.0))
+
+      let _ = member_row.box(fn(sp : view::View) -> Unit {
+        let _ = sp
+        .shrink(view::Live::Is(0.0))
+        .height(view::Live::Is(Some(comma_tokens::border_width_default)))
+        .width(view::Live::By(fn() { Some(spacer_w(sp)) }))
+      })
+
+      let _ = member_row.box(fn(host : view::View) -> Unit {
+        let _ = host
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(0.0))
+
+        // Release rapid-close pointer width lock cleanly once pointer leaves the tab strip.
+        host.reacts(fn() { ui::pointing() == ui::Pointing::Mouse && host.pointer_within() }, fn(inside : Bool) {
+          if !inside && signals::untracked(fn() { locked_w.get() }) is Some(_) {
+            comma_ui::cause(fn() {
+              locked_w.set(None)
+            })
+          }
+        }, at_start=false)
+
+        let pinned_tabs = host.memo_by(fn() { m.pinned_workspace_tabs() }, fn(a, b) { a == b })
+        let normal_tabs = host.memo_by(fn() { m.normal_workspace_tabs() }, fn(a, b) { a == b })
+        // Value-gated boolean signal for lone blank Home tab (`+1` reader on `m.route` & `m.workspace_tabs.tabs` instead
+        // of `12 × visible_tabs` transitive readers; mutates ONLY when `1 blank Home <-> != 1 blank Home` flips!).
+        let lone_sig : signals::Signal[Bool] = signals::signal(
+          signals::untracked(fn() { m.is_lone_blank_home_tab() }),
+        )
+        host.reacts(fn() { m.is_lone_blank_home_tab() }, fn(is_lone : Bool) {
+          if is_lone != signals::untracked(fn() { lone_sig.get() }) {
+            lone_sig.set(is_lone)
+          }
+        })
+        let lone_blank_home = fn() -> Bool { lone_sig.get() }
+
+        // Compute total budget available for `[Pinned | Separator | Normal Tabs | Pager]` before `[+]` and trailing icons,
+        // capping the pinned cluster smoothly in narrow (`500pt`) windows so normal tabs, `[+]`, and Windows window buttons
+        // are NEVER pushed off-screen even with 16+ pinned tabs!
+        let cluster_budgets = fn(v : view::View) -> (Double, Double, Double) {
+          let win_w = m.window.get().0
+          let win_btns_w = if window_keys() { owned_window_buttons_w } else { 0.0 }
+          let trail_w = comma_tokens::space_md + comma_ui::tw(6.0) + comma_tokens::space_lg + win_btns_w
+          let pins = pinned_tabs().length()
+          let norms = normal_tabs().length()
+          let sep_w = if pins > 0 && norms > 0 { pinned_separator_slot_w } else { 0.0 }
+          let raw_pin_w = if pins == 0 {
+            0.0
+          } else {
+            pins.to_double() * comma_ui::workspace_tab_pin_width +
+              (pins - 1).to_double() * comma_ui::workspace_tab_gap
+          }
+          let total_room = win_w - lead_end() - spacer_w(v) - trail_w - comma_app_state::workspace_tab_plus_w - sep_w
+          let norms_min_total = if norms <= 0 {
+            0.0
+          } else {
+            norms.to_double() * comma_ui::workspace_tab_min_width +
+              (norms - 1).to_double() * comma_ui::workspace_tab_gap
+          }
+          // When `norms > 1` overflows alongside pinned tabs, `workspace_tabs_solve` renders at least one 112pt tab
+          // viewport AND `host` mounts the 54pt `[‹ ›]` pager beside it: reserve `112 + 54 = 166pt` before capping
+          // `pin_vp_w` so `[‹ ›] [+]` and Windows `94pt` controls never clip past `win_w` even at `500pt` with 16 pins!
+          let will_overflow_norms = norms > 1 && raw_pin_w + norms_min_total > total_room + 0.5
+          let min_norm_reserve = if norms <= 0 {
+            0.0
+          } else if will_overflow_norms {
+            comma_ui::workspace_tab_min_width + comma_app_state::workspace_tab_pager_w
+          } else {
+            comma_ui::workspace_tab_min_width
+          }
+          let max_pin_room = if total_room - min_norm_reserve > comma_ui::workspace_tab_pin_width {
+            total_room - min_norm_reserve
+          } else {
+            comma_ui::workspace_tab_pin_width
+          }
+          let pin_vp_w = if raw_pin_w <= max_pin_room { raw_pin_w } else { max_pin_room }
+          let norm_avail = total_room - pin_vp_w
+          let clamped_norm_avail = if norm_avail < min_norm_reserve {
+            min_norm_reserve
+          } else {
+            norm_avail
+          }
+          (raw_pin_w, pin_vp_w, clamped_norm_avail)
+        }
+
+        let layout_for = fn(v : view::View, sx : Double) -> comma_app_state::WorkspaceTabLayout {
+          let (_, _, norm_avail) = cluster_budgets(v)
+          comma_app_state::workspace_tabs_solve(normal_tabs().length(), norm_avail, locked_w.get(), sx)
+        }
+
+        // Validate active drag order against live normal_tabs count, tab identity, account, workspace, and tab width!
+        // Short-circuits on `drag_order.get()` FIRST so idle strips subscribe to `drag_order` alone (`0` dependency on `normal_tabs`).
+        let valid_order = host.memo_by(
+          fn() -> Option[(Int, Int)] {
+            guard drag_order.get() is Some(ord) else { return None }
+            let norms = normal_tabs()
+            let uid = m.user_id.get()
+            let ws = m.ui.workspace_id.get()
+            if norms.length() == ord.exp_n &&
+              ord.from >= 0 &&
+              ord.from < norms.length() &&
+              norms[ord.from].id == ord.exp_id &&
+              uid == ord.exp_uid &&
+              ws == ord.exp_ws &&
+              (ord.exp_tab_w <= 0.0 || (layout_for(host, 0.0).tab_w - ord.exp_tab_w).abs() <= 1.0) {
+              Some((ord.from, ord.to))
+            } else {
+              None
+            }
+          },
+          fn(a, b) { a == b },
+        )
+        let any_dragging = host.memo_by(fn() -> Bool { valid_order() is Some(_) }, fn(a, b) { a == b })
+        let valid_settling = host.memo_by(
+          fn() -> Option[SettlingDrag] {
+            if valid_order() is Some(_) {
+              return None
+            }
+            guard settling_drag.get() is Some(sd) else { return None }
+            let norms = normal_tabs()
+            let uid = m.user_id.get()
+            let ws = m.ui.workspace_id.get()
+            if norms.length() == sd.exp_n &&
+              sd.target_idx >= 0 &&
+              sd.target_idx < norms.length() &&
+              norms[sd.target_idx].id == sd.id &&
+              uid == sd.exp_uid &&
+              ws == sd.exp_ws &&
+              (sd.exp_tab_w <= 0.0 || (layout_for(host, 0.0).tab_w - sd.exp_tab_w).abs() <= 1.0) {
+              Some(sd)
+            } else {
+              None
+            }
+          },
+          fn(a, b) { a == b },
+        )
+        let ghost_shown = host.memo_by(
+          fn() -> Bool { valid_order() is Some(_) || valid_settling() is Some(_) },
+          fn(a, b) { a == b },
+        )
+
+        // Auto-reveal active pinned or normal tab on initial mount, when workspace or `active_id` changes, when active
+        // index shifts outside rapid-close lock, or when viewport width shrinks — while keeping the scroll viewport
+        // anchored steady (only clamping `<= max_scroll`) when closing background tabs!
+        let last_revealed_ws : signals::Ref[String] = signals::ref_new("")
+        let last_revealed_act : signals::Ref[String] = signals::ref_new("")
+        let last_revealed_pin_idx : signals::Ref[Int] = signals::ref_new(-2)
+        let last_revealed_norm_idx : signals::Ref[Int] = signals::ref_new(-2)
+        let last_revealed_norm_len : signals::Ref[Int] = signals::ref_new(-1)
+        let last_revealed_vp : signals::Ref[Double] = signals::ref_new(-1.0)
+        let last_revealed_pin_vp : signals::Ref[Double] = signals::ref_new(-1.0)
+        host.reacts(fn() {
+          let (raw_pw, pin_vw, norm_avail) = cluster_budgets(host)
+          let norms = normal_tabs()
+          let pins = pinned_tabs()
+          let act = m.workspace_tabs.active_id.get()
+          let mut p_idx = -1
+          for i, t in pins {
+            if t.id == act {
+              p_idx = i
+              break
+            }
+          }
+          let mut n_idx = -1
+          if p_idx < 0 {
+            for i, t in norms {
+              if t.id == act {
+                n_idx = i
+                break
+              }
+            }
+          }
+          let lay0 = comma_app_state::workspace_tabs_solve(norms.length(), norm_avail, locked_w.get(), 0.0)
+          (m.ui.workspace_id.get(), act, p_idx, n_idx, norms.length(), raw_pw, pin_vw, lay0.vp_w, lay0.max_scroll)
+        }, fn(st : (String, String, Int, Int, Int, Double, Double, Double, Double)) {
+          let (ws_id, act_id, p_idx, n_idx, n_len, raw_pw, pin_vw, vp_w, max_sx) = st
+          let ws_changed = ws_id != last_revealed_ws.v
+          let act_changed = act_id != last_revealed_act.v
+          let pin_idx_changed = p_idx != last_revealed_pin_idx.v
+          let cross_partition = (p_idx >= 0) != (last_revealed_pin_idx.v >= 0)
+          let order_shifted = cross_partition || (
+            signals::untracked(fn() { locked_w.get() is None }) &&
+            n_len == last_revealed_norm_len.v &&
+            n_idx != last_revealed_norm_idx.v
+          )
+          let vp_shrunk = last_revealed_vp.v < 0.0 || vp_w < last_revealed_vp.v - 0.5
+          let pin_vp_shrunk = last_revealed_pin_vp.v < 0.0 || pin_vw < last_revealed_pin_vp.v - 0.5
+          last_revealed_ws.v = ws_id
+          last_revealed_act.v = act_id
+          last_revealed_pin_idx.v = p_idx
+          last_revealed_norm_idx.v = n_idx
+          last_revealed_norm_len.v = n_len
+          last_revealed_vp.v = vp_w
+          last_revealed_pin_vp.v = pin_vw
+
+          // 1. Pinned cluster reveal (`pin_scroll`) — including `⌃⇧P` pinning the active normal tab to the tail!
+          let cur_psx = pin_scroll.drawn_now()
+          let max_psx = if raw_pw > pin_vw { raw_pw - pin_vw } else { 0.0 }
+          if p_idx >= 0 && (ws_changed || act_changed || pin_idx_changed || pin_vp_shrunk) {
+            if max_psx > 0.5 {
+              let pin_pitch = comma_ui::workspace_tab_pin_width + comma_ui::workspace_tab_gap
+              let p_left = p_idx.to_double() * pin_pitch
+              let p_right = p_left + comma_ui::workspace_tab_pin_width
+              let target_psx = if p_left < cur_psx {
+                p_left
+              } else if p_right > cur_psx + pin_vw {
+                p_right - pin_vw
+              } else {
+                cur_psx
+              }
+              let clamped_psx = if target_psx < 0.0 { 0.0 } else if target_psx > max_psx { max_psx } else { target_psx }
+              if (clamped_psx - cur_psx).abs() > 0.5 {
+                pin_scroll.put(clamped_psx)
+              }
+            } else if cur_psx > 0.5 {
+              pin_scroll.put(0.0)
+            }
+          } else if cur_psx > max_psx + 0.5 {
+            pin_scroll.put(max_psx)
+          }
+
+          // 2. Normal cluster reveal (`scroll`)
+          let cur_sx = scroll.drawn_now()
+          if !ws_changed && !act_changed && !order_shifted && !vp_shrunk {
+            if cur_sx > max_sx + 0.5 {
+              scroll.put(max_sx)
+            }
+            return
+          }
+          if n_idx >= 0 {
+            let lay = signals::untracked(fn() { layout_for(host, cur_sx) })
+            if lay.overflows {
+              let target_sx = lay.reveal_scroll(n_idx, cur_sx)
+              if (target_sx - cur_sx).abs() > 0.5 {
+                scroll.put(target_sx)
+              }
+            } else if cur_sx > 0.5 {
+              scroll.put(0.0)
+            }
+          } else if cur_sx > max_sx + 0.5 {
+            scroll.put(max_sx)
+          }
+        })
+
+        // Shared context-menu builder (zero dead stubs, zero double dividers, strict split-view & copy-link gating).
+        let build_tab_context_menu = fn(tab : comma_app_state::WorkspaceTab, is_act : Bool, normal_idx : Int, normal_len : Int) -> Array[comma_ui::ContextEntry] {
+          let pin_sc = if mac { "⌃⇧P" } else { "Ctrl+Shift+P" }
+          let reopen_sc = if mac { "⇧⌘T" } else { "Ctrl+Shift+T" }
+          let close_sc = if mac { "⌘W" } else { "Ctrl+W" }
+          let close_others_sc = if mac { "⌥⌘W" } else { "Ctrl+Alt+W" }
+          let pin_key = if tab.pinned { "shell_sidebar_tab_unpin" } else { "shell_sidebar_tab_pin" }
+          let rows : Array[comma_ui::ContextEntry] = [
+            comma_ui::context_row(comma_ui::menu_item(
+              msg(pin_key),
+              fn() { do_tab(comma_app_state::WorkspaceTabAct::TogglePin(tab.id)) },
+              icon=ic("PinIcon"),
+              shortcut=pin_sc,
+            )),
+            comma_ui::context_row(comma_ui::menu_item(
+              msg("shell_sidebar_tab_duplicate"),
+              fn() { do_tab_born(comma_app_state::WorkspaceTabAct::Duplicate(tab.id)) },
+              icon=ic("CopyIcon"),
+            )),
+          ]
+          match comma_app_state::workspace_tab_task_id(tab) {
+            Some(tid) =>
+              rows.push(comma_ui::context_row(comma_ui::menu_item(
+                msg("coding_copy_link"),
+                fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CopyLink(tid))) },
+                icon=ic("ChainLinkIcon"),
+              )))
+            None => ()
+          }
+          let can_reopen = signals::untracked(fn() { m.workspace_tabs.closed.get() }).length() > 0
+          rows.push(comma_ui::context_row(comma_ui::menu_item(
+            msg("shell_tab_reopen_closed"),
+            fn() { do_tab_born(comma_app_state::WorkspaceTabAct::ReopenClosed) },
+            divided=true,
+            icon=ic("ResetIcon"),
+            shortcut=reopen_sc,
+            disabled=!can_reopen,
+          )))
+          if signals::untracked(fn() { m.workspace_tab_can_split(tab, is_act) }) {
+            rows.push(comma_ui::context_row(comma_ui::menu_item(
+              msg("shell_tab_open_split_view"),
+              fn() { do_tab(comma_app_state::WorkspaceTabAct::MergeToSplit(tab.id)) },
+              icon=ic("PanelRightIcon"),
+            )))
+          }
+          let close_disabled = signals::untracked(lone_blank_home)
+          rows.push(comma_ui::context_row(comma_ui::menu_item(
+            msg("shell_sidebar_tab_close"),
+            fn() { do_tab(comma_app_state::WorkspaceTabAct::Close(tab.id)) },
+            divided=true,
+            icon=ic("XIcon"),
+            shortcut=close_sc,
+            disabled=close_disabled,
+          )))
+          if !tab.pinned {
+            let has_others = normal_len > 1
+            let has_right = normal_idx >= 0 && normal_idx + 1 < normal_len
+            rows.push(comma_ui::context_row(comma_ui::menu_item(
+              msg("shell_sidebar_tab_close_others"),
+              fn() { do_tab(comma_app_state::WorkspaceTabAct::CloseOthers(tab.id)) },
+              icon=ic("LayersTwoIcon"),
+              shortcut=close_others_sc,
+              disabled=!has_others,
+            )))
+            rows.push(comma_ui::context_row(comma_ui::menu_item(
+              msg("shell_sidebar_tab_close_right"),
+              fn() { do_tab(comma_app_state::WorkspaceTabAct::CloseRight(tab.id)) },
+              icon=ic("ChevronDoubleRightIcon"),
+              disabled=!has_right,
+            )))
+          }
+          rows
+        }
+
+        // 3a+3b. Unified Accessible `Role::TabList` (`headless::radio_group(..., GroupKind::Tab)`) containing BOTH
+        // `[..Pinned Tabs, Separator, ..Virtualized Normal Tabs, Top-Z Solid Drag Ghost]`, with full-logical-order
+        // `Home` / `End` / `←` / `→` keyboard traversal across unmounted virtualized tabs!
+        let _ = headless::radio_group(
+          host,
+          fn() { msg("shell_tab_strip_label") },
+          fn() { m.workspace_tabs.active_id.get() },
+          fn(id : String) { do_tab(comma_app_state::WorkspaceTabAct::Select(id)) },
+          kind=headless::GroupKind::Tab,
+          fn(tab_list : view::View, group : headless::RadioGroup[String]) -> Unit {
+            let want_focus_id : signals::Ref[String] = signals::ref_new("")
+            let _ = tab_list
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(0.0))
+            .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+            .shrink(view::Live::Is(0.0))
+            .on_key_first(fn(k : view::Key) -> Bool {
+              if !tab_list.has_focus_within() {
+                return false
+              }
+              let all = signals::untracked(fn() { m.workspace_tabs.tabs.get() })
+              if all.length() <= 1 {
+                return false
+              }
+              let act = signals::untracked(fn() { m.workspace_tabs.active_id.get() })
+              let mut at = 0
+              for i, t in all {
+                if t.id == act {
+                  at = i
+                  break
+                }
+              }
+              let next_idx = if k.code == ui::key_code_home {
+                0
+              } else if k.code == ui::key_code_end {
+                all.length() - 1
+              } else if k.code == ui::key_code_left {
+                if at > 0 { at - 1 } else { all.length() - 1 }
+              } else if k.code == ui::key_code_right {
+                if at + 1 < all.length() { at + 1 } else { 0 }
+              } else {
+                return false
+              }
+              let picked = all[next_idx]
+              want_focus_id.v = picked.id
+              do_tab(comma_app_state::WorkspaceTabAct::Select(picked.id))
+              true
+            })
+
+            let base_layout = tab_list.memo_by(
+              fn() { layout_for(tab_list, 0.0) },
+              fn(a, b) { a == b },
+            )
+            // Value-gated `(tab_w, pitch, geom_turn)` signal so:
+            // 1. Opening/closing tabs in overflow mode (`tab_w == 112.0` unchanged) wakes ONLY shifted slots via `View::each`.
+            // 2. Tab-count / pin-count / width-lock changes atomically bump `geom_turn` alongside `(tab_w, pitch)` so both
+            //    `gliding_width` and `visual_x` ease smoothly along the exact same curve (`4.0pt` invariant gap every frame),
+            //    while window resize and `PageSidebar` fold keep `geom_turn` steady for `0ms` frame-locked tracking.
+            let prev_ep_seq : signals::Ref[Int] = signals::ref_new(m.workspace_tabs.epistemic_seq)
+            let prev_topo : signals::Ref[(Int, Int, Bool)] = signals::ref_new(
+              signals::untracked(fn() { (normal_tabs().length(), pinned_tabs().length(), locked_w.get() is Some(_)) }),
+            )
+            let init_lay0 = signals::untracked(base_layout)
+            last_before_topo_geom.v = (init_lay0.tab_w, init_lay0.pitch, prev_topo.v.0)
+            let geom_turn_ref : signals::Ref[Int] = signals::ref_new(0)
+            let slot_geom_sig : signals::Signal[(Double, Double, Int)] = signals::signal(
+              (init_lay0.tab_w, init_lay0.pitch, 0),
+            )
+            slot_geom_sig.set_broadcast(true)
+            tab_list.reacts(
+              fn() {
+                let l = base_layout()
+                (l.tab_w, l.pitch, normal_tabs().length(), pinned_tabs().length(), locked_w.get() is Some(_), m.workspace_tabs.epistemic_seq)
+              },
+              fn(st : (Double, Double, Int, Int, Bool, Int)) {
+                let (tw, pitch, n_len, p_len, is_locked, ep_seq) = st
+                let epistemic_reset = ep_seq != prev_ep_seq.v
+                let old_n_len = prev_topo.v.0
+                let topo = (n_len, p_len, is_locked)
+                let topo_changed = topo != prev_topo.v
+                prev_ep_seq.v = ep_seq
+                prev_topo.v = topo
+                let cur = signals::untracked(fn() { slot_geom_sig.get() })
+                if epistemic_reset {
+                  // Epistemic strip replacement (account/workspace switch, prefs hydration): 0ms instant mount.
+                  last_before_topo_geom.v = (tw, pitch, n_len)
+                  if (tw - cur.0).abs() > 0.001 || (pitch - cur.1).abs() > 0.001 {
+                    comma_ui::cause(fn() {
+                      slot_geom_sig.set((tw, pitch, geom_turn_ref.v))
+                    })
+                  }
+                  return
+                }
+                if topo_changed {
+                  last_before_topo_geom.v = (cur.0, cur.1, old_n_len)
+                }
+                if (tw - cur.0).abs() > 0.001 || (pitch - cur.1).abs() > 0.001 {
+                  let next_turn = if topo_changed { geom_turn_ref.v + 1 } else { geom_turn_ref.v }
+                  geom_turn_ref.v = next_turn
+                  comma_ui::cause(fn() {
+                    slot_geom_sig.set((tw, pitch, next_turn))
+                  })
+                }
+              },
+              at_start=false,
+            )
+            let vis_range = tab_list.memo_by(
+              fn() -> (Int, Int) {
+                let lay = layout_for(tab_list, scroll.drawn(tab_list.tree))
+                (lay.first_vis, lay.last_vis)
+              },
+              fn(a, b) { a == b },
+            )
+            let visible_normals = tab_list.memo_by(
+              fn() -> Array[VisNormalTab] {
+                let norms = normal_tabs()
+                let n = norms.length()
+                if n == 0 {
+                  return []
+                }
+                let (first, last) = vis_range()
+                let act = m.workspace_tabs.active_id.get()
+                let lo = if first < 0 { 0 } else if first >= n { n - 1 } else { first }
+                let hi = if last < lo { lo } else if last >= n { n - 1 } else { last }
+                let out : Array[VisNormalTab] = []
+                let mut i = lo
+                while i <= hi {
+                  let t = norms[i]
+                  out.push(VisNormalTab::{
+                    tab: t,
+                    normal_idx: i,
+                    on: t.id == act,
+                  })
+                  i += 1
+                }
+                out
+              },
+              fn(a, b) { a == b },
+            )
+
+            // Visible-only task `(id, title, state)` slice with structural `Array::Eq`: background task streaming that
+            // does not change any currently mounted tab's title or state wakes ZERO tab nodes!
+            let visible_task_ids = tab_list.memo_by(
+              fn() -> Array[String] {
+                let ids : Array[String] = []
+                let seen : Map[String, Bool] = Map::new()
+                for t in pinned_tabs() {
+                  match comma_app_state::workspace_tab_task_id(t) {
+                    Some(tid) if !seen.contains(tid) => {
+                      seen.set(tid, true)
+                      ids.push(tid)
+                    }
+                    _ => ()
+                  }
+                }
+                for vt in visible_normals() {
+                  match comma_app_state::workspace_tab_task_id(vt.tab) {
+                    Some(tid) if !seen.contains(tid) => {
+                      seen.set(tid, true)
+                      ids.push(tid)
+                    }
+                    _ => ()
+                  }
+                }
+                match valid_order() {
+                  Some((from, _)) => {
+                    let norms = normal_tabs()
+                    if from >= 0 && from < norms.length() {
+                      match comma_app_state::workspace_tab_task_id(norms[from]) {
+                        Some(tid) if !seen.contains(tid) => {
+                          seen.set(tid, true)
+                          ids.push(tid)
+                        }
+                        _ => ()
+                      }
+                    }
+                  }
+                  None =>
+                    match valid_settling() {
+                      Some(sd) => {
+                        let norms = normal_tabs()
+                        if sd.target_idx >= 0 && sd.target_idx < norms.length() {
+                          match comma_app_state::workspace_tab_task_id(norms[sd.target_idx]) {
+                            Some(tid) if !seen.contains(tid) => {
+                              seen.set(tid, true)
+                              ids.push(tid)
+                            }
+                            _ => ()
+                          }
+                        }
+                      }
+                      None => ()
+                    }
+                }
+                ids
+              },
+              fn(a, b) { a == b },
+            )
+
+            let compute_vis_task_meta = fn() -> Array[(String, String, comma_app_state::TaskState)] {
+              let want = visible_task_ids()
+              if want.length() == 0 {
+                return []
+              }
+              let want_set : Map[String, Bool] = Map::new()
+              for id in want {
+                want_set.set(id, true)
+              }
+              let found : Map[String, (String, comma_app_state::TaskState)] = Map::new()
+              for it in m.inbox_tasks() {
+                if want_set.contains(it.id) {
+                  found.set(it.id, (it.title, it.state))
+                }
+              }
+              for it in m.tasks.get() {
+                if want_set.contains(it.id) {
+                  found.set(it.id, (it.title, it.state))
+                }
+              }
+              let out : Array[(String, String, comma_app_state::TaskState)] = []
+              for id in want {
+                match found.get(id) {
+                  Some((title, st)) => out.push((id, title, st))
+                  None => ()
+                }
+              }
+              out
+            }
+            let vis_meta_sig : signals::Signal[Array[(String, String, comma_app_state::TaskState)]] = signals::signal(
+              signals::untracked(compute_vis_task_meta),
+            )
+            tab_list.reacts(compute_vis_task_meta, fn(next_meta : Array[(String, String, comma_app_state::TaskState)]) {
+              if next_meta != signals::untracked(fn() { vis_meta_sig.get() }) {
+                vis_meta_sig.set(next_meta)
+              }
+            })
+            let visible_task_meta = fn() -> Array[(String, String, comma_app_state::TaskState)] { vis_meta_sig.get() }
+
+            let lookup_vis_task = fn(tid : String) -> Option[(String, comma_app_state::TaskState)] {
+              for entry in visible_task_meta() {
+                if entry.0 == tid {
+                  return Some((entry.1, entry.2))
+                }
+              }
+              None
+            }
+
+            let fast_tab_title = fn(tab : comma_app_state::WorkspaceTab) -> String {
+              match comma_app_state::workspace_tab_task_id(tab) {
+                Some(tid) =>
+                  match lookup_vis_task(tid) {
+                    Some((t, _)) if t != "" => t
+                    _ => workspace_tab_title(m, tab)
+                  }
+                None => workspace_tab_title(m, tab)
+              }
+            }
+            let fast_tab_glyph = fn(tab : comma_app_state::WorkspaceTab) -> WorkspaceTabGlyph {
+              match comma_app_state::workspace_tab_task_id(tab) {
+                Some(tid) =>
+                  match lookup_vis_task(tid) {
+                    Some((_, st)) => WorkspaceTabGlyph::GlyphTask(Some(st))
+                    None => WorkspaceTabGlyph::GlyphTask(None)
+                  }
+                None => workspace_tab_glyph_of(m, tab)
+              }
+            }
+
+            // 3a. Pinned Tabs Cluster (`28×28pt` icon pills, horizontally scrollable if capped in narrow 500pt windows)
+            tab_list.show(fn() { pinned_tabs().length() > 0 }, at_once=true, fn(pin_vp : view::View) {
+              let pin_overflows = fn() -> Bool {
+                let (raw_w, vp_w, _) = cluster_budgets(pin_vp)
+                raw_w > vp_w + 0.5
+              }
+              let _ = pin_vp
+              .width(view::Live::By(fn() { Some(cluster_budgets(pin_vp).1) }))
+              .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+              .shrink(view::Live::Is(0.0))
+              .clips(view::Live::By(pin_overflows))
+              let _ = pin_vp.scrolls(pin_scroll, fn(pin_row : view::View) -> Unit {
+                let _ = pin_row
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(comma_ui::workspace_tab_gap))
+                .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+                .shrink(view::Live::Is(0.0))
+                pin_row.each(pinned_tabs, fn(t : comma_app_state::WorkspaceTab) { t.id }, fn(slot : view::View, now : signals::Signal[comma_app_state::WorkspaceTab]) -> Unit {
+                  let id = signals::untracked(fn() { now.get() }).id
+                  let cm = comma_ui::ContextMenu::new()
+                  let on = slot.memo_by(fn() { m.workspace_tabs.active_id.get() == id }, fn(a, b) { a == b })
+                  let unread = fn() { m.workspace_tab_unread(now.get(), on()) }
+                  let title = slot.memo_by(fn() { fast_tab_title(now.get()) }, fn(a, b) { a == b })
+                  let over = fn() { !ghost_shown() && ((ui::pointing() == ui::Pointing::Mouse && slot.pointed_in()) || cm.is_open()) }
+                  let hand = comma_ui::eased_by(slot, over, tab_hover_ms, comma_tokens::ease_smooth_out)
+                  let content_alpha = fn() {
+                    if on() {
+                      1.0
+                    } else {
+                      comma_ui::workspace_tab_inactive_alpha +
+                        (comma_ui::workspace_tab_hover_alpha - comma_ui::workspace_tab_inactive_alpha) * hand.shown(slot)
+                    }
+                  }
+                  let _ = slot
+                  .width(view::Live::Is(Some(comma_ui::workspace_tab_pin_width)))
+                  .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+                  .shrink(view::Live::Is(0.0))
+                  let _ = slot.on_middle(fn(mb : view::Buttons) {
+                    let (sw, sh) = slot.laid_size()
+                    if mb.went == view::ButtonWent::ButtonUp && mb.x >= 0.0 && mb.y >= 0.0 && mb.x <= sw && mb.y <= sh {
+                      do_tab(comma_app_state::WorkspaceTabAct::Close(id))
+                    }
+                  })
+                  let btn = group.item(slot, fn() { id }, title, fn(b : view::View, _it : headless::RadioItem) {
+                    let _ = b
+                    .width(view::Live::Is(Some(comma_ui::workspace_tab_pin_width)))
+                    .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .lies_along(view::Live::Is(view::Lies::Middle))
+                    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+                    comma_ui::workspace_tab_pill_face(b, on, fn() { hand.shown(slot) }, card_ground)
+                    let ink = fn() { comma_ui::colors().text_primary }
+                    b.switch_by(fn() { (unread(), fast_tab_glyph(now.get())) }, fn(cut_host : view::View, pair : (Bool, WorkspaceTabGlyph)) {
+                      let (cut, glyph) = pair
+                      let _ = cut_host
+                      .width(view::Live::Is(Some(comma_ui::workspace_tab_pin_width)))
+                      .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .lies_along(view::Live::Is(view::Lies::Middle))
+                      .alpha(view::Live::By(content_alpha))
+                      if cut {
+                        let _ = cut_host.clip_out(view::Live::Is(Some((
+                          comma_ui::workspace_tab_pin_width - pin_unread_cut_x_from_right,
+                          pin_unread_cut_top,
+                          pin_unread_cut_sz,
+                          pin_unread_cut_sz,
+                          pin_unread_cut_r,
+                        ))))
+                      }
+                      render_workspace_tab_glyph(cut_host, glyph, on, ink)
+                    })
+                    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+                    if want_focus_id.v == id {
+                      want_focus_id.v = ""
+                      let _ = b.ask_focus(visible=true)
+                    }
+                    b.reacts(on, fn(is_on : Bool) {
+                      if is_on && want_focus_id.v == id {
+                        want_focus_id.v = ""
+                        let _ = b.ask_focus(visible=true)
+                      }
+                    }, at_start=false)
+                  })
+                  slot.show(unread, at_once=true, fn(pip : view::View) {
+                    let _ = pip
+                    .over(view::Live::Is(true), edges=(None, Some(pin_unread_pip_inset), Some(pin_unread_pip_inset), None))
+                    .width(view::Live::Is(Some(pin_unread_pip_sz)))
+                    .height(view::Live::Is(Some(pin_unread_pip_sz)))
+                    .radius(view::Live::Is(comma_tokens::radius_full))
+                    .points(view::Live::Is(false))
+                    .alpha(view::Live::By(fn() { 0.68 + 0.22 * hand.shown(slot) }))
+                    .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+                  })
+                  comma_ui::tooltip_node(
+                    frame.layer,
+                    btn,
+                    title,
+                    side=view::Side::Bottom,
+                    delay=tab_hover_ms,
+                    disabled=fn() { cm.is_open() || any_dragging() },
+                  )
+                  let _ = comma_ui::menu_asked_on(slot, fn(_mx : Double, _my : Double) {
+                    cm.open_under(fn() { let (sw, sh) = slot.laid_size(); (0.0, sh + comma_tokens::space_xxs, sw, 0.0) })
+                  })
+                  comma_ui::context_menu_node(
+                    frame.layer,
+                    slot,
+                    cm,
+                    fn() { build_tab_context_menu(signals::untracked(fn() { now.get() }), signals::untracked(on), -1, signals::untracked(normal_tabs).length()) },
+                    label=msg("shell_sidebar_tab_actions"),
+                    min_width=comma_ui::tw(56.0),
+                    ground_first=true,
+                  )
+                }, at_once=true)
+              }, slop=ui::touch_slop())
+            })
+
+            // Single 12pt (`h-3`) vertical hairline separating Pinned Tabs from Normal Tabs
+            tab_list.show(fn() { pinned_tabs().length() > 0 && normal_tabs().length() > 0 }, at_once=true, fn(sep_wrap : view::View) {
+              let _ = sep_wrap
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+              .shrink(view::Live::Is(0.0))
+              let _ = sep_wrap.box(fn(line : view::View) {
+                let _ = line
+                .width(view::Live::By(fn() { Some(comma_ui::default_border_width(line)) }))
+                .height(view::Live::Is(Some(pinned_separator_line_h)))
+                .points(view::Live::Is(false))
+                .ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+              })
+            })
+
+            // 3b. O(visible) Virtualized Normal Tabs Viewport + Top-Z Solid Drag Ghost
+            let _ = tab_list.box(fn(vp : view::View) -> Unit {
+              let _ = vp
+              .width(view::Live::By(fn() { Some(base_layout().vp_w) }))
+              .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+              .shrink(view::Live::Is(0.0))
+              .clips(view::Live::By(fn() { base_layout().overflows }))
+              .fades(view::Live::By(fn() {
+                if !base_layout().overflows {
+                  return (0.0, 0.0, 0.0, 0.0)
+                }
+                let most = strip_overflow_fade_w
+                let at = scroll.drawn(vp.tree)
+                let rest = scroll.reach() - at
+                let l = if at < 0.0 { 0.0 } else if at > most { most } else { at }
+                let r = if rest < 0.0 { 0.0 } else if rest > most { most } else { rest }
+                (l, 0.0, r, 0.0)
+              }))
+
+              let frame_clock_now = fn() -> Double {
+                let c = vp.cause_at()
+                let w = ui::work_clock_now()
+                if w > c { w } else { c }
+              }
+
+              // Continuous elapsed-time-scaled edge auto-scroll: continues smoothly while pointer is held stationary inside
+              // the 28pt viewport edge zone during an active drag, producing identical scroll velocity across 60/120/240Hz!
+              let step_edge_auto_scroll = fn() -> Bool {
+                if drag_preview is Some(_) {
+                  return false
+                }
+                guard drag_vp_x.v is Some(vp_x) else {
+                  auto_scroll_last_ms.v = None
+                  return false
+                }
+                guard signals::untracked(fn() { drag_order.get() }) is Some(ord) else {
+                  drag_vp_x.v = None
+                  auto_scroll_last_ms.v = None
+                  return false
+                }
+                let norms = signals::untracked(normal_tabs)
+                let lay = signals::untracked(base_layout)
+                if norms.length() != ord.exp_n ||
+                  ord.from < 0 ||
+                  ord.from >= norms.length() ||
+                  norms[ord.from].id != ord.exp_id ||
+                  m.user_id.untracked() != ord.exp_uid ||
+                  m.ui.workspace_id.untracked() != ord.exp_ws {
+                  cancel_drag_now()
+                  return false
+                }
+                let cur_sx = scroll.drawn_now()
+                // Decide continuation solely from unscaled edge velocity so 240Hz (4ms) frames near the 28pt boundary
+                // accumulate smoothly via `auto_scroll_carry` instead of stalling below a per-frame threshold!
+                if lay.auto_scroll_delta(vp_x, cur_sx).abs() <= 0.01 {
+                  auto_scroll_last_ms.v = None
+                  auto_scroll_carry.v = 0.0
+                  return false
+                }
+                let now_ms = frame_clock_now()
+                let dt = match auto_scroll_last_ms.v {
+                  Some(prev) =>
+                    if now_ms <= prev {
+                      // Extra redraw within the same timestamp: stay armed without advancing a second tick!
+                      return true
+                    } else if now_ms - prev > 48.0 {
+                      48.0
+                    } else {
+                      now_ms - prev
+                    }
+                  None => auto_scroll_tick_ms
+                }
+                auto_scroll_last_ms.v = Some(now_ms)
+                let delta_sx = auto_scroll_carry.v + lay.auto_scroll_delta(vp_x, cur_sx, scale=dt / 16.0)
+                if delta_sx.abs() < 0.05 {
+                  auto_scroll_carry.v = delta_sx
+                  return true
+                }
+                auto_scroll_carry.v = 0.0
+                let next_sx = cur_sx + delta_sx
+                scroll.put(next_sx)
+                let track_x = vp_x + next_sx
+                let raw_dx = track_x - drag_origin.v.1
+                let clamped_dx = lay.clamp_drag_dx(ord.from, raw_dx)
+                let to = lay.drop_index_for_center(drag_origin.v.2 + clamped_dx)
+                comma_ui::cause(fn() {
+                  if (clamped_dx - signals::untracked(fn() { drag_dx.get() })).abs() > 0.01 {
+                    drag_dx.set(clamped_dx)
+                  }
+                  if to != ord.to {
+                    drag_order.set(Some(ActiveDragOrder::{ ..ord, to }))
+                  }
+                })
+                true
+              }
+
+              let bf_id = ui::on_before_frame(fn() {
+                if auto_scroll_armed.v {
+                  auto_scroll_armed.v = false
+                  if step_edge_auto_scroll() {
+                    auto_scroll_armed.v = true
+                    ui::wake_after(auto_scroll_tick_ms)
+                  }
+                }
+              })
+              let _ = vp.owns_while(fn() { ui::remove_before_frame(bf_id) })
+
+              let _ = vp.scrolls(scroll, fn(track : view::View) {
+                let _ = track
+                .width(view::Live::By(fn() { Some(base_layout().content_w) }))
+                .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+
+                let claimed_dx = [0.0]
+                let _ = track.claims(fn(dx : Double, dy : Double) {
+                  if dx.abs() > comma_tokens::space_xs && dx.abs() > dy.abs() {
+                    claimed_dx[0] = dx
+                    true
+                  } else {
+                    false
+                  }
+                })
+
+                let _ = track.on_drag(fn(d : view::Drag) {
+                  let norms = signals::untracked(normal_tabs)
+                  let lay = signals::untracked(base_layout)
+                  if norms.length() <= 1 || lay.count <= 1 {
+                    cancel_drag_now()
+                    return
+                  }
+                  match d.kind {
+                    view::DragIs::Down => {
+                      let start_x = d.x - claimed_dx[0]
+                      let from = lay.hit_index_at(start_x)
+                      let center0 = lay.base_x(from) + lay.tab_w * 0.5
+                      let clamped_dx = lay.clamp_drag_dx(from, claimed_dx[0])
+                      let to = lay.drop_index_for_center(center0 + clamped_dx)
+                      let tid = norms[from].id
+                      let uid = m.user_id.untracked()
+                      let ws = m.ui.workspace_id.untracked()
+                      drag_origin.v = (from, start_x, center0)
+                      drag_vp_x.v = Some(d.x - scroll.drawn_now())
+                      comma_ui::cause(fn() {
+                        clear_settling_now()
+                        drag_dx.set(clamped_dx)
+                        drag_order.set(Some(ActiveDragOrder::{
+                          from,
+                          to,
+                          exp_n: norms.length(),
+                          exp_id: tid,
+                          exp_uid: uid,
+                          exp_ws: ws,
+                          exp_tab_w: lay.tab_w,
+                        }))
+                      })
+                    }
+                    view::DragIs::Moved =>
+                      match signals::untracked(fn() { drag_order.get() }) {
+                        Some(ord) => {
+                          if norms.length() != ord.exp_n ||
+                            ord.from < 0 ||
+                            ord.from >= norms.length() ||
+                            norms[ord.from].id != ord.exp_id ||
+                            m.user_id.untracked() != ord.exp_uid ||
+                            m.ui.workspace_id.untracked() != ord.exp_ws ||
+                            (lay.tab_w - ord.exp_tab_w).abs() > 1.0 {
+                            cancel_drag_now()
+                            return
+                          }
+                          let cur_sx = scroll.drawn_now()
+                          let vp_x = d.x - cur_sx
+                          drag_vp_x.v = Some(vp_x)
+                          // Exact track-space displacement without premature `+ delta_sx` 1-frame jump; continuous edge
+                          // auto-scroll is driven on frame ticks when `vp_x` enters the 28pt edge zone.
+                          let raw_dx = d.x - drag_origin.v.1
+                          let clamped_dx = lay.clamp_drag_dx(ord.from, raw_dx)
+                          let to = lay.drop_index_for_center(drag_origin.v.2 + clamped_dx)
+                          comma_ui::cause(fn() {
+                            if (clamped_dx - signals::untracked(fn() { drag_dx.get() })).abs() > 0.01 {
+                              drag_dx.set(clamped_dx)
+                            }
+                            if to != ord.to {
+                              drag_order.set(Some(ActiveDragOrder::{ ..ord, to }))
+                            }
+                          })
+                          if lay.auto_scroll_delta(vp_x, cur_sx).abs() > 0.01 {
+                            if !auto_scroll_armed.v {
+                              auto_scroll_armed.v = true
+                              auto_scroll_last_ms.v = Some(frame_clock_now())
+                              ui::wake_after(auto_scroll_tick_ms)
+                            }
+                          } else {
+                            auto_scroll_last_ms.v = None
+                            auto_scroll_carry.v = 0.0
+                          }
+                        }
+                        None => ()
+                      }
+                    view::DragIs::Up =>
+                      match signals::untracked(fn() { drag_order.get() }) {
+                        Some(ord) => {
+                          drag_vp_x.v = None
+                          auto_scroll_armed.v = false
+                          auto_scroll_last_ms.v = None
+                          auto_scroll_carry.v = 0.0
+                          let valid = norms.length() == ord.exp_n &&
+                            ord.from >= 0 &&
+                            ord.from < norms.length() &&
+                            norms[ord.from].id == ord.exp_id &&
+                            m.user_id.untracked() == ord.exp_uid &&
+                            m.ui.workspace_id.untracked() == ord.exp_ws &&
+                            (lay.tab_w - ord.exp_tab_w).abs() <= 1.0
+                          let release_x = lay.base_x(ord.from) + lay.clamp_drag_dx(ord.from, signals::untracked(fn() { drag_dx.get() }))
+                          let dest_idx = if valid { ord.to } else { ord.from }
+                          let target_x = lay.base_x(dest_idx)
+                          comma_ui::cause(fn() {
+                            drag_order.set(None)
+                            drag_dx.set(0.0)
+                            if valid && ord.from != ord.to {
+                              m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::ReorderNormal(ord.from, ord.to)))
+                            }
+                            if valid && !ui::reduced_motion() && (release_x - target_x).abs() >= 0.5 {
+                              start_settling_on(bar, SettlingDrag::{
+                                id: ord.exp_id,
+                                target_idx: dest_idx,
+                                exp_n: ord.exp_n,
+                                exp_uid: ord.exp_uid,
+                                exp_ws: ord.exp_ws,
+                                exp_tab_w: lay.tab_w,
+                                release_x,
+                              })
+                            } else {
+                              clear_settling_now()
+                            }
+                          })
+                        }
+                        None => ()
+                      }
+                    view::DragIs::Off => cancel_drag_to_origin_on(bar)
+                  }
+                })
+
+                let gliding_width = fn(n : view::View, init_w : Double, target_w : Double) -> () -> Double {
+                  let init_turn = signals::untracked(fn() { slot_geom_sig.get().2 })
+                  let way : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(init_w))
+                  if !ui::reduced_motion() && (target_w - init_w).abs() > 0.05 {
+                    comma_ui::cause(fn() {
+                      way.v.go(n, target_w, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+                    })
+                  }
+                  let tick : signals::Signal[Int] = signals::signal(0)
+                  let last_turn : signals::Ref[Int] = signals::ref_new(init_turn)
+                  n.reacts(fn() { slot_geom_sig.get() }, fn(g : (Double, Double, Int)) {
+                    let (tw, _pitch, turn) = g
+                    if (tw - way.v.shown(n)).abs() < 0.01 {
+                      last_turn.v = turn
+                      way.v.put(tw)
+                      return
+                    }
+                    if turn == last_turn.v || ui::reduced_motion() {
+                      way.v.put(tw)
+                      tick.set(signals::untracked(fn() { tick.get() }) + 1)
+                    } else {
+                      last_turn.v = turn
+                      comma_ui::cause(fn() {
+                        way.v.go(n, tw, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+                      })
+                    }
+                  }, at_start=false)
+                  fn() { let _ = tick.get(); way.v.shown(n) }
+                }
+
+                track.each(visible_normals, fn(vt : VisNormalTab) { vt.tab.id }, fn(slot : view::View, now : signals::Signal[VisNormalTab]) -> Unit {
+                  let id = signals::untracked(fn() { now.get() }).tab.id
+                  let born_here = just_born_id.v == id || m.workspace_tabs.take_born(id)
+                  if just_born_id.v == id {
+                    just_born_id.v = ""
+                  }
+                  let cm = comma_ui::ContextMenu::new()
+                  let on = slot.memo_by(fn() { now.get().on }, fn(a, b) { a == b })
+                  let unread = fn() { m.workspace_tab_unread(now.get().tab, on()) }
+                  let title = slot.memo_by(fn() { fast_tab_title(now.get().tab) }, fn(a, b) { a == b })
+                  // Pure O(1) slot offset & drag/settle check — depends ONLY on `slot_geom_sig`, `now`, `valid_order`, and `valid_settling`!
+                  let slot_drag = slot.memo_by(
+                    fn() -> (Double, Bool, Int, Int) {
+                      let idx = now.get().normal_idx
+                      let (_, pitch, gturn) = slot_geom_sig.get()
+                      match valid_order() {
+                        Some((from, to)) => {
+                          let shifted = if idx == from {
+                            from
+                          } else if idx > from && idx <= to {
+                            idx - 1
+                          } else if idx < from && idx >= to {
+                            idx + 1
+                          } else {
+                            idx
+                          }
+                          (shifted.to_double() * pitch, from == idx, shifted, gturn)
+                        }
+                        None => {
+                          let settling_me = match valid_settling() {
+                            Some(sd) => sd.id == id
+                            None => false
+                          }
+                          (idx.to_double() * pitch, settling_me, idx, gturn)
+                        }
+                      }
+                    },
+                    fn(a, b) { a == b },
+                  )
+                  let is_dragged_now = fn() -> Bool { slot_drag().1 }
+                  let over = slot.memo_by(
+                    fn() -> Bool {
+                      !ghost_shown() && ((ui::pointing() == ui::Pointing::Mouse && slot.pointed_in()) || cm.is_open())
+                    },
+                    fn(a, b) { a == b },
+                  )
+                  let init_sd = signals::untracked(slot_drag)
+                  let init_lay = signals::untracked(base_layout)
+                  let (old_tw, old_pitch, old_n_len) = last_before_topo_geom.v
+                  let born_in_middle = born_here && init_sd.2 < old_n_len
+                  let target_init_x = init_sd.2.to_double() * init_lay.pitch
+                  let target_init_w = init_lay.tab_w
+                  let (start_w, start_x) = if born_here && !ui::reduced_motion() {
+                    if born_in_middle {
+                      let sw = if (old_tw - target_init_w).abs() > 0.05 { old_tw } else { target_init_w }
+                      let sx = if (old_pitch - init_lay.pitch).abs() > 0.05 { init_sd.2.to_double() * old_pitch } else { target_init_x }
+                      (sw, sx)
+                    } else if (old_tw - target_init_w).abs() > 0.05 && !init_lay.overflows {
+                      let raw_sx = init_sd.2.to_double() * old_pitch
+                      let sx = if raw_sx <= init_lay.vp_w { raw_sx } else { init_lay.vp_w }
+                      let rem = init_lay.vp_w - sx
+                      let sw = if rem < target_init_w {
+                        if rem > comma_tokens::border_width_default { rem } else { comma_tokens::border_width_default }
+                      } else {
+                        target_init_w
+                      }
+                      (sw, sx)
+                    } else {
+                      (target_init_w, target_init_x)
+                    }
+                  } else {
+                    (target_init_w, target_init_x)
+                  }
+                  let cur_w = gliding_width(slot, start_w, target_init_w)
+
+                  let visual_x = comma_ui::Eased::new(start_x)
+                  if !ui::reduced_motion() && (target_init_x - start_x).abs() > 0.05 {
+                    comma_ui::cause(fn() {
+                      visual_x.go(slot, target_init_x, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+                    })
+                  }
+                  let x_tick : signals::Signal[Int] = signals::signal(0)
+                  let prev_slot_idx : signals::Ref[Int] = signals::ref_new(init_sd.2)
+                  let last_x_turn : signals::Ref[Int] = signals::ref_new(init_sd.3)
+                  slot.reacts(fn() { (slot_drag(), any_dragging()) }, fn(st : ((Double, Bool, Int, Int), Bool)) {
+                    let (sd, dragging_any) = st
+                    let (tx, hidden_me, shifted_idx, gturn) = sd
+                    let idx_changed = shifted_idx != prev_slot_idx.v
+                    let gturn_changed = gturn != last_x_turn.v
+                    prev_slot_idx.v = shifted_idx
+                    last_x_turn.v = gturn
+                    if (tx - visual_x.shown(slot)).abs() < 0.05 {
+                      visual_x.put(tx)
+                    } else if hidden_me || ui::reduced_motion() || (!dragging_any && !idx_changed && !gturn_changed) {
+                      visual_x.put(tx)
+                      x_tick.set(signals::untracked(fn() { x_tick.get() }) + 1)
+                    } else {
+                      comma_ui::cause(fn() {
+                        visual_x.go(slot, tx, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+                      })
+                    }
+                  }, at_start=false)
+                  let final_x = fn() -> Double {
+                    let _ = x_tick.get()
+                    visual_x.shown(slot)
+                  }
+
+                  // Ontological entrance ONLY for a tab explicitly created/reopened by the user (`born_here`),
+                  // epistemic 0ms instant mount for initial render, workspace switch, and virtualized scroll entry!
+                  let born_grows_tight = born_here && !born_in_middle && target_init_w - start_w > comma_ui::tw(5.0)
+                  let enter_ms = if born_in_middle || born_grows_tight || (target_init_x - start_x).abs() > 0.05 {
+                    comma_tokens::ms_spatial_move
+                  } else {
+                    tab_born_enter_ms
+                  }
+                  let enter : Option[comma_ui::Eased] = if born_here && !ui::reduced_motion() {
+                    Some(comma_ui::opening(slot, fn() { true }, enter_ms, comma_tokens::ms_tab_close_fade, in_ease=comma_tokens::ease_surface_smooth_out))
+                  } else {
+                    None
+                  }
+                  let enter_alpha = fn() -> Double {
+                    match enter {
+                      Some(e) => e.shown(slot)
+                      None => 1.0
+                    }
+                  }
+
+                  let _ = slot
+                  .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+                  .offset(view::Live::By(fn() { (final_x(), 0.0) }))
+                  .width(view::Live::By(fn() { Some(cur_w()) }))
+                  .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+                  .alpha(view::Live::By(fn() { if is_dragged_now() { 0.0 } else { enter_alpha() } }))
+                  .scale(view::Live::By(fn() { 0.96 + 0.04 * enter_alpha() }))
+                  .points(view::Live::By(fn() { !is_dragged_now() }))
+
+                  let _ = slot.on_middle(fn(mb : view::Buttons) {
+                    let (sw, sh) = slot.laid_size()
+                    if mb.went == view::ButtonWent::ButtonUp && mb.x >= 0.0 && mb.y >= 0.0 && mb.x <= sw && mb.y <= sh && !signals::untracked(lone_blank_home) {
+                      do_tab_lock(comma_app_state::WorkspaceTabAct::Close(id), signals::untracked(cur_w))
+                    }
+                  })
+
+                  let hand = comma_ui::eased_by(slot, over, tab_hover_ms, comma_tokens::ease_smooth_out)
+                  // Short-circuit `slot.focus_within()` behind `on()` so inactive tabs (`N - 1` slots) subscribe to ZERO
+                  // global focus updates, and value-gate `seen_sig` so only actual `false <-> true` transitions propagate.
+                  let compute_seen = fn() -> Bool {
+                    !ghost_shown() && (over() || (on() && slot.focus_within()) || ui::pointing() == ui::Pointing::Finger)
+                  }
+                  let seen_sig : signals::Signal[Bool] = signals::signal(signals::untracked(compute_seen))
+                  slot.reacts(compute_seen, fn(v : Bool) {
+                    if v != signals::untracked(fn() { seen_sig.get() }) {
+                      seen_sig.set(v)
+                    }
+                  })
+                  let seen_actions = fn() -> Bool { seen_sig.get() }
+                  let copy_task_id = fn() -> Option[String] {
+                    comma_app_state::workspace_tab_task_id(now.get().tab)
+                  }
+                  let act_state = slot.memo_by(
+                    fn() -> (Bool, Bool, Bool) {
+                      let close_on = !lone_blank_home()
+                      let link_on = cur_w() >= tab_copy_link_min_w && copy_task_id() is Some(_)
+                      let vis = seen_actions() && (close_on || link_on)
+                      (link_on, close_on, vis)
+                    },
+                    fn(a, b) { a == b },
+                  )
+                  let show_link_btn = fn() { act_state().0 }
+                  let show_close_btn = fn() { act_state().1 }
+                  let has_any_action = fn() { let s = act_state(); s.0 || s.1 }
+                  let content_alpha = fn() {
+                    let base = if on() {
+                      1.0
+                    } else {
+                      comma_ui::workspace_tab_inactive_alpha +
+                        (comma_ui::workspace_tab_hover_alpha - comma_ui::workspace_tab_inactive_alpha) * hand.shown(slot)
+                    }
+                    if born_in_middle && !ui::reduced_motion() {
+                      let ea = enter_alpha()
+                      if ea < 0.80 { 0.0 } else { base * ((ea - 0.80) / 0.20) }
+                    } else if born_grows_tight && !ui::reduced_motion() {
+                      let ea = enter_alpha()
+                      if ea < 0.45 { 0.0 } else { base * ((ea - 0.45) / 0.55) }
+                    } else {
+                      base
+                    }
+                  }
+
+                  let _ = group.item(slot, fn() { id }, title, fn(b : view::View, _it : headless::RadioItem) -> Unit {
+                    let _ = b
+                    .fill()
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_xs, 0.0)))
+                    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+                    comma_ui::workspace_tab_pill_face(b, on, fn() { hand.shown(slot) }, card_ground)
+
+                    let _ = b.box(fn(content : view::View) -> Unit {
+                      let _ = content
+                      .fill()
+                      .row(view::Live::Is(true))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .gap(view::Live::Is(comma_tokens::space_sm))
+                      .alpha(view::Live::By(content_alpha))
+                      let ink = fn() { comma_ui::colors().text_primary }
+                      content.switch_by(fn() { fast_tab_glyph(now.get().tab) }, fn(ic_slot : view::View, g : WorkspaceTabGlyph) {
+                        let _ = ic_slot.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        render_workspace_tab_glyph(ic_slot, g, on, ink)
+                      })
+                      let _ = content.box(fn(w_outer : view::View) -> Unit {
+                        let right_reserve = fn() -> Double {
+                          if seen_actions() && has_any_action() {
+                            if show_link_btn() && show_close_btn() {
+                              tab_reserve_two_actions
+                            } else {
+                              tab_reserve_one_action
+                            }
+                          } else if unread() {
+                            tab_reserve_unread_dot
+                          } else {
+                            comma_tokens::space_md
+                          }
+                        }
+                        let _ = w_outer
+                        .grow(view::Live::Is(1.0))
+                        .shrink(view::Live::Is(1.0))
+                        .basis(view::Live::Is(Some(0.0)))
+                        .min_width(view::Live::Is(Some(0.0)))
+                        .padding(view::Live::By(fn() { (0.0, 0.0, right_reserve(), 0.0) }))
+                        let _ = w_outer.box(fn(w_clip : view::View) -> Unit {
+                          let _ = w_clip
+                          .fill()
+                          .row(view::Live::Is(true))
+                          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                          .clips(view::Live::Is(true))
+                          .fades(view::Live::By(fn() {
+                            let words_w = title_cache.measure(title(), font_env_key())
+                            let avail_text = cur_w() - (comma_tokens::space_md + comma_ui::tw(3.5) + comma_tokens::space_sm + comma_tokens::space_xs + right_reserve())
+                            (0.0, 0.0, if words_w > avail_text + 1.0 { tab_title_fade_w } else { 0.0 }, 0.0)
+                          }))
+                          let txt = words_node(w_clip, title, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium)
+                          let _ = txt.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(tab_title_inner_min_w)))
+                        })
+                      })
+                    })
+                    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+                    if want_focus_id.v == id {
+                      want_focus_id.v = ""
+                      let _ = b.ask_focus(visible=true)
+                    }
+                    b.reacts(on, fn(is_on : Bool) {
+                      if is_on && want_focus_id.v == id {
+                        want_focus_id.v = ""
+                        let _ = b.ask_focus(visible=true)
+                      }
+                    }, at_start=false)
+                  })
+
+                  slot.show(fn() { unread() && !act_state().2 }, at_once=true, fn(dot : view::View) {
+                    let _ = dot
+                    .over(view::Live::Is(true), edges=(None, Some(tab_unread_dot_top), Some(comma_tokens::space_md), None))
+                    .width(view::Live::Is(Some(tab_unread_dot_sz)))
+                    .height(view::Live::Is(Some(tab_unread_dot_sz)))
+                    .radius(view::Live::Is(comma_tokens::radius_full))
+                    .points(view::Live::Is(false))
+                    .alpha(view::Live::Is(0.68))
+                    .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+                  })
+
+                  let visible_actions = fn() { act_state().2 }
+                  let fade_act = comma_ui::eased_by(slot, visible_actions, tab_hover_ms, comma_tokens::ease_smooth_out)
+                  // Mount hover action buttons ONLY while hovered/active-focused or during the 80ms fade-out tail so
+                  // resting tabs carry zero hidden `plain_button` subtrees or global focus/theme/pointing listeners!
+                  slot.show(fn() { visible_actions() || fade_act.shown(slot) > 0.01 }, at_once=true, fn(acts : view::View) -> Unit {
+                    let _ = acts
+                    .over(view::Live::Is(true), edges=(None, Some(0.0), Some(comma_tokens::space_xs), Some(0.0)))
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .gap(view::Live::Is(comma_tokens::space_xxs))
+                    .alpha(view::Live::By(fn() { fade_act.shown(slot) }))
+                    .points(view::Live::By(visible_actions))
+
+                    acts.show(show_link_btn, at_once=true, fn(link_wrap : view::View) {
+                      let link_label = fn() { msg("coding_copy_link") + " (" + title() + ")" }
+                      let link_btn = plain_button(link_wrap, link_label, fn() {
+                        match signals::untracked(copy_task_id) {
+                          Some(tid) => m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CopyLink(tid)))
+                          None => ()
+                        }
+                      }, fn(lb : view::View) {
+                        let lit = fn() { comma_ui::lit(lb, visible_actions) }
+                        let _ = lb
+                        .width(view::Live::Is(Some(comma_ui::tw(5.0))))
+                        .height(view::Live::Is(Some(comma_ui::tw(5.0))))
+                        .radius(view::Live::Is(comma_tokens::radius_xs))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        .lies_along(view::Live::Is(view::Lies::Middle))
+                        .ground(view::Live::By(fn() { if lit() { comma_ui::colors().sidebar_bg_item } else { 0L } }))
+                        let _ = comma_ui::icon_node(lb, ic("ChainLinkIcon"), tab_link_action_icon_sz, fn() {
+                          let c = comma_ui::colors()
+                          if lit() { c.text_primary } else { c.text_secondary }
+                        })
+                      }, hover_ground=false)
+                      let _ = link_btn.presses(view::Live::By(visible_actions)).tab_stop(view::Live::By(on))
+                    })
+
+                    acts.show(show_close_btn, at_once=true, fn(close_wrap : view::View) {
+                      let close_label = fn() { msg("common_close") + " " + title() }
+                      let close_btn = plain_button(close_wrap, close_label, fn() {
+                        do_tab_lock(comma_app_state::WorkspaceTabAct::Close(id), signals::untracked(cur_w))
+                      }, fn(cb : view::View) {
+                        let lit = fn() { comma_ui::lit(cb, visible_actions) }
+                        let _ = cb
+                        .width(view::Live::Is(Some(comma_ui::tw(5.0))))
+                        .height(view::Live::Is(Some(comma_ui::tw(5.0))))
+                        .radius(view::Live::Is(comma_tokens::radius_xs))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        .lies_along(view::Live::Is(view::Lies::Middle))
+                        .ground(view::Live::By(fn() { if lit() { comma_ui::colors().sidebar_bg_item } else { 0L } }))
+                        let _ = comma_ui::icon_node(cb, ic("XIcon"), tab_close_action_icon_sz, fn() {
+                          let c = comma_ui::colors()
+                          if lit() { c.text_primary } else { c.text_secondary }
+                        })
+                      }, hover_ground=false)
+                      let _ = close_btn.presses(view::Live::By(visible_actions)).tab_stop(view::Live::By(on))
+                    })
+                  })
+
+                  let _ = comma_ui::menu_asked_on(slot, fn(_mx : Double, _my : Double) {
+                    cm.open_under(fn() { let (sw, sh) = slot.laid_size(); (0.0, sh + comma_tokens::space_xxs, sw, 0.0) })
+                  })
+                  comma_ui::context_menu_node(
+                    frame.layer,
+                    slot,
+                    cm,
+                    fn() {
+                      let vt = signals::untracked(fn() { now.get() })
+                      build_tab_context_menu(vt.tab, vt.on, vt.normal_idx, signals::untracked(normal_tabs).length())
+                    },
+                    label=msg("shell_sidebar_tab_actions"),
+                    min_width=comma_ui::tw(56.0),
+                    ground_first=true,
+                  )
+                }, at_once=true)
+                tab_list.reacts(fn() { normal_tabs().length() }, fn(_) {
+                  m.workspace_tabs.clear_born()
+                  just_born_id.v = ""
+                }, at_start=false)
+
+                // Top-Z 100% Opaque Solid Drag Ghost: mounted AFTER `track.each` during both active drag AND post-drop /
+                // Escape settle glide so it renders above all left & right neighbors with solid `alpha == 0xFF` fill,
+                // `0.5px` border, `shadow_sm` lift, zero text bleed-through (`words_over == 0`), and never unmounts during
+                // virtualized auto-scroll across hundreds of tabs!
+                // During active drag, only `gx` subscribes to `drag_dx` (fan-out == 1 on 240Hz pointer move frames!).
+                track.show(ghost_shown, at_once=true, fn(ghost : view::View) {
+                  let settle_x = comma_ui::Eased::new(0.0)
+                  let settle_tick : signals::Signal[Int] = signals::signal(0)
+                  ghost.reacts(valid_settling, fn(sd_opt : Option[SettlingDrag]) {
+                    match sd_opt {
+                      Some(sd) => {
+                        let lay = signals::untracked(base_layout)
+                        let tx = lay.base_x(sd.target_idx)
+                        settle_x.put(sd.release_x)
+                        comma_ui::cause(fn() {
+                          settle_x.go(ghost, tx, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+                        })
+                        settle_tick.set(signals::untracked(fn() { settle_tick.get() }) + 1)
+                      }
+                      None => ()
+                    }
+                  })
+                  let dragged_tab_meta = ghost.memo_by(
+                    fn() -> Option[(comma_app_state::WorkspaceTab, Bool, Int, Double)] {
+                      let norms = normal_tabs()
+                      let lay = base_layout()
+                      match valid_order() {
+                        Some((from, _to)) if from >= 0 && from < norms.length() => {
+                          let t = norms[from]
+                          let on = m.workspace_tabs.active_id.get() == t.id
+                          Some((t, on, from, lay.tab_w))
+                        }
+                        _ =>
+                          match valid_settling() {
+                            Some(sd) if sd.target_idx >= 0 && sd.target_idx < norms.length() => {
+                              let t = norms[sd.target_idx]
+                              let on = m.workspace_tabs.active_id.get() == t.id
+                              Some((t, on, sd.target_idx, lay.tab_w))
+                            }
+                            _ => None
+                          }
+                      }
+                    },
+                    fn(a, b) { a == b },
+                  )
+                  let gx = fn() -> Double {
+                    if valid_order() is Some((from, _)) {
+                      let lay = base_layout()
+                      lay.base_x(from) + lay.clamp_drag_dx(from, drag_dx.get())
+                    } else if valid_settling() is Some(_) {
+                      let _ = settle_tick.get()
+                      settle_x.shown(ghost)
+                    } else {
+                      0.0
+                    }
+                  }
+                  let gw = fn() -> Double { match dragged_tab_meta() { Some((_, _, _, w)) => w; None => comma_ui::workspace_tab_max_width } }
+                  let gon = fn() -> Bool { match dragged_tab_meta() { Some((_, on, _, _)) => on; None => false } }
+                  let gtitle = fn() -> String { match dragged_tab_meta() { Some((t, _, _, _)) => fast_tab_title(t); None => "" } }
+                  let gunread = fn() -> Bool { match dragged_tab_meta() { Some((t, on, _, _)) => m.workspace_tab_unread(t, on); None => false } }
+
+                  let _ = ghost
+                  .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+                  .offset(view::Live::By(fn() { (gx(), 0.0) }))
+                  .width(view::Live::By(fn() { Some(gw()) }))
+                  .height(view::Live::Is(Some(comma_ui::workspace_tab_height)))
+                  .points(view::Live::Is(false))
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+                  .gap(view::Live::Is(comma_tokens::space_sm))
+
+                  comma_ui::workspace_tab_solid_drag_face(ghost, gon, card_ground)
+
+                  let ink = fn() { comma_ui::colors().text_primary }
+                  ghost.switch_by(
+                    fn() -> Option[WorkspaceTabGlyph] {
+                      match dragged_tab_meta() { Some((t, _, _, _)) => Some(fast_tab_glyph(t)); None => None }
+                    },
+                    fn(ic_slot : view::View, g : Option[WorkspaceTabGlyph]) {
+                      let _ = ic_slot.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      match g {
+                        Some(glyph) => render_workspace_tab_glyph(ic_slot, glyph, gon, ink)
+                        None => ()
+                      }
+                    },
+                  )
+
+                  let _ = ghost.box(fn(w_outer : view::View) -> Unit {
+                    let _ = w_outer
+                    .grow(view::Live::Is(1.0))
+                    .shrink(view::Live::Is(1.0))
+                    .basis(view::Live::Is(Some(0.0)))
+                    .min_width(view::Live::Is(Some(0.0)))
+                    .padding(view::Live::By(fn() { (0.0, 0.0, if gunread() { tab_ghost_reserve_unread } else { 0.0 }, 0.0) }))
+                    let _ = w_outer.box(fn(w_clip : view::View) -> Unit {
+                      let _ = w_clip
+                      .fill()
+                      .row(view::Live::Is(true))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .clips(view::Live::Is(true))
+                      .fades(view::Live::By(fn() {
+                        let words_w = title_cache.measure(gtitle(), font_env_key())
+                        let avail_text = gw() - (comma_tokens::space_md + comma_ui::tw(3.5) + comma_tokens::space_sm + comma_tokens::space_md + (if gunread() { tab_ghost_reserve_unread } else { 0.0 }))
+                        (0.0, 0.0, if words_w > avail_text + 1.0 { tab_title_fade_w } else { 0.0 }, 0.0)
+                      }))
+                      let txt = words_node(w_clip, gtitle, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium)
+                      let _ = txt.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(tab_title_inner_min_w)))
+                    })
+                  })
+
+                  ghost.show(gunread, at_once=true, fn(dot : view::View) {
+                    let _ = dot
+                    .over(view::Live::Is(true), edges=(None, Some(tab_unread_dot_top), Some(comma_tokens::space_md), None))
+                    .width(view::Live::Is(Some(tab_unread_dot_sz)))
+                    .height(view::Live::Is(Some(tab_unread_dot_sz)))
+                    .radius(view::Live::Is(comma_tokens::radius_full))
+                    .points(view::Live::Is(false))
+                    .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+                  })
+                })
+              }, slop=ui::touch_slop())
+            })
+          },
+        )
+
+        // 3c. Overflow Paging Buttons [‹] [›] (shown only when normal tabs exceed viewport capacity)
+        host.show(fn() { layout_for(host, 0.0).overflows }, at_once=true, fn(pager_btns : view::View) {
+          let _ = pager_btns
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_xxs))
+          .padding(view::Live::Is((comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+          .shrink(view::Live::Is(0.0))
+          let at_start = fn() { scroll.drawn(pager_btns.tree) <= 0.5 }
+          let at_end = fn() { scroll.reach() - scroll.drawn(pager_btns.tree) <= 0.5 }
+          let step_left = fn() {
+            let next = scroll.drawn_now() - strip_pager_step_w
+            scroll.put(if next < 0.0 { 0.0 } else { next })
+          }
+          let step_right = fn() {
+            let reach = scroll.reach()
+            let next = scroll.drawn_now() + strip_pager_step_w
+            scroll.put(if next > reach { reach } else { next })
+          }
+          let left_label = fn() { msg("shell_tab_scroll_left") }
+          let right_label = fn() { msg("shell_tab_scroll_right") }
+          let left_btn = comma_ui::shell_icon_button_node(pager_btns, ic("ChevronLeftSmallIcon"), left_label, step_left, disabled=at_start)
+          let right_btn = comma_ui::shell_icon_button_node(pager_btns, ic("ChevronRightSmallIcon"), right_label, step_right, disabled=at_end)
+          comma_ui::tooltip_node(frame.layer, left_btn, left_label, side=view::Side::Bottom, disabled=at_start)
+          comma_ui::tooltip_node(frame.layer, right_btn, right_label, side=view::Side::Bottom, disabled=at_end)
+        })
+
+        // 3d. New Tab [+] Button (`⌘T` / `Ctrl+T`)
+        let _ = host.box(fn(plus_wrap : view::View) {
+          let _ = plus_wrap.padding(view::Live::Is((comma_tokens::space_xs, 0.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+          let plus_label = fn() { msg("chat_browser_new_tab") }
+          let plus_btn = comma_ui::shell_icon_button_node(
+            plus_wrap,
+            ic("PlusSmallIcon"),
+            plus_label,
+            fn() { do_tab_born(comma_app_state::WorkspaceTabAct::NewTab) },
+          )
+          let plus_sc = if mac { ["⌘", "T"] } else { ["Ctrl", "T"] }
+          comma_ui::tooltip_node(frame.layer, plus_btn, plus_label, side=view::Side::Bottom, shortcut=plus_sc)
+        })
+      })
+    })
+
+    // 4. Trailing Chrome Controls: [◨ Toggle Right Sidebar] + [Windows/Linux Window Controls when owned]
+    let _ = bar.box(fn(tail : view::View) -> Unit {
+      let _ = tail
+      .shrink(view::Live::Is(0.0))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .gap(view::Live::Is(comma_tokens::space_xs))
+      .padding(view::Live::Is((comma_tokens::space_md, 0.0, 0.0, 0.0)))
+      let toggle_label = fn() { msg("settings_toggle_right_sidebar") }
+      let toggle_btn = comma_ui::shell_icon_button_node_toggle(
+        tail,
+        fades=comma_tokens::ms_panel_enter,
+        ic("PanelRightIcon"),
+        ic("SidebarSimpleRightSquareFilledIcon"),
+        fn() { m.right_sidebar_open.get() },
+        toggle_label,
+        fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) },
+        disabled=fn() { m.more.guest_session.get() },
+      )
+      comma_ui::tooltip_node(
+        frame.layer,
+        toggle_btn,
+        toggle_label,
+        side=view::Side::Bottom,
+        shortcut_by=binding_caps(comma_app_state::Shortcut::ToggleRightSidebar),
+        disabled=fn() { m.more.guest_session.get() },
+      )
+      tail.show(window_keys, fn(keys : view::View) -> Unit {
+        let _ = comma_ui::window_buttons_node(keys, locale, layer=frame.layer)
+      }, at_once=true)
+    })
+  })
+}

@@ -1,5 +1,6 @@
 // A camera's photo (HEIC, HEIF) made a JPEG before it goes on a message (comma_host attachments.pion `PhotoJpeg`), as the
-// Electron client's image-transcoder.ts makes it: macOS's ImageIO (native/photo_jpeg.c), nothing elsewhere.
+// Electron client's image-transcoder.ts makes it: macOS's ImageIO and Windows' WIC (native/photo_jpeg.c), nothing
+// elsewhere.
 
 import "comma_host"
 
@@ -28,6 +29,10 @@ pub fn photo_jpeg(photo : Bytes, max_bytes~ : Int = comma_host::ATTACH_FILE_MAX,
   let n = unsafe { ptr_read_i64(lb, 0L) }
   unsafe { ptr_free(lb) }
   if ptr_is_null(p) {
+    return None
+  }
+  if n <= 0L {
+    unsafe { comma_browser_free(p) }
     return None
   }
   // SAFETY: `p` holds `n` bytes the native side allocated for this caller, freed once here.

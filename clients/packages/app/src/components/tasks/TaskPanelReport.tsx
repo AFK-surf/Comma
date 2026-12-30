@@ -14,7 +14,9 @@ import type {
   ChatMessage,
   ChatWorkerSession,
 } from "@comma/core/chat";
-import { MAX_ATTACHMENT_BYTES } from "@comma/core/chat";
+import { MAX_ATTACHMENT_BYTES, TASK_TURN_FAILED } from "@comma/core/chat";
+import { workerDisplayName } from "../router-identity/routerDisplayName";
+import { turnFailureDetail, turnFailureTitle } from "../chat/tasks/TaskTurnFailedCard";
 import { attachmentLabel } from "../chat/thread/attachments/attachmentLabels";
 import {
   InlineTaskLinkAdapterProvider,
@@ -119,14 +121,19 @@ export function TaskPanelReport({
     );
   }
 
-  const workerName = conversation.bound_worker?.name ?? messages.chat_actor_worker();
+  const workerName = workerDisplayName(
+    conversation.bound_worker?.name,
+    messages.chat_actor_worker()
+  );
   const sessionLabelFor = (message: ChatMessage | undefined) => {
     if (!message?.participantId || !workerSessions?.length) return workerName;
     const matched = workerSessions.find(
       (s) => s.participantId === message.participantId
     );
     if (!matched) return workerName;
-    return workerSessions.length > 1 || !matched.isPrimary ? matched.label : workerName;
+    return workerSessions.length > 1 || !matched.isPrimary
+      ? workerDisplayName(matched.label, workerName)
+      : workerName;
   };
   const latest = state.messages.findLast(
     (message) => message.role === "assistant" && message.actorRole === "worker"
@@ -170,11 +177,18 @@ function LatestReply({
   workspaceId: string;
 }) {
   const messages = useCommaMessages();
+  const isTurnFailed =
+    message.messageType === TASK_TURN_FAILED && message.turnFailed !== undefined;
   // Keep structured parts in order. Only plain Markdown replies split their lead.
-  const structured = messagePartsHaveInlineElements(message.parts);
-  const { lead, body } = structured
-    ? { lead: undefined, body: message.text }
-    : splitReplyLead(message.text);
+  const structured = !isTurnFailed && messagePartsHaveInlineElements(message.parts);
+  const { lead, body } = isTurnFailed
+    ? {
+        lead: turnFailureTitle(messages, message.turnFailed!),
+        body: turnFailureDetail(messages, message.turnFailed!),
+      }
+    : structured
+      ? { lead: undefined, body: message.text }
+      : splitReplyLead(message.text);
   const foldable = body.length > FOLDED_BODY_CHARS;
   const [open, setOpen] = useState(false);
   return (
@@ -186,14 +200,22 @@ function LatestReply({
         {messages.task_panel_latest_reply({ name: workerName })}
       </p>
       {lead ? <p className="comma-embedded-task-lead">{lead}</p> : null}
-      <div data-folded={foldable && !open ? "" : undefined}>
-        <MessageContent
-          message={message}
-          content={body}
-          groupId={groupId}
-          workspaceId={workspaceId}
-        />
-      </div>
+      {isTurnFailed ? (
+        body ? (
+          <div data-folded={foldable && !open ? "" : undefined}>
+            <p className="text-sm leading-5">{body}</p>
+          </div>
+        ) : null
+      ) : (
+        <div data-folded={foldable && !open ? "" : undefined}>
+          <MessageContent
+            message={message}
+            content={body}
+            groupId={groupId}
+            workspaceId={workspaceId}
+          />
+        </div>
+      )}
       {foldable ? (
         <button
           aria-expanded={open}
@@ -251,25 +273,37 @@ function Progress({
                 ? messages.chat_actor_router()
                 : matchedSession &&
                     (workerSessions!.length > 1 || !matchedSession.isPrimary)
-                  ? matchedSession.label
+                  ? workerDisplayName(matchedSession.label, workerName)
                   : workerName;
           const current = message === latest;
           const open = expanded === message.messageId;
-          const text = messagePartsPlainText(
-            message.parts ?? [{ kind: "markdown", text: message.text }],
-            {
-              task: messages.chat_ref_task(),
-              unavailableTask: messages.chat_ref_task_unavailable(),
-            }
-          );
-          const summary =
-            plainLine(splitReplyLead(text).lead ?? text) ||
-            [
-              ...message.attachments.map((attachment) =>
-                attachmentLabel(attachment, messages)
-              ),
-              ...message.refs.map((ref) => ref.title ?? messages.chat_ref_fallback()),
-            ].join(" · ");
+          const isTurnFailed =
+            message.messageType === TASK_TURN_FAILED &&
+            message.turnFailed !== undefined;
+          const failureTitle = isTurnFailed
+            ? turnFailureTitle(messages, message.turnFailed!)
+            : undefined;
+          const failureDetail = isTurnFailed
+            ? turnFailureDetail(messages, message.turnFailed!)
+            : undefined;
+          const text = isTurnFailed
+            ? ""
+            : messagePartsPlainText(
+                message.parts ?? [{ kind: "markdown", text: message.text }],
+                {
+                  task: messages.chat_ref_task(),
+                  unavailableTask: messages.chat_ref_task_unavailable(),
+                }
+              );
+          const summary = isTurnFailed
+            ? plainLine(failureTitle || failureDetail || "")
+            : plainLine(splitReplyLead(text).lead ?? text) ||
+              [
+                ...message.attachments.map((attachment) =>
+                  attachmentLabel(attachment, messages)
+                ),
+                ...message.refs.map((ref) => ref.title ?? messages.chat_ref_fallback()),
+              ].join(" · ");
           const row = (
             <>
               <span className="comma-embedded-task-step-meta">
@@ -294,12 +328,16 @@ function Progress({
               )}
               {open ? (
                 <div className="comma-embedded-task-step-full">
-                  <MessageContent
-                    message={message}
-                    content={message.text}
-                    groupId={conversation.group_id}
-                    workspaceId={workspaceId}
-                  />
+                  {isTurnFailed ? (
+                    <p className="text-sm leading-5">{failureDetail || failureTitle}</p>
+                  ) : (
+                    <MessageContent
+                      message={message}
+                      content={message.text}
+                      groupId={conversation.group_id}
+                      workspaceId={workspaceId}
+                    />
+                  )}
                 </div>
               ) : null}
             </li>

@@ -504,20 +504,25 @@ defmodule SalixAgent.Tools.ImRouter do
     connect_id = args |> arg("connect_id") |> String.trim()
     mod = seam!()
 
-    with {:ok, connect} <- resolve_provider_connect(mod, ctx, provider, connect_id) do
-      case discovery_manual(mod, provider, ctx) do
+    with {:ok, resolved_provider, connect} <-
+           resolve_provider_connect(mod, ctx, provider, connect_id) do
+      case discovery_manual(mod, resolved_provider, ctx) do
         {:ok, %{"apis" => apis}} when is_list(apis) ->
           Jason.encode!(%{
-            "provider" => provider,
+            "provider" => resolved_provider,
             "connect_id" => if(connect_id == "", do: nil, else: connect_id),
             "apis" =>
               apis
               |> Enum.filter(&operation_allowed?(&1, ctx))
-              |> Enum.map(&provider_api_summary(provider, &1, connect, ctx_role(ctx)))
+              |> Enum.map(&provider_api_summary(resolved_provider, &1, connect, ctx_role(ctx)))
           })
 
         {:ok, _manual} ->
-          Jason.encode!(%{"provider" => provider, "connect_id" => connect_id, "apis" => []})
+          Jason.encode!(%{
+            "provider" => resolved_provider,
+            "connect_id" => connect_id,
+            "apis" => []
+          })
 
         {:error, :unsupported} ->
           raise "unsupported provider"
@@ -525,6 +530,33 @@ defmodule SalixAgent.Tools.ImRouter do
         {:error, reason} ->
           raise error_message(reason)
       end
+    end
+  end
+
+  defp resolve_provider_connect(_mod, _ctx, "", ""),
+    do: raise("provider or connect_id is required")
+
+  defp resolve_provider_connect(mod, ctx, "", connect_id) when connect_id != "" do
+    case discovery_connects(mod, ctx) do
+      {:ok, connects} when is_list(connects) ->
+        case Enum.find(
+               connects,
+               &(connect_id(&1) == connect_id and connect_visible_by_plugin?(ctx, &1) and
+                   SalixAgent.PluginPolicy.visible_im_provider?(ctx, connect_provider(&1)))
+             ) do
+          nil ->
+            raise "connect not found"
+
+          connect ->
+            inferred = connect_provider(connect)
+
+            if inferred != "",
+              do: {:ok, inferred, connect},
+              else: raise("provider is not visible to this session")
+        end
+
+      {:error, reason} ->
+        raise error_message(reason)
     end
   end
 
@@ -541,7 +573,7 @@ defmodule SalixAgent.Tools.ImRouter do
             raise "provider is not visible to this session"
 
           connect_id == "" ->
-            {:ok, nil}
+            {:ok, provider, nil}
 
           true ->
             case Enum.find(
@@ -550,7 +582,7 @@ defmodule SalixAgent.Tools.ImRouter do
                        connect_visible_by_plugin?(ctx, &1))
                  ) do
               nil -> raise "connect not found"
-              connect -> {:ok, connect}
+              connect -> {:ok, provider, connect}
             end
         end
 
@@ -1391,14 +1423,28 @@ defmodule SalixAgent.Tools.ImRouter do
       # Set only by `SalixAgent.WorkerTaskFailureReport`: the message says the
       # Worker stopped without a result, and is no result.
       "worker_task_failure" => ctx[:worker_task_failure],
+      "worker_task_failure_detail" => ctx[:worker_task_failure_detail],
       # Resolved once in trusted agent context so IM inline <UI> persistence
       # uses the exact same boolean (including explicit false) as draft streaming.
       "intelligent_ui_enabled" => SalixStore.IntelligentUI.enabled?(ctx)
     }
+    |> put_target_widget_context(ctx)
     |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" or value == [] end)
     |> Map.new()
     |> put_reply_origin(ctx)
     |> Map.merge(SalixAgent.PolicyDecoder.extract_policies(ctx))
+  end
+
+  defp put_target_widget_context(context, ctx) do
+    if not SalixAgent.Tools.TaskCard.person_superseded?(ctx) and
+         SalixAgent.CollaborationPolicy.allowed_tool?(ctx, "home.widget.pin") and
+         SalixAgent.HomeSpaces.allowed_tool?(ctx, "home.widget.pin") do
+      context
+      |> Map.put("target_widget_id", ctx[:target_widget_id] || ctx["target_widget_id"])
+      |> Map.put("target_widget_ids", ctx[:target_widget_ids] || ctx["target_widget_ids"])
+    else
+      context
+    end
   end
 
   # A call that bound the acting person apart (`requester_source_message_ids`)

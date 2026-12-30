@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { cx } from "../utils";
 
 export const keycapSymbol = (key: string) => (key === "Space" ? "␣" : key);
@@ -11,13 +12,12 @@ export const SettingsShortcutKeycaps = ({
   className,
   keys,
 }: SettingsShortcutKeycapsProps) => {
+  const messages = useCommaMessages();
   if (keys.length === 0) return null;
-
-  const accessibleName = `Keyboard shortcut: ${keys.join(" ")}`;
 
   return (
     <span
-      aria-label={accessibleName}
+      aria-label={messages.media_shortcut({ keys: keys.join(" ") })}
       className={cx("settings-shortcut-keycaps", className)}
       data-slot="settings-keycaps"
     >

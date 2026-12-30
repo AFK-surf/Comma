@@ -1726,6 +1726,7 @@ export interface TaskFeedSnapshot {
 
 /** A plan or credit pack on sale, as the Comma API describes it. */
 export interface BillingPlan {
+  credit_multipliers?: Record<string, string>;
   plan_key: string;
   package_code: string;
   package_version: string;
@@ -1799,6 +1800,8 @@ export interface BillingTeamPool {
 
 /** A workspace's balance and subscription. */
 export interface BillingSummary {
+  held_credits?: number;
+  available_credits?: number;
   billing_account_id: string;
   /** The credits that pay for everything, hosted models included. */
   current_credits: number;
@@ -3853,7 +3856,9 @@ export type FileSource =
   /** A Team Workspace's org icon, at the `icon_hash` its overview names (`revision`). */
   | { source: "team-icon"; workspace: string; revision: string }
   /** A Team Workspace's org icon as any of its members reads it (`orgIconUrl`), at its `orgIconHash` (`revision`). */
-  | { source: "org-icon"; workspace: string; revision: string };
+  | { source: "org-icon"; workspace: string; revision: string }
+  /** A signed UI CAS media asset (`/v1/comma/cas/ui/...`) rendered by Declarative / CIR views. */
+  | { source: "ui-cas-media"; path: string };
 
 /** A chat file's bytes, and the type the server gave them ("" when none). */
 export interface FileBytes {
@@ -4038,6 +4043,13 @@ export interface BrowserViewTab {
   url: string;
 }
 
+export interface BrowserViewDialog {
+  id?: string | number | undefined;
+  type: string;
+  message: string;
+  default_prompt?: string | null | undefined;
+}
+
 /**
  * An input the person sends a browser they control (the server's CDP-shaped events, text to type, or an http(s)
  * address the tab goes to).
@@ -4077,6 +4089,12 @@ export interface BrowserViewValue {
   storageError?: string | null;
   error: BrowserViewError | null;
   pending: boolean;
+  switchingTab?: boolean | undefined;
+  dialogPending?: boolean;
+  dialog?: BrowserViewDialog | null;
+  restoredText?: string | undefined;
+  restoredTab?: string | undefined;
+  restoredTextSeq?: number | undefined;
   closed?: boolean;
   frame: { seq: number; data: string; width: number; height: number } | null;
 }
@@ -4778,7 +4796,7 @@ export interface HomeSpace {
 }
 
 export type HomeWidgetKind = "builtin" | "loop_ui" | "schedule_ui" | "custom_ui";
-export type HomeWidgetSize = "regular" | "large";
+export type HomeWidgetSize = "small" | "medium" | "large";
 export type HomeWidgetPhase = "working" | "pinned" | "done" | "archived";
 
 export interface HomeWidgetRecord {
@@ -7209,8 +7227,23 @@ export interface Calls {
    * so the view names the new address.
    */
   "browserView.input": {
-    params: BrowserViewRef & { input: BrowserViewInput };
+    params: BrowserViewRef & { input: BrowserViewInput; tab?: string };
+    result: boolean;
+  };
+  /** Acknowledges consumption of `restoredText` at `seq` so remounts never re-fill it. */
+  "browserView.ackRestoredText": {
+    params: BrowserViewRef & { seq: number };
     result: null;
+  };
+  /** Responds to a JavaScript dialog (`alert`/`confirm`/`prompt`) on the selected tab, serialized with input drain. */
+  "browserView.dialog": {
+    params: BrowserViewRef & {
+      tab: string;
+      dialogId?: string;
+      action: "accept" | "dismiss";
+      promptText?: string;
+    };
+    result: { closed: boolean };
   };
   /** Reads the Drive node's state now (after a restart), and polls it again while it starts. */
   /** Reads Drive again now (a window came back to the front). */
@@ -10173,7 +10206,12 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
       },
       widgets: {
         key: ["id"],
-        item: { fields: { records: { key: ["key"] } } },
+        item: {
+          fields: {
+            records: { key: ["key"] },
+            ui_payload: { fields: { view: { fields: { children: byIndex } } } },
+          },
+        },
       },
       dismissedBuiltinTypes: byIndex,
       dismissedLoopConversationIds: byIndex,

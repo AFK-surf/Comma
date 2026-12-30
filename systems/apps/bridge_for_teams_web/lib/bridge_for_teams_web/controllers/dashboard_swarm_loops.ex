@@ -11,8 +11,84 @@ defmodule BridgeForTeamsWeb.DashboardSwarmLoops do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Loops, Observability, WorkVisibility}
+  alias BridgeForTeams.{Loops, Observability, PresetReflectionLoops, WorkVisibility}
   alias BridgeForTeamsWeb.Dashboard.SchedulePresentation
+
+  @doc "Missing built-in preset Loops for a Swarm admin (empty for members or when Loops failed)."
+  def missing_presets(org, project, role, loops_status, opts \\ [])
+
+  def missing_presets(org, project, "admin", loops_status, opts) do
+    org
+    |> PresetReflectionLoops.missing_presets(project, loops_status, opts)
+    |> Enum.map(fn preset ->
+      %{
+        "key" => preset.key,
+        "name" => preset.name,
+        "recurrence" => trigger_label(%{"trigger" => preset.trigger}),
+        "project" => project.id,
+        "swarm_name" => project.name
+      }
+    end)
+  end
+
+  def missing_presets(_org, _project, _role, _loops_status, _opts), do: []
+
+  @doc "Restore one missing built-in preset Loop for a Swarm admin."
+  def restore_preset(org, user, project, role, preset_key) do
+    if role == "admin" do
+      case PresetReflectionLoops.restore_preset(org, project, preset_key, audit_opts(user)) do
+        {:ok, reply} -> {:ok, reply}
+        {:error, reason} -> restore_error(reason)
+      end
+    else
+      record_denied(org, user, project, PresetReflectionLoops.restore_audit_action(), preset_key)
+      {:error, 403, "forbidden", gettext("Only Agent Swarm admins can manage Loops."), %{}}
+    end
+  end
+
+  defp restore_error(:not_found),
+    do: {:error, 404, "preset_not_found", gettext("That built-in schedule does not exist."), %{}}
+
+  defp restore_error(:already_exists),
+    do:
+      {:error, 409, "preset_already_exists",
+       gettext("This built-in schedule is already present."), %{}}
+
+  defp restore_error(:in_progress),
+    do:
+      {:error, 409, "preset_in_progress",
+       gettext("This built-in schedule is currently being created. Try again in a moment."), %{}}
+
+  defp restore_error(:preset_disabled),
+    do:
+      {:error, 409, "preset_disabled",
+       gettext("Built-in reflection schedules are currently disabled."), %{}}
+
+  defp restore_error(:ineligible_project),
+    do:
+      {:error, 409, "preset_ineligible",
+       gettext("This Agent Swarm is not eligible for this built-in schedule."), %{}}
+
+  defp restore_error(:billing_unavailable),
+    do:
+      {:error, 503, "billing_unavailable",
+       gettext("Could not verify billing status. Try again in a moment."), %{}}
+
+  defp restore_error({:billing_blocked, _reason}),
+    do:
+      {:error, 402, "billing_required",
+       gettext("An active plan is required to restore this built-in schedule."), %{}}
+
+  defp restore_error(:quota),
+    do:
+      conflict(gettext("The limit of active Loops is reached. Pause or end another Loop first."))
+
+  defp restore_error({:quota, _scope, _max}),
+    do:
+      conflict(gettext("The limit of active Loops is reached. Pause or end another Loop first."))
+
+  defp restore_error(_reason),
+    do: {:error, 503, "write_failed", gettext("Could not restore the built-in schedule."), %{}}
 
   @doc "Pause, resume or end (`action`) one Loop."
   def manage(org, user, project, role, loop_id, action) when action in [:pause, :resume, :end] do

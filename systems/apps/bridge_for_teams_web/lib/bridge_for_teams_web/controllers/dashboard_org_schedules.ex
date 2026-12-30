@@ -27,6 +27,7 @@ defmodule BridgeForTeamsWeb.DashboardOrgSchedules do
   @swarm_limit 50
   @concurrency 4
   @swarm_timeout_ms 8_000
+  @preset_status_timeout_ms 3_000
 
   @doc "One page of the schedules of the Agent Swarms `user` can open in `org`."
   def page(org, user, params \\ %{}) do
@@ -56,26 +57,33 @@ defmodule BridgeForTeamsWeb.DashboardOrgSchedules do
       )
       |> Enum.zip(read)
       |> Enum.map(fn
-        {{:ok, {:ok, rows, loops_status, next}}, project} ->
-          {:ok, rows, loops_status, next, project}
+        {{:ok, {:ok, rows, loops_status, next, missing_presets}}, project} ->
+          {:ok, rows, loops_status, next, missing_presets, project}
 
         {_failed, project} ->
           {:unavailable, project}
       end)
 
-    rows = for {:ok, rows, _loops, _next, _project} <- results, row <- rows, do: row
+    rows =
+      for {:ok, rows, _loops, _next, _missing, _project} <- results, row <- rows, do: row
+
+    missing_presets =
+      for {:ok, _rows, _loops, _next, missing, _project} <- results,
+          preset <- missing,
+          do: preset
 
     %{
       "schedules" => Enum.sort_by(rows, &next_run_order/1),
+      "missing_presets" => Enum.uniq_by(missing_presets, &{&1["project"], &1["key"]}),
       "swarms" => Enum.map(read, &swarm/1),
       "unavailable" => for({:unavailable, project} <- results, do: swarm(project)),
       # Swarms whose schedules are listed but whose Loops could not be read.
       "loops_unavailable" =>
-        for({:ok, _rows, "unavailable", _next, project} <- results, do: swarm(project)),
+        for({:ok, _rows, "unavailable", _next, _missing, project} <- results, do: swarm(project)),
       # Swarms with more schedules than this page, each with its next page.
       "more" =>
         for(
-          {:ok, _rows, _loops, next, project} when is_binary(next) <- results,
+          {:ok, _rows, _loops, next, _missing, project} when is_binary(next) <- results,
           do: Map.put(swarm(project), "cursor", next)
         ),
       "next_swarm_cursor" => next_swarm_cursor,
@@ -98,7 +106,9 @@ defmodule BridgeForTeamsWeb.DashboardOrgSchedules do
   defp swarm_schedules(org, user, project, cursor) do
     with {:ok, role} <- Memberships.project_role(project.id, user.id),
          {:ok, %{"status" => "ok", "schedules" => schedules} = page} <-
-           DashboardSwarmTasks.schedules(org, user, project, role, cursor) do
+           DashboardSwarmTasks.schedules(org, user, project, role, cursor,
+             preset_status_timeout: @preset_status_timeout_ms
+           ) do
       {:ok,
        Enum.map(
          schedules,
@@ -107,7 +117,7 @@ defmodule BridgeForTeamsWeb.DashboardOrgSchedules do
            "swarm_name" => project.name,
            "can_manage" => role == "admin"
          })
-       ), page["loops_status"] || "ok", page["next_cursor"]}
+       ), page["loops_status"] || "ok", page["next_cursor"], List.wrap(page["missing_presets"])}
     else
       _unavailable -> :unavailable
     end

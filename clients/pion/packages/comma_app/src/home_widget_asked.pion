@@ -76,7 +76,7 @@ fn widget_reply(m : comma_app_state::AppModel, id : String, words : String) -> S
   signals::untracked(fn() {
     let (space, kind, size) = match m.home_widget(id) {
       Some(w) => (w.space, widget_kind_tag(w), w.size)
-      None => ("", "custom_ui", comma_app_state::WidgetSize::Regular)
+      None => ("", "custom_ui", comma_app_state::WidgetSize::Small)
     }
     let title = widget_named(m, id)
     let space_title = space_named(m, space)
@@ -217,7 +217,9 @@ fn widget_docked(v : view::View, f : Frame, ink : SpaceInk, id : String) -> Unit
   let m = f.model
   guard signals::untracked(fn() { m.home_widget(id) }) is Some(w) else { return }
   let large = w.size == comma_app_state::WidgetSize::Large
-  let side = if large { docked_wide } else { docked_cell }
+  let wide = w.size != comma_app_state::WidgetSize::Small
+  let compact = w.size == comma_app_state::WidgetSize::Medium
+  let side = if wide { docked_wide } else { docked_cell }
   let mine = fn() { m.home_widget(id) }
   let whole = fn() { 1.0 }
   let _ = v.box(fn(line : view::View) -> Unit {
@@ -248,15 +250,15 @@ fn widget_docked(v : view::View, f : Frame, ink : SpaceInk, id : String) -> Unit
           let _ = face.height(view::Live::Is(Some(docked_cell)))
         }
         if w.page is Some(_) || (w.kind == comma_app_state::HomeWidgetKind::HomePage && w.making()) {
-          page_tile(face, f, ink, mine, if large { ViewSize::Large } else { ViewSize::Regular }, whole)
+          page_tile(face, f, ink, mine, match w.size { comma_app_state::WidgetSize::Small => ViewSize::Small; comma_app_state::WidgetSize::Medium => ViewSize::Medium; comma_app_state::WidgetSize::Large => ViewSize::Large }, whole)
         } else {
           match w.kind {
             comma_app_state::HomeWidgetKind::HomeBuiltin("meetings") => {
-              let card = MeetingsCard::new(face, f, ink)
-              if large {
+              let card = MeetingsCard::new(face, f, ink, request_people=false)
+              if wide {
                 let _ = face.box(fn(c : view::View) -> Unit {
                   let _ = c.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad)))
-                  card.day_long(c, fn() { width.get() - 2.0 * widget_pad }, WidgetLinks::new(), whole, docked_rows)
+                  card.day_long(c, fn() { width.get() - 2.0 * widget_pad }, WidgetLinks::new(), whole, if compact { 0 } else { docked_rows }, hours=!compact)
                 })
               } else {
                 card.regular(face, fn() { width.get() }, WidgetLinks::new(), whole)
@@ -264,14 +266,14 @@ fn widget_docked(v : view::View, f : Frame, ink : SpaceInk, id : String) -> Unit
             }
             comma_app_state::HomeWidgetKind::HomeBuiltin(_) => {
               let collabs = HomeCollabs::new(face, m)
-              if large {
-                collabs.large(face.box(fn(_c : view::View) { () }), f, ink, whole)
+              if wide {
+                collabs.large(face.box(fn(_c : view::View) { () }), f, ink, whole, compact~)
               } else {
                 collabs.regular(face, f, ink, whole)
               }
             }
-            comma_app_state::HomeWidgetKind::HomeLoop(task, _) => loop_card(face, f, ink, task, w.title, large, whole)
-            comma_app_state::HomeWidgetKind::HomePage => page_tile(face, f, ink, mine, if large { ViewSize::Large } else { ViewSize::Regular }, whole)
+            comma_app_state::HomeWidgetKind::HomeLoop(task, _) => loop_card(face, f, ink, task, w.title, wide, whole, card_height=fn() { if large { docked_most } else { docked_cell } })
+            comma_app_state::HomeWidgetKind::HomePage => page_tile(face, f, ink, mine, match w.size { comma_app_state::WidgetSize::Small => ViewSize::Small; comma_app_state::WidgetSize::Medium => ViewSize::Medium; comma_app_state::WidgetSize::Large => ViewSize::Large }, whole)
           }
         }
       })

@@ -5556,7 +5556,7 @@ int32_t sts_exec_replace(
     execv(program, argv);
     int err = errno;
     fprintf(stderr, "stillfail-station-pion: execv(%s) failed: %s\n", program, strerror(err));
-    free(argv);
+    free(argv); /* nosem: c.lang.security.double-free -- #else branch of #ifdef _WIN32; Win32 frees are mutually exclusive */
     return 127;
 #endif
 }

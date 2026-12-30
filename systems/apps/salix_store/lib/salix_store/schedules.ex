@@ -94,6 +94,19 @@ defmodule SalixStore.Schedules do
     _ -> {:error, :unavailable}
   end
 
+  @doc false
+  @spec insert_in_tx!(sched_record(), integer()) :: sched_record()
+  def insert_in_tx!(%{"id" => id} = record, next_fire_at)
+      when is_binary(id) and is_integer(next_fire_at) do
+    case Repo.insert_all(Row, [row_map(record, next_fire_at)],
+           on_conflict: :nothing,
+           conflict_target: [:id]
+         ) do
+      {1, _} -> canonical(record)
+      {0, _} -> Repo.rollback(:already_exists)
+    end
+  end
+
   @doc """
   Serialized read-modify-write (the PG image of the legacy CAS loop). `fun`
   receives the current record under a row lock and returns
@@ -173,6 +186,27 @@ defmodule SalixStore.Schedules do
           :ok | {:error, :not_found} | {:error, :unavailable}
   def delete_agent_owned(id, agent_id) when is_binary(id) and is_binary(agent_id) do
     case Repo.delete_all(agent_owned_query(id, agent_id)) do
+      {1, _} -> :ok
+      {0, _} -> {:error, :not_found}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Atomic owner-and-session-scoped delete for Worker surfaces: binds `(id, agent_id, session_id)`
+  in a single DELETE predicate so peer Worker Tasks sharing an `agent_id` cannot race or
+  delete each other's schedules.
+  """
+  @spec delete_agent_owned(String.t(), String.t(), String.t()) ::
+          :ok | {:error, :not_found} | {:error, :unavailable}
+  def delete_agent_owned(id, agent_id, session_id)
+      when is_binary(id) and is_binary(agent_id) and is_binary(session_id) do
+    query =
+      agent_owned_query(id, agent_id)
+      |> where([r], r.session_id == ^session_id)
+
+    case Repo.delete_all(query) do
       {1, _} -> :ok
       {0, _} -> {:error, :not_found}
     end

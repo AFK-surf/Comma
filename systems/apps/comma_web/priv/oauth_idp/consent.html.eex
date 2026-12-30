@@ -7,7 +7,7 @@
 <%!--          @brand_logo is a boolean (show the Comma mark only for the Comma brand). --%>
 <%!-- CSP (RFC §6.2): default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'. --%>
 <!DOCTYPE html>
-<html lang="en">
+<html lang="<%= @lang %>">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -21,7 +21,7 @@
 <%!-- cross-origin navigations, including the final hop to the client's --%>
 <%!-- redirect_uri that carries the authorization code. --%>
 <meta name="referrer" content="same-origin">
-<title>Sign in with <%= @brand %></title>
+<title><%= if @lang == "zh-Hans" do %>使用 <%= @brand %> 登录<% else %>Sign in with <%= @brand %><% end %></title>
 <style>
 :root{color-scheme:light dark;
  --bg:#ffffff;--fg:#1a1b1e;--fg-secondary:#4a4c50;--fg-tertiary:#7f8286;
@@ -37,7 +37,7 @@
 *{box-sizing:border-box}
 body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;
  padding:32px 16px;background:var(--bg);color:var(--fg);
- font-family:InterVariable,Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+ font-family:InterVariable,Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
  -webkit-font-smoothing:antialiased}
 .col{width:360px;max-width:100%;display:flex;flex-direction:column;align-items:center}
 .brandline{display:flex;align-items:center;gap:7px;color:var(--fg-tertiary);font-size:12px;font-weight:500;line-height:1}
@@ -81,11 +81,11 @@ form{margin:20px 0 0;width:100%;display:flex;gap:12px}
     <%= if @brand_logo do %>
     <svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24.0293 4.44182C35.2292 4.44193 44.3086 13.5212 44.3086 24.7211C44.3086 26.2292 44.141 27.698 43.8271 29.1117C43.7274 29.5609 43.0935 29.5949 42.8828 29.186C41.9591 27.3916 40.5289 25.8315 38.6514 24.7475C33.4379 21.7378 26.7689 23.5256 23.7588 28.7387C20.7499 33.9519 22.5373 40.6193 27.75 43.6293C27.798 43.657 27.8462 43.6845 27.8945 43.7113C28.2968 43.9348 28.2441 44.5646 27.792 44.6498C26.5728 44.8795 25.3151 45.0004 24.0293 45.0004C12.8294 45.0004 3.75017 35.9209 3.75 24.7211C3.75001 13.5212 12.8293 4.44182 24.0293 4.44182ZM27.5752 30.475C29.5842 26.9956 34.0342 25.803 37.5137 27.8119C40.8501 29.7385 42.081 33.9084 40.4053 37.3158C40.4099 37.3203 40.4144 37.3251 40.4189 37.3295C40.3568 37.4447 40.2857 37.5685 40.2051 37.6977C40.1952 37.715 40.1858 37.7331 40.1758 37.7504C39.7991 38.4028 39.3363 38.9749 38.8105 39.4604C37.1152 41.2376 34.3055 43.2112 30.4131 43.7602C30.2618 43.7814 30.1769 43.5981 30.29 43.4955C30.9997 42.8536 31.8303 42.0905 32.6543 41.2846C31.8262 41.1437 31.0084 40.8571 30.2383 40.4125C26.7589 38.4036 25.5665 33.9545 27.5752 30.475Z" fill="currentColor"/></svg>
     <% end %>
-    <span>Sign in with <%= @brand %></span>
+    <span><%= if @lang == "zh-Hans" do %>使用 <%= @brand %> 登录<% else %>Sign in with <%= @brand %><% end %></span>
   </div>
   <div class="app-badge" aria-hidden="true"><%= @client_initial %></div>
-  <h1>Sign in to <%= @client_name %></h1>
-  <p class="sub">with your <%= @brand %> account</p>
+  <h1><%= if @lang == "zh-Hans" do %>登录 <%= @client_name %><% else %>Sign in to <%= @client_name %><% end %></h1>
+  <p class="sub"><%= if @lang == "zh-Hans" do %>使用你的 <%= @brand %> 账号<% else %>with your <%= @brand %> account<% end %></p>
   <div class="identity">
     <div class="avatar" aria-hidden="true"><%= @user_initial %></div>
     <div class="meta">
@@ -94,20 +94,20 @@ form{margin:20px 0 0;width:100%;display:flex;gap:12px}
     </div>
   </div>
   <div class="share">
-    <div class="share-label"><%= @client_name %> will receive</div>
+    <div class="share-label"><%= if @lang == "zh-Hans" do %><%= @client_name %> 将获得以下信息<% else %><%= @client_name %> will receive<% end %></div>
     <dl class="share-list">
-      <div class="share-row"><dt>Name</dt><dd><%= @user_name %></dd></div>
-      <div class="share-row"><dt>Email address</dt><dd><%= @user_email %></dd></div>
+      <div class="share-row"><dt><%= if @lang == "zh-Hans" do %>姓名<% else %>Name<% end %></dt><dd><%= @user_name %></dd></div>
+      <div class="share-row"><dt><%= if @lang == "zh-Hans" do %>邮箱地址<% else %>Email address<% end %></dt><dd><%= @user_email %></dd></div>
     </dl>
   </div>
   <%!-- Empty action posts back to the authorize URL (query string preserved); adjust to the final route if it differs. --%>
   <form method="post" action="">
     <input type="hidden" name="_csrf_token" value="<%= @csrf_token %>">
     <input type="hidden" name="handle" value="<%= @handle %>">
-    <button type="submit" name="decision" value="deny" class="btn btn-secondary">Cancel</button>
-    <button type="submit" name="decision" value="approve" class="btn btn-primary">Continue</button>
+    <button type="submit" name="decision" value="deny" class="btn btn-secondary"><%= if @lang == "zh-Hans" do %>取消<% else %>Cancel<% end %></button>
+    <button type="submit" name="decision" value="approve" class="btn btn-primary"><%= if @lang == "zh-Hans" do %>继续<% else %>Continue<% end %></button>
   </form>
-  <p class="footnote">You’ll be sent back to <strong><%= @redirect_host %></strong>.<br><%= @client_name %> won’t get access to your <%= @brand %> workspace or tasks.</p>
+  <p class="footnote"><%= if @lang == "zh-Hans" do %>你将返回 <strong><%= @redirect_host %></strong>。<br><%= @client_name %> 无权访问你的 <%= @brand %> 工作区或任务。<% else %>You’ll be sent back to <strong><%= @redirect_host %></strong>.<br><%= @client_name %> won’t get access to your <%= @brand %> workspace or tasks.<% end %></p>
 </main>
 </body>
 </html>

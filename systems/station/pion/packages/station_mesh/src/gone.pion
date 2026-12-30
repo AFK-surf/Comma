@@ -1,0 +1,111 @@
+// Liveness / quiet-stream watcher (`QuietWatcher`) and per-device superseded connection tracker.
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/mesh/gone.ts
+
+/// How long a connection has to answer a liveness probe (3 s).
+pub let ANSWER_MS : Int64 = 3000L
+/// Close code for a connection found gone.
+pub let GONE_CODE : Int = 4
+/// How long a connection with an open stream may receive nothing before being probed (30 s).
+pub let QUIET_MS : Int64 = 30000L
+/// How often quietness is sampled (5 s).
+pub let QUIET_LOOK_MS : Int64 = 5000L
+
+/// Tracks received packet counts on a connection with open streams to detect dead/crashed peers.
+pub struct QuietWatcher {
+  quiet_ms : Int64
+  look_ms : Int64
+  mut last_rx : Int64
+  mut still_ms : Int64
+  mut asking : Bool
+}
+
+pub fn QuietWatcher::new(initial_rx : Int64, quiet_ms : Int64, look_ms : Int64) -> QuietWatcher {
+  QuietWatcher::{
+    quiet_ms: if quiet_ms > 0L { quiet_ms } else { QUIET_MS },
+    look_ms: if look_ms > 0L { look_ms } else { QUIET_LOOK_MS },
+    last_rx: initial_rx,
+    still_ms: 0L,
+    asking: false,
+  }
+}
+
+/// Advance one `look_ms` tick. Returns `true` when the caller should probe the peer for liveness.
+pub fn QuietWatcher::tick(self : QuietWatcher, rx_packets : Int64, busy : Bool) -> Bool {
+  if self.asking {
+    return false
+  }
+  if rx_packets != self.last_rx || !busy {
+    self.last_rx = rx_packets
+    self.still_ms = 0L
+    return false
+  }
+  self.still_ms = self.still_ms + self.look_ms
+  if self.still_ms < self.quiet_ms {
+    return false
+  }
+  self.asking = true
+  true
+}
+
+/// Complete an in-flight probe and reset the quiet counter to the latest packet count.
+pub fn QuietWatcher::probe_done(self : QuietWatcher, rx_packets : Int64) -> Unit {
+  self.asking = false
+  self.still_ms = 0L
+  self.last_rx = rx_packets
+}
+
+/// Tracks open connections per remote device id so older connections can be probed when a device reconnects.
+pub struct SupersededTracker {
+  open : Map[String, Array[Int64]]
+}
+
+pub fn SupersededTracker::new() -> SupersededTracker {
+  SupersededTracker::{ open: Map::new() }
+}
+
+/// Record `conn_id` arriving for `remote_id`; returns the older connection IDs to probe.
+pub fn SupersededTracker::arrived(self : SupersededTracker, remote_id : String, conn_id : Int64) -> Array[Int64] {
+  let prev = match self.open.get(remote_id) {
+    Some(list) => list
+    None => []
+  }
+  let to_probe : Array[Int64] = []
+  let next : Array[Int64] = []
+  for id in prev {
+    if id != conn_id {
+      to_probe.push(id)
+      next.push(id)
+    }
+  }
+  next.push(conn_id)
+  self.open.set(remote_id, next)
+  to_probe
+}
+
+/// Forget a closed connection.
+pub fn SupersededTracker::closed(self : SupersededTracker, remote_id : String, conn_id : Int64) -> Unit {
+  match self.open.get(remote_id) {
+    Some(list) => {
+      let kept : Array[Int64] = []
+      for id in list {
+        if id != conn_id {
+          kept.push(id)
+        }
+      }
+      if kept.length() == 0 {
+        let _ = self.open.remove(remote_id)
+      } else {
+        self.open.set(remote_id, kept)
+      }
+    }
+    None => ()
+  }
+}
+
+pub fn SupersededTracker::count_for(self : SupersededTracker, remote_id : String) -> Int {
+  match self.open.get(remote_id) {
+    Some(list) => list.length()
+    None => 0
+  }
+}

@@ -716,7 +716,7 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     // (a page cannot read the system's idle time: no presence)
     comma_core::Effect::ReadIdle(id) => self.inputs.push(comma_core::Input::IdleRead(id, -1.0))
     // (a page cannot listen on this computer, nor ask a provider in the core's stead: the desktop's sign-ins only)
-    comma_core::Effect::LoopbackListen(id, _, _, _, _) => self.inputs.push(comma_core::Input::LoopbackOpened(id, Err("unsupported")))
+    comma_core::Effect::LoopbackListen(id, _, _, _, _, _) => self.inputs.push(comma_core::Input::LoopbackOpened(id, Err("unsupported")))
     comma_core::Effect::ProviderFetch(id, _, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("unsupported")))
     // (a page has no Bluetooth setup: the topic says unsupported, so this is never asked)
     comma_core::Effect::DeviceSetup(id, _, _) => self.inputs.push(comma_core::Input::DeviceSetupDone(id, Err("unsupported")))

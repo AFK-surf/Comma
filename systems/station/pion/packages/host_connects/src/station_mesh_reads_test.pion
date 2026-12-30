@@ -1,0 +1,533 @@
+// Deterministic unit tests for KR3 Batch 1a JSON read routes:
+// - Missing/corrupt `station.db` behavior (zero side effects vs 500)
+// - 5-class `r.host` isolation & read-only viewer gate
+// - `GET /chats` (`?archived=0/1`, `home=null` alone archived, `runsOn`, `card`/`decision`/`need`, `zchat_row`)
+// - `GET /threads/:id` (`runsOn`, integer `unread`, JS safe int & `+` segment decode)
+// - `GET /threads/:id/entries` (`after`, `from&to`, `before&limit`, `NaN`/`0`/`501`/`1.0`, archive `.jsonl.zst`)
+// Zero wall clock, sleep, or os_random calls.
+
+import "base_codec"
+import "fs"
+import "json"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+fn mesh_reads_test_req(
+  method : String,
+  path : String,
+  host : Option[String],
+  role : String,
+) -> station_mesh::TransportRequest {
+  let (clean_path, search) = station_mesh::split_path_query(path)
+  station_mesh::TransportRequest::{
+    stream_id: 77L,
+    peer: "peer_reads_01",
+    admitted: station_mesh::Admitted::{
+      viewer: station_mesh::Viewer::{
+        sub: "u_lin",
+        email: "lin@example.com",
+        name: "Lin",
+        role,
+        workspace: "ws-a",
+        device: "dev_01",
+      },
+      exp: 1900000000L,
+      iat: 1700000000L,
+      sid: "sid_reads_01",
+    },
+    method,
+    path,
+    clean_path,
+    search,
+    headers: [].to_imm(),
+    body: Bytes::new(0).to_imm(),
+    host,
+    pre_allowlist: false,
+    budget_lease: station_mesh::InboundBudgetLease::empty(),
+    cancelled: AtomicInt::new(0),
+  }
+}
+
+fn reads_make_session(key : String, token : String, host : Option[String], at : Int64) -> station_store::NewSession {
+  station_store::NewSession::{
+    key,
+    connect: "ember",
+    session_scope: Some("thread"),
+    title: Some("Title " + key),
+    created_by: Some("lin@example.com"),
+    runtime: "claude",
+    profile: "default",
+    profile_pinned: false,
+    model: Some("claude-sonnet-4-6"),
+    effort: Some("high"),
+    fast: None,
+    workspace: "/tmp/ws-" + key,
+    cwd: None,
+    runtime_session_id: None,
+    token,
+    created_at: at,
+    last_active_at: at,
+    host,
+  }
+}
+
+fn reads_path_exists(w : World, path : String) -> Bool {
+  match fs::try_stat(w, path) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+test "station_mesh_reads 1: missing station.db returns 200 [] / 404 with zero side effects; corrupt returns 500" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-reads-empty-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let (st_c, _, body_c) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-a"), "owner")),
+  )
+  let (st_t, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/threads/1", Some("salix:ws-a"), "owner")),
+  )
+  let (st_e, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/threads/1/entries", Some("salix:ws-a"), "owner")),
+  )
+  let db_path = fs::join(tmp, "station.db")
+  assert(!reads_path_exists(w, db_path), "missing db read must NOT create station.db")
+  assert(st_c == 200, "GET /chats missing db must return 200")
+  match body_c {
+    json::JsonValue::JArr(xs) => assert(xs.length() == 0, "GET /chats missing db must return []")
+    _ => panic("GET /chats must return array")
+  }
+  assert(st_t == 404, "GET /threads/1 missing db must return 404")
+  assert(st_e == 404, "GET /threads/1/entries missing db must return 404")
+
+  // Corrupt station.db -> 500 on all 3 routes.
+  assert(fs::write_file(w, db_path, "corrupt sqlite bytes".to_bytes()) is Ok(_), "write corrupt db")
+  let (st_c5, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-a"), "owner")),
+  )
+  let (st_t5, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/threads/1", Some("salix:ws-a"), "owner")),
+  )
+  let (st_e5, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/threads/1/entries", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_c5 == 500 && st_t5 == 500 && st_e5 == 500, "corrupt station.db must return 500 on all read routes")
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+test "station_mesh_reads 2: 5-class r.host isolation, missing host 403, and read-only viewer gate" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-reads-iso-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700000100000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  assert(st.insert_session(reads_make_session("sa", "ta", Some("salix:ws-a"), 1700000100000L)) is Ok(_), "sa")
+  assert(st.insert_session(reads_make_session("sb", "tb", Some("salix:ws-b"), 1700000100000L)) is Ok(_), "sb")
+  assert(st.insert_session(reads_make_session("snull", "tnull", None, 1700000100000L)) is Ok(_), "snull")
+  assert(st.insert_session(reads_make_session("s0empty", "tempty", Some(""), 1700000100000L)) is Ok(_), "s0empty")
+
+  let t_a = match st.open_thread_of("ember", "c", "a", Some("Chat A"), Some("lin@example.com"), Some("sa")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t_a.id, "sa", "ember") is Ok(_), "join a")
+  let t_b = match st.open_thread_of("ember", "c", "b", Some("Chat B"), Some("lin@example.com"), Some("sb")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t_b.id, "sb", "ember") is Ok(_), "join b")
+  let t_null = match st.open_thread_of("ember", "c", "n", Some("Chat Null"), Some("lin@example.com"), Some("snull")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t_null.id, "snull", "ember") is Ok(_), "join null")
+  let t_empty = match st.open_thread_of("ember", "c", "e", Some("Chat Empty"), Some("lin@example.com"), None) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t_empty.id, "s0empty", "ember") is Ok(_), "join s0empty")
+  assert(st.join_thread(t_empty.id, "sa", "ember") is Ok(_), "join sa on empty")
+  let t_dangling = match st.open_thread_of("ember", "c", "d", Some("Chat Dangling"), Some("lin@example.com"), Some("snull")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(t_dangling.id, "sa", "ember") is Ok(_), "join sa on dangling")
+  st.close(w)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  // Missing / blank host -> 403 on all routes
+  for bad in [None, Some(""), Some("  ")] {
+    let (st403, _, _) = mesh_http_expect_buffered(
+      dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", bad, "owner")),
+    )
+    assert(st403 == 403, "missing host must return 403 on /chats")
+  }
+  // Read-only viewer: GET allowed, POST blocked with 403
+  let (st_ro_get, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-a"), "viewer")),
+  )
+  let (st_ro_post, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("POST", "/sessions", Some("salix:ws-a"), "viewer")),
+  )
+  assert(st_ro_get == 200, "viewer GET /chats must be 200")
+  assert(st_ro_post == 403, "viewer POST /sessions must be 403")
+
+  // salix:ws-a sees ONLY t_a in /chats
+  let (st_chats, _, body_chats) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_chats == 200, "GET /chats 200")
+  match body_chats {
+    json::JsonValue::JArr(rows) => {
+      assert(rows.length() == 1, "ws-a must see exactly 1 chat, got " + rows.length().to_string())
+      assert(json_get_str(rows[0], "id") == Some("sa"), "expected row id=sa")
+    }
+    _ => panic("expected array")
+  }
+  // Direct access to the other 4 threads -> 404 on both /threads/:id and /threads/:id/entries
+  for forbidden_id in [t_b.id, t_null.id, t_empty.id, t_dangling.id] {
+    let tid = forbidden_id.to_string()
+    let (st_t, _, _) = mesh_http_expect_buffered(
+      dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/threads/" + tid, Some("salix:ws-a"), "owner")),
+    )
+    let (st_e, _, _) = mesh_http_expect_buffered(
+      dispatch_station_mesh_http(
+        w, ctx, mesh_reads_test_req("GET", "/threads/" + tid + "/entries", Some("salix:ws-a"), "owner"),
+      ),
+    )
+    assert(st_t == 404 && st_e == 404, "cross-host/unscoped thread " + tid + " must return 404")
+  }
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+test "station_mesh_reads 3: GET /chats fields, archived=1 home=null alone, runsOn, card/decision/need, pins, unread" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-reads-chats-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  assert(
+    fs::write_file(
+      w,
+      fs::join(tmp, "config.json"),
+      "{\"automaticDecisions\":{\"completion\":{\"enabled\":true}}}".to_bytes(),
+    ) is Ok(_),
+    "write config.json",
+  )
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700000200000L }) {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+  assert(st.insert_session(reads_make_session("s1", "t1", Some("salix:ws-a"), 1700000200000L)) is Ok(_), "s1")
+  assert(st.set_running("s1", true) is Ok(_), "set running")
+  assert(st.insert_session(reads_make_session("s2", "t2", Some("salix:ws-a"), 1700000200000L)) is Ok(_), "s2")
+
+  // Thread 1: active with options card (card + decision), pin, kept_chats, archive_suggestions, archive_verdicts
+  let th1 = match st.open_thread_of("ember", "c", "ch1", Some("Active Card"), Some("lin@example.com"), Some("s1")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(th1.id, "s1", "ember") is Ok(_), "join th1")
+  let _ = match st.insert_message(w, station_store::new_message(th1.id, "m1", "person", "lin@example.com", "hi")) {
+    Ok(r) => r; Err(e) => panic(e.message)
+  }
+  let mut card_msg = station_store::new_message(th1.id, "m2", "agent", "s1", "pick one")
+  let opts = base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Yes"))])])
+  let card_msg2 = station_store::NewMessage::{
+    thread: card_msg.thread, ts: card_msg.ts, author_kind: card_msg.author_kind, author: card_msg.author,
+    text: card_msg.text, attachments: [], quotes: [], declared: Some("need_decision"), client: None, profile: None,
+    card: Some(station_store::options_card(opts)), options: None, at: Some(1700000200100L),
+    milestones: None, deliver_to_slots: None, visible_to_slots: None,
+  }
+  let _ = card_msg
+  let (n2, _) = match st.insert_message(w, card_msg2) { Ok(r) => r; Err(e) => panic(e.message) }
+  assert(st.set_read("lin@example.com", th1.id, 1L) is Ok(_), "set read")
+  assert(
+    st.db().run_args("INSERT INTO pins (viewer, session, at) VALUES ('lin@example.com', 's1', 1700000200500)", []) is Ok(_),
+    "pin",
+  )
+  assert(
+    st.db().run_args("INSERT INTO kept_chats (viewer, thread) VALUES ('lin@example.com', ?)", [sql_db::SqlArg::I64(th1.id)]) is Ok(_),
+    "kept",
+  )
+  assert(
+    st.db().run_args(
+      "INSERT INTO archive_suggestions (thread, version, at) VALUES (?, ?, 1700000200600)",
+      [sql_db::SqlArg::I64(th1.id), sql_db::SqlArg::I64(n2)],
+    ) is Ok(_),
+    "archive suggestion",
+  )
+  assert(
+    st.db().run_args(
+      "INSERT INTO archive_verdicts (thread, version, at, verdict) VALUES (?, ?, 1700000200700, '{\"option\":\"keep\",\"archive\":false}')",
+      [sql_db::SqlArg::I64(th1.id), sql_db::SqlArg::I64(n2)],
+    ) is Ok(_),
+    "archive verdict",
+  )
+
+  // Thread 2: active with runsOn + need_help turn (runsOn must suppress local need!)
+  let th2 = match st.open_thread_of("ember", "c", "ch2", Some("Remote Task"), Some("lin@example.com"), Some("s2")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(th2.id, "s2", "ember") is Ok(_), "join th2")
+  let _ = match st.insert_message(w, station_store::new_message(th2.id, "rm1", "agent", "s2", "need help")) {
+    Ok(r) => r; Err(e) => panic(e.message)
+  }
+  assert(
+    st.db().run_args(
+      "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, declared, detail) VALUES ('turn1', 's2', 'user', 1700000199000, 1700000200900, 'ok', 'need_help', 'blocked')",
+      [],
+    ) is Ok(_),
+    "insert turn",
+  )
+  assert(
+    st.db().run_args("INSERT INTO task_runs (thread, station, at) VALUES (?, 'st-remote', 1700000200000)", [sql_db::SqlArg::I64(th2.id)]) is Ok(_),
+    "insert task_runs",
+  )
+  assert(
+    st.db().run_args(
+      "INSERT INTO task_sessions (thread, station, session, joined_at, start) VALUES (?, 'st-remote', 'sess-r', 1700000200000, '{\"runtime\":\"codex\",\"model\":\"gpt-5.4\"}')",
+      [sql_db::SqlArg::I64(th2.id)],
+    ) is Ok(_),
+    "insert task_sessions",
+  )
+
+  // Thread 3: archived=1 with home=NULL (alone archived, still has active session s1!)
+  let th3 = match st.open_thread_of("ember", "c", "ch3", Some("Alone Archived"), Some("lin@example.com"), None) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(th3.id, "s1", "ember") is Ok(_), "join th3")
+  assert(st.set_thread_hidden(w, th3.id, true, "manual") is Ok(_), "hide th3")
+  st.close(w)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let (st_act, _, body_act) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats?archived=0&archived=1", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_act == 200, "GET /chats active must return 200 (first query value wins)")
+  match body_act {
+    json::JsonValue::JArr(rows) => {
+      assert(rows.length() == 2, "expected 2 active chats, got " + rows.length().to_string())
+      let mut saw_th1 = false
+      let mut saw_th2 = false
+      for r in rows {
+        let tid = json_get_int(r, "thread")
+        if tid == Some(th1.id.to_int()) {
+          saw_th1 = true
+          assert(json_get_bool(r, "unread") == Some(true), "th1 must be unread")
+          assert(json_get_bool(r, "archiveReminderDismissed") == Some(true), "th1 kept")
+          assert(json_get_bool(r, "archiveRecommended") == Some(true), "th1 archiveRecommended")
+          assert(json_get_bool(r, "archiveReviewed") == Some(true), "th1 archiveReviewed")
+          assert(json_get_field(r, "archiveCheck") is Some(_), "th1 archiveCheck")
+          assert(json_get_field(r, "card") is Some(_), "th1 card")
+          assert(json_get_field(r, "decision") is Some(_), "th1 decision")
+          assert(json_get_field(r, "need") is None, "card takes precedence over need")
+          match json_get_field(r, "agents") {
+            Some(json::JsonValue::JArr(ags)) => {
+              assert(ags.length() == 1, "1 agent")
+              assert(json_get_str(ags[0], "process") == Some("running"), "s1 running")
+            }
+            _ => panic("agents must be array")
+          }
+        } else if tid == Some(th2.id.to_int()) {
+          saw_th2 = true
+          assert(json_get_field(r, "need") is None, "remote runsOn must suppress local need")
+          match json_get_field(r, "runsOn") {
+            Some(ro) => {
+              assert(json_get_str(ro, "station") == Some("st-remote"), "runsOn.station")
+              assert(json_get_str(ro, "session") == Some("sess-r"), "runsOn.session")
+              assert(json_get_str(ro, "runtime") == Some("codex"), "runsOn.runtime")
+              assert(json_get_str(ro, "model") == Some("gpt-5.4"), "runsOn.model")
+            }
+            None => panic("missing runsOn")
+          }
+        }
+      }
+      assert(saw_th1 && saw_th2, "must see both th1 and th2")
+    }
+    _ => panic("expected array")
+  }
+
+  // Archived list (?archived=1) must include th3 (home=NULL, alone=true, active session s1)
+  let (st_arc, _, body_arc) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/chats?archived=1", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_arc == 200, "GET /chats?archived=1 must return 200")
+  match body_arc {
+    json::JsonValue::JArr(rows) => {
+      assert(rows.length() == 1, "expected 1 archived chat, got " + rows.length().to_string())
+      assert(json_get_int(rows[0], "thread") == Some(th3.id.to_int()), "expected th3")
+      match json_get_field(rows[0], "archived") {
+        Some(ao) => assert(json_get_bool(ao, "alone") == Some(true), "th3 must have archived.alone=true")
+        None => panic("missing archived object")
+      }
+    }
+    _ => panic("expected array")
+  }
+
+  // GET /threads/:id (+id and %2Bid preserve '+' literal; non-safe int -> 404)
+  let (st_plus, _, body_plus) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(
+      w, ctx, mesh_reads_test_req("GET", "/threads/%2B" + th2.id.to_string(), Some("salix:ws-a"), "owner"),
+    ),
+  )
+  assert(st_plus == 200, "GET /threads/%2B<id> must return 200")
+  assert(json_get_int(body_plus, "unread") == Some(1), "th2 unread count must be 1")
+  assert(json_get_field(body_plus, "runsOn") is Some(_), "th2 threadView must include runsOn")
+  let (st_unsafe, _, _) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(
+      w, ctx, mesh_reads_test_req("GET", "/threads/9007199254740992", Some("salix:ws-a"), "owner"),
+    ),
+  )
+  assert(st_unsafe == 404, "non-JS-safe thread id must return 404")
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}
+
+test "station_mesh_reads 4: GET /threads/:id/entries cursors, query validation, fields, and archived thread" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-reads-entries-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir: " + e.to_string())
+  }
+  let db_path = fs::join(tmp, "station.db")
+  let st = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700000300000L }) {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+  assert(st.insert_session(reads_make_session("se", "te", Some("salix:ws-a"), 1700000300000L)) is Ok(_), "se")
+  let th = match st.open_thread_of("ember", "c", "ce", Some("Entries"), Some("lin@example.com"), Some("se")) {
+    Ok(t) => t; Err(e) => panic(e.message)
+  }
+  assert(st.join_thread(th.id, "se", "ember") is Ok(_), "join")
+
+  let (n1, _) = match st.insert_message(w, station_store::new_message(th.id, "e1", "person", "lin@example.com", "one")) {
+    Ok(r) => r; Err(e) => panic(e.message)
+  }
+  assert(
+    st.db().run_args(
+      "INSERT INTO task_posts (thread, station, session, key, n) VALUES (?, 'local', 'task.say', 'k1', ?)",
+      [sql_db::SqlArg::I64(th.id), sql_db::SqlArg::I64(n1)],
+    ) is Ok(_),
+    "task_posts",
+  )
+  assert(
+    st.db().run_args(
+      "INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, 'se', 1700000300000)",
+      [sql_db::SqlArg::I64(th.id), sql_db::SqlArg::I64(n1)],
+    ) is Ok(_),
+    "deliveries",
+  )
+  let legacy_opts = base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Go"))])])
+  let m2 = station_store::NewMessage::{
+    thread: th.id, ts: "e2", author_kind: "agent", author: "se", text: "two",
+    attachments: [], quotes: [], declared: Some("final"), client: None, profile: None,
+    card: None, options: Some(legacy_opts), at: Some(1700000300000L),
+    milestones: Some(["step 1"]), deliver_to_slots: None, visible_to_slots: Some(["slot-secret"]),
+  }
+  let (n2, _) = match st.insert_message(w, m2) { Ok(r) => r; Err(e) => panic(e.message) }
+  let (n3, _) = match st.insert_message(w, station_store::new_message(th.id, "e3", "person", "lin@example.com", "three")) {
+    Ok(r) => r; Err(e) => panic(e.message)
+  }
+  let _ = n2
+  let _ = n3
+  st.close(w)
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let base_p = "/threads/" + th.id.to_string() + "/entries"
+
+  // Unpaired from/to -> 400; invalid non-integer / negative -> 400
+  for bad_q in ["?from=1", "?to=2", "?after=-1", "?before=1.5", "?after=abc", "?after="] {
+    let (st400, _, _) = mesh_http_expect_buffered(
+      dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base_p + bad_q, Some("salix:ws-a"), "owner")),
+    )
+    assert(st400 == 400, "query " + bad_q + " must return 400, got " + st400.to_string())
+  }
+
+  // `after=1.0` returns n=2,3 with request/answers/ending/legacy options->card and NO visibleToSlots
+  let (st_a, raw_a, body_a) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base_p + "?after=0", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_a == 200, "GET entries?after=0 must return 200")
+  assert(!raw_a.contains("visibleToSlots"), "visibleToSlots must NEVER be exposed")
+  assert(json_get_int(body_a, "last") == Some(3), "last must be 3")
+  match json_get_field(body_a, "entries") {
+    Some(json::JsonValue::JArr(es)) => {
+      assert(es.length() == 3, "expected 3 entries")
+      assert(json_get_bool(es[0], "request") == Some(true), "e1 must have request:true")
+      assert(json_get_field(es[0], "ending") is None, "e1 must omit ending")
+      assert(json_get_field(es[0], "card") is None, "e1 must omit card")
+      assert(json_get_int(es[1], "answers") == Some(1), "e2 must answer n1")
+      assert(json_get_str(es[1], "declared") == Some("final"), "e2 declared=final")
+      assert(json_get_str(es[1], "ending") == Some("all_done"), "e2 ending=all_done")
+      assert(json_get_field(es[1], "card") is Some(_), "e2 legacy options must synthesize card")
+    }
+    _ => panic("entries must be array")
+  }
+
+  // `after=9223372036854775807` (I64_MAX) must return empty without overflow
+  let (st_max, _, body_max) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(
+      w, ctx, mesh_reads_test_req("GET", base_p + "?after=9223372036854775807", Some("salix:ws-a"), "owner"),
+    ),
+  )
+  assert(st_max == 200, "after=I64_MAX must return 200")
+  match json_get_field(body_max, "entries") {
+    Some(json::JsonValue::JArr(es)) => assert(es.length() == 0, "after=I64_MAX must return []")
+    _ => panic("entries must be array")
+  }
+
+  // `from=1e0&to=2.0` -> inclusive [1, 2]
+  let (st_ft, _, body_ft) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base_p + "?from=1e0&to=2.0", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_ft == 200, "from/to must return 200")
+  match json_get_field(body_ft, "entries") {
+    Some(json::JsonValue::JArr(es)) => assert(es.length() == 2, "from=1&to=2 must return 2 entries")
+    _ => panic("entries must be array")
+  }
+
+  // `before=3&limit=1.0` -> [2]; `limit=NaN` -> []; `limit=0` -> default 50; `limit=501` -> clamped 500
+  let (st_b1, _, body_b1) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base_p + "?before=3&limit=1.0", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_b1 == 200, "before&limit=1.0 must return 200")
+  match json_get_field(body_b1, "entries") {
+    Some(json::JsonValue::JArr(es)) => {
+      assert(es.length() == 1 && json_get_int(es[0], "n") == Some(2), "before=3&limit=1.0 must return [2]")
+    }
+    _ => panic("entries must be array")
+  }
+  let (st_nan, _, body_nan) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base_p + "?limit=NaN", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_nan == 200, "limit=NaN must return 200")
+  match json_get_field(body_nan, "entries") {
+    Some(json::JsonValue::JArr(es)) => assert(es.length() == 0, "limit=NaN must return []")
+    _ => panic("entries must be array")
+  }
+  let (st_z, _, body_z) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base_p + "?limit=0", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_z == 200, "limit=0 must return 200")
+  match json_get_field(body_z, "entries") {
+    Some(json::JsonValue::JArr(es)) => assert(es.length() == 3, "limit=0 defaults to 50 and returns all 3")
+    _ => panic("entries must be array")
+  }
+
+  // Archive thread to `.jsonl.zst` and verify transparent archived read
+  let st2 = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 1700000300500L }) {
+    Ok(s) => s; Err(e) => panic(e.message)
+  }
+  assert(st2.archive_thread(w, th.id) is Ok(_), "archive_thread")
+  st2.close(w)
+  let (st_ar, _, body_ar) = mesh_http_expect_buffered(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", base_p + "?before=4&limit=501", Some("salix:ws-a"), "owner")),
+  )
+  assert(st_ar == 200, "archived thread entries must return 200")
+  match json_get_field(body_ar, "entries") {
+    Some(json::JsonValue::JArr(es)) => assert(es.length() == 3, "archived thread must return all 3 entries")
+    _ => panic("entries must be array")
+  }
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup")
+}

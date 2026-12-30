@@ -29,7 +29,7 @@ pub struct UiWidget {
 pub enum UiAct {
   UiSave(String, String, String)
   UiOpenLink(String)
-  UiAddToChat(UiWidget, String)
+  UiAddToChat(UiWidget, String, String)
   // (the host's: what the core keeps for the generated UI shown, key, state, cards)
   UiSavedLoaded(Array[(String, String, String)])
 }
@@ -90,8 +90,8 @@ pub fn dynamic_ui_link_ok(url : String) -> Bool {
 ///|
 /// The words a generated UI's proposal puts in the composer (DynamicUiWidget.tsx `chat_ui_add_to_chat`): the proposal,
 /// a link back to the Task it came from, and the widget's summary quoted.
-pub fn dynamic_ui_proposal_words(w : UiWidget, proposal : String) -> String {
-  let back = if w.origin_task_id != "" { "\n\n[Continue original task](comma:task/" + w.origin_task_id + ")" } else { "" }
+pub fn dynamic_ui_proposal_words(w : UiWidget, proposal : String, back_label : String) -> String {
+  let back = if w.origin_task_id != "" { "\n\n[" + back_label + "](comma:task/" + w.origin_task_id + ")" } else { "" }
   proposal + back + "\n\n> " + w.summary.replace("\n", "\n> ")
 }
 
@@ -117,11 +117,11 @@ fn AppModel::ui_act(self : AppModel, a : UiAct) -> Array[Effect] {
       }
       []
     }
-    UiAct::UiAddToChat(w, proposal) => {
+    UiAct::UiAddToChat(w, proposal, back_label) => {
       if proposal == "" || dynamic_ui_units(proposal) > dynamic_ui_text_max {
         return []
       }
-      let words = dynamic_ui_proposal_words(w, proposal)
+      let words = dynamic_ui_proposal_words(w, proposal, back_label)
       let now = signals::untracked(fn() { self.draft_for(w.thread) })
       self.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft(w.thread, if now == "" { words } else { now + "\n\n" + words }))))
     }

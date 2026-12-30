@@ -220,3 +220,400 @@ test "local_ipc_listen_private: supports sequential connections, read timeout re
     test_local_ipc_cleanup(base)
   }
 }
+
+test "local_ipc_listen_private: preserves split partial packets across short bounded reads" (w : World) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-part" } else { base + "/part.sock" }
+  let listener = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen_private failed: " + e)
+      return
+    }
+  }
+
+  let full = "{\"op\":\"submit\",\"text\":\"你好世界-partial-frame\"}\n"
+  let full_bytes = full.to_bytes()
+  // Split right inside the multi-byte UTF-8 sequence and again before the trailing LF.
+  let c1 = full_bytes.as_view().subview(0, 25).to_bytes()
+  let c2 = full_bytes.as_view().subview(25, 34).to_bytes()
+  let c3 = full_bytes.as_view().subview(34, full_bytes.length()).to_bytes()
+  let c1_len = c1.length()
+  let c12_len = c1_len + c2.length()
+  let server_ch : Channel[String] = Channel::new(1)
+  // Explicit channel handshakes drive chunk delivery only after the server has read the prior chunk and observed a short timeout.
+  let send_c2 : Channel[Int] = Channel::new(1)
+  let send_c3 : Channel[Int] = Channel::new(1)
+  let mut got_client = ""
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match listener.accept(3000) {
+        Ok(Some(conn)) => {
+          let buf = Bytes::new(4096)
+          let mut size = 0
+          let mut timeouts = 0
+          let mut stage = 1
+          for _ in 0..<400 {
+            match conn.read(4096 - size, 5) {
+              Ok(chunk) => {
+                if chunk.length() == 0 {
+                  break
+                }
+                chunk.blit_to(buf, 0, size, chunk.length())
+                size = size + chunk.length()
+                if size > 0 && buf[size - 1].to_int() == 10 {
+                  break
+                }
+              }
+              Err("timeout") => {
+                timeouts = timeouts + 1
+                if stage == 1 && size >= c1_len {
+                  stage = 2
+                  send_c2.send(1)
+                } else if stage == 2 && size >= c12_len {
+                  stage = 3
+                  send_c3.send(1)
+                }
+              }
+              Err(_) => break
+            }
+          }
+          let line = buf.as_view().subview(0, size).to_bytes().to_string()
+          debug_assert(timeouts >= 2, "server must observe short read timeouts between gated chunks")
+          server_ch.send(line)
+          debug_assert(conn.write_bytes("{\"ok\":true,\"partial\":true}\n".to_bytes(), 1000) is Ok(_), "partial reply write")
+          conn.close_bounded(500)
+        }
+        _ => {
+          send_c2.send(0)
+          send_c3.send(0)
+          server_ch.send("")
+        }
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(client) => {
+        debug_assert(client.write_bytes(c1, 1000) is Ok(_), "chunk 1")
+        debug_assert(send_c2.recv_timeout(2000L) == Ok(Some(1)), "server gated chunk 2")
+        debug_assert(client.write_bytes(c2, 1000) is Ok(_), "chunk 2")
+        debug_assert(send_c3.recv_timeout(2000L) == Ok(Some(1)), "server gated chunk 3")
+        debug_assert(client.write_bytes(c3, 1000) is Ok(_), "chunk 3")
+        match client.read(1024, 3000) {
+          Ok(b) => got_client = b.to_string()
+          Err(_) => ()
+        }
+        client.close()
+      }
+      Err(e) => debug_assert(false, "connect failed: " + e)
+    }
+  })
+
+  let got_server = match server_ch.recv_timeout(1000L) {
+    Ok(Some(v)) => v
+    _ => ""
+  }
+  debug_assert(got_server == full, "reassembled split UTF-8 frame matches exactly")
+  debug_assert(got_client == "{\"ok\":true,\"partial\":true}\n", "client received full bounded reply")
+  listener.close()
+
+  if !is_win {
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(base)
+  }
+}
+
+test "local_ipc_listen_private: detects real peer disconnect via hung_up without consuming bytes" (w : World) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-hup" } else { base + "/hup.sock" }
+  let listener = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen_private failed: " + e)
+      return
+    }
+  }
+
+  let written_ch : Channel[Int] = Channel::new(1)
+  let checked_ch : Channel[Int] = Channel::new(1)
+  let closed_ch : Channel[Int] = Channel::new(1)
+  let result_ch : Channel[(Bool, String, Bool, Bool)] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match listener.accept(3000) {
+        Ok(Some(conn)) => {
+          debug_assert(written_ch.recv_timeout(2000L) == Ok(Some(1)), "client wrote queued request")
+          // Peer is alive with unread bytes buffered: hung_up must be false and consume zero bytes.
+          let unread_hup = conn.hung_up()
+          let mut unread_got = ""
+          match conn.read(64, 2000) {
+            Ok(b) => unread_got = b.to_string()
+            Err(e) => debug_assert(false, "read queued request failed: " + e)
+          }
+          // Peer is still alive waiting for a reply (0 bytes buffered): hung_up must remain false.
+          let idle_hup = conn.hung_up()
+          checked_ch.send(1)
+          debug_assert(closed_ch.recv_timeout(2000L) == Ok(Some(1)), "client closed empty pipe")
+          // Observe EOF deterministically before asserting hung_up() on the empty pipe.
+          match conn.read(16, 2000) {
+            Ok(b) => debug_assert(b.length() == 0, "closed peer yields EOF")
+            Err(e) => debug_assert(false, "expected EOF after peer close, got: " + e)
+          }
+          let closed_hup = conn.hung_up()
+          conn.close_bounded(0)
+          result_ch.send((unread_hup, unread_got, idle_hup, closed_hup))
+        }
+        _ => {
+          checked_ch.send(0)
+          result_ch.send((true, "", true, false))
+        }
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(client) => {
+        debug_assert(client.write_bytes("queued-req\n".to_bytes(), 2000) is Ok(_), "write req")
+        written_ch.send(1)
+        debug_assert(checked_ch.recv_timeout(2000L) == Ok(Some(1)), "server checked live hung_up")
+        client.close()
+        closed_ch.send(1)
+      }
+      Err(e) => debug_assert(false, "connect failed: " + e)
+    }
+  })
+
+  let (unread_hup, unread_got, idle_hup, closed_hup) = match result_ch.recv_timeout(1000L) {
+    Ok(Some(v)) => v
+    _ => (true, "", true, false)
+  }
+  debug_assert(!unread_hup, "live peer with buffered bytes is not hung up")
+  debug_assert(unread_got == "queued-req\n", "hung_up must not consume request bytes")
+  debug_assert(!idle_hup, "live peer awaiting reply is not hung up")
+  debug_assert(closed_hup, "closed peer must be detected as hung up")
+
+  // Peer writes bytes and closes before server reads: hung_up must never consume buffered bytes,
+  // and once drained to EOF hung_up must report true (on Unix, full close is also visible before draining).
+  let accepted : Channel[Int] = Channel::new(1)
+  let closed_unread_ch : Channel[Int] = Channel::new(1)
+  let unread_close_res : Channel[(Bool, String, Bool)] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match listener.accept(3000) {
+        Ok(Some(conn)) => {
+          accepted.send(1)
+          debug_assert(closed_unread_ch.recv_timeout(2000L) == Ok(Some(1)), "client wrote and closed before read")
+          let hup_before = conn.hung_up()
+          let mut drained = ""
+          match conn.read(64, 2000) {
+            Ok(b) => drained = b.to_string()
+            Err(e) => debug_assert(false, "read unread bytes after peer close failed: " + e)
+          }
+          match conn.read(16, 2000) {
+            Ok(b) => debug_assert(b.length() == 0, "drained closed peer yields EOF")
+            Err(e) => debug_assert(false, "expected EOF after draining unread bytes, got: " + e)
+          }
+          let hup_after = conn.hung_up()
+          conn.close_bounded(0)
+          unread_close_res.send((hup_before, drained, hup_after))
+        }
+        _ => {
+          accepted.send(0)
+          unread_close_res.send((false, "", false))
+        }
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(client) => {
+        // Wait for server ConnectNamedPipe/accept completion before writing and closing
+        // so Windows ConnectNamedPipe never observes ERROR_NO_DATA on a pre-closed pipe.
+        debug_assert(accepted.recv_timeout(2000L) == Ok(Some(1)), "server accepted before client write-and-close")
+        debug_assert(client.write_bytes("pending-before-close\n".to_bytes(), 2000) is Ok(_), "write before close")
+        client.close()
+        closed_unread_ch.send(1)
+      }
+      Err(e) => debug_assert(false, "connect before close failed: " + e)
+    }
+  })
+  let (hup_before_drain, drained_after_close, hup_after_drain) = match unread_close_res.recv_timeout(1000L) {
+    Ok(Some(v)) => v
+    _ => (false, "", false)
+  }
+  if !is_win {
+    debug_assert(hup_before_drain, "Unix detects full peer close even while unread bytes remain buffered")
+  }
+  debug_assert(drained_after_close == "pending-before-close\n", "hung_up must preserve unread bytes after peer close")
+  debug_assert(hup_after_drain, "hung_up reports true after draining unread bytes from closed peer")
+
+  if !is_win {
+    // Unix half-close regression: shutdown(SHUT_WR) must NOT be treated as a full hang-up.
+    let half_written : Channel[Int] = Channel::new(1)
+    let half_hup_ch : Channel[Bool] = Channel::new(1)
+    let mut half_reply = ""
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        match listener.accept(3000) {
+          Ok(Some(conn)) => {
+            debug_assert(half_written.recv_timeout(2000L) == Ok(Some(1)), "client wrote half-close request")
+            match conn.read(64, 2000) {
+              Ok(b) => debug_assert(b.to_string() == "half\n", "half-close req")
+              Err(e) => debug_assert(false, "half-close read: " + e)
+            }
+            half_hup_ch.send(conn.hung_up())
+            debug_assert(conn.write_bytes("answered\n".to_bytes(), 2000) is Ok(_), "half-close reply write")
+            conn.close_bounded(500)
+          }
+          _ => {
+            debug_assert(false, "half-close accept")
+            half_hup_ch.send(true)
+          }
+        }
+      })
+      match local_ipc_connect(addr, 3000) {
+        Ok(client) => {
+          debug_assert(client.write_bytes("half\n".to_bytes(), 2000) is Ok(_), "half write")
+          debug_assert(test_local_ipc_finish_write(client), "half shutdown(SHUT_WR)")
+          half_written.send(1)
+          match client.read(64, 2000) {
+            Ok(b) => half_reply = b.to_string()
+            Err(_) => ()
+          }
+          client.close()
+        }
+        Err(e) => debug_assert(false, "half connect failed: " + e)
+      }
+    })
+    let half_hup = match half_hup_ch.recv_timeout(1000L) {
+      Ok(Some(v)) => v
+      _ => true
+    }
+    debug_assert(!half_hup, "Unix half-close must not report hung_up")
+    debug_assert(half_reply == "answered\n", "half-closed Unix peer receives reply")
+  }
+
+  listener.close()
+  if !is_win {
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(base)
+  }
+}
+
+test "local_ipc_listen_private: close_bounded delivers reply and bounds close when peer stops reading" (w : World) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-close" } else { base + "/close.sock" }
+  let listener = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen_private failed: " + e)
+      return
+    }
+  }
+
+  // 1. Normal reader reads only after server has written and is entering close_bounded(500).
+  let wrote_ch : Channel[Int] = Channel::new(1)
+  let mut delivered = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match listener.accept(3000) {
+        Ok(Some(conn)) => {
+          match conn.read(64, 2000) {
+            Ok(b) => debug_assert(b.to_string() == "req\n", "normal reader req")
+            Err(e) => debug_assert(false, "normal reader read: " + e)
+          }
+          debug_assert(conn.write_bytes("{\"ok\":true,\"bounded\":1}\n".to_bytes(), 500) is Ok(_), "normal reply write")
+          wrote_ch.send(1)
+          conn.close_bounded(500)
+        }
+        _ => {
+          wrote_ch.send(0)
+          debug_assert(false, "normal reader accept")
+        }
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(client) => {
+        debug_assert(client.write_bytes("req\n".to_bytes(), 1000) is Ok(_), "normal write")
+        debug_assert(wrote_ch.recv_timeout(2000L) == Ok(Some(1)), "server queued reply before client read")
+        match client.read(256, 2000) {
+          Ok(b) => delivered = b.to_string()
+          Err(_) => ()
+        }
+        client.close()
+      }
+      Err(e) => debug_assert(false, "normal connect failed: " + e)
+    }
+  })
+  debug_assert(delivered == "{\"ok\":true,\"bounded\":1}\n", "close_bounded delivers full reply to active reader")
+
+  // 2. Non-reading peer keeping handle open triggers bounded flush cancellation/disconnect (~80 ms budget) instead of stalling indefinitely.
+  let closed_done : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match listener.accept(3000) {
+        Ok(Some(conn)) => {
+          match conn.read(64, 2000) {
+            Ok(b) => debug_assert(b.to_string() == "stall\n", "stall req")
+            Err(e) => debug_assert(false, "stall read: " + e)
+          }
+          debug_assert(conn.write_bytes("{\"ok\":true,\"unread\":true}\n".to_bytes(), 100) is Ok(_), "stall reply write")
+          conn.close_bounded(80)
+          closed_done.send(1)
+        }
+        _ => closed_done.send(0)
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(stalled_client) => {
+        debug_assert(stalled_client.write_bytes("stall\n".to_bytes(), 1000) is Ok(_), "stall write")
+        // Deliberately do NOT read while keeping the handle open until server finishes close_bounded(80).
+        let ok = closed_done.recv_timeout(1000L) == Ok(Some(1))
+        stalled_client.close()
+        debug_assert(ok, "server close_bounded(80) must finish within bound without hanging")
+      }
+      Err(e) => debug_assert(false, "stall connect failed: " + e)
+    }
+  })
+
+  // 3. Immediate bounded close (0 ms) on a non-reading peer returns immediately without flush wait.
+  let zero_done : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match listener.accept(3000) {
+        Ok(Some(conn)) => {
+          match conn.read(64, 2000) {
+            Ok(b) => debug_assert(b.to_string() == "abort\n", "abort req")
+            Err(e) => debug_assert(false, "abort read: " + e)
+          }
+          debug_assert(conn.write_bytes("drop\n".to_bytes(), 100) is Ok(_), "abort reply write")
+          conn.close_bounded(0)
+          zero_done.send(1)
+        }
+        _ => zero_done.send(0)
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(stalled_client) => {
+        debug_assert(stalled_client.write_bytes("abort\n".to_bytes(), 1000) is Ok(_), "abort write")
+        let ok = zero_done.recv_timeout(500L) == Ok(Some(1))
+        stalled_client.close()
+        debug_assert(ok, "server close_bounded(0) must return immediately without flush wait")
+      }
+      Err(e) => debug_assert(false, "abort connect failed: " + e)
+    }
+  })
+
+  // 4. Listener remains healthy for subsequent clients after stalled peers.
+  let (s_after, c_after) = round_trip_once(w, listener, addr, "after-stall\n", "ok-after-stall\n")
+  debug_assert(s_after == "after-stall\n" && c_after == "ok-after-stall\n", "listener healthy after stalled peers")
+
+  listener.close()
+  if !is_win {
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(base)
+  }
+}

@@ -160,7 +160,7 @@ struct MiniAppSharedView: View {
                         if !app.summary.isEmpty { SettingsRow(Text(app.summary)) }
                         SettingsRow(Text("By \(app.author)"))
                         Button { preview = model.sharedTarget() } label: {
-                            SettingsRow(Text(model.sharedTarget().flatMap { store.retainedMiniApp(for: $0) }?.isSuspended == true ? "Continue" : "Run shared app"), role: .action) { SettingsChevron() }
+                            SettingsRow(Text(model.sharedTarget().flatMap { store.retainedMiniApp(for: $0) }?.isSuspended == true ? String(localized: "Continue") : String(localized: "Run shared app")), role: .action) { SettingsChevron() }
                         }.buttonStyle(SurfaceRowButtonStyle())
                     }
                     MiniAppScreenshots(store: store, urls: app.screenshotURLs, via: ["token": model.link.token])
@@ -214,14 +214,14 @@ struct MiniAppSharedView: View {
         } else if model.workspaceID != nil {
             SettingsToggle(title: Text("Follow live version"), isOn: $model.followLive)
             Button { Task { await model.install() } } label: {
-                SettingsRow(Text(model.followLive ? "Install app" : "Install v\(model.version ?? 0)"), role: .action)
+                SettingsRow(Text(model.followLive ? String(localized: "Install app") : String(localized: "Install v\(model.version ?? 0)")), role: .action)
             }.buttonStyle(SurfaceRowButtonStyle()).disabled(!model.canInstall)
         }
     }
 
     private var openInstalled: some View {
         Button { preview = model.installedTarget() } label: {
-            SettingsRow(Text(model.installedTarget().flatMap { store.retainedMiniApp(for: $0) }?.isSuspended == true ? "Continue" : "Open workspace app"), role: .action) { SettingsChevron() }
+            SettingsRow(Text(model.installedTarget().flatMap { store.retainedMiniApp(for: $0) }?.isSuspended == true ? String(localized: "Continue") : String(localized: "Open workspace app")), role: .action) { SettingsChevron() }
         }.buttonStyle(SurfaceRowButtonStyle())
     }
 }

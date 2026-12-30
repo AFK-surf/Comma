@@ -37,6 +37,14 @@ export interface IncomingWhiteboardBatch {
   items: readonly IncomingWhiteboardImage[];
 }
 
+export interface IncomingWhiteboardVideoPosterPatch {
+  groupId: string;
+  boardId: string;
+  filePath: string;
+  posterPath: string;
+  posterBlob?: Blob | undefined;
+}
+
 export interface LoadedWhiteboardIndex {
   sourceKeys: ReadonlySet<string>;
   blobUuids: ReadonlySet<string>;
@@ -46,12 +54,19 @@ export interface LoadedWhiteboardIndex {
 
 type Listener = (item: IncomingWhiteboardImage) => void;
 type BatchListener = (batch: IncomingWhiteboardBatch) => void;
+type VideoPosterPatchListener = (patch: IncomingWhiteboardVideoPosterPatch) => void;
 type VoidListener = () => void;
 
 const pendingQueue = new Map<string, IncomingWhiteboardImage[]>();
 const listeners = new Map<string, Set<Listener>>();
 const pendingBatchQueue = new Map<string, IncomingWhiteboardBatch[]>();
 const batchListeners = new Map<string, Set<BatchListener>>();
+const MAX_PENDING_VIDEO_POSTER_PATCHES = 32;
+const pendingVideoPosterPatches = new Map<
+  string,
+  Map<string, IncomingWhiteboardVideoPosterPatch>
+>();
+const videoPosterPatchListeners = new Map<string, Set<VideoPosterPatchListener>>();
 
 const loadedBoardIndex = new Map<string, LoadedWhiteboardIndex>();
 const loadedBoardSubscribers = new Map<string, Set<VoidListener>>();
@@ -166,6 +181,7 @@ export function addLoadedWhiteboardMediaKey(
 
 export function clearLoadedWhiteboardMediaKeys(groupId: string, boardId: string): void {
   const key = boardKey(groupId, boardId);
+  pendingVideoPosterPatches.delete(key);
   if (loadedBoardIndex.delete(key)) {
     notify(loadedBoardSubscribers, key);
   }
@@ -382,5 +398,50 @@ export function subscribeIncomingWhiteboardBatches(
   return () => {
     subs.delete(listener);
     if (subs.size === 0) batchListeners.delete(key);
+  };
+}
+
+export function patchIncomingVideoPoster(
+  patch: IncomingWhiteboardVideoPosterPatch
+): void {
+  if (!patch.filePath || !patch.posterPath) return;
+  const key = boardKey(patch.groupId, patch.boardId);
+  const subs = videoPosterPatchListeners.get(key);
+  if (subs && subs.size > 0) {
+    for (const fn of subs) fn(patch);
+    return;
+  }
+  const byFile = pendingVideoPosterPatches.get(key) ?? new Map();
+  if (byFile.has(patch.filePath)) {
+    byFile.delete(patch.filePath);
+  }
+  byFile.set(patch.filePath, patch);
+  while (byFile.size > MAX_PENDING_VIDEO_POSTER_PATCHES) {
+    const oldest = byFile.keys().next().value;
+    if (oldest === undefined) break;
+    byFile.delete(oldest);
+  }
+  pendingVideoPosterPatches.set(key, byFile);
+}
+
+export function subscribeIncomingVideoPosterPatches(
+  groupId: string,
+  boardId: string,
+  listener: VideoPosterPatchListener
+): () => void {
+  const key = boardKey(groupId, boardId);
+  const subs = videoPosterPatchListeners.get(key) ?? new Set();
+  subs.add(listener);
+  videoPosterPatchListeners.set(key, subs);
+
+  const queued = pendingVideoPosterPatches.get(key);
+  if (queued && queued.size > 0) {
+    pendingVideoPosterPatches.delete(key);
+    for (const patch of queued.values()) listener(patch);
+  }
+
+  return () => {
+    subs.delete(listener);
+    if (subs.size === 0) videoPosterPatchListeners.delete(key);
   };
 }

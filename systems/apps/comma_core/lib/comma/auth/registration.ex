@@ -13,6 +13,7 @@ defmodule Comma.Auth.Registration do
   def start(provider, claims, email, platform, attrs) do
     metadata =
       SessionClientMetadata.attributes(attrs)
+      |> Map.put("request_locale", attrs["request_locale"] || attrs[:request_locale])
       |> Map.put("remote_ip", attrs["remote_ip"] || "unknown")
 
     operation = fn -> start_challenge(provider, claims, email, platform, attrs, metadata) end

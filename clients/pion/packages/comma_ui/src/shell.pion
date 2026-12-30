@@ -36,12 +36,14 @@ pub struct RailItem {
   // Told the item's node and its icon slot once both are made (what its tooltip goes beside: SidebarChrome.tsx
   // SidebarItemTooltip's `triggerRef`).
   on_icon : Option[(view::View, view::View) -> Unit]
+  // Optional middle-click handler (e.g. opening a LeftRail destination in a background workspace tab).
+  on_middle : Option[() -> Unit]
 }
 
 ///|
 /// A rail item: `icon` at rest, `filled` while selected (AppIcon `filled`; `icon` where none).
 pub fn rail_item(label : String, icon : comma_icons::Icon, badge~ : Bool = false, filled? : comma_icons::Icon) -> RailItem {
-  RailItem::{ label: fn() { label }, icon, badge: fn() { badge }, filled, on_hover: None, on_node: None, on_icon: None }
+  RailItem::{ label: fn() { label }, icon, badge: fn() { badge }, filled, on_hover: None, on_node: None, on_icon: None, on_middle: None }
 }
 
 ///|
@@ -54,8 +56,9 @@ pub fn rail_item_by(
   on_hover? : (Bool) -> Unit,
   on_node? : (view::View) -> Unit,
   on_icon? : (view::View, view::View) -> Unit,
+  on_middle? : () -> Unit,
 ) -> RailItem {
-  RailItem::{ label, icon, badge, filled, on_hover, on_node, on_icon }
+  RailItem::{ label, icon, badge, filled, on_hover, on_node, on_icon, on_middle }
 }
 
 // (LeftRail.tsx: the `size-7 rounded-md` slot centres a `size-4` glyph; `bg-sidebar-bg-item` under the pointer, the
@@ -79,6 +82,17 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
     }
     match item.on_hover {
       Some(tell) => v.reacts(fn() { v.pointed_in() }, tell, at_start=false)
+      None => ()
+    }
+    match item.on_middle {
+      Some(mid) => {
+        let _ = v.on_middle(fn(mb : view::Buttons) {
+          let (vw, vh) = v.laid_size()
+          if mb.went == view::ButtonWent::ButtonUp && mb.x >= 0.0 && mb.y >= 0.0 && mb.x <= vw && mb.y <= vh {
+            mid()
+          }
+        })
+      }
       None => ()
     }
     let icon_slot = v.box(fn(slot_host : view::View) -> Unit {
@@ -639,6 +653,7 @@ pub fn ai_input_node(
     enter_sends=true,
     submitted=fn(s : String) { if has_non_space(s) && !running() && !disabled() { send(s) } },
     size_by=fn() { role.size },
+    weight=comma_tokens::weight_regular,
     line=role.line,
     colors_by=fn() { let c = colors(); (c.ai_input_panel_text_primary, c.ai_input_panel_text_placeholder, c.fg_brand_primary) },
     label=placeholder,

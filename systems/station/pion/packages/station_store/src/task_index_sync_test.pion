@@ -1,0 +1,359 @@
+// Deterministic unit tests for `task_index_sync.pion` (zero wall clock, sleep, or fixed /tmp paths).
+
+import "fs"
+import "sql_db"
+
+fn ti_temp_store(w : World, prefix : String) -> (String, Store) {
+  let dir = match fs::create_temp_dir(w, fs::temp_dir(w), prefix) {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.message)
+  }
+  let db_path = fs::join(dir, "station.db")
+  let store = match Store::open(w, db_path, None, fn() -> Int64 { 1700000000000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.code + ": " + e.message)
+  }
+  (dir, store)
+}
+
+fn ti_insert_row(db : sql_db::Db, thread : Int64, rev : Int64, removed : Bool, json : String, host : Option[String]) -> Unit {
+  let h_arg = match host {
+    Some(h) => sql_db::SqlArg::Str(h)
+    None => sql_db::SqlArg::Null
+  }
+  match db.run_args(
+    "INSERT INTO task_index (thread, rev, json, removed, host) VALUES (?1, ?2, ?3, ?4, ?5)",
+    [
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::I64(rev),
+      sql_db::SqlArg::Str(json),
+      sql_db::SqlArg::I64(if removed { 1L } else { 0L }),
+      h_arg,
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert task_index failed: " + e.message)
+  }
+}
+
+fn ti_set_meta(db : sql_db::Db, key : String, meta_value : String) -> Unit {
+  match db.run_args(
+    "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    [sql_db::SqlArg::Str(key), sql_db::SqlArg::Str(meta_value)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("set meta failed: " + e.message)
+  }
+}
+
+fn ti_row_exists(db : sql_db::Db, thread : Int64) -> Bool {
+  let mut found = false
+  match db.each_row_args(
+    "SELECT 1 FROM task_index WHERE thread = ?1 LIMIT 1",
+    [sql_db::SqlArg::I64(thread)],
+    fn(_) { found = true },
+  ) {
+    Ok(_) => found
+    Err(e) => panic("query task_index failed: " + e.message)
+  }
+}
+
+test "task_index_sync: epoch init is 32-char lowercase hex and snapshot is atomic" (w : World) {
+  let (dir, store) = ti_temp_store(w, "pion-ti-epoch-")
+  let snap1 = match db_task_index_snapshot(w, store.db(), 0L, 10, TaskIndexReadScope::ExclusiveFull) {
+    Ok(s) => s
+    Err(e) => panic("snapshot1 failed: " + e.message)
+  }
+  assert(snap1.epoch.length() == 32, "epoch must be 32 hex chars, got " + snap1.epoch.length().to_string())
+  let mut i = 0
+  while i < snap1.epoch.length() {
+    let c = snap1.epoch.code_unit_at(i)
+    let ok_hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    assert(ok_hex, "epoch must be lowercase hex")
+    i = i + 1
+  }
+  assert(snap1.rev == 0L, "initial rev is 0")
+  assert(snap1.rows.length() == 0, "initial rows empty")
+
+  let snap2 = match db_task_index_snapshot(w, store.db(), 0L, 10, TaskIndexReadScope::ExclusiveFull) {
+    Ok(s) => s
+    Err(e) => panic("snapshot2 failed: " + e.message)
+  }
+  assert(snap2.epoch == snap1.epoch, "epoch must be stable across reads")
+
+  let _ = store.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "task_index_sync: host isolation SQL for DesktopHost, OwnSalixOnly, ExclusiveFull, and invalid host" (w : World) {
+  let (dir, store) = ti_temp_store(w, "pion-ti-host-")
+  ti_set_meta(store.db(), "task_index_epoch", "0123456789abcdef0123456789abcdef")
+  ti_set_meta(store.db(), "task_index_rev", "5")
+  ti_insert_row(store.db(), 1L, 1L, false, "{\"status\":\"in_progress\"}", Some("salix:ws_a"))
+  ti_insert_row(store.db(), 2L, 2L, false, "{\"status\":\"in_progress\"}", Some("salix:ws_b"))
+  ti_insert_row(store.db(), 3L, 3L, false, "{\"status\":\"in_progress\"}", None)
+  ti_insert_row(store.db(), 4L, 4L, false, "{\"status\":\"in_progress\"}", Some("salix:device"))
+  ti_insert_row(store.db(), 5L, 5L, false, "{\"status\":\"in_progress\"}", Some("salix"))
+
+  // salix:ws_a sees ONLY thread 1 (never ws_b, NULL, device, or salix).
+  let s_a = match db_task_index_snapshot(w, store.db(), 0L, 50, TaskIndexReadScope::DesktopHost("salix:ws_a")) {
+    Ok(s) => s
+    Err(e) => panic("ws_a snapshot failed: " + e.message)
+  }
+  assert(s_a.rev == 5L, "rev=5")
+  assert(s_a.rows.length() == 1 && s_a.rows[0].thread == 1L, "ws_a must only see thread 1")
+
+  // salix:device sees thread 3 (NULL) and thread 4 (salix:device), ordered by rev.
+  let s_dev = match db_task_index_snapshot(w, store.db(), 0L, 50, TaskIndexReadScope::DesktopHost("salix:device")) {
+    Ok(s) => s
+    Err(e) => panic("device snapshot failed: " + e.message)
+  }
+  assert(s_dev.rows.length() == 2 && s_dev.rows[0].thread == 3L && s_dev.rows[1].thread == 4L, "device sees NULL + salix:device")
+
+  // Shared-DB own Salix (`OwnSalixOnly`) sees ONLY thread 5 (`host = 'salix'`), NEVER leaking desktop tasks or NULL.
+  let s_own = match db_task_index_snapshot(w, store.db(), 0L, 50, TaskIndexReadScope::OwnSalixOnly) {
+    Ok(s) => s
+    Err(e) => panic("own snapshot failed: " + e.message)
+  }
+  assert(s_own.rows.length() == 1 && s_own.rows[0].thread == 5L, "OwnSalixOnly must only see host='salix'")
+
+  // Explicit exclusive full-table reader (`ExclusiveFull`) sees all 5 rows.
+  let s_all = match db_task_index_snapshot(w, store.db(), 0L, 50, TaskIndexReadScope::ExclusiveFull) {
+    Ok(s) => s
+    Err(e) => panic("full snapshot failed: " + e.message)
+  }
+  assert(s_all.rows.length() == 5, "ExclusiveFull sees all 5")
+
+  // Invalid scoped hosts MUST fail and NEVER fall back to full table.
+  assert(db_task_index_snapshot(w, store.db(), 0L, 50, TaskIndexReadScope::DesktopHost("")) is Err(_), "empty host rejected")
+  assert(db_task_index_snapshot(w, store.db(), 0L, 50, TaskIndexReadScope::DesktopHost("salix:")) is Err(_), "bare salix: rejected")
+  assert(db_task_index_snapshot(w, store.db(), 0L, 50, TaskIndexReadScope::DesktopHost("ws_a")) is Err(_), "non-salix prefix rejected")
+
+  // reset_on_epoch_mismatch resets since to 0 atomically when epoch differs.
+  let s_mismatch = match db_task_index_snapshot(
+    w,
+    store.db(),
+    4L,
+    50,
+    TaskIndexReadScope::DesktopHost("salix:ws_a"),
+    expected_epoch = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    reset_on_epoch_mismatch = true,
+  ) {
+    Ok(s) => s
+    Err(e) => panic("mismatch snapshot failed: " + e.message)
+  }
+  assert(s_mismatch.rows.length() == 1 && s_mismatch.rows[0].thread == 1L, "epoch mismatch must read from rev 0")
+
+  let _ = store.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "task_index_sync: offline pre-registered receivers, in-tx epoch & (gen,token) verification, and unknown host preservation" (w : World) {
+  let (dir, store) = ti_temp_store(w, "pion-ti-prune-")
+  let ep1 = "11111111111111111111111111111111"
+  let ep2 = "22222222222222222222222222222222"
+  ti_set_meta(store.db(), "task_index_epoch", ep1)
+  ti_set_meta(store.db(), "task_index_rev", "12")
+
+  ti_insert_row(store.db(), 101L, 3L, true, "{}", Some("salix:ws_a"))
+  ti_insert_row(store.db(), 102L, 7L, true, "{}", Some("salix:ws_b"))
+  ti_insert_row(store.db(), 103L, 6L, true, "{}", None)
+  ti_insert_row(store.db(), 104L, 8L, true, "{}", Some("salix:device"))
+  ti_insert_row(store.db(), 105L, 5L, true, "{}", Some("unknown:other"))
+  ti_insert_row(store.db(), 106L, 9L, true, "{}", Some("salix"))
+
+  let tracker = task_index_prune_tracker_new(shared_with_desktop = true)
+  // Pre-register configured receivers (ws_a, ws_b, full).
+  tracker.ensure_configured("salix:ws_a", TaskIndexReadScope::DesktopHost("salix:ws_a"))
+  tracker.ensure_configured("salix:ws_b", TaskIndexReadScope::DesktopHost("salix:ws_b"))
+  tracker.ensure_configured("salix:full", TaskIndexReadScope::ExclusiveFull)
+
+  // P1-2: Full receiver confirms rev 4, then disconnects (mark_offline -> stays registered!).
+  tracker.activate_session("salix:full", TaskIndexReadScope::ExclusiveFull, 1L, 1L)
+  let _ = match db_task_index_ack_and_prune(store.db(), tracker, "salix:full", 1L, 1L, ep1, 4L) {
+    Ok(n) => n
+    Err(e) => panic("full@4 failed: " + e.message)
+  }
+  tracker.mark_offline("salix:full", 1L, 1L)
+
+  // Now B connects and catches up to rev 10. Because offline full receiver is still at 4,
+  // B MUST NOT delete B@7 (102)!
+  tracker.activate_session("salix:ws_b", TaskIndexReadScope::DesktopHost("salix:ws_b"), 1L, 1L)
+  let del_b_blocked = match db_task_index_ack_and_prune(store.db(), tracker, "salix:ws_b", 1L, 1L, ep1, 10L) {
+    Ok(n) => n
+    Err(e) => panic("B@10 blocked failed: " + e.message)
+  }
+  assert(del_b_blocked == 0, "offline full receiver at 4 must block B from deleting B@7")
+  assert(ti_row_exists(store.db(), 102L), "102 preserved while full receiver is offline at 4")
+
+  // A catches up to 10 -> min(A=10, full=4) = 4 >= 3, so A's rev 3 (101) CAN be deleted,
+  // while B's rev 7 (102), NULL (103), device (104), unknown (105), salix (106) survive.
+  tracker.activate_session("salix:ws_a", TaskIndexReadScope::DesktopHost("salix:ws_a"), 1L, 1L)
+  let del_a = match db_task_index_ack_and_prune(store.db(), tracker, "salix:ws_a", 1L, 1L, ep1, 10L) {
+    Ok(n) => n
+    Err(e) => panic("A@10 failed: " + e.message)
+  }
+  assert(del_a == 1, "A deletes 101 (rev 3 <= min(10,4))")
+  assert(!ti_row_exists(store.db(), 101L), "101 deleted")
+  assert(ti_row_exists(store.db(), 102L), "102 still preserved")
+
+  // P1-3: Late ACK from deactivated full (1,1) is rejected; full reconnects on (2,2) with through=0.
+  let del_late = match db_task_index_ack_and_prune(store.db(), tracker, "salix:full", 1L, 1L, ep1, 12L) {
+    Ok(n) => n
+    Err(e) => panic("late full ACK failed: " + e.message)
+  }
+  assert(del_late == 0, "deactivated session ACK must be rejected")
+  assert(ti_row_exists(store.db(), 102L), "102 preserved after deactivated ACK")
+
+  // Full reconnects on (2,2) and confirms ep1 @ 10 -> deletes salix (106) and B (102),
+  // but MUST NOT delete NULL (103) or salix:device (104) because shared_with_desktop == true and device hasn't confirmed!
+  tracker.activate_session("salix:full", TaskIndexReadScope::ExclusiveFull, 2L, 2L)
+  let del_full = match db_task_index_ack_and_prune(store.db(), tracker, "salix:full", 2L, 2L, ep1, 10L) {
+    Ok(n) => n
+    Err(e) => panic("full@10 failed: " + e.message)
+  }
+  assert(del_full == 2, "full@10 deletes 106 and 102 only, got " + del_full.to_string())
+  assert(!ti_row_exists(store.db(), 102L) && !ti_row_exists(store.db(), 106L), "102 & 106 deleted")
+  assert(ti_row_exists(store.db(), 103L) && ti_row_exists(store.db(), 104L), "NULL & salix:device preserved on shared DB")
+  assert(ti_row_exists(store.db(), 105L), "unknown host always preserved")
+
+  // P1-3: Mismatched meta.task_index_epoch inside transaction aborts deletion cleanly.
+  ti_insert_row(store.db(), 201L, 2L, true, "{}", Some("salix:ws_a"))
+  ti_set_meta(store.db(), "task_index_epoch", ep2)
+  let del_stale_ep = match db_task_index_ack_and_prune(store.db(), tracker, "salix:ws_a", 1L, 1L, ep1, 12L) {
+    Ok(n) => n
+    Err(e) => panic("stale epoch prune failed: " + e.message)
+  }
+  assert(del_stale_ep == 0, "stale epoch must abort deletion inside tx")
+  assert(ti_row_exists(store.db(), 201L), "201 preserved when DB epoch changed")
+
+  // Explicit config removal removes full receiver so A alone on ep2 can prune its own rev 2.
+  tracker.remove_configured("salix:full")
+  let del_ep2 = match db_task_index_ack_and_prune(store.db(), tracker, "salix:ws_a", 1L, 1L, ep2, 5L) {
+    Ok(n) => n
+    Err(e) => panic("ep2 prune failed: " + e.message)
+  }
+  assert(del_ep2 == 1 && !ti_row_exists(store.db(), 201L), "201 deleted on ep2 after full config removed")
+
+  let _ = store.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "task_index_sync: empty or oversized meta.task_index_epoch is rejected explicitly" (w : World) {
+  let (dir, store) = ti_temp_store(w, "pion-ti-empty-ep-")
+  ti_set_meta(store.db(), "task_index_epoch", "")
+  assert(db_task_index_epoch(w, store.db()) is Err(_), "empty epoch must be rejected by db_task_index_epoch")
+  assert(
+    db_task_index_snapshot(w, store.db(), 0L, 10, TaskIndexReadScope::ExclusiveFull) is Err(_),
+    "empty epoch must be rejected by db_task_index_snapshot",
+  )
+
+  let over64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+  ti_set_meta(store.db(), "task_index_epoch", over64)
+  assert(db_task_index_epoch(w, store.db()) is Err(_), "oversized (>64) epoch must be rejected")
+
+  let _ = store.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "task_index_sync: cross-slice host ownership parity fixture (home=NULL, m1 host=NULL, m2 host=salix:ws_b)" (w : World) {
+  let (dir, store) = ti_temp_store(w, "pion-ti-parity-")
+  let d = store.db()
+  let archive_dir = fs::join(dir, "archive")
+
+  // First member s1: host = NULL (joined at t=1000).
+  assert(
+    d.run_args(
+      "INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes, host) VALUES ('ember:s1', 'ember', 'all', 'Parity Task', 'lin@example.com', 'claude', 'p1', 0, 'claude-4', NULL, '/work/ws-1', NULL, NULL, 'tok1', 0, 1000, 1000, 1, NULL)",
+      [],
+    ) is Ok(_),
+    "insert s1",
+  )
+  // Second member s2: host = 'salix:ws_b' (joined at t=2000).
+  assert(
+    d.run_args(
+      "INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes, host) VALUES ('ember:s2', 'ember', 'all', 'Parity Task', 'lin@example.com', 'claude', 'p1', 0, 'claude-4', NULL, '/work/ws-2', NULL, NULL, 'tok2', 0, 2000, 2000, 1, 'salix:ws_b')",
+      [],
+    ) is Ok(_),
+    "insert s2",
+  )
+  // Thread with home = NULL.
+  assert(
+    d.run_args(
+      "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES ('ember', 'EMBER', '1700000000.123456', 'Parity Task', 'lin@example.com', 1000, NULL)",
+      [],
+    ) is Ok(_),
+    "insert thread",
+  )
+  let mut tid = 0L
+  assert(
+    d.each_row_args("SELECT last_insert_rowid()", [], fn(c : sql_db::RowCursor) { tid = c.raw_i64(0) }) is Ok(_),
+    "read tid",
+  )
+  assert(
+    d.run_args(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, 'ember:s1', 'ember', 1000)",
+      [sql_db::SqlArg::I64(tid)],
+    ) is Ok(_),
+    "join s1",
+  )
+  assert(
+    d.run_args(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, 'ember:s2', 'ember', 2000)",
+      [sql_db::SqlArg::I64(tid)],
+    ) is Ok(_),
+    "join s2",
+  )
+
+  // 1) #9739 `db_index_task_in_tx` (matches Node `store.ts:#indexTask`): picks primary = sessions[0] (s1) -> host = NULL.
+  let idx_res = d.tx_err(
+    fn(txd : sql_db::Db) -> Result[Unit, StoreError] { db_index_task_in_tx(w, txd, archive_dir, tid) },
+    sql_err,
+  )
+  assert(idx_res is Ok(()), "db_index_task_in_tx must succeed")
+  let mut indexed_host : Option[String] = Some("unexpected")
+  assert(
+    d.each_row_args(
+      "SELECT host FROM task_index WHERE thread = ?",
+      [sql_db::SqlArg::I64(tid)],
+      fn(cur : sql_db::RowCursor) { indexed_host = cur.opt_str(0) },
+    ) is Ok(_),
+    "read task_index.host",
+  )
+  assert(indexed_host is None, "#9739 task_index.pion writes host = NULL (first member s1)")
+
+  // Consequently, #9732 snapshot for salix:ws_b sees 0 rows, while salix:device (includes host IS NULL) sees tid.
+  let snap_ws_b = match db_task_index_snapshot(w, d, 0L, 50, TaskIndexReadScope::DesktopHost("salix:ws_b")) {
+    Ok(s) => s
+    Err(e) => panic("snap ws_b failed: " + e.message)
+  }
+  assert(snap_ws_b.rows.length() == 0, "snapshot(salix:ws_b) misses tid when task_index.host is NULL")
+  let snap_dev = match db_task_index_snapshot(w, d, 0L, 50, TaskIndexReadScope::DesktopHost("salix:device")) {
+    Ok(s) => s
+    Err(e) => panic("snap device failed: " + e.message)
+  }
+  assert(snap_dev.rows.length() == 1 && snap_dev.rows[0].thread == tid, "snapshot(salix:device) receives tid via host IS NULL")
+
+  // 2) #9746 `Store::thread_host_of` & `Store::list_host_ember_threads` (matches Node `store.ts:threadHostOf`):
+  // filters `AND s.host IS NOT NULL`, skipping s1 and assigning ownership to s2 ('salix:ws_b').
+  let owned_host = match store.thread_host_of(tid) {
+    Ok(h) => h
+    Err(e) => panic("thread_host_of failed: " + e.message)
+  }
+  assert(owned_host == Some("salix:ws_b"), "#9746 reads.pion thread_host_of returns Some(salix:ws_b)")
+
+  let listed_ws_b = match store.list_host_ember_threads("salix:ws_b", false) {
+    Ok(rows) => rows
+    Err(e) => panic("list_host_ember_threads ws_b failed: " + e.message)
+  }
+  assert(listed_ws_b.length() == 1 && listed_ws_b[0].id == tid, "#9746 reads_batch lists tid under salix:ws_b")
+
+  let listed_dev = match store.list_host_ember_threads("salix:device", false) {
+    Ok(rows) => rows
+    Err(e) => panic("list_host_ember_threads device failed: " + e.message)
+  }
+  assert(listed_dev.length() == 0, "#9746 reads_batch does NOT list tid under salix:device")
+
+  let _ = store.close(w)
+  let _ = fs::remove_all(w, dir)
+}

@@ -1232,6 +1232,7 @@ pub fn quick_chat_words_layer(
         },
         submitted=fn(_s : String) { send() },
         size_by=fn() { fit().0 },
+        weight=comma_tokens::weight_regular,
         line_by=fn() { qcw_line(fit().0) },
         // (white 0.96, its caret white, a selection white 0.25: editor.rs)
         // (unseen while the words show over it, its caret too: clear till they open for editing)

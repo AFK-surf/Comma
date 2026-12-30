@@ -273,7 +273,9 @@ function WidgetMenu({
             <MenuItem id={size} key={size} selectionIndicator="check">
               {size === "large"
                 ? messages.home_widget_size_large()
-                : messages.home_widget_size_small()}
+                : size === "medium"
+                  ? messages.home_widget_size_medium()
+                  : messages.home_widget_size_small()}
             </MenuItem>
           ))}
         </MenuSection>

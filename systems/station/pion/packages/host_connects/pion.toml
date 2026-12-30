@@ -3,17 +3,20 @@ name = "host_connects"
 version = "0.1.0"
 
 [dependencies]
+station_vmm = { path = "../station_vmm" }
 agent_supervisor = { workspace = true }
 station_sys = { workspace = true }
 host_runtime = { path = "../../host_runtime" }
 station_fs_ops = { workspace = true }
 station_store = { workspace = true }
 station_tasks_core = { workspace = true }
+station_mesh = { workspace = true }
 base_codec = { workspace = true }
 comma_tls = { workspace = true }
 websocket = { workspace = true }
 http = { workspace = true }
 net = { workspace = true }
+netaddr = { workspace = true }
 dial = { workspace = true }
 udp = { workspace = true }
 json = { workspace = true }
@@ -36,7 +39,7 @@ c_sources = ["native/live_control_ipc.c", "native/refresh_lock.c"]
 
 [link.windows]
 c_sources = ["native/live_control_ipc.c", "native/refresh_lock.c"]
-libs = ["kernel32"]
+libs = ["kernel32", "advapi32", "user32", "gdi32"]
 
 [link.test.windows]
 c_sources = [

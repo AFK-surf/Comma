@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -295,8 +296,13 @@ test("Windows reuses the station for Pion and macOS edits but tracks its build r
     for (const [path, changesBundle] of [
       [".github/workflows/comma-pion-desktop-staging.yml", false],
       ["systems/station/computer-use/native/macos/ComputerUseHost/Sources/Helper.swift", false],
+      ["systems/station/pion/host.pion", false],
+      ["systems/station/pion/sub/wire.pion", false],
+      ["systems/station/native/qcc-driver/src/qcc_driver_win.cpp", false],
       [".github/scripts/windows-station-bundle.sh", true],
       ["systems/station/src/main.ts", true],
+      ["systems/station/src/pion-helper.ts", true],
+      ["systems/station/native/launcher/src/main.rs", true],
       ["systems/station/package.json", true],
       ["clients/packages/mesh/src/index.ts", true],
       ["pnpm-lock.yaml", true],
@@ -309,6 +315,18 @@ test("Windows reuses the station for Pion and macOS edits but tracks its build r
       const next = windowsKey();
       assert.equal(next !== last, changesBundle, path);
       last = next;
+    }
+    // macOS and Linux also exclude systems/station/pion and systems/station/native/qcc-driver (never built by bundle.sh).
+    for (const platform of ["darwin-arm64", "linux-x64"]) {
+      const base = key(dir, platform).stdout;
+      for (const path of ["systems/station/pion/host.pion", "systems/station/native/qcc-driver/src/qcc_driver_win.cpp"]) {
+        writeFileSync(join(dir, path), `changed ${platform}\n`);
+        git(dir, "add", path);
+        assert.equal(key(dir, platform).stdout, base, `${platform}: ${path}`);
+      }
+      writeFileSync(join(dir, "systems/station/src/pion-helper.ts"), `changed ${platform}\n`);
+      git(dir, "add", "systems/station/src/pion-helper.ts");
+      assert.notEqual(key(dir, platform).stdout, base, `${platform}: src/pion-helper.ts`);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -376,6 +394,8 @@ function releaseInputsRepo() {
     "systems/station/scripts/bundle.sh": "#!/bin/sh\necho bundle\n",
     "systems/station/scripts/release-inputs.sh": "#!/bin/sh\necho inputs\n",
     "systems/station/native/launcher/src/main.rs": "fn main() {}\n",
+    "systems/station/native/qcc-driver/src/qcc_driver_win.cpp": "int main() { return 0; }\n",
+    "systems/station/native/qcc-driver/tests/qcc_protocol_test.cpp": "int test() { return 0; }\n",
     "systems/station/pion/host.pion": "fn main() {}\n",
     "systems/station/pion/sub/wire.pion": "fn wire() {}\n",
     "systems/station/test/one.test.ts": "test('one', () => {});\n",
@@ -399,7 +419,7 @@ const releaseHashOf = (dir, ...args) => {
   return r.stdout.trim();
 };
 
-test("release-inputs.sh: excludes systems/station/pion/ and systems/station/test/ (including UTF-8 and quoted paths) while tracking real inputs", () => {
+test("release-inputs.sh: excludes systems/station/pion/, systems/station/test/, and systems/station/native/qcc-driver/ (including UTF-8 and quoted paths) while tracking real inputs", () => {
   const dir = releaseInputsRepo();
   try {
     const baseline = releaseHashOf(dir);
@@ -417,6 +437,10 @@ test("release-inputs.sh: excludes systems/station/pion/ and systems/station/test
       "systems/station/test/new.test.ts",
       "systems/station/test/测试-用例.test.ts",
       "systems/station/test/tab\tname.test.ts",
+      "systems/station/native/qcc-driver/src/qcc_win_hooks.hpp",
+      "systems/station/native/qcc-driver/tests/qcc_protocol_test.cpp",
+      "systems/station/native/qcc-driver/中文目录/hooks.hpp",
+      "systems/station/native/qcc-driver/quote\"name.hpp",
     ]) {
       mkdirSync(dirname(join(dir, path)), { recursive: true });
       writeFileSync(join(dir, path), `changed ${path}\n`);
@@ -459,8 +483,10 @@ test("release-inputs.sh: fails when only excluded paths exist", () => {
     git(dir, "init", "-b", "main", "-q");
     mkdirSync(join(dir, "systems/station/pion"), { recursive: true });
     mkdirSync(join(dir, "systems/station/test"), { recursive: true });
+    mkdirSync(join(dir, "systems/station/native/qcc-driver/src"), { recursive: true });
     writeFileSync(join(dir, "systems/station/pion/only.pion"), "fn main() {}\n");
     writeFileSync(join(dir, "systems/station/test/only.test.ts"), "test();\n");
+    writeFileSync(join(dir, "systems/station/native/qcc-driver/src/qcc_win_hooks.hpp"), "// qcc\n");
     commitAll(dir, "only excluded");
     const r = releaseInputs(dir, "HEAD");
     assert.notEqual(r.status, 0);
@@ -537,10 +563,12 @@ test("release-inputs.sh --rev-script: uses revision's own script in a partial cl
     const newHash = releaseHashOf(seed, newRev);
     assert.notEqual(oldHash, newHash);
 
-    // 4. Subsequent pion/test-only commit.
+    // 4. Subsequent pion/test/qcc-driver-only commit.
+    mkdirSync(join(seed, "systems/station/native/qcc-driver/src"), { recursive: true });
     writeFileSync(join(seed, "systems/station/pion/host.pion"), "fn main() { 2 }\n");
     writeFileSync(join(seed, "systems/station/test/one.test.ts"), "test('two', () => {});\n");
-    commitAll(seed, "pion and test only change");
+    writeFileSync(join(seed, "systems/station/native/qcc-driver/src/qcc_win_hooks.hpp"), "// updated qcc\n");
+    commitAll(seed, "pion, test, and qcc-driver only change");
     const pionOnlyRev = git(seed, "rev-parse", "HEAD").trim();
 
     git(seed, "remote", "add", "origin", `file://${originBare}`);
@@ -878,6 +906,260 @@ test("coding-sandbox/inputs.sh --rev-script: uses revision's own script in a par
     });
     assert.notEqual(brokenLsTree.status, 0, "must fail closed when initial git ls-tree fails");
     assert.equal(brokenLsTree.stdout, "", "stdout must be empty when initial git ls-tree fails");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+// ── native.ts R2 download (HEAD-first & stale cached 404 bypass) ──
+
+const nativeScript = join(root, "systems/station/scripts/native.ts");
+
+function runNative(args, env) {
+  const childEnv = { ...process.env };
+  delete childEnv.COMMA_STATION_NATIVE;
+  delete childEnv.COMMA_STATION_NATIVE_INBOX;
+  delete childEnv.COMMA_TOOL_CACHE;
+  Object.assign(childEnv, env);
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [nativeScript, ...args],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: childEnv,
+      },
+      (err, stdout, stderr) => {
+        resolve({ status: err ? (typeof err.code === "number" ? err.code : 1) : 0, stdout, stderr });
+      },
+    );
+  });
+}
+
+async function withLocalServer(handler, fn) {
+  const server = createServer(handler);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    return await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("native.ts fetch: probes HEAD before GET so missing artifacts never issue a GET that poisons CDN 404 cache", async () => {
+  const cacheDir = mkdtempSync(join(tmpdir(), "station-native-404-"));
+  const requests = [];
+  try {
+    await withLocalServer(
+      (req, res) => {
+        requests.push(`${req.method} ${req.url}`);
+        res.statusCode = 404;
+        res.end("Not Found");
+      },
+      async (baseUrl) => {
+        const r = await runNative(["fetch", "qcc-driver", "win32-x64"], {
+          COMMA_STATION_NATIVE_CACHE: cacheDir,
+          COMMA_STATION_NATIVE_URL: baseUrl,
+        });
+        assert.notEqual(r.status, 0, "expected fetch of missing artifact to fail");
+        assert.ok(requests.length > 0, "expected at least one HEAD probe");
+        assert.ok(
+          requests.every((entry) => entry.startsWith("HEAD ")),
+          `expected only HEAD requests on missing artifact, got: ${JSON.stringify(requests)}`,
+        );
+      },
+    );
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("native.ts fetch: recovers from a stale cached GET 404 after HEAD 200 via ETag cache-bust", async () => {
+  const work = mkdtempSync(join(tmpdir(), "station-native-stale404-"));
+  const cacheDir = join(work, "cache");
+  const payloadDir = join(work, "payload");
+  const archivePath = join(work, "asset.tar.gz");
+  mkdirSync(payloadDir, { recursive: true });
+  writeFileSync(join(payloadDir, "comma-qcc-driver.exe"), "MZ-qcc-test-binary");
+  const tarRes = spawnSync("tar", ["-czf", archivePath, "-C", payloadDir, "comma-qcc-driver.exe"], { encoding: "utf8" });
+  assert.equal(tarRes.status, 0, tarRes.stderr);
+  const archiveBytes = readFileSync(archivePath);
+
+  const keyRes = await runNative(["key", "qcc-driver", "win32-x64"], { COMMA_STATION_NATIVE_CACHE: cacheDir });
+  assert.equal(keyRes.status, 0, keyRes.stderr);
+  const k = keyRes.stdout.trim();
+  const expectedPath = `/qcc-driver-win32-x64-${k}.tar.gz`;
+  const requests = [];
+  try {
+    await withLocalServer(
+      (req, res) => {
+        requests.push(`${req.method} ${req.url}`);
+        if (req.method === "HEAD" && req.url === expectedPath) {
+          res.statusCode = 200;
+          res.setHeader("ETag", '"etag929e8ca2"');
+          res.setHeader("Content-Length", String(archiveBytes.length));
+          res.end();
+          return;
+        }
+        if (req.method === "GET" && req.url === expectedPath) {
+          // Simulate Cloudflare serving a stale cached 404 on plain GET.
+          res.statusCode = 404;
+          res.end("Stale cached 404");
+          return;
+        }
+        if (req.method === "GET" && req.url === `${expectedPath}?cb=etag929e8ca2`) {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/x-tar");
+          res.end(archiveBytes);
+          return;
+        }
+        res.statusCode = 404;
+        res.end("Unexpected");
+      },
+      async (baseUrl) => {
+        const r = await runNative(["fetch", "qcc-driver", "win32-x64"], {
+          COMMA_STATION_NATIVE_CACHE: cacheDir,
+          COMMA_STATION_NATIVE_URL: baseUrl,
+        });
+        assert.equal(r.status, 0, `expected cache-bust retry to succeed: ${r.stderr}`);
+        const unpackedDir = r.stdout.trim();
+        assert.equal(readFileSync(join(unpackedDir, "comma-qcc-driver.exe"), "utf8"), "MZ-qcc-test-binary");
+        assert.deepEqual(requests, [
+          `HEAD ${expectedPath}`,
+          `GET ${expectedPath}`,
+          `GET ${expectedPath}?cb=etag929e8ca2`,
+        ]);
+      },
+    );
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("native.ts fetch: falls back to GET when HEAD fails with 501 (without retry) or persistent 503 while GET returns 200", async () => {
+  const work = mkdtempSync(join(tmpdir(), "station-native-head-fallback-"));
+  const payloadDir = join(work, "payload");
+  const archivePath = join(work, "asset.tar.gz");
+  mkdirSync(payloadDir, { recursive: true });
+  writeFileSync(join(payloadDir, "comma-qcc-driver.exe"), "MZ-qcc-fallback-ok");
+  const tarRes = spawnSync("tar", ["-czf", archivePath, "-C", payloadDir, "comma-qcc-driver.exe"], { encoding: "utf8" });
+  assert.equal(tarRes.status, 0, tarRes.stderr);
+  const archiveBytes = readFileSync(archivePath);
+
+  const keyRes = await runNative(["key", "qcc-driver", "win32-x64"], { COMMA_STATION_NATIVE_CACHE: join(work, "key-cache") });
+  assert.equal(keyRes.status, 0, keyRes.stderr);
+  const expectedPath = `/qcc-driver-win32-x64-${keyRes.stdout.trim()}.tar.gz`;
+
+  try {
+    for (const { status, expectedHeads } of [
+      { status: 501, expectedHeads: 1 },
+      { status: 503, expectedHeads: 3 },
+    ]) {
+      const cacheDir = join(work, `cache-${status}`);
+      const requests = [];
+      await withLocalServer(
+        (req, res) => {
+          requests.push(`${req.method} ${req.url}`);
+          if (req.method === "HEAD" && req.url === expectedPath) {
+            res.statusCode = status;
+            res.end();
+            return;
+          }
+          if (req.method === "GET" && req.url === expectedPath) {
+            res.statusCode = 200;
+            res.setHeader("Content-Type", "application/x-tar");
+            res.end(archiveBytes);
+            return;
+          }
+          res.statusCode = 404;
+          res.end("Unexpected");
+        },
+        async (baseUrl) => {
+          const r = await runNative(["fetch", "qcc-driver", "win32-x64"], {
+            COMMA_STATION_NATIVE_CACHE: cacheDir,
+            COMMA_STATION_NATIVE_URL: baseUrl,
+          });
+          assert.equal(r.status, 0, `expected HEAD ${status} -> GET 200 fallback to succeed: ${r.stderr}`);
+          assert.equal(readFileSync(join(r.stdout.trim(), "comma-qcc-driver.exe"), "utf8"), "MZ-qcc-fallback-ok");
+          const heads = requests.filter((x) => x === `HEAD ${expectedPath}`);
+          const gets = requests.filter((x) => x === `GET ${expectedPath}`);
+          assert.equal(heads.length, expectedHeads, `HEAD ${status} attempt count`);
+          assert.equal(gets.length, 1, `GET fallback count after HEAD ${status}`);
+        },
+      );
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("native.ts fetch: appends ?cb= cache-buster to the final redirected URL when a fixed redirect strips query params", async () => {
+  const work = mkdtempSync(join(tmpdir(), "station-native-redirect-"));
+  const cacheDir = join(work, "cache");
+  const payloadDir = join(work, "payload");
+  const archivePath = join(work, "asset.tar.gz");
+  mkdirSync(payloadDir, { recursive: true });
+  writeFileSync(join(payloadDir, "comma-qcc-driver.exe"), "MZ-qcc-redirect-ok");
+  const tarRes = spawnSync("tar", ["-czf", archivePath, "-C", payloadDir, "comma-qcc-driver.exe"], { encoding: "utf8" });
+  assert.equal(tarRes.status, 0, tarRes.stderr);
+  const archiveBytes = readFileSync(archivePath);
+
+  const keyRes = await runNative(["key", "qcc-driver", "win32-x64"], { COMMA_STATION_NATIVE_CACHE: cacheDir });
+  assert.equal(keyRes.status, 0, keyRes.stderr);
+  const k = keyRes.stdout.trim();
+  const initialPath = `/qcc-driver-win32-x64-${k}.tar.gz`;
+  const finalPath = `/cdn/qcc-driver-win32-x64-${k}.tar.gz`;
+  const requests = [];
+  try {
+    await withLocalServer(
+      (req, res) => {
+        requests.push(`${req.method} ${req.url}`);
+        // Fixed redirect strips any query string on initialPath, always pointing to finalPath without query.
+        if (req.url === initialPath || req.url.startsWith(`${initialPath}?`)) {
+          res.statusCode = 302;
+          res.setHeader("Location", finalPath);
+          res.end();
+          return;
+        }
+        if (req.method === "HEAD" && req.url === finalPath) {
+          res.statusCode = 200;
+          res.setHeader("ETag", '"redir777"');
+          res.setHeader("Content-Length", String(archiveBytes.length));
+          res.end();
+          return;
+        }
+        if (req.method === "GET" && req.url === finalPath) {
+          res.statusCode = 404;
+          res.end("Stale cached 404 at CDN");
+          return;
+        }
+        if (req.method === "GET" && req.url === `${finalPath}?cb=redir777`) {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/x-tar");
+          res.end(archiveBytes);
+          return;
+        }
+        res.statusCode = 404;
+        res.end("Unexpected");
+      },
+      async (baseUrl) => {
+        const r = await runNative(["fetch", "qcc-driver", "win32-x64"], {
+          COMMA_STATION_NATIVE_CACHE: cacheDir,
+          COMMA_STATION_NATIVE_URL: baseUrl,
+        });
+        assert.equal(r.status, 0, `expected redirected cache-bust retry to succeed: ${r.stderr}`);
+        assert.equal(readFileSync(join(r.stdout.trim(), "comma-qcc-driver.exe"), "utf8"), "MZ-qcc-redirect-ok");
+        assert.deepEqual(requests, [
+          `HEAD ${initialPath}`,
+          `HEAD ${finalPath}`,
+          `GET ${initialPath}`,
+          `GET ${finalPath}`,
+          `GET ${finalPath}?cb=redir777`,
+        ]);
+      },
+    );
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

@@ -1,0 +1,303 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "thread"
+
+let CU_TEST_POINT_PIPE : String = "\\\\.\\pipe\\comma-pta-0123456789abcdef01234567"
+let CU_TEST_POINT_TOKEN : String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn cu_test_point_doc(pipe : String, token : String, pid : String) -> String {
+  "{\"socketPath\":" + json::stringify(json::JsonValue::JStr(pipe)) + ",\"token\":" + json::stringify(json::JsonValue::JStr(token)) + ",\"pid\":" + pid + "}"
+}
+
+fn cu_test_point_params(args : String) -> json::JsonValue {
+  cu_test_parse("{\"action\":\"point-to-ask\",\"session_id\":\"owner\",\"args\":" + args + "}")
+}
+
+test "Windows Point to Ask rejects malformed, non-local and stale pairings before sending" (w : World) {
+  let pid = os::pid(w).to_string()
+  let doc = cu_test_point_doc(CU_TEST_POINT_PIPE, CU_TEST_POINT_TOKEN, pid)
+  assert(cu_point_parse_pairing(doc) is Ok(_), "valid local desktop pairing")
+  for flag in ["", ",\"physicalCoords\":false", ",\"physicalCoords\":true"] {
+    match cu_point_parse_pairing(doc.slice(0, doc.length() - 1) + flag + "}") {
+      Ok(p) => assert(p.physical_coords == flag.ends_with("true"), "negotiate physical pixels")
+      Err(e) => assert(false, e)
+    }
+  }
+  for bad in ["null", "\"true\"", "1"] {
+    assert(cu_point_parse_pairing(doc.slice(0, doc.length() - 1) + ",\"physicalCoords\":" + bad + "}") is Err(_), "invalid capability")
+  }
+  for bad in ["{", "null", "[]", "{}", doc + "!", job_repeat_str("x", 4097)] {
+    assert(cu_point_parse_pairing(bad) is Err(_), "malformed JSON or missing fields")
+  }
+  for bad in [
+    "",
+    "\\\\remote\\pipe\\comma-pta-0123456789abcdef01234567",
+    "\\\\.\\pipe\\comma-qcc-0123456789abcdef01234567",
+    "\\\\.\\pipe\\comma-pta-0123456789abcdef0123456g",
+    CU_TEST_POINT_PIPE + "\\x",
+    CU_TEST_POINT_PIPE + "\n",
+    CU_TEST_POINT_PIPE.slice(0, CU_TEST_POINT_PIPE.length() - 1),
+  ] {
+    assert(cu_point_parse_pairing(cu_test_point_doc(bad, CU_TEST_POINT_TOKEN, pid)) is Err(_), "invalid pipe")
+  }
+  for bad in ["", job_repeat_str("a", 63), job_repeat_str("z", 64), CU_TEST_POINT_TOKEN + "0"] {
+    assert(cu_point_parse_pairing(cu_test_point_doc(CU_TEST_POINT_PIPE, bad, pid)) is Err(_), "invalid token")
+  }
+  for bad in ["0", "-1", "0.5", "\"1\"", "null", "2147483648"] {
+    let raw = cu_test_point_doc(CU_TEST_POINT_PIPE, CU_TEST_POINT_TOKEN, bad)
+    assert(cu_point_parse_pairing(raw) is Err(_), "invalid pid")
+  }
+  let dead = cu_test_point_doc(CU_TEST_POINT_PIPE, CU_TEST_POINT_TOKEN, "2147483647")
+  match cu_point_parse_pairing(dead) {
+    Err(msg) => assert(msg.contains("not running"), "stale pid")
+    Ok(_) => assert(false, "dead host accepted")
+  }
+
+  if fs::is_windows() {
+    return
+  }
+  let tmp = fs::create_temp_dir(w, fs::temp_dir(w), "pt-").unwrap_or("")
+  assert(tmp != "", "create pairing directory")
+  let cfg = ConnectorConfig::{ ..default_connector_config(), computer_use_runtime_path: tmp }
+  let tc = ComputerUseTestConfig::{ ..default_computer_use_test_config("windows"), helper_available_override: Some(false) }
+  let h = computer_use_handle_for_test(live_control_daemon_manager_new(), tc, None)
+  let ask = fn(args : String) -> String {
+    cu_test_str(execute_computer_use(w, cfg, h, cu_test_point_params(args)), "error")
+  }
+  let open = "{\"op\":\"open\"}"
+  assert(ask(open).contains("not found"), "missing pairing")
+  let file = fs::join(tmp, "point-to-ask-bridge.json")
+  let target = fs::join(tmp, "target")
+  assert(cu_test_write_text(w, target, doc), "write pairing target")
+  assert(fs::symlink(w, target, file) is Ok(()), "create symlink")
+  assert(ask(open).contains("regular file"), "refuse a symlink")
+  let _ = fs::remove_file(w, file)
+  assert(fs::create_dir_all(w, file) is Ok(()), "create directory")
+  assert(ask(open).contains("regular file"), "refuse a directory")
+  let _ = fs::remove_all(w, file)
+  for bad in ["{", doc + job_repeat_str(" ", 4096), cu_test_point_doc("bad", CU_TEST_POINT_TOKEN, pid)] {
+    assert(cu_test_write_text(w, file, bad), "write bad pairing")
+    assert(ask(open) == CU_POINT_MALFORMED, "bad pairing must fail without revealing secrets")
+  }
+  let env : Map[String, String] = Map::new()
+  assert(!host_computer_use_ready_for_config_with_env(cfg, env, "", "windows"), "no valid desktop or driver")
+  assert(cu_test_write_text(w, file, doc), "write pairing file")
+  assert(host_computer_use_ready_for_config_with_env(cfg, env, "", "windows"), "bridge without driver")
+  let list = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"list_apps\"}"))
+  assert(cu_test_str(list, "error").contains("helper was not found"), "driver still required for other actions")
+  assert(ask("{\"op\":\"hover\",\"x\":3}").contains("both"), "missing y")
+  assert(ask("{\"op\":\"select\",\"element_index\":1}").contains("snapshot_id"), "element needs snapshot")
+  assert(ask("{\"op\":\"select\",\"snapshot_id\":\"gone\"}").contains("no longer known"), "expired snapshot")
+  assert(ask("{\"op\":\"select_region\",\"x\":5,\"y\":2,\"w\":0,\"h\":1}").contains("positive"), "invalid region")
+  assert(ask("{\"op\":\"submit\",\"text\":\"   \"}").contains("text"), "empty submit")
+  assert(ask("{\"op\":\"submit\",\"text\":\"" + job_repeat_str("问", 22000) + "\"}").contains("maximum line length"), "request byte limit")
+  h.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Windows Point to Ask decodes desktop status and never exposes malformed replies" {
+  for bad in ["{", "{\"ok\":\"true\"}", "{\"ok\":true,\"state\":{}}", "{\"ok\":false,\"error\":1}", "{\"ok\":true,\"state\":{\"active\":true,\"enabled\":true,\"bounds\":{}}}"] {
+    assert(cu_point_reply("state", bad) is Err(_), "invalid reply")
+  }
+  let failed = cu_point_reply("select", "{\"ok\":false,\"error\":\"target_changed\",\"message\":\"Window changed.\",\"state\":{\"active\":true,\"enabled\":true}}").unwrap_or(json::JsonValue::JNull)
+  assert(!cu_test_bool(failed, "ok") && cu_test_has(failed, "state"), "preserve state on errors")
+  assert(cu_test_str(failed, "error") == "target_changed: Window changed.", "desktop code and detail")
+  let inflight = cu_point_reply("submit", "{\"ok\":false,\"error\":\"timeout_in_flight\"}").unwrap_or(json::JsonValue::JNull)
+  assert(cu_test_str(inflight, "error") == CU_POINT_SUBMIT_TIMEOUT, "ambiguous submit timeout")
+}
+
+// Redirect only the validated pipe to a private local socket. The actual client, file reader,
+// framing and cancellation run unchanged. Advance the injected clock only after a full request.
+test "Windows Point to Ask exchanges seven NDJSON operations without a driver and bounds replies and timeouts" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = fs::create_temp_dir(w, fs::temp_dir(w), "pt-").unwrap_or("")
+  assert(tmp != "", "create bridge directory")
+  let file = fs::join(tmp, "point-to-ask-bridge.json")
+  let doc = cu_test_point_doc(CU_TEST_POINT_PIPE, CU_TEST_POINT_TOKEN, os::pid(w).to_string())
+  assert(cu_test_write_text(w, file, doc), "publish pairing")
+  let sock = fs::join(tmp, "b.sock")
+  let listener = lc_ipc_unix_listen_path(sock)
+  assert(listener > 0L, "open bridge test socket")
+  let clock = AtomicInt::new(0)
+  let dc = desktop_control_handle_new()
+  let tc = ComputerUseTestConfig::{
+    ..default_computer_use_test_config("windows"),
+    helper_available_override: Some(false),
+    runtime_dir: tmp,
+    socket_path: sock,
+    clock_now_override: Some(clock),
+  }
+  let h = computer_use_handle_for_test(live_control_daemon_manager_new(), tc, Some(dc))
+  let received : Channel[String] = Channel::new(16)
+  let sent_to = received
+  let server_clock = clock
+  let server_dc = dc
+  let server = fn() {
+    let status = "{\"ok\":true,\"state\":{\"active\":true,\"enabled\":true,\"mode\":\"picking\",\"found\":true,\"appName\":\"Notes\",\"summary\":\"选中\",\"bounds\":{\"x\":-40.5,\"y\":120,\"w\":30,\"h\":15},\"protectedTarget\":false,\"messagesCount\":0}}\n"
+    let exact = "{\"ok\":true}" + job_repeat_str(" ", 262144 - 11)
+    for i in 0..<12 {
+      let fd = lc_ipc_unix_accept_fd(listener, 5000)
+      if fd <= 0L {
+        break
+      }
+      let line = lc_test_read_line_timeout(fd, StringBuilder::new(), 2000).unwrap_or("")
+      let _ = sent_to.send(line)
+      if i < 7 {
+        let split = status.index_of("选") + 1
+        let _ = lc_ipc_write_bytes(fd, status.to_bytes().slice(0, split))
+        let _ = lc_ipc_write_bytes(fd, status.to_bytes().slice(split, status.length()))
+      } else if i == 7 {
+        let _ = lc_ipc_write_bytes(fd, (exact + "\n").to_bytes())
+      } else if i == 8 {
+        let _ = lc_ipc_write_bytes(fd, (exact + " \n").to_bytes())
+      } else if i == 9 || i == 10 {
+        let _ = server_clock.fetch_add(15000)
+        let _ = lc_ipc_read_some(fd, 1, 2000)
+      } else {
+        server_dc.set_held(true)
+        server_dc.set_held(false)
+        let _ = lc_ipc_write_bytes(fd, status.to_bytes())
+      }
+      lc_ipc_release_handle(fd)
+    }
+  }
+  let worker = match thread::start(move server) {
+    Ok(t) => t
+    Err(e) => {
+      lc_ipc_release_handle(listener)
+      h.shutdown(w)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "start bridge test server: " + e.to_string())
+      return
+    }
+  }
+  let call = fn(args : String) -> json::JsonValue {
+    execute_computer_use(w, default_connector_config(), h, cu_test_point_params(args))
+  }
+  let read_request = fn() -> json::JsonValue {
+    match received.recv_timeout(2000L) {
+      Ok(Some(line)) => cu_test_parse(line)
+      _ => json::JsonValue::JNull
+    }
+  }
+  let ops = [
+    "{\"op\":\"open\"}",
+    "{\"op\":\"hover\",\"x\":-10.5,\"y\":5}",
+    "{\"op\":\"select\"}",
+    "{\"op\":\"select_region\",\"x\":2,\"y\":3,\"w\":20,\"h\":6}",
+    "{\"op\":\"submit\",\"text\":\"why?\\n为什么\"}",
+    "{\"op\":\"state\"}",
+    "{\"op\":\"cancel\"}",
+  ]
+  for args in ops {
+    let params = cu_merge_obj(cu_test_parse(args), [
+      json::field("token", json::JsonValue::JStr("ignored")),
+      json::field("expectedWindowId", json::JsonValue::JInt(123L)),
+      json::field("coordinateSpace", json::JsonValue::JStr("physical")),
+    ])
+    let out = call(host_runtime::stringify_ecma_json(params))
+    assert(cu_test_bool(out, "ok"), "bridge operation failed: " + cu_test_str(out, "error"))
+    assert(cu_test_has(out, "state"), "return structured state")
+    let req = read_request()
+    let expected = cu_merge_obj(cu_test_parse(args), [json::field("token", json::JsonValue::JStr(CU_TEST_POINT_TOKEN))])
+    assert(host_runtime::stringify_ecma_json(req) == host_runtime::stringify_ecma_json(expected), "wrong wire request")
+    let summary = "Point to Ask (" + cu_test_str(req, "op") + ")\n  Active: yes\n  Mode: picking\n  Found: yes\n  App: Notes\n  Summary: 选中\n  Bounds: x=-40.5, y=120.0, w=30.0, h=15.0\n  Messages: 0"
+    assert(cu_test_str(out, "text") == summary, "unexpected state text: " + cu_test_str(out, "text"))
+  }
+  assert(cu_test_bool(call(ops[5]), "ok"), "exactly 256 KiB is valid")
+  assert(cu_test_str(call(ops[5]), "error").contains("maximum line length"), "reject 256 KiB plus one even with LF")
+  assert(cu_test_str(call(ops[5]), "error") == "Timed out waiting for Point to Ask bridge response.", "state timeout")
+  assert(cu_test_str(call(ops[4]), "error") == "submit timed out after sending; check Point-to-Ask state before retrying", "submit timeout")
+  assert(cu_test_str(call(ops[0]), "error_code") == COMPUTER_USE_USER_TOOK_CONTROL_CODE, "hold then resume")
+  worker.join()
+  for op in ["state", "state", "state", "submit", "open"] {
+    assert(cu_test_str(read_request(), "op") == op, "unexpected retry")
+  }
+  assert(h.win_state.with_lock(fn(ws) { ws.next_conn_id }) == 0L, "no driver startup")
+  h.shutdown(w)
+  lc_ipc_release_handle(listener)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Windows Point to Ask negotiates snapshot pixels and scales legacy regions on their center display" {
+  let no_scale = fn(_ : Double, _ : Double) { 0.0 }
+  let wire = fn(req : json::JsonValue, modern : Bool, scale : (Double, Double) -> Double) {
+    host_runtime::stringify_ecma_json(cu_point_wire_coordinates(req, modern, scale).unwrap_or(json::JsonValue::JNull))
+  }
+  for raw in ["{\"op\":\"hover\",\"x\":1300,\"y\":50}", "{\"op\":\"select\",\"expectedWindowId\":9}"] {
+    assert(wire(cu_test_parse(raw), true, no_scale) == raw, "bare DIP or current selection")
+    assert(wire(cu_test_parse(raw), false, no_scale) == raw, "legacy bare DIP or current selection")
+  }
+  let point = cu_test_parse("{\"op\":\"hover\",\"expectedWindowId\":9,\"x\":1950,\"y\":75}")
+  assert(wire(point, true, no_scale) == "{\"op\":\"hover\",\"expectedWindowId\":9,\"x\":1950,\"y\":75,\"coordinateSpace\":\"physical\"}", "unambiguous physical point")
+  assert(wire(point, false, fn(x, y) { if x == 1950.0 && y == 75.0 { 1.5 } else { 0.0 } }) == "{\"op\":\"hover\",\"expectedWindowId\":9,\"x\":1300,\"y\":50}", "legacy 150%")
+  let region = cu_test_parse("{\"op\":\"select_region\",\"expectedWindowId\":9,\"x\":-220,\"y\":80,\"w\":40,\"h\":60}")
+  assert(wire(region, true, no_scale).ends_with("\"coordinateSpace\":\"physical\"}"), "physical region")
+  let scale = fn(x : Double, y : Double) { if x == -200.0 && y == 110.0 { 2.0 } else { 0.0 } }
+  assert(wire(region, false, scale) == "{\"op\":\"select_region\",\"expectedWindowId\":9,\"x\":-110,\"y\":40,\"w\":20,\"h\":30}", "legacy 200%")
+  assert(cu_point_wire_coordinates(region, false, no_scale) is Err(_), "no guessing when the monitor is missing")
+}
+
+test "Windows Point to Ask interrupts a blocked write on hold, disconnect, downgrade and shutdown" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = fs::create_temp_dir(w, fs::temp_dir(w), "pt-").unwrap_or("")
+  assert(tmp != "", "create bridge directory")
+  let socket = fs::join(tmp, "write.sock")
+  let listener = lc_ipc_unix_listen_path(socket)
+  assert(listener > 0L, "listen")
+  for reason in ["hold", "disconnect", "downgrade", "shutdown"] {
+    let h = computer_use_handle_for_test(live_control_daemon_manager_new(), default_computer_use_test_config("windows"), None)
+    let fd = lc_ipc_connect_path(socket, 1000)
+    let peer = lc_ipc_unix_accept_fd(listener, 1000)
+    assert(fd > 0L && peer > 0L && lc_ipc_set_sndbuf_bytes(fd, 1024), "small send buffer")
+    let finished : Channel[String] = Channel::new(1)
+    let sent = finished
+    let writer = h
+    let pid = os::pid(w)
+    let job = fn() {
+      let bytes = job_repeat_str("x", 65536).to_bytes()
+      let result = writer.point_exchange(fd, pid, "submit", bytes, fn(_) { Ok(15000L) })
+      let _ = sent.send(match result {
+        Err(e) => e
+        Ok(_) => "unexpected success"
+      })
+    }
+    let worker = match thread::start(move job) {
+      Ok(t) => t
+      Err(e) => {
+        lc_ipc_release_handle(fd)
+        lc_ipc_release_handle(peer)
+        lc_ipc_release_handle(listener)
+        h.shutdown(w)
+        let _ = fs::remove_all(w, tmp)
+        assert(false, "start blocked writer: " + e.to_string())
+        return
+      }
+    }
+    // The first byte proves the write started. Do not drain the rest.
+    let started = lc_ipc_read_some(peer, 1, 2000) is IpcReadResult::Data(_)
+    match reason {
+      "hold" => h.on_hold_changed(true)
+      "disconnect" => h.end_connection(w)
+      "downgrade" => h.close_for_downgrade(w)
+      _ => h.shutdown(w)
+    }
+    let result = finished.recv_timeout(2000L)
+    lc_ipc_release_handle(peer)
+    worker.join()
+    assert(started, "write started")
+    assert(result is Ok(Some("Failed to write to Point to Ask bridge.")), reason + " must interrupt the write")
+    assert(h.state.with_lock(fn(st) { st.point_fds.length() }) == 0, "no released handles retained")
+    if reason != "shutdown" {
+      h.shutdown(w)
+    }
+  }
+  lc_ipc_release_handle(listener)
+  let _ = fs::remove_all(w, tmp)
+}

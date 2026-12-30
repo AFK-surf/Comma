@@ -23,9 +23,10 @@ defmodule SalixStore.DynamicUIView do
   @variants ~w(primary secondary ghost)
   @directions ~w(up down flat)
   @diff_kinds ~w(same add del)
-  # The places a widget is drawn in: a Home tile (`regular` or `large`), its
-  # opened workspace, or a chat message. `$size` names the current one in `when`.
-  @sizes ~w(regular large expanded chat)
+  # The places a widget is drawn in: a Home tile (`small` 1x1, `medium` 2x1, or
+  # `large` 2x2; legacy `regular` aliases `small`), its opened workspace, or a
+  # chat message. `$size` names the current one in `when`.
+  @sizes ~w(small medium large expanded chat)
   @densities ~w(compact comfortable)
   # The glyphs every client draws (viewTree.ts `VIEW_ICONS`).
   @glyphs ~w(sun moon cloud partly-cloudy rain snow clock calendar location bell check info tag train airplane car shopping-bag git-pr git-merge git-commit git-branch circle-dot file-text users message-square check-circle alert-circle)
@@ -227,17 +228,19 @@ defmodule SalixStore.DynamicUIView do
           "expanded" not in uniq_sizes ->
             node
 
+          # Legacy `$size=regular|large|expanded` or new `$size=small|medium|large|expanded`
+          # covers all Home sizes (including expanded -> chat).
+          Enum.all?(["small", "large", "expanded"], &(&1 in uniq_sizes)) and
+              (length(uniq_sizes) == 3 or "medium" in uniq_sizes) ->
+            if operator == :eq do
+              Map.delete(node, "when")
+            else
+              %{node | "when" => "$size=chat"}
+            end
+
           # `$size=expanded`, `$size=large|expanded`, `$size!=expanded`, etc.
-          length(uniq_sizes) + 1 < length(@sizes) ->
+          true ->
             %{node | "when" => node["when"] <> "|chat"}
-
-          # `$size=regular|large|expanded`: holds in every size including `chat`.
-          operator == :eq ->
-            Map.delete(node, "when")
-
-          # `$size!=regular|large|expanded`: excludes all Home sizes, i.e. chat-only.
-          operator == :neq ->
-            %{node | "when" => "$size=chat"}
         end
 
       nil ->
@@ -368,18 +371,23 @@ defmodule SalixStore.DynamicUIView do
   """
   @spec size_match(term(), String.t()) :: boolean() | nil
   def size_match(condition, size) do
+    norm_size = normalize_view_size(size)
+
     case size_condition(condition) do
-      {:eq, sizes} -> size in sizes
-      {:neq, sizes} -> size not in sizes
+      {:eq, sizes} -> norm_size in sizes
+      {:neq, sizes} -> norm_size not in sizes
       nil -> nil
     end
   end
+
+  defp normalize_view_size("regular"), do: "small"
+  defp normalize_view_size(size), do: size
 
   defp size_condition(condition) when is_binary(condition) do
     case Regex.run(~r/^\s*\$size\s*(!?=)(.*)$/s, condition) do
       [_, operator, sizes] ->
         {if(operator == "=", do: :eq, else: :neq),
-         sizes |> String.split("|") |> Enum.map(&String.trim/1)}
+         sizes |> String.split("|") |> Enum.map(&(String.trim(&1) |> normalize_view_size()))}
 
       _ ->
         nil
@@ -390,6 +398,7 @@ defmodule SalixStore.DynamicUIView do
   defp size_condition?(condition), do: size_condition(condition) != nil
 
   defp level5_action?(%{"expand" => _}), do: true
+  defp level5_action?(%{"refresh" => _}), do: true
 
   defp level5_action?(%{"request" => request}) when is_binary(request),
     do: String.contains?(request, "{$state}")
@@ -1171,7 +1180,7 @@ defmodule SalixStore.DynamicUIView do
 
   defp validate_action(action, field) when is_map(action) do
     action_keys =
-      ~w(set toggle inc request openUrl expand)
+      ~w(set toggle inc request openUrl expand refresh)
       |> Enum.filter(&Map.has_key?(action, &1))
 
     case action_keys do
@@ -1245,16 +1254,23 @@ defmodule SalixStore.DynamicUIView do
           {:error, "view", "#{field}.expand must be true", "Pass {\"expand\": true}"}
         end
 
+      ["refresh"] ->
+        if action["refresh"] == true do
+          :ok
+        else
+          {:error, "view", "#{field}.refresh must be true", "Pass {\"refresh\": true}"}
+        end
+
       _ ->
         {:error, "view",
-         "#{field} must specify exactly one of set, toggle, inc, request, openUrl, or expand",
+         "#{field} must specify exactly one of set, toggle, inc, request, openUrl, expand, or refresh",
          "Pass a single action object such as {\"toggle\":\"showDetails\"}"}
     end
   end
 
   defp validate_action(_, field) do
     {:error, "view", "#{field} must be an object",
-     "Pass an action object with set, toggle, inc, request, openUrl, or expand"}
+     "Pass an action object with set, toggle, inc, request, openUrl, expand, or refresh"}
   end
 
   defp validate_list_items(items, count) do
@@ -1399,8 +1415,13 @@ defmodule SalixStore.DynamicUIView do
   # show the node everywhere.
   defp validate_size_condition(condition) do
     case size_condition(condition) do
-      {_operator, sizes} when length(sizes) < length(@sizes) ->
-        if Enum.all?(sizes, &(&1 in @sizes)), do: :ok, else: invalid_size_condition(condition)
+      {_operator, sizes} ->
+        uniq_sizes = Enum.uniq(sizes)
+
+        if length(sizes) == length(uniq_sizes) and length(uniq_sizes) < length(@sizes) and
+             Enum.all?(uniq_sizes, &(&1 in @sizes)),
+           do: :ok,
+           else: invalid_size_condition(condition)
 
       _ ->
         invalid_size_condition(condition)
@@ -1409,7 +1430,7 @@ defmodule SalixStore.DynamicUIView do
 
   defp invalid_size_condition(condition) do
     {:error, "view", "Invalid $size condition #{inspect(condition)}",
-     "Use $size=large, $size=large|expanded, or $size!=regular with #{Enum.join(@sizes, ", ")}"}
+     "Use $size=medium, $size=large|expanded, or $size!=small with #{Enum.join(@sizes, ", ")}"}
   end
 
   defp invalid_when(val) do

@@ -489,6 +489,9 @@ fn AppModel::sidebar_select(self : AppModel, id : String) -> Array[Effect] {
 // (tabs closed, unpinned first: where the one shown goes with them, the next of its kind is shown, else a web page, a
 // session history, a file or the Task shown last; with none left the sidebar closes: finishSidebarTabClose)
 fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect] {
+  for sid in ids {
+    self.workspace_tabs_forget_split(sid)
+  }
   let before = self.sidebar_now()
   let fx : Array[Effect] = []
   let pins : Array[String] = []
@@ -570,15 +573,18 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
             let docked = ab_docked_without(cur.docked_bindings, ab.id)
             if cur.place == AgentBrowserPlace::Docked {
               match cur.binding {
-                Some(b) if b.key() == ab.id =>
-                  match cur.active_inline {
-                    Some(ai) if ai.key() == ab.id =>
-                      self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Inline })
-                    _ => {
-                      self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Closed })
-                      fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
-                    }
+                Some(b) if b.key() == ab.id => {
+                  let has_inline_home = cur.inline_fallback_open || (match cur.active_inline {
+                    Some(ai) => ai.key() == ab.id
+                    None => false
+                  })
+                  if has_inline_home {
+                    self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Inline })
+                  } else {
+                    self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Closed })
+                    fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
                   }
+                }
                 _ => self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked })
               }
             } else {
@@ -694,6 +700,8 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
         self.ui.browser_at.set(copy)
         self.sidebar_tab.set(SidebarTab::Browser)
         self.sidebar_pages_held()
+        self.sidebar_opened(true)
+        return self.sidebar_read()
       }
       []
     }
@@ -739,6 +747,17 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
       self.sidebar_open_tab(SideTab::Task(TaskTab::{ task: id, title, group: "" }))
     }
     SidebarAct::ExpandTask(id) => {
+      if self.workspace_tabs_active_here() {
+        let saved = self.workspace_tabs_take_split("task:" + id)
+        let fx = self.sidebar_close(["task:" + id])
+        for x in self.apply_workspace_tab(WorkspaceTabAct::ExpandSplitTask(id, saved)) {
+          fx.push(x)
+        }
+        if signals::untracked(fn() { self.ui.router_open.get() }) {
+          self.set_router_open(false)
+        }
+        return fx
+      }
       let fx = self.sidebar_close(["task:" + id])
       for x in self.navigate_to_task_detail(id) {
         fx.push(x)
@@ -974,6 +993,7 @@ fn AppModel::sidebar_open_tab(self : AppModel, t : SideTab) -> Array[Effect] {
     let kept : Array[SideTab] = []
     for x in next {
       if over > 0 && x.kind() == t.kind() {
+        self.workspace_tabs_forget_split(x.id())
         over -= 1
       } else {
         kept.push(x)
@@ -1478,6 +1498,12 @@ fn AppModel::sidebar_follow(self : AppModel) -> Array[Effect] {
   }
   // (the one shown now is one of them)
   let kept_evicted = others.length() > sidebar_hosts_kept - 1
+  if kept_evicted {
+    let drop_n = others.length() - (sidebar_hosts_kept - 1)
+    for i in 0..<drop_n {
+      self.workspace_tabs_forget_split_host(others[i].0)
+    }
+  }
   book.kept = latest(others, sidebar_hosts_kept - 1)
   if left_is_empty && !found_next {
     book.host.set(host)

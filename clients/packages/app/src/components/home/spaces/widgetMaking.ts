@@ -413,7 +413,8 @@ export function drawMaking(
   },
   page: MakingPage = sharedPage
 ) {
-  const { columns, scenes } = motionWidgetGrid[widget];
+  const { columns, scenes } =
+    motionWidgetGrid[widget === "small" ? "regular" : "large"];
   const beats = scene * scenes.length;
   const now = ((at % beats) + beats) % beats;
   const index = Math.floor(now / scene) % scenes.length;
@@ -667,7 +668,7 @@ export class WidgetMaking implements HomeMover {
   private stood: Size = this.size;
   private color = "";
   private rgba: Rgba = fallbackRgba;
-  private widget: HomeWidgetSize = "regular";
+  private widget: HomeWidgetSize = "small";
 
   constructor(
     private readonly card: MakingCard,

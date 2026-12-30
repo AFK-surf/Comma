@@ -232,8 +232,10 @@ function CatalogContent({
       </ScrollArea>
       <div className="admin-table-footer">
         <p>
-          Showing the latest {state.codes.length} of up to {billingViewLimit} code
-          records
+          {messages.admin_showing_codes({
+            shown: state.codes.length,
+            limit: billingViewLimit,
+          })}
         </p>
       </div>
     </>
@@ -731,8 +733,10 @@ function RedemptionsContent({
         </table>
       </ScrollArea>
       <p className="admin-bounded-caption">
-        Showing the latest {state.redemptions.length} of up to {billingViewLimit} scoped
-        records
+        {messages.admin_showing_redemptions({
+          shown: state.redemptions.length,
+          limit: billingViewLimit,
+        })}
       </p>
     </>
   );

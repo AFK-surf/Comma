@@ -1535,7 +1535,6 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
           }
           sleepMs = jitterBackoff(backoff);
           status.writeStatus("auth_required", "", error, sleepMs);
-          backoff = MIN_RECONNECT_BACKOFF_MS;
         } else {
           sleepMs = jitterBackoff(backoff);
           status.writeStatus("reconnecting", "", error, sleepMs);

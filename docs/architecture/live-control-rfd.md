@@ -251,7 +251,13 @@ Station 在本机发送一行握手。下面的 JSON 后紧跟一个 LF（`\n`�
 `options.crop` 也可取 `"display"`。
 握手成功时返回 `{"ok":true,"type":"ack","session_id":"s1","watchdog_ms":5000}`。
 `options.ax_mode` 可取 `off`、`snapshot` 或 `delta`。Salix 默认请求 `delta`。未指定时 Daemon 按 `off` 处理。
-`ack` 可返回 `ax_mode` 和 `device_context`。Salix 仅在会话内存中保留下列字段。
+`ack` 可返回 `platform` 和 `capabilities`。Windows 驱动声明 `"platform":"windows"`，`capabilities.actions` 为 `["click","double_click","right_click","drag","scroll","type","key","wait"]`，`capabilities.zoom_rect` 为 `false`。Windows 的 `wait` 只接受 `ms`。
+
+Salix 在会话内校验动作名列表和缩放布尔值。清单缺失或无效时，沿用原提示词和拒绝处理，即使设备传了平台名。清单有效时，Salix 用内置示例提示模型逐步选择支持的动作。Windows 快捷键使用 `ctrl` 或 `alt`。只有设备声明支持 `point` 时才预瞄，`zoom` 单独由 `zoom_rect` 控制。`done` 和 `handoff` 保持可用。
+
+清单有效时，Salix 在坐标换算和设备调用前拦截不支持的动作。它把本地拒绝和设备明确回执的 `rejected/unsupported_action` 计入同一拒绝次数，记录步骤、动作名、结果和原因，再观察并让模型重新选择。连续三次拒绝后以 `too_many_rejections` 结束当前命令。`posted` 清零计数，`unknown` 仍禁止重试。
+
+`ack` 还可返回 `ax_mode` 和 `device_context`。Salix 仅在会话内存中保留以下设备上下文字段。
 
 - `frontmost_app` 是打开时的前台应用名或 `null`。
 - `running_apps` 最多含 25 个应用名。每个应用名最多 48 个 UTF-8 字节。

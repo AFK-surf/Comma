@@ -4,6 +4,7 @@ import {
   CIR_FORMAT,
   CIR_MAX_FUEL,
   CIR_VERSION,
+  isSafeCirMediaSrc,
   validateCirPayload,
   type CirExpr,
   type CirHandler,
@@ -351,5 +352,144 @@ describe("CIR v1 static validator & security guards", () => {
     };
     cir.nodes.forEach((node) => walk(node.props));
     for (const part of "TSPCROBLVKEFGHIJM") expect(said).toContain(`${part} 7`);
+  });
+
+  it("allows signed /v1/comma/cas/ui/ media paths and rejects query/traversal/double-colon", () => {
+    expect(
+      isSafeCirMediaSrc(
+        "/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc-123"
+      )
+    ).toBe(true);
+    expect(
+      isSafeCirMediaSrc(
+        "cas:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png"
+      )
+    ).toBe(true);
+    expect(isSafeCirMediaSrc("/v1/comma/cas/ui/v1.abc.png?sig=1")).toBe(false);
+    expect(isSafeCirMediaSrc("/v1/comma/cas/ui/../secret.png")).toBe(false);
+    expect(isSafeCirMediaSrc("cas:abc:def")).toBe(false);
+    expect(isSafeCirMediaSrc("/v1/comma/cas/ui/")).toBe(false);
+  });
+
+  it("R3: statically validates people[].src and keeps v5 people[].src literal without template interpolation", () => {
+    const validCas =
+      "/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc-123";
+    const okPayload: CirPayload = {
+      version: CIR_VERSION,
+      format: CIR_FORMAT,
+      summary: "Safe people src",
+      consts: [],
+      data: {},
+      state: {},
+      exprs: [],
+      handlers: [],
+      nodes: [
+        {
+          type: "Surface",
+          props: {
+            title: "Team",
+            people: [{ name: "Lin", src: validCas }],
+          },
+          children: [1],
+        },
+        {
+          type: "Item",
+          props: {
+            title: "Task",
+            people: [{ name: "Mei", src: "https://example.com/mei.png" }],
+          },
+        },
+      ],
+      root: 0,
+    };
+    expect(validateCirPayload(okPayload).ok).toBe(true);
+
+    for (const badSrc of [
+      "javascript:alert(1)",
+      "data:image/svg+xml,<svg/>",
+      "http://example.com/a.png",
+      "/v1/comma/cas/ui/../escape.png",
+    ]) {
+      const badPayload: CirPayload = {
+        ...okPayload,
+        nodes: [
+          {
+            type: "Item",
+            props: { title: "Bad", people: [{ name: "X", src: badSrc }] },
+          },
+        ],
+      };
+      expect(validateCirPayload(badPayload).ok, badSrc).toBe(false);
+    }
+
+    // v5ToCir must pass people[].src literally without compiling {secret} as an expression
+    const v5Cir = v5ToCir({
+      version: 5,
+      summary: "People src literal",
+      state: { secret: "LEAKED" },
+      view: {
+        type: "surface",
+        title: "Team",
+        people: [{ name: "Lin", src: "https://example.com/{secret}.png" }],
+        children: [
+          {
+            type: "list",
+            items: [
+              {
+                title: "Row",
+                people: [{ name: "Mei", src: "https://example.com/{secret}.png" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(validateCirPayload(v5Cir).ok).toBe(true);
+    const surfacePeople = v5Cir.nodes[v5Cir.root]?.props?.people as Array<{
+      name: unknown;
+      src?: unknown;
+    }>;
+    expect(surfacePeople[0]?.src).toBe("https://example.com/{secret}.png");
+    const listNode = v5Cir.nodes.find((n) => n.type === "List");
+    const itemNode = v5Cir.nodes.find((n) => n.type === "Item");
+    const listItems = listNode?.props?.items as
+      | Array<{ people?: Array<{ name: unknown; src?: unknown }> }>
+      | undefined;
+    const itemPeople =
+      (itemNode?.props?.people as
+        | Array<{ name: unknown; src?: unknown }>
+        | undefined) ??
+      listItems?.[0]?.people ??
+      [];
+    expect(itemPeople[0]?.src).toBe("https://example.com/{secret}.png");
+  });
+
+  it("compiles v5 refresh actions to CIR ['refresh'] and runs them cleanly", () => {
+    const cir = v5ToCir({
+      version: 5,
+      summary: "GitHub starter",
+      view: {
+        type: "surface",
+        title: "GitHub",
+        children: [
+          {
+            type: "button",
+            label: "Update now",
+            action: { refresh: true },
+          },
+        ],
+      },
+    });
+    expect(validateCirPayload(cir).ok).toBe(true);
+    const btn = cir.nodes.find((n) => n.type === "Button");
+    expect(btn?.onPress).toBeTypeOf("number");
+    const outcome = runCirHandler(cir, btn!.onPress!, {
+      size: "large",
+      now: 1_798_500_000_000,
+      state: {},
+    });
+    expect(outcome.refresh).toBe(true);
+    expect(outcome.request).toBeUndefined();
+    expect(outcome.stateChanged).toBe(false);
   });
 });

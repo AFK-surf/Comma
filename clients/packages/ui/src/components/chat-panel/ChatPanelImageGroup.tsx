@@ -907,16 +907,16 @@ export const ChatPanelImageGroup = ({
       : undefined;
   const copyButtonLabel =
     copyState === "copied"
-      ? "Image copied"
+      ? messages.chat_share_image_copied_toast()
       : copyState === "error"
-        ? "Copy image failed. Try again"
-        : "Copy image";
+        ? messages.media_copy_image_failed_try_again()
+        : messages.chat_share_image_copy();
   const copyButtonTitle =
     copyState === "copied"
-      ? "Copied"
+      ? messages.chat_copied()
       : copyState === "error"
-        ? "Copy failed"
-        : "Copy image";
+        ? messages.media_copy_failed()
+        : messages.chat_share_image_copy();
 
   return (
     <>
@@ -1089,9 +1089,9 @@ export const ChatPanelImageGroup = ({
                   </button>
                   <span aria-live="polite" className="sr-only">
                     {copyState === "copied"
-                      ? "Image copied."
+                      ? messages.media_image_copied_feedback()
                       : copyState === "error"
-                        ? "Could not copy the image."
+                        ? messages.media_image_copy_error()
                         : ""}
                   </span>
                 </div>

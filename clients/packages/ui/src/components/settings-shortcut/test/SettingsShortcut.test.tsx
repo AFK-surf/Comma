@@ -1,8 +1,50 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen } from "@comma/test-utils/render";
 import { useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { formatSettingsShortcut, SettingsShortcut } from "../SettingsShortcut";
+import { AppKeybindingShortcut } from "../AppKeybindingShortcut";
+import { SettingsShortcutKeycaps } from "../SettingsShortcutKeycaps";
+
+it.each([
+  ["en", "Keyboard shortcut: Ctrl Space"],
+  ["zh-CN", "快捷键：Ctrl Space"],
+] as const)(
+  "names settings keycaps in %s while displaying the space symbol",
+  (locale, label) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    render(<SettingsShortcutKeycaps keys={["Ctrl", "Space"]} />);
+    expect(screen.getByLabelText(label)).toHaveTextContent("Ctrl␣");
+  }
+);
+
+it.each([
+  ["en", "Not set", "Press shortcut"],
+  ["zh-CN", "未设置", "按下快捷键"],
+] as const)(
+  "uses localized empty and recording labels in %s",
+  (locale, empty, recording) => {
+    initializeCommaI18n([locale]);
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    render(
+      <>
+        <SettingsShortcut ariaLabel="Global" value={null} />
+        <AppKeybindingShortcut ariaLabel="App" value={null} />
+      </>
+    );
+    for (const label of ["Global", "App"]) {
+      const button = screen.getByRole("button", { name: `${label}: ${empty}` });
+      fireEvent.click(button);
+      expect(button).toHaveAccessibleName(`${label}: ${recording}`);
+    }
+  }
+);
 
 const shortcut = {
   key: "z",

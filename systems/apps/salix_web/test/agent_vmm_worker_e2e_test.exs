@@ -197,7 +197,7 @@ defmodule SalixWeb.AgentVMMWorkerE2ETest do
     do: SystemsRuntime.Proc.send(test, {:worker_event, name})
 
   test "a Host connects to the node's worker and Salix runs its Workload through it", ctx do
-    %{host: host, worker: worker} = ctx
+    %{host: host} = ctx
     epoch = Integer.to_string(@epoch)
     assert %{"connection_epoch" => ^epoch} = host_event(host, "ready")
 
@@ -292,9 +292,6 @@ defmodule SalixWeb.AgentVMMWorkerE2ETest do
 
     assert {:error, :gateway_unavailable} =
              Worker.session_call("comma-e2e-9", key, "compute.image.list", %{}, 30_000)
-
-    assert {:error, {:tunnel_refused, "invalid endpoint address"}} =
-             Worker.open_iroh_tunnel(%{"id" => 7}, 30_000, worker)
 
     # When the Host leaves, the worker tells Salix which connection ended, and the session with it.
     Port.close(host)

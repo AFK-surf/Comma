@@ -78,9 +78,17 @@ fn le32_at(b : Bytes, at : Int) -> Int {
 
 ///|
 /// The host's steps: each passed step marked, each failure said; `said` what is reported as found (not a failure).
-pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)], resources~ : String = "") -> Unit {
+pub fn smoke_host(
+  w : World,
+  mark : (String) -> Unit,
+  failures : Array[String],
+  said : Array[(String, String)],
+  resources~ : String = "",
+  trace~ : (String) -> Unit = fn(_ : String) { () },
+) -> Unit {
   let dir = smoke_tmp(w)
   // The microphone: a scripted second through the recording thread's own loop.
+  trace("audio_start")
   let events : Channel[String] = Channel::new(0)
   let ctl = AtomicInt::new(0)
   let wav_path = dir + "/recording-smoke.wav"
@@ -142,8 +150,10 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   }
   said.push(("audio_device", device[0]))
   said.push(("audio_inputs", input_devices().join(", ")))
+  trace("audio_done")
 
   // The desk worker: what it keeps, read back; the reset removes the desktop's files and only those.
+  trace("desk_start")
   let sites = comma_host::SitePermissions::new()
   sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
   let prefs = DeskPrefs::{ ..default_desk_prefs(), in_menu_bar: false }
@@ -176,8 +186,10 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
       _ => failures.push("the reset did not answer")
     }
   })
+  trace("desk_done")
 
   // The helpers: probed; stood in by scripts where the system runs them through /bin/sh.
+  trace("helpers_start")
   let posix = desktop_os() != DesktopOs::Windows
   let bin = dir + "/bin"
   let _ = fs_mkdir_p(w, bin)
@@ -438,11 +450,19 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
       }
     })
   }
+  trace("helpers_done")
+  trace("meeting_inspect_start")
   smoke_meeting_inspect(w, dir, posix, mark, failures)
+  trace("meeting_inspect_done")
+  trace("http_file_start")
   smoke_http_file(w, dir, mark, failures)
+  trace("http_file_done")
   if desktop_os() == DesktopOs::Windows {
+    trace("nearby_native_start")
     smoke_nearby_native(w, mark, failures, said)
+    trace("nearby_native_done")
   }
+  trace("browser_import_start")
   // Real Chromium browser cookie import smoke step (runs on Windows, macOS, and Linux):
   // - Keeps a live uncheckpointed WAL SQLite writer open while SQLite Online Backup snapshots it into an exclusive
   //   private temp directory (owner-only DACL on Windows, 0700/0600 on POSIX).
@@ -549,16 +569,30 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
       }
     }
   }
+  trace("browser_import_done")
+  trace("voice_call_start")
   match comma_net::run_voice_ws_e2e_checks(w) {
     Ok(_) => mark("voice_call_loopback_e2e")
     Err(e) => failures.push("voice_call_loopback_e2e: " + e)
   }
+  trace("voice_call_done")
+  trace("chat_large_upload_and_fit_path_start")
   smoke_chat_large_upload_and_fit_path(w, dir, mark, failures)
+  trace("chat_large_upload_and_fit_path_done")
+  trace("synch_local_drive_start")
   smoke_synchronicity_local_drive(w, dir, mark, failures)
-  smoke_synch_life_real(w, dir, mark, failures)
+  trace("synch_local_drive_done")
+  trace("synch_life_real_start")
+  smoke_synch_life_real(w, dir, mark, failures, trace)
+  trace("synch_life_real_done")
+  trace("synch_held_start")
   smoke_synch_held(w, dir, mark, failures)
+  trace("synch_held_done")
+  trace("synch_mcp_start")
   smoke_synch_mcp(w, dir, mark, failures)
+  trace("synch_mcp_done")
   // (nothing left behind: the files, then their folders)
+  trace("cleanup_start")
   let gone : Array[String] = []
   let _ = remove_tree(w, dir, gone)
   let left = if posix {
@@ -569,6 +603,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   if !left || fs_exists(w, dir) {
     said.push(("smoke_left", dir))
   }
+  trace("cleanup_done")
 }
 
 fn smoke_header_of(head : String, name : String) -> String {
@@ -1208,7 +1243,7 @@ fn smoke_synch_mcp(w : World, dir : String, mark : (String) -> Unit, failures : 
   mark("synch_mcp_two_lines")
 }
 
-fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failures : Array[String], trace : (String) -> Unit) -> Unit {
   let real_bin = env_get(w, "COMMA_REAL_SYNCH_BIN").unwrap_or("")
   if real_bin == "" {
     return
@@ -1284,11 +1319,16 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
         })
         sleep_ms(w, 50)
       }
+      trace("synch_while_up_start")
       seen = while_up()
+      trace("synch_while_up_done")
+      trace("synch_close_start")
       close_ms = clock_now_ms(w)
       link.close(abort)
     })
-    (settled, last, seen, close_ms, clock_now_ms(w) - close_ms)
+    let elapsed = clock_now_ms(w) - close_ms
+    trace("synch_close_done")
+    (settled, last, seen, close_ms, elapsed)
   }
   let (settled, last, seen, t_close, close_ms) = run_app(true, fn() -> String {
     let src = cli(["source", "ls"])
@@ -1315,6 +1355,7 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
     "state=" + daemon_state().to_string() + " id=" + identity() + " published=" + published.to_string() + " listed=" + listed
   })
   // (stopped: the daemon says so within the stop's own time of the close, `SYNCH_STOP_TIMEOUT_MS`)
+  trace("synch_stop_start")
   let mut state = daemon_state()
   let stop_until = clock_now_ms(w) + SYNCH_STOP_TIMEOUT_MS
   while state != 1 && clock_now_ms(w) < stop_until {
@@ -1322,6 +1363,7 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
     state = daemon_state()
   }
   let stopped_after = clock_now_ms(w)
+  trace("synch_stop_done")
   let up_ok = seen.contains("state=0") && seen.contains("origin: key:") && seen.contains("published=true") && seen.contains("listed=ok")
   if settled != "ready" || !up_ok || state != 1 || close_ms > SYNCH_STOP_TIMEOUT_MS + 2000L {
     // (a daemon the close left running is stopped here, never left to whoever runs next)
@@ -1334,6 +1376,7 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
   // (a second launch while the first runs: the daemon started again once the one stopped above has let the data
   // directory go (`daemon stop` answers before it drains: on Windows `synch.exe`'s SQLite drain can take past 10 s, so
   // it has the stop's own time, `SYNCH_STOP_TIMEOUT_MS`), read by a `synch` of its own before and after the run)
+  trace("synch_second_launch_start")
   let mut up = cli(["daemon", "start"])
   let up_until = clock_now_ms(w) + SYNCH_STOP_TIMEOUT_MS
   while up.code != 0 && synch_lifecycle_busy(up.detail()) && clock_now_ms(w) < up_until {
@@ -1347,8 +1390,10 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
   let (_, _, _, _, _) = run_app(false, fn() { "" })
   let after = identity()
   let after_state = daemon_state()
+  trace("synch_second_launch_done")
   // (the daemon this run started is stopped and its process waited for, whatever was found above: `daemon stop`
   // answers before the daemon drains, and `daemon status` says none runs while it still holds its database)
+  trace("synch_second_stop_start")
   let down = cli(["daemon", "stop"])
   let gone = if pid <= 0 {
     "no pid in: " + up.out
@@ -1359,6 +1404,7 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
       Err(e) => "pid " + pid.to_string() + ": " + e.to_string()
     }
   }
+  trace("synch_second_stop_done")
   if up.code != 0 || before_state != 0 || before == "" || after_state != 0 || after != before {
     failures.push("synch_life_real_second_launch: started=" + up.code.to_string() + " before=" + before_state.to_string() + " " + before + " after=" + after_state.to_string() + " " + after + " " + up.detail())
     return

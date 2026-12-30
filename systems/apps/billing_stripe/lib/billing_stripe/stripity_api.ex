@@ -68,6 +68,18 @@ defmodule BillingStripe.StripityAPI do
   def list_disputes(params, opts), do: Stripe.Dispute.list(params, opts)
 
   @impl true
+  def update_price(id, params, opts) do
+    # Bound the SDK's retries while the Admin command holds its database locks.
+    task = SystemsRuntime.Task.async(fn -> Stripe.Price.update(id, params, opts) end)
+
+    case SystemsRuntime.Task.yield(task, 12_000) ||
+           SystemsRuntime.Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      _ -> {:error, :timeout}
+    end
+  end
+
+  @impl true
   def retrieve_price(id, params, opts), do: Stripe.Price.retrieve(id, params, opts)
   @impl true
   def retrieve_dispute(id, params, opts), do: Stripe.Dispute.retrieve(id, params, opts)

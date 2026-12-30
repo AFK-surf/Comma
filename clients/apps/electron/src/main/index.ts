@@ -315,6 +315,7 @@ const station = new LocalStation({
   clock: mainClock,
   dir: resolveStationDir(),
   data: join(app.getPath("userData"), "station"),
+  vmmDir: join(app.getPath("userData"), "vmm"),
   log: { warn: (message) => log.warn(`station: ${message}`) },
 });
 const connector = new ConnectorService({
@@ -736,8 +737,8 @@ function handleMiniAppRunUrl(url: string): boolean {
     requestOpenMainAppRoute,
     () =>
       dialog.showErrorBox(
-        messages.mini_app_unavailable_title(),
-        messages.mini_apps_load_failed()
+        messages.mini_app_unavailable_title({}, { locale: electronMainLocale }),
+        messages.mini_apps_load_failed({}, { locale: electronMainLocale })
       )
   );
 }
@@ -1723,88 +1724,19 @@ async function createElectronMainContext() {
       if (appContext && !closingMainServices)
         ensureMeetingRecorderWindow().update(state);
     },
-    // A wake from sleep is the network event Main sees; otherwise continuation's 30 s backoff cap bounds recovery.
-    onNetworkRecovered: (listener) => {
-      powerMonitor.on("resume", listener);
-      return () => powerMonitor.removeListener("resume", listener);
-    },
-    confirmHostMaintenance: async (input) => {
-      const reset = input.dataPolicy === "reset";
-      if (!input.force && !reset && input.action !== "uninstall") return true;
-      const locale = { locale: electronMainLocale };
-      const confirmation = input.force
-        ? {
-            message: messages.compute_maintenance_confirm_force_title,
-            detail: messages.compute_maintenance_confirm_force_detail,
-            action: messages.compute_maintenance_force_action,
-          }
-        : input.action === "uninstall"
-          ? reset
-            ? {
-                message: messages.compute_maintenance_confirm_uninstall_reset_title,
-                detail: messages.compute_maintenance_confirm_uninstall_reset_detail,
-                action: messages.compute_maintenance_confirm_uninstall_reset_action,
-              }
-            : {
-                message: messages.compute_sandbox_uninstall_title,
-                detail: messages.compute_maintenance_confirm_uninstall_detail,
-                action: messages.compute_sandbox_uninstall_confirm_action,
-              }
-          : {
-              message: messages.compute_maintenance_confirm_reset_title,
-              detail: messages.compute_maintenance_confirm_reset_detail,
-              action: messages.compute_maintenance_confirm_reset_action,
-            };
-      const result = await dialog.showMessageBox({
-        type: "warning",
-        message: confirmation.message({}, locale),
-        detail: confirmation.detail({}, locale),
-        buttons: [
-          messages.settings_profile_cancel({}, locale),
-          confirmation.action({}, locale),
-        ],
-        defaultId: 0,
-        cancelId: 0,
-        noLink: true,
-      });
-      return result.response === 1;
-    },
-    confirmLocalDisposal: async (preview) => {
-      const result = await dialog.showMessageBox({
-        type: "warning",
-        title: messages.compute_force_title({}, { locale: electronMainLocale }),
-        message:
-          preview.kind === "registration"
-            ? messages.compute_force_registration(
-                { id: preview.label },
-                { locale: electronMainLocale }
-              )
-            : messages.compute_force_environment(
-                { id: preview.label },
-                { locale: electronMainLocale }
-              ),
-        detail: messages.compute_force_detail(
-          { count: preview.environmentCount },
-          { locale: electronMainLocale }
-        ),
-        buttons: [
-          messages.settings_profile_cancel({}, { locale: electronMainLocale }),
-          messages.compute_force_delete({}, { locale: electronMainLocale }),
-        ],
-        defaultId: 0,
-        cancelId: 0,
-        noLink: true,
-      });
-      return result.response === 1;
-    },
     resolveMeetingRecovery: async (name) => {
       const result = await dialog.showMessageBox({
         type: "question",
-        title: "Resume meeting",
-        message: `Continue the previous ${name} meeting?`,
-        detail:
-          "Comma restarted. Resume its existing Task, or create a Task for a new meeting.",
-        buttons: ["Resume this meeting", "New meeting"],
+        title: messages.meeting_recovery_title({}, { locale: electronMainLocale }),
+        message: messages.meeting_recovery_question(
+          { name },
+          { locale: electronMainLocale }
+        ),
+        detail: messages.meeting_recovery_detail({}, { locale: electronMainLocale }),
+        buttons: [
+          messages.meeting_recovery_resume({}, { locale: electronMainLocale }),
+          messages.meeting_recovery_new({}, { locale: electronMainLocale }),
+        ],
         defaultId: 0,
         cancelId: 1,
       });
@@ -2197,7 +2129,15 @@ async function createElectronMainContext() {
             chooseApp: async () => {
               const result = await dialog.showOpenDialog({
                 defaultPath: "/Applications",
-                filters: [{ name: "Applications", extensions: ["app"] }],
+                filters: [
+                  {
+                    name: messages.desktop_picker_applications(
+                      {},
+                      { locale: electronMainLocale }
+                    ),
+                    extensions: ["app"],
+                  },
+                ],
                 properties: ["openFile"],
               });
               return result.canceled ? null : (result.filePaths[0] ?? null);
@@ -2223,10 +2163,34 @@ async function createElectronMainContext() {
                 const ext = suggestedFileName.split(".").pop()?.toLowerCase() ?? "md";
                 const filters: Record<string, { name: string; extensions: string[] }> =
                   {
-                    png: { name: "PNG Image", extensions: ["png"] },
-                    jpg: { name: "JPEG Image", extensions: ["jpg", "jpeg"] },
-                    webp: { name: "WebP Image", extensions: ["webp"] },
-                    html: { name: "HTML Document", extensions: ["html"] },
+                    png: {
+                      name: messages.desktop_picker_png_image(
+                        {},
+                        { locale: electronMainLocale }
+                      ),
+                      extensions: ["png"],
+                    },
+                    jpg: {
+                      name: messages.desktop_picker_jpeg_image(
+                        {},
+                        { locale: electronMainLocale }
+                      ),
+                      extensions: ["jpg", "jpeg"],
+                    },
+                    webp: {
+                      name: messages.desktop_picker_webp_image(
+                        {},
+                        { locale: electronMainLocale }
+                      ),
+                      extensions: ["webp"],
+                    },
+                    html: {
+                      name: messages.desktop_picker_html_document(
+                        {},
+                        { locale: electronMainLocale }
+                      ),
+                      extensions: ["html"],
+                    },
                   };
                 const result = await dialog.showSaveDialog({
                   defaultPath: join(app.getPath("documents"), suggestedFileName),
@@ -2297,7 +2261,10 @@ async function createElectronMainContext() {
             safeStorage,
             pickAuthFile: async () => {
               const picked = await dialog.showOpenDialog({
-                title: "Import auth.json",
+                title: messages.desktop_picker_import_auth_json(
+                  {},
+                  { locale: electronMainLocale }
+                ),
                 properties: ["openFile"],
                 filters: [{ name: "JSON", extensions: ["json"] }],
               });
@@ -2327,7 +2294,10 @@ async function createElectronMainContext() {
     },
     pickBlenderApp: async () => {
       const picked = await dialog.showOpenDialog({
-        title: "Choose Blender",
+        title: messages.desktop_picker_choose_blender(
+          {},
+          { locale: electronMainLocale }
+        ),
         properties: ["openFile"],
         ...(process.platform === "win32"
           ? { filters: [{ name: "Blender", extensions: ["exe"] }] }
@@ -2357,7 +2327,6 @@ async function createElectronMainContext() {
     // An E2E fixture's session is seeded as the development one is: in SecureStore before the core starts, so the
     // core's startup probe confirms it before any window opens.
     startupSession: e2eHooks.session ?? startupSession,
-    computeNodeLifecyclePath: e2eHooks.computeNodeLifecyclePath,
     computeNodeHome: e2eHooks.computeNodeHome,
   });
   if (process.env.NODE_ENV === "test" && !app.isPackaged)
@@ -2447,13 +2416,16 @@ function startElectronApp() {
             type: "question",
             message:
               kind === "usb"
-                ? messages.mini_app_choose_usb()
-                : messages.mini_app_choose_bluetooth(),
+                ? messages.mini_app_choose_usb({}, { locale: electronMainLocale })
+                : messages.mini_app_choose_bluetooth(
+                    {},
+                    { locale: electronMainLocale }
+                  ),
             detail: devices.length
-              ? messages.mini_app_device_grant_scope()
-              : messages.mini_app_no_devices(),
+              ? messages.mini_app_device_grant_scope({}, { locale: electronMainLocale })
+              : messages.mini_app_no_devices({}, { locale: electronMainLocale }),
             buttons: [
-              messages.mini_app_cancel(),
+              messages.mini_app_cancel({}, { locale: electronMainLocale }),
               ...devices.map((device) => device.name),
             ],
             defaultId: 0,

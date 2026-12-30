@@ -83,6 +83,8 @@ type Props = {
   size?: ViewSize;
   /** Opens a tile's widget as a workspace. */
   onExpand?: () => void;
+  /** Triggers silent in-place refresh on a Home widget. */
+  onRefresh?: (() => void) | undefined;
   /** Optional handler for in-card action prompts (used by Home widgets to target themselves). */
   onPrompt?: ((words: string) => void) | undefined;
   /** The host's region has a colour of its own, a Space's: a view's drawings take it. */
@@ -220,6 +222,7 @@ function NativeDynamicUiWidget({
   workspaceId,
   size = "chat",
   onExpand,
+  onRefresh,
   onPrompt,
   themed,
   stateId = part.contentId,
@@ -823,7 +826,7 @@ function NativeDynamicUiWidget({
 
   const addToChat = (words: string) =>
     draft?.(
-      `${words}${part.originTaskId ? `\n\n[Continue original task](comma:task/${part.originTaskId})` : ""}\n\n> ${part.summary.replaceAll("\n", "\n> ")}`,
+      `${words}${part.originTaskId ? `\n\n[${messages.chat_ui_continue_original()}](comma:task/${part.originTaskId})` : ""}\n\n> ${part.summary.replaceAll("\n", "\n> ")}`,
       part.messageId
     );
 
@@ -856,6 +859,7 @@ function NativeDynamicUiWidget({
           onSaveState={(next) => save.current("state", next)}
           onRequest={onPrompt ?? (size === "chat" || !draft ? setProposal : addToChat)}
           onExpand={onExpand}
+          onRefresh={onRefresh}
           themed={themed}
           onOpenLink={(url) => openLinkRef.current?.(url)}
           onError={(reason) => setError({ kind: "display", reason })}

@@ -51,7 +51,6 @@ file_card_host="${COMMA_PROACTIVE_FILE_CARD_HOST:-}"
 computer_use_app="${COMMA_COMPUTER_USE_APP:-}"
 synch_bin="${COMMA_SYNCH_BIN:-}"
 station_bundle_arg="${COMMA_STATION_BUNDLE:-}"
-opendropkit_bin="${COMMA_OPENDROPKIT:-}"
 sleep_guard_bin="${COMMA_SLEEP_GUARD_DAEMON:-}"
 sleep_guard_plist="${COMMA_SLEEP_GUARD_PLIST:-}"
 skydive_host_bin="${COMMA_SKYDIVE_HOST:-}"
@@ -74,7 +73,6 @@ while [ $# -gt 0 ]; do
     --computer-use-app) computer_use_app="${2:?--computer-use-app needs an app}"; shift 2 ;;
     --synch) synch_bin="${2:?--synch needs a file}"; shift 2 ;;
     --station-bundle) station_bundle_arg="${2:?--station-bundle needs a directory}"; shift 2 ;;
-    --opendropkit) opendropkit_bin="${2:?--opendropkit needs a file}"; shift 2 ;;
     --sleep-guard) sleep_guard_bin="${2:?--sleep-guard needs a file}"; shift 2 ;;
     --sleep-guard-plist) sleep_guard_plist="${2:?--sleep-guard-plist needs a file}"; shift 2 ;;
     --skydive-host) skydive_host_bin="${2:?--skydive-host needs a file}"; shift 2 ;;
@@ -84,11 +82,10 @@ while [ $# -gt 0 ]; do
     *) [ -z "$out" ] || { echo "package.sh: one output directory" >&2; exit 2; }; out="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--notch-host <exe>] [--file-card-host <exe>] [--computer-use-app <app>] [--synch <exe>] [--station-bundle <dir>] [--opendropkit <exe>] [--sleep-guard <exe>] [--sleep-guard-plist <plist>] [--staging-full] [--notarize single|none]" >&2; exit 2; }
+[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--notch-host <exe>] [--file-card-host <exe>] [--computer-use-app <app>] [--synch <exe>] [--station-bundle <dir>] [--sleep-guard <exe>] [--sleep-guard-plist <plist>] [--staging-full] [--notarize single|none]" >&2; exit 2; }
 if [ "$staging_full" = "1" ]; then
   COMMA_STATION_REQUIRED=1
   COMMA_SYNCH_REQUIRED=1
-  COMMA_OPENDROPKIT_REQUIRED=1
   COMMA_SLEEP_GUARD_REQUIRED=1
   COMMA_SKYDIVE_REQUIRED=1
 fi
@@ -474,32 +471,6 @@ case "$(uname -s)" in
       echo "package.sh: COMMA_SYNCH_REQUIRED=1 but synch binary was not found (set --synch / COMMA_SYNCH_BIN)" >&2
       exit 1
     fi
-    opendropkit_dst=""
-    if [ -z "$opendropkit_bin" ]; then
-      for cand_odk in \
-        "$clients/apps/electron/dist/native/darwin/$mac_arch/opendropkit" \
-        "$clients/apps/electron/dist/native/macos/opendropkit"; do
-        if [ -f "$cand_odk" ]; then
-          opendropkit_bin="$cand_odk"
-          break
-        fi
-      done
-    fi
-    if [ -n "$opendropkit_bin" ]; then
-      if [ ! -f "$opendropkit_bin" ]; then
-        echo "package.sh: opendropkit binary not found at $opendropkit_bin" >&2
-        exit 1
-      fi
-      opendropkit_dst="$app/Contents/Resources/native/darwin/$mac_arch/opendropkit"
-      mkdir -p "$(dirname "$opendropkit_dst")"
-      cp "$opendropkit_bin" "$opendropkit_dst"
-      chmod 755 "$opendropkit_dst"
-      odk_license="$(dirname "$opendropkit_bin")/OpenDropKit-LICENSE"
-      [ -f "$odk_license" ] && cp "$odk_license" "$(dirname "$opendropkit_dst")/OpenDropKit-LICENSE"
-    elif [ "${COMMA_OPENDROPKIT_REQUIRED:-0}" = "1" ]; then
-      echo "package.sh: COMMA_OPENDROPKIT_REQUIRED=1 but opendropkit binary was not found (set --opendropkit / COMMA_OPENDROPKIT)" >&2
-      exit 1
-    fi
     sg_dst=""
     if [ -z "$sleep_guard_bin" ]; then
       for cand_sg in \
@@ -595,7 +566,7 @@ SGPLIST
   <key>NSLocationWhenInUseUsageDescription</key><string>Comma shares your location with an Agent when you allow its request.</string>
   <key>NSScreenCaptureUsageDescription</key><string>Comma lists the apps playing audio so a recording can be scoped to one of them.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Comma finds people with Comma open on the same Wi-Fi when you add someone nearby, and receives their invites.</string>
-  <key>NSBonjourServices</key><array><string>_comma-nearby._tcp</string></array>
+  <key>NSBonjourServices</key><array><string>_comma-nearby._tcp</string><string>_airdrop._tcp</string></array>
   <!-- (Electron's own Info.plist carries this one; the Electron app's has it from there) -->
   <key>NSBluetoothPeripheralUsageDescription</key><string>This app needs access to Bluetooth</string>
   <key>NSBluetoothAlwaysUsageDescription</key><string>Comma uses Bluetooth to connect devices you choose in mini-apps, set up Comma devices, and sign in with a passkey from your phone.</string>
@@ -756,7 +727,6 @@ NODEENT
     echo "file_card_host $(size_of "$file_card_dst")"
     echo "computer_use_app $(du -sk "$computer_use_dst" | cut -f1)KiB"
     [ -n "$synch_dst" ] && echo "synch $(size_of "$synch_dst")"
-    [ -n "$opendropkit_dst" ] && echo "opendropkit $(size_of "$opendropkit_dst")"
     [ -n "$sg_dst" ] && echo "sleep_guard $(size_of "$sg_dst")"
     [ "$station_bytes" -gt 0 ] && echo "comma_station $station_bytes"
     echo "icon AppIcon.icns $(size_of "$app/Contents/Resources/AppIcon.icns")"

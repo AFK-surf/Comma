@@ -233,6 +233,30 @@ describe("a chat file's bytes", () => {
     expect(await asked).toMatchObject({ error: { code: "cancelled" } });
     expect(request?.aborted).toBe(true);
   });
+
+  it("reads valid ui-cas-media paths and rejects unsafe or non-CAS paths", async () => {
+    const t = setup();
+    const validPath =
+      "/v1/comma/cas/ui/v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.1799000000.sig_abc";
+    t.api.on("GET", validPath, () =>
+      bytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), "image/png")
+    );
+    const ok = await t.read({ source: "ui-cas-media", path: validPath });
+    expect(ok).toMatchObject({ value: { type: "image/png" } });
+
+    for (const badPath of [
+      "/v1/comma/cas/ui/",
+      "/v1/comma/cas/ui/../secret",
+      "/v1/comma/cas/ui/a.png?token=1",
+      "/v1/comma/cas/ui/a.png#frag",
+      "/v1/comma/cas/ui/a\\b.png",
+      "/v1/comma/cas/ui/a b.png",
+      "/v1/other/path.png",
+    ]) {
+      const res = await t.read({ source: "ui-cas-media", path: badPath });
+      expect(res).toMatchObject({ error: { code: "invalid_params" } });
+    }
+  });
 });
 
 describe("a span of a chat file", () => {

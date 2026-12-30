@@ -1114,11 +1114,17 @@ int32_t comma_sock_shutdown(int32_t fd);
 static int comma_wake_pipe(int p[2]) {
     if (pipe(p) != 0) return -1;
     for (int i = 0; i < 2; i++) {
-        (void)fcntl(p[i], F_SETFD, FD_CLOEXEC);
+        if (fcntl(p[i], F_SETFD, FD_CLOEXEC) != 0) goto fail;
         int fl = fcntl(p[i], F_GETFL, 0);
-        if (fl >= 0) (void)fcntl(p[i], F_SETFL, fl | O_NONBLOCK);
+        if (fl < 0 || fcntl(p[i], F_SETFL, fl | O_NONBLOCK) != 0) goto fail;
     }
     return 0;
+fail:
+    close(p[0]);
+    close(p[1]);
+    p[0] = -1;
+    p[1] = -1;
+    return -1;
 }
 
 static void comma_wake_pipe_tell(int w) {
@@ -2368,6 +2374,22 @@ int32_t comma_mactls_read_timeout(int32_t h, uint8_t *buf, int32_t cap, int32_t 
 
 #define COMMA_LOCAL_IPC_MAX 64
 
+static uint64_t comma_local_ipc_next_gen = 1;
+
+static int64_t comma_local_ipc_pack_listener(int32_t slot, uint64_t gen) {
+    return (int64_t)((gen << 8) | (uint64_t)(uint32_t)slot);
+}
+
+static int comma_local_ipc_unpack_listener(int64_t tok, int32_t *out_slot, uint64_t *out_gen) {
+    if (tok <= 0) return 0;
+    int32_t slot = (int32_t)((uint64_t)tok & 0xFFu);
+    uint64_t gen = (uint64_t)tok >> 8;
+    if (slot <= 0 || slot > COMMA_LOCAL_IPC_MAX || gen == 0) return 0;
+    *out_slot = slot;
+    *out_gen = gen;
+    return 1;
+}
+
 #ifdef _WIN32
 #ifndef PIPE_REJECT_REMOTE_CLIENTS
 #define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
@@ -2386,12 +2408,29 @@ typedef struct {
     int private_ipc;
     wchar_t *sddl;
     HANDLE prebound_pipe;
+    HANDLE stop_ev;
+    volatile LONG stopped;
     uint64_t gen;
+    LONG refs;
+    CRITICAL_SECTION wait_cs;
+    CONDITION_VARIABLE wait_cv;
+    int32_t wait_seq;
 } comma_local_ipc_listener_t;
 
 static comma_local_ipc_conn_t *comma_local_ipc_conns[COMMA_LOCAL_IPC_MAX + 1];
 static comma_local_ipc_listener_t *comma_local_ipc_listeners[COMMA_LOCAL_IPC_MAX + 1];
-static uint64_t comma_local_ipc_next_gen = 1;
+
+static void comma_local_ipc_listener_release(comma_local_ipc_listener_t *l) {
+    if (!l) return;
+    if (InterlockedDecrement(&l->refs) == 0) {
+        if (l->prebound_pipe != INVALID_HANDLE_VALUE) CloseHandle(l->prebound_pipe);
+        if (l->stop_ev) CloseHandle(l->stop_ev);
+        DeleteCriticalSection(&l->wait_cs);
+        free(l->sddl);
+        free(l->waddr);
+        free(l);
+    }
+}
 
 /* Protected DACL granting Generic All only to the current process's user SID (no inherited ACEs,
  * no Everyone or Anonymous access), matching Station's Windows launcher/runner Security::this_user. */
@@ -2558,11 +2597,20 @@ int32_t comma_local_ipc_write(int32_t h, const uint8_t *buf, int32_t len, int32_
             DWORD w = WaitForSingleObject(ev, rem);
             if (w == WAIT_TIMEOUT) {
                 CancelIoEx(pipe, &ov);
-                GetOverlappedResult(pipe, &ov, &written, TRUE);
+                if (GetOverlappedResult(pipe, &ov, &written, TRUE) && written > 0 && off + (int32_t)written == len) {
+                    off += (int32_t)written;
+                    continue;
+                }
                 rc = -2;
                 break;
             }
-            if (w != WAIT_OBJECT_0 || !GetOverlappedResult(pipe, &ov, &written, FALSE)) {
+            if (w != WAIT_OBJECT_0) {
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &written, TRUE);
+                rc = -1;
+                break;
+            }
+            if (!GetOverlappedResult(pipe, &ov, &written, FALSE)) {
                 rc = -1;
                 break;
             }
@@ -2603,18 +2651,84 @@ int32_t comma_local_ipc_read(int32_t h, uint8_t *buf, int32_t cap, int32_t timeo
             DWORD w = WaitForSingleObject(ev, wait_ms);
             if (w == WAIT_TIMEOUT) {
                 CancelIoEx(pipe, &ov);
-                GetOverlappedResult(pipe, &ov, &got, TRUE);
-                rc = -2;
-            } else if (w == WAIT_OBJECT_0 && GetOverlappedResult(pipe, &ov, &got, FALSE)) {
-                rc = (int32_t)got;
+                if (GetOverlappedResult(pipe, &ov, &got, TRUE)) {
+                    rc = (int32_t)got;
+                } else {
+                    DWORD e2 = GetLastError();
+                    rc = (e2 == ERROR_BROKEN_PIPE || e2 == ERROR_PIPE_NOT_CONNECTED) ? 0 : -2;
+                }
+            } else if (w == WAIT_OBJECT_0) {
+                if (GetOverlappedResult(pipe, &ov, &got, FALSE)) {
+                    rc = (int32_t)got;
+                } else {
+                    DWORD e2 = GetLastError();
+                    rc = (e2 == ERROR_BROKEN_PIPE || e2 == ERROR_PIPE_NOT_CONNECTED) ? 0 : -1;
+                }
             } else {
-                DWORD e2 = GetLastError();
-                rc = (e2 == ERROR_BROKEN_PIPE || e2 == ERROR_PIPE_NOT_CONNECTED) ? 0 : -1;
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &got, TRUE);
+                rc = -1;
             }
         }
     }
     CloseHandle(ev);
     return rc;
+}
+
+typedef struct {
+    CRITICAL_SECTION cs;
+    HANDLE pipe;
+    int done;
+    int ticks;
+    volatile LONG timed_out;
+} comma_ipc_flush_guard_t;
+
+static VOID CALLBACK comma_ipc_flush_timeout_cb(
+    PTP_CALLBACK_INSTANCE inst,
+    PVOID ctx,
+    PTP_TIMER timer) {
+    (void)inst;
+    (void)timer;
+    comma_ipc_flush_guard_t *g = (comma_ipc_flush_guard_t *)ctx;
+    EnterCriticalSection(&g->cs);
+    if (!g->done) {
+        InterlockedExchange(&g->timed_out, 1);
+        g->ticks++;
+        CancelIoEx(g->pipe, NULL);
+        if (g->ticks >= 2) {
+            DisconnectNamedPipe(g->pipe);
+        }
+    }
+    LeaveCriticalSection(&g->cs);
+}
+
+/* Flush a server named pipe with a wait budget of `timeout_ms` before triggering cancellation / disconnect,
+ * preventing a stalled non-reading peer from blocking shutdown forever. Periodic re-cancellation closes any
+ * preemption window before FlushFileBuffers. */
+static void comma_local_ipc_flush_bounded(HANDLE pipe, int32_t timeout_ms) {
+    if (pipe == INVALID_HANDLE_VALUE || timeout_ms <= 0) return;
+    comma_ipc_flush_guard_t g;
+    memset(&g, 0, sizeof g);
+    InitializeCriticalSection(&g.cs);
+    g.pipe = pipe;
+    PTP_TIMER timer = CreateThreadpoolTimer(comma_ipc_flush_timeout_cb, &g, NULL);
+    if (timer) {
+        ULONGLONG urel = (ULONGLONG)(-(LONGLONG)timeout_ms * 10000LL);
+        FILETIME due;
+        due.dwLowDateTime = (DWORD)(urel & 0xFFFFFFFFULL);
+        due.dwHighDateTime = (DWORD)(urel >> 32);
+        SetThreadpoolTimer(timer, &due, 10, 0);
+        if (!InterlockedCompareExchange(&g.timed_out, 0, 0)) {
+            FlushFileBuffers(pipe);
+        }
+        EnterCriticalSection(&g.cs);
+        g.done = 1;
+        LeaveCriticalSection(&g.cs);
+        SetThreadpoolTimer(timer, NULL, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer, TRUE);
+        CloseThreadpoolTimer(timer);
+    }
+    DeleteCriticalSection(&g.cs);
 }
 
 void comma_local_ipc_close(int32_t h) {
@@ -2634,11 +2748,36 @@ void comma_local_ipc_close(int32_t h) {
     free(c);
 }
 
-int32_t comma_local_ipc_listen(const char *addr) {
+void comma_local_ipc_close_bounded(int32_t h, int32_t timeout_ms) {
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    comma_local_ipc_conns[h] = NULL;
+    comma_tls_slot_unlock();
+    if (!c) return;
+    if (c->handle != INVALID_HANDLE_VALUE) {
+        if (c->is_server) {
+            if (timeout_ms > 0) {
+                comma_local_ipc_flush_bounded(c->handle, timeout_ms);
+            }
+            DisconnectNamedPipe(c->handle);
+        }
+        CloseHandle(c->handle);
+    }
+    free(c);
+}
+
+int64_t comma_local_ipc_listen(const char *addr) {
     wchar_t *waddr = comma_ipc_wide(addr);
     if (!waddr) return -1;
+    HANDLE stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!stop_ev) {
+        free(waddr);
+        return -1;
+    }
     comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
     if (!l) {
+        CloseHandle(stop_ev);
         free(waddr);
         return -1;
     }
@@ -2646,25 +2785,30 @@ int32_t comma_local_ipc_listen(const char *addr) {
     l->private_ipc = 0;
     l->sddl = NULL;
     l->prebound_pipe = INVALID_HANDLE_VALUE;
+    l->stop_ev = stop_ev;
+    l->stopped = 0;
+    l->refs = 1;
+    InitializeCriticalSection(&l->wait_cs);
+    InitializeConditionVariable(&l->wait_cv);
+    l->wait_seq = 0;
     comma_tls_slot_lock();
-    int32_t lh = -1;
+    int64_t tok = -1;
     for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
         if (!comma_local_ipc_listeners[i]) {
             l->gen = comma_local_ipc_next_gen++;
             comma_local_ipc_listeners[i] = l;
-            lh = i;
+            tok = comma_local_ipc_pack_listener(i, l->gen);
             break;
         }
     }
     comma_tls_slot_unlock();
-    if (lh < 0) {
-        free(waddr);
-        free(l);
+    if (tok < 0) {
+        comma_local_ipc_listener_release(l);
     }
-    return lh;
+    return tok;
 }
 
-int32_t comma_local_ipc_listen_private(const char *addr) {
+int64_t comma_local_ipc_listen_private(const char *addr) {
     wchar_t *waddr = comma_ipc_wide(addr);
     if (!waddr) return -1;
     wchar_t *sddl = comma_ipc_current_user_sddl();
@@ -2672,10 +2816,17 @@ int32_t comma_local_ipc_listen_private(const char *addr) {
         free(waddr);
         return -1;
     }
+    HANDLE stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!stop_ev) {
+        free(sddl);
+        free(waddr);
+        return -1;
+    }
     /* Create the first pipe instance immediately with FILE_FLAG_FIRST_PIPE_INSTANCE,
      * current-user SID DACL, and PIPE_REJECT_REMOTE_CLIENTS so pipe squatting fails closed. */
     HANDLE first_pipe = comma_ipc_pipe_create_with_sddl(waddr, sddl, 1);
     if (first_pipe == INVALID_HANDLE_VALUE) {
+        CloseHandle(stop_ev);
         free(sddl);
         free(waddr);
         return -1;
@@ -2683,6 +2834,7 @@ int32_t comma_local_ipc_listen_private(const char *addr) {
     comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
     if (!l) {
         CloseHandle(first_pipe);
+        CloseHandle(stop_ev);
         free(sddl);
         free(waddr);
         return -1;
@@ -2691,46 +2843,62 @@ int32_t comma_local_ipc_listen_private(const char *addr) {
     l->private_ipc = 1;
     l->sddl = sddl;
     l->prebound_pipe = first_pipe;
+    l->stop_ev = stop_ev;
+    l->stopped = 0;
+    l->refs = 1;
+    InitializeCriticalSection(&l->wait_cs);
+    InitializeConditionVariable(&l->wait_cv);
+    l->wait_seq = 0;
     comma_tls_slot_lock();
-    int32_t lh = -1;
+    int64_t tok = -1;
     for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
         if (!comma_local_ipc_listeners[i]) {
             l->gen = comma_local_ipc_next_gen++;
             comma_local_ipc_listeners[i] = l;
-            lh = i;
+            tok = comma_local_ipc_pack_listener(i, l->gen);
             break;
         }
     }
     comma_tls_slot_unlock();
-    if (lh < 0) {
-        CloseHandle(first_pipe);
-        free(sddl);
-        free(waddr);
-        free(l);
+    if (tok < 0) {
+        comma_local_ipc_listener_release(l);
     }
-    return lh;
+    return tok;
 }
 
-/* The listener's next pipe, there to be connected to from now on; INVALID_HANDLE_VALUE where it cannot be made. */
-static HANDLE comma_local_ipc_pipe_new(int32_t lh, uint64_t *out_gen) {
+/* The listener's next pipe, there to be connected to from now on; INVALID_HANDLE_VALUE where it cannot be made.
+ * Validates the generational handle `(gen << 8) | slot` and returns a retained listener reference in `*out_l`. */
+static HANDLE comma_local_ipc_pipe_new(int64_t lh, int32_t *out_slot, uint64_t *out_gen, comma_local_ipc_listener_t **out_l) {
+    if (out_slot) *out_slot = 0;
     if (out_gen) *out_gen = 0;
-    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return INVALID_HANDLE_VALUE;
+    if (out_l) *out_l = NULL;
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return INVALID_HANDLE_VALUE;
     comma_tls_slot_lock();
-    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
-    if (l && l->private_ipc && l->prebound_pipe != INVALID_HANDLE_VALUE) {
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[slot];
+    if (!l || l->gen != gen || l->stopped) {
+        comma_tls_slot_unlock();
+        return INVALID_HANDLE_VALUE;
+    }
+    InterlockedIncrement(&l->refs);
+    if (out_l) *out_l = l;
+    if (out_slot) *out_slot = slot;
+    if (out_gen) *out_gen = gen;
+    if (l->private_ipc && l->prebound_pipe != INVALID_HANDLE_VALUE) {
         HANDLE prebound = l->prebound_pipe;
         l->prebound_pipe = INVALID_HANDLE_VALUE;
-        if (out_gen) *out_gen = l->gen;
         comma_tls_slot_unlock();
         return prebound;
     }
-    int is_private = (l && l->private_ipc) ? 1 : 0;
-    if (l && out_gen) *out_gen = l->gen;
-    wchar_t *waddr = (l && l->waddr) ? _wcsdup(l->waddr) : NULL;
-    wchar_t *sddl = (l && l->private_ipc && l->sddl) ? _wcsdup(l->sddl) : NULL;
+    int is_private = l->private_ipc ? 1 : 0;
+    wchar_t *waddr = l->waddr ? _wcsdup(l->waddr) : NULL;
+    wchar_t *sddl = (l->private_ipc && l->sddl) ? _wcsdup(l->sddl) : NULL;
     comma_tls_slot_unlock();
     if (!waddr) {
         free(sddl);
+        comma_local_ipc_listener_release(l);
+        if (out_l) *out_l = NULL;
         return INVALID_HANDLE_VALUE;
     }
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -2749,6 +2917,10 @@ static HANDLE comma_local_ipc_pipe_new(int32_t lh, uint64_t *out_gen) {
     }
     free(sddl);
     free(waddr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        comma_local_ipc_listener_release(l);
+        if (out_l) *out_l = NULL;
+    }
     return pipe;
 }
 
@@ -2758,7 +2930,7 @@ static void comma_local_ipc_pipe_replenish(int32_t lh, uint64_t gen) {
     if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX || gen == 0) return;
     comma_tls_slot_lock();
     comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
-    if (!l || l->gen != gen || !l->private_ipc || l->prebound_pipe != INVALID_HANDLE_VALUE || !l->waddr || !l->sddl) {
+    if (!l || l->gen != gen || l->stopped || !l->private_ipc || l->prebound_pipe != INVALID_HANDLE_VALUE || !l->waddr || !l->sddl) {
         comma_tls_slot_unlock();
         return;
     }
@@ -2776,7 +2948,7 @@ static void comma_local_ipc_pipe_replenish(int32_t lh, uint64_t gen) {
     if (next == INVALID_HANDLE_VALUE) return;
     comma_tls_slot_lock();
     l = comma_local_ipc_listeners[lh];
-    if (l && l->gen == gen && l->private_ipc && l->prebound_pipe == INVALID_HANDLE_VALUE) {
+    if (l && l->gen == gen && !l->stopped && l->private_ipc && l->prebound_pipe == INVALID_HANDLE_VALUE) {
         l->prebound_pipe = next;
         next = INVALID_HANDLE_VALUE;
     }
@@ -2784,9 +2956,21 @@ static void comma_local_ipc_pipe_replenish(int32_t lh, uint64_t gen) {
     if (next != INVALID_HANDLE_VALUE) CloseHandle(next);
 }
 
-/* The connection to `pipe` (its own from here on, closed where none comes): as comma_local_ipc_accept. */
-static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms, int32_t replenish_lh, uint64_t replenish_gen) {
+/* The connection to `pipe` (its own from here on, closed or returned to standby where none comes):
+ * as comma_local_ipc_accept. Wakes immediately when `l->stop_ev` is signaled. */
+static int32_t comma_local_ipc_pipe_accept(
+    comma_local_ipc_listener_t *l,
+    HANDLE pipe,
+    int32_t timeout_ms,
+    int32_t replenish_lh,
+    uint64_t replenish_gen) {
     if (pipe == INVALID_HANDLE_VALUE) return -1;
+    HANDLE stop_ev = l ? l->stop_ev : NULL;
+    if (stop_ev && WaitForSingleObject(stop_ev, 0) == WAIT_OBJECT_0) {
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        return -1;
+    }
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!ev) {
         if (replenish_lh > 0) comma_local_ipc_pipe_replenish(replenish_lh, replenish_gen);
@@ -2799,6 +2983,8 @@ static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms, int3
     BOOL ok = ConnectNamedPipe(pipe, &ov);
     int connected = 0;
     int timed_out = 0;
+    int stopped = 0;
+    int reuse_pipe = 0;
     if (ok) {
         connected = 1;
     } else {
@@ -2807,23 +2993,83 @@ static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms, int3
             connected = 1;
         } else if (err == ERROR_IO_PENDING) {
             DWORD wait_ms = timeout_ms > 0 ? (DWORD)timeout_ms : 1000;
-            DWORD w = WaitForSingleObject(ev, wait_ms);
+            HANDLE waits[2];
+            DWORD nwaits = 0;
+            if (stop_ev) waits[nwaits++] = stop_ev;
+            waits[nwaits++] = ev;
+            if (l) {
+                EnterCriticalSection(&l->wait_cs);
+                l->wait_seq++;
+                WakeAllConditionVariable(&l->wait_cv);
+                LeaveCriticalSection(&l->wait_cs);
+            }
+            DWORD w = WaitForMultipleObjects(nwaits, waits, FALSE, wait_ms);
             DWORD dummy = 0;
-            if (w == WAIT_OBJECT_0 && GetOverlappedResult(pipe, &ov, &dummy, FALSE)) {
-                connected = 1;
+            if (stop_ev && w == WAIT_OBJECT_0) {
+                stopped = 1;
+                CancelIoEx(pipe, &ov);
+                if (GetOverlappedResult(pipe, &ov, &dummy, TRUE)) {
+                    DisconnectNamedPipe(pipe);
+                }
+            } else if (w == WAIT_OBJECT_0 + (nwaits - 1)) {
+                if (GetOverlappedResult(pipe, &ov, &dummy, FALSE)) {
+                    connected = 1;
+                } else if (GetLastError() == ERROR_PIPE_CONNECTED) {
+                    connected = 1;
+                }
+            } else if (w == WAIT_TIMEOUT) {
+                CancelIoEx(pipe, &ov);
+                if (GetOverlappedResult(pipe, &ov, &dummy, TRUE)) {
+                    if (stop_ev && WaitForSingleObject(stop_ev, 0) == WAIT_OBJECT_0) {
+                        stopped = 1;
+                        DisconnectNamedPipe(pipe);
+                    } else {
+                        connected = 1;
+                    }
+                } else {
+                    DWORD ce = GetLastError();
+                    if (stop_ev && WaitForSingleObject(stop_ev, 0) == WAIT_OBJECT_0) {
+                        stopped = 1;
+                    } else {
+                        timed_out = 1;
+                        if (ce == ERROR_OPERATION_ABORTED) reuse_pipe = 1;
+                    }
+                }
             } else {
                 CancelIoEx(pipe, &ov);
-                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
-                if (w == WAIT_TIMEOUT) timed_out = 1;
+                if (GetOverlappedResult(pipe, &ov, &dummy, TRUE)) {
+                    DisconnectNamedPipe(pipe);
+                }
             }
         }
     }
     CloseHandle(ev);
-    if (replenish_lh > 0) comma_local_ipc_pipe_replenish(replenish_lh, replenish_gen);
+    if (connected && stop_ev && WaitForSingleObject(stop_ev, 0) == WAIT_OBJECT_0) {
+        DisconnectNamedPipe(pipe);
+        connected = 0;
+        stopped = 1;
+    }
     if (!connected) {
-        CloseHandle(pipe);
+        if (stopped) {
+            CloseHandle(pipe);
+            return -1;
+        }
+        if (reuse_pipe && l && l->private_ipc && replenish_lh > 0 && replenish_lh <= COMMA_LOCAL_IPC_MAX) {
+            comma_tls_slot_lock();
+            comma_local_ipc_listener_t *cur = comma_local_ipc_listeners[replenish_lh];
+            if (cur == l && cur->gen == replenish_gen && !cur->stopped && cur->private_ipc && cur->prebound_pipe == INVALID_HANDLE_VALUE) {
+                cur->prebound_pipe = pipe;
+                pipe = INVALID_HANDLE_VALUE;
+            }
+            comma_tls_slot_unlock();
+        }
+        if (pipe != INVALID_HANDLE_VALUE) {
+            if (replenish_lh > 0) comma_local_ipc_pipe_replenish(replenish_lh, replenish_gen);
+            CloseHandle(pipe);
+        }
         return timed_out ? 0 : -1;
     }
+    if (replenish_lh > 0) comma_local_ipc_pipe_replenish(replenish_lh, replenish_gen);
     int32_t h = comma_local_ipc_alloc_conn(pipe, 1);
     if (h < 0) {
         DisconnectNamedPipe(pipe);
@@ -2833,23 +3079,40 @@ static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms, int3
     return h;
 }
 
-int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
+int32_t comma_local_ipc_accept(int64_t lh, int32_t timeout_ms) {
+    int32_t slot = 0;
     uint64_t gen = 0;
-    HANDLE pipe = comma_local_ipc_pipe_new(lh, &gen);
-    return comma_local_ipc_pipe_accept(pipe, timeout_ms, lh, gen);
+    comma_local_ipc_listener_t *l = NULL;
+    HANDLE pipe = comma_local_ipc_pipe_new(lh, &slot, &gen, &l);
+    int32_t h = comma_local_ipc_pipe_accept(l, pipe, timeout_ms, slot, gen);
+    comma_local_ipc_listener_release(l);
+    return h;
 }
 
-void comma_local_ipc_listener_close(int32_t lh) {
-    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return;
+void comma_local_ipc_listener_close(int64_t lh) {
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return;
+    HANDLE prebound = INVALID_HANDLE_VALUE;
     comma_tls_slot_lock();
-    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
-    comma_local_ipc_listeners[lh] = NULL;
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[slot];
+    if (!l || l->gen != gen) {
+        comma_tls_slot_unlock();
+        return;
+    }
+    comma_local_ipc_listeners[slot] = NULL;
+    int first_stop = (InterlockedExchange(&l->stopped, 1) == 0);
+    if (first_stop && l->stop_ev) SetEvent(l->stop_ev);
+    prebound = l->prebound_pipe;
+    l->prebound_pipe = INVALID_HANDLE_VALUE;
     comma_tls_slot_unlock();
-    if (!l) return;
-    if (l->prebound_pipe != INVALID_HANDLE_VALUE) CloseHandle(l->prebound_pipe);
-    free(l->sddl);
-    free(l->waddr);
-    free(l);
+    if (first_stop) {
+        EnterCriticalSection(&l->wait_cs);
+        WakeAllConditionVariable(&l->wait_cv);
+        LeaveCriticalSection(&l->wait_cs);
+    }
+    if (prebound != INVALID_HANDLE_VALUE) CloseHandle(prebound);
+    comma_local_ipc_listener_release(l);
 }
 #else
 typedef struct {
@@ -2858,14 +3121,33 @@ typedef struct {
 
 typedef struct {
     int fd;
+    int cancel_pipe[2];
     char path[256];
     int check_inode;
+    int stopped;
     dev_t dev;
     ino_t ino;
+    uint64_t gen;
+    int refs;
+    pthread_mutex_t wait_mu;
+    pthread_cond_t wait_cv;
+    int32_t wait_seq;
 } comma_local_ipc_listener_t;
 
 static comma_local_ipc_conn_t *comma_local_ipc_conns[COMMA_LOCAL_IPC_MAX + 1];
 static comma_local_ipc_listener_t *comma_local_ipc_listeners[COMMA_LOCAL_IPC_MAX + 1];
+
+static void comma_local_ipc_listener_release(comma_local_ipc_listener_t *l) {
+    if (!l) return;
+    if (__atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (l->fd >= 0) close(l->fd);
+        if (l->cancel_pipe[0] >= 0) close(l->cancel_pipe[0]);
+        if (l->cancel_pipe[1] >= 0) close(l->cancel_pipe[1]);
+        pthread_cond_destroy(&l->wait_cv);
+        pthread_mutex_destroy(&l->wait_mu);
+        free(l);
+    }
+}
 
 static int64_t comma_ipc_mono_ms(void) {
     struct timespec ts;
@@ -3034,7 +3316,12 @@ void comma_local_ipc_close(int32_t h) {
     free(c);
 }
 
-int32_t comma_local_ipc_listen(const char *addr) {
+void comma_local_ipc_close_bounded(int32_t h, int32_t timeout_ms) {
+    (void)timeout_ms;
+    comma_local_ipc_close(h);
+}
+
+int64_t comma_local_ipc_listen(const char *addr) {
     if (!addr || !*addr) return -1;
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof sun);
@@ -3051,30 +3338,59 @@ int32_t comma_local_ipc_listen(const char *addr) {
         (void)unlink(addr);
         return -1;
     }
+    int cpipe[2] = { -1, -1 };
+    if (comma_wake_pipe(cpipe) != 0) {
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
     comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
     if (!l) {
+        close(cpipe[0]);
+        close(cpipe[1]);
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    if (pthread_mutex_init(&l->wait_mu, NULL) != 0) {
+        free(l);
+        close(cpipe[0]);
+        close(cpipe[1]);
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    if (pthread_cond_init(&l->wait_cv, NULL) != 0) {
+        pthread_mutex_destroy(&l->wait_mu);
+        free(l);
+        close(cpipe[0]);
+        close(cpipe[1]);
         close(fd);
         (void)unlink(addr);
         return -1;
     }
     l->fd = fd;
+    l->cancel_pipe[0] = cpipe[0];
+    l->cancel_pipe[1] = cpipe[1];
+    l->refs = 1;
+    l->wait_seq = 0;
     memcpy(l->path, addr, alen + 1);
     comma_tls_slot_lock();
-    int32_t lh = -1;
+    int64_t tok = -1;
     for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
         if (!comma_local_ipc_listeners[i]) {
+            l->gen = comma_local_ipc_next_gen++;
             comma_local_ipc_listeners[i] = l;
-            lh = i;
+            tok = comma_local_ipc_pack_listener(i, l->gen);
             break;
         }
     }
     comma_tls_slot_unlock();
-    if (lh < 0) {
-        close(fd);
+    if (tok < 0) {
         (void)unlink(addr);
-        free(l);
+        comma_local_ipc_listener_release(l);
     }
-    return lh;
+    return tok;
 }
 
 /* Probe an existing same-UID Unix socket with a short non-blocking connect.
@@ -3129,7 +3445,7 @@ static int comma_ipc_posix_socket_active(const char *addr, size_t alen) {
     return 1;
 }
 
-int32_t comma_local_ipc_listen_private(const char *addr) {
+int64_t comma_local_ipc_listen_private(const char *addr) {
     if (!addr || !*addr) return -1;
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof sun);
@@ -3166,80 +3482,170 @@ int32_t comma_local_ipc_listen_private(const char *addr) {
         (void)unlink(addr);
         return -1;
     }
+    int cpipe[2] = { -1, -1 };
+    if (comma_wake_pipe(cpipe) != 0) {
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
     comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
     if (!l) {
+        close(cpipe[0]);
+        close(cpipe[1]);
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    if (pthread_mutex_init(&l->wait_mu, NULL) != 0) {
+        free(l);
+        close(cpipe[0]);
+        close(cpipe[1]);
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    if (pthread_cond_init(&l->wait_cv, NULL) != 0) {
+        pthread_mutex_destroy(&l->wait_mu);
+        free(l);
+        close(cpipe[0]);
+        close(cpipe[1]);
         close(fd);
         (void)unlink(addr);
         return -1;
     }
     l->fd = fd;
+    l->cancel_pipe[0] = cpipe[0];
+    l->cancel_pipe[1] = cpipe[1];
     l->check_inode = 1;
     l->dev = st.st_dev;
     l->ino = st.st_ino;
+    l->refs = 1;
+    l->wait_seq = 0;
     memcpy(l->path, addr, alen + 1);
     comma_tls_slot_lock();
-    int32_t lh = -1;
+    int64_t tok = -1;
     for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
         if (!comma_local_ipc_listeners[i]) {
+            l->gen = comma_local_ipc_next_gen++;
             comma_local_ipc_listeners[i] = l;
-            lh = i;
+            tok = comma_local_ipc_pack_listener(i, l->gen);
             break;
         }
     }
     comma_tls_slot_unlock();
-    if (lh < 0) {
-        close(fd);
+    if (tok < 0) {
         (void)unlink(addr);
-        free(l);
+        comma_local_ipc_listener_release(l);
     }
-    return lh;
+    return tok;
 }
 
-int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
-    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return -1;
+int32_t comma_local_ipc_accept(int64_t lh, int32_t timeout_ms) {
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return -1;
     comma_tls_slot_lock();
-    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
-    int lfd = l ? l->fd : -1;
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[slot];
+    if (!l || l->gen != gen || __atomic_load_n(&l->stopped, __ATOMIC_ACQUIRE)) {
+        comma_tls_slot_unlock();
+        return -1;
+    }
+    __atomic_add_fetch(&l->refs, 1, __ATOMIC_ACQUIRE);
+    int lfd = l->fd;
+    int cancel_rd = l->cancel_pipe[0];
     comma_tls_slot_unlock();
-    if (lfd < 0) return -1;
+    if (lfd < 0) {
+        comma_local_ipc_listener_release(l);
+        return -1;
+    }
     int64_t deadline = comma_ipc_mono_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 1000);
+    int32_t rc = -1;
     for (;;) {
+        if (__atomic_load_n(&l->stopped, __ATOMIC_ACQUIRE)) {
+            rc = -1;
+            break;
+        }
         int cfd = accept(lfd, NULL, NULL);
         if (cfd >= 0) {
+            if (__atomic_load_n(&l->stopped, __ATOMIC_ACQUIRE)) {
+                close(cfd);
+                rc = -1;
+                break;
+            }
             comma_ipc_prep_fd(cfd);
             int32_t h = comma_local_ipc_alloc_conn(cfd);
             if (h < 0) {
                 close(cfd);
-                return -1;
+                rc = -1;
+                break;
             }
-            return h;
+            rc = h;
+            break;
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             int64_t rem = deadline - comma_ipc_mono_ms();
-            if (rem <= 0) return 0;
-            struct pollfd pfd;
-            pfd.fd = lfd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+            if (rem <= 0) {
+                rc = 0;
+                break;
+            }
+            struct pollfd pfds[2];
+            pfds[0].fd = lfd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = cancel_rd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            pthread_mutex_lock(&l->wait_mu);
+            l->wait_seq++;
+            pthread_cond_broadcast(&l->wait_cv);
+            pthread_mutex_unlock(&l->wait_mu);
+            int pr = poll(pfds, 2, (int)(rem > 60000 ? 60000 : rem));
             if (pr < 0 && errno == EINTR) continue;
-            if (pr == 0) return 0;
-            if (pr < 0) return -1;
+            if (pr == 0) {
+                rc = 0;
+                break;
+            }
+            if (pr < 0) {
+                rc = -1;
+                break;
+            }
+            if (pfds[1].revents != 0) {
+                rc = -1;
+                break;
+            }
+            if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                rc = -1;
+                break;
+            }
             continue;
         }
-        return -1;
+        rc = -1;
+        break;
     }
+    comma_local_ipc_listener_release(l);
+    return rc;
 }
 
-void comma_local_ipc_listener_close(int32_t lh) {
-    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return;
+void comma_local_ipc_listener_close(int64_t lh) {
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return;
     comma_tls_slot_lock();
-    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
-    comma_local_ipc_listeners[lh] = NULL;
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[slot];
+    if (!l || l->gen != gen) {
+        comma_tls_slot_unlock();
+        return;
+    }
+    comma_local_ipc_listeners[slot] = NULL;
+    int first_stop = (__atomic_exchange_n(&l->stopped, 1, __ATOMIC_ACQ_REL) == 0);
+    if (first_stop && l->cancel_pipe[1] >= 0) comma_wake_pipe_tell(l->cancel_pipe[1]);
     comma_tls_slot_unlock();
-    if (!l) return;
-    if (l->fd >= 0) close(l->fd);
+    if (first_stop) {
+        pthread_mutex_lock(&l->wait_mu);
+        pthread_cond_broadcast(&l->wait_cv);
+        pthread_mutex_unlock(&l->wait_mu);
+    }
     if (l->path[0] != '\0') {
         if (l->check_inode) {
             struct stat st;
@@ -3250,22 +3656,121 @@ void comma_local_ipc_listener_close(int32_t lh) {
             (void)unlink(l->path);
         }
     }
-    free(l);
+    comma_local_ipc_listener_release(l);
 }
 #endif
 
-int32_t comma_local_ipc_listener_fd(int32_t h) {
-#ifdef _WIN32
-    (void)h;
-    return -1;
-#else
-    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return -1;
+int32_t comma_local_ipc_listener_alive(int64_t lh) {
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return 0;
     comma_tls_slot_lock();
-    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[h];
-    int fd = l ? l->fd : -1;
-    comma_tls_slot_unlock();
-    return fd;
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[slot];
+#ifdef _WIN32
+    int32_t ok = (l && l->gen == gen && !InterlockedCompareExchange(&l->stopped, 0, 0)) ? 1 : 0;
+#else
+    int32_t ok = (l && l->gen == gen && !__atomic_load_n(&l->stopped, __ATOMIC_ACQUIRE)) ? 1 : 0;
 #endif
+    comma_tls_slot_unlock();
+    return ok;
+}
+
+void comma_local_ipc_listener_stop(int64_t lh) {
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[slot];
+    int first_stop = 0;
+    if (l && l->gen == gen) {
+#ifdef _WIN32
+        first_stop = (InterlockedExchange(&l->stopped, 1) == 0);
+        if (first_stop) {
+            if (l->stop_ev) SetEvent(l->stop_ev);
+            InterlockedIncrement(&l->refs);
+        }
+#else
+        first_stop = (__atomic_exchange_n(&l->stopped, 1, __ATOMIC_ACQ_REL) == 0);
+        if (first_stop) {
+            if (l->cancel_pipe[1] >= 0) comma_wake_pipe_tell(l->cancel_pipe[1]);
+            __atomic_add_fetch(&l->refs, 1, __ATOMIC_ACQUIRE);
+        }
+#endif
+    }
+    comma_tls_slot_unlock();
+    if (first_stop) {
+#ifdef _WIN32
+        EnterCriticalSection(&l->wait_cs);
+        WakeAllConditionVariable(&l->wait_cv);
+        LeaveCriticalSection(&l->wait_cs);
+#else
+        pthread_mutex_lock(&l->wait_mu);
+        pthread_cond_broadcast(&l->wait_cv);
+        pthread_mutex_unlock(&l->wait_mu);
+#endif
+        comma_local_ipc_listener_release(l);
+    }
+}
+
+/* For tests: wait until `accept()` has entered its native blocking dual-wait (`WaitForMultipleObjects` / `poll`)
+ * at least `min_seq` times (returns 1), or until stopped / `timeout_ms` safety net expires (returns 0). */
+int32_t comma_test_local_ipc_listener_wait_accept(int64_t lh, int32_t min_seq, int32_t timeout_ms) {
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return 0;
+    if (min_seq <= 0) min_seq = 1;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[slot];
+    if (!l || l->gen != gen) {
+        comma_tls_slot_unlock();
+        return 0;
+    }
+#ifdef _WIN32
+    InterlockedIncrement(&l->refs);
+    comma_tls_slot_unlock();
+    uint64_t deadline = GetTickCount64() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 2000);
+    int32_t ok = 0;
+    EnterCriticalSection(&l->wait_cs);
+    while (l->wait_seq < min_seq && !InterlockedCompareExchange(&l->stopped, 0, 0)) {
+        uint64_t now = GetTickCount64();
+        if (now >= deadline) break;
+        DWORD rem = (DWORD)(deadline - now);
+        (void)SleepConditionVariableCS(&l->wait_cv, &l->wait_cs, rem);
+    }
+    ok = (l->wait_seq >= min_seq) ? 1 : 0;
+    LeaveCriticalSection(&l->wait_cs);
+    comma_local_ipc_listener_release(l);
+    return ok;
+#else
+    __atomic_add_fetch(&l->refs, 1, __ATOMIC_ACQUIRE);
+    comma_tls_slot_unlock();
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t add_ms = timeout_ms > 0 ? (int64_t)timeout_ms : 2000LL;
+    ts.tv_sec += (time_t)(add_ms / 1000LL);
+    ts.tv_nsec += (long)((add_ms % 1000LL) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    int32_t ok = 0;
+    pthread_mutex_lock(&l->wait_mu);
+    while (l->wait_seq < min_seq && !__atomic_load_n(&l->stopped, __ATOMIC_ACQUIRE)) {
+        if (pthread_cond_timedwait(&l->wait_cv, &l->wait_mu, &ts) != 0) break;
+    }
+    ok = (l->wait_seq >= min_seq) ? 1 : 0;
+    pthread_mutex_unlock(&l->wait_mu);
+    comma_local_ipc_listener_release(l);
+    return ok;
+#endif
+}
+
+/* For tests: extract the slot index encoded in a generational listener handle, or -1 if invalid. */
+int32_t comma_test_local_ipc_listener_slot(int64_t lh) {
+    int32_t slot = 0;
+    uint64_t gen = 0;
+    if (!comma_local_ipc_unpack_listener(lh, &slot, &gen)) return -1;
+    return slot;
 }
 
 /* Full peer close, not a request-side shutdown(SHUT_WR). The Unix
@@ -3273,11 +3778,25 @@ int32_t comma_local_ipc_listener_fd(int32_t h) {
  * Darwin reports only what is asked for: nothing for `events = 0`, and for
  * POLLIN or POLLHUP a half-close as POLLHUP too. Its write side ends only when
  * the peer is gone. Linux reports POLLHUP for a full close alone, whatever is
- * asked. A writable socket (POLLOUT) is no hang-up. */
+ * asked. A writable socket (POLLOUT) is no hang-up.
+ * On Windows, PeekNamedPipe(NULL, 0) checks pipe state without consuming bytes
+ * and reports ERROR_BROKEN_PIPE / ERROR_PIPE_NOT_CONNECTED when the peer is gone. */
 int32_t comma_local_ipc_hung_up(int32_t h) {
 #ifdef _WIN32
-    (void)h;
-    return 0;
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return 1;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    HANDLE pipe = c ? c->handle : INVALID_HANDLE_VALUE;
+    comma_tls_slot_unlock();
+    if (pipe == INVALID_HANDLE_VALUE) return 1;
+    DWORD avail = 0;
+    if (PeekNamedPipe(pipe, NULL, 0, NULL, &avail, NULL)) return 0;
+    DWORD err = GetLastError();
+    return (err == ERROR_BROKEN_PIPE ||
+            err == ERROR_PIPE_NOT_CONNECTED ||
+            err == ERROR_NO_DATA ||
+            err == ERROR_BAD_PIPE ||
+            err == ERROR_INVALID_HANDLE) ? 1 : 0;
 #else
     if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return 1;
     comma_tls_slot_lock();
@@ -3362,9 +3881,11 @@ void comma_test_local_ipc_cleanup(const char *path) {
 typedef struct {
 #ifdef _WIN32
     HANDLE pipe; /* made before its thread starts, so a caller that connects at once finds it */
+    int32_t slot;
     uint64_t gen;
+    comma_local_ipc_listener_t *listener;
 #endif
-    int32_t lh;
+    int64_t lh;
     char *resp;
     int32_t resp_len;
     int32_t delay_ms;
@@ -3375,7 +3896,8 @@ typedef struct {
 
 static void comma_ipc_serve_run(comma_ipc_serve_arg_t *arg) {
 #ifdef _WIN32
-    int32_t ch = comma_local_ipc_pipe_accept(arg->pipe, 3000, arg->lh, arg->gen);
+    int32_t ch = comma_local_ipc_pipe_accept(arg->listener, arg->pipe, 3000, arg->slot, arg->gen);
+    comma_local_ipc_listener_release(arg->listener);
 #else
     int32_t ch = comma_local_ipc_accept(arg->lh, 3000);
 #endif
@@ -3430,14 +3952,14 @@ static void *comma_ipc_serve_posix_thread(void *p) {
 #endif
 
 int32_t comma_local_ipc_serve_once_async(
-    int32_t lh,
+    int64_t lh,
     const char *resp,
     int32_t resp_len,
     int32_t delay_ms,
     char *out_req,
     int32_t out_cap,
     int32_t *out_len) {
-    if (lh <= 0) return -1;
+    if (!comma_local_ipc_listener_alive(lh)) return -1;
     comma_ipc_serve_arg_t *arg = (comma_ipc_serve_arg_t *)calloc(1, sizeof(comma_ipc_serve_arg_t));
     if (!arg) return -1;
     arg->lh = lh;
@@ -3455,13 +3977,14 @@ int32_t comma_local_ipc_serve_once_async(
         arg->resp_len = resp_len;
     }
 #ifdef _WIN32
-    arg->pipe = comma_local_ipc_pipe_new(lh, &arg->gen);
+    arg->pipe = comma_local_ipc_pipe_new(lh, &arg->slot, &arg->gen, &arg->listener);
     HANDLE th = arg->pipe == INVALID_HANDLE_VALUE ? NULL : CreateThread(NULL, 0, comma_ipc_serve_win_thread, arg, 0, NULL);
     if (!th) {
         if (arg->pipe != INVALID_HANDLE_VALUE) {
-            comma_local_ipc_pipe_replenish(lh, arg->gen);
+            comma_local_ipc_pipe_replenish(arg->slot, arg->gen);
             CloseHandle(arg->pipe);
         }
+        comma_local_ipc_listener_release(arg->listener);
         free(arg->resp);
         free(arg);
         return -1;

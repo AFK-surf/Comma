@@ -1,0 +1,19 @@
+[package]
+name = "station_vmm"
+version = "0.1.0"
+
+[dependencies]
+sqlite_ffi = { workspace = true }
+host_runtime = { path = "../../host_runtime" }
+base64 = { workspace = true }
+comma_tls = { workspace = true }
+crypto = { workspace = true }
+dial = { workspace = true }
+fs = { workspace = true }
+http = { workspace = true }
+ioerr = { workspace = true }
+json = { workspace = true }
+net = { workspace = true }
+os = { workspace = true }
+proc = { workspace = true }
+thread = { workspace = true }

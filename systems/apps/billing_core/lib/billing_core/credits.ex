@@ -211,7 +211,8 @@ defmodule BillingCore.Credits do
   text parameter. A grant without `usage_credits.resource_kinds` pays for every kind.
 
   On the `external_api` channel the grant must also have
-  `usage_credits.external_api` set to the JSON boolean `true`.
+  `usage_credits.external_api` set to the JSON boolean `true` and cannot
+  be a manual adjustment, even if an older snapshot set that flag.
   """
   @spec pays_for_sql(String.t(), atom() | String.t() | nil) :: String.t()
   def pays_for_sql(param, channel \\ nil) do
@@ -221,6 +222,7 @@ defmodule BillingCore.Credits do
     if Policy.external_api?(channel),
       do:
         "(#{pays_for_kind} AND " <>
+          "source_type <> 'manual_adjustment' AND " <>
           "COALESCE(policy_snapshot->'usage_credits'->'external_api', 'false'::jsonb) = 'true'::jsonb)",
       else: pays_for_kind
   end

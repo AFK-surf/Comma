@@ -249,7 +249,9 @@ export function PluginsRoute() {
       )
       .map((plugin) => plugin.id)
   );
-  const pluginDefinitions = state.plugins.map(toPluginDefinition);
+  const pluginDefinitions = state.plugins.map((plugin) =>
+    toPluginDefinition(plugin, messages)
+  );
   const definitionById = new Map(
     pluginDefinitions.map((plugin) => [plugin.id, plugin])
   );
@@ -422,9 +424,21 @@ export function PluginsRoute() {
   }
 
   const installedPlugins = state.installed.map((id) => definitionById.get(id)!);
+  const categoryTitles = new Map<string, () => string>([
+    ["integrations", messages.plugins_category_integrations],
+    ["china-services", messages.plugins_category_china_services],
+    ["design", messages.plugins_category_design],
+    ["compute", messages.plugins_category_compute],
+    ["developer", messages.plugins_category_developer],
+    ["mac", messages.plugins_mac],
+  ]);
+
   const categories: PluginCategory[] = state.categories.map((category) => ({
     id: category.id,
-    name: category.name ?? messages.plugins_category_integrations(),
+    name:
+      categoryTitles.get(category.id)?.() ??
+      category.name ??
+      messages.plugins_category_integrations(),
     plugins: category.plugins.map((id) => definitionById.get(id)!),
   }));
   if (macPlugin && macAppsRow?.installed) installedPlugins.push(macPlugin);
@@ -538,16 +552,25 @@ function withSkillSummaries(
   };
 }
 
-function toPluginDefinition(plugin: Plugin): PluginDefinition {
+function toPluginDefinition(
+  plugin: Plugin,
+  messages: ReturnType<typeof useCommaMessages>
+): PluginDefinition {
   // MCPs carry no brand of their own; they show their plugin's product logo.
   const icon = <PluginBrandArtwork brand={plugin.brand} name={plugin.name} />;
+  const summary =
+    plugin.id === "stillfail" ? messages.plugins_stillfail_summary() : plugin.summary;
+  const description =
+    plugin.id === "stillfail"
+      ? messages.plugins_stillfail_description()
+      : plugin.description;
   return {
     icon,
     id: plugin.id,
     mcps: plugin.mcps.map((resource) => ({ ...resource, icon })),
     name: plugin.name,
     skills: plugin.skills,
-    summary: plugin.summary,
-    ...(plugin.description ? { description: plugin.description } : {}),
+    summary,
+    ...(description ? { description } : {}),
   };
 }

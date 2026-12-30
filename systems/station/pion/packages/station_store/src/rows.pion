@@ -858,3 +858,47 @@ pub fn json_opt_str(j : base_codec::Json, key : String) -> Option[String] {
     _ => None
   }
 }
+
+pub struct JobRow {
+  pub id : String
+  pub session_key : String
+  pub name : String
+  pub command : String
+  pub cwd : String
+  pub port : Option[Int64]
+  pub token : String
+  pub state : String
+  pub pgid : Option[Int64]
+  pub exit_code : Option[Int64]
+  pub started_at : Int64
+  pub ended_at : Option[Int64]
+  pub restarts : Int64
+  pub log : String
+  pub watch : Bool
+}
+
+pub struct JobNoticeRow {
+  pub at : Int64
+  pub text : String
+}
+
+/// `JobRow` serialized for agents and pages (matching `systems/station/src/jobs/jobs.ts` `jobJson`:
+/// `token` omitted, `session_key` serialized as `session`).
+pub fn job_row_to_json(j : JobRow) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(j.id)),
+    ("session", base_codec::json_str(j.session_key)),
+    ("name", base_codec::json_str(j.name)),
+    ("command", base_codec::json_str(j.command)),
+    ("cwd", base_codec::json_str(j.cwd)),
+    ("port", opt_i64_json(j.port)),
+    ("state", base_codec::json_str(j.state)),
+    ("pgid", opt_i64_json(j.pgid)),
+    ("exitCode", opt_i64_json(j.exit_code)),
+    ("startedAt", base_codec::json_int64(j.started_at)),
+    ("endedAt", opt_i64_json(j.ended_at)),
+    ("restarts", base_codec::json_int64(j.restarts)),
+    ("log", base_codec::json_str(j.log)),
+    ("watch", base_codec::json_bool(j.watch)),
+  ])
+}

@@ -262,12 +262,28 @@ fn widget_button(v : view::View, ink : SpaceInk, label : () -> String, press : (
   })
 }
 
+fn scale_shadow_layers(layers : Array[comma_tokens::ShadowLayer], k : Double) -> Array[comma_tokens::ShadowLayer] {
+  if k >= 0.999 {
+    return layers
+  }
+  if k <= 0.001 || layers.length() == 0 {
+    return []
+  }
+  let out : Array[comma_tokens::ShadowLayer] = []
+  for s in layers {
+    let a = (((s.color & 0xFFL).to_double()) * k + 0.5).to_int64() & 0xFFL
+    out.push(comma_tokens::ShadowLayer::{ ..s, color: (s.color & 0xFFFFFF00L) | a })
+  }
+  out
+}
+
 ///|
 /// A place at the corner of the card `v`, `inset` from its edges, there as far as `shown`.
-/// Uses `group_alpha` so the floating pill's shadow never bleeds through its surface while fading.
+/// Uses direct `.alpha(shown)` (zero offscreen FBO) paired with `corner_part`'s shadow attenuation
+/// so hovering/scrolling cards never triggers full-window Metal FBO passes and never bleeds shadow.
 fn corner_slot(v : view::View, inset : Double, shown : () -> Double, make : (view::View) -> Unit) -> Unit {
   let _ = v.box(fn(slot : view::View) -> Unit {
-    let _ = slot.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).group_alpha(view::Live::By(shown)).points(view::Live::By(fn() { shown() > 0.01 }))
+    let _ = slot.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).alpha(view::Live::By(shown)).points(view::Live::By(fn() { shown() > 0.01 }))
     make(slot)
   })
 }
@@ -276,8 +292,9 @@ fn corner_slot(v : view::View, inset : Double, shown : () -> Double, make : (vie
 let corner_side : Double = comma_ui::tw(7.0)
 
 ///|
-/// The button at a card's corner; `on`: what it opens is open; `ground`: the card's own where that is not `ink`'s.
-fn corner_part(v : view::View, ink : SpaceInk, label : () -> String, icon : () -> String, press : () -> Unit, on~ : () -> Bool = fn() { false }, ground~ : () -> Int64 = fn() { ink.card() }) -> view::View {
+/// The button at a card's corner; `on`: what it opens is open; `ground`: the card's own where that is not `ink`'s;
+/// `shown`: current fade progress (0..1) used to hold the shadow back while the pill is translucent.
+fn corner_part(v : view::View, ink : SpaceInk, label : () -> String, icon : () -> String, press : () -> Unit, on~ : () -> Bool = fn() { false }, ground~ : () -> Int64 = fn() { ink.card() }, shown~ : () -> Double = fn() { 1.0 }) -> view::View {
   plain_button(v, label, press, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || on() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
     let _ = b
@@ -289,7 +306,18 @@ fn corner_part(v : view::View, ink : SpaceInk, label : () -> String, icon : () -
       fn() { comma_tokens::radius_full },
       fn() { comma_ui::mix(ink.primary(), 0.05 * hand.shown(b), ground()) },
       edge=fn() { (comma_tokens::border_width_0_5, ink.line()) },
-      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+      shadow=fn() {
+        let s = shown()
+        let base = comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+        if s >= 0.999 {
+          base
+        } else if s <= 0.4 {
+          []
+        } else {
+          let r = (s - 0.4) / 0.6
+          scale_shadow_layers(base, r * r)
+        }
+      },
     )
     b.switch_by(icon, contents=true, fn(g : view::View, name : String) -> Unit {
       let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::mix(ink.primary(), hand.shown(b), ink.tertiary()) })

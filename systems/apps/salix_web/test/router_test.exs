@@ -4248,7 +4248,7 @@ defmodule SalixWeb.RouterTest do
              %{
                "billing_id" => 1,
                "session_id" => ^session_id,
-               "model" => "gpt-billing",
+               "model" => "gpt-test",
                "provider_type" => "openai",
                "call_kind" => "agent",
                "input_tokens" => 17,

@@ -1010,6 +1010,14 @@ defmodule SalixAgent.Loops.Capabilities do
     name = record["name"] || record[:name]
     label = if name in [nil, ""], do: loop_id, else: "#{name} (#{loop_id})"
 
+    incarnation = record["incarnation"] || record[:incarnation]
+
+    origin =
+      case Principal.loop_origin(loop_id, Loops.creator(record)) do
+        %{} = map when is_integer(incarnation) -> Map.put(map, "loop_incarnation", incarnation)
+        other -> other
+      end
+
     payload =
       %{
         content: "Background loop #{label}:\n" <> content,
@@ -1018,7 +1026,10 @@ defmodule SalixAgent.Loops.Capabilities do
         role: "user",
         source_sent_at_ms: SystemsClock.system_time(:millisecond)
       }
-      |> put_origin(Principal.loop_origin(loop_id, Loops.creator(record)))
+      |> put_origin(origin)
+      |> then(fn map ->
+        if is_integer(incarnation), do: Map.put(map, :loop_incarnation, incarnation), else: map
+      end)
 
     result =
       with :ok <- authorize_source(loop_id) do
@@ -1035,7 +1046,7 @@ defmodule SalixAgent.Loops.Capabilities do
 
         case delivered do
           :default ->
-            SalixAgent.deliver(agent_id, payload,
+            SalixAgent.deliver(agent_id, Map.delete(payload, :loop_incarnation),
               source_message_id: "loop:" <> loop_id <> ":" <> dedup,
               create: false,
               session_check: :staging,
@@ -1159,7 +1170,8 @@ defmodule SalixAgent.Loops.Capabilities do
       "session_id" => loop.session_id,
       "task_conversation_id" => loop[:task_conversation_id],
       "name" => loop[:name],
-      "creator" => loop[:creator]
+      "creator" => loop[:creator],
+      "incarnation" => loop[:incarnation]
     }
   end
 

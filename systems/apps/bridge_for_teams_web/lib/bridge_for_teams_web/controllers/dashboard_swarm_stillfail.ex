@@ -24,8 +24,10 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
   alias BridgeForTeams.Salix.Client
 
   @takeover_action "project.monoid_takeover_changed"
+  @attach_action "project.stillfail_station_attached"
   @reuse_action "project.stillfail_station_reused"
   @disconnect_action "project.stillfail_station_disconnected"
+  @token_hash_regex ~r/\A[0-9a-f]{64}\z/
 
   @source "stillfail"
   @days 30
@@ -327,11 +329,161 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
   only); refused while the swarm has a station.
   """
   def connect(org, _user, project, role, _params) do
-    with :ok <- admin(role),
-         {:ok, line} <-
-           call(:stillfail_connect_line, [org.salix_tenant_id, project.salix_group_id]) do
-      {:ok, %{"line" => line}}
+    with :ok <- admin(role) do
+      case Client.call_optional(:stillfail_connect_line_with_device, [
+             org.salix_tenant_id,
+             project.salix_group_id
+           ]) do
+        {:ok, %{"line" => line, "device_id" => device_id}}
+        when is_binary(line) and is_binary(device_id) ->
+          {:ok, %{"line" => line, "device_id" => device_id}}
+
+        {:error, reason} when reason in [:unsupported, :unavailable] ->
+          with {:ok, line} <-
+                 call(:stillfail_connect_line, [org.salix_tenant_id, project.salix_group_id]) do
+            {:ok, %{"line" => line}}
+          end
+
+        {:error, :too_many_stillfail_stations} ->
+          {:error, 409, "too_many_stillfail_stations",
+           gettext(
+             "This Agent Swarm already has a Monoid station. Disconnect it before you add another."
+           ), %{}}
+
+        {:error, _reason} ->
+          {:error, 503, "unavailable", gettext("Salix did not answer. Try again in a moment."),
+           %{}}
+      end
     end
+  end
+
+  @doc """
+  Registers a client-generated SHA-256 `token_hash` for one-click Monoid
+  connection (swarm admins only) without returning any plaintext secret.
+  """
+  def attach(org, user, project, role, params) when is_map(params) do
+    with :ok <- attach_admin(org, user, project, role),
+         {:ok, token_hash} <- attach_token_hash(org, user, project, params),
+         {:ok, replace_device_id} <- attach_replace_device_id(org, user, project, params),
+         {:ok, %{"server" => server, "device_id" => device_id}} <-
+           call_attach(org, user, project, token_hash, replace_device_id) do
+      _ = attach_audit(org, user, project, "ok", nil, device_id)
+      {:ok, %{"server" => server, "device_id" => device_id}}
+    end
+  end
+
+  def attach(org, user, project, role, _params) do
+    with :ok <- attach_admin(org, user, project, role) do
+      _ = attach_audit(org, user, project, "failed", :invalid_token_hash, nil)
+      invalid_token_hash()
+    end
+  end
+
+  defp attach_admin(org, user, project, role) do
+    with {:error, 403, _code, _message, _details} = denied <- admin(role) do
+      _ = attach_audit(org, user, project, "denied", :forbidden, nil)
+      denied
+    end
+  end
+
+  defp attach_token_hash(org, user, project, %{"token_hash" => token_hash})
+       when is_binary(token_hash) do
+    if byte_size(token_hash) == 64 and Regex.match?(@token_hash_regex, token_hash) do
+      {:ok, token_hash}
+    else
+      _ = attach_audit(org, user, project, "failed", :invalid_token_hash, nil)
+      invalid_token_hash()
+    end
+  end
+
+  defp attach_token_hash(org, user, project, _params) do
+    _ = attach_audit(org, user, project, "failed", :invalid_token_hash, nil)
+    invalid_token_hash()
+  end
+
+  defp attach_replace_device_id(_org, _user, _project, %{"replace_device_id" => nil}),
+    do: {:ok, nil}
+
+  defp attach_replace_device_id(_org, _user, _project, %{"replace_device_id" => id})
+       when is_binary(id) do
+    case String.trim(id) do
+      "" -> {:ok, nil}
+      trimmed -> {:ok, trimmed}
+    end
+  end
+
+  defp attach_replace_device_id(org, user, project, %{"replace_device_id" => _invalid}) do
+    _ = attach_audit(org, user, project, "failed", :invalid_replace_device_id, nil)
+
+    {:error, 422, "invalid_replace_device_id",
+     gettext("replace_device_id must be a station id string."), %{}}
+  end
+
+  defp attach_replace_device_id(_org, _user, _project, _params), do: {:ok, nil}
+
+  defp invalid_token_hash,
+    do:
+      {:error, 422, "invalid_token_hash",
+       gettext("token_hash must be a 64-character lowercase hexadecimal SHA-256 digest."), %{}}
+
+  defp call_attach(org, user, project, token_hash, replace_device_id) do
+    case Client.call_optional(:stillfail_attach_token_hash, [
+           org.salix_tenant_id,
+           project.salix_group_id,
+           token_hash,
+           replace_device_id
+         ]) do
+      {:ok, %{"server" => server, "device_id" => device_id}}
+      when is_binary(server) and is_binary(device_id) ->
+        {:ok, %{"server" => server, "device_id" => device_id}}
+
+      {:error, :invalid_token_hash} ->
+        _ = attach_audit(org, user, project, "failed", :invalid_token_hash, nil)
+        invalid_token_hash()
+
+      {:error, :too_many_stillfail_stations} ->
+        _ = attach_audit(org, user, project, "failed", :already_connected, nil)
+
+        {:error, 409, "already_connected",
+         gettext(
+           "This Agent Swarm already has a Monoid station. Disconnect it before you add another."
+         ), %{}}
+
+      {:error, :exists} ->
+        _ = attach_audit(org, user, project, "failed", :exists, nil)
+
+        {:error, 409, "token_hash_exists",
+         gettext("This connection token was already registered. Try connecting again."), %{}}
+
+      {:error, reason} when reason in [:unsupported, :unavailable] ->
+        _ = attach_audit(org, user, project, "failed", reason, nil)
+        {:error, 503, "unavailable", gettext("Salix cannot answer this yet."), %{}}
+
+      {:error, reason} ->
+        _ = attach_audit(org, user, project, "failed", reason, nil)
+
+        {:error, 503, "unavailable", gettext("Salix did not answer. Try again in a moment."), %{}}
+    end
+  end
+
+  defp attach_audit(org, user, project, result, reason, device_id) do
+    attrs = %{
+      org_id: org.id,
+      actor_type: "user",
+      actor_user_id: user.id,
+      actor_label: user.email || user.name || user.id,
+      action: @attach_action,
+      resource_type: "project",
+      resource_id: project.id,
+      resource_label: project.name,
+      result: result,
+      request_id: SystemsRuntime.Proc.uuid(),
+      metadata: %{"device_id" => device_id}
+    }
+
+    if result == "ok",
+      do: Observability.record_audit(attrs),
+      else: Observability.record_write_attempt(Map.put(attrs, :reason, reason))
   end
 
   @doc "Removes the swarm's still.fail stations and what they sent (swarm admins only)."
@@ -351,6 +503,39 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
          {:ok, _removed} <- call(:remove_stillfail_station, [project.salix_group_id, device_id]) do
       _ = disconnect_audit(org, user, project, device_id)
       {:ok, %{"notice" => gettext("The still.fail station was disconnected.")}}
+    end
+  end
+
+  @doc """
+  Cancels a pending, never-connected still.fail registration (`device_id`) on
+  its own route (`DELETE .../stillfail/stations/:device_id/pending`) without
+  ever releasing an active Router takeover or disconnecting a connected station.
+  """
+  def cancel_pending(org, user, project, role, device_id) do
+    with :ok <- admin(role) do
+      case Client.call_optional(:cancel_pending_stillfail_station, [
+             project.salix_group_id,
+             device_id
+           ]) do
+        {:ok, _removed} ->
+          _ = disconnect_audit(org, user, project, device_id)
+          {:ok, %{"notice" => gettext("The pending Monoid connection was cancelled.")}}
+
+        {:error, :already_connected} ->
+          {:error, 409, "already_connected", gettext("This Monoid station is already connected."),
+           %{}}
+
+        {:error, :not_found} ->
+          {:error, 404, "not_found", gettext("This Agent Swarm has no such still.fail station."),
+           %{}}
+
+        {:error, reason} when reason in [:unsupported, :unavailable] ->
+          {:error, 503, "unavailable", gettext("Salix cannot answer this yet."), %{}}
+
+        {:error, _reason} ->
+          {:error, 503, "unavailable", gettext("Salix did not answer. Try again in a moment."),
+           %{}}
+      end
     end
   end
 

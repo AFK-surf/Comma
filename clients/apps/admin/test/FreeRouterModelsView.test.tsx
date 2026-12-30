@@ -1,11 +1,33 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import { Effect } from "effect";
 import { screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import type { FreeRouterPolicy } from "../src/adminApi";
 import { makeFreeRouterModelsModel } from "../src/FreeRouterModelsModel";
 import { FreeRouterModelsView } from "../src/FreeRouterModelsView";
 import { mountModel, ok, review, settle } from "./support";
+
+it.each([
+  ["en", "1 of 100"],
+  ["zh-CN", "1 / 100"],
+] as const)("shows the free model count in %s", async (locale, count) => {
+  initializeCommaI18n([locale]);
+  onTestFinished(() => {
+    initializeCommaI18n(["en"]);
+  });
+  const view = mountModel(makeFreeRouterModelsModel, {
+    api: {
+      getFreeRouterModels: ok({
+        models: [{ provider: "openai", sku: "gpt-5.6-luna" }],
+        revision: 3,
+      }),
+    },
+  });
+  view.render(<FreeRouterModelsView model={view.model} />);
+  await settle();
+  expect(screen.getByText(count)).toBeInTheDocument();
+});
 
 it("adds, reviews, saves, and removes free Router models", async () => {
   const update = vi.fn((policy: FreeRouterPolicy) =>

@@ -60,7 +60,7 @@ export function meetingSubmissionError(
   locale: CommaLocale = "en",
   options?: { teamWorkspace?: boolean }
 ): string {
-  let detail = "Unexpected failure. Retry this meeting.";
+  let detail: string = messages.meeting_failure_unexpected({}, { locale });
   if (error instanceof CoreError) {
     if (error.code === "workspace_lost")
       return messages.workspace_lost_title({}, { locale });
@@ -94,27 +94,37 @@ export function meetingSubmissionError(
       return messages.meeting_submission_service_unavailable({}, { locale });
     if (error.status !== undefined) detail = `HTTP ${error.status}.`;
     else if (error.code === "timeout" || error.code === "signed_out")
-      detail = "The request timed out or the session changed.";
-    else if (error.code === "network") detail = "The request could not complete.";
+      detail = messages.meeting_failure_timeout({}, { locale });
+    else if (error.code === "network")
+      detail = messages.meeting_failure_network({}, { locale });
   } else if (error instanceof MeetingPortFailure) {
     const failure = error.failure;
     if (failure.kind === "registration")
       detail = failure.remediation
-        ? "Reconnect the workspace's station."
+        ? messages.meeting_failure_reconnect({}, { locale })
         : failure.retryable
-          ? "The station or file registration is temporarily unavailable."
-          : "File registration was rejected or local confirmation failed.";
+          ? messages.meeting_failure_unavailable({}, { locale })
+          : messages.meeting_failure_rejected({}, { locale });
     else if (failure.kind === "snapshot")
-      detail = `Local file error: ${failure.errorClass}.`;
+      detail = messages.meeting_failure_file({ code: failure.errorClass }, { locale });
     else if (failure.kind === "storage")
-      detail = `Local storage error: ${failure.code}.`;
+      detail = messages.meeting_failure_storage({ code: failure.code }, { locale });
     else if (failure.kind === "session")
-      detail = "The request timed out or the session changed.";
+      detail = messages.meeting_failure_timeout({}, { locale });
   } else if (error instanceof HostError && stage === "journal")
-    detail = "Local storage error: the journal could not be written.";
+    detail = messages.meeting_failure_journal({}, { locale });
   else if (error instanceof HostError && stage === "upload")
-    detail = "Local file error: the recording could not be read.";
-  return `Meeting submission (${stage}): ${detail}`;
+    detail = messages.meeting_failure_recording({}, { locale });
+  const stageLabel = {
+    journal: messages.meeting_stage_journal({}, { locale }),
+    prepare: messages.meeting_stage_prepare({}, { locale }),
+    snapshot: messages.meeting_stage_snapshot({}, { locale }),
+    upload: messages.meeting_stage_upload({}, { locale }),
+    register: messages.meeting_stage_register({}, { locale }),
+    submit: messages.meeting_stage_submit({}, { locale }),
+    confirm: messages.meeting_stage_confirm({}, { locale }),
+  }[stage];
+  return messages.meeting_failure_summary({ stage: stageLabel, detail }, { locale });
 }
 
 /** Upload, registration and submission are retried on their own when a later try may succeed. */

@@ -50,7 +50,7 @@ defmodule SalixVerifiedKernel.Provider.Complete do
         )
 
       protocol == "chat" ->
-        Usage.attach(Response.chat(resp), Usage.chat(resp), model)
+        Usage.attach(Response.chat(resp, model), Usage.chat(resp), model)
 
       true ->
         case Response.responses_state(resp) do
@@ -182,7 +182,10 @@ defmodule SalixVerifiedKernel.Provider.Complete do
           end)
 
         metadata =
-          Response.with_call_extras(Response.chat_delta_metadata(deltas), Enum.reverse(extras))
+          deltas
+          |> Response.chat_delta_metadata()
+          |> Response.with_call_extras(Enum.reverse(extras))
+          |> Response.with_chat_extra_model(model)
 
         Usage.attach(
           result(text, Enum.reverse(projected_calls), metadata),

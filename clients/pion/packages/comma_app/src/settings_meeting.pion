@@ -296,7 +296,7 @@ fn meeting_bot_section(c : view::View, f : Frame) -> Unit {
                   if cid != "" {
                     rows.push(comma_ui::menu_item(msg("personal_meeting_bot_view_task"), fn() {
                       let tv = signals::untracked(fn() { m.tasks_view.get() })
-                      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(tv, None, Some(cid))))
+                      click_open_route(m, comma_app_state::Route::Tasks(tv, None, Some(cid)))
                     }))
                   }
                   rows.push(comma_ui::menu_item(msg("personal_meeting_bot_leave_action"), fn() {

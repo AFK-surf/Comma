@@ -7,6 +7,11 @@ defmodule SalixWeb.LiveControl.SocketTest do
   alias SystemsRuntime.Proc
   require Proc
 
+  @windows_caps %{
+    "actions" => ~w(click double_click right_click drag scroll type key wait),
+    "zoom_rect" => false
+  }
+
   defmodule Meter do
     @behaviour SalixAgent.LLMMetering
     @impl true
@@ -364,6 +369,64 @@ defmodule SalixWeb.LiveControl.SocketTest do
     assert {:error, :no_environment} = open.("other")
   end
 
+  test "open accepts only a well-formed capability declaration from the connector" do
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Example"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Example"}, tenant)
+
+    meta = %{
+      tenant_id: tenant,
+      group_id: group,
+      device_id: Proc.uuid(),
+      connector_id: Proc.uuid(),
+      name: "Example"
+    }
+
+    {:ok, transport, record} =
+      SalixEnv.Registry.connect(to_string(node()), meta, transport_id: Proc.uuid())
+
+    on_exit(fn -> SalixEnv.Registry.mark_disconnected(record["connector_run_id"]) end)
+
+    cases = [
+      {%{"platform" => "windows", "capabilities" => Map.put(@windows_caps, "other", "private")},
+       "windows", @windows_caps},
+      {%{"platform" => "macos"}, "macos", nil},
+      {%{}, nil, nil},
+      {%{"platform" => 42, "capabilities" => []}, nil, nil},
+      {%{
+         "platform" => "bad\nplatform",
+         "capabilities" => %{@windows_caps | "actions" => ["click", 1]}
+       }, nil, nil},
+      {%{"capabilities" => %{@windows_caps | "actions" => ["bad action"]}}, nil, nil},
+      {%{"capabilities" => %{@windows_caps | "zoom_rect" => "false"}}, nil, nil}
+    ]
+
+    test = Proc.self()
+
+    peer =
+      Proc.spawn_link(fn ->
+        :ok = SalixEnv.Bridge.register_owner(transport, :unmanaged)
+        Proc.send(test, {:ready, Proc.self()})
+
+        for {ack, _, _} <- cases, fields <- [ack, %{}] do
+          Proc.receive do
+            {:env_rpc, ref, from, %{"method" => "live_control"}} ->
+              reply = Map.merge(%{"ok" => true, "type" => "ack"}, fields)
+              Proc.send(from, {:env_rpc_reply, ref, {:ok, reply}})
+          end
+        end
+      end)
+
+    settle_receive({:ready, ^peer})
+
+    for {_, platform, caps} <- cases do
+      target = Map.merge(meta, %{session_id: Proc.uuid(), environment_id: "desktop"})
+      assert {:ok, opened} = DeviceAdapter.open(target, %{})
+      assert opened.platform == platform
+      assert opened.capabilities == caps
+      assert :ok = DeviceAdapter.close(opened)
+    end
+  end
+
   test "an unavailable device immediately frees its physical screen lease" do
     alias SalixAgent.DirectScreenComputerUse, as: Lease
     id = Proc.uuid()
@@ -416,6 +479,43 @@ defmodule SalixWeb.LiveControl.SocketTest do
           %{context | "frontmost_app" => %{}}
         ] do
       assert is_nil(DeviceAdapter.device_context(bad))
+    end
+  end
+
+  test "both routes offer only the declared device actions and keep legacy messages intact" do
+    f = %{"image_width" => 1280, "image_height" => 720, "jpeg_base64" => "ZnJhbWU="}
+
+    for space <- [:pixel, :normalized_1000] do
+      legacy = AdapterB.messages(space, "Open", f, [])
+
+      for platform <- [nil, "macos", "windows"] do
+        assert AdapterB.messages(
+                 space,
+                 "Open",
+                 Map.merge(f, %{platform: platform, capabilities: nil}),
+                 []
+               ) == legacy
+      end
+
+      examples = fn caps ->
+        frame = Map.merge(f, %{platform: "windows", capabilities: caps})
+        [system, _] = AdapterB.messages(space, "Open", frame, [])
+
+        for line <- String.split(system.content, "\n"),
+            {:ok, action} <- [SalixVoice.LiveControl.Protocol.action(line)],
+            into: %{},
+            do: {action["type"], action}
+      end
+
+      actions = examples.(@windows_caps)
+
+      assert Enum.sort(Map.keys(actions)) ==
+               Enum.sort(@windows_caps["actions"] ++ ~w(done handoff))
+
+      assert actions["key"]["key"] == "ctrl+k"
+      assert %{"ms" => _} = actions["wait"]
+      limited = examples.(%{"actions" => ["type", "point"], "zoom_rect" => true})
+      assert Enum.sort(Map.keys(limited)) == ~w(done handoff type zoom)
     end
   end
 
@@ -1231,7 +1331,7 @@ defmodule SalixWeb.LiveControl.SocketTest do
 
     assert AdapterB.model_id(%{ax_empty?: false}) == "claude-haiku-5-5"
 
-    call_click = fn _, space ->
+    call_click = fn _, _space ->
       {:ok, %{"type" => "click", "x" => 10, "y" => 10}, %{elapsed_ms: 8}}
     end
 
@@ -1440,7 +1540,7 @@ defmodule SalixWeb.LiveControl.SocketTest do
     end
   end
 
-  defp open_scope_with_key(created_by, extra \\ %{}) do
+  defp open_scope_with_key(created_by, extra) do
     {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Test"})
     {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Test"}, tenant)
     attrs = %{"group_id" => group, "name" => "Router", "role" => "router"}
@@ -2441,6 +2541,27 @@ defmodule SalixWeb.LiveControl.SocketTest do
       Session.stop(ps)
       settle_receive({:event, ^ps, %{state: "stopped"}})
     end
+
+    # A local rejection escalates one step, even when the pixels changed.
+    windows =
+      start_route.(%{
+        platform: "windows",
+        capabilities: @windows_caps,
+        frames: [mk_frame.(1, "w1", [btn]), mk_frame.(2, "w2", [btn]), mk_frame.(3, "w3", [btn])],
+        call: fn
+          %{step: 1}, :pixel, _ -> {:ok, %{"type" => "open_app", "name" => "Notes"}, %{}}
+          %{step: 2, rejected: 1, stuck: 0}, :normalized_1000, _ -> {:ok, click, %{}}
+          %{step: 3, rejected: 0}, :pixel, _ -> {:ok, done, %{}}
+        end
+      })
+
+    Session.command(windows, "cmd-windows", "Open")
+    settle_receive({:route_call, 1, :pixel, false, "Open"})
+    settle_receive({:route_call, 2, :normalized_1000, false, "Open"})
+    settle_receive({:route_call, 3, :pixel, false, "Open"})
+    settle_receive({:event, ^windows, %{type: "done", command_id: "cmd-windows"}})
+    Session.stop(windows)
+    settle_receive({:event, ^windows, %{state: "stopped"}})
   end
 
   test "user.cancel with command_id cancels only that command and its audio slot without harming newer utterances" do
@@ -2543,6 +2664,23 @@ defmodule SalixWeb.LiveControl.SocketTest do
     end)
 
     test_pid = Proc.self()
+
+    # Only recognize a point for a device on which it cannot be executed.
+    point = ~s({"type":"point","x":10,"y":20})
+    assert {:error, :invalid_action} = SalixVoice.LiveControl.Protocol.action(point)
+    allowed = %{@windows_caps | "actions" => ["point"]}
+    assert {:error, :invalid_action} = SalixVoice.LiveControl.Protocol.action(point, allowed)
+    context = %{billing_account_id: "allowed", test: test_pid}
+
+    point_stream = fn _, delta ->
+      delta.(point)
+      {:final, point, nil, %{"usage" => %{"total_tokens" => 8}}}
+    end
+
+    assert {:ok, %{"type" => "point"}, _} =
+             AdapterB.metered(context, %{}, point_stream, capabilities: @windows_caps)
+
+    settle_receive({:metered, %{status: "ok"}})
 
     # 1) Anthropic & OpenAI Responses shapes: caller gets action immediately on '}', background finishes and reports full usage
     for {protocol, llm, usage} <- [

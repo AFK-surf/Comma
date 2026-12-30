@@ -4,8 +4,10 @@
 // then moves once. The host is played by the model's own actions.
 
 import "comma_app_state"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -345,5 +347,41 @@ test "Plugins P1-246: an install waiting on the browser stays in its category, i
   pcg_fed(m, pcg_catalog(added=["a1"]))
   t.run_for(300.0)
   debug_assert(pcg_rect(t, "a1").2 < 200.0 && !shows(t, msg("plugins_personal_source_needs_authorization")), "a card, nothing waited on")
+  t.dispose()
+}
+
+test "catalog category titles follow the locale and custom names stay literal" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(plugin_category_title("Integrations") == "Integrations", "En Integrations")
+  debug_assert(plugin_category_title("China Services") == "China Services", "En China Services")
+  debug_assert(plugin_category_title("Design") == "Design", "En Design")
+  debug_assert(plugin_category_title("Compute") == "Compute", "En Compute")
+  debug_assert(plugin_category_title("Developer") == "Developer", "En Developer")
+  debug_assert(plugin_category_title("Mac") == "Mac", "En Mac")
+  debug_assert(plugin_category_title("") == "Integrations", "En default")
+  debug_assert(plugin_category_title("中国服务") == "China Services", "En 中国服务")
+  debug_assert(plugin_category_title("plugins_mac") == "Mac", "En plugins_mac")
+  debug_assert(plugin_category_title("plugins_mac_name") == "plugins_mac_name", "custom name")
+  set_locale(comma_i18n::Locale::ZhCn)
+  debug_assert(plugin_category_title("Integrations") == "集成", "ZhCn Integrations")
+  debug_assert(plugin_category_title("China Services") == "中国服务", "ZhCn China Services")
+  debug_assert(plugin_category_title("Design") == "设计", "ZhCn Design")
+  debug_assert(plugin_category_title("Compute") == "算力", "ZhCn Compute")
+  debug_assert(plugin_category_title("Developer") == "开发者", "ZhCn Developer")
+  debug_assert(plugin_category_title("Mac") == "Mac", "ZhCn Mac")
+  debug_assert(plugin_category_title("") == "集成", "ZhCn default")
+  debug_assert(plugin_category_title("中国服务") == "中国服务", "ZhCn 中国服务")
+  debug_assert(plugin_category_title("plugins_mac") == "Mac", "ZhCn plugins_mac")
+  debug_assert(plugin_category_title("plugins_mac_name") == "plugins_mac_name", "custom name")
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "China Services names share one catalog section" {
+  let (m, _, t) = pcg_page([
+    pcg_plugin("cn1", "中国服务", comma_app_state::PluginStatus::Available),
+    pcg_plugin("cn2", "China Services", comma_app_state::PluginStatus::Available),
+  ])
+  let groups = listed_categories(m, signals::signal([]))
+  debug_assert(groups.length() == 1 && groups[0].rows.length() == 2, "both rows in one section")
   t.dispose()
 }

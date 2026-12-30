@@ -1485,6 +1485,19 @@ defmodule SalixIM.ConversationDelivery do
     principal_ref = sealed_principal_ref(rec, source_provider)
     schedule = scheduled_task_invocation(rec)
 
+    target_widget_ids =
+      if rec["source_actor_type"] == "user" and rec["conversation_kind"] != "agent_task" do
+        SalixStore.HomeWidgets.extract_target_widget_ids_from_content(rec["message_content"])
+      else
+        []
+      end
+
+    target_widget_id =
+      case target_widget_ids do
+        [single] -> single
+        _ -> nil
+      end
+
     %{
       "provider" => "internal",
       "source_message_id" => source_id,
@@ -1520,6 +1533,9 @@ defmodule SalixIM.ConversationDelivery do
       "voice_device_access_denied" =>
         if(rec["conversation_voice_device_access_denied"] == true, do: true),
       "voice_caller_user_id" => rec["conversation_voice_caller_user_id"],
+      # Home Widget targets sealed from genuine human non-Task replies.
+      "target_widget_id" => target_widget_id,
+      "target_widget_ids" => if(target_widget_ids != [], do: target_widget_ids),
       # Who commanded this message, sealed beside the identity it entered with.
       "authority" => conversation_authority(principal_ref, source_provider)
     }

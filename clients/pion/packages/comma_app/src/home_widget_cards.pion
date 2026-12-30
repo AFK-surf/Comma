@@ -83,6 +83,7 @@ fn collabs_large_face(
   f? : Frame,
   leave? : (String) -> Unit,
   static_preview~ : Bool = false,
+  compact~ : Bool = false,
 ) -> Unit {
   let _ = v.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_xs))
   widget_head(v, ink, widget_glyph("PeopleGroupIcon", fn() { ink.tone(WidgetTone::ToneOn) }), fn() { msg("home_daily_collabs") }, covered~, tail=fn(e) { widget_count(e, ink, fn() { rows().length() }) })
@@ -98,7 +99,7 @@ fn collabs_large_face(
       daily_list(list_wrap, fn(list) {
         let mut shown = 0
         for item in items {
-          if shown >= 3 {
+          if shown >= (if compact { 2 } else { 3 }) {
             break
           }
           shown += 1
@@ -114,8 +115,16 @@ fn collabs_large_face(
   }
 }
 
-fn HomeCollabs::large(self : HomeCollabs, v : view::View, f : Frame, ink : SpaceInk, covered : () -> Double) -> Unit {
-  collabs_large_face(v, f.model, ink, self.rows, covered, f=f, leave=self.leave, static_preview=false)
+fn HomeCollabs::large(self : HomeCollabs, v : view::View, f : Frame, ink : SpaceInk, covered : () -> Double, compact~ : Bool = false) -> Unit {
+  let bounded = if compact {
+    fn() {
+      let all = (self.rows)()
+      if all.length() <= 2 { all } else { [all[0], all[1]] }
+    }
+  } else {
+    self.rows
+  }
+  collabs_large_face(v, f.model, ink, bounded, covered, f=f, leave=self.leave, static_preview=false, compact~)
 }
 
 fn collabs_regular_face(
@@ -163,7 +172,7 @@ fn collabs_regular_face(
       if current.length() > 0 && !current[0].invited && current[0].task_id != "" {
         (open_task_of(m))(current[0].task_id)
       } else {
-        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+        click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
       }
     }, body)
   }
@@ -211,6 +220,18 @@ fn loop_foot(m : comma_app_state::AppModel, task : comma_app_state::TaskItem, st
   LoopFoot::{ glyph, words, failed: false, running }
 }
 
+fn loop_card_body_lines(large : Bool, card_h : Double) -> Int {
+  let max_cap = if large { 8 } else { 3 }
+  if card_h <= 0.0 {
+    return if large { 4 } else { 3 }
+  }
+  let foot_h = comma_tokens::space_sm + comma_tokens::type_scale_text_xs.line + widget_pad
+  let head_h = if large { comma_tokens::type_scale_text_sm.line } else { 2.0 * widget_words_role.line }
+  let avail_h = card_h - foot_h - widget_pad - comma_tokens::space_xs - head_h - comma_tokens::space_xs
+  let raw = ((avail_h + 0.01) / widget_words_role.line).to_int()
+  if raw < 1 { 1 } else if raw > max_cap { max_cap } else { raw }
+}
+
 ///|
 /// Shared Loop card face used by both Home (`static_preview=false`) and chat reply thumbnails
 /// (`static_preview=true`: zero `m.clock` ticks, zero `task_status_spin`, zero `on_layout` signal writes,
@@ -224,7 +245,9 @@ fn loop_card_face(
   large : Bool,
   covered : () -> Double,
   static_preview~ : Bool = false,
+  compact~ : Bool = false,
   task_override? : () -> Option[comma_app_state::TaskItem],
+  card_height? : () -> Double,
 ) -> Unit {
   let task = v.memo_by(fn() -> Option[comma_app_state::TaskItem] {
     match task_override {
@@ -245,8 +268,13 @@ fn loop_card_face(
   }, fn(a, b) { a == b })
   let name = fn() { match task() { Some(t) if t.title != "" => t.title; _ => title } }
   let said = fn() { match task() { Some(t) => preview_line(t.report.trim(" \t\r\n").to_string(), 400); None => "" } }
+  let natural_flow = large && !static_preview && card_height is None
   let body = fn(b : view::View) {
-    let _ = b.fill()
+    if !natural_flow {
+      let _ = b.fill()
+    } else {
+      let _ = b.min_height(view::Live::Is(Some(comma_app_state::grid_min_full)))
+    }
     let _ = b.box(fn(top : view::View) -> Unit {
       if static_preview {
         let _ = top
@@ -264,48 +292,42 @@ fn loop_card_face(
           }
         })
         let _ = words_node(top, said, widget_words_role, fn() { ink.secondary() }, wrap=true, max_lines=if large { 4 } else { 3 })
+      } else if natural_flow {
+        // Responsive Medium/Large Loop card: natural top-down flow with fixed line cap (4 for Medium, 6 for Large)
+        // so content never feeds back into `card_height`, while `grow(1.0)` keeps the footer pinned at the bottom
+        // of the 104px minimum hit area when report text is short or empty.
+        let _ = top
+        .grow(view::Live::Is(1.0))
+        .padding(view::Live::Is((widget_pad, widget_pad, widget_pad, comma_tokens::space_xs)))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = top.box(fn(head_box : view::View) -> Unit {
+          let _ = head_box.shrink(view::Live::Is(0.0))
+          widget_head(head_box, ink, widget_glyph("ArrowsRepeatIcon", fn() { ink.tone(WidgetTone::ToneOn) }), name, covered~)
+        })
+        let _ = words_node(top, said, widget_words_role, fn() { ink.secondary() }, wrap=true, max_lines=if compact { 4 } else { 6 })
       } else {
-        let max_cap = if large { 8 } else { 3 }
-        let top_h : signals::Ref[Double] = signals::ref_new(0.0)
-        let head_h : signals::Ref[Double] = signals::ref_new(if large { 20.0 } else { 36.0 })
-        let body_lines : signals::Signal[Int] = signals::signal(if large { 6 } else { 3 })
-        let recompute_lines = fn() {
-          if top_h.v <= 0.0 {
-            return
+        // Fixed-height Small card (or explicit `card_height` caller): pure reactive line budget.
+        let lines_of = top.memo_by(fn() {
+          match card_height {
+            Some(read_h) => loop_card_body_lines(large, read_h())
+            None => if large { 6 } else { 3 }
           }
-          let avail_h = top_h.v - widget_pad - comma_tokens::space_xs - head_h.v - comma_tokens::space_xs
-          let raw = ((avail_h + 0.5) / 18.0).to_int()
-          let clamped = if raw < 1 { 1 } else if raw > max_cap { max_cap } else { raw }
-          if body_lines.untracked() != clamped {
-            body_lines.set(clamped)
-          }
-        }
+        }, fn(a, b) { a == b })
         let _ = top
         .fill()
         .min_height(view::Live::Is(Some(0.0)))
         .clips(view::Live::Is(true))
         .padding(view::Live::Is((widget_pad, widget_pad, widget_pad, comma_tokens::space_xs)))
         .gap(view::Live::Is(comma_tokens::space_xs))
-        .on_layout(fn(_x : Double, _y : Double, _w : Double, h : Double) {
-          if top_h.v != h {
-            top_h.v = h
-            recompute_lines()
-          }
-        })
         let _ = top.box(fn(head_box : view::View) -> Unit {
-          let _ = head_box.shrink(view::Live::Is(0.0)).on_layout(fn(_x : Double, _y : Double, _w : Double, h : Double) {
-            if head_h.v != h {
-              head_h.v = h
-              recompute_lines()
-            }
-          })
+          let _ = head_box.shrink(view::Live::Is(0.0))
           if large {
             widget_head(head_box, ink, widget_glyph("ArrowsRepeatIcon", fn() { ink.tone(WidgetTone::ToneOn) }), name, covered~)
           } else {
             let _ = words_node(head_box, name, widget_words_role, fn() { ink.primary() }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
           }
         })
-        top.switch_by(fn() { body_lines.get() }, contents=true, fn(slot : view::View, lines : Int) -> Unit {
+        top.switch_by(lines_of, contents=true, fn(slot : view::View, lines : Int) -> Unit {
           let _ = words_node(slot, said, widget_words_role, fn() { ink.secondary() }, wrap=true, max_lines=lines)
         })
       }
@@ -333,8 +355,8 @@ fn loop_card_face(
 ///|
 /// A Loop's card: what it said last, and at its foot when it checked, that it is checking, or why it stopped. A press
 /// opens its Task.
-fn loop_card(v : view::View, f : Frame, ink : SpaceInk, id : String, title : String, large : Bool, covered : () -> Double) -> Unit {
-  loop_card_face(v, f.model, ink, id, title, large, covered, static_preview=false)
+fn loop_card(v : view::View, f : Frame, ink : SpaceInk, id : String, title : String, large : Bool, covered : () -> Double, compact~ : Bool = false, card_height? : () -> Double) -> Unit {
+  loop_card_face(v, f.model, ink, id, title, large, covered, static_preview=false, compact~, card_height?=card_height)
 }
 
 // ---- A page Comma made, and one it is making
@@ -368,14 +390,20 @@ fn home_has_calendar(m : comma_app_state::AppModel) -> Bool {
 ///|
 /// The card of a widget being made: nothing but the grid over it (`making_over`) while Comma makes it, said aloud. One
 /// that waits for an app says which, and connects it; one that could not be made is asked for again, or let go.
-fn making_card(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], covered : () -> Double) -> Unit {
+fn making_card(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], covered : () -> Double, fill~ : Bool = true) -> Unit {
   let m = f.model
   let act = fn(a : comma_app_state::SpacesAct) { m.act(comma_app_state::AppAction::Spaces(a)) }
-  let _ = v.fill().padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_md))
+  if fill {
+    let _ = v.fill()
+  }
+  let _ = v.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_md))
   let glyph = widget_glyph("SparklesIcon", fn() { ink.tertiary() })
   let stands = making_stands(v, widget)
   v.switch_by(stands, fn(b : view::View, now : MakingIs) -> Unit {
-    let _ = b.fill().gap(view::Live::Is(comma_tokens::space_md))
+    if fill {
+      let _ = b.fill()
+    }
+    let _ = b.gap(view::Live::Is(comma_tokens::space_md))
     match now {
       MakingIs::MakingNow => {
         let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("home_widget_making"))) }))
@@ -383,7 +411,9 @@ fn making_card(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[
       MakingIs::MakingFailed => {
         widget_head(b, ink, glyph, fn() { match widget() { Some(w) => w.title; None => "" } }, covered~)
         let _ = words_node(b, fn() { msg("home_widget_make_failed") }, widget_words_role, fn() { ink.secondary() }, wrap=true)
-        let _ = spring_node(b)
+        if fill {
+          let _ = spring_node(b)
+        }
         let _ = b.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
           let id = fn() -> String { match signals::untracked(widget) { Some(w) => w.id; None => "" } }
@@ -410,9 +440,9 @@ fn page_is_card(w : comma_app_state::HomeWidget) -> Bool {
 }
 
 ///|
-/// A page Comma made, as a tile (`ViewSize::Regular` or `Large`). Regular tiles open on card press; Large tiles already
+/// A page Comma made, as a tile (`ViewSize::Small` or `Large`). Regular tiles open on card press; Large tiles already
 /// show their full surface in-place and only open the side drawer on an explicit `{ "expand": true }` action or context menu.
-fn page_tile(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, covered : () -> Double) -> Unit {
+fn page_tile(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, covered : () -> Double, kept_of? : (String) -> DuvKept) -> Unit {
   let m = f.model
   let name = fn() { match widget() { Some(w) => w.title; None => "" } }
   let open = fn() {
@@ -428,18 +458,18 @@ fn page_tile(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[co
         widget_head(face, ink, widget_glyph("SparklesIcon", fn() { ink.tone(WidgetTone::ToneNext) }), name, covered~)
       }
       let at = face.box(fn(at : view::View) -> Unit { let _ = duv_tile_part(at, size) })
-      page_live(at, m, widget, size, Some(open))
+      page_live(at, m, widget, size, Some(open), kept_of?=kept_of)
     })
   }
-  if size == ViewSize::Large {
-    let _ = v.box(body)
-  } else {
+  if size == ViewSize::Small {
     let _ = plain_button(v, name, open, body)
+  } else {
+    let _ = v.box(body)
   }
 }
 
 // (the page of `widget` in `v`, kept as it goes from one version to the next)
-fn page_live(v : view::View, m : comma_app_state::AppModel, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, expand : Option[() -> Unit]) -> Unit {
+fn page_live(v : view::View, m : comma_app_state::AppModel, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, expand : Option[() -> Unit], kept_of? : (String) -> DuvKept) -> Unit {
   guard signals::untracked(widget) is Some(w) && w.page is Some(first) else { return }
   // (one taken off stays as it was while it leaves)
   let kept = signals::ref_new(first)
@@ -452,5 +482,5 @@ fn page_live(v : view::View, m : comma_app_state::AppModel, widget : () -> Optio
   }, fn(a, b) { a == b })
   // (a tile's drawings take the Space's colour, Plain's the ink; opened whole it stands outside every Space)
   let themed = fn() -> Bool { size.is_tile() && comma_ui::theme_sample() is Some(_) }
-  ui_widget_live_node(v, m, page, size=fn() { size }, themed~, expand?=expand, widget_id=fn() { match signals::untracked(widget) { Some(w) => w.id; None => "" } })
+  ui_widget_live_node(v, m, page, size=fn() { size }, themed~, expand?=expand, widget_id=fn() { match signals::untracked(widget) { Some(w) => w.id; None => "" } }, kept_of?=kept_of)
 }

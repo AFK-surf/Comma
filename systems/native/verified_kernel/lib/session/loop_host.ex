@@ -25,6 +25,15 @@ defmodule SalixVerifiedKernel.Session.LoopHost do
   @runtime_message_guidance "get_runtime_message is not a tool. The runtime writes these calls to show its own messages. Tool completions also arrive that way without a request. Call wait_for to wait for a running tool, or call end_turn when the work is done."
 
   defp or_else(left, right), do: Data.default(left, right)
+
+  defp non_empty_text(value) when is_binary(value) do
+    if String.valid?(value) and not Data.missing?(value), do: value, else: nil
+  end
+
+  defp non_empty_text(value) when is_atom(value) and not is_nil(value) and not is_boolean(value),
+    do: Atom.to_string(value)
+
+  defp non_empty_text(_value), do: nil
   defp seconds, do: div(Data.integer_value(Effect.observe(:time)), 1000)
 
   defp compact(pairs) do
@@ -521,7 +530,13 @@ defmodule SalixVerifiedKernel.Session.LoopHost do
         {"message_id", id},
         {"content", Round.text_key(spec, "content")},
         {"tool_calls", Enum.map(Data.wrap(calls), &normalize_call/1)},
-        {"model", or_else(meta_field(trace_meta, "model"), Round.text_key(facts, "model"))},
+        {
+          "model",
+          or_else(
+            non_empty_text(Round.text_key(facts, "model")),
+            non_empty_text(meta_field(trace_meta, "model"))
+          )
+        },
         {"profile_id", Round.text_key(facts, "profile_id")},
         {"protocol", Round.text_key(facts, "protocol")},
         {"input_tokens", Map.get(usage, "prompt_tokens")},

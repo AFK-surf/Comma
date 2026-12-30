@@ -134,14 +134,21 @@ pub fn lock(path: &Path) -> Result<Option<File>> {
 /// Writes `text` to `path` whole (a reader never sees half of it).
 pub fn write_whole(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// run/station.json's line, its fields in the Rust station's order (the installer reads it with sed). `handoff` stays 1:
 /// the installer takes any for "SIGUSR2 hands over".
-pub fn station_json(pid: u32, started_at: u64, version: &str) -> String {
-    format!("{{\"pid\":{pid},\"startedAt\":{started_at},\"version\":{},{FLAGS}}}\n", Value::from(version))
+pub fn station_json(pid: u32, started_at: u64, version: &str, engine: &str) -> String {
+    format!("{{\"pid\":{pid},\"startedAt\":{started_at},\"version\":{},{FLAGS},\"engine\":{}}}\n", Value::from(version), Value::from(engine))
 }
 
 /// What the launcher takes: a handover, a drain, the channel asked again. On Unix as signals (SIGUSR2, SIGUSR1, SIGHUP);
@@ -263,6 +270,11 @@ mod tests {
 
     #[test]
     fn station_json_is_one_line_in_the_rust_stations_order() {
-        assert_eq!(station_json(7, 12, "0.1.\"x"), "{\"pid\":7,\"startedAt\":12,\"version\":\"0.1.\\\"x\",\"handoff\":1,\"drain\":1,\"channel\":1}\n");
+        let prefix = r#"{"pid":7,"startedAt":12,"version":"0.1.\"x","handoff":1,"drain":1,"channel":1"#;
+        for engine in ["pion", "node"] {
+            let line = station_json(7, 12, "0.1.\"x", engine);
+            assert_eq!(line, format!("{prefix},\"engine\":\"{engine}\"}}\n"));
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["engine"], engine);
+        }
     }
 }

@@ -286,7 +286,7 @@ int32_t stq_write_file_atomic(const char *path, const uint8_t *buf, int32_t len)
 #else
     snprintf(tmp, tcap, "%s.tmp.%ld.%llu", path, (long)getpid(), (unsigned long long)seq);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) { free(tmp); return 0; }
+    if (fd < 0) { free(tmp); return 0; } /* nosem: c.lang.security.double-free -- #else branch of #ifdef _WIN32; Windows frees are mutually exclusive */
     int32_t written = 0;
     int ok = 1;
     while (written < len) {
@@ -302,7 +302,7 @@ int32_t stq_write_file_atomic(const char *path, const uint8_t *buf, int32_t len)
     if (close(fd) != 0) ok = 0;
     if (ok && rename(tmp, path) != 0) ok = 0;
     if (!ok) unlink(tmp);
-    free(tmp);
+    free(tmp); /* nosem: c.lang.security.double-free -- #else branch of #ifdef _WIN32; early return on fd < 0 prevents double free */
     return ok;
 #endif
 }

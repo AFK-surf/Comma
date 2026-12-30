@@ -159,7 +159,7 @@ test "declarative UI validates public https App Logo URLs, renders them left of 
   }
   let m = comma_app_state::AppModel::new()
   let payload = dm_view("", "{\"type\":\"metric\",\"value\":\"42\"}", more="\"title\":\"App Store\",\"icon\":\"" + good + "\",")
-  let t = du_tile(m, payload, ViewSize::Regular, 220.0, 180.0)
+  let t = du_tile(m, payload, ViewSize::Small, 220.0, 180.0)
   let title_rect = match ux_word_rect(t, "APP STORE") {
     Some(r) => r
     None => match ux_word_rect(t, "App Store") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }

@@ -1040,7 +1040,8 @@ pub fn mermaid_source_runs(source : String) -> Array[text::Run] {
 /// and Copy): the diagram drawn natively (`parse_mermaid`, `layout_mermaid`) and scrolled across where wider than the
 /// block, or its source; a source of a kind not read here shows its source and says so. Copy puts the source on the
 /// clipboard and says Copied for 1,400ms. Read out a figure (a group) named "Mermaid diagram". The node.
-pub fn mermaid_node(parent : view::View, source : String, label~ : String = "Mermaid diagram", loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> view::View {
+pub fn mermaid_node(parent : view::View, source : String, label~ : String = "", loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> view::View {
+  let label = if label == "" { comma_i18n::format(loc, comma_i18n::require_key("markdown_mermaid_diagram"), []) } else { label }
   let d = parse_mermaid(source)
   let too_large = !mermaid_fits(d)
   let readable = d.kind != MermaidKind::Unknown && d.nodes.length() > 0 && !too_large
@@ -1094,7 +1095,7 @@ pub fn mermaid_node(parent : view::View, source : String, label~ : String = "Mer
       if src || !readable {
         let _ = body.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_sm))
         if !readable {
-          let note = if too_large { "This diagram is too large to draw here, so it is shown as its source." } else { "This diagram is shown as its source." }
+          let note = comma_i18n::format(loc, if too_large { comma_i18n::require_key("markdown_mermaid_too_large") } else { comma_i18n::require_key("markdown_mermaid_source_only") }, [])
           let _ = body.box(fn(w : view::View) -> Unit {
             let _ = w.words(view::Live::Is(note), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=note))))
           })

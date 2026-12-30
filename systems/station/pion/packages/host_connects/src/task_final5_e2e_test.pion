@@ -25,21 +25,109 @@ fn sp5c_run_git(w : World, cwd : String, args : Array[String]) -> String {
   }
 }
 
+fn sp5c_copy_dir(w : World, src : String, dst : String) -> Unit {
+  assert(coding_mkdir_p(w, dst) is Ok(()), "mkdir copy dst " + dst)
+  let entries = match fs::read_dir(w, src) {
+    Ok(es) => es
+    Err(e) => panic("read_dir " + src + ": " + e.to_string())
+  }
+  for entry in entries {
+    let sp = coding_join(src, entry.name)
+    let dp = coding_join(dst, entry.name)
+    match entry.kind {
+      fs::FileKind::Dir => sp5c_copy_dir(w, sp, dp)
+      _ => {
+        let data = match fs::read_file(w, sp) {
+          Ok(b) => b
+          Err(e) => panic("read_file " + sp + ": " + e.to_string())
+        }
+        assert(fs::write_file(w, dp, data) is Ok(()), "write_file " + dp)
+      }
+    }
+  }
+}
+
+fn sp5c_is_hex40(s : String) -> Bool {
+  if s.length() != 40 {
+    return false
+  }
+  for i in 0..<40 {
+    let c = s[i]
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn sp5c_ensure_git_template(w : World) -> (String, String, String) {
+  // Scoped per parent_pid and left in temp_dir for read-only reuse across batches in the same runner.
+  let tpl_root = coding_join(fs::temp_dir(w), "pion-sp5c-git-tpl-v1-" + proc::parent_pid(w).to_string())
+  let tpl_bare = coding_join(tpl_root, "bare")
+  let tpl_seed = coding_join(tpl_root, "seed")
+  let ready_path = coding_join(tpl_root, "ready")
+  let lock_dir = coding_join(tpl_root, ".lock")
+  let _ = fs::create_dir_all(w, tpl_root)
+  match fs::read_to_string(w, ready_path) {
+    Ok(raw) => {
+      let sha = raw.trim()
+      if sp5c_is_hex40(sha) {
+        return (tpl_bare, tpl_seed, sha)
+      }
+    }
+    Err(_) => ()
+  }
+  let is_builder = match fs::create_dir(w, lock_dir) {
+    Ok(created) => created
+    Err(_) => false
+  }
+  if is_builder {
+    assert(coding_mkdir_p(w, tpl_bare) is Ok(()), "mkdir tpl bare")
+    assert(coding_mkdir_p(w, tpl_seed) is Ok(()), "mkdir tpl seed")
+    let _ = sp5c_run_git(w, tpl_bare, ["init", "--bare", "-b", "main"])
+    let _ = sp5c_run_git(w, tpl_seed, ["init", "-b", "main"])
+    assert(fs::write_file(w, coding_join(tpl_seed, "README.md"), "hello\n".to_bytes()) is Ok(()), "write tpl README")
+    let _ = sp5c_run_git(w, tpl_seed, ["add", "README.md"])
+    let _ = sp5c_run_git(w, tpl_seed, ["-c", "user.name=Test User", "-c", "user.email=lin@example.com", "commit", "-q", "-m", "initial commit"])
+    let _ = sp5c_run_git(w, tpl_seed, ["push", "-q", tpl_bare, "HEAD:refs/heads/main"])
+    let base_sha = sp5c_run_git(w, tpl_seed, ["rev-parse", "HEAD"])
+    assert(sp5c_is_hex40(base_sha), "invalid tpl base_sha: " + base_sha)
+    let tmp_ready = ready_path + ".tmp"
+    assert(fs::write_file(w, tmp_ready, base_sha.to_bytes()) is Ok(()), "write tpl ready tmp")
+    assert(station_sys::rename(tmp_ready, ready_path), "publish tpl ready")
+    return (tpl_bare, tpl_seed, base_sha)
+  }
+  let deadline = proc::monotonic_ms(w) + 30000L
+  while proc::monotonic_ms(w) < deadline {
+    match fs::read_to_string(w, ready_path) {
+      Ok(raw) => {
+        let sha = raw.trim()
+        if sp5c_is_hex40(sha) {
+          return (tpl_bare, tpl_seed, sha)
+        }
+      }
+      Err(_) => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 10L)
+  }
+  panic("timed out waiting for sp5c git template at " + tpl_root)
+}
+
 fn sp5c_init_bare_remote_with_seed(w : World, root : String) -> (String, String) {
+  let (tpl_bare, tpl_seed, base_sha) = sp5c_ensure_git_template(w)
   let bare = coding_join(root, "remote.git")
   let seed = coding_join(root, "seed")
-  assert(coding_mkdir_p(w, bare) is Ok(()), "mkdir bare")
-  assert(coding_mkdir_p(w, seed) is Ok(()), "mkdir seed")
-  let _ = sp5c_run_git(w, bare, ["init", "--bare", "-b", "main"])
-  let _ = sp5c_run_git(w, seed, ["init", "-b", "main"])
-  let _ = sp5c_run_git(w, seed, ["config", "user.name", "Test User"])
-  let _ = sp5c_run_git(w, seed, ["config", "user.email", "lin@example.com"])
-  assert(fs::write_file(w, coding_join(seed, "README.md"), "hello\n".to_bytes()) is Ok(()), "write README")
-  let _ = sp5c_run_git(w, seed, ["add", "README.md"])
-  let _ = sp5c_run_git(w, seed, ["commit", "-m", "initial commit"])
-  let _ = sp5c_run_git(w, seed, ["remote", "add", "origin", bare])
-  let _ = sp5c_run_git(w, seed, ["push", "-u", "origin", "main"])
-  let base_sha = sp5c_run_git(w, seed, ["rev-parse", "HEAD"])
+  sp5c_copy_dir(w, tpl_bare, bare)
+  sp5c_copy_dir(w, tpl_seed, seed)
+  let cfg_path = coding_join(coding_join(seed, ".git"), "config")
+  let cfg_raw = match fs::read_to_string(w, cfg_path) {
+    Ok(s) => s
+    Err(e) => panic("read seed git config: " + e.to_string())
+  }
+  let bare_url = bare.replace("\\", "/")
+  let cfg_next = cfg_raw + "\n[remote \"origin\"]\n\turl = " + bare_url + "\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+  assert(fs::write_file(w, cfg_path, cfg_next.to_bytes()) is Ok(()), "write seed git config")
   (bare, base_sha)
 }
 
@@ -529,11 +617,9 @@ test "SP-5c P1-2 E2E: formal task.invite(start.repo) auto-creates checkout & cod
   assert(read_coding_pending(w, ws_primary) is None, "coding_pending.json must be removed after coding.json lands")
 
   // Committed + uncommitted + untracked + excluded /uploads/.
-  let _ = sp5c_run_git(w, ws_primary, ["config", "user.name", "Test User"])
-  let _ = sp5c_run_git(w, ws_primary, ["config", "user.email", "lin@example.com"])
   assert(fs::write_file(w, coding_join(ws_primary, "committed.txt"), "line1\nline2\n".to_bytes()) is Ok(()), "write committed")
   let _ = sp5c_run_git(w, ws_primary, ["add", "committed.txt"])
-  let _ = sp5c_run_git(w, ws_primary, ["commit", "-m", "implement prod feature"])
+  let _ = sp5c_run_git(w, ws_primary, ["-c", "user.name=Test User", "-c", "user.email=lin@example.com", "commit", "-q", "-m", "implement prod feature"])
   let commit1 = sp5c_run_git(w, ws_primary, ["rev-parse", "HEAD"])
   assert(commit1 != base_sha, "commit1 should advance HEAD")
 
@@ -734,8 +820,7 @@ test "SP-5c P1-2 E2E: formal task.invite(start.repo) auto-creates checkout & cod
 
   // Now push `future-base` to the local bare remote.
   let seed_dir = coding_join(tmp, "seed")
-  let _ = sp5c_run_git(w, seed_dir, ["checkout", "-b", "future-base"])
-  let _ = sp5c_run_git(w, seed_dir, ["push", "-u", "origin", "future-base"])
+  let _ = sp5c_run_git(w, seed_dir, ["push", "-q", "origin", "HEAD:refs/heads/future-base"])
 
   // Restart runtime with fake Claude CLI recording its `cwd` to `cwd_marker`, and activate a route for `peer`.
   let cwd_marker = coding_join(tmp, "cli_cwd.txt")
@@ -1387,8 +1472,7 @@ test "SP-5c v4 P1-1 & P2-1 E2E: Write-Before-Commit zero ghost session on unwrit
 
   // Push `future-fc` to bare remote, then make `coding_pending.json` unreadable (0000 on POSIX / corrupt JSON on Windows).
   let seed_dir = coding_join(tmp, "seed")
-  let _ = sp5c_run_git(w, seed_dir, ["checkout", "-b", "future-fc"])
-  let _ = sp5c_run_git(w, seed_dir, ["push", "-u", "origin", "future-fc"])
+  let _ = sp5c_run_git(w, seed_dir, ["push", "-q", "origin", "HEAD:refs/heads/future-fc"])
   let pend_path = coding_pending_path(ws_fc)
   let saved_pend = match fs::read_file(w, pend_path) {
     Ok(b) => b
@@ -1772,8 +1856,7 @@ test "SP-5c v5 P1-1 E2E: Write-Once coding_pending.json, rollback unlink on SQLi
   // Drop trigger, push `future-orig`, restart hub, send `task.put` -> recovers and checks out `feat/original`.
   let _ = sp5c_sqlite_exec(w, db1, "DROP TRIGGER test_abort_sess_update;", tmp)
   hub1.stop_and_join()
-  let _ = sp5c_run_git(w, seed_dir, ["checkout", "-b", "future-orig"])
-  let _ = sp5c_run_git(w, seed_dir, ["push", "-u", "origin", "future-orig"])
+  let _ = sp5c_run_git(w, seed_dir, ["push", "-q", "origin", "HEAD:refs/heads/future-orig"])
   let cwd_orig = coding_join(tmp, "cwd_orig.txt")
   let fake_orig = sp5c_write_fake_claude(w, tmp, "Recovered original", test_need_human_about = false, cwd_marker_file = cwd_orig)
   data_hub1.set_test_claude_bin(Some(fake_orig))
@@ -2239,11 +2322,9 @@ test "Gap-PR-1 E2E: non-empty sandbox token enables CodingManager::begin() hosts
     Ok(Some(p)) if p != "" => p
     _ => panic("expected persisted workspace for T-sandbox-coding-ok")
   }
-  let _ = sp5c_run_git(w, ws, ["config", "user.name", "Test User"])
-  let _ = sp5c_run_git(w, ws, ["config", "user.email", "lin@example.com"])
   assert(fs::write_file(w, coding_join(ws, "feature.txt"), "sandbox ok\n".to_bytes()) is Ok(()), "write feature.txt")
   let _ = sp5c_run_git(w, ws, ["add", "feature.txt"])
-  let _ = sp5c_run_git(w, ws, ["commit", "-m", "add sandbox feature"])
+  let _ = sp5c_run_git(w, ws, ["-c", "user.name=Test User", "-c", "user.email=lin@example.com", "commit", "-q", "-m", "add sandbox feature"])
 
   let pr_res = dispatch_request(
     w,

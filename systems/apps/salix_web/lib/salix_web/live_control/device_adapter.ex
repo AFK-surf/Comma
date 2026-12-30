@@ -8,10 +8,26 @@ defmodule SalixWeb.LiveControl.DeviceAdapter do
       result = call(t, "open", opts)
       if match?({:error, _}, result), do: Lease.live_control(t.device_id, :close)
 
-      with {:ok, ack} <- result,
-           do: {:ok, Map.put(t, :device_context, device_context(ack["device_context"]))}
+      with {:ok, ack} <- result do
+        {:ok,
+         Map.merge(t, %{
+           device_context: device_context(ack["device_context"]),
+           platform: if(identifier?(ack["platform"]), do: ack["platform"]),
+           capabilities: capabilities(ack["capabilities"])
+         })}
+      end
     end
   end
+
+  defp identifier?(value), do: is_binary(value) and value =~ ~r/\A[a-z][a-z0-9_]*\z/
+
+  defp capabilities(%{"actions" => actions, "zoom_rect" => zoom})
+       when is_list(actions) and is_boolean(zoom) do
+    if Enum.all?(actions, &identifier?/1),
+      do: %{"actions" => Enum.uniq(actions), "zoom_rect" => zoom}
+  end
+
+  defp capabilities(_), do: nil
 
   @doc false
   def device_context(%{"running_apps" => apps, "display_count" => n} = c)

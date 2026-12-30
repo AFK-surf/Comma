@@ -11,8 +11,8 @@
 // a phone can answer goes to the app: `{"type":"request"}`, `{"type":"cancel"}` and, as each document begins,
 // `{"type":"document"}`, every one under this document's own random id. The app takes the origin and the frame from the
 // web view, never from these words, builds clientDataJSON itself and hands the outcome back to this document alone
-// (`__commaPasskeys.settle`). A page that posts itself only reaches its own requests. A page the app shows no phone
-// dialog for (a popup's) is told so (`__commaPasskeys.unserved`): what it asked goes on as with no bridge.
+// (`__commaPasskeys.settle`). A page that posts itself only reaches its own requests. A page the host does not proxy
+// phone passkeys for is told so (`__commaPasskeys.unserved`): what it asked goes on as with no bridge.
 function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog, bridge) {
   wait = wait || { maxMs: 30000, minMs: 10000 };
   phoneWait = phoneWait || { maxMs: 600000, minMs: 180000 };
@@ -41,7 +41,7 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog, bridge) 
   })();
   // (each request in flight: its settle, and its end as the page leaves)
   const settlers = new Map();
-  // (whether the app answers this page: until it says it does not, as of a popup's page)
+  // (whether the app answers this page: until the host says it does not serve it)
   let served = say !== undefined;
   let lastId = 0;
   const post = (event) => {

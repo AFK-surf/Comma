@@ -33,7 +33,8 @@ defmodule SalixStore.HomeWidgets do
   @uuid_re ~r/^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/
   @widget_client_id_re ~r/^hwg_[A-Za-z0-9_-]{16,36}$/
   @kinds ~w(builtin loop_ui schedule_ui custom_ui)
-  @sizes ~w(regular large)
+  @sizes ~w(small medium large)
+  @full_width_sizes ~w(medium large)
   @phases ~w(working pinned done archived)
   @placement_owners ~w(user agent)
 
@@ -101,8 +102,43 @@ defmodule SalixStore.HomeWidgets do
 
   @type widget_record :: %{optional(String.t()) => term()}
 
+  @target_widget_id_marker_re ~r/(?<![A-Za-z0-9_-])target_widget_id["'`]*\s*[:=：]\s*["'`]?(hwg_[A-Za-z0-9_-]{16,36})(?![A-Za-z0-9_-])["'`]?/iu
+  @widget_id_re ~r/^hwg_[A-Za-z0-9_-]{16,36}$/
+
   @spec max_widgets_per_space() :: pos_integer()
   def max_widgets_per_space, do: @max_widgets_per_space
+
+  @doc false
+  @spec extract_target_widget_ids_from_content(term()) :: [String.t()]
+  def extract_target_widget_ids_from_content(text) when is_binary(text) do
+    if String.contains?(text, "hwg_") do
+      @target_widget_id_marker_re
+      |> Regex.scan(text, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.map(&String.trim/1)
+      |> Enum.filter(&Regex.match?(@widget_id_re, &1))
+      |> Enum.uniq()
+    else
+      []
+    end
+  end
+
+  def extract_target_widget_ids_from_content(blocks) when is_list(blocks) do
+    blocks
+    |> Enum.flat_map(fn
+      block when is_binary(block) ->
+        extract_target_widget_ids_from_content(block)
+
+      %{} = block ->
+        extract_target_widget_ids_from_content(Map.get(block, "text") || Map.get(block, :text))
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq()
+  end
+
+  def extract_target_widget_ids_from_content(_), do: []
 
   @doc """
   Records an immutable, tenant-scoped declarative `DynamicUIView` payload under
@@ -232,7 +268,11 @@ defmodule SalixStore.HomeWidgets do
              "source_conversation_id"
            ),
          {:ok, source_message_id} <-
-           validate_optional_id(attr(pin_attrs, "source_message_id"), "source_message_id") do
+           validate_optional_id(attr(pin_attrs, "source_message_id"), "source_message_id"),
+         {:ok, base_view_rev} <-
+           validate_expected_revision(attr(pin_attrs, "base_view_rev")),
+         {:ok, expected_revision} <-
+           validate_expected_revision(attr(pin_attrs, "expected_revision")) do
       now = now_ms()
       target_phase = if attr(pin_attrs, "phase") == "done", do: "done", else: "pinned"
 
@@ -260,6 +300,12 @@ defmodule SalixStore.HomeWidgets do
 
             existing.phase not in ["working", "pinned"] or existing.kind == "builtin" ->
               Repo.rollback(:not_found)
+
+            is_integer(base_view_rev) and (existing.view_rev || 1) != base_view_rev ->
+              Repo.rollback({:conflict, to_map(existing)})
+
+            is_integer(expected_revision) and existing.revision != expected_revision ->
+              Repo.rollback({:conflict, to_map(existing)})
 
             true ->
               next_title =
@@ -332,21 +378,6 @@ defmodule SalixStore.HomeWidgets do
                   inc: [view_rev: 1]
                 )
 
-              attach_res =
-                attach_sources_in_tx!(
-                  workspace_id,
-                  widget_id,
-                  final_loop_id,
-                  final_schedule_id,
-                  assert_owns?,
-                  now,
-                  explicit_loop?: not is_nil(loop_id) and loop_id != existing.loop_id,
-                  explicit_schedule?:
-                    not is_nil(schedule_id) and schedule_id != existing.schedule_id
-                )
-
-              updated = apply_cleared_sources(updated, attach_res)
-
               detach_loop_id =
                 if is_binary(existing.loop_id) and existing.loop_id != final_loop_id,
                   do: existing.loop_id,
@@ -357,14 +388,24 @@ defmodule SalixStore.HomeWidgets do
                   do: existing.schedule_id,
                   else: nil
 
-              detach_res =
-                detach_sources_in_tx!(
+              {attach_res, detach_res} =
+                reconcile_sources_in_tx!(
                   workspace_id,
                   widget_id,
-                  detach_loop_id,
-                  detach_schedule_id,
-                  now
+                  final_loop_id,
+                  final_schedule_id,
+                  assert_owns?,
+                  now,
+                  explicit_loop?: not is_nil(loop_id),
+                  explicit_schedule?: not is_nil(schedule_id),
+                  loop_changed?: not is_nil(loop_id) and final_loop_id != existing.loop_id,
+                  schedule_changed?:
+                    not is_nil(schedule_id) and final_schedule_id != existing.schedule_id,
+                  detach_loop_id: detach_loop_id,
+                  detach_schedule_id: detach_schedule_id
                 )
+
+              updated = apply_cleared_sources(updated, attach_res)
 
               {:updated, updated, attach_res, detach_res}
           end
@@ -412,7 +453,7 @@ defmodule SalixStore.HomeWidgets do
 
     with {:ok, validated_space_name} <-
            validate_pin_space_name(requested_space_id, requested_space_name),
-         {:ok, size} <- validate_size(attr(pin_attrs, "size") || "regular"),
+         {:ok, size} <- validate_size(attr(pin_attrs, "size") || "small"),
          {:ok, icon} <- validate_optional_icon(attr(pin_attrs, "icon")),
          {:ok, loop_id} <- validate_optional_id(attr(pin_attrs, "loop_id"), "loop_id"),
          {:ok, schedule_id} <- validate_optional_id(attr(pin_attrs, "schedule_id"), "schedule_id"),
@@ -492,28 +533,36 @@ defmodule SalixStore.HomeWidgets do
                   inc: [view_rev: 1]
                 )
 
-              attach_res =
-                attach_sources_in_tx!(
-                  workspace_id,
-                  existing.id,
-                  loop_id || existing.loop_id,
-                  final_schedule_id,
-                  assert_owns?,
-                  now,
-                  explicit_loop?: not is_nil(loop_id) and loop_id != existing.loop_id,
-                  explicit_schedule?:
-                    not is_nil(schedule_id) and schedule_id != existing.schedule_id
-                )
+              final_loop_id = loop_id || existing.loop_id
 
-              updated = apply_cleared_sources(updated, attach_res)
+              detach_loop_id =
+                if is_binary(existing.loop_id) and existing.loop_id != final_loop_id,
+                  do: existing.loop_id,
+                  else: nil
 
               detach_schedule_id =
                 if is_binary(existing.schedule_id) and existing.schedule_id != final_schedule_id,
                   do: existing.schedule_id,
                   else: nil
 
-              detach_res =
-                detach_sources_in_tx!(workspace_id, existing.id, nil, detach_schedule_id, now)
+              {attach_res, detach_res} =
+                reconcile_sources_in_tx!(
+                  workspace_id,
+                  existing.id,
+                  final_loop_id,
+                  final_schedule_id,
+                  assert_owns?,
+                  now,
+                  explicit_loop?: not is_nil(loop_id),
+                  explicit_schedule?: not is_nil(schedule_id),
+                  loop_changed?: not is_nil(loop_id) and final_loop_id != existing.loop_id,
+                  schedule_changed?:
+                    not is_nil(schedule_id) and final_schedule_id != existing.schedule_id,
+                  detach_loop_id: detach_loop_id,
+                  detach_schedule_id: detach_schedule_id
+                )
+
+              updated = apply_cleared_sources(updated, attach_res)
 
               {:updated, updated, created_space, attach_res, detach_res, []}
 
@@ -855,7 +904,9 @@ defmodule SalixStore.HomeWidgets do
             (
               SELECT jsonb_agg(dl.conv_id)
               FROM (
-                SELECT DISTINCT COALESCE(l.task_conversation_id, w.source_conversation_id) AS conv_id
+                SELECT
+                  COALESCE(l.task_conversation_id, w.source_conversation_id) AS conv_id,
+                  MAX(COALESCE(w.archived_at, w.updated_at)) AS latest_ts
                 FROM home_widgets w
                 LEFT JOIN agent_loops l
                   ON l.group_id = w.workspace_id AND l.id = w.loop_id
@@ -864,6 +915,8 @@ defmodule SalixStore.HomeWidgets do
                   AND (w.loop_id IS NOT NULL OR w.schedule_id IS NOT NULL OR w.kind IN ('loop_ui', 'schedule_ui'))
                   AND COALESCE(l.task_conversation_id, w.source_conversation_id) IS NOT NULL
                   AND COALESCE(l.task_conversation_id, w.source_conversation_id) <> ''
+                GROUP BY COALESCE(l.task_conversation_id, w.source_conversation_id)
+                ORDER BY latest_ts DESC, conv_id ASC
                 LIMIT 256
               ) dl
             ),
@@ -1008,7 +1061,7 @@ defmodule SalixStore.HomeWidgets do
         "workspace_id" => ws_id,
         "space_id" => space_id,
         "kind" => normalized_kind,
-        "size" => size,
+        "size" => normalize_size(size),
         "sort_order" => sort_order,
         "col" => col || 0,
         "title" => title,
@@ -1136,7 +1189,7 @@ defmodule SalixStore.HomeWidgets do
            validate_kind(
              attr(attrs, "kind") || if(phase == "working", do: "custom_ui", else: nil)
            ),
-         {:ok, size} <- validate_size(attr(attrs, "size") || "regular"),
+         {:ok, size} <- validate_size(attr(attrs, "size") || "small"),
          {:ok, explicit_col} <- validate_optional_col(attr(attrs, "col")),
          {:ok, explicit_sort_order} <- validate_optional_sort_order(attr(attrs, "sort_order")),
          {:ok, placement_owner} <-
@@ -1527,7 +1580,11 @@ defmodule SalixStore.HomeWidgets do
            if(is_nil(attr(attrs, "state_json")),
              do: {:ok, nil},
              else: validate_state_json(attr(attrs, "state_json"))
-           ) do
+           ),
+         {:ok, base_view_rev} <-
+           validate_expected_revision(attr(attrs, "base_view_rev")),
+         {:ok, expected_revision} <-
+           validate_expected_revision(attr(attrs, "expected_revision")) do
       now = now_ms()
       target_phase = if attr(attrs, "phase") == "done", do: "done", else: "pinned"
 
@@ -1554,6 +1611,12 @@ defmodule SalixStore.HomeWidgets do
 
             existing.phase not in ["working", "pinned"] or existing.kind == "builtin" ->
               Repo.rollback(:not_found)
+
+            is_integer(base_view_rev) and (existing.view_rev || 1) != base_view_rev ->
+              Repo.rollback({:conflict, to_map(existing)})
+
+            is_integer(expected_revision) and existing.revision != expected_revision ->
+              Repo.rollback({:conflict, to_map(existing)})
 
             true ->
               next_title =
@@ -1650,21 +1713,6 @@ defmodule SalixStore.HomeWidgets do
 
               assert_owns? = attr(attrs, "owns_source") == true
 
-              attach_res =
-                attach_sources_in_tx!(
-                  workspace_id,
-                  widget_id,
-                  final_loop_id,
-                  final_schedule_id,
-                  assert_owns?,
-                  now,
-                  explicit_loop?: not is_nil(loop_id) and loop_id != existing.loop_id,
-                  explicit_schedule?:
-                    not is_nil(schedule_id) and schedule_id != existing.schedule_id
-                )
-
-              updated = apply_cleared_sources(updated, attach_res)
-
               detach_loop_id =
                 if is_binary(existing.loop_id) and existing.loop_id != final_loop_id,
                   do: existing.loop_id,
@@ -1675,14 +1723,24 @@ defmodule SalixStore.HomeWidgets do
                   do: existing.schedule_id,
                   else: nil
 
-              detach_res =
-                detach_sources_in_tx!(
+              {attach_res, detach_res} =
+                reconcile_sources_in_tx!(
                   workspace_id,
                   widget_id,
-                  detach_loop_id,
-                  detach_schedule_id,
-                  now
+                  final_loop_id,
+                  final_schedule_id,
+                  assert_owns?,
+                  now,
+                  explicit_loop?: not is_nil(loop_id),
+                  explicit_schedule?: not is_nil(schedule_id),
+                  loop_changed?: not is_nil(loop_id) and final_loop_id != existing.loop_id,
+                  schedule_changed?:
+                    not is_nil(schedule_id) and final_schedule_id != existing.schedule_id,
+                  detach_loop_id: detach_loop_id,
+                  detach_schedule_id: detach_schedule_id
                 )
+
+              updated = apply_cleared_sources(updated, attach_res)
 
               {:updated, updated, attach_res, detach_res}
           end
@@ -1740,7 +1798,8 @@ defmodule SalixStore.HomeWidgets do
   - `base_view_rev`: fences content updates (`ui_ref`/`ui_payload`) against stale `view_rev`
     without colliding with Placement-only changes (spec §11.4).
   """
-  @spec update(String.t(), String.t(), map()) :: {:ok, widget_record()} | {:error, term()}
+  @spec update(String.t(), String.t(), map()) ::
+          {:ok, widget_record()} | {:error, term()}
   def update(workspace_id, widget_id, attrs)
       when is_binary(workspace_id) and workspace_id != "" and is_binary(widget_id) and
              widget_id != "" and is_map(attrs) do
@@ -1899,30 +1958,6 @@ defmodule SalixStore.HomeWidgets do
 
               assert_owns? = attr(attrs, "owns_source") == true
 
-              attach_res =
-                if source_changed? or assert_owns? do
-                  attach_sources_in_tx!(
-                    workspace_id,
-                    widget_id,
-                    final_loop_id,
-                    final_schedule_id,
-                    assert_owns?,
-                    now,
-                    explicit_loop?: Keyword.has_key?(updates, :loop_id),
-                    explicit_schedule?: Keyword.has_key?(updates, :schedule_id)
-                  )
-                else
-                  %{
-                    adopt_agent_id: nil,
-                    source_resume_error: nil,
-                    source_missing: false,
-                    cleared_loop?: false,
-                    cleared_schedule?: false
-                  }
-                end
-
-              row = apply_cleared_sources(row, attach_res)
-
               detach_loop_id =
                 if is_binary(existing.loop_id) and existing.loop_id != final_loop_id,
                   do: existing.loop_id,
@@ -1933,14 +1968,27 @@ defmodule SalixStore.HomeWidgets do
                   do: existing.schedule_id,
                   else: nil
 
-              detach_res =
-                detach_sources_in_tx!(
+              {attach_res, detach_res} =
+                reconcile_sources_in_tx!(
                   workspace_id,
                   widget_id,
-                  detach_loop_id,
-                  detach_schedule_id,
-                  now
+                  final_loop_id,
+                  final_schedule_id,
+                  assert_owns?,
+                  now,
+                  run_attach?: source_changed? or assert_owns?,
+                  explicit_loop?: Keyword.has_key?(updates, :loop_id),
+                  explicit_schedule?: Keyword.has_key?(updates, :schedule_id),
+                  loop_changed?:
+                    Keyword.has_key?(updates, :loop_id) and final_loop_id != existing.loop_id,
+                  schedule_changed?:
+                    Keyword.has_key?(updates, :schedule_id) and
+                      final_schedule_id != existing.schedule_id,
+                  detach_loop_id: detach_loop_id,
+                  detach_schedule_id: detach_schedule_id
                 )
+
+              row = apply_cleared_sources(row, attach_res)
 
               {row, shifted_rows, attach_res, detach_res}
           end
@@ -1993,6 +2041,1006 @@ defmodule SalixStore.HomeWidgets do
   end
 
   def update(_workspace_id, _widget_id, _attrs), do: {:error, :invalid_arguments}
+
+  @doc """
+  Atomically creates/updates/restarts a Loop via `loop_op_fun` and reconciles
+  HomeWidget bindings in a single Postgres transaction under the strict global
+  lock order:
+  `HomeSpaces.lock_workspace!` -> `pg_advisory_xact_lock("agent_loops:" <> workspace_id)`
+  -> `agent_loops FOR UPDATE`.
+
+  - When `target_widget_id` is given: refuses missing, archived, builtin,
+    active-schedule-bound, manually-paused, or independently-bound widgets
+    before executing `loop_op_fun` (zero orphan Loop rows on failure).
+    When replacing an owned Loop (`allow_replace_owned: true`):
+    if zero remaining active widgets reference the old Loop, ends it in-tx;
+    if shared widgets still reference it, transfers `owned_by_widget_id` to the
+    first remaining active widget (`created_at ASC, id ASC`).
+  - When restarting an ended Loop (`{new_loop, old_ended_id}`):
+    - `detach_widget: true` clears `loop_id` (and matching `source_conversation_id`)
+      on active widgets referencing `old_ended_id`.
+    - Cross-widget rebind (`target_widget_id` has `loop_id != old_ended_id`)
+      clears old widgets referencing `old_ended_id` instead of migrating them.
+    - In-place / standalone restart migrates active widgets referencing
+      `old_ended_id` to `new_loop["id"]`.
+  """
+  @spec bind_or_restart_loop(String.t(), String.t() | nil, (-> term()), keyword()) ::
+          {:ok,
+           %{
+             loop: map(),
+             widget: widget_record() | nil,
+             ended_old_loop: map() | nil
+           }}
+          | {:error, term()}
+  def bind_or_restart_loop(workspace_id, target_widget_id, loop_op_fun, opts \\ [])
+      when is_binary(workspace_id) and workspace_id != "" and
+             (is_nil(target_widget_id) or
+                (is_binary(target_widget_id) and target_widget_id != "")) and
+             is_function(loop_op_fun, 0) and is_list(opts) do
+    now = Keyword.get(opts, :now) || now_ms()
+    task_conv_id = Keyword.get(opts, :task_conversation_id)
+    allow_replace_owned = Keyword.get(opts, :allow_replace_owned, false)
+    detach_widget? = Keyword.get(opts, :detach_widget, false)
+
+    result =
+      Repo.transaction(fn ->
+        HomeSpaces.lock_workspace!(workspace_id, now)
+
+        widget =
+          if is_binary(target_widget_id) do
+            w =
+              Repo.one(
+                from(w in Row,
+                  where: w.workspace_id == ^workspace_id and w.id == ^target_widget_id,
+                  limit: 1
+                )
+              )
+
+            cond do
+              is_nil(w) ->
+                Repo.rollback(:not_found)
+
+              not is_nil(w.archived_at) or w.phase == "archived" ->
+                Repo.rollback(:widget_archived)
+
+              w.kind == "builtin" ->
+                Repo.rollback(
+                  {:invalid_field, "target_widget_id", "cannot bind a loop to a builtin widget"}
+                )
+
+              true ->
+                w
+            end
+          else
+            nil
+          end
+
+        Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [
+          "agent_loops:" <> workspace_id
+        ])
+
+        {replaceable_old_loop, clear_dead_schedule?} =
+          if not is_nil(widget) do
+            old_loop =
+              if is_binary(widget.loop_id) and widget.loop_id != "" do
+                Repo.one(
+                  from(l in Loops.Row,
+                    where: l.id == ^widget.loop_id and l.group_id == ^workspace_id,
+                    lock: "FOR UPDATE"
+                  )
+                )
+              else
+                nil
+              end
+
+            same_task_live_loop? =
+              match?(
+                %Loops.Row{status: status} when status in ["pending", "active", "paused"],
+                old_loop
+              ) and
+                is_binary(task_conv_id) and task_conv_id != "" and
+                old_loop.task_conversation_id == task_conv_id
+
+            has_sched? = is_binary(widget.schedule_id) and widget.schedule_id != ""
+            live_sched? = has_sched? and live_schedule_exists?(widget.schedule_id)
+
+            if not same_task_live_loop? and live_sched? do
+              Repo.rollback(:already_bound)
+            end
+
+            replaceable =
+              case old_loop do
+                %Loops.Row{status: status} = existing_loop
+                when status in ["pending", "active", "paused"] ->
+                  owned_by_widget? =
+                    is_map(existing_loop.config) and
+                      existing_loop.config["owned_by_widget_id"] == target_widget_id
+
+                  manually_paused? =
+                    status == "paused" and existing_loop.paused_by in ["user", "admin"]
+
+                  replaceable_by_policy? = allow_replace_owned == true and not manually_paused?
+
+                  cond do
+                    same_task_live_loop? -> nil
+                    owned_by_widget? and replaceable_by_policy? -> existing_loop
+                    true -> Repo.rollback(:already_bound)
+                  end
+
+                _ ->
+                  nil
+              end
+
+            {replaceable, has_sched? and not live_sched?}
+          else
+            {nil, false}
+          end
+
+        {new_loop, old_ended_id, old_owner_widget_id} =
+          case loop_op_fun.() do
+            %{
+              loop: %{} = loop_rec,
+              old_ended_id: ended_id,
+              old_owner_widget_id: old_owner
+            } ->
+              {loop_rec, ended_id, old_owner}
+
+            %{} = loop_rec ->
+              {loop_rec, nil, nil}
+
+            {:error, reason} ->
+              Repo.rollback(reason)
+          end
+
+        new_loop_id = new_loop["id"]
+
+        loop_conv_id =
+          if is_binary(new_loop["task_conversation_id"]) and
+               new_loop["task_conversation_id"] != "",
+             do: new_loop["task_conversation_id"],
+             else: nil
+
+        restarted? =
+          is_binary(old_ended_id) and old_ended_id != "" and old_ended_id != new_loop_id
+
+        {final_new_loop, updated_widget, broadcast_rows} =
+          if not is_nil(widget) do
+            effective_schedule_id = if(clear_dead_schedule?, do: nil, else: widget.schedule_id)
+
+            next_kind =
+              promote_bound_kind(
+                widget.kind,
+                new_loop_id,
+                effective_schedule_id,
+                has_declarative_ui?(widget.ui_ref, widget.ui_payload)
+              )
+
+            cross_widget_rebind? = restarted? and widget.loop_id != old_ended_id
+
+            in_place_restart? =
+              restarted? and widget.loop_id == old_ended_id and not detach_widget?
+
+            {sibling_migrate_ids, clear_old_ids} =
+              cond do
+                in_place_restart? ->
+                  workspace_id
+                  |> active_widgets_for_loop_ordered(old_ended_id, target_widget_id)
+                  |> split_widgets_by_live_schedule()
+
+                cross_widget_rebind? ->
+                  ids =
+                    workspace_id
+                    |> active_widgets_for_loop_ordered(old_ended_id, target_widget_id)
+                    |> Enum.map(&elem(&1, 0))
+
+                  {[], ids}
+
+                true ->
+                  {[], []}
+              end
+
+            widget_changed? =
+              widget.loop_id != new_loop_id or
+                clear_dead_schedule? or
+                next_kind != widget.kind or
+                (is_binary(loop_conv_id) and widget.source_conversation_id != loop_conv_id)
+
+            rev =
+              if widget_changed? or sibling_migrate_ids != [] or clear_old_ids != [] do
+                HomeSpaces.bump_workspace_revision!(workspace_id, now)
+              else
+                widget.revision
+              end
+
+            next_widget =
+              if widget_changed? do
+                set_fields =
+                  [loop_id: new_loop_id, revision: rev, updated_at: now] ++
+                    if(clear_dead_schedule?, do: [schedule_id: nil], else: []) ++
+                    if(next_kind != widget.kind, do: [kind: next_kind], else: []) ++
+                    if(is_binary(loop_conv_id),
+                      do: [source_conversation_id: loop_conv_id],
+                      else: []
+                    )
+
+                {_count, [row]} =
+                  Repo.update_all(
+                    from(w in Row,
+                      where: w.workspace_id == ^workspace_id and w.id == ^target_widget_id,
+                      select: w
+                    ),
+                    set: set_fields
+                  )
+
+                row
+              else
+                widget
+              end
+
+            migrated_rows =
+              migrate_widgets_to_loop_in_tx(
+                workspace_id,
+                sibling_migrate_ids,
+                new_loop_id,
+                loop_conv_id,
+                rev,
+                now
+              )
+
+            cleared_rows =
+              clear_widgets_loop_in_tx(workspace_id, clear_old_ids, loop_conv_id, rev, now)
+
+            rows_to_broadcast =
+              if(widget_changed?, do: [next_widget], else: []) ++ migrated_rows ++ cleared_rows
+
+            {new_loop, next_widget, rows_to_broadcast}
+          else
+            cond do
+              not restarted? ->
+                {new_loop, nil, []}
+
+              detach_widget? ->
+                affected_ids =
+                  workspace_id
+                  |> active_widgets_for_loop_ordered(old_ended_id)
+                  |> Enum.map(&elem(&1, 0))
+
+                rows_to_broadcast =
+                  if affected_ids != [] do
+                    rev = HomeSpaces.bump_workspace_revision!(workspace_id, now)
+                    clear_widgets_loop_in_tx(workspace_id, affected_ids, loop_conv_id, rev, now)
+                  else
+                    []
+                  end
+
+                {new_loop, nil, rows_to_broadcast}
+
+              true ->
+                {remaining_active, skipped_with_live_sched} =
+                  workspace_id
+                  |> active_widgets_for_loop_ordered(old_ended_id)
+                  |> split_widgets_by_live_schedule()
+
+                rows_to_broadcast =
+                  if remaining_active != [] or skipped_with_live_sched != [] do
+                    rev = HomeSpaces.bump_workspace_revision!(workspace_id, now)
+
+                    migrated =
+                      migrate_widgets_to_loop_in_tx(
+                        workspace_id,
+                        remaining_active,
+                        new_loop_id,
+                        loop_conv_id,
+                        rev,
+                        now
+                      )
+
+                    cleared =
+                      clear_widgets_loop_in_tx(
+                        workspace_id,
+                        skipped_with_live_sched,
+                        loop_conv_id,
+                        rev,
+                        now
+                      )
+
+                    migrated ++ cleared
+                  else
+                    []
+                  end
+
+                stamped_loop =
+                  if is_binary(old_owner_widget_id) and old_owner_widget_id != "" do
+                    next_owner =
+                      cond do
+                        old_owner_widget_id in remaining_active -> old_owner_widget_id
+                        match?([_ | _], remaining_active) -> hd(remaining_active)
+                        true -> nil
+                      end
+
+                    if is_binary(next_owner) do
+                      stamp_loop_owner_in_tx!(
+                        workspace_id,
+                        new_loop,
+                        next_owner,
+                        now
+                      )
+                    else
+                      new_loop
+                    end
+                  else
+                    new_loop
+                  end
+
+                {stamped_loop, nil, rows_to_broadcast}
+            end
+          end
+
+        ended_old_loop =
+          if not is_nil(replaceable_old_loop) and replaceable_old_loop.id != new_loop_id do
+            remaining_widget_ids =
+              workspace_id
+              |> active_widgets_for_loop_ordered(replaceable_old_loop.id)
+              |> Enum.map(&elem(&1, 0))
+
+            case remaining_widget_ids do
+              [] ->
+                end_loop_row_in_tx!(workspace_id, replaceable_old_loop, "replaced", now)
+
+              [next_owner_widget_id | _] ->
+                transfer_loop_owner_in_tx!(
+                  workspace_id,
+                  replaceable_old_loop,
+                  target_widget_id,
+                  next_owner_widget_id,
+                  now
+                )
+
+                nil
+            end
+          else
+            nil
+          end
+
+        {final_new_loop, updated_widget, broadcast_rows, ended_old_loop}
+      end)
+
+    case result do
+      {:ok, {final_new_loop, updated_widget, broadcast_rows, ended_old_loop}} ->
+        updated_map =
+          if updated_widget,
+            do: enrich_widget_for_broadcast(workspace_id, updated_widget),
+            else: nil
+
+        Enum.each(broadcast_rows, fn row ->
+          record =
+            if updated_map && row.id == updated_map["id"],
+              do: updated_map,
+              else: enrich_widget_for_broadcast(workspace_id, row)
+
+          HomeEvents.broadcast(workspace_id, "widget.updated", %{
+            "widget" => record,
+            "widget_id" => record["id"],
+            "space_id" => record["space_id"],
+            "revision" => record["revision"]
+          })
+        end)
+
+        {:ok,
+         %{
+           loop: final_new_loop,
+           widget: updated_map,
+           ended_old_loop: ended_old_loop
+         }}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  defp stamp_loop_owner_in_tx!(
+         workspace_id,
+         %{"id" => loop_id} = loop_record,
+         owner_widget_id,
+         now
+       ) do
+    next_cfg =
+      (loop_record["config"] || %{})
+      |> Map.put("owned_by_widget_id", owner_widget_id)
+      |> Map.put("owned_by_workspace_id", workspace_id)
+
+    {1, [updated_row]} =
+      Repo.update_all(
+        from(l in Loops.Row,
+          where: l.id == ^loop_id and l.group_id == ^workspace_id,
+          select: l
+        ),
+        set: [config: next_cfg, updated_at: now]
+      )
+
+    Loops.to_record(updated_row)
+  end
+
+  defp transfer_loop_owner_in_tx!(
+         workspace_id,
+         %Loops.Row{} = loop_row,
+         from_widget_id,
+         next_owner_widget_id,
+         now
+       ) do
+    old_cfg = loop_row.config || %{}
+
+    if old_cfg["owned_by_widget_id"] == from_widget_id do
+      next_cfg =
+        old_cfg
+        |> Map.put("owned_by_widget_id", next_owner_widget_id)
+        |> Map.put("owned_by_workspace_id", workspace_id)
+
+      Repo.update_all(
+        from(l in Loops.Row,
+          where: l.id == ^loop_row.id and l.group_id == ^workspace_id
+        ),
+        set: [config: next_cfg, updated_at: now]
+      )
+    end
+  end
+
+  defp transfer_schedule_owner_in_tx!(
+         workspace_id,
+         %Schedules.Row{} = sched_row,
+         from_widget_id,
+         next_owner_widget_id,
+         now
+       ) do
+    existing_attrs = sched_row.attrs || %{}
+
+    if existing_attrs["owned_by_widget_id"] == from_widget_id do
+      next_attrs =
+        existing_attrs
+        |> Map.put("owned_by_widget_id", next_owner_widget_id)
+        |> Map.put("owned_by_workspace_id", workspace_id)
+
+      Repo.update_all(
+        from(s in Schedules.Row, where: s.id == ^sched_row.id),
+        set: [attrs: next_attrs, updated_at: now]
+      )
+    end
+  end
+
+  defp active_widgets_for_loop_ordered(workspace_id, loop_id, exclude_widget_id \\ nil) do
+    base =
+      from(w in Row,
+        where:
+          w.workspace_id == ^workspace_id and w.loop_id == ^loop_id and
+            is_nil(w.archived_at) and w.phase != "archived",
+        order_by: [asc: w.created_at, asc: w.id],
+        select: {w.id, w.schedule_id}
+      )
+
+    query =
+      if is_binary(exclude_widget_id),
+        do: from(w in base, where: w.id != ^exclude_widget_id),
+        else: base
+
+    Repo.all(query)
+  end
+
+  defp split_widgets_by_live_schedule(widget_rows) do
+    sched_ids =
+      widget_rows
+      |> Enum.map(&elem(&1, 1))
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    live_sched_ids =
+      if sched_ids == [] do
+        MapSet.new()
+      else
+        from(s in Schedules.Row,
+          where: s.id in ^sched_ids and s.status in ["active", "paused"],
+          select: s.id
+        )
+        |> Repo.all()
+        |> MapSet.new()
+      end
+
+    {skipped, migratable} =
+      Enum.split_with(widget_rows, fn {_id, sched_id} ->
+        is_binary(sched_id) and MapSet.member?(live_sched_ids, sched_id)
+      end)
+
+    {Enum.map(migratable, &elem(&1, 0)), Enum.map(skipped, &elem(&1, 0))}
+  end
+
+  defp active_widget_ids_for_schedule_ordered(workspace_id, schedule_id) do
+    from(w in Row,
+      where:
+        w.workspace_id == ^workspace_id and w.schedule_id == ^schedule_id and
+          is_nil(w.archived_at) and w.phase != "archived",
+      order_by: [asc: w.created_at, asc: w.id],
+      select: w.id
+    )
+    |> Repo.all()
+  end
+
+  defp migrate_widgets_to_loop_in_tx(_workspace_id, [], _new_loop_id, _loop_conv_id, _rev, _now),
+    do: []
+
+  defp migrate_widgets_to_loop_in_tx(workspace_id, ids, new_loop_id, loop_conv_id, rev, now) do
+    {_count, rows} =
+      Repo.update_all(
+        from(w in Row,
+          where: w.workspace_id == ^workspace_id and w.id in ^ids,
+          select: w
+        ),
+        set:
+          [loop_id: new_loop_id, revision: rev, updated_at: now] ++
+            if(is_binary(loop_conv_id),
+              do: [source_conversation_id: loop_conv_id],
+              else: []
+            )
+      )
+
+    rows
+  end
+
+  defp clear_widgets_loop_in_tx(_workspace_id, [], _loop_conv_id, _rev, _now), do: []
+
+  defp clear_widgets_loop_in_tx(workspace_id, ids, loop_conv_id, rev, now) do
+    if is_binary(loop_conv_id) and loop_conv_id != "" do
+      {_count, rows} =
+        Repo.update_all(
+          from(w in Row,
+            where: w.workspace_id == ^workspace_id and w.id in ^ids,
+            update: [
+              set: [
+                loop_id: nil,
+                source_conversation_id:
+                  fragment(
+                    "CASE WHEN ? = ? THEN NULL ELSE ? END",
+                    w.source_conversation_id,
+                    ^loop_conv_id,
+                    w.source_conversation_id
+                  ),
+                revision: ^rev,
+                updated_at: ^now
+              ]
+            ],
+            select: w
+          ),
+          []
+        )
+
+      rows
+    else
+      {_count, rows} =
+        Repo.update_all(
+          from(w in Row,
+            where: w.workspace_id == ^workspace_id and w.id in ^ids,
+            select: w
+          ),
+          set: [loop_id: nil, revision: rev, updated_at: now]
+        )
+
+      rows
+    end
+  end
+
+  defp end_loop_row_in_tx!(workspace_id, %Loops.Row{} = row, ended_reason, now) do
+    settle? = is_binary(row.task_conversation_id)
+
+    {1, [ended_row]} =
+      Repo.update_all(
+        from(l in Loops.Row,
+          where: l.id == ^row.id and l.group_id == ^workspace_id,
+          select: l
+        ),
+        set: [
+          status: "ended",
+          paused_by: nil,
+          ended_at: now,
+          ended_reason: ended_reason,
+          next_run_at: nil,
+          object_id: nil,
+          task_settle_pending: settle?,
+          updated_at: now
+        ]
+      )
+
+    Loops.to_record(ended_row)
+  end
+
+  defp live_schedule_exists?(schedule_id) when is_binary(schedule_id) and schedule_id != "" do
+    from(s in Schedules.Row,
+      where: s.id == ^schedule_id and s.status in ["active", "paused"],
+      limit: 1
+    )
+    |> Repo.exists?()
+  end
+
+  defp live_schedule_exists?(_schedule_id), do: false
+
+  @doc """
+  Atomically creates (or read-only deduplicates) a widget-owned Schedule and
+  binds it to `widget_id` in a single Postgres transaction under lock order
+  `HomeSpaces.lock_workspace!` -> `agent_loops` advisory lock (when checking an
+  existing loop) -> `schedules FOR UPDATE` (ascending ID order).
+
+  - Refuses missing, archived, builtin, or pending/active/paused-loop-bound
+    widgets before inserting any row; clears any stale ended `loop_id` pointer
+    atomically when taking over the widget.
+  - On dedupe collision (`sched_record["id"]` already exists): strictly read-only;
+    verifies owner (`agent_id` + `session_id`), target ownership
+    (`owned_by_widget_id == widget_id`), active binding (`w.schedule_id == existing.id`),
+    `existing.status == "active"`, and core spec (`prompt`, `interval_minutes`,
+    `cron`, `timezone`); never resumes or mutates the existing Schedule or widget.
+  - On new insert: rejects any already-bound active or paused Schedule
+    (`:already_bound`) unless `opts[:replace_schedule_id]` explicitly matches
+    `existing_bound.id` and `existing_bound` is exclusively owned by `widget_id`;
+    deletes the replaced Schedule when zero remaining active widgets reference it,
+    or transfers `owned_by_widget_id` to the earliest remaining active sharer.
+  """
+  @spec bind_new_schedule(String.t(), String.t(), map(), integer(), keyword()) ::
+          {:ok, {:created, map(), widget_record()}}
+          | {:ok, {:deduplicated, map(), nil}}
+          | {:error, term()}
+  def bind_new_schedule(
+        workspace_id,
+        widget_id,
+        %{"id" => sched_id} = sched_record,
+        next_fire_at,
+        opts \\ []
+      )
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(widget_id) and
+             widget_id != "" and is_binary(sched_id) and sched_id != "" and
+             is_integer(next_fire_at) and is_list(opts) do
+    now = Keyword.get(opts, :now) || now_ms()
+    replace_schedule_id = Keyword.get(opts, :replace_schedule_id)
+    expected_widget_revision = Keyword.get(opts, :expected_widget_revision)
+
+    result =
+      Repo.transaction(fn ->
+        HomeSpaces.lock_workspace!(workspace_id, now)
+
+        widget =
+          Repo.one(
+            from(w in Row,
+              where: w.workspace_id == ^workspace_id and w.id == ^widget_id,
+              limit: 1
+            )
+          )
+
+        cond do
+          is_nil(widget) ->
+            Repo.rollback(:not_found)
+
+          not is_nil(widget.archived_at) or widget.phase == "archived" ->
+            Repo.rollback(:widget_archived)
+
+          widget.kind == "builtin" ->
+            Repo.rollback(
+              {:invalid_field, "target_widget_id", "cannot bind a schedule to a builtin widget"}
+            )
+
+          true ->
+            :ok
+        end
+
+        {clear_dead_loop?, dead_loop_conv_id} =
+          if is_binary(widget.loop_id) and widget.loop_id != "" do
+            Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [
+              "agent_loops:" <> workspace_id
+            ])
+
+            case Repo.one(
+                   from(l in Loops.Row,
+                     where: l.id == ^widget.loop_id and l.group_id == ^workspace_id,
+                     limit: 1
+                   )
+                 ) do
+              %Loops.Row{status: status} when status in ["pending", "active", "paused"] ->
+                Repo.rollback(:already_bound)
+
+              %Loops.Row{task_conversation_id: conv_id} ->
+                {true, conv_id}
+
+              nil ->
+                {true, nil}
+            end
+          else
+            {false, nil}
+          end
+
+        ids_to_lock =
+          [sched_id, widget.schedule_id]
+          |> Enum.filter(&(is_binary(&1) and &1 != ""))
+          |> Enum.uniq()
+          |> Enum.sort()
+
+        locked_by_id =
+          from(s in Schedules.Row,
+            where: s.id in ^ids_to_lock,
+            order_by: [asc: s.id],
+            lock: "FOR UPDATE"
+          )
+          |> Repo.all()
+          |> Map.new(&{&1.id, &1})
+
+        existing_by_id = Map.get(locked_by_id, sched_id)
+
+        existing_bound =
+          if is_binary(widget.schedule_id) and widget.schedule_id != "",
+            do: Map.get(locked_by_id, widget.schedule_id),
+            else: nil
+
+        case existing_by_id do
+          %Schedules.Row{} = existing ->
+            existing_attrs = existing.attrs || %{}
+
+            cond do
+              existing.agent_id != sched_record["agent_id"] or
+                  existing.session_id != sched_record["session_id"] ->
+                Repo.rollback(:already_exists)
+
+              existing_attrs["owned_by_widget_id"] != widget_id ->
+                Repo.rollback({:conflict, :dedupe_target_mismatch})
+
+              widget.schedule_id != existing.id ->
+                Repo.rollback({:conflict, :already_bound})
+
+              not schedule_spec_matches?(existing, sched_record) ->
+                Repo.rollback({:conflict, :dedupe_spec_mismatch})
+
+              existing.status != "active" ->
+                Repo.rollback({:conflict, :schedule_not_active})
+
+              true ->
+                {:deduplicated, Schedules.to_record(existing), nil}
+            end
+
+          nil ->
+            has_replace? = is_binary(replace_schedule_id) and replace_schedule_id != ""
+
+            cond do
+              has_replace? and not is_integer(expected_widget_revision) ->
+                Repo.rollback(
+                  {:invalid_field, "expected_revision",
+                   "replace_schedule_id requires expected_revision"}
+                )
+
+              is_integer(expected_widget_revision) and widget.revision != expected_widget_revision ->
+                Repo.rollback({:conflict, :stale_widget_revision})
+
+              true ->
+                :ok
+            end
+
+            replacing_bound? =
+              cond do
+                has_replace? ->
+                  allowed_replace? =
+                    not is_nil(existing_bound) and
+                      existing_bound.id == replace_schedule_id and
+                      Schedules.widget_ownable?(existing_bound) and
+                      get_in(existing_bound.attrs || %{}, ["owned_by_widget_id"]) == widget_id
+
+                  unless allowed_replace? do
+                    Repo.rollback({:conflict, :replace_mismatch})
+                  end
+
+                  true
+
+                not is_nil(existing_bound) and existing_bound.status in ["active", "paused"] and
+                    existing_bound.id != sched_id ->
+                  Repo.rollback(:already_bound)
+
+                true ->
+                  false
+              end
+
+            canonical_sched = Schedules.insert_in_tx!(sched_record, next_fire_at)
+            rev = HomeSpaces.bump_workspace_revision!(workspace_id, now)
+
+            effective_loop_id = if(clear_dead_loop?, do: nil, else: widget.loop_id)
+
+            next_kind =
+              promote_bound_kind(
+                widget.kind,
+                effective_loop_id,
+                sched_id,
+                has_declarative_ui?(widget.ui_ref, widget.ui_payload)
+              )
+
+            clear_source_conv? =
+              clear_dead_loop? and is_binary(dead_loop_conv_id) and dead_loop_conv_id != "" and
+                widget.source_conversation_id == dead_loop_conv_id
+
+            set_fields =
+              [schedule_id: sched_id, revision: rev, updated_at: now] ++
+                if(clear_dead_loop?, do: [loop_id: nil], else: []) ++
+                if(clear_source_conv?, do: [source_conversation_id: nil], else: []) ++
+                if(next_kind != widget.kind, do: [kind: next_kind], else: [])
+
+            {_count, [updated_widget]} =
+              Repo.update_all(
+                from(w in Row,
+                  where: w.workspace_id == ^workspace_id and w.id == ^widget_id,
+                  select: w
+                ),
+                set: set_fields
+              )
+
+            if replacing_bound? do
+              case active_widget_ids_for_schedule_ordered(workspace_id, existing_bound.id) do
+                [] ->
+                  Repo.delete_all(from(s in Schedules.Row, where: s.id == ^existing_bound.id))
+
+                [next_owner_widget_id | _] ->
+                  transfer_schedule_owner_in_tx!(
+                    workspace_id,
+                    existing_bound,
+                    widget_id,
+                    next_owner_widget_id,
+                    now
+                  )
+              end
+            end
+
+            {:created, canonical_sched, updated_widget}
+        end
+      end)
+
+    case result do
+      {:ok, {:created, canonical_sched, updated_widget}} ->
+        widget_map = enrich_widget_for_broadcast(workspace_id, updated_widget)
+
+        HomeEvents.broadcast(workspace_id, "widget.updated", %{
+          "widget" => widget_map,
+          "widget_id" => widget_map["id"],
+          "space_id" => widget_map["space_id"],
+          "revision" => widget_map["revision"]
+        })
+
+        {:ok, {:created, canonical_sched, widget_map}}
+
+      {:ok, {:deduplicated, latest_record, nil}} ->
+        {:ok, {:deduplicated, latest_record, nil}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  defp schedule_spec_matches?(%Schedules.Row{} = existing, sched_record) do
+    existing.prompt == sched_record["prompt"] and
+      existing.interval_minutes == sched_record["interval_minutes"] and
+      existing.cron == sched_record["cron"] and
+      (existing.timezone || "UTC") == (sched_record["timezone"] || "UTC")
+  end
+
+  @doc """
+  Atomically reaps a `widget_archived`-paused Loop past `cutoff_ms` under the
+  global lock order (`HomeSpaces.lock_workspace!` -> `agent_loops` advisory lock
+  -> `agent_loops FOR UPDATE`), re-verifying inside the lock that zero active
+  HomeWidgets reference `loop_id`.
+  """
+  @spec reap_widget_archived_loop(String.t(), String.t(), integer()) ::
+          {:ok, :ended, map()} | {:ok, :unchanged} | {:error, term()}
+  def reap_widget_archived_loop(workspace_id, loop_id, cutoff_ms)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(loop_id) and
+             loop_id != "" and is_integer(cutoff_ms) do
+    now = now_ms()
+
+    Repo.transaction(fn ->
+      HomeSpaces.lock_workspace!(workspace_id, now)
+
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        "agent_loops:" <> workspace_id
+      ])
+
+      case Repo.one(
+             from(l in Loops.Row,
+               where: l.id == ^loop_id and l.group_id == ^workspace_id,
+               lock: "FOR UPDATE"
+             )
+           ) do
+        %Loops.Row{status: "paused", paused_by: "widget_archived"} = row ->
+          cfg = row.config || %{}
+          paused_at = cfg["paused_at"] || row.updated_at || 0
+
+          if is_integer(paused_at) and paused_at <= cutoff_ms and
+               active_loop_ref_count(workspace_id, loop_id) == 0 do
+            {:ended, end_loop_row_in_tx!(workspace_id, row, "widget_archived", now)}
+          else
+            :unchanged
+          end
+
+        _ ->
+          :unchanged
+      end
+    end)
+    |> case do
+      {:ok, {:ended, record}} -> {:ok, :ended, record}
+      {:ok, :unchanged} -> {:ok, :unchanged}
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Atomically reaps a `widget_archived`-paused Schedule past `cutoff_ms` under
+  the workspace lock, resolving `owned_by_workspace_id` when `workspace_id` is
+  omitted and never deleting unlocked. Propagates store errors.
+  """
+  @spec reap_widget_archived_schedule(String.t() | nil, String.t(), integer()) ::
+          :ok | {:error, term()}
+  def reap_widget_archived_schedule(workspace_id, schedule_id, cutoff_ms)
+      when is_binary(schedule_id) and schedule_id != "" and is_integer(cutoff_ms) do
+    resolved_workspace_id =
+      cond do
+        is_binary(workspace_id) and workspace_id != "" ->
+          {:ok, workspace_id}
+
+        true ->
+          case Schedules.get(schedule_id) do
+            {:ok, %{"owned_by_workspace_id" => ws}} when is_binary(ws) and ws != "" ->
+              {:ok, ws}
+
+            {:ok, _other} ->
+              :skip
+
+            {:error, :not_found} ->
+              :skip
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+      end
+
+    case resolved_workspace_id do
+      {:ok, ws_id} ->
+        now = now_ms()
+
+        case Repo.transaction(fn ->
+               HomeSpaces.lock_workspace!(ws_id, now)
+
+               if active_schedule_ref_count(ws_id, schedule_id) == 0 do
+                 case Schedules.delete_widget_archived_if_still_paused(schedule_id, cutoff_ms) do
+                   :ok -> :ok
+                   {:error, :not_found} -> :unchanged
+                   {:error, reason} -> Repo.rollback(reason)
+                 end
+               else
+                 :unchanged
+               end
+             end) do
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+
+      :skip ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  defp enrich_widget_for_broadcast(workspace_id, row) do
+    records = list_records_raw(workspace_id, row.id)
+
+    row
+    |> to_map()
+    |> Map.put("records", records)
+    |> attach_source_status(workspace_id)
+  end
 
   @doc """
   Upserts one or more persistent interaction records (`Record { widget_id, key, value, updated_at, by }`)
@@ -2424,7 +3472,7 @@ defmodule SalixStore.HomeWidgets do
             default_space = ensure_default_space_row_in_tx!(workspace_id, now)
 
             already_defaults_seeded? =
-              if only_if_empty? do
+              if only_if_empty? or mark_defaults_seeded? do
                 defaults_seeded_in_tx?(workspace_id)
               else
                 false
@@ -2459,15 +3507,26 @@ defmodule SalixStore.HomeWidgets do
                     |> Repo.exists?()
 
                 only_if_onboarding_home? ->
-                  from(w in Row,
-                    where:
-                      w.workspace_id == ^workspace_id and
-                        w.kind != "builtin" and
-                        (is_nil(w.seed_key) or w.view_rev > 1 or not is_nil(w.loop_id) or
-                           not is_nil(w.schedule_id)),
-                    limit: 1
-                  )
-                  |> Repo.exists?()
+                  (mark_defaults_seeded? and
+                     (already_defaults_seeded? or MapSet.size(dismissed_seed_keys) > 0)) or
+                    from(w in Row,
+                      where:
+                        w.workspace_id == ^workspace_id and
+                          w.kind != "builtin" and
+                          (is_nil(w.seed_key) or
+                             not is_nil(w.loop_id) or
+                             not is_nil(w.schedule_id) or
+                             (w.view_rev > 1 and
+                                not (w.seed_key in ["default:weather", "default:next_holiday"] and
+                                       is_nil(w.ui_ref) and
+                                       fragment(
+                                         "COALESCE(?->>'_ephemeral_view_rev', '') = CAST(? AS text)",
+                                         w.state_json,
+                                         w.view_rev
+                                       )))),
+                      limit: 1
+                    )
+                    |> Repo.exists?()
 
                 true ->
                   false
@@ -2796,7 +3855,7 @@ defmodule SalixStore.HomeWidgets do
       spec, {:ok, {acc, seen}} when is_map(spec) ->
         with {:ok, seed_key} <- validate_required_id(attr(spec, "seed_key"), "seed_key"),
              {:ok, kind} <- validate_kind(attr(spec, "kind") || "custom_ui"),
-             {:ok, size} <- validate_size(attr(spec, "size") || "regular"),
+             {:ok, size} <- validate_size(attr(spec, "size") || "small"),
              {:ok, icon} <- validate_optional_icon(attr(spec, "icon")),
              {:ok, builtin_type} <-
                validate_optional_id(attr(spec, "builtin_type"), "builtin_type"),
@@ -3104,8 +4163,13 @@ defmodule SalixStore.HomeWidgets do
         if schedule_changed? or assert_owns? do
           final_schedule_id = incoming.schedule_id || existing.schedule_id
 
-          a_res =
-            attach_sources_in_tx!(
+          d_schedule_id =
+            if schedule_changed? and is_binary(existing.schedule_id),
+              do: existing.schedule_id,
+              else: nil
+
+          {a_res, d_res} =
+            reconcile_sources_in_tx!(
               workspace_id,
               existing.id,
               existing.loop_id,
@@ -3113,16 +4177,12 @@ defmodule SalixStore.HomeWidgets do
               assert_owns?,
               now,
               explicit_loop?: false,
-              explicit_schedule?: not is_nil(incoming.schedule_id)
+              explicit_schedule?: not is_nil(incoming.schedule_id),
+              loop_changed?: false,
+              schedule_changed?:
+                not is_nil(incoming.schedule_id) and final_schedule_id != existing.schedule_id,
+              detach_schedule_id: d_schedule_id
             )
-
-          d_schedule_id =
-            if schedule_changed? and is_binary(existing.schedule_id),
-              do: existing.schedule_id,
-              else: nil
-
-          d_res =
-            detach_sources_in_tx!(workspace_id, existing.id, nil, d_schedule_id, now)
 
           {a_res, d_res, apply_cleared_sources(updated, a_res)}
         else
@@ -3145,11 +4205,11 @@ defmodule SalixStore.HomeWidgets do
          rev,
          now
        ) do
-    target_cols = if target_size == "large", do: [0, 1], else: [target_col]
+    target_cols = if full_width_size?(target_size), do: [0, 1], else: [target_col]
 
     collision? =
       Enum.any?(other_unarchived_rows, fn row ->
-        row_cols = if row.size == "large", do: [0, 1], else: [row.col || 0]
+        row_cols = if full_width_size?(row.size), do: [0, 1], else: [row.col || 0]
         row.sort_order == target_sort_order and Enum.any?(row_cols, &(&1 in target_cols))
       end)
 
@@ -3164,7 +4224,7 @@ defmodule SalixStore.HomeWidgets do
           input_index: 0,
           space_id: space_id,
           sort_order: target_sort_order,
-          col: if(target_size == "large", do: 0, else: target_col),
+          col: if(full_width_size?(target_size), do: 0, else: target_col),
           size: target_size
         }
       ]
@@ -3320,9 +4380,11 @@ defmodule SalixStore.HomeWidgets do
 
     {resolved, _occupied} =
       Enum.reduce(ordered, {[], MapSet.new()}, fn entry, {acc, occupied} ->
-        cols = if entry.size == "large", do: [0, 1], else: [entry.col]
+        full_width? = full_width_size?(entry.size)
+        col = if full_width?, do: 0, else: entry.col
+        cols = if full_width?, do: [0, 1], else: [col]
         final_sort_order = next_free_sort_order(occupied, entry.sort_order, cols)
-        updated = %{entry | sort_order: final_sort_order}
+        updated = %{entry | sort_order: final_sort_order, col: col}
         next_occupied = Enum.reduce(cols, occupied, &MapSet.put(&2, {final_sort_order, &1}))
         {[updated | acc], next_occupied}
       end)
@@ -3422,10 +4484,19 @@ defmodule SalixStore.HomeWidgets do
                  HomeSpaces.lock_workspace!(workspace_id, now)
 
                  if is_binary(loop_id) and Keyword.has_key?(opts, :expected_loop_incarnation) do
+                   expected_sources =
+                     opts
+                     |> Keyword.get(:expected_loop_sources, [])
+                     |> List.wrap()
+                     |> Kernel.++(List.wrap(Keyword.get(opts, :expected_loop_source)))
+                     |> Enum.filter(&(is_binary(&1) and &1 != ""))
+                     |> Enum.uniq()
+
                    verify_active_loop_incarnation!(
                      workspace_id,
                      loop_id,
-                     Keyword.get(opts, :expected_loop_incarnation)
+                     Keyword.get(opts, :expected_loop_incarnation),
+                     expected_sources
                    )
                  end
 
@@ -3609,18 +4680,38 @@ defmodule SalixStore.HomeWidgets do
     end
   end
 
-  defp verify_active_loop_incarnation!(workspace_id, loop_id, expected_incarnation) do
+  defp verify_active_loop_incarnation!(
+         workspace_id,
+         loop_id,
+         expected_incarnation,
+         expected_loop_sources \\ []
+       ) do
     if not is_integer(expected_incarnation) do
       Repo.rollback(:stale_incarnation)
     end
 
+    sources =
+      expected_loop_sources
+      |> List.wrap()
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+
     case Repo.query!(
-           "SELECT status, incarnation FROM agent_loops WHERE group_id = $1 AND id = $2 FOR UPDATE",
+           "SELECT status, incarnation, ended_reason, last_run_source FROM agent_loops WHERE group_id = $1 AND id = $2 FOR UPDATE",
            [workspace_id, loop_id]
          ) do
-      %{rows: [["active", db_inc]]}
+      %{rows: [["active", db_inc, _reason, _last_source]]}
       when is_integer(db_inc) and db_inc == expected_incarnation ->
         :ok
+
+      %{rows: [["ended", db_inc, reason, db_last_source]]}
+      when is_integer(db_inc) and db_inc == expected_incarnation and
+             reason in ["max_runs", "ends_at"] and
+             is_binary(db_last_source) and db_last_source != "" ->
+        if db_last_source in sources do
+          :ok
+        else
+          Repo.rollback(:stale_incarnation)
+        end
 
       _ ->
         Repo.rollback(:stale_incarnation)
@@ -3800,7 +4891,7 @@ defmodule SalixStore.HomeWidgets do
       "workspace_id" => row.workspace_id,
       "space_id" => row.space_id,
       "kind" => normalized_kind,
-      "size" => row.size,
+      "size" => normalize_size(row.size),
       "sort_order" => row.sort_order,
       "col" => row.col || 0,
       "title" => row.title,
@@ -4226,11 +5317,21 @@ defmodule SalixStore.HomeWidgets do
   defp validate_kind(_),
     do: {:error, {:invalid_field, "kind", "must be builtin, loop_ui, schedule_ui, or custom_ui"}}
 
+  defp normalize_size(size) when size in @sizes, do: size
+  defp normalize_size("regular"), do: "small"
+  defp normalize_size("sm"), do: "small"
+  defp normalize_size("md"), do: "medium"
+  defp normalize_size("lg"), do: "large"
+  defp normalize_size(_), do: "small"
+
+  defp full_width_size?(size), do: normalize_size(size) in @full_width_sizes
+
   defp validate_size(size) when size in @sizes, do: {:ok, size}
-  defp validate_size("sm"), do: {:ok, "regular"}
-  defp validate_size("md"), do: {:ok, "large"}
+  defp validate_size("regular"), do: {:ok, "small"}
+  defp validate_size("sm"), do: {:ok, "small"}
+  defp validate_size("md"), do: {:ok, "medium"}
   defp validate_size("lg"), do: {:ok, "large"}
-  defp validate_size(_), do: {:error, {:invalid_field, "size", "must be regular or large"}}
+  defp validate_size(_), do: {:error, {:invalid_field, "size", "must be small, medium, or large"}}
 
   defp validate_optional_size(nil), do: {:ok, nil}
   defp validate_optional_size(s), do: validate_size(s)
@@ -4392,25 +5493,20 @@ defmodule SalixStore.HomeWidgets do
 
   defp strip_legacy_owns_source(_), do: %{}
 
-  defp apply_cleared_sources(%Row{} = row, %{cleared_loop?: cl, cleared_schedule?: cs}) do
+  defp apply_cleared_sources(%Row{} = row, %{
+         cleared_loop?: cl,
+         cleared_schedule?: cs,
+         cleared_source_conv?: csc
+       }) do
     row
     |> then(fn r -> if cl, do: %{r | loop_id: nil}, else: r end)
     |> then(fn r -> if cs, do: %{r | schedule_id: nil}, else: r end)
+    |> then(fn r -> if csc, do: %{r | source_conversation_id: nil}, else: r end)
   end
 
-  # Unified source attachment inside an active HomeSpaces.lock_workspace!/2 transaction:
-  # 1. Validates loop_id and schedule_id exist and belong to `workspace_id`.
-  #    - Explicit IDs (supplied in the current call) that do not exist in `workspace_id`
-  #      roll back with `:invalid_field` (strict cross-tenant fence).
-  #    - Inherited IDs (carried over from an existing/archived widget row whose backing
-  #      source was reaped or deleted) are cleared to `nil` in-tx and flagged via
-  #      `source_missing: true` so Undo/re-pin never gets permanently bricked.
-  # 2. When `assert_owns_source?` is true, verifies the source is already server-stamped
-  #    as widget-owned (`owned_by_widget_id != nil`, and ownable for schedules); independent
-  #    or non-ownable sources cannot be unilaterally claimed.
-  # 3. Any valid bind to a `widget_archived`-paused source atomically reactivates it
-  #    (Loops via `Loops.resume_widget_archived_in_tx/4` with strict lock order
-  #    workspace -> group advisory -> Loop row; Schedules in-tx with ownership transfer).
+  # Unified source attachment/reconciliation inside an active HomeSpaces.lock_workspace!/2
+  # transaction under the strict global lock order:
+  #   HomeSpaces.lock_workspace! -> all agent_loops locks -> all schedules FOR UPDATE (asc id).
   defp attach_sources_in_tx!(
          workspace_id,
          widget_id,
@@ -4420,11 +5516,43 @@ defmodule SalixStore.HomeWidgets do
          now,
          opts \\ []
        ) do
+    {attach_res, _detach_res} =
+      reconcile_sources_in_tx!(
+        workspace_id,
+        widget_id,
+        loop_id,
+        schedule_id,
+        assert_owns_source?,
+        now,
+        opts
+      )
+
+    attach_res
+  end
+
+  defp reconcile_sources_in_tx!(
+         workspace_id,
+         widget_id,
+         loop_id,
+         schedule_id,
+         assert_owns_source?,
+         now,
+         opts
+       ) do
+    run_attach? = Keyword.get(opts, :run_attach?, true)
     explicit_loop? = Keyword.get(opts, :explicit_loop?, true)
     explicit_schedule? = Keyword.get(opts, :explicit_schedule?, true)
+    loop_changed? = Keyword.get(opts, :loop_changed?, explicit_loop?)
+    schedule_changed? = Keyword.get(opts, :schedule_changed?, explicit_schedule?)
+    detach_loop_id = Keyword.get(opts, :detach_loop_id)
+    detach_schedule_id = Keyword.get(opts, :detach_schedule_id)
 
-    {adopt_agent_id, source_resume_error, cleared_loop?} =
-      if is_binary(loop_id) and loop_id != "" do
+    has_loop? = run_attach? and is_binary(loop_id) and loop_id != ""
+    has_sched? = run_attach? and is_binary(schedule_id) and schedule_id != ""
+
+    # Phase 1: read-only source validation (zero row locks).
+    {loop_row, missing_loop?} =
+      if has_loop? do
         case Repo.one(
                from(l in Loops.Row,
                  where: l.id == ^loop_id and l.group_id == ^workspace_id
@@ -4434,16 +5562,11 @@ defmodule SalixStore.HomeWidgets do
             if explicit_loop? do
               Repo.rollback({:invalid_field, "loop_id", "loop not found in workspace"})
             else
-              Repo.update_all(
-                from(w in Row, where: w.workspace_id == ^workspace_id and w.id == ^widget_id),
-                set: [loop_id: nil, updated_at: now]
-              )
-
-              {nil, nil, true}
+              {nil, true}
             end
 
-          %Loops.Row{} = loop_row ->
-            cfg = loop_row.config || %{}
+          %Loops.Row{} = row ->
+            cfg = row.config || %{}
             owned? = is_binary(cfg["owned_by_widget_id"]) and cfg["owned_by_widget_id"] != ""
 
             if assert_owns_source? and not owned? do
@@ -4452,46 +5575,27 @@ defmodule SalixStore.HomeWidgets do
               )
             end
 
-            if loop_row.status == "paused" and loop_row.paused_by == "widget_archived" do
-              case Loops.resume_widget_archived_in_tx(loop_id, workspace_id, widget_id, now) do
-                {:resumed_active, updated} -> {updated["agent_id"], nil, false}
-                {:resumed_pending, _updated} -> {nil, nil, false}
-                {:quota, _scope, _limit, _updated} -> {nil, "quota_exceeded", false}
-                {:agent_archived, _updated} -> {nil, "agent_archived", false}
-                {:unchanged, _} -> {nil, nil, false}
-              end
-            else
-              {nil, nil, false}
-            end
+            {row, false}
         end
       else
-        {nil, nil, false}
+        {nil, false}
       end
 
-    cleared_schedule? =
-      if is_binary(schedule_id) and schedule_id != "" do
-        case Repo.one(
-               from(s in Schedules.group_owned_query(schedule_id, workspace_id),
-                 lock: "FOR UPDATE"
-               )
-             ) do
+    {sched_row, missing_sched?} =
+      if has_sched? do
+        case Repo.one(Schedules.group_owned_query(schedule_id, workspace_id)) do
           nil ->
             if explicit_schedule? do
               Repo.rollback({:invalid_field, "schedule_id", "schedule not found in workspace"})
             else
-              Repo.update_all(
-                from(w in Row, where: w.workspace_id == ^workspace_id and w.id == ^widget_id),
-                set: [schedule_id: nil, updated_at: now]
-              )
-
-              true
+              {nil, true}
             end
 
-          %Schedules.Row{} = sched_row ->
-            attrs = sched_row.attrs || %{}
+          %Schedules.Row{} = row ->
+            attrs = row.attrs || %{}
 
             owned? =
-              Schedules.widget_ownable?(sched_row) and
+              Schedules.widget_ownable?(row) and
                 is_binary(attrs["owned_by_widget_id"]) and attrs["owned_by_widget_id"] != ""
 
             if assert_owns_source? and not owned? do
@@ -4501,42 +5605,206 @@ defmodule SalixStore.HomeWidgets do
               )
             end
 
-            if sched_row.status == "paused" and attrs["paused_by"] == "widget_archived" do
-              next_attrs =
-                attrs
-                |> Map.drop(["paused_by", "paused_by_widget_id", "paused_at"])
-                |> Map.put("owned_by_widget_id", widget_id)
-                |> Map.put("owned_by_workspace_id", workspace_id)
+            {row, false}
+        end
+      else
+        {nil, false}
+      end
 
-              Repo.update_all(
-                from(s in Schedules.Row, where: s.id == ^schedule_id),
-                set: [
-                  status: "active",
-                  attrs: next_attrs,
-                  updated_at: now
-                ]
-              )
-            end
+    live_loop? = match?(%Loops.Row{status: s} when s in ["pending", "active", "paused"], loop_row)
+    live_sched? = match?(%Schedules.Row{status: s} when s in ["active", "paused"], sched_row)
 
-            false
+    # Reject:
+    # 1. Explicit dual-source bindings (even if one source is already ended).
+    # 2. Explicitly adding/changing a loop onto a widget that already has a live schedule
+    #    (even if the incoming loop is ended).
+    # 3. Explicitly adding/changing a schedule onto a widget that already has a live loop
+    #    (even if the incoming schedule is ended).
+    # Inherited legacy dual-source widgets remain updatable/restorable when neither source changes.
+    if run_attach? and
+         ((explicit_loop? and explicit_schedule? and has_loop? and has_sched?) or
+            (loop_changed? and has_loop? and live_sched?) or
+            (schedule_changed? and has_sched? and live_loop?)) do
+      Repo.rollback(:already_bound)
+    end
+
+    clear_dead_loop? =
+      run_attach? and
+        (missing_loop? or (has_loop? and not live_loop? and live_sched? and not explicit_loop?))
+
+    clear_dead_sched? =
+      run_attach? and
+        (missing_sched? or
+           (has_sched? and not live_sched? and live_loop? and not explicit_schedule?))
+
+    dead_loop_conv_id =
+      if clear_dead_loop? and match?(%Loops.Row{}, loop_row),
+        do: loop_row.task_conversation_id,
+        else: nil
+
+    cleared_source_conv? =
+      if clear_dead_loop? or clear_dead_sched? do
+        if clear_dead_loop? and is_binary(dead_loop_conv_id) and dead_loop_conv_id != "" do
+          {_count, rows} =
+            Repo.update_all(
+              from(w in Row,
+                where: w.workspace_id == ^workspace_id and w.id == ^widget_id,
+                update: [
+                  set: [
+                    loop_id: nil,
+                    source_conversation_id:
+                      fragment(
+                        "CASE WHEN ? = ? THEN NULL ELSE ? END",
+                        w.source_conversation_id,
+                        ^dead_loop_conv_id,
+                        w.source_conversation_id
+                      ),
+                    updated_at: ^now
+                  ]
+                ],
+                select: w.source_conversation_id
+              ),
+              []
+            )
+
+          match?([nil], rows)
+        else
+          clear_fields =
+            [updated_at: now] ++
+              if(clear_dead_loop?, do: [loop_id: nil], else: []) ++
+              if(clear_dead_sched?, do: [schedule_id: nil], else: [])
+
+          Repo.update_all(
+            from(w in Row, where: w.workspace_id == ^workspace_id and w.id == ^widget_id),
+            set: clear_fields
+          )
+
+          false
         end
       else
         false
       end
 
-    %{
+    # Phase 2: ALL agent_loops locks first (attach resume, then detach).
+    {adopt_agent_id, source_resume_error} =
+      if run_attach? and
+           match?(%Loops.Row{status: "paused", paused_by: "widget_archived"}, loop_row) and
+           not clear_dead_loop? do
+        case Loops.resume_widget_archived_in_tx(loop_id, workspace_id, widget_id, now) do
+          {:resumed_active, updated} -> {updated["agent_id"], nil}
+          {:resumed_pending, _updated} -> {nil, nil}
+          {:quota, _scope, _limit, _updated} -> {nil, "quota_exceeded"}
+          {:agent_archived, _updated} -> {nil, "agent_archived"}
+          {:unchanged, _} -> {nil, nil}
+        end
+      else
+        {nil, nil}
+      end
+
+    detach_loop_outcome = detach_loop_in_tx!(workspace_id, widget_id, detach_loop_id, now)
+
+    cleared_detached_source_conv? =
+      if not clear_dead_loop? and is_binary(detach_loop_id) and detach_loop_id != "" and
+           is_binary(detach_loop_outcome.task_conversation_id) and
+           detach_loop_outcome.task_conversation_id != "" do
+        detached_conv_id = detach_loop_outcome.task_conversation_id
+
+        {count, _} =
+          Repo.update_all(
+            from(w in Row,
+              where:
+                w.workspace_id == ^workspace_id and w.id == ^widget_id and
+                  w.source_conversation_id == ^detached_conv_id
+            ),
+            set: [source_conversation_id: nil, updated_at: now]
+          )
+
+        count > 0
+      else
+        false
+      end
+
+    # Phase 3: ALL schedules FOR UPDATE locks second (ascending ID order).
+    resume_sched_id =
+      if run_attach? and match?(%Schedules.Row{status: "paused"}, sched_row) and
+           not clear_dead_sched? and
+           get_in(sched_row.attrs || %{}, ["paused_by"]) == "widget_archived",
+         do: schedule_id,
+         else: nil
+
+    sched_ids_to_lock =
+      [resume_sched_id, detach_schedule_id]
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    if sched_ids_to_lock != [] do
+      _ =
+        from(s in Schedules.Row,
+          where: s.id in ^sched_ids_to_lock,
+          order_by: [asc: s.id],
+          lock: "FOR UPDATE",
+          select: s.id
+        )
+        |> Repo.all()
+    end
+
+    if is_binary(resume_sched_id) do
+      case Repo.one(
+             from(s in Schedules.group_owned_query(resume_sched_id, workspace_id),
+               lock: "FOR UPDATE"
+             )
+           ) do
+        %Schedules.Row{
+          status: "paused",
+          attrs: %{"paused_by" => "widget_archived"} = locked_attrs
+        } ->
+          next_attrs =
+            locked_attrs
+            |> Map.drop(["paused_by", "paused_by_widget_id", "paused_at"])
+            |> Map.put("owned_by_widget_id", widget_id)
+            |> Map.put("owned_by_workspace_id", workspace_id)
+
+          Repo.update_all(
+            from(s in Schedules.Row, where: s.id == ^resume_sched_id),
+            set: [
+              status: "active",
+              attrs: next_attrs,
+              updated_at: now
+            ]
+          )
+
+        _ ->
+          :ok
+      end
+    end
+
+    detach_schedule_outcome =
+      detach_schedule_in_tx!(workspace_id, widget_id, detach_schedule_id, now)
+
+    attach_res = %{
       adopt_agent_id: adopt_agent_id,
       source_resume_error: source_resume_error,
-      source_missing: cleared_loop? or cleared_schedule?,
-      cleared_loop?: cleared_loop?,
-      cleared_schedule?: cleared_schedule?
+      source_missing: missing_loop? or missing_sched?,
+      cleared_loop?: clear_dead_loop?,
+      cleared_schedule?: clear_dead_sched?,
+      cleared_source_conv?: cleared_source_conv? or cleared_detached_source_conv?
     }
+
+    detach_res = %{
+      loop: detach_loop_outcome,
+      schedule: detach_schedule_outcome
+    }
+
+    {attach_res, detach_res}
   end
 
   # Unified source detachment shared by delete_with_meta/2 and rebind paths (update/3,
   # pin_working_placeholder/3, register_and_pin_view/5). Pauses any widget-owned source
   # (`owned_by_widget_id != nil` in `workspace_id`) whose active widget references drop to 0,
-  # regardless of which widget originally created it.
+  # regardless of which widget originally created it. When active sharers remain and the
+  # detached widget was the owner, transfers `owned_by_widget_id` to the earliest remaining
+  # active sharer (`created_at ASC, id ASC`).
   defp detach_sources_in_tx!(workspace_id, widget_id, loop_id, schedule_id, now) do
     %{
       loop: detach_loop_in_tx!(workspace_id, widget_id, loop_id, now),
@@ -4546,11 +5814,16 @@ defmodule SalixStore.HomeWidgets do
 
   defp detach_loop_in_tx!(_workspace_id, _widget_id, loop_id, _now)
        when not is_binary(loop_id) or loop_id == "" do
-    %{paused_id: nil, release: nil, shared_still_active: false}
+    %{paused_id: nil, release: nil, shared_still_active: false, task_conversation_id: nil}
   end
 
   defp detach_loop_in_tx!(workspace_id, widget_id, loop_id, now) do
-    active_refs = active_loop_ref_count(workspace_id, loop_id)
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", ["agent_loops:" <> workspace_id])
+
+    remaining_widget_ids =
+      workspace_id
+      |> active_widgets_for_loop_ordered(loop_id)
+      |> Enum.map(&elem(&1, 0))
 
     loop_row =
       Repo.one(
@@ -4565,9 +5838,9 @@ defmodule SalixStore.HomeWidgets do
 
     cond do
       is_nil(loop_row) ->
-        %{paused_id: nil, release: nil, shared_still_active: false}
+        %{paused_id: nil, release: nil, shared_still_active: false, task_conversation_id: nil}
 
-      active_refs == 0 and is_owned? and loop_row.status in ["active", "pending"] ->
+      remaining_widget_ids == [] and is_owned? and loop_row.status in ["active", "pending"] ->
         next_cfg =
           cfg
           |> Map.put("pause_reason", "widget_archived")
@@ -4588,17 +5861,34 @@ defmodule SalixStore.HomeWidgets do
         %{
           paused_id: loop_id,
           release: {loop_row.agent_id, loop_id},
-          shared_still_active: false
+          shared_still_active: false,
+          task_conversation_id: loop_row.task_conversation_id
         }
 
-      active_refs == 0 and is_owned? ->
-        %{paused_id: nil, release: nil, shared_still_active: false}
-
-      true ->
+      remaining_widget_ids == [] and is_owned? ->
         %{
           paused_id: nil,
           release: nil,
-          shared_still_active: loop_row.status in ["active", "pending"]
+          shared_still_active: false,
+          task_conversation_id: loop_row.task_conversation_id
+        }
+
+      true ->
+        if is_owned? and match?([_ | _], remaining_widget_ids) do
+          transfer_loop_owner_in_tx!(
+            workspace_id,
+            loop_row,
+            widget_id,
+            hd(remaining_widget_ids),
+            now
+          )
+        end
+
+        %{
+          paused_id: nil,
+          release: nil,
+          shared_still_active: loop_row.status in ["active", "pending"],
+          task_conversation_id: loop_row.task_conversation_id
         }
     end
   end
@@ -4609,7 +5899,7 @@ defmodule SalixStore.HomeWidgets do
   end
 
   defp detach_schedule_in_tx!(workspace_id, widget_id, schedule_id, now) do
-    active_refs = active_schedule_ref_count(workspace_id, schedule_id)
+    remaining_widget_ids = active_widget_ids_for_schedule_ordered(workspace_id, schedule_id)
 
     sched_row =
       Repo.one(
@@ -4628,7 +5918,7 @@ defmodule SalixStore.HomeWidgets do
       is_nil(sched_row) ->
         %{paused_id: nil, shared_still_active: false}
 
-      active_refs == 0 and is_owned? and sched_row.status != "paused" ->
+      remaining_widget_ids == [] and is_owned? and sched_row.status != "paused" ->
         next_attrs =
           attrs
           |> Map.put("owned_by_workspace_id", workspace_id)
@@ -4647,10 +5937,20 @@ defmodule SalixStore.HomeWidgets do
 
         %{paused_id: schedule_id, shared_still_active: false}
 
-      active_refs == 0 and is_owned? ->
+      remaining_widget_ids == [] and is_owned? ->
         %{paused_id: nil, shared_still_active: false}
 
       true ->
+        if is_owned? and match?([_ | _], remaining_widget_ids) do
+          transfer_schedule_owner_in_tx!(
+            workspace_id,
+            sched_row,
+            widget_id,
+            hd(remaining_widget_ids),
+            now
+          )
+        end
+
         %{
           paused_id: nil,
           shared_still_active: sched_row.status != "paused"

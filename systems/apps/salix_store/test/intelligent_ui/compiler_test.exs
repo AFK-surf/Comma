@@ -681,6 +681,16 @@ defmodule SalixStore.IntelligentUI.CompilerTest do
         ])
 
       assert {:error, "props", _, _} = Compiler.validate_cir(bad_favicon)
+
+      # P2: expand / refresh handler ops take 0 arguments
+      bad_refresh = Map.put(valid, "handlers", [[["refresh", 123]]])
+      assert {:error, "handlers", _, _} = Compiler.validate_cir(bad_refresh)
+
+      bad_expand = Map.put(valid, "handlers", [[["expand", "extra"]]])
+      assert {:error, "handlers", _, _} = Compiler.validate_cir(bad_expand)
+
+      ok_refresh = Map.put(valid, "handlers", [[["refresh"]]])
+      assert :ok = Compiler.validate_cir(ok_refresh)
     end
   end
 end

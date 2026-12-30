@@ -1,0 +1,14 @@
+# Pure Pion `comma/mesh/1` station server core (KR3 Step B-2B).
+# Reference sources:
+# - AFK-surf/Cue: systems/station/src/mesh/{credential.ts, device-mesh.ts, comma.ts, salix-relay.ts, gone.ts}
+# - AFK-surf/Cue: clients/packages/mesh/src/{wire.ts, server.ts}
+# - AFK-surf/Cue: clients/pion/packages/comma_mesh/src/{wire.pion, driver.pion}
+# - AFK-surf/monoid@1bdc949028faa8676ba0971e9923d93b2622963c: pion/station-host/host_mesh/src/credential_issued.pion
+[package]
+name = "station_mesh"
+version = "0.1.0"
+
+[dependencies]
+base_codec = { workspace = true }
+comma_mesh = { workspace = true }
+crypto = { workspace = true }

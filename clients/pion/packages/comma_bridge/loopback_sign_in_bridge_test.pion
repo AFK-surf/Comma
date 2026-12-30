@@ -6,6 +6,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_i18n"
 
 test "loopback bridge: a plan's sign-in goes to the core's listener only where the desktop listens; putting Settings away lets it finish" {
   let r = ms_loaded()
@@ -17,9 +18,13 @@ test "loopback bridge: a plan's sign-in goes to the core's listener only where t
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::loopback_sign_in]))))
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsConnect("anthropic", "subscription"))))
   r.settle()
+  let before = comma_app::locale()
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("claude", "pf_lapsed", ""))))
   r.settle()
   debug_assert(r.host.loop_listens.length() == 1 && r.host.loop_listens[0].1 == 54545, "Claude listens at its port")
+  comma_app::set_locale(before)
+  debug_assert(r.host.loop_listens[0].4 == "zh-CN", "subscription uses the current language without Google sign-in")
   let id = r.host.loop_listens[0].0
   r.host.loopback_opened(id, Ok((54545, "v", "c", "s")))
   r.settle()

@@ -965,13 +965,25 @@ defmodule SalixIM.ConversationServer do
     do: call(group_id, conversation_id, {:task_loop_worker, loop})
 
   @doc "Reopen an ended Loop Task with the command for its new Loop request."
-  def restart_task_loop(group_id, conversation_id, request, command, router_id, source, human_at),
-    do:
-      call(
+  def restart_task_loop(
         group_id,
         conversation_id,
+        request,
+        command,
+        router_id,
+        source,
+        human_at,
+        opts \\ []
+      ) do
+    message =
+      if opts == [] do
         {:restart_task_loop, request, command, router_id, source, human_at}
-      )
+      else
+        {:restart_task_loop, request, command, router_id, source, human_at, opts}
+      end
+
+    call(group_id, conversation_id, message)
+  end
 
   @doc "The Task's Loop ended (`fact`: `ended_reason` and the Loop's limits)."
   def task_loop_ended(group_id, conversation_id, loop, fact) when is_map(loop) and is_map(fact),

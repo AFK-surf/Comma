@@ -109,6 +109,49 @@ class WinHostBackend final : public HostBackend {
     return capture_.query_active_window();
   }
 
+  std::optional<WindowIdentity> window_at_point(double x, double y) override {
+    if (!std::isfinite(x) || !std::isfinite(y)) return std::nullopt;
+    POINT pt{static_cast<LONG>(std::floor(x)), static_cast<LONG>(std::floor(y))};
+    HWND hit = WindowFromPoint(pt);
+    if (!hit) return std::nullopt;
+    HWND root = GetAncestor(hit, GA_ROOT);
+    if (!root) root = hit;
+    if (!IsWindow(root)) return std::nullopt;
+    RECT rc{};
+    if (!GetWindowRect(root, &rc)) return std::nullopt;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    if (pid == 0) return std::nullopt;
+    const LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+    WindowIdentity out{};
+    out.window_id = static_cast<int64_t>(reinterpret_cast<uintptr_t>(root));
+    out.pid = static_cast<int64_t>(pid);
+    out.bounds_pt = Rect{
+        static_cast<double>(rc.left),
+        static_cast<double>(rc.top),
+        static_cast<double>(std::max<LONG>(0, rc.right - rc.left)),
+        static_cast<double>(std::max<LONG>(0, rc.bottom - rc.top)),
+    };
+    out.no_activate = (ex & WS_EX_NOACTIVATE) != 0;
+    out.uipi_blocked = security_.is_uipi_blocked_for_hwnd(root);
+    return out;
+  }
+
+  bool is_window_alive(int64_t window_id, int64_t pid) override {
+    if (window_id == 0 || pid <= 0) return false;
+    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    DWORD live_pid = 0;
+    GetWindowThreadProcessId(hwnd, &live_pid);
+    if (live_pid == 0 || static_cast<int64_t>(live_pid) != pid) return false;
+    if (security_.is_uipi_blocked_for_hwnd(hwnd)) return false;
+    return true;
+  }
+
+  std::vector<Rect> display_rects() override {
+    return query_display_rects_win32();
+  }
+
   int64_t current_geom_gen() override {
     return capture_.current_geom_gen();
   }
@@ -119,6 +162,18 @@ class WinHostBackend final : public HostBackend {
 
   InputResult execute_key(const std::string& key_combo) override {
     return send_key_combo_win(key_combo);
+  }
+
+  InputResult execute_type_chunk(const std::vector<PlannedInputOp>& chunk_ops) override {
+    return send_type_chunk_win(chunk_ops);
+  }
+
+  InputResult execute_scroll(double x, double y, double dx, double dy) override {
+    return send_scroll_win(x, y, dx, dy);
+  }
+
+  InputResult execute_drag_step(DragStepKind step, double x, double y) override {
+    return send_drag_step_win(step, x, y);
   }
 
   int64_t now_ms() override {

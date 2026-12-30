@@ -1,0 +1,2020 @@
+// Pure-Pion device-mesh upload handlers (KR3 Batch 2b-1):
+// - `POST /uploads?name=<name>` (single-shot <= 50 MiB)
+// - `POST /uploads/parts?id=<id>&name=<name>&size=<size>&offset=<offset>` (chunked <= 16 MiB/part, <= 1 GiB total)
+//
+// Reference sources:
+// - AFK-surf/monoid: pion/station-host/host_sessions/src/uploads.pion (`UploadPartsBook`, id locking,
+//   overlap/resume handling, empty-file publish, no-overwrite publish)
+// - AFK-surf/Cue: systems/station/src/api/routes/hub.ts (`saveUpload`, `savePart`, `uploadPath`, `sweepStaged`)
+// - AFK-surf/Cue: systems/station/i18n/{en,zh}/station.json (`station.files.*`)
+// - AFK-surf/Cue: clients/pion/packages/comma_core/src/station_upload.pion (desktop receipt decoder)
+//
+// Clean boundary for `station_mesh_idem` (PR 2a-1C): all responses carry `comma-station-idempotent: 1`
+// and `stillfail-idempotent: 1`; `< 500` responses are cacheable by the idempotency layer while
+// `>= 500` (including `507` insufficient disk space) must never be cached.
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "ioerr"
+import "json"
+import "rand"
+import "station_mesh"
+import "station_store"
+import "station_sys"
+
+/// Maximum single-shot `POST /uploads` body size (50 MiB, `hub.ts:MAX_UPLOAD`).
+pub let MESH_MAX_UPLOAD_BYTES : Int = 52428800
+/// Maximum total size for `POST /uploads/parts` (1 GiB, `hub.ts:MAX_PARTS_UPLOAD`).
+pub let MESH_MAX_PARTS_UPLOAD_BYTES : Int64 = 1073741824L
+/// Maximum single chunk size for `POST /uploads/parts` (16 MiB, `hub.ts:MAX_PART`).
+pub let MESH_MAX_PART_BYTES : Int64 = 16777216L
+/// Minimum free disk space required to remain after a new part upload (1 GiB, `hub.ts:DISK_SPARE`).
+pub let MESH_DISK_SPARE_BYTES : Int64 = 1073741824L
+/// Retention window for completed part upload receipts by `(scope, id)` (1 hour, `hub.ts:ASSEMBLED_KEEP_MS`).
+pub let MESH_ASSEMBLED_KEEP_MS : Int64 = 3600000L
+/// Retention window for unconsumed staged uploads on disk (24 hours, `hub.ts:STAGED_FOR_MS`).
+pub let MESH_STAGED_FOR_MS : Int64 = 86400000L
+/// Prefix for in-progress chunked upload files (`hub.ts:PART_PREFIX`, never sendable as a message attachment).
+pub let MESH_PART_PREFIX : String = ".part-"
+/// Maximum Unicode code points kept in the cleaned upload display name.
+pub let MESH_UPLOAD_NAME_MAX_CHARS : Int = 120
+/// Maximum UTF-8 bytes kept in the on-disk filename leaf (keeps `<stamp>-<6hex>-<leaf>` <= 255 bytes).
+let MESH_UPLOAD_DISK_LEAF_MAX_BYTES : Int = 180
+/// Maximum allowed byte length of a returned staged upload `path` (desktop `station_upload.pion` bound).
+pub let MESH_UPLOAD_PATH_MAX_BYTES : Int = 8192
+
+/// Configurable thresholds and deterministic test hooks for `UploadPartsBook`.
+pub struct UploadConfig {
+  pub max_upload_bytes : Int
+  pub max_parts_upload_bytes : Int64
+  pub max_part_bytes : Int64
+  pub disk_spare_bytes : Int64
+  pub assembled_keep_ms : Int64
+  pub staged_for_ms : Int64
+  /// Optional deterministic clock override in ms since Unix epoch (`None` uses `clock_now_ms(w)`).
+  pub clock_override : Option[Mutex[Int64]]
+  /// Optional deterministic disk-free probe override (`None` uses `mesh_upload_disk_free_os`).
+  pub disk_free_override : Option[Mutex[Option[Int64]]]
+  /// Optional deterministic 6-hex suffix sequence for collision-retry testing (`None` uses CSPRNG).
+  pub hex_override : Option[Mutex[Array[String]]]
+  /// Test hook: force POSIX hard-link fallback path in `upload_publish_noreplace_dir`.
+  pub force_hardlink_fallback : Bool
+  /// Test hook: simulate `PermissionDenied` on source `.part-`/`.tmp-` removal.
+  pub fail_remove_source : Bool
+  /// Test hook: barrier pair `(entered_sweep, release_sweep)` fired inside `sweep_staged` before unlink.
+  pub sweep_barrier : Option[(Channel[Unit], Channel[Unit])]
+}
+
+pub fn UploadConfig::default() -> UploadConfig {
+  UploadConfig::{
+    max_upload_bytes: MESH_MAX_UPLOAD_BYTES,
+    max_parts_upload_bytes: MESH_MAX_PARTS_UPLOAD_BYTES,
+    max_part_bytes: MESH_MAX_PART_BYTES,
+    disk_spare_bytes: MESH_DISK_SPARE_BYTES,
+    assembled_keep_ms: MESH_ASSEMBLED_KEEP_MS,
+    staged_for_ms: MESH_STAGED_FOR_MS,
+    clock_override: None,
+    disk_free_override: None,
+    hex_override: None,
+    force_hardlink_fallback: false,
+    fail_remove_source: false,
+    sweep_barrier: None,
+  }
+}
+
+struct AssembledUpload {
+  at : Int64
+  name : String
+  path : String
+  size : Int64
+}
+
+struct UploadIdSlot {
+  mu : Mutex[Unit]
+  refs : Int
+}
+
+struct StagedUploadOwner {
+  owner_scope : String
+  dev : Int64
+  ino : Int64
+  size : Int64
+}
+
+struct ConsumedUploadRecord {
+  owner_scope : String
+  dst_workspace : String
+  dev : Int64
+  ino : Int64
+  size : Int64
+  consumed_at_ms : Int64
+}
+
+/// Per-station upload coordinator: serializes concurrent parts by `(viewer.email, viewer.workspace, host, id)`,
+/// tracks active `.part-*` / temp files so 24h sweeps never delete in-flight writes, caches completed
+/// part upload receipts for 1 hour, and enforces `(email, workspace, host)` + `(dev, ino)` ownership
+/// closure for staged attachment consumption and rollback.
+pub struct UploadPartsBook {
+  cfg : UploadConfig
+  /// Atomic flag (`!= 0` = station still starting -> `503 {"error":"station starting"}`).
+  pub starting : AtomicInt
+  locks : Mutex[Map[String, UploadIdSlot]]
+  active_files : Mutex[Map[String, Int]]
+  assembled : Mutex[Map[String, AssembledUpload]]
+  staged_owners : Mutex[Map[String, StagedUploadOwner]]
+  consumed_owners : Mutex[Map[String, ConsumedUploadRecord]]
+  test_fail_post_rename_stat_rem : Mutex[Array[Int]]
+  test_fail_ws_uploads_dir_io_once : Mutex[Array[Bool]]
+}
+
+pub fn UploadPartsBook::new() -> UploadPartsBook {
+  UploadPartsBook::with_config(UploadConfig::default())
+}
+
+pub fn UploadPartsBook::with_config(cfg : UploadConfig) -> UploadPartsBook {
+  UploadPartsBook::{
+    cfg,
+    starting: AtomicInt::new(0),
+    locks: Mutex::new(Map::new()),
+    active_files: Mutex::new(Map::new()),
+    assembled: Mutex::new(Map::new()),
+    staged_owners: Mutex::new(Map::new()),
+    consumed_owners: Mutex::new(Map::new()),
+    test_fail_post_rename_stat_rem: Mutex::new([0]),
+    test_fail_ws_uploads_dir_io_once: Mutex::new([false]),
+  }
+}
+
+fn UploadPartsBook::arm_test_fail_post_rename_stat_once(self : UploadPartsBook) -> Unit {
+  self.arm_test_fail_post_rename_stat_times(1)
+}
+
+fn UploadPartsBook::arm_test_fail_post_rename_stat_times(self : UploadPartsBook, n : Int) -> Unit {
+  self.test_fail_post_rename_stat_rem.with_lock(fn(rem : Array[Int]) -> Unit { rem[0] = n })
+}
+
+fn UploadPartsBook::take_test_fail_post_rename_stat_once(self : UploadPartsBook) -> Bool {
+  self.test_fail_post_rename_stat_rem.with_lock(fn(rem : Array[Int]) -> Bool {
+    if rem[0] > 0 {
+      rem[0] = rem[0] - 1
+      true
+    } else {
+      false
+    }
+  })
+}
+
+fn UploadPartsBook::arm_test_fail_ws_uploads_dir_io_once(self : UploadPartsBook) -> Unit {
+  self.test_fail_ws_uploads_dir_io_once.with_lock(fn(flag : Array[Bool]) -> Unit { flag[0] = true })
+}
+
+fn UploadPartsBook::take_test_fail_ws_uploads_dir_io_once(self : UploadPartsBook) -> Bool {
+  self.test_fail_ws_uploads_dir_io_once.with_lock(fn(flag : Array[Bool]) -> Bool {
+    let v = flag[0]
+    flag[0] = false
+    v
+  })
+}
+
+fn UploadPartsBook::register_staged_owner(
+  self : UploadPartsBook,
+  leaf : String,
+  owner_scope : String,
+  dev : Int64,
+  ino : Int64,
+  size : Int64,
+) -> Unit {
+  self.staged_owners.with_lock(fn(m : Map[String, StagedUploadOwner]) -> Unit {
+    m.set(leaf, StagedUploadOwner::{ owner_scope, dev, ino, size })
+  })
+}
+
+fn UploadPartsBook::unregister_staged_owner(self : UploadPartsBook, leaf : String) -> Unit {
+  self.staged_owners.with_lock(fn(m : Map[String, StagedUploadOwner]) -> Unit {
+    let _ = m.remove(leaf)
+  })
+}
+
+fn UploadPartsBook::verify_staged_owner(
+  self : UploadPartsBook,
+  leaf : String,
+  owner_scope : String,
+  dev : Int64,
+  ino : Int64,
+  size : Int64,
+) -> Bool {
+  self.staged_owners.with_lock(fn(m : Map[String, StagedUploadOwner]) -> Bool {
+    match m.get(leaf) {
+      Some(o) => o.owner_scope == owner_scope && o.dev == dev && o.ino == ino && o.size == size
+      None => false
+    }
+  })
+}
+
+fn UploadPartsBook::prune_consumed_owners(self : UploadPartsBook, now_ms : Int64) -> Unit {
+  let keep_ms = self.cfg.assembled_keep_ms
+  self.consumed_owners.with_lock(fn(m : Map[String, ConsumedUploadRecord]) -> Unit {
+    for k in m.keys() {
+      match m.get(k) {
+        Some(r) if now_ms - r.consumed_at_ms > keep_ms => {
+          let _ = m.remove(k)
+        }
+        _ => ()
+      }
+    }
+  })
+}
+
+fn UploadPartsBook::record_consumed_owner(
+  self : UploadPartsBook,
+  w : World,
+  leaf : String,
+  owner_scope : String,
+  dst_workspace : String,
+  dev : Int64,
+  ino : Int64,
+  size : Int64,
+) -> Unit {
+  let now_ms = self.now(w)
+  let keep_ms = self.cfg.assembled_keep_ms
+  self.staged_owners.with_lock(fn(m : Map[String, StagedUploadOwner]) -> Unit {
+    let _ = m.remove(leaf)
+  })
+  self.consumed_owners.with_lock(fn(m : Map[String, ConsumedUploadRecord]) -> Unit {
+    for k in m.keys() {
+      match m.get(k) {
+        Some(r) if now_ms - r.consumed_at_ms > keep_ms => {
+          let _ = m.remove(k)
+        }
+        _ => ()
+      }
+    }
+    m.set(leaf, ConsumedUploadRecord::{ owner_scope, dst_workspace, dev, ino, size, consumed_at_ms: now_ms })
+  })
+}
+
+fn UploadPartsBook::restore_staged_owner_on_rollback(
+  self : UploadPartsBook,
+  leaf : String,
+  owner_scope : String,
+  dev : Int64,
+  ino : Int64,
+  size : Int64,
+) -> Unit {
+  self.consumed_owners.with_lock(fn(m : Map[String, ConsumedUploadRecord]) -> Unit {
+    let _ = m.remove(leaf)
+  })
+  self.staged_owners.with_lock(fn(m : Map[String, StagedUploadOwner]) -> Unit {
+    m.set(leaf, StagedUploadOwner::{ owner_scope, dev, ino, size })
+  })
+}
+
+fn UploadPartsBook::verify_consumed_owner(
+  self : UploadPartsBook,
+  w : World,
+  leaf : String,
+  owner_scope : String,
+  dst_workspace : String,
+  dev : Int64,
+  ino : Int64,
+  size : Int64,
+) -> Bool {
+  let now_ms = self.now(w)
+  let keep_ms = self.cfg.assembled_keep_ms
+  self.consumed_owners.with_lock(fn(m : Map[String, ConsumedUploadRecord]) -> Bool {
+    match m.get(leaf) {
+      Some(r) if now_ms - r.consumed_at_ms > keep_ms => {
+        let _ = m.remove(leaf)
+        false
+      }
+      Some(r) => r.owner_scope == owner_scope && r.dst_workspace == dst_workspace && r.dev == dev && r.ino == ino && r.size == size
+      None => false
+    }
+  })
+}
+
+fn UploadPartsBook::now(self : UploadPartsBook, w : World) -> Int64 {
+  match self.cfg.clock_override {
+    Some(mu) => mu.with_lock(fn(v) { v })
+    None => clock_now_ms(w)
+  }
+}
+
+fn UploadPartsBook::disk_free(self : UploadPartsBook, dir : String) -> Option[Int64] {
+  match self.cfg.disk_free_override {
+    Some(mu) => mu.with_lock(fn(v) { v })
+    None => mesh_upload_disk_free_os(dir)
+  }
+}
+
+fn UploadPartsBook::acquire_id_lock(self : UploadPartsBook, key : String) -> Mutex[Unit] {
+  self.locks.with_lock(fn(locks : Map[String, UploadIdSlot]) -> Mutex[Unit] {
+    let slot = match locks.get(key) {
+      Some(existing) => UploadIdSlot::{ mu: existing.mu, refs: existing.refs + 1 }
+      None => UploadIdSlot::{ mu: Mutex::new(()), refs: 1 }
+    }
+    locks.set(key, slot)
+    slot.mu
+  })
+}
+
+fn UploadPartsBook::release_id_lock(self : UploadPartsBook, key : String) -> Unit {
+  self.locks.with_lock(fn(locks : Map[String, UploadIdSlot]) -> Unit {
+    match locks.get(key) {
+      Some(existing) if existing.refs > 1 => locks.set(key, UploadIdSlot::{ mu: existing.mu, refs: existing.refs - 1 })
+      _ => {
+        let _ = locks.remove(key)
+      }
+    }
+  })
+}
+
+fn UploadPartsBook::pin_active_file(self : UploadPartsBook, name : String) -> Unit {
+  self.active_files.with_lock(fn(m : Map[String, Int]) -> Unit {
+    let n = m.get(name).unwrap_or(0)
+    m.set(name, n + 1)
+  })
+}
+
+fn UploadPartsBook::unpin_active_file(self : UploadPartsBook, name : String) -> Unit {
+  self.active_files.with_lock(fn(m : Map[String, Int]) -> Unit {
+    match m.get(name) {
+      Some(n) if n > 1 => m.set(name, n - 1)
+      _ => {
+        let _ = m.remove(name)
+      }
+    }
+  })
+}
+
+fn UploadPartsBook::is_active_file(self : UploadPartsBook, name : String) -> Bool {
+  self.active_files.with_lock(fn(m : Map[String, Int]) -> Bool { m.get(name) is Some(_) })
+}
+
+fn UploadPartsBook::check_assembled(self : UploadPartsBook, key : String, now_ms : Int64) -> Option[AssembledUpload] {
+  let keep_ms = self.cfg.assembled_keep_ms
+  self.assembled.with_lock(fn(assembled : Map[String, AssembledUpload]) -> Option[AssembledUpload] {
+    for k in assembled.keys() {
+      match assembled.get(k) {
+        Some(v) if now_ms - v.at > keep_ms => {
+          let _ = assembled.remove(k)
+        }
+        _ => ()
+      }
+    }
+    assembled.get(key)
+  })
+}
+
+fn UploadPartsBook::record_assembled(
+  self : UploadPartsBook,
+  key : String,
+  now_ms : Int64,
+  name : String,
+  path : String,
+  size : Int64,
+) -> Unit {
+  self.assembled.with_lock(fn(assembled : Map[String, AssembledUpload]) -> Unit {
+    assembled.set(key, AssembledUpload::{ at: now_ms, name, path, size })
+  })
+}
+
+fn upload_msg_too_large(is_en : Bool) -> String {
+  if is_en { "File too large (max 50 MB)" } else { "文件太大了，最多 50 MB" }
+}
+
+fn upload_msg_too_large_parts(is_en : Bool) -> String {
+  if is_en { "File too large (max 1 GB)" } else { "文件太大了，最多 1 GB" }
+}
+
+fn upload_msg_no_room(is_en : Bool) -> String {
+  if is_en { "Not enough disk space on the station for this file" } else { "station 的磁盘空间不够放这个文件" }
+}
+
+/// Query OS free disk bytes for `path` via `station_sys::disk_of_json` (cross-platform statvfs/GetDiskFreeSpaceExW).
+/// Returns `None` when unavailable or on error (fail-open per contract A.2.4).
+pub fn mesh_upload_disk_free_os(path : String) -> Option[Int64] {
+  let raw = match station_sys::disk_of_json(path) {
+    Some(t) => t
+    None => return None
+  }
+  let j = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(_) => return None
+  }
+  match base_codec::json_get(j, "free") {
+    Some(base_codec::Json::Num(n, repr)) => {
+      if repr != "" {
+        match base_codec::parse_int64_str(repr) {
+          Some(v) if v >= 0L => return Some(v)
+          _ => ()
+        }
+      }
+      if !n.is_finite() || n < 0.0 {
+        return None
+      }
+      if n >= 9223372036854775000.0 {
+        Some(9223372036854775807L)
+      } else {
+        Some(n.to_int64())
+      }
+    }
+    _ => None
+  }
+}
+
+/// Truncate UTF-8 `s` to at most `max_bytes` bytes without splitting a multi-byte character.
+fn upload_head_utf8_bytes(s : String, max_bytes : Int) -> String {
+  if s.length() <= max_bytes {
+    return s
+  }
+  if max_bytes <= 0 {
+    return ""
+  }
+  let mut i = max_bytes
+  while i > 0 && (s.code_unit_at(i) & 0xC0) == 0x80 {
+    i = i - 1
+  }
+  s.slice(0, i)
+}
+
+fn is_win_reserved_char(c : Int) -> Bool {
+  // `:`, `*`, `?`, `"`, `<`, `>`, `|`
+  c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124
+}
+
+/// Clean an upload filename across POSIX and Windows:
+/// - takes the last segment across both `/` and `\`
+/// - replaces control characters (`< 0x20`) and Windows reserved characters (`:*?"<>|`, blocking ADS) with `_`
+/// - strips leading `.` characters
+/// - truncates to at most 120 Unicode code points without splitting UTF-8 sequences
+/// - falls back to `"file"` when empty.
+pub fn mesh_clean_upload_name(name : String) -> String {
+  let norm = name.replace("\\", "/")
+  let mut last_slash = -1
+  for i in 0..<norm.length() {
+    if norm.code_unit_at(i) == 47 {
+      last_slash = i
+    }
+  }
+  let base = if last_slash >= 0 { norm.slice(last_slash + 1, norm.length()) } else { norm }
+  let replaced = StringBuilder::new()
+  for i in 0..<base.length() {
+    let c = base.code_unit_at(i) & 0xFF
+    if c < 0x20 || is_win_reserved_char(c) {
+      replaced.write_byte((95).to_byte())
+    } else {
+      replaced.write_byte(c.to_byte())
+    }
+  }
+  let s = replaced.to_string()
+  let mut start = 0
+  while start < s.length() && s.code_unit_at(start) == 46 {
+    start = start + 1
+  }
+  let trimmed = if start > 0 { s.slice(start, s.length()) } else { s }
+  let cut = mesh_take_chars(trimmed, MESH_UPLOAD_NAME_MAX_CHARS)
+  if cut == "" { "file" } else { cut }
+}
+
+/// On-disk filename leaf derived from `mesh_clean_upload_name`, bounded to `<= 180` UTF-8 bytes
+/// so `<timestamp>-<6hex>-<leaf>` always fits inside 255-byte filesystem limits even for wide scripts.
+pub fn mesh_disk_upload_name(name : String) -> String {
+  let cleaned = mesh_clean_upload_name(name)
+  let cut = upload_head_utf8_bytes(cleaned, MESH_UPLOAD_DISK_LEAF_MAX_BYTES)
+  if cut == "" { "file" } else { cut }
+}
+
+/// Validate `POST /uploads/parts` upload `id`: strictly `/^[A-Za-z0-9_-]{8,64}$/`.
+pub fn mesh_is_valid_upload_id(id : String) -> Bool {
+  let n = id.length()
+  if n < 8 || n > 64 {
+    return false
+  }
+  for i in 0..<n {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+/// Return `true` when `path` (after normalization) resolves to a `.part-*` staging file inside
+/// `<data_dir>/uploads`. Used by `POST /threads/:id/messages` to reject unfinished chunked uploads.
+pub fn mesh_is_part_upload_path(w : World, data_dir : String, path : String) -> Bool {
+  if data_dir == "" || path == "" {
+    return false
+  }
+  let is_win = fs::is_windows()
+  let uploads_dir = fs::join(data_dir, "uploads")
+  let uploads_root = match mesh_canonicalize(w, uploads_dir) {
+    Some(p) => p
+    None => station_sys::normalize_realpath_for_os(is_win, uploads_dir)
+  }
+  let norm_path = match mesh_canonicalize(w, path) {
+    Some(p) => p
+    None => station_sys::normalize_realpath_for_os(is_win, path)
+  }
+  if !mesh_path_strictly_within(norm_path, uploads_root, is_win) {
+    return false
+  }
+  let mut slash = -1
+  for i in 0..<norm_path.length() {
+    if norm_path.code_unit_at(i) == 47 {
+      slash = i
+    }
+  }
+  let leaf = if slash >= 0 { norm_path.slice(slash + 1, norm_path.length()) } else { norm_path }
+  leaf.starts_with(MESH_PART_PREFIX)
+}
+
+fn upload_scope_key(viewer : station_mesh::Viewer, host : String) -> String {
+  viewer.email + "\u{0}" + viewer.workspace + "\u{0}" + host
+}
+
+fn upload_part_filename(scope_key : String, id : String) -> String {
+  // Full lowercase SHA-256 hex digest of `(scope_key, id)` prevents case-only `id` collisions
+  // on case-insensitive APFS/NTFS volumes while keeping the `.part-` prefix invariant.
+  let digest = crypto::sha256_hex((scope_key + "\u{0}" + id).to_bytes())
+  MESH_PART_PREFIX + digest
+}
+
+fn UploadPartsBook::next_hex6(self : UploadPartsBook, w : World, now_ms : Int64, salt : String) -> String {
+  match self.cfg.hex_override {
+    Some(mu) => {
+      let popped = mu.with_lock(fn(arr : Array[String]) -> Option[String] {
+        if arr.length() == 0 {
+          return None
+        }
+        let first = arr[0]
+        let rest : Array[String] = []
+        for i in 1..<arr.length() {
+          rest.push(arr[i])
+        }
+        arr.clear()
+        for s in rest {
+          arr.push(s)
+        }
+        Some(first)
+      })
+      match popped {
+        Some(h) if h != "" => return h
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  match rand::random_hex(w, 3) {
+    Ok(h) if h.length() >= 6 => h.slice(0, 6)
+    _ => crypto::sha256_hex((now_ms.to_string() + "\u{0}" + salt).to_bytes()).slice(0, 6)
+  }
+}
+
+/// Stream `body[start..end)` to `f` in bounded 64 KiB slices without copying the entire body.
+fn upload_write_imm_slice(w : World, f : fs::File, body : ImmBytes, start : Int, end : Int) -> Result[Unit, ioerr::IoError] {
+  let chunk_size = 65536
+  let mut off = start
+  while off < end {
+    let next = if off + chunk_size < end { off + chunk_size } else { end }
+    let slice_bytes = body.slice(off, next).to_bytes()
+    match fs::write_all(w, f, slice_bytes) {
+      Ok(()) => ()
+      Err(e) => return Err(e)
+    }
+    off = next
+  }
+  Ok(())
+}
+
+/// Canonicalize `data_dir` (failing closed on relative/missing/unresolvable paths), then open
+/// `<abs_data_dir>/uploads` via `nofollow` from the trusted `data_dir` directory handle (rejecting
+/// directory symlinks so sweep/write/publish can never escape `data_dir`).
+fn open_trusted_uploads_dir(w : World, data_dir : String) -> Result[(fs::Dir, String), String] {
+  if data_dir == "" || data_dir.contains("\u{0}") {
+    return Err("invalid station data directory")
+  }
+  let abs_root = match fs::canonicalize(w, data_dir) {
+    Ok(p) if p != "" => p
+    _ => return Err("cannot resolve station data directory")
+  }
+  let is_abs = if fs::is_windows() {
+    abs_root.starts_with("\\\\") || (abs_root.length() >= 3 && abs_root.code_unit_at(1) == 58)
+  } else {
+    abs_root.starts_with("/")
+  }
+  if !is_abs {
+    return Err("station data directory is not absolute")
+  }
+  let root_dir = match fs::open_dir(w, abs_root) {
+    Ok(d) => d
+    Err(_) => return Err("cannot open station data directory")
+  }
+  match fs::dir_symlink_metadata_at(w, root_dir, "uploads") {
+    Ok(info) =>
+    if info.kind != fs::FileKind::Dir || fs::is_name_surrogate(info) {
+      let _ = fs::dir_close(w, root_dir)
+      return Err("uploads path is not a regular directory")
+    }
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound =>
+    match fs::dir_create_dir(w, root_dir, "uploads", 493L) {
+      Ok(()) => ()
+      Err(ce) if ce.kind == ioerr::ErrorKind::AlreadyExists => ()
+      Err(_) => {
+        let _ = fs::dir_close(w, root_dir)
+        return Err("cannot make the uploads folder")
+      }
+    }
+    Err(_) => {
+      let _ = fs::dir_close(w, root_dir)
+      return Err("cannot stat uploads folder")
+    }
+  }
+  let uploads_dir = match fs::open_subdir(w, root_dir, "uploads") {
+    Ok(d) => d
+    Err(_) => {
+      let _ = fs::dir_close(w, root_dir)
+      return Err("cannot open uploads folder")
+    }
+  }
+  let _ = fs::dir_close(w, root_dir)
+  match fs::dir_metadata(w, uploads_dir) {
+    Ok(info) if info.kind == fs::FileKind::Dir && !fs::is_name_surrogate(info) =>
+    Ok((uploads_dir, fs::join(abs_root, "uploads")))
+    _ => {
+      let _ = fs::dir_close(w, uploads_dir)
+      Err("uploads handle is not a directory")
+    }
+  }
+}
+
+fn upload_remove_file_dir(w : World, d : fs::Dir, name : String, fail_injected : Bool) -> Result[Unit, ioerr::ErrorKind] {
+  if fail_injected {
+    return Err(ioerr::ErrorKind::PermissionDenied)
+  }
+  match fs::dir_remove_file(w, d, name) {
+    Ok(()) => Ok(())
+    Err(e) => Err(e.kind)
+  }
+}
+
+/// Remove regular staged files in the trusted `uploads_dir` handle whose `mtime` is strictly older
+/// than `staged_for_ms` (24h). Active check, `dir_symlink_metadata_at`, and `dir_remove_file` are
+/// coordinated under `active_files` so a concurrent upload can never pin a file between check and unlink.
+fn UploadPartsBook::sweep_staged(self : UploadPartsBook, w : World, d : fs::Dir, now_ms : Int64) -> Unit {
+  let entries = match fs::dir_read_dir_meta(w, d) {
+    Ok(es) => es
+    Err(_) => return
+  }
+  match self.cfg.sweep_barrier {
+    Some((entered, release)) => {
+      let _ = entered.try_send(())
+      let _ = release.recv()
+    }
+    None => ()
+  }
+  let ttl = self.cfg.staged_for_ms
+  let swept : Array[String] = []
+  for entry in entries {
+    let name = entry.name
+    self.active_files.with_lock(fn(active : Map[String, Int]) -> Unit {
+      if active.get(name) is Some(_) {
+        return
+      }
+      match fs::dir_symlink_metadata_at(w, d, name) {
+        Ok(info) if info.kind == fs::FileKind::File && !fs::is_name_surrogate(info) =>
+        if now_ms - info.mtime_ms > ttl {
+          if fs::dir_remove_file(w, d, name) is Ok(()) {
+            swept.push(name)
+          }
+        }
+        _ => ()
+      }
+    })
+  }
+  for name in swept {
+    self.unregister_staged_owner(name)
+  }
+  self.prune_consumed_owners(now_ms)
+}
+
+/// Atomic no-replace, nofollow publish inside the already-verified `uploads_dir` handle.
+/// Never overwrites an existing target; falls back to POSIX `dir_hard_link` + `dir_remove_file`
+/// when `dir_rename_noreplace` returns `Unsupported` (or when `force_hardlink` is set in tests),
+/// rolling back the hard-linked target if removing the source fails.
+fn upload_publish_noreplace_dir(
+  w : World,
+  d : fs::Dir,
+  src_name : String,
+  dst_name : String,
+  force_hardlink : Bool,
+  fail_rm_src : Bool,
+) -> Result[Unit, ioerr::ErrorKind] {
+  match fs::dir_symlink_metadata_at(w, d, src_name) {
+    Ok(info) if info.kind == fs::FileKind::File && !fs::is_name_surrogate(info) => ()
+    Ok(_) => return Err(ioerr::ErrorKind::InvalidInput)
+    Err(e) => return Err(e.kind)
+  }
+  let do_hardlink = fn() -> Result[Unit, ioerr::ErrorKind] {
+    match fs::dir_hard_link(w, d, src_name, d, dst_name) {
+      Ok(()) =>
+      match upload_remove_file_dir(w, d, src_name, fail_rm_src) {
+        Ok(()) => Ok(())
+        Err(ioerr::ErrorKind::NotFound) => Ok(())
+        Err(re) => {
+          // Roll back the published link so we never leave a live `.part-*` sharing an inode with dst.
+          let _ = fs::dir_remove_file(w, d, dst_name)
+          Err(re)
+        }
+      }
+      Err(le) => Err(le.kind)
+    }
+  }
+  if force_hardlink && !fs::is_windows() {
+    return do_hardlink()
+  }
+  match fs::dir_rename_noreplace(w, d, src_name, d, dst_name) {
+    Ok(()) => Ok(())
+    Err(e) =>
+    if !fs::is_windows() && e.kind == ioerr::ErrorKind::Unsupported {
+      do_hardlink()
+    } else {
+      Err(e.kind)
+    }
+  }
+}
+
+/// Publish `src_name` in `uploads_dir` to a unique non-existing `<stamp>-<6hex>-<disk_leaf>` target,
+/// retrying with a fresh 6-hex suffix on `AlreadyExists` collisions, and returning the verified
+/// `(shown, dst_path, dst_name, dev, ino, size)` of the published file.
+fn UploadPartsBook::publish_with_retry(
+  self : UploadPartsBook,
+  w : World,
+  d : fs::Dir,
+  dir_abs : String,
+  src_name : String,
+  raw_name : String,
+  now_ms : Int64,
+) -> Result[(String, String, String, Int64, Int64, Int64), String] {
+  let shown = mesh_clean_upload_name(raw_name)
+  let disk_leaf = mesh_disk_upload_name(raw_name)
+  let iso = share_format_iso_utc_ms(now_ms)
+  let stamp = iso.slice(0, 19).replace(":", "-").replace(".", "-")
+  for attempt in 0..<8 {
+    let hex = self.next_hex6(w, now_ms, raw_name + "#" + attempt.to_string())
+    let dst_name = stamp + "-" + hex + "-" + disk_leaf
+    let dst_path = fs::join(dir_abs, dst_name)
+    if dst_path.length() > MESH_UPLOAD_PATH_MAX_BYTES {
+      return Err("upload path too long")
+    }
+    match upload_publish_noreplace_dir(w, d, src_name, dst_name, self.cfg.force_hardlink_fallback, self.cfg.fail_remove_source) {
+      Ok(()) => match verify_regular_unlinked_file(w, d, dst_name) {
+        Ok((dev, ino, sz)) => return Ok((shown, dst_path, dst_name, dev, ino, sz))
+        Err(_) => {
+          let _ = fs::dir_remove_file(w, d, dst_name)
+          return Err("cannot verify published upload")
+        }
+      }
+      Err(ioerr::ErrorKind::AlreadyExists) => continue
+      Err(_) => return Err("cannot publish upload")
+    }
+  }
+  Err("cannot allocate unique upload path")
+}
+
+/// Atomically write `body` (streamed in bounded slices) into a same-directory temp file inside `d`
+/// and publish it via `publish_with_retry` without overwriting any existing target.
+fn UploadPartsBook::write_new_atomic_imm(
+  self : UploadPartsBook,
+  w : World,
+  d : fs::Dir,
+  dir_abs : String,
+  raw_name : String,
+  body : ImmBytes,
+  now_ms : Int64,
+) -> Result[(String, String, String, Int64, Int64, Int64), String] {
+  let tmp_hex = match rand::random_hex(w, 4) {
+    Ok(h) if h.length() >= 8 => h.slice(0, 8)
+    _ => crypto::sha256_hex((now_ms.to_string() + "\u{0}" + raw_name).to_bytes()).slice(0, 8)
+  }
+  let tmp_name = ".tmp-" + tmp_hex + "-" + now_ms.to_string()
+  self.pin_active_file(tmp_name)
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create_new: true,
+    nofollow: true,
+    mode: 420,
+  }
+  let f = match fs::dir_open_file(w, d, tmp_name, opts) {
+    Ok(h) => h
+    Err(e) => {
+      self.unpin_active_file(tmp_name)
+      return Err("cannot create temp upload: " + e.message)
+    }
+  }
+  let wr = if body.length() > 0 { upload_write_imm_slice(w, f, body, 0, body.length()) } else { Ok(()) }
+  let cr = fs::close(w, f)
+  match (wr, cr) {
+    (Ok(()), Ok(())) => ()
+    (Err(e), _) => {
+      let _ = fs::dir_remove_file(w, d, tmp_name)
+      self.unpin_active_file(tmp_name)
+      return Err("cannot write upload: " + e.message)
+    }
+    (_, Err(e)) => {
+      let _ = fs::dir_remove_file(w, d, tmp_name)
+      self.unpin_active_file(tmp_name)
+      return Err("cannot close upload: " + e.message)
+    }
+  }
+  let published = self.publish_with_retry(w, d, dir_abs, tmp_name, raw_name, now_ms)
+  if published is Err(_) {
+    let _ = fs::dir_remove_file(w, d, tmp_name)
+  }
+  self.unpin_active_file(tmp_name)
+  published
+}
+
+fn upload_file_json(name : String, path : String, size : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("name", base_codec::json_str(name)),
+    ("path", base_codec::json_str(path)),
+    ("size", base_codec::json_int64(size)),
+  ])
+}
+
+fn upload_part_have_json(have : Int64) -> base_codec::Json {
+  base_codec::json_obj([("have", base_codec::json_int64(have))])
+}
+
+fn upload_part_done_json(have : Int64, name : String, path : String, size : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("have", base_codec::json_int64(have)),
+    ("file", upload_file_json(name, path, size)),
+  ])
+}
+
+/// `POST /uploads?name=<name>`: store a single-shot upload (<= 50 MiB) atomically in `<data_dir>/uploads`.
+pub fn UploadPartsBook::handle_upload(
+  self : UploadPartsBook,
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String = "",
+) -> station_mesh::TransportReply {
+  if self.starting.load() != 0 || ctx.data_dir == "" {
+    return mesh_http_error_reply(503, "station starting")
+  }
+  let is_en = mesh_req_is_en(req)
+  let body_len = req.body.length()
+  if body_len > self.cfg.max_upload_bytes {
+    return mesh_http_error_reply(413, upload_msg_too_large(is_en))
+  }
+  let pairs = mesh_parse_query_pairs(req.search)
+  let raw_name = mesh_query_first(pairs, "name").unwrap_or("file")
+  let (uploads_dir, dir_abs) = match open_trusted_uploads_dir(w, ctx.data_dir) {
+    Ok(v) => v
+    Err(msg) => return mesh_http_error_reply(500, msg)
+  }
+  let now_ms = self.now(w)
+  self.sweep_staged(w, uploads_dir, now_ms)
+  let res = self.write_new_atomic_imm(w, uploads_dir, dir_abs, raw_name, req.body, now_ms)
+  let _ = fs::dir_close(w, uploads_dir)
+  let (shown, dst_path, dst_name, dev, ino, sz) = match res {
+    Ok(p) => p
+    Err(msg) => return mesh_http_error_reply(500, msg)
+  }
+  let scope_key = upload_scope_key(req.admitted.viewer, host)
+  self.register_staged_owner(dst_name, scope_key, dev, ino, sz)
+  mesh_base_json_reply(200, upload_file_json(shown, dst_path, body_len.to_int64()))
+}
+
+struct ParsedPartQuery {
+  id : String
+  name : String
+  size : Int64
+  offset : Int64
+}
+
+/// `POST /uploads/parts?id=<id>&name=<name>&size=<size>&offset=<offset>`:
+/// chunked resumable upload serialized per `(viewer.email, viewer.workspace, host, id)`.
+pub fn UploadPartsBook::handle_upload_part(
+  self : UploadPartsBook,
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+) -> station_mesh::TransportReply {
+  if self.starting.load() != 0 || ctx.data_dir == "" {
+    return mesh_http_error_reply(503, "station starting")
+  }
+  let is_en = mesh_req_is_en(req)
+  let pairs = mesh_parse_query_pairs(req.search)
+  let id = mesh_query_first(pairs, "id").unwrap_or("")
+  if !mesh_is_valid_upload_id(id) {
+    return mesh_http_error_reply(400, "invalid upload id")
+  }
+  let size = match mesh_query_first(pairs, "size") {
+    Some(s) =>
+    match mesh_parse_uint_safe(s) {
+      Some(v) => v
+      None => return mesh_http_error_reply(400, "invalid upload size or offset")
+    }
+    None => return mesh_http_error_reply(400, "invalid upload size or offset")
+  }
+  let offset = match mesh_query_first(pairs, "offset") {
+    Some(s) =>
+    match mesh_parse_uint_safe(s) {
+      Some(v) => v
+      None => return mesh_http_error_reply(400, "invalid upload size or offset")
+    }
+    None => return mesh_http_error_reply(400, "invalid upload size or offset")
+  }
+  if offset > size {
+    return mesh_http_error_reply(400, "invalid upload size or offset")
+  }
+  if size > self.cfg.max_parts_upload_bytes {
+    return mesh_http_error_reply(413, upload_msg_too_large_parts(is_en))
+  }
+  let blen = req.body.length().to_int64()
+  if blen > self.cfg.max_part_bytes || offset + blen > size {
+    return mesh_http_error_reply(413, "upload part too large")
+  }
+  let raw_name = mesh_query_first(pairs, "name").unwrap_or("file")
+  let q = ParsedPartQuery::{ id, name: raw_name, size, offset }
+  let scope_key = upload_scope_key(req.admitted.viewer, host)
+  let lock_key = scope_key + "\u{0}" + id
+  let part_name = upload_part_filename(scope_key, id)
+  let id_mu = self.acquire_id_lock(lock_key)
+  let res = id_mu.with_lock(fn(_) -> station_mesh::TransportReply {
+    self.pin_active_file(part_name)
+    let reply = self.save_part_locked(w, ctx.data_dir, scope_key, lock_key, part_name, q, req.body, is_en)
+    self.unpin_active_file(part_name)
+    reply
+  })
+  self.release_id_lock(lock_key)
+  res
+}
+
+fn UploadPartsBook::save_part_locked(
+  self : UploadPartsBook,
+  w : World,
+  data_dir : String,
+  scope_key : String,
+  lock_key : String,
+  part_name : String,
+  q : ParsedPartQuery,
+  body : ImmBytes,
+  is_en : Bool,
+) -> station_mesh::TransportReply {
+  let now_ms = self.now(w)
+  match self.check_assembled(lock_key, now_ms) {
+    Some(done) => return mesh_base_json_reply(200, upload_part_done_json(q.size, done.name, done.path, done.size))
+    None => ()
+  }
+  let (uploads_dir, dir_abs) = match open_trusted_uploads_dir(w, data_dir) {
+    Ok(v) => v
+    Err(msg) => return mesh_http_error_reply(500, msg)
+  }
+  let reply = self.save_part_in_dir(w, uploads_dir, dir_abs, scope_key, lock_key, part_name, q, body, is_en, now_ms)
+  let _ = fs::dir_close(w, uploads_dir)
+  reply
+}
+
+fn UploadPartsBook::save_part_in_dir(
+  self : UploadPartsBook,
+  w : World,
+  uploads_dir : fs::Dir,
+  dir_abs : String,
+  scope_key : String,
+  lock_key : String,
+  part_name : String,
+  q : ParsedPartQuery,
+  body : ImmBytes,
+  is_en : Bool,
+  now_ms : Int64,
+) -> station_mesh::TransportReply {
+  self.sweep_staged(w, uploads_dir, now_ms)
+  let have = match fs::dir_symlink_metadata_at(w, uploads_dir, part_name) {
+    Ok(info) =>
+    if info.kind == fs::FileKind::File && !fs::is_name_surrogate(info) && info.size >= 0L {
+      // Strictly older than `staged_for_ms` (24h): delete stale expired `.part-*` before resuming
+      // so old partial bytes are never spliced into a fresh upload; exact `== 24h` is kept.
+      if now_ms - info.mtime_ms > self.cfg.staged_for_ms {
+        match upload_remove_file_dir(w, uploads_dir, part_name, self.cfg.fail_remove_source) {
+          Ok(()) | Err(ioerr::ErrorKind::NotFound) => 0L
+          Err(_) => return mesh_http_error_reply(500, "cannot remove expired upload part")
+        }
+      } else {
+        info.size
+      }
+    } else {
+      return mesh_http_error_reply(400, "invalid upload part")
+    }
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => 0L
+    Err(_) => return mesh_http_error_reply(500, "cannot stat upload part")
+  }
+  if have > q.size {
+    match upload_remove_file_dir(w, uploads_dir, part_name, self.cfg.fail_remove_source) {
+      Ok(()) | Err(ioerr::ErrorKind::NotFound) => return mesh_http_error_reply(400, "invalid upload size")
+      Err(_) => return mesh_http_error_reply(500, "cannot remove oversized upload part")
+    }
+  }
+  if have == 0L && q.offset == 0L {
+    match self.disk_free(dir_abs) {
+      Some(free) if free < q.size + self.cfg.disk_spare_bytes =>
+      return mesh_http_error_reply(507, upload_msg_no_room(is_en))
+      _ => ()
+    }
+  }
+  let blen = body.length().to_int64()
+  // Ahead-of-cursor chunk (`offset > have`): never append, return `200 {"have": have}` (no 409).
+  if q.offset > have {
+    return mesh_base_json_reply(200, upload_part_have_json(have))
+  }
+  let mut got = have
+  if q.offset + blen > have {
+    let tail_start = (have - q.offset).to_int()
+    let opts = fs::OpenOptions::{
+      ..fs::open_options(),
+      read: false,
+      write: true,
+      create: true,
+      append: true,
+      nofollow: true,
+      mode: 420,
+    }
+    let f = match fs::dir_open_file(w, uploads_dir, part_name, opts) {
+      Ok(h) => h
+      Err(_) => return mesh_http_error_reply(500, "cannot write upload part")
+    }
+    let wr = upload_write_imm_slice(w, f, body, tail_start, body.length())
+    let cr = fs::close(w, f)
+    match (wr, cr) {
+      (Ok(()), Ok(())) => ()
+      _ => return mesh_http_error_reply(500, "cannot write upload part")
+    }
+    got = match fs::dir_symlink_metadata_at(w, uploads_dir, part_name) {
+      Ok(info) if info.kind == fs::FileKind::File && !fs::is_name_surrogate(info) => info.size
+      _ => return mesh_http_error_reply(500, "cannot stat upload part")
+    }
+  }
+  if got < q.size {
+    return mesh_base_json_reply(200, upload_part_have_json(got))
+  }
+  if got != q.size {
+    let _ = fs::dir_remove_file(w, uploads_dir, part_name)
+    return mesh_http_error_reply(500, "upload size mismatch")
+  }
+  let (shown, dst_path, dst_name, dev, ino, sz) = if q.size == 0L && have == 0L && blen == 0L {
+    // Explicit zero-byte completion: publish an empty file atomically without expecting `.part-*`.
+    match self.write_new_atomic_imm(w, uploads_dir, dir_abs, q.name, Bytes::new(0).to_imm(), now_ms) {
+      Ok(p) => p
+      Err(msg) => return mesh_http_error_reply(500, msg)
+    }
+  } else {
+    match self.publish_with_retry(w, uploads_dir, dir_abs, part_name, q.name, now_ms) {
+      Ok(p) => p
+      Err(msg) => return mesh_http_error_reply(500, msg)
+    }
+  }
+  self.register_staged_owner(dst_name, scope_key, dev, ino, sz)
+  // Re-read clock after publish completes to anchor the 1h `assembled` TTL accurately.
+  let done_ms = self.now(w)
+  self.record_assembled(lock_key, done_ms, shown, dst_path, q.size)
+  mesh_base_json_reply(200, upload_part_done_json(q.size, shown, dst_path, q.size))
+}
+
+fn upload_msg_not_uploaded(is_en : Bool) -> String {
+  if is_en { "Attachment isn't in uploads" } else { "附件不在上传目录里" }
+}
+
+/// Extract up to 20 raw attachment JSON objects from `input.attachments` (falling back to `input.files`).
+fn mesh_extract_raw_attachments(input : json::JsonValue) -> Array[json::JsonValue] {
+  let src = match json_get_field(input, "attachments") {
+    Some(json::JsonValue::JArr(xs)) if xs.length() > 0 => xs
+    _ => match json_get_field(input, "files") {
+      Some(json::JsonValue::JArr(xs)) if xs.length() > 0 => xs
+      _ => return []
+    }
+  }
+  let limit = if src.length() < 20 { src.length() } else { 20 }
+  let out : Array[json::JsonValue] = []
+  for i in 0..<limit {
+    out.push(src[i])
+  }
+  out
+}
+
+fn mesh_opt_positive_dim(item : json::JsonValue, key : String) -> Option[Int64] {
+  match json_get_field(item, key) {
+    Some(json::JsonValue::JInt(n)) if n > 0L && n <= MESH_JS_MAX_SAFE_INT => Some(n)
+    Some(json::JsonValue::JFloat(f)) if f.is_finite() && f >= 1.0 && f <= 9007199254740991.0 => Some(f.to_int64())
+    _ => None
+  }
+}
+
+fn mesh_opt_attachment_size(item : json::JsonValue, fallback : Int64) -> Int64 {
+  match json_get_field(item, "size") {
+    Some(json::JsonValue::JInt(n)) if n > 0L =>
+    if n > MESH_JS_MAX_SAFE_INT { MESH_JS_MAX_SAFE_INT } else { n }
+    Some(json::JsonValue::JFloat(f)) if f.is_finite() && f >= 1.0 =>
+    if f >= 9007199254740991.0 { MESH_JS_MAX_SAFE_INT } else { f.to_int64() }
+    _ => if fallback >= 0L { fallback } else { 0L }
+  }
+}
+
+/// Open `<canonical_workspace>/uploads` via `nofollow` (creating it when `create == true`).
+/// Rejects symlinks and Windows name surrogates so committed attachments never escape `workspace`,
+/// preserving `NotFound` / `Invalid` / `Io` error classification so transient directory I/O errors map to 5xx.
+fn open_trusted_workspace_uploads_dir(
+  w : World,
+  workspace : String,
+  create : Bool,
+  fail_io : Bool = false,
+) -> Result[(fs::Dir, String), VerifyFileErr] {
+  if fail_io {
+    return Err(VerifyFileErr::Io("injected workspace uploads dir io error"))
+  }
+  if workspace == "" || workspace.contains("\u{0}") {
+    return Err(VerifyFileErr::Invalid("invalid session workspace"))
+  }
+  let abs_ws = match fs::canonicalize(w, workspace) {
+    Ok(p) if p != "" => p
+    Ok(_) => return Err(VerifyFileErr::Invalid("cannot resolve session workspace"))
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => return Err(VerifyFileErr::NotFound)
+    Err(e) if e.kind == ioerr::ErrorKind::InvalidInput || e.kind == ioerr::ErrorKind::NotADirectory =>
+    return Err(VerifyFileErr::Invalid("cannot resolve session workspace"))
+    Err(e) => return Err(VerifyFileErr::Io("cannot resolve session workspace: " + e.message))
+  }
+  let ws_dir = match fs::open_dir(w, abs_ws) {
+    Ok(d) => d
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => return Err(VerifyFileErr::NotFound)
+    Err(e) if e.kind == ioerr::ErrorKind::InvalidInput || e.kind == ioerr::ErrorKind::NotADirectory =>
+    return Err(VerifyFileErr::Invalid("cannot open session workspace"))
+    Err(e) => return Err(VerifyFileErr::Io("cannot open session workspace: " + e.message))
+  }
+  match fs::dir_symlink_metadata_at(w, ws_dir, "uploads") {
+    Ok(info) =>
+    if info.kind != fs::FileKind::Dir || fs::is_name_surrogate(info) {
+      let _ = fs::dir_close(w, ws_dir)
+      return Err(VerifyFileErr::Invalid("workspace uploads path is not a regular directory"))
+    }
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound =>
+    if create {
+      match fs::dir_create_dir(w, ws_dir, "uploads", 493L) {
+        Ok(()) => ()
+        Err(ce) if ce.kind == ioerr::ErrorKind::AlreadyExists => ()
+        Err(ce) => {
+          let _ = fs::dir_close(w, ws_dir)
+          return Err(VerifyFileErr::Io("cannot create workspace uploads folder: " + ce.message))
+        }
+      }
+    } else {
+      let _ = fs::dir_close(w, ws_dir)
+      return Err(VerifyFileErr::NotFound)
+    }
+    Err(e) => {
+      let _ = fs::dir_close(w, ws_dir)
+      return Err(VerifyFileErr::Io("cannot stat workspace uploads folder: " + e.message))
+    }
+  }
+  let up_dir = match fs::open_subdir(w, ws_dir, "uploads") {
+    Ok(d) => d
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => {
+      let _ = fs::dir_close(w, ws_dir)
+      return Err(VerifyFileErr::NotFound)
+    }
+    Err(e) if e.kind == ioerr::ErrorKind::InvalidInput || e.kind == ioerr::ErrorKind::NotADirectory => {
+      let _ = fs::dir_close(w, ws_dir)
+      return Err(VerifyFileErr::Invalid("workspace uploads path is not a directory"))
+    }
+    Err(e) => {
+      let _ = fs::dir_close(w, ws_dir)
+      return Err(VerifyFileErr::Io("cannot open workspace uploads folder: " + e.message))
+    }
+  }
+  let _ = fs::dir_close(w, ws_dir)
+  match fs::dir_metadata(w, up_dir) {
+    Ok(info) if info.kind == fs::FileKind::Dir && !fs::is_name_surrogate(info) =>
+    Ok((up_dir, fs::join(abs_ws, "uploads")))
+    Ok(_) => {
+      let _ = fs::dir_close(w, up_dir)
+      Err(VerifyFileErr::Invalid("workspace uploads handle is not a directory"))
+    }
+    Err(e) => {
+      let _ = fs::dir_close(w, up_dir)
+      Err(VerifyFileErr::Io("cannot stat workspace uploads handle: " + e.message))
+    }
+  }
+}
+
+fn verify_file_err_message(e : VerifyFileErr) -> String {
+  match e {
+    VerifyFileErr::NotFound => "workspace uploads folder missing"
+    VerifyFileErr::Invalid(msg) => msg
+    VerifyFileErr::Io(msg) => msg
+  }
+}
+
+/// Extract the direct child leaf name when `child` is strictly a direct child of `root`
+/// (rejecting subdirectories, `..`, symlinks, drive prefixes, and invalid leaves).
+fn mesh_direct_child_leaf(child : String, root : String, is_win : Bool) -> Option[String] {
+  let (c_pre, c_segs) = match mesh_split_abs_path(child, is_win) {
+    Some(v) => v
+    None => return None
+  }
+  let (r_pre, r_segs) = match mesh_split_abs_path(root, is_win) {
+    Some(v) => v
+    None => return None
+  }
+  if c_pre != r_pre || c_segs.length() != r_segs.length() + 1 {
+    return None
+  }
+  for i in 0..<r_segs.length() {
+    if c_segs[i] != r_segs[i] {
+      return None
+    }
+  }
+  // Recover original case leaf from `child` (important on case-sensitive POSIX and for display).
+  let norm = if is_win { child.replace("\\", "/") } else { child }
+  let mut end = norm.length()
+  while end > 0 && norm.code_unit_at(end - 1) == 47 {
+    end = end - 1
+  }
+  let mut slash = -1
+  for i in 0..<end {
+    if norm.code_unit_at(i) == 47 {
+      slash = i
+    }
+  }
+  let leaf = if slash >= 0 { norm.slice(slash + 1, end) } else { norm.slice(0, end) }
+  if !mesh_is_valid_file_leaf(leaf) {
+    return None
+  }
+  Some(leaf)
+}
+
+enum VerifyFileErr {
+  NotFound
+  Invalid(String)
+  Io(String)
+}
+
+enum MoveFileErr {
+  Invalid(String)
+  Io(String)
+  /// `dir_rename_noreplace` already moved the file to `dst_dir/leaf`, but the immediate
+  /// post-rename `stat` hit a transient I/O error; caller MUST include this file in rollback
+  /// (keeping consumed ownership if rollback cannot verify/restore it).
+  MovedPostStatIo(String)
+}
+
+/// Verify `d/leaf` is a regular non-symlink file with `nlink < 2` and matching `dev`/`ino`
+/// across `dir_symlink_metadata_at` and `dir_open_file(nofollow=true) -> file_metadata`,
+/// keeping the verified file handle open for the caller.
+fn verify_regular_unlinked_file_open(
+  w : World,
+  d : fs::Dir,
+  leaf : String,
+) -> Result[(fs::File, Int64, Int64, Int64), VerifyFileErr] {
+  let lmeta = match fs::dir_symlink_metadata_at(w, d, leaf) {
+    Ok(m) => m
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => return Err(VerifyFileErr::NotFound)
+    Err(e) => return Err(VerifyFileErr::Io("cannot stat file: " + e.message))
+  }
+  if lmeta.kind != fs::FileKind::File || fs::is_name_surrogate(lmeta) || lmeta.size < 0L {
+    return Err(VerifyFileErr::Invalid("not a regular file"))
+  }
+  if lmeta.nlink >= 2L {
+    return Err(VerifyFileErr::Invalid("hardlinked file rejected"))
+  }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: true, nofollow: true }
+  let f = match fs::dir_open_file(w, d, leaf, opts) {
+    Ok(h) => h
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => return Err(VerifyFileErr::NotFound)
+    Err(e) if e.kind == ioerr::ErrorKind::InvalidInput => return Err(VerifyFileErr::Invalid("cannot open file: " + e.message))
+    Err(e) => return Err(VerifyFileErr::Io("cannot open file: " + e.message))
+  }
+  let fmeta = match fs::file_metadata(w, f) {
+    Ok(m) => m
+    Err(e) => {
+      let _ = fs::close(w, f)
+      return Err(VerifyFileErr::Io("cannot stat open file: " + e.message))
+    }
+  }
+  if fmeta.kind != fs::FileKind::File ||
+  fs::is_name_surrogate(fmeta) ||
+  fmeta.dev != lmeta.dev ||
+  fmeta.ino != lmeta.ino ||
+  fmeta.nlink >= 2L {
+    let _ = fs::close(w, f)
+    return Err(VerifyFileErr::Invalid("file identity changed or hardlinked"))
+  }
+  Ok((f, fmeta.dev, fmeta.ino, fmeta.size))
+}
+
+fn verify_regular_unlinked_file(
+  w : World,
+  d : fs::Dir,
+  leaf : String,
+) -> Result[(Int64, Int64, Int64), VerifyFileErr] {
+  match verify_regular_unlinked_file_open(w, d, leaf) {
+    Ok((f, dev, ino, sz)) => {
+      let _ = fs::close(w, f)
+      Ok((dev, ino, sz))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// Stream bytes directly from an already-opened, identity-verified source file handle `src_f`
+/// into an exclusively created destination file inside `dst_dir` (never reopens source by path).
+fn copy_open_file_to_dir_exclusive(
+  w : World,
+  src_f : fs::File,
+  dst_dir : fs::Dir,
+  leaf : String,
+  expected_size : Int64,
+) -> Result[(Int64, Int64), MoveFileErr] {
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create_new: true,
+    nofollow: true,
+    mode: 420,
+  }
+  let dst_f = match fs::dir_open_file(w, dst_dir, leaf, opts) {
+    Ok(h) => h
+    Err(e) => return Err(MoveFileErr::Io("cannot create destination attachment: " + e.message))
+  }
+  let chunk_size = 65536
+  let buf = Bytes::new(chunk_size)
+  let mut offset = 0L
+  while true {
+    match fs::read_at(w, src_f, offset, buf) {
+      Ok(0) => break
+      Ok(n) => {
+        let slice = if n == chunk_size { buf } else { buf.slice(0, n) }
+        match fs::write_all(w, dst_f, slice) {
+          Ok(()) => {
+            offset = offset + n.to_int64()
+            if offset > expected_size {
+              let _ = fs::close(w, dst_f)
+              let _ = fs::dir_remove_file(w, dst_dir, leaf)
+              return Err(MoveFileErr::Invalid("staged source grew during copy"))
+            }
+          }
+          Err(e) => {
+            let _ = fs::close(w, dst_f)
+            let _ = fs::dir_remove_file(w, dst_dir, leaf)
+            return Err(MoveFileErr::Io("cross-device copy write failed: " + e.message))
+          }
+        }
+      }
+      Err(e) => {
+        let _ = fs::close(w, dst_f)
+        let _ = fs::dir_remove_file(w, dst_dir, leaf)
+        return Err(MoveFileErr::Io("cross-device copy read failed: " + e.message))
+      }
+    }
+  }
+  let dst_meta = match fs::file_metadata(w, dst_f) {
+    Ok(m) => m
+    Err(e) => {
+      let _ = fs::close(w, dst_f)
+      let _ = fs::dir_remove_file(w, dst_dir, leaf)
+      return Err(MoveFileErr::Io("cannot stat copied attachment: " + e.message))
+    }
+  }
+  match fs::close(w, dst_f) {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = fs::dir_remove_file(w, dst_dir, leaf)
+      return Err(MoveFileErr::Io("cannot close copied attachment: " + e.message))
+    }
+  }
+  if offset != expected_size || dst_meta.size != expected_size || dst_meta.nlink >= 2L {
+    let _ = fs::dir_remove_file(w, dst_dir, leaf)
+    return Err(MoveFileErr::Invalid("copied attachment size or link count mismatch"))
+  }
+  Ok((dst_meta.dev, dst_meta.ino))
+}
+
+/// Move `src_dir/leaf` into `dst_dir/leaf` without following symlinks or overwriting an existing
+/// target: keeps the verified source file handle open across rename/copy on POSIX, post-verifies
+/// `(dev, ino)` after `dir_rename_noreplace`, and streams directly from the verified open source
+/// handle on cross-device moves (never reopening source by path). Returns destination `(dev, ino)`.
+fn move_file_noreplace_verified(
+  w : World,
+  src_dir : fs::Dir,
+  dst_dir : fs::Dir,
+  leaf : String,
+  expected_dev : Int64,
+  expected_ino : Int64,
+  expected_size : Int64,
+  fail_post_rename_stat : Bool = false,
+) -> Result[(Int64, Int64), MoveFileErr] {
+  let (src_f, cur_dev, cur_ino, cur_size) = match verify_regular_unlinked_file_open(w, src_dir, leaf) {
+    Ok(v) => v
+    Err(VerifyFileErr::NotFound) => return Err(MoveFileErr::Invalid("staged file not found"))
+    Err(VerifyFileErr::Invalid(msg)) => return Err(MoveFileErr::Invalid(msg))
+    Err(VerifyFileErr::Io(msg)) => return Err(MoveFileErr::Io(msg))
+  }
+  if cur_dev != expected_dev || cur_ino != expected_ino || cur_size != expected_size {
+    let _ = fs::close(w, src_f)
+    return Err(MoveFileErr::Invalid("staged file changed before commit"))
+  }
+  let is_win = fs::is_windows()
+  if is_win {
+    let _ = fs::close(w, src_f)
+  }
+  let rename_res = fs::dir_rename_noreplace(w, src_dir, leaf, dst_dir, leaf)
+  match rename_res {
+    Ok(()) => {
+      if !is_win {
+        let _ = fs::close(w, src_f)
+      }
+      if fail_post_rename_stat {
+        return Err(MoveFileErr::MovedPostStatIo("injected post-rename stat io error"))
+      }
+      match fs::dir_symlink_metadata_at(w, dst_dir, leaf) {
+        Ok(m) if m.kind == fs::FileKind::File && !fs::is_name_surrogate(m) && m.dev == expected_dev && m.ino == expected_ino && m.size == expected_size && m.nlink < 2L =>
+        Ok((m.dev, m.ino))
+        Ok(_) => Err(MoveFileErr::Invalid("renamed attachment identity mismatch"))
+        Err(e) => Err(MoveFileErr::MovedPostStatIo("cannot verify renamed attachment: " + e.message))
+      }
+    }
+    Err(e) if e.kind == ioerr::ErrorKind::CrossesDevices || e.kind == ioerr::ErrorKind::Unsupported => {
+      let copy_f = if is_win {
+        match verify_regular_unlinked_file_open(w, src_dir, leaf) {
+          Ok((h, d2, i2, s2)) if d2 == expected_dev && i2 == expected_ino && s2 == expected_size => h
+          Ok((h, _, _, _)) => {
+            let _ = fs::close(w, h)
+            return Err(MoveFileErr::Invalid("staged file changed before cross-device copy"))
+          }
+          Err(VerifyFileErr::NotFound) => return Err(MoveFileErr::Invalid("staged file disappeared before copy"))
+          Err(VerifyFileErr::Invalid(msg)) => return Err(MoveFileErr::Invalid(msg))
+          Err(VerifyFileErr::Io(msg)) => return Err(MoveFileErr::Io(msg))
+        }
+      } else {
+        src_f
+      }
+      let copied_res = copy_open_file_to_dir_exclusive(w, copy_f, dst_dir, leaf, expected_size)
+      let _ = fs::close(w, copy_f)
+      let (dst_dev, dst_ino) = match copied_res {
+        Ok(v) => v
+        Err(ce) => return Err(ce)
+      }
+      match fs::dir_symlink_metadata_at(w, src_dir, leaf) {
+        Ok(m) if m.dev == expected_dev && m.ino == expected_ino && m.nlink < 2L =>
+        match fs::dir_remove_file(w, src_dir, leaf) {
+          Ok(()) => Ok((dst_dev, dst_ino))
+          Err(re) if re.kind == ioerr::ErrorKind::NotFound => Ok((dst_dev, dst_ino))
+          Err(re) => {
+            let _ = fs::dir_remove_file(w, dst_dir, leaf)
+            Err(MoveFileErr::Io("cannot remove staged source after copy: " + re.message))
+          }
+        }
+        Ok(_) => {
+          let _ = fs::dir_remove_file(w, dst_dir, leaf)
+          Err(MoveFileErr::Invalid("staged source changed during copy"))
+        }
+        Err(se) => {
+          let _ = fs::dir_remove_file(w, dst_dir, leaf)
+          Err(MoveFileErr::Io("cannot verify staged source after copy: " + se.message))
+        }
+      }
+    }
+    Err(e) => {
+      if !is_win {
+        let _ = fs::close(w, src_f)
+      }
+      if e.kind == ioerr::ErrorKind::NotFound {
+        Err(MoveFileErr::Invalid("staged file not found"))
+      } else {
+        Err(MoveFileErr::Io("cannot move staged attachment: " + e.message))
+      }
+    }
+  }
+}
+
+struct PlannedStagedMove {
+  leaf : String
+  dev : Int64
+  ino : Int64
+  size : Int64
+}
+
+struct MovedStagedFile {
+  leaf : String
+  owner_scope : String
+  orig_dev : Int64
+  orig_ino : Int64
+  dst_dev : Int64
+  dst_ino : Int64
+  size : Int64
+}
+
+struct CommittedMeshAttachments {
+  attachments : Array[station_store::Attachment]
+  moved : Array[MovedStagedFile]
+  dst_workspace : String
+}
+
+/// Roll back any staged attachments moved into `dst_workspace/uploads` if the enclosing DB write fails,
+/// verifying each file's expected `(dst_dev, dst_ino, size)` before moving back and restoring scope ownership.
+fn rollback_committed_mesh_attachments(
+  w : World,
+  data_dir : String,
+  uploads : UploadPartsBook,
+  committed : CommittedMeshAttachments,
+) -> Unit {
+  if committed.moved.length() == 0 || committed.dst_workspace == "" {
+    return
+  }
+  let (staged_dir, _) = match open_trusted_uploads_dir(w, data_dir) {
+    Ok(v) => v
+    Err(_) => return
+  }
+  let (dst_dir, _) = match open_trusted_workspace_uploads_dir(w, committed.dst_workspace, false) {
+    Ok(v) => v
+    Err(_) => {
+      let _ = fs::dir_close(w, staged_dir)
+      return
+    }
+  }
+  for m in committed.moved {
+    match verify_regular_unlinked_file(w, dst_dir, m.leaf) {
+      Ok((dev, ino, sz)) if dev == m.dst_dev && ino == m.dst_ino && sz == m.size => {
+        let fail_post_stat = uploads.take_test_fail_post_rename_stat_once()
+        match move_file_noreplace_verified(w, dst_dir, staged_dir, m.leaf, m.dst_dev, m.dst_ino, m.size, fail_post_rename_stat=fail_post_stat) {
+          Ok((restored_dev, restored_ino)) =>
+          uploads.restore_staged_owner_on_rollback(m.leaf, m.owner_scope, restored_dev, restored_ino, m.size)
+          Err(MoveFileErr::MovedPostStatIo(_)) =>
+          uploads.restore_staged_owner_on_rollback(m.leaf, m.owner_scope, m.orig_dev, m.orig_ino, m.size)
+          Err(_) => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  let _ = fs::dir_close(w, dst_dir)
+  let _ = fs::dir_close(w, staged_dir)
+}
+
+fn mesh_direct_child_leaf_with_alias(
+  norm_path : String,
+  canon_root : String,
+  raw_root : String,
+  is_win : Bool,
+) -> Option[String] {
+  match mesh_direct_child_leaf(norm_path, canon_root, is_win) {
+    Some(l) => Some(l)
+    None => if raw_root != "" && raw_root != canon_root { mesh_direct_child_leaf(norm_path, raw_root, is_win) } else { None }
+  }
+}
+
+/// Phase-1 pre-validation for `POST /sessions` staged attachments (before creating session dir or DB row):
+/// ensures every item resolves to a regular non-`.part-*`, non-symlink, `nlink < 2` file in `<data_dir>/uploads`
+/// owned by the requesting `(email, workspace, host)` scope with matching `(dev, ino, size)`.
+fn prevalidate_session_staged_attachments(
+  w : World,
+  data_dir : String,
+  uploads : UploadPartsBook,
+  scope_key : String,
+  raw_items : Array[json::JsonValue],
+  is_en : Bool,
+) -> Result[Array[PlannedStagedMove], (Int, String)] {
+  if raw_items.length() == 0 {
+    return Ok([])
+  }
+  let (staged_dir, staged_abs) = match open_trusted_uploads_dir(w, data_dir) {
+    Ok(v) => v
+    Err(msg) => return Err((500, msg))
+  }
+  let is_win = fs::is_windows()
+  let staged_norm = station_sys::normalize_realpath_for_os(is_win, staged_abs)
+  let raw_staged_norm = station_sys::normalize_realpath_for_os(is_win, fs::join(data_dir, "uploads"))
+  let planned : Array[PlannedStagedMove] = []
+  let seen : Map[String, Bool] = Map::new()
+  for item in raw_items {
+    let raw_path = json_get_str(item, "path").unwrap_or("")
+    if raw_path == "" || raw_path.contains("\u{0}") {
+      let _ = fs::dir_close(w, staged_dir)
+      return Err((400, upload_msg_not_uploaded(is_en)))
+    }
+    let norm_path = station_sys::normalize_realpath_for_os(is_win, raw_path)
+    let leaf = match mesh_direct_child_leaf_with_alias(norm_path, staged_norm, raw_staged_norm, is_win) {
+      Some(l) if !l.starts_with(MESH_PART_PREFIX) => l
+      _ => {
+        let _ = fs::dir_close(w, staged_dir)
+        return Err((400, upload_msg_not_uploaded(is_en)))
+      }
+    }
+    match verify_regular_unlinked_file(w, staged_dir, leaf) {
+      Ok((dev, ino, sz)) => {
+        if !uploads.verify_staged_owner(leaf, scope_key, dev, ino, sz) {
+          let _ = fs::dir_close(w, staged_dir)
+          return Err((400, upload_msg_not_uploaded(is_en)))
+        }
+        if seen.get(leaf) is None {
+          seen.set(leaf, true)
+          planned.push(PlannedStagedMove::{ leaf, dev, ino, size: sz })
+        }
+      }
+      Err(VerifyFileErr::Io(msg)) => {
+        let _ = fs::dir_close(w, staged_dir)
+        return Err((500, msg))
+      }
+      Err(_) => {
+        let _ = fs::dir_close(w, staged_dir)
+        return Err((400, upload_msg_not_uploaded(is_en)))
+      }
+    }
+  }
+  let _ = fs::dir_close(w, staged_dir)
+  Ok(planned)
+}
+
+/// Phase-2 commit for `POST /sessions`: move pre-validated staged files into `<ws_dir>/uploads`.
+fn commit_session_staged_attachments(
+  w : World,
+  data_dir : String,
+  uploads : UploadPartsBook,
+  scope_key : String,
+  ws_dir : String,
+  planned : Array[PlannedStagedMove],
+  is_en : Bool,
+) -> Result[CommittedMeshAttachments, (Int, String)] {
+  if planned.length() == 0 {
+    return Ok(CommittedMeshAttachments::{ attachments: [], moved: [], dst_workspace: "" })
+  }
+  let (staged_dir, _) = match open_trusted_uploads_dir(w, data_dir) {
+    Ok(v) => v
+    Err(msg) => return Err((500, msg))
+  }
+  let (dst_dir, _) = match open_trusted_workspace_uploads_dir(w, ws_dir, true) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = fs::dir_close(w, staged_dir)
+      return Err((500, verify_file_err_message(e)))
+    }
+  }
+  let moved : Array[MovedStagedFile] = []
+  for p in planned {
+    if !uploads.verify_staged_owner(p.leaf, scope_key, p.dev, p.ino, p.size) {
+      let _ = fs::dir_close(w, dst_dir)
+      let _ = fs::dir_close(w, staged_dir)
+      rollback_committed_mesh_attachments(
+        w,
+        data_dir,
+        uploads,
+        CommittedMeshAttachments::{ attachments: [], moved, dst_workspace: ws_dir },
+      )
+      return Err((400, upload_msg_not_uploaded(is_en)))
+    }
+    let fail_post_stat = uploads.take_test_fail_post_rename_stat_once()
+    match move_file_noreplace_verified(w, staged_dir, dst_dir, p.leaf, p.dev, p.ino, p.size, fail_post_rename_stat=fail_post_stat) {
+      Ok((dst_dev, dst_ino)) => {
+        uploads.record_consumed_owner(w, p.leaf, scope_key, ws_dir, dst_dev, dst_ino, p.size)
+        moved.push(MovedStagedFile::{
+          leaf: p.leaf,
+          owner_scope: scope_key,
+          orig_dev: p.dev,
+          orig_ino: p.ino,
+          dst_dev,
+          dst_ino,
+          size: p.size,
+        })
+      }
+      Err(MoveFileErr::MovedPostStatIo(msg)) => {
+        uploads.record_consumed_owner(w, p.leaf, scope_key, ws_dir, p.dev, p.ino, p.size)
+        moved.push(MovedStagedFile::{
+          leaf: p.leaf,
+          owner_scope: scope_key,
+          orig_dev: p.dev,
+          orig_ino: p.ino,
+          dst_dev: p.dev,
+          dst_ino: p.ino,
+          size: p.size,
+        })
+        let _ = fs::dir_close(w, dst_dir)
+        let _ = fs::dir_close(w, staged_dir)
+        rollback_committed_mesh_attachments(
+          w,
+          data_dir,
+          uploads,
+          CommittedMeshAttachments::{ attachments: [], moved, dst_workspace: ws_dir },
+        )
+        return Err((500, msg))
+      }
+      Err(err) => {
+        let _ = fs::dir_close(w, dst_dir)
+        let _ = fs::dir_close(w, staged_dir)
+        rollback_committed_mesh_attachments(
+          w,
+          data_dir,
+          uploads,
+          CommittedMeshAttachments::{ attachments: [], moved, dst_workspace: ws_dir },
+        )
+        return match err {
+          MoveFileErr::Io(msg) => Err((500, msg))
+          MoveFileErr::MovedPostStatIo(msg) => Err((500, msg))
+          MoveFileErr::Invalid(_) => Err((400, upload_msg_not_uploaded(is_en)))
+        }
+      }
+    }
+  }
+  let _ = fs::dir_close(w, dst_dir)
+  let _ = fs::dir_close(w, staged_dir)
+  Ok(CommittedMeshAttachments::{ attachments: [], moved, dst_workspace: ws_dir })
+}
+
+/// Validate and commit attachments for `POST /threads/:id/messages`:
+/// - Phase 1 validates EVERY item (staged in `<data_dir>/uploads` owned by `(email, workspace, host)`
+///   or already in a member session's `<workspace>/uploads`, rejecting `.part-*`, path traversal,
+///   symlinks, cross-scope receipts, and `nlink >= 2`) before moving any file.
+/// - Retry compatibility for already-moved `<data_dir>/uploads/<leaf>` only triggers on explicit
+///   `NotFound` AND a matching `consumed_owners` record for the same `(scope, first_ws, dev, ino, size)`.
+/// - Phase 2 moves staged files into `<first_session_workspace>/uploads` via `move_file_noreplace_verified`
+///   with verified rollback on partial failure and 5xx on transient FS I/O errors.
+fn prepare_and_commit_message_attachments(
+  w : World,
+  data_dir : String,
+  uploads : UploadPartsBook,
+  scope_key : String,
+  session_workspaces : Array[String],
+  raw_items : Array[json::JsonValue],
+  is_en : Bool,
+) -> Result[CommittedMeshAttachments, (Int, String)] {
+  if raw_items.length() == 0 {
+    return Ok(CommittedMeshAttachments::{ attachments: [], moved: [], dst_workspace: "" })
+  }
+  let (staged_dir, staged_abs) = match open_trusted_uploads_dir(w, data_dir) {
+    Ok(v) => v
+    Err(msg) => return Err((500, msg))
+  }
+  let is_win = fs::is_windows()
+  let staged_norm = station_sys::normalize_realpath_for_os(is_win, staged_abs)
+  let raw_staged_norm = station_sys::normalize_realpath_for_os(is_win, fs::join(data_dir, "uploads"))
+  let first_ws = if session_workspaces.length() > 0 { session_workspaces[0] } else { "" }
+
+  // Normalize existing session upload roots for already-moved attachment matching
+  // (include both canonicalized and raw `<ws>/uploads` prefixes for symlinked roots like macOS `/var` -> `/private/var`;
+  // actual file access always goes through `open_trusted_workspace_uploads_dir` with canonicalize + O_NOFOLLOW).
+  let ws_upload_roots : Array[(String, String)] = []
+  for ws in session_workspaces {
+    if ws != "" {
+      let abs_ws = match fs::canonicalize(w, ws) {
+        Ok(p) if p != "" => p
+        _ => ws
+      }
+      let up_abs = fs::join(abs_ws, "uploads")
+      let up_norm = station_sys::normalize_realpath_for_os(is_win, up_abs)
+      ws_upload_roots.push((ws, up_norm))
+      let raw_up_norm = station_sys::normalize_realpath_for_os(is_win, fs::join(ws, "uploads"))
+      if raw_up_norm != up_norm {
+        ws_upload_roots.push((ws, raw_up_norm))
+      }
+    }
+  }
+
+  let planned_moves : Array[PlannedStagedMove] = []
+  let planned_seen : Map[String, Int64] = Map::new()
+  let out_attachments : Array[station_store::Attachment] = []
+
+  for item in raw_items {
+    let raw_path = json_get_str(item, "path").unwrap_or("")
+    if raw_path == "" || raw_path.contains("\u{0}") {
+      let _ = fs::dir_close(w, staged_dir)
+      return Err((400, upload_msg_not_uploaded(is_en)))
+    }
+    let norm_path = station_sys::normalize_realpath_for_os(is_win, raw_path)
+    let mut final_path = ""
+    let mut final_leaf = ""
+    let mut actual_size = 0L
+
+    match mesh_direct_child_leaf_with_alias(norm_path, staged_norm, raw_staged_norm, is_win) {
+      Some(leaf) => {
+        if leaf.starts_with(MESH_PART_PREFIX) || first_ws == "" {
+          let _ = fs::dir_close(w, staged_dir)
+          return Err((400, upload_msg_not_uploaded(is_en)))
+        }
+        let first_up_abs = match fs::canonicalize(w, first_ws) {
+          Ok(p) if p != "" => fs::join(p, "uploads")
+          _ => fs::join(first_ws, "uploads")
+        }
+        match planned_seen.get(leaf) {
+          Some(sz) => {
+            final_leaf = leaf
+            final_path = fs::join(first_up_abs, leaf)
+            actual_size = sz
+          }
+          None => match verify_regular_unlinked_file(w, staged_dir, leaf) {
+            Ok((dev, ino, sz)) => {
+              if !uploads.verify_staged_owner(leaf, scope_key, dev, ino, sz) {
+                let _ = fs::dir_close(w, staged_dir)
+                return Err((400, upload_msg_not_uploaded(is_en)))
+              }
+              planned_seen.set(leaf, sz)
+              planned_moves.push(PlannedStagedMove::{ leaf, dev, ino, size: sz })
+              final_leaf = leaf
+              final_path = fs::join(first_up_abs, leaf)
+              actual_size = sz
+            }
+            Err(VerifyFileErr::NotFound) => {
+              // Retry compatibility (`hub.ts:246`): ONLY on explicit `NotFound` AND matching
+              // consumed ownership record for this `(scope, first_ws, dev, ino, size)`.
+              let fail_dir_io = uploads.take_test_fail_ws_uploads_dir_io_once()
+              match open_trusted_workspace_uploads_dir(w, first_ws, false, fail_io=fail_dir_io) {
+                Ok((fdir, fabs)) => {
+                  let vres = verify_regular_unlinked_file(w, fdir, leaf)
+                  let _ = fs::dir_close(w, fdir)
+                  match vres {
+                    Ok((cdev, cino, sz)) if uploads.verify_consumed_owner(w, leaf, scope_key, first_ws, cdev, cino, sz) => {
+                      final_leaf = leaf
+                      final_path = fs::join(fabs, leaf)
+                      actual_size = sz
+                    }
+                    Err(VerifyFileErr::Io(msg)) => {
+                      let _ = fs::dir_close(w, staged_dir)
+                      return Err((500, msg))
+                    }
+                    _ => {
+                      let _ = fs::dir_close(w, staged_dir)
+                      return Err((400, upload_msg_not_uploaded(is_en)))
+                    }
+                  }
+                }
+                Err(VerifyFileErr::Io(msg)) => {
+                  let _ = fs::dir_close(w, staged_dir)
+                  return Err((500, msg))
+                }
+                Err(_) => {
+                  let _ = fs::dir_close(w, staged_dir)
+                  return Err((400, upload_msg_not_uploaded(is_en)))
+                }
+              }
+            }
+            Err(VerifyFileErr::Io(msg)) => {
+              let _ = fs::dir_close(w, staged_dir)
+              return Err((500, msg))
+            }
+            Err(VerifyFileErr::Invalid(_)) => {
+              let _ = fs::dir_close(w, staged_dir)
+              return Err((400, upload_msg_not_uploaded(is_en)))
+            }
+          }
+        }
+      }
+      None => {
+        let mut matched = false
+        for pair in ws_upload_roots {
+          let (ws, up_norm) = pair
+          match mesh_direct_child_leaf(norm_path, up_norm, is_win) {
+            Some(leaf) => {
+              let fail_dir_io = uploads.take_test_fail_ws_uploads_dir_io_once()
+              match open_trusted_workspace_uploads_dir(w, ws, false, fail_io=fail_dir_io) {
+                Ok((odir, oabs)) => {
+                  let vres = verify_regular_unlinked_file(w, odir, leaf)
+                  let _ = fs::dir_close(w, odir)
+                  match vres {
+                    Ok((_, _, sz)) => {
+                      final_leaf = leaf
+                      final_path = fs::join(oabs, leaf)
+                      actual_size = sz
+                      matched = true
+                      break
+                    }
+                    Err(VerifyFileErr::Io(msg)) => {
+                      let _ = fs::dir_close(w, staged_dir)
+                      return Err((500, msg))
+                    }
+                    Err(_) => ()
+                  }
+                }
+                Err(VerifyFileErr::Io(msg)) => {
+                  let _ = fs::dir_close(w, staged_dir)
+                  return Err((500, msg))
+                }
+                Err(_) => ()
+              }
+            }
+            None => ()
+          }
+        }
+        if !matched {
+          let _ = fs::dir_close(w, staged_dir)
+          return Err((400, upload_msg_not_uploaded(is_en)))
+        }
+      }
+    }
+
+    let raw_name = match json_get_str(item, "name") {
+      Some(s) if s != "" => s
+      _ => final_leaf
+    }
+    let width = mesh_opt_positive_dim(item, "width")
+    let height = mesh_opt_positive_dim(item, "height")
+    let (w_opt, h_opt) = match (width, height) {
+      (Some(wv), Some(hv)) => (Some(wv), Some(hv))
+      _ => (None, None)
+    }
+    out_attachments.push(station_store::Attachment::{
+      name: mesh_take_chars(raw_name, 200),
+      path: final_path,
+      size: mesh_opt_attachment_size(item, actual_size),
+      width: w_opt,
+      height: h_opt,
+      thumbhash: None,
+    })
+  }
+
+  let moved : Array[MovedStagedFile] = []
+  if planned_moves.length() > 0 {
+    let (dst_dir, _) = match open_trusted_workspace_uploads_dir(w, first_ws, true) {
+      Ok(v) => v
+      Err(e) => {
+        let _ = fs::dir_close(w, staged_dir)
+        return Err((500, verify_file_err_message(e)))
+      }
+    }
+    for p in planned_moves {
+      if !uploads.verify_staged_owner(p.leaf, scope_key, p.dev, p.ino, p.size) {
+        let _ = fs::dir_close(w, dst_dir)
+        let _ = fs::dir_close(w, staged_dir)
+        rollback_committed_mesh_attachments(
+          w,
+          data_dir,
+          uploads,
+          CommittedMeshAttachments::{ attachments: [], moved, dst_workspace: first_ws },
+        )
+        return Err((400, upload_msg_not_uploaded(is_en)))
+      }
+      let fail_post_stat = uploads.take_test_fail_post_rename_stat_once()
+      match move_file_noreplace_verified(w, staged_dir, dst_dir, p.leaf, p.dev, p.ino, p.size, fail_post_rename_stat=fail_post_stat) {
+        Ok((dst_dev, dst_ino)) => {
+          uploads.record_consumed_owner(w, p.leaf, scope_key, first_ws, dst_dev, dst_ino, p.size)
+          moved.push(MovedStagedFile::{
+            leaf: p.leaf,
+            owner_scope: scope_key,
+            orig_dev: p.dev,
+            orig_ino: p.ino,
+            dst_dev,
+            dst_ino,
+            size: p.size,
+          })
+        }
+        Err(MoveFileErr::MovedPostStatIo(msg)) => {
+          uploads.record_consumed_owner(w, p.leaf, scope_key, first_ws, p.dev, p.ino, p.size)
+          moved.push(MovedStagedFile::{
+            leaf: p.leaf,
+            owner_scope: scope_key,
+            orig_dev: p.dev,
+            orig_ino: p.ino,
+            dst_dev: p.dev,
+            dst_ino: p.ino,
+            size: p.size,
+          })
+          let _ = fs::dir_close(w, dst_dir)
+          let _ = fs::dir_close(w, staged_dir)
+          rollback_committed_mesh_attachments(
+            w,
+            data_dir,
+            uploads,
+            CommittedMeshAttachments::{ attachments: [], moved, dst_workspace: first_ws },
+          )
+          return Err((500, msg))
+        }
+        Err(err) => {
+          let _ = fs::dir_close(w, dst_dir)
+          let _ = fs::dir_close(w, staged_dir)
+          rollback_committed_mesh_attachments(
+            w,
+            data_dir,
+            uploads,
+            CommittedMeshAttachments::{ attachments: [], moved, dst_workspace: first_ws },
+          )
+          return match err {
+            MoveFileErr::Io(msg) => Err((500, msg))
+            MoveFileErr::MovedPostStatIo(msg) => Err((500, msg))
+            MoveFileErr::Invalid(_) => Err((400, upload_msg_not_uploaded(is_en)))
+          }
+        }
+      }
+    }
+    let _ = fs::dir_close(w, dst_dir)
+  }
+  let _ = fs::dir_close(w, staged_dir)
+  Ok(CommittedMeshAttachments::{
+    attachments: out_attachments,
+    moved,
+    dst_workspace: if moved.length() > 0 { first_ws } else { "" },
+  })
+}

@@ -174,7 +174,10 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
             provider_price_id: id,
             currency: "usd",
             amount_minor: @amount,
-            metadata: %{"stripe_product_id" => product}
+            metadata: %{
+              "stripe_product_id" => product,
+              "comma_purchasable" => get_in(price, ["metadata", "comma_purchasable"]) == "true"
+            }
           })
         end
       end

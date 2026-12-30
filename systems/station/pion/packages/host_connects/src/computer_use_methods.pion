@@ -389,11 +389,11 @@ pub fn computer_use_background_help(os_kind : String, physical_screen : Bool) ->
   } else {
     "- click: args.element_index, or args.x and args.y (a single left click)"
   }
-  let mac_extra = if mac {
+  let platform_extra = if mac {
     "- press_global_key: args.key, a chord with a modifier (e.g. \"option+command+space\"). It needs no snapshot_id and goes to the whole system as from the keyboard, so another app's global shortcut fires; with no such shortcut, the user's front app gets the keys. Quit, lock and log-out chords are refused.\n" +
     "- point_to_ask: args.op (\"open\"|\"hover\"|\"select\"|\"select_region\"|\"submit\"|\"state\"|\"cancel\"), optional snapshot_id + element_index or x/y (plus w/h for select_region), text for submit. Drives Comma's real Point to Ask overlay on the physical screen (virtual_desktop: false) without guessing global shortcuts: open -> hover (blue AX highlight) -> select -> submit.\n"
   } else {
-    ""
+    "- point_to_ask: call separately with args.op (open, hover, select, select_region, submit, state, cancel). Without snapshot_id, use logical screen coordinates (DIP) as in state.bounds. With snapshot_id, use element_index or screenshot pixels (x/y). Include w/h in the same units for select_region and text for submit.\n"
   }
   let scroll_target = if mac { "args.element_index or args.x and args.y" } else { "args.element_index" }
   "ComputerUse background mode\n\n" +
@@ -425,7 +425,7 @@ pub fn computer_use_background_help(os_kind : String, physical_screen : Bool) ->
   "- type_text: args.text, args.element_index? (defaults to the focused element)\n" +
   "- set_value: args.element_index, args.value\n" +
   "- press_key: args.key (e.g. " + shortcut + ", \"return\")\n" +
-  mac_extra +
+  platform_extra +
   "- scroll: " + scroll_target + ", args.direction (\"up\"|\"down\"|\"left\"|\"right\"), args.pages? (1.." + CU_MAX_SCROLL_PAGES.to_string() + ")\n" +
   "- perform_secondary_action: args.element_index, args.action (an action name listed on that element)\n" +
   "- drag: args.from_x, args.from_y, args.to_x, args.to_y\n"
@@ -825,8 +825,8 @@ pub fn windows_unsupported(action : String, args : json::JsonValue) -> Option[St
     if op == "press_global_key" {
       return Some(where_prefix + "press_global_key is not supported on Windows")
     }
-    if op == "point_to_ask" {
-      return Some(where_prefix + "point_to_ask is not supported on Windows")
+    if op == "point_to_ask" && where_prefix != "" {
+      return Some(where_prefix + "unsupported op \"point_to_ask\"")
     }
     if cu_is_click_alias(op) {
       if op != "click" {
@@ -1793,7 +1793,8 @@ pub fn host_computer_use_ready_for_config_with_env(
   exe_path : String,
   host_os : String,
 ) -> Bool {
-  resolve_instance_computer_use(cfg, host_env, exe_path, host_os).available
+  let resolved = resolve_instance_computer_use(cfg, host_env, exe_path, host_os)
+  resolved.available || (resolved.host_os == "windows" && (cu_point_pairing(resolved.runtime_dir) is Ok(_)))
 }
 
 pub fn host_computer_use_ready_for_config(cfg : ConnectorConfig) -> Bool {
@@ -2374,6 +2375,7 @@ struct WinElement {
   token : String
   actions : ImmArray[String]
   frame : Option[WinElementFrame]
+  screen_frame : Option[WinElementFrame]
 }
 
 struct WinSnapshot {
@@ -2383,6 +2385,7 @@ struct WinSnapshot {
   capture_id : String
   tree_markdown : String
   elements : ImmArray[(Int64, WinElement)]
+  screen : Option[WinScreenshotTransform]
 }
 
 fn cu_win_snap_find_elem(snap : WinSnapshot, idx : Int64) -> Option[WinElement] {
@@ -3044,6 +3047,7 @@ pub fn default_computer_use_test_config(force_os : String) -> ComputerUseTestCon
 }
 
 struct CuHandleState {
+  point_fds : Map[Int64, Bool]
   mut conn_gen : Int64
   mut epoch : Int64
   mut shutdown_closed : Bool
@@ -3099,6 +3103,7 @@ fn cu_make_handle(
     desktop_control: Mutex::new(dc),
     state: Mutex::new(
       CuHandleState::{
+        point_fds: Map::new(),
         conn_gen: 0L,
         epoch: 1L,
         shutdown_closed: false,
@@ -3172,15 +3177,19 @@ fn ComputerUseHandle::is_user_held(self : ComputerUseHandle) -> Bool {
   }
 }
 
-fn ComputerUseHandle::now_ms(self : ComputerUseHandle, w : World) -> Int64 {
+fn ComputerUseHandle::clock_offset_ms(self : ComputerUseHandle) -> Int64 {
   match self.test_cfg {
     Some(tc) =>
     match tc.clock_now_override {
-      Some(atom) => clock_now_ms(w) + atom.load().to_int64()
-      None => clock_now_ms(w)
+      Some(atom) => atom.load().to_int64()
+      None => 0L
     }
-    None => clock_now_ms(w)
+    None => 0L
   }
+}
+
+fn ComputerUseHandle::now_ms(self : ComputerUseHandle, w : World) -> Int64 {
+  clock_now_ms(w) + self.clock_offset_ms()
 }
 
 fn ComputerUseHandle::timeouts(self : ComputerUseHandle) -> ComputerUseTimeouts {
@@ -3267,7 +3276,10 @@ fn ComputerUseHandle::forget_session(self : ComputerUseHandle, sid : String) -> 
 
 /// Called by `DesktopControlHandle::set_held` on both `true` and `false` transitions.
 pub fn ComputerUseHandle::on_hold_changed(self : ComputerUseHandle, held : Bool) -> Unit {
-  let _ = self.win_hold_gen.fetch_add(1)
+  self.state.with_lock(fn(st) {
+    let _ = self.win_hold_gen.fetch_add(1)
+    st.interrupt_points()
+  })
   if held {
     let _ = self.win_wait_gen.fetch_add(1)
     self.win_state.with_lock(fn(ws) {
@@ -3501,6 +3513,7 @@ fn ComputerUseHandle::teardown(
   let (owned_list, lease_opt, sock_path, cached_tok, wid, had_conn_or_owned, hold_th, sweep_th) = self.state.with_lock(fn(st) {
     st.epoch = st.epoch + 1L
     st.cancel_flag.store(1)
+    st.interrupt_points()
     if !mark_shutdown {
       st.cancel_flag = AtomicInt::new(0)
     }
@@ -4139,7 +4152,8 @@ fn ComputerUseHandle::win_get_state(
               _ => ()
             }
             let frame = cu_win_parse_frame(json_get_field(item, "screenshot_frame"))
-            elements.push((idx, WinElement::{ token: tok, actions: acts.to_imm(), frame: frame }))
+            let screen_frame = cu_win_parse_frame(json_get_field(item, "frame"))
+            elements.push((idx, WinElement::{ token: tok, actions: acts.to_imm(), frame, screen_frame }))
           }
           _ => ()
         }
@@ -4175,6 +4189,7 @@ fn ComputerUseHandle::win_get_state(
         capture_id: inherited_cap,
         tree_markdown: tree_md,
         elements: elements.to_imm(),
+        screen: cu_screenshot_transform(s),
       },
     )
     ws.snapshot_order.push(id)
@@ -5087,6 +5102,10 @@ fn ComputerUseHandle::win_call_inner(
         json::field("text", json::JsonValue::JStr(cu_join_non_empty(lines, "\n"))),
       ]),
     )
+  }
+  if action == "point_to_ask" {
+    let owner_gen = self.win_ensure_owner_gen(w, caller, "perform actions on")?
+    return self.win_point_to_ask(w, resolved.runtime_dir, args, owner_gen, outer_deadline_opt, stop, cancel, req_cancels)
   }
   if action == "get_app_state" {
     let owner_gen = self.win_ensure_owner_gen(w, caller, "perform actions on")?
@@ -6276,7 +6295,7 @@ pub fn execute_computer_use_with_deadline(
   let conn_sid = handle.connector_session_id(w)
   let session_key = if sid_param != "" { sid_param } else { conn_sid }
 
-  // --- Windows path (Cua Driver MCP stdio) ---
+  // --- Windows path (Point to Ask pipe or Cua Driver MCP stdio) ---
   if resolved.host_os == "windows" {
     if normalized == "mode_help" {
       return Ok(
@@ -6287,12 +6306,12 @@ pub fn execute_computer_use_with_deadline(
         ]),
       )
     }
-    if !resolved.available {
-      return Ok(cu_failure("computer_use helper was not found at " + resolved.helper_app))
-    }
     match windows_unsupported(normalized, args) {
       Some(reason) => return Ok(cu_failure(reason))
       None => ()
+    }
+    if normalized != "point_to_ask" && !resolved.available {
+      return Ok(cu_failure("computer_use helper was not found at " + resolved.helper_app))
     }
     let mut auto_started = false
     if normalized == "get_app_state" && !handle.win_owns(w, session_key) && !handle.is_user_held() {

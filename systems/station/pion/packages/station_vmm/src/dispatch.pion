@@ -1,0 +1,802 @@
+// Control-plane and runtime `vmm.*` RPC dispatcher for embedded `station_vmm`
+// communicating directly with Guest `dom0` over `carrier.sock` (`OpenVsock(8180/8183)`)
+// or Linux `dom0` Unix socket (zero external backend daemon).
+//
+// Only truly implemented methods are accepted; unsupported operations fail closed.
+
+import "fs"
+import "json"
+import "proc"
+
+/// Cloud -> Station `vmm.*` RPC methods (excludes station -> cloud `vmm.unregister`).
+/// Strictly matches the real implemented method set advertised in `vmm.register`.
+pub fn is_vmm_method(method : String) -> Bool {
+  method == "vmm.register" ||
+  method == "vmm.phase" ||
+  method == "vmm.record_boot" ||
+  method == "vmm.retire" ||
+  method == "vmm.reconcile" ||
+  method == "vmm.observations" ||
+  method == "vmm.exec" ||
+  method == "vmm.container.create" ||
+  method == "vmm.container.start" ||
+  method == "vmm.container.list" ||
+  method == "vmm.container.stop" ||
+  method == "vmm.container.delete" ||
+  method == "vmm.image.import" ||
+  method == "vmm.image_import" ||
+  method == "vmm.volume.create" ||
+  method == "vmm.volume.delete" ||
+  method == "vmm.process.tail" ||
+  method == "vmm.workspace" ||
+  method == "vmm.build_vm" ||
+  method == "vmm.stream_open" ||
+  method == "vmm.stream_close"
+}
+
+/// Control-plane `vmm.*` methods routed to the dedicated control worker so slow
+/// exec/import workloads can never block retirement, phase queries, or stream close.
+pub fn is_vmm_control_method(method : String) -> Bool {
+  method == "vmm.retire" || method == "vmm.phase" || method == "vmm.stream_close"
+}
+
+fn param_str(params : json::JsonValue, key : String) -> String {
+  match json::obj_get(params, key) {
+    Some(v) => json::as_str(v).unwrap_or("")
+    None => ""
+  }
+}
+
+fn param_int(params : json::JsonValue, key : String, default_val : Int64) -> Int64 {
+  match json::obj_get(params, key) {
+    Some(v) => match json::as_int(v) {
+      Some(n) => n
+      None => match json::as_str(v) {
+        Some(s) => parse_pos_int64(s).unwrap_or(default_val)
+        None => default_val
+      }
+    }
+    None => default_val
+  }
+}
+
+fn param_bool(params : json::JsonValue, key : String, default_val : Bool) -> Bool {
+  match json::obj_get(params, key) {
+    Some(v) => json::as_bool(v).unwrap_or(default_val)
+    None => default_val
+  }
+}
+
+fn is_hex_64(s : String) -> Bool {
+  if s.length() != 64 {
+    return false
+  }
+  let mut i = 0
+  while i < 64 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn hex_nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    10 + (c - 97)
+  } else {
+    10 + (c - 65)
+  }
+}
+
+fn hex64_to_digest_json(hex : String) -> Result[json::JsonValue, String] {
+  let cleaned = if hex.starts_with("sha256:") { hex.slice(7, hex.length()) } else { hex }
+  if !is_hex_64(cleaned) {
+    return Err("expected 64-hex sha256 digest")
+  }
+  let arr : Array[json::JsonValue] = []
+  let mut i = 0
+  while i < 64 {
+    let hi = hex_nibble(cleaned.code_unit_at(i))
+    let lo = hex_nibble(cleaned.code_unit_at(i + 1))
+    arr.push(json::JsonValue::JInt(((hi << 4) | lo).to_int64()))
+    i = i + 2
+  }
+  Ok(json::JsonValue::JArr(arr))
+}
+
+fn extract_manifest_digest(params : json::JsonValue) -> Result[json::JsonValue, String] {
+  match json::obj_get(params, "manifest_digest") {
+    Some(json::JsonValue::JArr(arr)) if arr.length() == 32 => return Ok(json::JsonValue::JArr(arr))
+    Some(json::JsonValue::JStr(s)) => return hex64_to_digest_json(s)
+    _ => ()
+  }
+  let hdr = param_str(params, "x-comma-manifest-digest")
+  if hdr != "" {
+    return hex64_to_digest_json(hdr)
+  }
+  let sha = {
+    let direct = param_str(params, "sha256")
+    if direct != "" { direct } else { param_str(params, "x-comma-archive-sha256") }
+  }
+  if sha != "" {
+    return hex64_to_digest_json(sha)
+  }
+  Err("missing manifest_digest")
+}
+
+/// Validate direct-URL + SHA-256 image import contract (accepts both canonical
+/// `url`/`sha256` and `SalixStore.AgentVMMHostClient` headers `x-comma-archive-url`
+/// / `x-comma-archive-sha256`). Rejects inline blobs so large images never transit cloud.
+pub fn validate_direct_image_import(params : json::JsonValue) -> Result[(String, String), String] {
+  match json::obj_get(params, "data") {
+    Some(_) => return Err("inline image blobs are forbidden; use direct url + sha256")
+    None => ()
+  }
+  match json::obj_get(params, "data_b64") {
+    Some(_) => return Err("inline image blobs are forbidden; use direct url + sha256")
+    None => ()
+  }
+  match json::obj_get(params, "blob") {
+    Some(_) => return Err("inline image blobs are forbidden; use direct url + sha256")
+    None => ()
+  }
+  let url = {
+    let direct = param_str(params, "url")
+    if direct != "" { direct } else { param_str(params, "x-comma-archive-url") }
+  }
+  if !url.starts_with("https://") && !url.starts_with("http://") {
+    return Err("vmm.image_import requires an http:// or https:// direct url")
+  }
+  let sha256 = {
+    let direct = param_str(params, "sha256")
+    if direct != "" { direct } else { param_str(params, "x-comma-archive-sha256") }
+  }
+  if !is_hex_64(sha256) {
+    return Err("vmm.image_import requires a 64-hex sha256 digest")
+  }
+  Ok((url, sha256))
+}
+
+fn extract_string_array(v : json::JsonValue) -> Option[Array[json::JsonValue]] {
+  match json::as_arr(v) {
+    Some(arr) => {
+      if arr.length() == 0 || arr.length() > 64 {
+        return None
+      }
+      for item in arr {
+        match json::as_str(item) {
+          Some(s) if s.length() > 0 => ()
+          _ => return None
+        }
+      }
+      Some(arr)
+    }
+    None => None
+  }
+}
+
+fn extract_exec_argv(params : json::JsonValue) -> Result[json::JsonValue, String] {
+  match json::obj_get(params, "command") {
+    Some(v) => match extract_string_array(v) {
+      Some(arr) => return Ok(json::JsonValue::JArr(arr))
+      None => return Err("vmm.exec command must be a non-empty string array (1..64)")
+    }
+    None => ()
+  }
+  match json::obj_get(params, "argv") {
+    Some(v) => match extract_string_array(v) {
+      Some(arr) => Ok(json::JsonValue::JArr(arr))
+      None => Err("vmm.exec requires a non-empty command or argv string array")
+    }
+    None => Err("vmm.exec requires a non-empty command or argv string array")
+  }
+}
+
+fn extract_boot_value(params : json::JsonValue) -> Result[json::JsonValue, String] {
+  match json::obj_get(params, "boot") {
+    Some(b) => {
+      let _ = parse_boot(b)?
+      Ok(b)
+    }
+    None => {
+      let raw = param_str(params, "boot_json")
+      if raw == "" {
+        return Err("missing boot identity")
+      }
+      let parsed = json::parse(raw)?
+      let _ = parse_boot(parsed)?
+      Ok(parsed)
+    }
+  }
+}
+
+fn dom0_timeout_for(method : String, params : json::JsonValue) -> Int64 {
+  if method == "vmm.image_import" || method == "vmm.image.import" {
+    return IMAGE_IMPORT_DOM0_TIMEOUT_MS
+  }
+  if method == "vmm.build_vm" {
+    return 300000L
+  }
+  if method == "vmm.exec" {
+    let requested = param_int(params, "timeout_ms", 60000L)
+    let bounded = if requested < 1000L {
+      60000L
+    } else if requested > 300000L {
+      300000L
+    } else {
+      requested
+    }
+    let with_margin = bounded + 20000L
+    return if with_margin > DEFAULT_DOM0_TIMEOUT_MS {
+      with_margin
+    } else {
+      DEFAULT_DOM0_TIMEOUT_MS
+    }
+  }
+  DEFAULT_DOM0_TIMEOUT_MS
+}
+
+fn bytes_to_json_array(data : Bytes) -> json::JsonValue {
+  let arr : Array[json::JsonValue] = []
+  for i in 0..<data.length() {
+    arr.push(json::JsonValue::JInt(data[i].to_int().to_int64()))
+  }
+  json::JsonValue::JArr(arr)
+}
+
+fn dispatch_dom0_exec(
+  w : World,
+  svc : VmmHostService,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let argv = extract_exec_argv(params)?
+  let boot = extract_boot_value(params)?
+  let req = json::stringify(
+    json::JsonValue::JObj([json::field("Exec", json::JsonValue::JArr([boot, argv]))]),
+  )
+  let reply = svc.dom0_call_timeout_with_stop(w, req, dom0_timeout_for("vmm.exec", params), stop_opt)?
+  match reply {
+    json::JsonValue::JStr(stdout) => {
+      Ok(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("exit_code", json::JsonValue::JInt(0L)),
+          json::field("stdout", json::JsonValue::JStr(stdout)),
+        ]),
+      )
+    }
+    other => {
+      Ok(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("result", other),
+        ]),
+      )
+    }
+  }
+}
+
+fn dispatch_dom0_container(
+  w : World,
+  svc : VmmHostService,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  if method == "vmm.container.list" {
+    let reply = svc.dom0_call_timeout_with_stop(w, "\"Inspect\"", 30000L, stop_opt)?
+    let _ = parse_inspect_entries(reply)?
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("containers", reply),
+      ]),
+    )
+  }
+  if method == "vmm.container.create" || method == "vmm.container.start" {
+    match (json::obj_get(params, "key"), json::obj_get(params, "overlay")) {
+      (Some(key_obj), Some(overlay_obj)) => {
+        let overlay_req = json::stringify(
+          json::JsonValue::JObj([
+            json::field("Overlay", json::JsonValue::JArr([key_obj, overlay_obj])),
+          ]),
+        )
+        let _ = svc.dom0_call_timeout_with_stop(w, overlay_req, 30000L, stop_opt)?
+        if json::obj_get(params, "start") is None && json::obj_get(params, "definition") is None {
+          return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+        }
+      }
+      _ => ()
+    }
+    let start_obj = match json::obj_get(params, "start") {
+      Some(s) => s
+      None => {
+        if json::obj_get(params, "definition") is None || json::obj_get(params, "boot") is None {
+          return Err(method + " requires start object or definition + boot")
+        }
+        params
+      }
+    }
+    let req = json::stringify(json::JsonValue::JObj([json::field("Start", start_obj)]))
+    let reply = svc.dom0_call_timeout_with_stop(w, req, 90000L, stop_opt)?
+    let reg_id = param_str(params, "registration_id")
+    if reg_id != "" {
+      match json::obj_get(reply, "boot") {
+        Some(boot_obj) => {
+          let req_id = {
+            let explicit = param_str(params, "request_id")
+            if explicit != "" { explicit } else { id }
+          }
+          let _ = svc.call_op("record_boot", req_id, reg_id, json::stringify(boot_obj), "", "")
+        }
+        None => ()
+      }
+    }
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("incarnation", reply),
+      ]),
+    )
+  }
+  if method == "vmm.container.stop" {
+    let boot = extract_boot_value(params)?
+    let op_name = if param_bool(params, "quiesce", false) { "Quiesce" } else { "Shutdown" }
+    let req = json::stringify(json::JsonValue::JObj([json::field(op_name, boot)]))
+    let _ = svc.dom0_call_timeout_with_stop(w, req, 30000L, stop_opt)?
+    return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+  }
+  if method == "vmm.container.delete" {
+    let boot = extract_boot_value(params)?
+    let req = json::stringify(json::JsonValue::JObj([json::field("Destroy", boot)]))
+    let _ = svc.dom0_call_timeout_with_stop(w, req, 30000L, stop_opt)?
+    match (json::obj_get(params, "key"), json::obj_get(params, "overlay")) {
+      (Some(key_obj), Some(overlay_obj)) => {
+        let discard_req = json::stringify(
+          json::JsonValue::JObj([
+            json::field("DiscardOverlay", json::JsonValue::JArr([key_obj, overlay_obj])),
+          ]),
+        )
+        let _ = svc.dom0_call_timeout_with_stop(w, discard_req, 30000L, stop_opt)?
+      }
+      _ => ()
+    }
+    return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+  }
+  Err("unsupported container method: " + method)
+}
+
+fn dispatch_dom0_image_import(
+  w : World,
+  svc : VmmHostService,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let (url, sha256) = validate_direct_image_import(params)?
+  let timeout_ms = dom0_timeout_for(method, params)
+  let digest = extract_manifest_digest(params)?
+
+  // Fast path: if already installed in dom0, confirm and return without re-downloading.
+  let precheck_req = json::stringify(json::JsonValue::JObj([json::field("ImageInstalled", digest)]))
+  let precheck = svc.dom0_call_timeout_with_stop(w, precheck_req, 30000L, stop_opt)?
+  if json::as_bool(precheck).unwrap_or(false) {
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("imported", json::JsonValue::JBool(true)),
+        json::field("already_installed", json::JsonValue::JBool(true)),
+      ]),
+    )
+  }
+
+  let tar_path = param_str(params, "tar_path")
+  if tar_path != "" {
+    let tar_size = param_int(params, "tar_size", 0L)
+    if tar_size <= 0L {
+      return Err("vmm.image.import with tar_path requires positive tar_size")
+    }
+    let artifact = svc.stage_and_install_oci(w, digest, tar_path, tar_size, timeout_ms, stop_opt)?
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("imported", json::JsonValue::JBool(true)),
+        json::field("artifact", artifact),
+      ]),
+    )
+  }
+
+  let staged_extent = param_str(params, "staged_extent")
+  if staged_extent != "" {
+    let physical_bytes = param_int(params, "physical_bytes", 0L)
+    let install_req = json::stringify(
+      json::JsonValue::JObj([
+        json::field(
+          "Install",
+          json::JsonValue::JArr([
+            digest,
+            json::JsonValue::JStr(staged_extent),
+            json::JsonValue::JInt(physical_bytes),
+          ]),
+        ),
+      ]),
+    )
+    let artifact = svc.dom0_call_timeout_with_stop(w, install_req, timeout_ms, stop_opt)?
+    let postcheck = svc.dom0_call_timeout_with_stop(w, precheck_req, 30000L, stop_opt)?
+    if !json::as_bool(postcheck).unwrap_or(false) {
+      return Err("dom0 reported ImageInstalled=false after Install")
+    }
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("imported", json::JsonValue::JBool(true)),
+        json::field("artifact", artifact),
+      ]),
+    )
+  }
+
+  // Real streaming direct URL download -> incremental SHA-256 + exclusive temp file ->
+  // StageImage + Install -> ImageInstalled, sharing one cancellable deadline.
+  let expected_size = {
+    let s1 = param_int(params, "archive_size", 0L)
+    if s1 > 0L { s1 } else { param_int(params, "x-comma-archive-size", 0L) }
+  }
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  let (tmp_path, downloaded_size) = download_and_verify_image_archive_to_unique_file(
+    w,
+    url,
+    sha256,
+    expected_size,
+    svc.pool_dir,
+    deadline,
+    stop_opt,
+  )?
+  let rem_ms = deadline - proc::monotonic_ms(w)
+  if rem_ms <= 0L {
+    let _ = fs::remove_file(w, tmp_path)
+    return Err("image import deadline exceeded")
+  }
+  let install_res = svc.stage_and_install_oci(w, digest, tmp_path, downloaded_size, rem_ms, stop_opt)
+  let _ = fs::remove_file(w, tmp_path)
+  let artifact = install_res?
+  Ok(
+    json::JsonValue::JObj([
+      json::field("ok", json::JsonValue::JBool(true)),
+      json::field("imported", json::JsonValue::JBool(true)),
+      json::field("artifact", artifact),
+    ]),
+  )
+}
+
+fn dispatch_dom0_volume(
+  w : World,
+  svc : VmmHostService,
+  method : String,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  if method == "vmm.volume.create" {
+    let vol_obj = match json::obj_get(params, "volume") {
+      Some(v) => v
+      None => {
+        if param_str(params, "scope_id") == "" || param_str(params, "volume_id") == "" {
+          return Err("vmm.volume.create requires volume object or scope_id + volume_id")
+        }
+        params
+      }
+    }
+    let req = json::stringify(json::JsonValue::JObj([json::field("Volume", vol_obj)]))
+    let _ = svc.dom0_call_timeout_with_stop(w, req, 30000L, stop_opt)?
+    return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+  }
+  if method == "vmm.volume.delete" {
+    let scope_id = param_str(params, "scope_id")
+    let volume_id = param_str(params, "volume_id")
+    if scope_id == "" || volume_id == "" {
+      return Err("vmm.volume.delete requires scope_id and volume_id")
+    }
+    let req = json::stringify(
+      json::JsonValue::JObj([
+        json::field(
+          "DiscardVolume",
+          json::JsonValue::JArr([json::JsonValue::JStr(scope_id), json::JsonValue::JStr(volume_id)]),
+        ),
+      ]),
+    )
+    let _ = svc.dom0_call_timeout_with_stop(w, req, 30000L, stop_opt)?
+    return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+  }
+  Err("unsupported volume method: " + method)
+}
+
+fn dispatch_dom0_process_tail(
+  w : World,
+  svc : VmmHostService,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let boot = extract_boot_value(params)?
+  let process_id = param_str(params, "process_id")
+  if process_id == "" {
+    return Err("vmm.process.tail requires process_id")
+  }
+  let logs_req = json::stringify(
+    json::JsonValue::JObj([
+      json::field("Logs", json::JsonValue::JArr([boot, json::JsonValue::JStr(process_id)])),
+    ]),
+  )
+  let logs_val = svc.dom0_call_timeout_with_stop(w, logs_req, 30000L, stop_opt)?
+  let state_req = json::stringify(
+    json::JsonValue::JObj([
+      json::field("Process", json::JsonValue::JArr([boot, json::JsonValue::JStr(process_id)])),
+    ]),
+  )
+  let state_val = svc.dom0_call_timeout_with_stop(w, state_req, 30000L, stop_opt)?
+  Ok(
+    json::JsonValue::JObj([
+      json::field("ok", json::JsonValue::JBool(true)),
+      json::field("process_id", json::JsonValue::JStr(process_id)),
+      json::field("logs", logs_val),
+      json::field("exit_code", state_val),
+    ]),
+  )
+}
+
+fn dispatch_dom0_workspace(
+  w : World,
+  svc : VmmHostService,
+  id : String,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let op = param_str(params, "op")
+  if op == "" {
+    return Err("vmm.workspace requires op")
+  }
+  if op == "acquire" {
+    let scope_id = param_str(params, "scope_id")
+    if scope_id == "" {
+      return Err("vmm.workspace acquire requires scope_id")
+    }
+    let lease_id = {
+      let explicit = param_str(params, "lease_id")
+      if explicit != "" { explicit } else { id }
+    }
+    let vol = match json::obj_get(params, "volume_id") {
+      Some(json::JsonValue::JStr(s)) if s != "" => json::JsonValue::JStr(s)
+      _ => json::JsonValue::JNull
+    }
+    let access = {
+      let a = param_str(params, "access")
+      if a == "ReadOnly" { "ReadOnly" } else { "ReadWrite" }
+    }
+    let req = json::stringify(
+      json::JsonValue::JObj([
+        json::field(
+          "AcquireWorkspace",
+          json::JsonValue::JArr([json::JsonValue::JStr(scope_id), vol, json::JsonValue::JStr(access)]),
+        ),
+      ]),
+    )
+    let reply = svc.acquire_workspace_lease(w, lease_id, req, 30000L, stop_opt)?
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("lease_id", json::JsonValue::JStr(lease_id)),
+        json::field("result", reply),
+      ]),
+    )
+  }
+  if op == "release" {
+    let lease_id = param_str(params, "lease_id")
+    if lease_id == "" {
+      return Err("vmm.workspace release requires lease_id")
+    }
+    let released = svc.release_workspace_lease(w, lease_id)?
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("lease_id", json::JsonValue::JStr(lease_id)),
+        json::field("released", json::JsonValue::JBool(released)),
+      ]),
+    )
+  }
+  if op != "read" && op != "write" {
+    return Err("unsupported vmm.workspace op: " + op + " (supported: read, write, acquire, release)")
+  }
+  let boot = extract_boot_value(params)?
+  let path = param_str(params, "path")
+  if path == "" {
+    return Err("vmm.workspace " + op + " requires path")
+  }
+  let write_bytes = if op == "write" {
+    match json::obj_get(params, "bytes") {
+      Some(arr) => arr
+      None => bytes_to_json_array(param_str(params, "content").to_bytes())
+    }
+  } else {
+    json::JsonValue::JNull
+  }
+  let req = json::stringify(
+    json::JsonValue::JObj([
+      json::field(
+        "Workspace",
+        json::JsonValue::JArr([boot, json::JsonValue::JStr(path), write_bytes]),
+      ),
+    ]),
+  )
+  let reply = svc.dom0_call_timeout_with_stop(w, req, 30000L, stop_opt)?
+  Ok(
+    json::JsonValue::JObj([
+      json::field("ok", json::JsonValue::JBool(true)),
+      json::field("op", json::JsonValue::JStr(op)),
+      json::field("data", reply),
+    ]),
+  )
+}
+
+fn dispatch_dom0_build_vm(
+  w : World,
+  svc : VmmHostService,
+  id : String,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let op = param_str(params, "op")
+  if op == "settle" {
+    let build_id = param_str(params, "build_id")
+    if build_id == "" {
+      return Err("vmm.build_vm settle requires build_id")
+    }
+    let req = json::stringify(
+      json::JsonValue::JObj([json::field("SettleBuild", json::JsonValue::JStr(build_id))]),
+    )
+    let _ = svc.dom0_call_timeout_with_stop(w, req, 120000L, stop_opt)?
+    return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+  }
+  if op == "close" || op == "release" {
+    let build_id = param_str(params, "build_id")
+    if build_id == "" {
+      return Err("vmm.build_vm close requires build_id")
+    }
+    svc.close_build_lease(w, build_id, 120000L, stop_opt)?
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("build_id", json::JsonValue::JStr(build_id)),
+        json::field("closed", json::JsonValue::JBool(true)),
+      ]),
+    )
+  }
+  let scope_obj = match json::obj_get(params, "scope") {
+    Some(s) => s
+    None => return Err("vmm.build_vm requires scope")
+  }
+  let egress = {
+    let e = param_str(params, "egress_mode")
+    if e == "DenyAll" { "DenyAll" } else { "PublicInternet" }
+  }
+  let quota = param_int(params, "disk_quota_bytes", 10737418240L)
+  let build_id = {
+    let explicit = param_str(params, "build_id")
+    if explicit != "" { explicit } else { id }
+  }
+  let req = json::stringify(
+    json::JsonValue::JObj([
+      json::field(
+        "AcquireBuild",
+        json::JsonValue::JArr([
+          scope_obj,
+          json::JsonValue::JStr(egress),
+          json::JsonValue::JInt(quota),
+          json::JsonValue::JStr(build_id),
+        ]),
+      ),
+    ]),
+  )
+  let reply = svc.acquire_build_lease(w, build_id, req, 300000L, stop_opt)?
+  Ok(
+    json::JsonValue::JObj([
+      json::field("ok", json::JsonValue::JBool(true)),
+      json::field("build_id", json::JsonValue::JStr(build_id)),
+      json::field("boot", reply),
+    ]),
+  )
+}
+
+/// Dispatch one `vmm.*` connector RPC against a live, ready `VmmHostService`,
+/// communicating directly with Guest `dom0` and observing `stop_opt`.
+/// Fails closed if `svc_opt` is absent or not ready.
+pub fn dispatch_vmm_request_with_stop(
+  w : World,
+  svc_opt : Option[VmmHostService],
+  id : String,
+  method : String,
+  params : json::JsonValue,
+  stop_opt : Option[AtomicInt],
+) -> Result[json::JsonValue, String] {
+  let svc = match svc_opt {
+    Some(s) if s.is_ready() => s
+    _ => return Err("embedded vmm host is not ready")
+  }
+  if method == "vmm.exec" {
+    return dispatch_dom0_exec(w, svc, params, stop_opt)
+  }
+  if method == "vmm.container.create" ||
+  method == "vmm.container.start" ||
+  method == "vmm.container.list" ||
+  method == "vmm.container.stop" ||
+  method == "vmm.container.delete" {
+    return dispatch_dom0_container(w, svc, id, method, params, stop_opt)
+  }
+  if method == "vmm.image.import" || method == "vmm.image_import" {
+    return dispatch_dom0_image_import(w, svc, id, method, params, stop_opt)
+  }
+  if method == "vmm.volume.create" || method == "vmm.volume.delete" {
+    return dispatch_dom0_volume(w, svc, method, params, stop_opt)
+  }
+  if method == "vmm.process.tail" {
+    return dispatch_dom0_process_tail(w, svc, params, stop_opt)
+  }
+  if method == "vmm.workspace" {
+    return dispatch_dom0_workspace(w, svc, id, params, stop_opt)
+  }
+  if method == "vmm.build_vm" {
+    return dispatch_dom0_build_vm(w, svc, id, params, stop_opt)
+  }
+  let request_id = {
+    let explicit = param_str(params, "request_id")
+    if explicit != "" { explicit } else { id }
+  }
+  let registration_id = param_str(params, "registration_id")
+  if method == "vmm.register" {
+    let raw = svc.call_op("register", request_id, registration_id, "", "", "")?
+    return json::parse(raw)
+  }
+  if method == "vmm.phase" {
+    let raw = svc.call_op("phase", request_id, registration_id, "", "", "")?
+    return json::parse(raw)
+  }
+  if method == "vmm.record_boot" {
+    let boot_json = match json::obj_get(params, "boot") {
+      Some(b) => json::stringify(b)
+      None => param_str(params, "boot_json")
+    }
+    let raw = svc.call_op("record_boot", request_id, registration_id, boot_json, "", "")?
+    return json::parse(raw)
+  }
+  if method == "vmm.retire" {
+    let raw = svc.call_op("retire", request_id, registration_id, "", "", "")?
+    return json::parse(raw)
+  }
+  if method == "vmm.observations" {
+    let raw = svc.call_op("observations", request_id, registration_id, "", "", "")?
+    return json::parse(raw)
+  }
+  if method == "vmm.reconcile" {
+    let mode = param_str(params, "endpoint_mode")
+    let lock = param_str(params, "carrier_lock")
+    let sock = param_str(params, "socket")
+    let raw = svc.call_op("reconcile", request_id, registration_id, mode, lock, sock)?
+    return json::parse(raw)
+  }
+  Err("unsupported vmm method: " + method)
+}
+
+pub fn dispatch_vmm_request(
+  w : World,
+  svc_opt : Option[VmmHostService],
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  dispatch_vmm_request_with_stop(w, svc_opt, id, method, params, None)
+}

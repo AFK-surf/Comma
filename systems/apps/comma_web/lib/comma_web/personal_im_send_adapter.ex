@@ -253,7 +253,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
 
         attribution_text =
           if attribution_applied?,
-            do: PersonalIM.attribution_text("zh_Hans"),
+            do: PersonalIM.attribution_text(Comma.Accounts.locale(user_id)),
             else: nil
 
         {:ok,

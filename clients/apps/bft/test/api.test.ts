@@ -509,3 +509,28 @@ it("issues a Linux command for the selected project with CSRF and a stable reque
     })
   );
 });
+
+it("sends completeWizard with keepalive: true so tab close does not abort completion", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+    json(200, {
+      ok: true,
+      data: { redirect: "/orgs/acme", notice: null },
+    })
+  );
+  const api = createBftApi({ fetch, csrfToken: () => "csrf" });
+  await expect(api.completeWizard("acme")).resolves.toEqual({
+    redirect: "/orgs/acme",
+    notice: null,
+  });
+  expect(fetch).toHaveBeenCalledWith(
+    "/dashboard/api/v1/onboarding/complete?org=acme",
+    expect.objectContaining({
+      method: "POST",
+      credentials: "same-origin",
+      keepalive: true,
+      headers: expect.objectContaining({
+        "x-csrf-token": "csrf",
+      }),
+    })
+  );
+});

@@ -71,6 +71,27 @@ defmodule AlertRouter.AdaptersTest do
              "provider=codex model=gemini-3.8-flash funding=tenant"
   end
 
+  test "a group-triage-degraded alert card names the provider and signal" do
+    labels = %{
+      "comma_policy_id" => "group_triage_degraded",
+      "comma_priority" => "p2",
+      "comma_domain" => "availability",
+      "managed_by" => "comma_alerting",
+      "policy_version" => "v1"
+    }
+
+    payload =
+      gcp_payload("open", project: "example-staging-project")
+      |> put_in(["incident", "policy_user_labels"], labels)
+      |> put_in(["incident", "metric"], %{
+        "labels" => %{"provider" => "slack", "signal" => "audience_changed"}
+      })
+
+    assert {:ok, event} = GCPMonitoring.normalize(payload)
+    assert event.service == "group_triage"
+    assert event.evidence_values["scope"] == "provider=slack signal=audience_changed"
+  end
+
   test "the retired External Session P0 policy fails closed" do
     labels = %{
       "comma_policy_id" => "external_session_runtime_failed",

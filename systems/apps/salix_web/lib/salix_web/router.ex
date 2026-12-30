@@ -134,6 +134,9 @@ defmodule SalixWeb.Router do
         SalixWeb.Auth.router_inbox_path?(conn.request_path) ->
           read_bounded_body(conn, opts, Salix.App.RouterInbox.max_body_bytes())
 
+        SalixWeb.ExternalAPI.path?(conn.request_path) ->
+          read_bounded_body(conn, opts, SalixWeb.ExternalAPI.max_body_bytes())
+
         true ->
           read_raw_body(conn, opts, [])
       end
@@ -282,6 +285,13 @@ defmodule SalixWeb.Router do
   post "/v1/station-llm/responses" do
     SalixWeb.StationLLM.serve(conn)
   end
+
+  # The external model API (docs/architecture/external-api.md); SalixWeb.Auth admitted the `api` key.
+  get("/v1/models", do: SalixWeb.ExternalAPI.models(conn))
+  get("/v1/models/*id", do: SalixWeb.ExternalAPI.model(conn, Enum.join(id, "/")))
+  post("/v1/chat/completions", do: SalixWeb.ExternalAPI.serve(conn, "chat_completions"))
+  post("/v1/messages", do: SalixWeb.ExternalAPI.serve(conn, "anthropic"))
+  post("/v1/responses", do: SalixWeb.ExternalAPI.serve(conn, "responses"))
 
   get "/v1/calendar/feeds/:cfd1_id/:secret" do
     # Plug captures the whole trailing segment including ".ics" into :secret.

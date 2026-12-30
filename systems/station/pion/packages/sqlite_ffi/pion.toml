@@ -9,6 +9,11 @@ c_sources = ["native/station_sqlite.c", "native/sqlite3_bundled.c"]
 
 [link.linux]
 libs = ["m", "pthread"]
+# verify_static_sqlite.sh checks the linked version symbol even in programs that never query it.
+flags = ["-Wl,-u,sqlite3_libversion_number"]
+
+[link.macos]
+flags = ["-Wl,-u,_sqlite3_libversion_number"]
 
 [link.windows]
 libs = ["kernel32"]

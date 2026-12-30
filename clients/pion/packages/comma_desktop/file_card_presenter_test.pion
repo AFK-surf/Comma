@@ -219,13 +219,13 @@ test "nearby_host + file_card_presenter: invite skips explicit surface; file off
   r.listening()
 
   // 1. Connect/pairing invite does NOT activate explicit surface.
-  r.line(NearbyLane::Receive, offer_line("inv-1", files="[]", links="[\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\"]"))
+  r.offer("inv-1", files=[], links=["https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"])
   debug_assert(!presenter.arbiter.explicit_active(), "connect invite does not suppress explicit file card")
   debug_assert(presenter.present_explicit_file(sample_presenter_card("exp-ok")), "explicit file card allowed during invite")
   r.wind(25000.0)
 
   // 2. File transfer offer activates explicit surface (hiding exp-ok) and stays active during receiving.
-  r.line(NearbyLane::Receive, offer_line("file-offer-1"))
+  r.offer("file-offer-1")
   debug_assert(presenter.arbiter.explicit_active(), "file offer activates nearby explicit surface")
   debug_assert(presenter.active_card_id().is_none(), "file offer hides active explicit file card")
   r.host.act("accept", "file-offer-1")
@@ -233,7 +233,8 @@ test "nearby_host + file_card_presenter: invite skips explicit surface; file off
   debug_assert(!presenter.present_explicit_file(sample_presenter_card("blocked-rx")), "explicit card suppressed during receiving")
 
   // 3. Transfer fails/settles -> releases nearby explicit surface so explicit file cards work again.
-  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_failed\",\"requestId\":\"file-offer-1\",\"message\":\"cancelled\"}")
+  let (rx_tag, _, _, _, _) = r.rx_cmd()
+  r.host.heard(NearbyLane::Receive, NearbyEv::AirDropTransferFailed(rx_tag, "file-offer-1", "cancelled"))
   debug_assert(!presenter.arbiter.explicit_active(), "nearby explicit surface released once transfer settles")
   debug_assert(presenter.present_explicit_file(sample_presenter_card("exp-after")), "explicit card allowed again after transfer settles")
   presenter.dispose()
